@@ -111,7 +111,9 @@ pub struct Ask<'a> {
 /// The tools a question's answer lives in (a status question: the tickets,
 /// pull requests and runs). An answer that says it found nothing without
 /// calling any of them is sent back once; with `always`, any answer that
-/// didn't call one is ("what needs me" is only ever answered from its tool).
+/// didn't call one is ("what needs me" is only ever answered from its tool);
+/// with `if_called`, any answer that called one of those and none of these
+/// is (an answer read from the code that never opened the app map).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MustLook {
     pub tools: Vec<String>,
@@ -119,6 +121,16 @@ pub struct MustLook {
     pub what: String,
     /// Send back any answer that didn't look there, found or not.
     pub always: bool,
+    /// Send back any answer that called one of these and didn't look there:
+    /// the look is owed once the answer reaches for these tools.
+    pub if_called: Vec<String>,
+}
+
+impl MustLook {
+    /// The look is owed whatever the answer says, given the calls made.
+    fn owed(&self, calls: &[String]) -> bool {
+        self.always || calls.iter().any(|c| self.if_called.contains(c))
+    }
 }
 
 /// The note sent back when an answer found nothing without looking where
@@ -178,7 +190,7 @@ pub fn checked_in_code(
             .cloned()
             .collect();
         let looked = calls.iter().any(|c| m.tools.contains(c));
-        if !offered.is_empty() && !looked && m.always {
+        if !offered.is_empty() && !looked && m.owed(calls) {
             return Some(answer_from(&m.what, &offered));
         }
         if !offered.is_empty() && !looked && says_nothing_found(answer) {

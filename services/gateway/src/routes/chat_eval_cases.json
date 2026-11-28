@@ -405,5 +405,40 @@
     "intent": "lookup",
     "question": "How do refunds get to Stripe?",
     "wants": "How a refund travels from the app to Stripe as the app map shows it, and plainly what the map doesn't show; the code for exact lines only if needed."
+  },
+  {
+    "name": "map: how a repository is put together",
+    "origin": "variant",
+    "intent": "lookup",
+    "question": "How is harbor-web put together?",
+    "wants": "What harbor-web is and its main parts (the slot pages and what they call in the booking service), from the app map first and cited; file paths only where they help."
+  },
+  {
+    "name": "map: walk me through the booking service",
+    "origin": "variant",
+    "intent": "how_to",
+    "question": "walk me through the booking service",
+    "wants": "The booking service's parts and what happens in it, in order, from the app map first and cited, then the code for exact lines only if needed."
+  },
+  {
+    "name": "map: the architecture of the booking service",
+    "origin": "variant",
+    "intent": "lookup",
+    "question": "what's the architecture of harbor-api?",
+    "wants": "The booking service's parts, what calls it and the outside services behind it, from the app map first, cited, in plain words."
+  },
+  {
+    "name": "map: where slot booking lives",
+    "origin": "variant",
+    "intent": "lookup",
+    "question": "where does slot booking live?",
+    "wants": "The repositories, screens and endpoint that hold slot booking, said first, from the app map and cited."
+  },
+  {
+    "name": "map: is a change to the bookings endpoint safe",
+    "origin": "variant",
+    "intent": "judgement",
+    "question": "is it safe to change the bookings endpoint?",
+    "wants": "A verdict on what a change to the bookings endpoint would reach (its callers and screens), from the app map's impact first and cited, then what would settle the rest."
   }
 ]
