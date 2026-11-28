@@ -442,6 +442,7 @@ pub fn must_look(
             what: "everything waiting on the person: Coderhelm's runs, approvals, Jira and GitHub"
                 .into(),
             always: true,
+            if_called: Vec::new(),
         });
     }
     h.about_work().then(|| super::chat_agent::MustLook {
@@ -452,6 +453,7 @@ pub fn must_look(
             .collect(),
         what: "the team's tickets, pull requests and Coderhelm's runs".into(),
         always: false,
+        if_called: Vec::new(),
     })
 }
 
