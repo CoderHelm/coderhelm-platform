@@ -81,6 +81,13 @@ async fn main() -> Result<(), Error> {
         &config.analytics_table_name,
     )));
 
+    // GitHub reads nobody waits on are kept for every worker process, so a
+    // sweep asks GitHub only whether they changed (`github_shared`).
+    clients::github_shared::set_store(Arc::new(clients::github_shared::DynamoReads {
+        dynamo: dynamo.clone(),
+        table: config.analytics_table_name.clone(),
+    }));
+
     let state = Arc::new(WorkerState {
         dynamo,
         s3,

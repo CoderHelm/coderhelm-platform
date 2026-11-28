@@ -120,9 +120,22 @@ pub fn allowance(installation_id: u64, caller: &str, now: u64) -> u64 {
 }
 
 /// The decision for the current task's next request, counted when held.
-pub fn admit(installation_id: u64, now: u64) -> Spend {
+/// `conditional`: it carries a validator, so an unchanged answer is free
+/// (`common::github_budget::decide_read`).
+pub fn admit(installation_id: u64, now: u64, conditional: bool) -> Spend {
     let who = caller();
-    let s = standing(installation_id, who, now);
+    let budget = super::github::budget_of(installation_id);
+    let s = with(installation_id, now, |i| {
+        rules::decide_read(
+            who,
+            budget,
+            (i.limited_until > 0).then_some(i.limited_until),
+            i.spent.get(who).copied().unwrap_or(0),
+            now,
+            conditional,
+        )
+    })
+    .unwrap_or(Spend::Go);
     if matches!(s, Spend::Hold { .. }) {
         with(installation_id, now, |i| {
             i.pending.entry((i.hour, who)).or_default().held += 1;
@@ -714,7 +727,7 @@ mod tests {
         scoped(who::RUN, async {
             assert_eq!(caller(), who::RUN);
             for _ in 0..3 {
-                assert_eq!(admit(id, NOW), Spend::Go);
+                assert_eq!(admit(id, NOW, false), Spend::Go);
                 responded(id, 200, false, NOW);
             }
             // A conditional request that came back unchanged isn't spent.
@@ -848,7 +861,7 @@ mod tests {
     async fn a_sweep_is_held_at_the_reserve_and_a_run_is_not() {
         let id = 910_002;
         budget(id, 2_400);
-        let held = scoped(who::SWEEP_SECURITY, async { admit(id, NOW) }).await;
+        let held = scoped(who::SWEEP_SECURITY, async { admit(id, NOW, false) }).await;
         assert_eq!(
             held,
             Spend::Hold {
@@ -857,11 +870,11 @@ mod tests {
             }
         );
         assert_eq!(
-            scoped(who::FIX_ROUND, async { admit(id, NOW) }).await,
+            scoped(who::FIX_ROUND, async { admit(id, NOW, false) }).await,
             Spend::Go
         );
         assert_eq!(
-            scoped(who::REVIEW, async { admit(id, NOW) }).await,
+            scoped(who::REVIEW, async { admit(id, NOW, false) }).await,
             Spend::Go
         );
         // The held request is counted as held, never as sent.
@@ -885,11 +898,11 @@ mod tests {
         let cap = common::github_budget::hourly_cap(who::SWEEP_SKILLS).unwrap();
         scoped(who::SWEEP_SKILLS, async {
             for _ in 0..cap {
-                assert_eq!(admit(id, NOW), Spend::Go);
+                assert_eq!(admit(id, NOW, false), Spend::Go);
                 responded(id, 200, false, NOW);
             }
             assert!(matches!(
-                admit(id, NOW),
+                admit(id, NOW, false),
                 Spend::Hold {
                     why: Hold::HourlyCap,
                     ..
@@ -898,7 +911,7 @@ mod tests {
             // Another sweep has its own cap.
             assert_eq!(standing(id, who::SWEEP_PR_WATCH, NOW), Spend::Go);
             // The next hour starts from nothing.
-            assert_eq!(admit(id, NOW + 3_600), Spend::Go);
+            assert_eq!(admit(id, NOW + 3_600, false), Spend::Go);
         })
         .await;
         drain_of(id);

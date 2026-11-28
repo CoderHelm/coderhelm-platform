@@ -235,11 +235,11 @@ async fn one_budget_runs_first_sweeps_last() {
     let cap = budget::hourly_cap(who::SWEEP_PR_WATCH).unwrap();
     ledger::scoped(who::SWEEP_PR_WATCH, async {
         for _ in 0..cap {
-            assert_eq!(ledger::admit(id, now), Spend::Go);
+            assert_eq!(ledger::admit(id, now, false), Spend::Go);
             ledger::responded(id, 200, false, now);
         }
         assert!(matches!(
-            ledger::admit(id, now),
+            ledger::admit(id, now, false),
             Spend::Hold {
                 why: Hold::HourlyCap,
                 ..
