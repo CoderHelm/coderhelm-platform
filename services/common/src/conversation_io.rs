@@ -401,6 +401,11 @@ pub fn hide_request(node_id: &str, hidden: bool) -> Value {
     }
 }
 
+/// GitHub's GraphQL read of a pull request's reviews and whether each is
+/// hidden. A review is `Minimizable` like a comment: [`hide_request`] takes
+/// its node id the same way.
+pub const REVIEWS_MINIMIZED_QUERY: &str = "query($owner:String!,$name:String!,$pr:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ reviews(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ databaseId isMinimized } } } } }";
+
 /// The error in a GraphQL answer, when it has one.
 pub fn graphql_error(v: &Value) -> Option<String> {
     v["errors"]

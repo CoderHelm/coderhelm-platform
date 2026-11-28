@@ -371,8 +371,58 @@ pub fn reviews_of(v: &Value) -> Vec<common::review_supersede::Review> {
             state: r["state"].as_str().unwrap_or("").to_string(),
             body: r["body"].as_str().unwrap_or("").to_string(),
             commit_id: r["commit_id"].as_str().unwrap_or("").to_string(),
+            node_id: r["node_id"].as_str().unwrap_or("").to_string(),
+            minimized: false,
         })
         .collect()
+}
+
+/// Marks the reviews GitHub's GraphQL answer says are hidden
+/// (`GitHubClient::list_review_minimized` nodes).
+pub fn mark_minimized(reviews: &mut [common::review_supersede::Review], nodes: &[Value]) {
+    for n in nodes {
+        if n["isMinimized"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(id) = n["databaseId"].as_u64() else {
+            continue;
+        };
+        for r in reviews.iter_mut().filter(|r| r.id == id) {
+            r.minimized = true;
+        }
+    }
+}
+
+/// The reviews on a PR with which are hidden. Reading what is hidden is
+/// best effort: without it every earlier review counts as in sight, and
+/// hiding one already hidden changes nothing.
+pub async fn pr_reviews(
+    gh: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<common::review_supersede::Review>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut reviews = reviews_of(&gh.list_pr_reviews(owner, repo, number).await?);
+    if reviews.iter().any(|r| r.own) {
+        match gh.list_review_minimized(owner, repo, number).await {
+            Ok(nodes) => mark_minimized(&mut reviews, &nodes),
+            Err(e) => {
+                tracing::info!(pr = number, error = %e, "Could not read which reviews are hidden; hiding is tried on each")
+            }
+        }
+    }
+    Ok(reviews)
+}
+
+/// Hides CoderHelm's own earlier reviews as outdated (node ids), the way
+/// its comments are hidden. Best effort: a review GitHub won't hide is
+/// logged and left; nothing waits on it.
+pub async fn hide_own_reviews(gh: &GitHubClient, number: u64, nodes: &[String]) {
+    for node in nodes {
+        if let Err(e) = gh.hide_own_comment(node, true).await {
+            tracing::info!(pr = number, review = %node, error = %e, "Skipped hiding an earlier review");
+        }
+    }
 }
 
 /// The review threads as `common::review_supersede` reads them.
@@ -412,7 +462,8 @@ pub fn threads_of(nodes: &[Value]) -> Vec<common::review_supersede::Thread> {
 
 /// After CoderHelm posted review `new_id` on a pull request, its earlier
 /// reviews get out of the way (`common::review_supersede`): bodies cut to
-/// one line, earlier inline comments hidden as outdated, threads the new
+/// one line and the reviews hidden as outdated, earlier inline comments
+/// hidden as outdated, threads the new
 /// review no longer raises resolved, its own earlier request for changes
 /// dismissed. Best effort: a step GitHub refuses (a repository that limits
 /// dismissals, a missing permission) is skipped with a log line; the review
@@ -426,8 +477,8 @@ pub async fn supersede_reviews(
     raised: &[String],
 ) {
     use common::review_supersede::{plan, DISMISS_MESSAGE, OUTDATED_BODY};
-    let reviews = match gh.list_pr_reviews(owner, repo, number).await {
-        Ok(v) => reviews_of(&v),
+    let reviews = match pr_reviews(gh, owner, repo, number).await {
+        Ok(v) => v,
         Err(e) => {
             warn!(pr = number, error = %e, "Could not list reviews to supersede CoderHelm's earlier ones");
             return;
@@ -449,6 +500,7 @@ pub async fn supersede_reviews(
             tracing::info!(pr = number, review_id = id, error = %e, "Skipped rewriting an earlier review");
         }
     }
+    hide_own_reviews(gh, number, &p.hide).await;
     for node in &p.minimize {
         if let Err(e) = gh.hide_own_comment(node, true).await {
             tracing::info!(pr = number, comment = %node, error = %e, "Skipped hiding an earlier review comment");
