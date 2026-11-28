@@ -3010,6 +3010,50 @@ pub async fn run(
             }
             common::content_gap::Verdict::NotContent => {}
         }
+        // A red an earlier run on this ticket read as a change outside the
+        // repository or a permission the app lacks, met again: the same
+        // reading ends the loop before a fix round is claimed, unless the
+        // branch now changes what it names (`common::red_reach::before_round`).
+        let reach_check = failing_wf.first().cloned().unwrap_or_default();
+        let reach_error = evidence
+            .as_ref()
+            .map(|e| e.error.clone())
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| excerpt_line.clone());
+        let readings = load_reach_readings(state, &msg.team_id, &ticket_msg.ticket_id).await;
+        if !readings.is_empty() {
+            let changed = github
+                .compare_changed_files(&repo_owner, &repo_name, &base_branch, &branch)
+                .await
+                .unwrap_or_default();
+            let red = common::red_reach::Red {
+                check: &reach_check,
+                error: &reach_error,
+                repo: &repo_name,
+                changed: &changed,
+                red_on_default: failing_wf.iter().any(|c| on_base.contains(c)),
+            };
+            if let Some(reach) = common::red_reach::before_round(&red, &readings) {
+                super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                return finish_reach(
+                    state,
+                    &ticket_msg,
+                    &msg.run_id,
+                    &github,
+                    &PrRef {
+                        owner: &repo_owner,
+                        repo: &repo_name,
+                        branch: &branch,
+                        number: pr_number,
+                        url: &pr_url,
+                    },
+                    (&usage, wall_clock_secs(created_at, &start)),
+                    &events,
+                    (&reach, &red, branch_head.as_deref().unwrap_or(""), true),
+                )
+                .await;
+            }
+        }
         let over_cycle = cycle >= MAX_CI_FIX_CYCLES;
         // Atomically claim a shared auto-fix slot (skipped when the cycle cap has
         // already tripped, so we don't consume a slot on the way out).
@@ -3217,6 +3261,8 @@ pub async fn run(
         // The round's verdict on what the failure needs, read after it
         // (`common::content_gap::after_round`).
         feedback.push_str(common::content_gap::CAUSE_ASK);
+        // Where the fix lives, typed (`common::red_reach::after_round`).
+        feedback.push_str(common::red_reach::ASK);
 
         // The CI fix is a round of its own (common::run_round): its own
         // budget, on the run record while it works, and parked for a fresh
@@ -3279,9 +3325,10 @@ pub async fn run(
             .await
             .ok();
 
-        // Up to `ci_fix_attempts` attempts on this failure in this round: one
-        // that changes nothing is followed by one with a different approach
-        // and fresh evidence, never by "completed".
+        // Up to `ci_fix_attempts` attempts on this failure in this round: a
+        // fix the push gate held, or a fault, is followed by another with
+        // fresh evidence. One that changes no code ends the loop with its
+        // reading of where the fix lives (`common::red_reach`).
         let max_attempts = ci_fix_attempts();
         let mut attempt = 1usize;
         let mut tried: Vec<String> = Vec::new();
@@ -3440,7 +3487,8 @@ pub async fn run(
                                             max_attempts,
                                             &tried,
                                             &why,
-                                        ) + common::content_gap::CAUSE_ASK;
+                                        ) + common::content_gap::CAUSE_ASK
+                                            + common::red_reach::ASK;
                                         continue 'fix;
                                     }
                                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
@@ -3614,6 +3662,56 @@ pub async fn run(
                                 )
                                 .await;
                             }
+                            // Where the fix lives, read from the round's
+                            // typed verdict against the branch's own diff
+                            // and the default branch (`common::red_reach`).
+                            // A round that changed no code ends the loop
+                            // with that reading: never a next round asked
+                            // to retry the same approach.
+                            let changed = github
+                                .compare_changed_files(
+                                    &repo_owner,
+                                    &repo_name,
+                                    &base_branch,
+                                    &branch,
+                                )
+                                .await
+                                .unwrap_or_default();
+                            let red = common::red_reach::Red {
+                                check: &reach_check,
+                                error: &reach_error,
+                                repo: &repo_name,
+                                changed: &changed,
+                                red_on_default: failing_wf.iter().any(|c| on_base.contains(c)),
+                            };
+                            let reach = common::red_reach::after_round(
+                                &red,
+                                result.evidence.latest_notes(),
+                            );
+                            let why_here = match &reach {
+                                common::red_reach::Reach::Here { why } => why.clone(),
+                                _ => {
+                                    super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                                    super::webhooks::emit_ci_fix_completed(
+                                        state,
+                                        &ci_fix,
+                                        "no_changes",
+                                        0,
+                                    )
+                                    .await;
+                                    return finish_reach(
+                                        state,
+                                        &ticket_msg,
+                                        &msg.run_id,
+                                        &github,
+                                        &pr_ref,
+                                        (&usage, wall_clock_secs(created_at, &start)),
+                                        &events,
+                                        (&reach, &red, &repro_head, false),
+                                    )
+                                    .await;
+                                }
+                            };
                             let said = result
                                 .evidence
                                 .notes
@@ -3630,112 +3728,70 @@ pub async fn run(
                                 "attempt {attempt} changed nothing ({})",
                                 common::truncate_str(&said, 240)
                             ));
-                            if attempt < max_attempts
-                                && super::round::may_start(start, std::time::Instant::now())
-                            {
-                                attempt += 1;
-                                warn!(
-                            run_id = msg.run_id,
-                            attempt, max_attempts, "CI fix changed nothing — the next attempt takes a different approach"
-                        );
-                                super::add_progress_note(
-                            state,
-                            &msg.team_id,
-                            &msg.run_id,
-                            &format!(
-                                "CI fix attempt {} of {max_attempts} changed nothing; attempt {attempt} reproduces the failure first and reads the evidence again.",
-                                attempt - 1
-                            ),
-                        )
-                        .await;
-                                // The approach changes by code first: the
-                                // deterministic repairs not yet run, before
-                                // the model is asked again.
-                                if !lock_tried {
-                                    lock_tried = true;
-                                    let repair = lock_repair_on_pr(
-                                        state,
-                                        &ticket_msg,
-                                        &github,
-                                        &branch,
-                                        (&rules, &repo_instructions, &provider),
-                                        &msg.run_id,
-                                        Some(super::round::deadline(start)),
-                                        cycle + attempt,
-                                    )
-                                    .await;
-                                    if !repair.written.is_empty() {
-                                        super::add_progress_note(
-                                            state,
-                                            &msg.team_id,
-                                            &msg.run_id,
-                                            &format!(
-                                                "CoderHelm {}. CI decides again.",
-                                                repair.note()
-                                            ),
-                                        )
-                                        .await;
-                                        super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                                        super::webhooks::emit_ci_fix_completed(
-                                            state,
-                                            &ci_fix,
-                                            "pushed",
-                                            repair.written.len(),
-                                        )
-                                        .await;
-                                        break 'fix;
-                                    }
-                                    if !repair.failed.is_empty() {
-                                        tried.push(repair.note());
-                                    }
-                                }
-                                let fresh = ci_evidence(
+                            // The fix lives here and the round made none.
+                            // The one different approach left is code, not
+                            // the model asked again: the deterministic
+                            // lockfile repair, when it hasn't run.
+                            if !lock_tried {
+                                let repair = lock_repair_on_pr(
+                                    state,
+                                    &ticket_msg,
                                     &github,
-                                    &repo_owner,
-                                    &repo_name,
                                     &branch,
-                                    pr_number,
-                                    &job_logs,
+                                    (&rules, &repo_instructions, &provider),
+                                    &msg.run_id,
+                                    Some(super::round::deadline(start)),
+                                    cycle + attempt,
                                 )
                                 .await;
-                                feedback = next_attempt_feedback(
-                                    &base_feedback,
-                                    attempt,
-                                    max_attempts,
-                                    &tried,
-                                    &fresh,
-                                ) + common::content_gap::CAUSE_ASK;
-                                continue 'fix;
+                                if !repair.written.is_empty() {
+                                    super::add_progress_note(
+                                        state,
+                                        &msg.team_id,
+                                        &msg.run_id,
+                                        &format!("CoderHelm {}. CI decides again.", repair.note()),
+                                    )
+                                    .await;
+                                    super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                                    super::webhooks::emit_ci_fix_completed(
+                                        state,
+                                        &ci_fix,
+                                        "pushed",
+                                        repair.written.len(),
+                                    )
+                                    .await;
+                                    break 'fix;
+                                }
+                                if !repair.failed.is_empty() {
+                                    tried.push(repair.note());
+                                }
                             }
                             warn!(
-                        run_id = msg.run_id,
-                        attempts = attempt,
-                        "CI fix produced no changes — the PR stays a draft with what fails, the run needs attention"
-                    );
+                                run_id = msg.run_id,
+                                attempts = attempt,
+                                why = %why_here,
+                                "CI fix changed no code and the fix lives here: the loop ends, the PR stays a draft with what fails"
+                            );
                             super::round::clear(state, &msg.team_id, &msg.run_id).await;
                             super::webhooks::emit_ci_fix_completed(state, &ci_fix, "no_changes", 0)
                                 .await;
                             return hand_off_red_ci(
-                        state,
-                        &msg,
-                        &ticket_msg,
-                        &github,
-                        &PrRef {
-                            owner: &repo_owner,
-                            repo: &repo_name,
-                            branch: &branch,
-                            number: pr_number,
-                            url: &pr_url,
-                        },
-                        &usage,
-                        wall_clock_secs(created_at, &start),
-                        &events,
-                        super::GaveUp::NoChange,
-                        &excerpt_line,
-                        &tried,
-                        "A person reads the failing check's report (its test name and error are above) and fixes it on this branch, or re-runs it if the failure isn't this change's.",
-                    )
-                    .await;
+                                state,
+                                &msg,
+                                &ticket_msg,
+                                &github,
+                                &pr_ref,
+                                &usage,
+                                wall_clock_secs(created_at, &start),
+                                &events,
+                                super::GaveUp::NoChange,
+                                &excerpt_line,
+                                &tried,
+                                &format!(
+                                    "The fix lives in this repository, but {why_here}: a person reads the failing check's report (its test name and error are above) and fixes it on this branch.",
+                                ),
+                            )
+                            .await;
                         }
                         super::webhooks::emit_ci_fix_completed(
                             state,
@@ -3826,7 +3882,8 @@ pub async fn run(
                             max_attempts,
                             &tried,
                             &fresh,
-                        );
+                        ) + common::content_gap::CAUSE_ASK
+                            + common::red_reach::ASK;
                         continue;
                     }
                     super::round::AfterFault::Redrive => {
@@ -8373,6 +8430,150 @@ async fn finish_awaits_content(
     info!(
         run_id,
         check, "Red only on a content step before merge: no fix round, the run completed"
+    );
+    complete_run_with_status(
+        state,
+        ticket_msg,
+        run_id,
+        common::run_status::COMPLETED,
+        pr.url,
+        pr.number,
+        pr.branch,
+        usage,
+        duration,
+    )
+    .await
+}
+
+/// The ticket's readings of red checks (`common::red_reach::Reading`), so
+/// every run on it reads the same failure the same way.
+async fn load_reach_readings(
+    state: &WorkerState,
+    team_id: &str,
+    ticket_id: &str,
+) -> Vec<common::red_reach::Reading> {
+    if ticket_id.trim().is_empty() {
+        return Vec::new();
+    }
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(&common::red_reach::sk(ticket_id)))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", common::red_reach::FIELD)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| {
+            i.get(common::red_reach::FIELD)
+                .and_then(|v| v.as_s().ok())
+                .map(|s| common::red_reach::readings_from_json(s))
+        })
+        .unwrap_or_default()
+}
+
+async fn save_reach_reading(
+    state: &WorkerState,
+    team_id: &str,
+    ticket_id: &str,
+    reading: common::red_reach::Reading,
+) {
+    if ticket_id.trim().is_empty() {
+        return;
+    }
+    let all = load_reach_readings(state, team_id, ticket_id).await;
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(&common::red_reach::sk(ticket_id)))
+        .update_expression("SET #f = :v")
+        .expression_attribute_names("#f", common::red_reach::FIELD)
+        .expression_attribute_values(":v", attr_s(&common::red_reach::with_reading(all, reading)))
+        .send()
+        .await
+    {
+        warn!(ticket_id, error = %e, "Could not keep the red check's reading on the ticket");
+    }
+}
+
+/// A red check whose fix lives outside the repository, or needs a GitHub
+/// permission the app lacks (`common::red_reach`): no further fix round.
+/// The reading is kept on the ticket (unless it came from there:
+/// `earlier`), the pull request says once what is needed and where, it
+/// goes ready by the one ready decision, and the run is completed
+/// (`ci_end` = `needs_outside` or `needs_permission`), never failed.
+#[allow(clippy::too_many_arguments)]
+async fn finish_reach(
+    state: &WorkerState,
+    ticket_msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    pr: &PrRef<'_>,
+    (usage, duration): (&TokenUsage, u64),
+    events: &[RunEvent],
+    (reach, red, head, earlier): (
+        &common::red_reach::Reach,
+        &common::red_reach::Red<'_>,
+        &str,
+        bool,
+    ),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use common::red_reach::Reach;
+    let team_id = &ticket_msg.team_id;
+    let why = match reach {
+        Reach::Permission { grant, .. } => {
+            // One status for the missing permission, however many runs
+            // meet it.
+            if grant.trim().to_ascii_lowercase().starts_with("actions") {
+                super::outside_exec::actions_write_missing(state, team_id, run_id).await;
+            }
+            super::GaveUp::NeedsPermission
+        }
+        _ => super::GaveUp::NeedsOutside,
+    };
+    if !earlier {
+        let at = chrono::Utc::now().to_rfc3339();
+        if let Some(r) = common::red_reach::Reading::of(red, reach, run_id, &at) {
+            save_reach_reading(state, team_id, &ticket_msg.ticket_id, r).await;
+        }
+    }
+    super::record_ci_outcome(state, team_id, run_id, super::CiOutcome::HandedOff(why)).await;
+    let note = common::red_reach::run_note(reach, red.check, earlier);
+    record_ci_cause(state, team_id, run_id, &note).await;
+    mark_events_processed(state, run_id, events).await;
+    if let Some(inner) = common::red_reach::section(reach, red.check) {
+        let section = common::ci_lines::failing_section(head, &inner);
+        match github.get_pull_request(pr.owner, pr.repo, pr.number).await {
+            Ok(p) => {
+                let body = with_ci_failing(p["body"].as_str().unwrap_or(""), &section);
+                if let Err(e) =
+                    crate::passes::description::save(github, pr.owner, pr.repo, pr.number, &body)
+                        .await
+                {
+                    warn!(run_id, error = %e, "Could not write what the red check needs on the pull request");
+                }
+            }
+            Err(e) => {
+                warn!(run_id, error = %e, "Could not read the pull request to name what the red check needs")
+            }
+        }
+    }
+    super::add_progress_note(state, team_id, run_id, &note).await;
+    if !head.is_empty() {
+        super::pr_watch::mark_ci_head(state, team_id, run_id, head).await;
+    }
+    mark_pr_ready(state, team_id, github, pr.owner, pr.repo, pr.number).await;
+    info!(
+        run_id,
+        check = red.check,
+        ending = why.as_str(),
+        earlier,
+        "Red only on what this branch can't change: no further fix round, the run completed"
     );
     complete_run_with_status(
         state,

@@ -514,22 +514,26 @@ fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
 
 #[test]
 fn an_attempt_that_changed_nothing_changes_approach_by_code() {
-    // The deterministic repair first, when it hasn't run yet; then the
-    // model with fresh evidence; the last attempt on the strongest model.
+    // Attempts after a held push or a fault: the last on the strongest
+    // model.
     assert_eq!(resume::ci_fix_effort(1, 3), "medium");
     assert_eq!(resume::ci_fix_effort(2, 3), "medium");
     assert_eq!(resume::ci_fix_effort(3, 3), "complex");
     assert_eq!(resume::ci_fix_effort(1, 1), "medium");
+    // A round that changed no code and whose fix lives here: the repair by
+    // code, when it hasn't run, before the one hand-off; never the model
+    // asked again on the same approach (`common::red_reach`).
     let src = include_str!("../resume.rs");
     let nothing = &src[src
-        .find("CI fix changed nothing — the next attempt takes a different approach")
+        .find("let reach = common::red_reach::after_round(")
         .expect("the changed-nothing branch")..];
     let repair = nothing
         .find("if !lock_tried {")
         .expect("the repair by code");
-    let evidence = nothing.find("feedback = next_attempt_feedback(").unwrap();
-    assert!(repair < evidence);
-    // Three attempts, as before, and each differs from the one before it.
+    let hand_off = nothing.find("return hand_off_red_ci(").unwrap();
+    assert!(repair < hand_off);
+    assert!(!nothing[..hand_off].contains("feedback = next_attempt_feedback("));
+    // Each further attempt differs from the one before it.
     let tried = vec!["attempt 1 changed nothing (no explanation)".to_string()];
     let second = resume::next_attempt_feedback("base", 2, 3, &tried, "fresh evidence");
     assert!(second.contains("Take a different approach") && second.contains("fresh evidence"));

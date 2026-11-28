@@ -9408,6 +9408,12 @@ pub(crate) enum GaveUp {
     /// A failing test waits on the change's own content step that
     /// CoderHelm can't run (`common::content_gap`): listed before merge.
     AwaitsContent,
+    /// The red check waits on a change outside the repository
+    /// (`common::red_reach`): named before merge.
+    NeedsOutside,
+    /// The red check needs a GitHub permission the app lacks
+    /// (`common::red_reach`): named once before merge.
+    NeedsPermission,
 }
 
 impl GaveUp {
@@ -9421,6 +9427,8 @@ impl GaveUp {
             GaveUp::RedOnBase => "red_on_base",
             GaveUp::UnrelatedTest => "unrelated_test",
             GaveUp::AwaitsContent => common::content_gap::CI_END,
+            GaveUp::NeedsOutside => common::red_reach::CI_END_OUTSIDE,
+            GaveUp::NeedsPermission => common::red_reach::CI_END_PERMISSION,
         }
     }
 }
