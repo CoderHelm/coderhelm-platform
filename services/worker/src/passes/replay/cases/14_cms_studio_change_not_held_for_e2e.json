@@ -1,0 +1,33 @@
+{
+  "name": "a CMS studio schema change the end-to-end suite can't load is advice, not a block",
+  "about": "The end-to-end spec check called a CMS studio's schema file a change a person sees and held the pull request for a spec, round after round, against people's rebuttals. The suite drives the web app; the studio's package serves no page it loads, so a spec there proves nothing about the change. Read from the tree: the finding is a note that says why.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/web/package.json",
+      "apps/web/src/app/page.tsx",
+      "apps/web/src/app/events/page.tsx",
+      "apps/web/src/components/EventTabs.tsx",
+      "apps/studio/package.json",
+      "apps/studio/sanity.config.ts",
+      "apps/studio/schemas/faqBlock.ts"
+    ],
+    "ticket": "Add an optional subtitle to the FAQ block in the CMS.",
+    "files": [
+      {
+        "path": "apps/studio/schemas/faqBlock.ts",
+        "status": "modified",
+        "patch": "@@ -8,6 +8,11 @@ export default defineType({\n     defineField({name: 'question', type: 'string'}),\n     defineField({name: 'answer', type: 'text'}),\n+    defineField({\n+      name: 'subtitle',\n+      type: 'string',\n+      description: 'Shown under the question',\n+    }),\n   ],\n })\n"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "name": "a flag that narrows an acceptance line holds the merge, with the line that shows it",
+  "about": "The reviewer approved, twice at high risk, a change that made per-child dedup apply only to campaigns with a new flag, while the ticket's acceptance line said every campaign going forward. A person caught it after the approval. The reviewer now reads each acceptance line against the diff; a line it shows unmet, quoting the diff line that narrows it, blocks by rule. A read that quotes a line the diff doesn't have is only a note.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "src/enrolments/dedupe.ts",
+      "src/enrolments/dedupe.test.ts"
+    ],
+    "ticket": "Dedupe enrolments per child\n\nFamilies with two children get one enrolment email instead of two.\n\nAcceptance criteria:\n- Per-child dedup applies to every campaign going forward\n- A family with one child still gets exactly one email\n",
+    "files": [
+      {
+        "path": "src/enrolments/dedupe.ts",
+        "status": "modified",
+        "patch": "@@ -10,6 +10,10 @@ export function dedupeEnrolments(rows: Row[], campaign: Campaign) {\n   const seen = new Set<string>()\n+  if (!campaign.perChild) {\n+    return rows.filter((r) => keepFirst(seen, r.accountId))\n+  }\n+  return rows.filter((r) => keepFirst(seen, `${r.accountId}:${r.childId}`))\n-  return rows.filter((r) => keepFirst(seen, r.accountId))\n }\n"
+      }
+    ],
+    "acceptance": [
+      {
+        "criterion": "Per-child dedup applies to every campaign going forward",
+        "met": "partly",
+        "where": "src/enrolments/dedupe.ts:11",
+        "shows": "if (!campaign.perChild) {",
+        "why": "The new `perChild` flag keeps every campaign without it on the old per-account dedup"
+      },
+      {
+        "criterion": "A family with one child still gets exactly one email",
+        "met": "yes"
+      },
+      {
+        "criterion": "A family with one child still gets exactly one email",
+        "met": "no",
+        "where": "src/enrolments/dedupe.ts:3",
+        "shows": "if (rows.length === 1) return []",
+        "why": "a guess"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "An acceptance line the change doesn't deliver"
+    ],
+    "holding": 1
+  }
+}

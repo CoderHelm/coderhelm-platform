@@ -950,6 +950,163 @@ pub fn e2e_need(changed: &[String], suite: Option<&Suite>) -> E2eNeed {
     }
 }
 
+/// [`e2e_need`] held to what the suite can load ([`e2e_reach`]): a spec is
+/// required only for the visible files the suite reaches, and the visible
+/// files it can't reach come back beside it, with why.
+pub fn e2e_need_reached(
+    changed: &[String],
+    suite: Option<&Suite>,
+    tree: &[String],
+) -> (E2eNeed, Vec<(String, String)>) {
+    let need = e2e_need(changed, suite);
+    let E2eNeed::Required {
+        suite,
+        visible,
+        covered,
+    } = need
+    else {
+        return (need, Vec::new());
+    };
+    let reach = e2e_reach(&visible, &suite, tree);
+    if reach.reached.is_empty() {
+        return (E2eNeed::NotNeeded, reach.unreached);
+    }
+    (
+        E2eNeed::Required {
+            suite,
+            visible: reach.reached.into_iter().map(|(f, _)| f).collect(),
+            covered,
+        },
+        reach.unreached,
+    )
+}
+
+/// The folder of the nearest package manifest (`package.json`) above
+/// `path` in `tree`, "" for the repository's root.
+pub fn package_of(path: &str, tree: &[String]) -> String {
+    let mut dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    loop {
+        if dir.is_empty() {
+            return String::new();
+        }
+        let manifest = format!("{dir}/package.json");
+        if tree.contains(&manifest) {
+            return dir.to_string();
+        }
+        dir = dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    }
+}
+
+/// A file a browser loads as a page: an app router `page`, a pages router
+/// page (not an API route), a `routes/` module, a `+page` file, or an
+/// `index.html` at a package's root, `public/` or `src/`.
+fn is_page_file(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    if is_test_file(&p) || p.contains("node_modules/") {
+        return false;
+    }
+    let segs: Vec<&str> = p.split('/').collect();
+    let name = segs.last().copied().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or(name);
+    let ext = name.rsplit('.').next().unwrap_or("");
+    let code = ["tsx", "jsx", "ts", "js", "mdx", "vue", "svelte", "astro"].contains(&ext);
+    let dirs = &segs[..segs.len().saturating_sub(1)];
+    if name == "index.html" {
+        return dirs
+            .last()
+            .is_none_or(|d| ["public", "src"].contains(d) || dirs.len() <= 2);
+    }
+    if !code {
+        return false;
+    }
+    (stem == "page" && dirs.contains(&"app"))
+        || stem == "+page"
+        || dirs
+            .iter()
+            .position(|d| *d == "pages")
+            .is_some_and(|at| dirs.get(at + 1) != Some(&"api") && !stem.starts_with('_'))
+        || dirs.contains(&"routes")
+}
+
+/// Which visible files of a change the repository's end-to-end suite can
+/// load in a browser, and the evidence, read from the tree alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// (file, what shows the suite loads it).
+    pub reached: Vec<(String, String)>,
+    /// (file, why nothing shows it does).
+    pub unreached: Vec<(String, String)>,
+}
+
+/// Where the suite reaches. A suite inside an app's package (its folder
+/// under the package's `package.json`) drives that app: it reaches the
+/// files of that package. A suite of its own (at the root, or in a package
+/// that holds only the suite) drives whatever serves pages: it reaches a
+/// package with a page file ([`is_page_file`]). A CMS studio, a script
+/// package or a library with no page of its own is not something the
+/// suite loads, so a spec there proves nothing about the change.
+pub fn e2e_reach(visible: &[String], suite: &Suite, tree: &[String]) -> Reach {
+    let config = tree
+        .iter()
+        .find(|p| {
+            p.rsplit_once('/').map(|(d, _)| d).unwrap_or("") == suite.dir
+                && (p.contains("playwright.config.")
+                    || p.contains("cypress.config.")
+                    || p.ends_with("cypress.json"))
+        })
+        .cloned()
+        .unwrap_or_else(|| format!("{}/playwright.config.ts", suite.dir));
+    let suite_pkg = package_of(&config, tree);
+    let own_suite = suite_pkg.is_empty() || suite_pkg == suite.dir;
+    let at = if suite.dir.is_empty() {
+        "the repository's root".to_string()
+    } else {
+        format!("`{}/`", suite.dir)
+    };
+    let mut out = Reach::default();
+    for file in visible {
+        let pkg = package_of(file, tree);
+        let named = if pkg.is_empty() {
+            "the repository's root package".to_string()
+        } else {
+            format!("`{pkg}`")
+        };
+        if pkg == suite_pkg {
+            out.reached.push((
+                file.clone(),
+                format!("the suite in {at} belongs to {named}, the package `{file}` is in"),
+            ));
+            continue;
+        }
+        if !own_suite {
+            out.unreached.push((
+                file.clone(),
+                format!(
+                    "the suite in {at} drives `{suite_pkg}`, and `{file}` is in {named}, which it doesn't load"
+                ),
+            ));
+            continue;
+        }
+        let page = tree
+            .iter()
+            .filter(|p| is_page_file(p))
+            .find(|p| package_of(p, tree) == pkg);
+        match page {
+            Some(page) => out.reached.push((
+                file.clone(),
+                format!("{named} serves pages (`{page}`), which the suite in {at} loads"),
+            )),
+            None => out.unreached.push((
+                file.clone(),
+                format!(
+                    "{named} serves no page a browser loads (no page route or `index.html` in it), so the suite in {at} can't open what `{file}` changes"
+                ),
+            )),
+        }
+    }
+    out
+}
+
 // ── pages to capture ───────────────────────────────────────────────────────
 
 const GENERIC: &[&str] = &[
@@ -1742,6 +1899,67 @@ jobs:
             e2e_need(&s(&["apps/web/src/lib/validation-utils.ts"]), Some(&suite)),
             E2eNeed::NotNeeded
         );
+    }
+
+    /// A CMS studio's schema is "visible" by its path, but the suite drives
+    /// the web app: it can't open the studio, so no spec is required there.
+    #[test]
+    fn the_suite_reaches_only_the_packages_it_loads() {
+        let tree = s(&[
+            "package.json",
+            "e2e/playwright.config.ts",
+            "e2e/tests/home.spec.ts",
+            "apps/web/package.json",
+            "apps/web/src/app/events/page.tsx",
+            "apps/web/src/components/EventCard.tsx",
+            "apps/studio/package.json",
+            "apps/studio/schemas/faqBlock.ts",
+        ]);
+        let suite = e2e_suite(&tree).unwrap();
+        let r = e2e_reach(
+            &s(&[
+                "apps/studio/schemas/faqBlock.ts",
+                "apps/web/src/components/EventCard.tsx",
+            ]),
+            &suite,
+            &tree,
+        );
+        assert_eq!(r.reached.len(), 1, "{r:?}");
+        assert_eq!(r.reached[0].0, "apps/web/src/components/EventCard.tsx");
+        assert!(r.reached[0].1.contains("apps/web/src/app/events/page.tsx"));
+        assert_eq!(r.unreached[0].0, "apps/studio/schemas/faqBlock.ts");
+        assert!(r.unreached[0].1.contains("serves no page"));
+        let (need, unreached) = e2e_need_reached(
+            &s(&["apps/studio/schemas/faqBlock.ts"]),
+            Some(&suite),
+            &tree,
+        );
+        assert_eq!(need, E2eNeed::NotNeeded);
+        assert_eq!(unreached.len(), 1);
+        // A suite inside the web app drives that app only.
+        let owned = s(&[
+            "apps/web/package.json",
+            "apps/web/e2e/playwright.config.ts",
+            "apps/web/src/components/EventCard.tsx",
+            "apps/admin/package.json",
+            "apps/admin/src/app/page.tsx",
+        ]);
+        let suite = e2e_suite(&owned).unwrap();
+        let r = e2e_reach(
+            &s(&[
+                "apps/web/src/components/EventCard.tsx",
+                "apps/admin/src/app/page.tsx",
+            ]),
+            &suite,
+            &owned,
+        );
+        assert_eq!(r.reached.len(), 1);
+        assert_eq!(r.unreached[0].0, "apps/admin/src/app/page.tsx");
+        // One package: the suite reaches everything in it.
+        let single = s(&["e2e/playwright.config.ts", "src/components/Total.tsx"]);
+        let suite = e2e_suite(&single).unwrap();
+        let (need, _) = e2e_need_reached(&s(&["src/components/Total.tsx"]), Some(&suite), &single);
+        assert!(need.missing());
     }
 
     #[test]

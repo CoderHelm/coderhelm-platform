@@ -1,0 +1,37 @@
+{
+  "name": "a file the repository's generator writes, written by hand, holds the merge",
+  "about": "A change wrote by hand a file the repository's block generator produces, instead of changing the generator's input and running it; a person had to point it out. The changed file matches the generator's outputs while none of its inputs changed, so the next run overwrites it.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "blocks/faq.yaml",
+      "src/blocks/generated/faq.ts"
+    ],
+    "ticket": "Add a subtitle to the FAQ block.",
+    "generators": [
+      {
+        "name": "npm run gen:blocks",
+        "command": "npm run gen:blocks",
+        "inputs": [
+          "blocks/*.yaml"
+        ],
+        "outputs": [
+          "src/blocks/generated/*.ts"
+        ]
+      }
+    ],
+    "files": [
+      {
+        "path": "src/blocks/generated/faq.ts",
+        "status": "modified",
+        "patch": "@@ -0,0 +1,4 @@\n+export const faqBlock = {\n+  name: 'faqBlock',\n+  fields: ['question', 'answer', 'subtitle'],\n+}\n"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "A generated file written by hand"
+    ]
+  }
+}

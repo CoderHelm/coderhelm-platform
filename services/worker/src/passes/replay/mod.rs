@@ -24,6 +24,10 @@
 //!   `lessons::coder_lesson_text` (what the coder is told).
 //! - `decision_overturned`: the outcome log through
 //!   `decision_log::overturned_lines` into the stop judge's prompt.
+//! - `review_checks`: a pull request's diff, tree and ticket through the
+//!   review's checks (`review_rules::e2e_finding`,
+//!   `review_rules::diff_check_findings`, `review_acceptance`) and
+//!   `review_discipline::judge`, graded on which findings hold the merge.
 //!
 //! Where the stop judge is involved the case carries the model's recorded
 //! answers for `k` trials (pass^k: every trial must pass, k = 3), so CI is
@@ -741,6 +745,85 @@ fn run_decision_overturned(c: &Case, _: &Model) -> Result<(), String> {
     Ok(())
 }
 
+/// A pull request through the review's checks and its discipline rules,
+/// graded on what holds the merge: `expect.blocking` titles must hold it,
+/// `expect.notes` titles must be there and not hold it, `expect.absent`
+/// titles must not be there at all.
+fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
+    use crate::passes::{generators, review_acceptance, review_discipline, review_rules};
+    let i = &c.input;
+    let tree = strings(&i["tree"]);
+    let diff: Vec<(String, String, String)> = i["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            (
+                s(f, "path").into(),
+                s(f, "status").into(),
+                s(f, "patch").into(),
+            )
+        })
+        .collect();
+    let changed: Vec<String> = diff.iter().map(|(p, _, _)| p.clone()).collect();
+    let ticket = s(i, "ticket");
+    let mut findings = Vec::new();
+    findings.extend(review_rules::e2e_finding(&changed, &tree));
+    findings.extend(review_rules::diff_check_findings(&diff, &[], ticket, false));
+    let gens: Vec<generators::Generator> = i["generators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| generators::Generator {
+            kind: generators::GenKind::Documented,
+            name: s(g, "name").into(),
+            command: s(g, "command").into(),
+            inputs: strings(&g["inputs"]),
+            outputs: strings(&g["outputs"]),
+        })
+        .collect();
+    findings.extend(review_acceptance::hand_written_outputs(&gens, &diff));
+    let reads: Vec<review_acceptance::AcceptanceRead> =
+        serde_json::from_value(i["acceptance"].clone()).unwrap_or_default();
+    let criteria = crate::passes::stop_judge::acceptance(ticket);
+    findings.extend(review_acceptance::findings(&reads, &criteria, &diff));
+    review_discipline::judge(&mut findings, &review_discipline::Facts::default());
+    let shown = || {
+        findings
+            .iter()
+            .map(|f| format!("{} on `{}` (holds: {})", f.title, f.file, f.holds_merge()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let e = &c.expect;
+    for want in strings(&e["blocking"]) {
+        if !findings.iter().any(|f| f.title == want && f.holds_merge()) {
+            return Err(format!("`{want}` doesn't hold the merge: {}", shown()));
+        }
+    }
+    for want in strings(&e["notes"]) {
+        let of: Vec<_> = findings.iter().filter(|f| f.title == want).collect();
+        if of.is_empty() || of.iter().any(|f| f.holds_merge()) {
+            return Err(format!("`{want}` isn't a note: {}", shown()));
+        }
+    }
+    for bad in strings(&e["absent"]) {
+        if findings.iter().any(|f| f.title == bad) {
+            return Err(format!("`{bad}` was raised: {}", shown()));
+        }
+    }
+    if let Some(n) = e["holding"].as_u64() {
+        let holding = findings.iter().filter(|f| f.holds_merge()).count() as u64;
+        if holding != n {
+            return Err(format!(
+                "{holding} findings hold the merge, want {n}: {}",
+                shown()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_one(c: &Case, model: &Model) -> Result<(), String> {
     match c.case.as_str() {
         "learning_threads" => run_learning_threads(c, model),
@@ -754,6 +837,7 @@ fn run_one(c: &Case, model: &Model) -> Result<(), String> {
         "review_settled" => run_review_settled(c, model),
         "blocker_comment" => run_blocker_comment(c, model),
         "deploy_count" => run_deploy_count(c, model),
+        "review_checks" => run_review_checks(c, model),
         other => Err(format!("unknown case kind `{other}`")),
     }
 }
