@@ -1900,9 +1900,11 @@ async fn handle_pull_request(
     }
 
     // Reviewer agent triggers (opt-in, off by default per repo):
-    //  - human PRs: the review label added, or a new commit on a labeled PR.
-    //  - CoderHelm's own PRs: auto-reviewed on open/reopen/push with no label
-    //    needed (it can't self-approve, so review_pr posts a COMMENT review).
+    //  - people's PRs: the review label added, or a new commit on a labeled PR;
+    //    with the repo's trigger set to every pull request, any PR opened,
+    //    reopened, marked ready or pushed to (`pr_event_asks_review`).
+    //  - CoderHelm's own PRs: the label its PR maker adds at creation (it
+    //    can't self-approve, so review_pr posts a COMMENT review).
     // Native "Re-request review" button. GitHub fires `pull_request/review_requested`
     // with the reviewer being re-requested. Treat it like an explicit "@coderhelm
     // re-review": if CoderHelm is the requested reviewer and the repo is enabled,
@@ -3964,6 +3966,9 @@ pub(crate) struct ReviewConfig {
     pub(crate) enabled: bool,
     /// PR label that triggers a review.
     pub(crate) label: String,
+    /// Reviews by the label only, or every person's pull request
+    /// (`common::review_config::Trigger`).
+    pub(crate) trigger: common::review_config::Trigger,
     /// Hard kill switch — blocks ALL reviewer action regardless of `enabled`.
     pub(crate) killed: bool,
     /// Merge on its own once the gate's conditions hold (`await_merge`).
@@ -3975,6 +3980,7 @@ impl Default for ReviewConfig {
         Self {
             enabled: false,
             label: "ch-review".to_string(),
+            trigger: common::review_config::Trigger::Label,
             killed: false,
             auto_merge: false,
         }
@@ -4021,6 +4027,7 @@ pub(crate) async fn load_review_config(
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or(d.label),
+        trigger: common::review_config::Trigger::of(&item),
         killed: item
             .get("killed")
             .and_then(|v| v.as_bool().ok())
@@ -4410,11 +4417,10 @@ async fn handle_review_trigger(
         return Ok(StatusCode::OK);
     }
 
-    // Review is gated on the repo's trigger label for EVERY PR, including
-    // CoderHelm's own (bot-authored) PRs — nothing is reviewed until the label is
-    // present. `labeled`: the just-added label must BE the trigger label.
-    // `opened`/`reopened`/`ready_for_review`/`synchronize`: the PR must already
-    // carry the label (covers a PR opened with it, and re-review on a new commit).
+    // What asks for a review (`pr_event_asks_review`): the review label, or,
+    // when the repo reviews every pull request, any person's or bot's pull
+    // request opened, reopened, marked ready or pushed to. CoderHelm's own
+    // pull requests follow the label its PR maker adds, in either mode.
     // Draft PRs are NEVER reviewed here (see the draft gate below): CoderHelm opens
     // its own PRs as draft and self-labels them at once, and a human may label a
     // draft to queue it. Either way the review waits for the PR to actually be
@@ -4424,18 +4430,7 @@ async fn handle_review_trigger(
         .as_str()
         .unwrap_or("")
         .contains("coderhelm");
-    let carries_label = pr["labels"]
-        .as_array()
-        .map(|ls| {
-            ls.iter()
-                .any(|l| l["name"].as_str() == Some(cfg.label.as_str()))
-        })
-        .unwrap_or(false);
-    let triggered = match action {
-        "labeled" => payload["label"]["name"].as_str() == Some(cfg.label.as_str()),
-        "synchronize" | "opened" | "reopened" | "ready_for_review" => carries_label,
-        _ => false,
-    };
+    let triggered = pr_event_asks_review(&cfg, action, payload);
     if !triggered {
         if action == "synchronize" {
             info!(
@@ -4443,6 +4438,7 @@ async fn handle_review_trigger(
                 name,
                 pr_number,
                 label = %cfg.label,
+                trigger = cfg.trigger.as_str(),
                 "Reviewer skipped — new commit on a PR without the review label"
             );
         }
@@ -4516,6 +4512,26 @@ async fn handle_review_trigger(
         ..Default::default()
     };
     send_review_job(state, message, &head_sha, review_delay_secs(action)).await
+}
+
+/// Pure: whether this `pull_request` event asks for a review under the repo's
+/// trigger (`common::review_config::asks_review`). The same answer for a push
+/// and for an edited description (`description_review`).
+pub(crate) fn pr_event_asks_review(cfg: &ReviewConfig, action: &str, payload: &Value) -> bool {
+    let pr = &payload["pull_request"];
+    let carries_label = pr["labels"]
+        .as_array()
+        .map(|ls| {
+            ls.iter()
+                .any(|l| l["name"].as_str() == Some(cfg.label.as_str()))
+        })
+        .unwrap_or(false);
+    let label_added = payload["label"]["name"].as_str() == Some(cfg.label.as_str());
+    let own_pr = pr["user"]["login"]
+        .as_str()
+        .unwrap_or("")
+        .contains("coderhelm");
+    common::review_config::asks_review(cfg.trigger, action, label_added, carries_label, own_pr)
 }
 
 /// The ONE way a review job leaves the gateway: the job is sent and the commit
@@ -6260,6 +6276,107 @@ mod customer_guard_tests {
         let queue = &queue[..queue.find("\n}\n").unwrap()];
         for field in ["\"title\"", "\"body\""] {
             assert!(!queue.contains(field), "{field}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod every_pr_trigger_tests {
+    use super::{pr_event_asks_review, ReviewConfig};
+    use common::review_config::Trigger;
+    use serde_json::{json, Value};
+
+    fn cfg(trigger: Trigger) -> ReviewConfig {
+        ReviewConfig {
+            enabled: true,
+            trigger,
+            ..Default::default()
+        }
+    }
+
+    /// A `pull_request` delivery as GitHub sends it.
+    fn event(action: &str, author: &str, draft: bool, labels: &[&str]) -> Value {
+        json!({
+            "action": action,
+            "repository": {"name": "web", "owner": {"login": "acme"}},
+            "pull_request": {
+                "number": 7, "state": "open", "draft": draft,
+                "head": {"sha": "9fceb02d0ae598e95dc970b74767f19372d61af8", "ref": "feature/x"},
+                "user": {"login": author},
+                "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+            }
+        })
+    }
+
+    #[test]
+    fn every_pr_reviews_a_person_s_pull_request_opened_readied_or_pushed() {
+        let every = cfg(Trigger::EveryPr);
+        let by_label = cfg(Trigger::Label);
+        for action in ["opened", "reopened", "ready_for_review", "synchronize"] {
+            let e = event(action, "a-person", false, &[]);
+            assert!(pr_event_asks_review(&every, action, &e), "{action}");
+            // Unchanged by label: nothing without it.
+            assert!(!pr_event_asks_review(&by_label, action, &e), "{action}");
+            let labelled = event(action, "a-person", false, &["ch-review"]);
+            assert!(
+                pr_event_asks_review(&by_label, action, &labelled),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dependency_bot_s_pull_request_is_reviewed_like_a_person_s() {
+        let every = cfg(Trigger::EveryPr);
+        for bot in ["dependabot[bot]", "renovate[bot]"] {
+            let e = event("opened", bot, false, &[]);
+            assert!(pr_event_asks_review(&every, "opened", &e), "{bot}");
+        }
+    }
+
+    #[test]
+    fn coderhelm_s_own_pull_request_follows_its_label_only() {
+        let every = cfg(Trigger::EveryPr);
+        for action in ["opened", "ready_for_review", "synchronize"] {
+            // Its PR maker labels it: reviewed once, through the label.
+            let own = event(action, "coderhelm[bot]", false, &["ch-review"]);
+            assert!(pr_event_asks_review(&every, action, &own), "{action}");
+            // Without the label, every_pr adds no second review of its own.
+            let bare = event(action, "coderhelm[bot]", false, &[]);
+            assert!(!pr_event_asks_review(&every, action, &bare), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_draft_is_asked_for_but_held_until_ready() {
+        // The event asks; the draft gate after it holds the review until
+        // `ready_for_review`, exactly as the label flow does.
+        let every = cfg(Trigger::EveryPr);
+        let e = event("opened", "a-person", true, &[]);
+        assert!(pr_event_asks_review(&every, "opened", &e));
+        let file = include_str!("github_webhook.rs");
+        let start = file.find("async fn handle_review_trigger(").unwrap();
+        let src = &file[start..start + file[start..].find("\n}\n").unwrap()];
+        let asks = src.find("pr_event_asks_review(").unwrap();
+        let draft = src.find("pr[\"draft\"].as_bool()").unwrap();
+        let claim = src.find("claim_review_slot(").unwrap();
+        let budget = src.find("check_run_budget(").unwrap();
+        let send = src.find("send_review_job(").unwrap();
+        assert!(asks < draft && draft < claim && claim < budget && budget < send);
+    }
+
+    #[test]
+    fn the_label_stays_a_manual_ask_when_every_pr_is_on() {
+        let every = cfg(Trigger::EveryPr);
+        let mut e = event("labeled", "a-person", false, &["ch-review"]);
+        e["label"] = json!({"name": "ch-review"});
+        assert!(pr_event_asks_review(&every, "labeled", &e));
+        // Another label added is not an ask (the PR was reviewed on open).
+        e["label"] = json!({"name": "CI:E2E"});
+        assert!(!pr_event_asks_review(&every, "labeled", &e));
+        for action in ["edited", "closed", "converted_to_draft", "unlabeled"] {
+            let e = event(action, "a-person", false, &[]);
+            assert!(!pr_event_asks_review(&every, action, &e), "{action}");
         }
     }
 }

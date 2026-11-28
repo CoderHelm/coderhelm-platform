@@ -1,5 +1,6 @@
-//! Label-triggered PR code review. A PR gains the repo's review label (or a
-//! human replies to the bot) → gateway enqueues a `Review` job → this pass
+//! PR code review. A PR gains the repo's review label, or is opened, readied or
+//! pushed to in a repo that reviews every pull request (or a human replies to
+//! the bot), the gateway enqueues a `Review` job, and this pass
 //! fetches the diff, asks the model for a verdict + risk + findings against the
 //! repo's rules/instructions, posts a GitHub review (APPROVE / REQUEST_CHANGES,
 //! never a bare COMMENT; GitHub forbids either verdict on the bot's own PR, so
