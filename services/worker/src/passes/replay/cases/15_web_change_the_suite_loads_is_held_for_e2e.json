@@ -1,0 +1,33 @@
+{
+  "name": "a web component the end-to-end suite loads still needs its spec",
+  "about": "The mirror of the CMS studio case: a change to a component of the web app, whose package serves the pages the suite opens, with no spec in the suite. The finding blocks by rule and names what shows the suite reaches it.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/web/package.json",
+      "apps/web/src/app/page.tsx",
+      "apps/web/src/app/events/page.tsx",
+      "apps/web/src/components/EventTabs.tsx",
+      "apps/studio/package.json",
+      "apps/studio/sanity.config.ts",
+      "apps/studio/schemas/faqBlock.ts"
+    ],
+    "ticket": "Open the tab the link names on the events page.",
+    "files": [
+      {
+        "path": "apps/web/src/components/EventTabs.tsx",
+        "status": "modified",
+        "patch": "@@ -12,6 +12,12 @@ export function EventTabs({tabs}: Props) {\n   const [active, setActive] = useState(tabs[0]?.slug)\n+  useEffect(() => {\n+    const slug = new URLSearchParams(window.location.search).get('tab')\n+    if (slug && tabs.some((t) => t.slug === slug)) {\n+      setActive(slug)\n+    }\n+  }, [tabs])\n   return (\n"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 1
+  }
+}

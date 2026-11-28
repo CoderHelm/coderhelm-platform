@@ -1550,7 +1550,9 @@ async fn e2e_missing(w: &super::proof::Work<'_>, paths: &[String]) -> String {
         }
     };
     let suite = common::preview::e2e_suite(&tree);
-    common::preview::e2e_need(paths, suite.as_ref())
+    // Only what the suite can load needs a spec (`e2e_reach`).
+    common::preview::e2e_need_reached(paths, suite.as_ref(), &tree)
+        .0
         .instruction()
         .unwrap_or_default()
 }

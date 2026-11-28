@@ -301,6 +301,24 @@ async fn probe_gaps(
     out
 }
 
+/// The changed files of a compare, as (path, status, patch), at most 80.
+fn diff_files(compare: &serde_json::Value) -> Vec<(String, String, String)> {
+    compare["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(80)
+        .map(|f| {
+            (
+                f["filename"].as_str().unwrap_or("").to_string(),
+                f["status"].as_str().unwrap_or("").to_string(),
+                f["patch"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .filter(|(p, _, _)| !p.is_empty())
+        .collect()
+}
+
 /// The review's findings for a change wider than its ticket
 /// (`minimal_change`) and for test assertions changed to match another
 /// company's page against an acceptance criterion. `ticket` is the
@@ -314,20 +332,7 @@ async fn smallest_change_gaps(
     tree: &[String],
     ticket: &str,
 ) -> Vec<super::review_agent::Finding> {
-    let files: Vec<(String, String, String)> = compare["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(80)
-        .map(|f| {
-            (
-                f["filename"].as_str().unwrap_or("").to_string(),
-                f["status"].as_str().unwrap_or("").to_string(),
-                f["patch"].as_str().unwrap_or("").to_string(),
-            )
-        })
-        .filter(|(p, _, _)| !p.is_empty())
-        .collect();
+    let files = diff_files(compare);
     let mut base = Vec::new();
     if let Some(sha) = compare["merge_base_commit"]["sha"].as_str() {
         for (p, _, _) in files
@@ -341,19 +346,37 @@ async fn smallest_change_gaps(
         }
     }
     let has_probe = tree.iter().any(|p| common::e2e::probe::is_record(p));
-    let mut out = super::review_rules::wider_findings(&super::minimal_change::check(
-        &files, &base, ticket, has_probe,
-    ));
-    // App code that fails a build, deploy or page when CMS content is
-    // missing (`common::content_gap::content_throws`).
-    out.extend(super::review_rules::content_throw_findings(&files));
-    // Each one names the line it is about, or it can't block
-    // (`review_discipline::unactionable`).
-    for f in out.iter_mut() {
-        if let Some((_, _, patch)) = files.iter().find(|(p, _, _)| *p == f.file) {
-            f.line = super::review_rules::anchor_line(patch, &f.body);
+    // Wider than the ticket, and app code that fails a build, deploy or
+    // page when CMS content is missing; a test of the changed behaviour is
+    // never held for its size alone.
+    let mut out = super::review_rules::diff_check_findings(&files, &base, ticket, has_probe);
+    // A file the repository's generator writes, edited by hand.
+    // Detection reads the generator configs of the root and of the changed
+    // files' packages only, from the tree this review already has.
+    let packages: Vec<String> = files
+        .iter()
+        .map(|(p, _, _)| common::preview::package_of(p, tree))
+        .collect();
+    let mut repo_files = super::generators::RepoFiles {
+        tree: tree.to_vec(),
+        files: Default::default(),
+    };
+    for p in super::generators::candidate_files(tree)
+        .into_iter()
+        .filter(|c| {
+            let dir = c.rsplit_once('/').map_or("", |(d, _)| d);
+            dir.is_empty() || packages.iter().any(|k| k == dir)
+        })
+        .take(12)
+    {
+        if let Ok(text) = github.read_file(owner, repo, &p, head_sha).await {
+            repo_files.files.insert(p, text);
         }
     }
+    let gens = super::generators::detect(&repo_files);
+    out.extend(super::review_acceptance::hand_written_outputs(
+        &gens, &files,
+    ));
     let criteria = super::stop_judge::acceptance(ticket);
     if !criteria.is_empty() {
         let own = super::web_check::team_domains(state, team_id).await;
@@ -3178,8 +3201,12 @@ async fn run_once(
         }
         None => String::new(),
     };
+    // The ticket's acceptance lines, which the reviewer reads one by one
+    // against the diff (`review_acceptance`).
+    let ticket_criteria = super::stop_judge::acceptance(&format!("{ticket_context}\n{pr_body}"));
+    let acceptance_context = super::review_acceptance::section(&ticket_criteria);
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{round_context}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
@@ -3449,6 +3476,7 @@ async fn run_once(
             return Err(reason.into());
         }
     };
+    let acceptance_reads = std::mem::take(&mut output.acceptance);
     let fixed_threads: Vec<&crate::clients::github::BotReviewThread> =
         settled_prior_threads(&prior_threads, &output.prior);
     // Comments the code now fixes (or the author accepted) earned reward;
@@ -3665,7 +3693,8 @@ async fn run_once(
         if let Some(f) = super::review_rules::e2e_finding(&changed_list, &tree) {
             info!(
                 pr = msg.pr_number,
-                "A visible change with no end-to-end spec: must fix"
+                blocks = f.required.is_some(),
+                "A visible change with no end-to-end spec"
             );
             findings.retain(|x| x.title != f.title);
             findings.push(f);
@@ -3700,8 +3729,19 @@ async fn run_once(
         )
         .await
         {
-            info!(pr = msg.pr_number, file = %f.file, title = %f.title, "Wider than the ticket: must fix");
+            info!(pr = msg.pr_number, file = %f.file, title = %f.title, blocks = f.note_only.is_none(), "Wider than the ticket");
             findings.retain(|x| x.title != f.title || x.file != f.file);
+            findings.push(f);
+        }
+        // Each acceptance line the reviewer calls unmet: a block by rule
+        // with the diff line that shows it, a note without.
+        let acceptance = super::review_acceptance::findings(
+            &acceptance_reads,
+            &ticket_criteria,
+            &diff_files(&compare),
+        );
+        for f in acceptance {
+            info!(pr = msg.pr_number, file = %f.file, blocks = f.required.is_some(), "An acceptance line the change doesn't deliver");
             findings.push(f);
         }
     }
