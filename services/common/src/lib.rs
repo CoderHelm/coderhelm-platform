@@ -220,6 +220,7 @@ pub mod content_gap;
 pub mod description_lint;
 /// A test fixture uses the ids the run looked up, not made-up ones.
 pub mod fixture_ids;
+pub mod red_reach;
 // A diff holds the lines the change needs: formatting-only hunks are told
 // apart and put back.
 pub mod diff_shape;

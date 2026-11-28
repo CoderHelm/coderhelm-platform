@@ -46,10 +46,11 @@
 pub const CI_END: &str = "awaits_content";
 
 /// Whether a run's `ci_end` lets the run end completed with its checks red:
-/// the failure isn't the change's (`ci_unrelated::not_ours`), or it waits
-/// on a named content step before merge.
+/// the failure isn't the change's (`ci_unrelated::not_ours`), it waits on a
+/// named content step before merge, or on a change outside the repository
+/// or a permission named before merge (`red_reach::ends_done`).
 pub fn allows_done(ci_end: &str) -> bool {
-    crate::ci_unrelated::not_ours(ci_end) || ci_end == CI_END
+    crate::ci_unrelated::not_ours(ci_end) || ci_end == CI_END || crate::red_reach::ends_done(ci_end)
 }
 
 /// What a failure says is missing.
