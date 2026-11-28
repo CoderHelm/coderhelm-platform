@@ -83,6 +83,14 @@ impl Intent {
         self == Intent::SmallTalk
     }
 
+    /// A kind of question whose answer can be in the team's code or in how
+    /// its product is built and behaves: a fact, a how-to or a verdict. The
+    /// other kinds are answered from somewhere else (Coderhelm's setup, the
+    /// person's list, a piece of work, the thread, nothing at all).
+    pub fn may_read_code(self) -> bool {
+        matches!(self, Intent::Lookup | Intent::HowTo | Intent::Judgement)
+    }
+
     /// How the answer is sized and laid out.
     pub fn shape(self) -> &'static str {
         match self {
@@ -101,12 +109,14 @@ impl Intent {
 
 /// What the question names, from the gateway's reading of it
 /// (`chat_hints`): it asks what is waiting on the person, where something
-/// stands, or names a piece of work (a ticket, a pull request, a title).
+/// stands, names a piece of work (a ticket, a pull request, a title), or
+/// asks about the team's findings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Signals {
     pub needs_me: bool,
     pub status: bool,
     pub names_work: bool,
+    pub findings: bool,
 }
 
 /// How a question was read.
@@ -119,10 +129,12 @@ pub struct Reading {
     pub newcomer: bool,
     /// The sentences of Chat's last answer the person questions.
     pub disputed: Vec<String>,
-    /// It asks how the app fits together: how something works, what
-    /// happens when, what calls what, what is behind a screen, which
-    /// service, where a request goes. The app map answers it first.
-    pub about_app: bool,
+    /// The answer may be in the team's code: a fact, a how-to or a verdict
+    /// that names no piece of the team's work. What a repository is, how
+    /// something works, where something lives, what a change touches: the
+    /// app map answers these first, whatever words they are asked in. Read
+    /// from the kind of question and what it names, never from its phrasing.
+    pub about_code: bool,
 }
 
 fn has(text: &str, words: &[&str]) -> bool {
@@ -321,57 +333,6 @@ const CORRECTION: &[&str] = &[
     "why did you say",
     "why do you say",
 ];
-
-/// How the app fits together: the app map's questions.
-const ABOUT_APP: &[&str] = &[
-    "what happens when",
-    "what happens if",
-    "what happens after",
-    "what calls",
-    "who calls",
-    "what uses",
-    "what's behind",
-    "what is behind",
-    "behind the",
-    "which service",
-    "what service",
-    "which part",
-    "fit together",
-    "fits together",
-    "talks to",
-    "connected to",
-    "connects to",
-    "flow of",
-    "end to end",
-];
-
-/// Words that end "how does X work": how something works, gets somewhere
-/// or is handled.
-const WORKS: &[&str] = &[
-    "work", "works", "get", "gets", "go", "goes", "flow", "flows", "handled", "wired",
-];
-
-/// "How does X work", "how do refunds get to Stripe", "where does the
-/// booking request go": "how" or "where", then does, do, is or are, then a
-/// working word within a few words.
-fn how_it_works(q: &str) -> bool {
-    let words: Vec<&str> = q
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .collect();
-    words.windows(2).enumerate().any(|(i, w)| {
-        matches!(w[0], "how" | "where")
-            && matches!(w[1], "does" | "do" | "is" | "are")
-            && !matches!(words.get(i + 2).copied(), Some("i" | "we" | "you" | "one"))
-            && words.iter().skip(i + 3).take(8).any(|x| WORKS.contains(x))
-    })
-}
-
-/// The question asks how the app fits together.
-pub fn about_app(question: &str) -> bool {
-    let q = plain(question);
-    has(&q, ABOUT_APP) || how_it_works(&q)
-}
 
 /// Words of a greeting, a thanks or an acknowledgement.
 const SMALL: &[&str] = &[
@@ -583,7 +544,7 @@ pub fn read(question: &str, last_answer: Option<&str>, s: Signals) -> Reading {
         } else {
             Vec::new()
         },
-        about_app: matches!(intent, Intent::Lookup | Intent::HowTo) && about_app(question),
+        about_code: intent.may_read_code() && !s.names_work && !s.findings && !s.status,
     }
 }
 
@@ -753,32 +714,60 @@ mod tests {
         assert!(!Intent::Orientation.uncited_ok() && !Intent::Correction.uncited_ok());
     }
 
+    /// Whether the answer may be in the code is read from the kind of
+    /// question and what it names, so every phrasing of "how is it built"
+    /// reads the same way, and the work, the person's list and small talk
+    /// never do.
     #[test]
-    fn how_the_app_fits_together_reads_as_a_map_question() {
+    fn a_question_about_the_code_reads_so_however_it_is_worded() {
         for q in [
+            "How is acme-web put together?",
+            "walk me through the checkout service",
+            "what's the architecture of billing",
+            "where does signup live",
             "What happens when someone books a slot?",
             "how does booking a slot work",
-            "How do refunds get to Stripe?",
-            "what calls the bookings endpoint",
-            "What's behind the /slots/:id screen?",
             "which service charges the card",
-            "where does the booking request go",
-            "how is the harbor website connected to the booking service",
+            "what would changing the orders table touch?",
+            "is it safe to change the invoice endpoint?",
+            "tell me about acme-api",
         ] {
             let r = read(q, None, Signals::default());
-            assert!(r.about_app, "{q}");
-            assert!(matches!(r.intent, Intent::Lookup | Intent::HowTo), "{q}");
+            assert!(r.about_code, "{q}");
+            assert!(r.intent.may_read_code(), "{q}");
         }
-        for q in [
-            "what can you do?",
-            "how do I add a knowledge base",
-            "where are we on the portal?",
-            "thanks!",
-            "what caused the enospc error?",
-            "should we roll back the last deploy?",
+        let work = Signals {
+            names_work: true,
+            ..Default::default()
+        };
+        let status = Signals {
+            status: true,
+            ..Default::default()
+        };
+        let needs = Signals {
+            needs_me: true,
+            ..Default::default()
+        };
+        let findings = Signals {
+            findings: true,
+            ..Default::default()
+        };
+        for (q, s) in [
+            ("what can you do?", Signals::default()),
+            ("thanks!", Signals::default()),
+            ("ok cool", Signals::default()),
+            ("can you see our production logs?", Signals::default()),
+            ("where are we on the portal?", status),
+            ("what's the status of ABC-12?", status),
+            ("who is assigned to ABC-12?", work),
+            ("What needs my answer?", needs),
+            ("which infra findings are open?", findings),
         ] {
-            assert!(!read(q, None, Signals::default()).about_app, "{q}");
+            assert!(!read(q, None, s).about_code, "{q}");
         }
+        // A correction checks the disputed point wherever it is.
+        let last = "Checkout lives in acme-web [S1].";
+        assert!(!read("that's wrong", Some(last), Signals::default()).about_code);
     }
 
     #[test]

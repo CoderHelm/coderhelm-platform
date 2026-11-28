@@ -651,12 +651,24 @@ mod tests {
     #[test]
     fn every_case_reads_as_the_kind_of_question_it_is() {
         let all = cases();
-        // The map questions read as questions about how the app fits together.
+        // The map questions read as questions whose answer may be in the code.
         let map: Vec<&ReplayCase> = all.iter().filter(|c| c.name.starts_with("map: ")).collect();
         assert!(map.len() >= 3, "{}", map.len());
         for c in &map {
             let u = super::super::chat_understand::read(&c.question, &history_of(c));
-            assert!(u.about_app(), "{}", c.name);
+            assert!(u.about_code(), "{}", c.name);
+        }
+        // However a question about the code is worded, it reads so; the
+        // kinds answered from somewhere else never do.
+        assert!(map.len() >= 9, "{}", map.len());
+        for c in &all {
+            let u = super::super::chat_understand::read(&c.question, &history_of(c));
+            if matches!(
+                c.intent.as_str(),
+                "status" | "needs_me" | "small_talk" | "orientation" | "capability" | "correction"
+            ) {
+                assert!(!u.about_code(), "{}", c.name);
+            }
         }
         assert!(all.len() >= 40, "{}", all.len());
         assert!(all.iter().filter(|c| c.origin == "real").count() >= 8);
@@ -1054,6 +1066,100 @@ mod tests {
         assert_eq!(out.calls, ["github__search_code"]);
         assert!(out.fin.text.starts_with("There's no app map yet"));
         assert!(mini.is_none());
+    }
+
+    /// "How is harbor-web put together?" with the map built: the map is
+    /// offered first and the note says to start there; an answer read from
+    /// the code alone goes back to the map before it may be given.
+    #[tokio::test]
+    async fn offline_how_a_repository_is_put_together_starts_from_the_map() {
+        let c = case("map: how a repository is put together");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            Box::new(|b| {
+                assert_eq!(b["tools"][0]["name"], "map_overview", "{}", b["tools"]);
+                let first = b["messages"].to_string();
+                assert!(first.contains("start from the app map"), "{first}");
+                calls(
+                    "c",
+                    "github__repo_overview",
+                    json!({"repo": "northwind/harbor-web"}),
+                )
+            }),
+            Box::new(|_| say("harbor-web is the patron-facing site [S1].")),
+            Box::new(|b| {
+                let sent = b["messages"].to_string();
+                assert!(sent.contains("the app map"), "{sent}");
+                assert!(sent.contains("you didn't look there"), "{sent}");
+                calls("m", "map_overview", json!({}))
+            }),
+            Box::new(|b| {
+                // The map's answer is a citable source of its own.
+                let r = super::super::chat_agent::testing::last_result(b);
+                let id = r
+                    .strip_prefix('[')
+                    .and_then(|x| x.split_once(']'))
+                    .map(|(id, _)| id.to_string())
+                    .unwrap_or_default();
+                assert!(id.starts_with('S'), "{r}");
+                say(&format!("harbor-web is the Harbor website: its slot pages send bookings to the booking service, which charges the card through Stripe [{id}]."))
+            }),
+        ];
+        let model = Scripted::new(steps, vec![]);
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+        assert_eq!(out.calls, ["github__repo_overview", "map_overview"]);
+        assert!(out.rechecked && out.fin.grounded);
+        assert!(out
+            .fin
+            .citations
+            .iter()
+            .any(|x| x.kind == common::app_map::SOURCE_KIND));
+    }
+
+    /// Every way of asking about the code is prepared the same way: the map
+    /// first, the note, and the map owed once the code is read. A ticket's
+    /// status and small talk are prepared as before.
+    #[test]
+    fn every_way_of_asking_about_the_code_is_prepared_map_first() {
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        for c in cases().iter().filter(|c| c.name.starts_with("map: ")) {
+            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
+            let (notes, must_look, _) = prepare(&c.question, &history_of(c), &mut tb, &repos);
+            assert!(
+                common::app_map::is_tool(tb.defs[0]["name"].as_str().unwrap_or("")),
+                "{}: {}",
+                c.name,
+                tb.defs[0]["name"]
+            );
+            assert!(
+                notes.contains(super::super::chat_understand::MAP_FIRST),
+                "{}",
+                c.name
+            );
+            let m = must_look.unwrap_or_else(|| panic!("{}", c.name));
+            assert!(
+                m.tools.iter().all(|t| common::app_map::is_tool(t))
+                    && m.if_called.contains(&"github__read_file".to_string()),
+                "{}: {m:?}",
+                c.name
+            );
+        }
+        for name in ["status: is a ticket merged", "small talk: thanks"] {
+            let c = case(name);
+            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
+            let (notes, must_look, _) = prepare(&c.question, &history_of(&c), &mut tb, &repos);
+            assert!(
+                !common::app_map::is_tool(tb.defs[0]["name"].as_str().unwrap_or("")),
+                "{name}"
+            );
+            assert!(!notes.contains("app map"), "{name}: {notes}");
+            assert!(
+                must_look.is_none_or(|m| !m.tools.iter().any(|t| common::app_map::is_tool(t))),
+                "{name}"
+            );
+        }
     }
 
     #[test]
