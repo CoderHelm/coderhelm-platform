@@ -112,6 +112,27 @@ pub fn put(key: &str, kept: Kept) {
     }
 }
 
+/// Drops every read kept for an installation: what a new worker process
+/// starts with, for tests that stand in for one.
+#[cfg(test)]
+pub fn forget_installation(installation_id: u64) {
+    let prefix = format!("{installation_id} ");
+    if let Ok(mut s) = STORE.lock() {
+        let gone: Vec<String> = s
+            .reads
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(old) = s.reads.remove(&k) {
+                s.bytes -= old.body.len();
+            }
+            s.order.retain(|o| *o != k);
+        }
+    }
+}
+
 fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

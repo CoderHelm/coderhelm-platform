@@ -6,6 +6,12 @@ name: CI
 # can each pass and still break main together; the push run says whether
 # main itself builds and passes, and the hosted deploy and the self-host
 # releases ship a commit only when it did (.github/scripts/main_ci.py).
+#
+# workflow_dispatch: the dashboard pin pull request (dashboard-pin.yml),
+# when the workflow's own token pushed it. GitHub starts no pull_request run
+# for that token's pushes, so the pin workflow starts this on its branch;
+# the checks land on the branch's head, where the pull request reads them.
+# Such a run is no push run on main, so the deploy never counts it.
 on:
   pull_request:
     branches: [main]
@@ -13,6 +19,7 @@ on:
     branches: [main]
   merge_group:
     types: [checks_requested]
+  workflow_dispatch:
 
 # A new push to a pull request cancels the run on its old head. On main and
 # in the merge queue every commit keeps its own run to the end: the deploy
