@@ -239,7 +239,7 @@ impl Kind {
         }
     }
 
-    /// Does the provider tell Coderhelm about changes as they happen?
+    /// Does the provider tell CoderHelm about changes as they happen?
     pub fn has_webhooks(self) -> bool {
         matches!(self, Kind::Sanity | Kind::Notion | Kind::Github)
     }

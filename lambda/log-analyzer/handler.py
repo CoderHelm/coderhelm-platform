@@ -1,5 +1,5 @@
 """
-Coderhelm Log Analyzer Lambda
+CoderHelm Log Analyzer Lambda
 
 Triggered by EventBridge every 6 hours (a full analysis), and every few
 minutes in watch mode (`{"mode": "watch"}`, see `watch`): one cheap count of

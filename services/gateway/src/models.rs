@@ -256,7 +256,7 @@ pub struct Claims {
     pub aud: String,
     pub exp: u64,
     pub iat: u64,
-    /// Set only on a support-view session: a Coderhelm platform admin reading
+    /// Set only on a support-view session: a CoderHelm platform admin reading
     /// one team's workspace, read-only, under that team's grant. Never set on
     /// a normal session token (the auth middleware drops it there).
     #[serde(default, skip_serializing_if = "Option::is_none")]

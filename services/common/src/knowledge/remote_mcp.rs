@@ -44,7 +44,7 @@ pub const FETCH_DEPTH: usize = 5;
 /// The longest passage kept from one result.
 const MAX_TEXT: usize = 6_000;
 /// The query the connection check sends.
-const PROBE: &str = "Coderhelm connection check";
+const PROBE: &str = "CoderHelm connection check";
 
 /// Why a search tool couldn't be searched, and what to do.
 pub type Refusal = super::remote::Refusal;
@@ -477,7 +477,7 @@ impl Servers for RuntimeServers {
                 tracing::warn!(error = %e, "Connected apps server unreadable");
                 refusal(
                     "reach",
-                    "Coderhelm couldn't read the team's Connected apps.",
+                    "CoderHelm couldn't read the team's Connected apps.",
                     "Try again in a minute.",
                 )
             })?
@@ -558,7 +558,7 @@ fn conn_refusal(name: &str, e: ConnectorError) -> Refusal {
         ConnectorError::Temporary(m) => refusal(
             "reach",
             format!(
-                "Coderhelm couldn't reach {name} ({}).",
+                "CoderHelm couldn't reach {name} ({}).",
                 crate::truncate_str(&m, 200)
             ),
             "Try again. If it keeps failing, check the server on Settings, Connected apps.",
@@ -696,7 +696,7 @@ pub async fn check(
         return Err(refusal(
             "invalid",
             format!(
-                "{} says {} changes things, so Coderhelm won't call it to search.",
+                "{} says {} changes things, so CoderHelm won't call it to search.",
                 o.name, search.name
             ),
             "Pick a read-only tool that searches.",

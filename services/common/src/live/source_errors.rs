@@ -170,7 +170,7 @@ pub fn words(ty: SourceType, failure: Failure, host: &str) -> (&'static str, Str
             format!("{host} is inside a private network (it resolves to a private address), so it can't be reached over the internet."),
             match ty {
                 SourceType::OpenSearch | SourceType::Rest | SourceType::GraphQl => format!(
-                    "On a self-hosted install, reach it through a private network: add one on this source's card and Coderhelm runs a small read-only lookup function in that VPC. On Coderhelm's hosted service, a private {} can't be reached; give it a read-only https address on the internet instead.",
+                    "On a self-hosted install, reach it through a private network: add one on this source's card and CoderHelm runs a small read-only lookup function in that VPC. On CoderHelm's hosted service, a private {} can't be reached; give it a read-only https address on the internet instead.",
                     if ty == SourceType::OpenSearch { "cluster" } else { "API" }
                 ),
                 _ => "This source reads through AWS's APIs, not an address; run its setup script again.".to_string(),
@@ -180,16 +180,16 @@ pub fn words(ty: SourceType, failure: Failure, host: &str) -> (&'static str, Str
             "reach",
             format!("{host} refused the connection."),
             match ty {
-                SourceType::OpenSearch => "Check the address and port (AWS domains answer on 443; your own cluster often on 9200), and that the cluster accepts connections from Coderhelm.".to_string(),
-                _ => format!("Check the address and that {noun} accepts connections from Coderhelm. {example}"),
+                SourceType::OpenSearch => "Check the address and port (AWS domains answer on 443; your own cluster often on 9200), and that the cluster accepts connections from CoderHelm.".to_string(),
+                _ => format!("Check the address and that {noun} accepts connections from CoderHelm. {example}"),
             },
         ),
         Failure::Timeout => (
             "reach",
             format!("{host} didn't answer in time."),
             match ty {
-                SourceType::OpenSearch => "If the domain is inside a VPC, it can't be reached over the internet: add a private network on this source's card. Otherwise its access policy or a firewall drops Coderhelm's requests.".to_string(),
-                _ => format!("Check that {noun} is up and that a firewall doesn't drop Coderhelm's requests."),
+                SourceType::OpenSearch => "If the domain is inside a VPC, it can't be reached over the internet: add a private network on this source's card. Otherwise its access policy or a firewall drops CoderHelm's requests.".to_string(),
+                _ => format!("Check that {noun} is up and that a firewall doesn't drop CoderHelm's requests."),
             },
         ),
         Failure::Tls => (

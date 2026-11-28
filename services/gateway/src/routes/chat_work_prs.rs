@@ -339,7 +339,7 @@ impl Client<'_> {
     }
 }
 
-/// The pull requests (and Coderhelm branches) that match, newest activity
+/// The pull requests (and CoderHelm branches) that match, newest activity
 /// first. `repos`: the team's enabled repositories; nothing else is read.
 ///
 /// `known`: pull requests the team's matching runs opened (`owner/name`,
@@ -451,7 +451,7 @@ pub async fn find(
             .flatten();
         out.push(record(repo, &pr, checks.as_ref(), reviews.as_ref()));
     }
-    // Coderhelm's branches for the ticket that have no pull request yet.
+    // CoderHelm's branches for the ticket that have no pull request yet.
     if let Some(t) = &ask.ticket {
         let prefix = format!("coderhelm/{}", t.to_lowercase());
         for r in scope.iter().take(MAX_REPO_PROBES) {

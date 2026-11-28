@@ -1,9 +1,9 @@
 //! Chat's "what needs me": everything waiting on the person asking, from
-//! every place Coderhelm reads, in one call ([`super::chat_work::NEEDS_ME`]).
+//! every place CoderHelm reads, in one call ([`super::chat_work::NEEDS_ME`]).
 //!
-//! - Coderhelm's runs: questions a run stopped on (with the options it
+//! - CoderHelm's runs: questions a run stopped on (with the options it
 //!   found), runs waiting on a change outside their repository, and
-//!   Coderhelm's open pull requests on the person's tickets or runs.
+//!   CoderHelm's open pull requests on the person's tickets or runs.
 //! - Approvals: tool calls held for an admin's yes (admins only, as the
 //!   page that decides them).
 //! - Jira, through the team's Jira app: open tickets assigned to them, and
@@ -14,7 +14,7 @@
 //!   mention them they haven't answered.
 //!
 //! The person is who signed in: their email, their GitHub login, and the
-//! Jira account Coderhelm has seen with their email. Every read is of the
+//! Jira account CoderHelm has seen with their email. Every read is of the
 //! asker's team only. The sources are read side by side, each within
 //! [`SOURCE_BUDGET`]; one that fails, times out or isn't connected is named
 //! in the result, never skipped quietly. Items are grouped by urgency and
@@ -103,7 +103,7 @@ pub struct Need {
     pub what: String,
     /// Exactly what the person does.
     pub action: String,
-    /// Where they do it: the page outside Coderhelm, or the dashboard page.
+    /// Where they do it: the page outside CoderHelm, or the dashboard page.
     pub link: String,
     /// Since when it waits.
     pub since: String,
@@ -141,14 +141,14 @@ pub struct Me {
     pub is_admin: bool,
 }
 
-/// What Coderhelm keeps itself, read for one team only.
+/// What CoderHelm keeps itself, read for one team only.
 #[async_trait::async_trait]
 pub trait Store: Send + Sync {
     /// The team's latest runs (newest first, bounded).
     async fn runs(&self, team: &str) -> Result<Vec<Item>, String>;
     /// The team's tool calls held for a person's yes, pending only.
     async fn approvals(&self, team: &str) -> Result<Vec<Value>, String>;
-    /// The Jira account ids Coderhelm has seen with this email.
+    /// The Jira account ids CoderHelm has seen with this email.
     async fn jira_accounts(&self, team: &str, email: &str) -> Vec<String>;
 }
 
@@ -220,7 +220,7 @@ fn since_words(s: &str) -> String {
     parse_time(s).map_or(String::new(), |t| t.format("%b %-d").to_string())
 }
 
-// ── Coderhelm's runs ────────────────────────────────────────────────────────
+// ── CoderHelm's runs ────────────────────────────────────────────────────────
 
 fn st<'a>(item: &'a Item, k: &str) -> &'a str {
     item.get(k)
@@ -374,7 +374,7 @@ pub fn waiting_run_need(item: &Item, updated: &str) -> Wait {
     }
 }
 
-/// What the team's runs need: answers, outside changes, and Coderhelm's
+/// What the team's runs need: answers, outside changes, and CoderHelm's
 /// open pull requests on the person's own work. Returns the needs and how
 /// many old waiting runs were left out.
 pub fn from_runs(items: &[Item], me: &Me, my_tickets: &[String], now: Time) -> (Vec<Need>, usize) {
@@ -490,7 +490,7 @@ pub fn from_runs(items: &[Item], me: &Me, my_tickets: &[String], now: Time) -> (
                         rank: 30 + age.min(30),
                         kind: "pull_request",
                         what: format!("{}#{} for {}", p.repo, p.pr_number, run_what(i)),
-                        action: "Review and merge Coderhelm's pull request".into(),
+                        action: "Review and merge CoderHelm's pull request".into(),
                         link: p.url.clone(),
                         since: updated.clone(),
                         detail: String::new(),
@@ -1050,12 +1050,12 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
     let mut sources: Vec<SourceNote> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let can_runs = may(src.readable, "runs");
-    // First what Coderhelm keeps: the runs, the held calls, the person's
+    // First what CoderHelm keeps: the runs, the held calls, the person's
     // Jira account.
     let (runs, asks, known) = tokio::join!(
         async {
             if can_runs {
-                Some(timed(src.budget, "Coderhelm's runs", src.store.runs(src.team)).await)
+                Some(timed(src.budget, "CoderHelm's runs", src.store.runs(src.team)).await)
             } else {
                 None
             }
@@ -1122,7 +1122,7 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
                 Vec::new(),
                 0,
                 Read::Off(format!(
-                    "Coderhelm hasn't seen a Jira account with your email ({}) yet",
+                    "CoderHelm hasn't seen a Jira account with your email ({}) yet",
                     me.email
                 )),
             );
@@ -1146,7 +1146,7 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
         let Some(gh) = &src.github else {
             return (
                 Vec::new(),
-                Read::Off("Coderhelm can't reach GitHub for this team right now".into()),
+                Read::Off("CoderHelm can't reach GitHub for this team right now".into()),
             );
         };
         let Some(login) = me.github.clone().filter(|l| {
@@ -1156,7 +1156,7 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
         }) else {
             return (
                 Vec::new(),
-                Read::Off("your Coderhelm sign-in isn't linked to a GitHub account".into()),
+                Read::Off("your CoderHelm sign-in isn't linked to a GitHub account".into()),
             );
         };
         if src.repos.is_empty() {
@@ -1182,7 +1182,7 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
     let mut needs: Vec<Need> = Vec::new();
     match (&runs, can_runs) {
         (_, false) => sources.push(SourceNote {
-            name: "Coderhelm's runs",
+            name: "CoderHelm's runs",
             read: Read::Off("your role can't see runs".into()),
         }),
         (Ok(items), true) => {
@@ -1193,13 +1193,13 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
                 ));
             }
             sources.push(SourceNote {
-                name: "Coderhelm's runs",
+                name: "CoderHelm's runs",
                 read: Read::Ok(n.len()),
             });
             needs.extend(n);
         }
         (Err(e), true) => sources.push(SourceNote {
-            name: "Coderhelm's runs",
+            name: "CoderHelm's runs",
             read: Read::Failed(e.clone()),
         }),
     }
@@ -1282,7 +1282,7 @@ pub fn count_line(needs: &[Need]) -> String {
     let real = needs.len() - stopped;
     if real == 0 {
         return format!(
-            "Nothing is waiting on you right now in the places Coderhelm could read.{also}"
+            "Nothing is waiting on you right now in the places CoderHelm could read.{also}"
         );
     }
     let parts: Vec<String> = Urgency::ALL
@@ -1958,7 +1958,7 @@ pub(crate) mod tests {
         let a = app();
         let r = report_with(&s, &down, Some(&a), Some(gh())).await;
         let read = |n: &str| r.sources.iter().find(|s| s.name == n).unwrap().read.clone();
-        assert!(matches!(read("Coderhelm's runs"), Read::Failed(e) if e.contains("AccessDenied")));
+        assert!(matches!(read("CoderHelm's runs"), Read::Failed(e) if e.contains("AccessDenied")));
         assert!(matches!(read("Jira"), Read::Failed(e) if e.contains("500")));
         assert!(matches!(read("GitHub"), Read::Ok(_)));
         assert!(r.needs.iter().any(|n| n.what.contains("acme/web#41")));
@@ -1981,7 +1981,7 @@ pub(crate) mod tests {
         let r = gather(&src, unlinked, now()).await;
         let (text, summary) = render(&r, &mut Default::default(), "2026-11-16 12:00 UTC");
         assert!(
-            text.contains("Jira: not checked: Jira isn't connected to Coderhelm"),
+            text.contains("Jira: not checked: Jira isn't connected to CoderHelm"),
             "{text}"
         );
         assert!(text.contains("isn't linked to a GitHub account"), "{text}");
@@ -2039,7 +2039,7 @@ pub(crate) mod tests {
         let r = gather(&src, me(), now()).await;
         let jira = r.sources.iter().find(|s| s.name == "Jira").unwrap();
         assert!(matches!(&jira.read, Read::Failed(e) if e.contains("didn't answer within")));
-        // What Coderhelm keeps still answers.
+        // What CoderHelm keeps still answers.
         assert!(r.needs.iter().any(|n| n.what.contains("ABC-1 ")));
     }
 
@@ -2086,7 +2086,7 @@ pub(crate) mod tests {
         // Unless the ticket is assigned to the asker.
         let (n, _) = from_runs(&[theirs], &m, &["ABC-5".into()], now());
         assert_eq!(n[0].urgency, Urgency::Now);
-        // Coderhelm's open pull request on their own run.
+        // CoderHelm's open pull request on their own run.
         let mut done = with(
             run("02B", "completed", "ABC-6", "Add slots", "acme/web"),
             &[
@@ -2100,7 +2100,7 @@ pub(crate) mod tests {
         );
         let (n, _) = from_runs(&[done], &m, &[], now());
         assert_eq!(n.len(), 1, "{n:?}");
-        assert!(n[0].action.contains("merge Coderhelm's pull request"));
+        assert!(n[0].action.contains("merge CoderHelm's pull request"));
         assert_eq!(n[0].link, "https://github.com/acme/web/pull/88");
     }
 

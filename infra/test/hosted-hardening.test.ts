@@ -120,7 +120,7 @@ test("hosted noreply mail is limited to its identity, its configuration set and 
 
 test("cross-account reads always carry the private ID, except connecting's check", () => {
   for (const name of ["coderhelm-prod-api", "coderhelm-prod-worker"]) {
-    const assumes = policies(hosted[name].t).filter((x) => x.Action === "sts:AssumeRole" && s(x.Resource).includes("Coderhelm"));
+    const assumes = policies(hosted[name].t).filter((x) => x.Action === "sts:AssumeRole" && s(x.Resource).includes("Coderhelm")); // brand-spelling: allow: role names
     assert.ok(assumes.length >= 1, name);
     for (const x of assumes) {
       if (x.Sid === "CheckRoleNeedsPrivateId") {

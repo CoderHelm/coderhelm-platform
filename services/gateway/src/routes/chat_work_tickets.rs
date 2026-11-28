@@ -1,7 +1,7 @@
 //! Chat's ticket lookup: the team's Jira tickets by key, title words or
-//! text, through the Coderhelm app the team installed in Jira (its
+//! text, through the CoderHelm app the team installed in Jira (its
 //! get-issues trigger, with the shared secret from the team's `JIRA#config`),
-//! and the tickets Coderhelm's runs worked on.
+//! and the tickets CoderHelm's runs worked on.
 //!
 //! A title is looked for in both: Jira's text search (an app version that
 //! has it), and the runs' titles, whose ticket keys are then read from Jira
@@ -83,7 +83,7 @@ impl Jira {
 
 /// The note on tickets answered from the runs because Jira can't be read.
 pub fn off_note(why: &str) -> String {
-    format!("{why}, so this is what Coderhelm's runs know.")
+    format!("{why}, so this is what CoderHelm's runs know.")
 }
 
 async fn read_config(
@@ -226,7 +226,7 @@ pub fn from_jira(issue: &Value, site: &str, runs: &[Found]) -> Found {
         .collect();
     if !worked.is_empty() {
         lines.push(format!(
-            "Coderhelm runs on it: {}",
+            "CoderHelm runs on it: {}",
             worked
                 .iter()
                 .map(|r| r.title.clone())
@@ -251,7 +251,7 @@ pub fn from_jira(issue: &Value, site: &str, runs: &[Found]) -> Found {
 }
 
 /// The tickets the runs worked on, from the runs found: one record per
-/// ticket, with what Coderhelm knows (Jira's own state isn't in it).
+/// ticket, with what CoderHelm knows (Jira's own state isn't in it).
 pub fn from_runs(runs: &[Found], site: &str, why: &str) -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
     for r in runs {
@@ -281,7 +281,7 @@ pub fn from_runs(runs: &[Found], site: &str, why: &str) -> Vec<Found> {
         let url = (jira && !site.is_empty() && valid_key(&ticket))
             .then(|| format!("{}/browse/{ticket}", site.trim_end_matches('/')));
         let mut passage = format!(
-            "Ticket {ticket}: {title}\n{why}\nCoderhelm's latest run on it:\n{}",
+            "Ticket {ticket}: {title}\n{why}\nCoderHelm's latest run on it:\n{}",
             r.passage
         );
         if let Some(u) = &url {
@@ -365,7 +365,7 @@ mod tests {
         assert!(j.off_words().contains("ticket lookup"), "{}", j.off_words());
         let note = off_note(j.off_words());
         assert!(
-            note.ends_with("so this is what Coderhelm's runs know."),
+            note.ends_with("so this is what CoderHelm's runs know."),
             "{note}"
         );
         // The lookup registered: ready, with the site for links.

@@ -15,7 +15,7 @@ use super::search::Hit;
 /// The answer given when nothing in the chosen sources supports one.
 pub const NO_SOURCE_ANSWER: &str =
     "I looked through your team's code and knowledge and found nothing that answers this, so I won't guess. \
-If it lives in a document Coderhelm can't see yet, add it to Knowledge or attach it to your question.";
+If it lives in a document CoderHelm can't see yet, add it to Knowledge or attach it to your question.";
 
 /// Longest passage kept on a citation.
 const PASSAGE_CHARS: usize = 1_600;
@@ -48,7 +48,7 @@ pub struct SourceRef {
     /// The knowledge base it came from.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base: String,
-    /// The original page outside Coderhelm (a synced Notion, Confluence or
+    /// The original page outside CoderHelm (a synced Notion, Confluence or
     /// Drive page), which the citation links to first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,

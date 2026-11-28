@@ -5030,7 +5030,7 @@ mod tool_equivalents_tests {
     use super::all_tools;
 
     /// The Skills page says a repository item asking for `Read` or `Edit`
-    /// gets Coderhelm's own tool for it. Each one named must be real.
+    /// gets CoderHelm's own tool for it. Each one named must be real.
     #[test]
     fn every_equivalent_is_a_tool_the_coder_is_given() {
         let names: Vec<String> = all_tools().into_iter().map(|t| t.name).collect();

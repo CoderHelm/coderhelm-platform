@@ -2176,7 +2176,7 @@ pub async fn notify_lockout(state: &AppState, who: &str, secs: i64) {
         )
         .item("record_type", attr_s("role_audit"))
         .item("at", attr_s(&at))
-        .item("actor", attr_s("Coderhelm"))
+        .item("actor", attr_s("Coderhelm")) // brand-spelling: allow: stored audit actor
         .item("actor_id", attr_s("SYSTEM"))
         .item("action", attr_s("two_factor_lockout"))
         .item("role_id", attr_s(""))

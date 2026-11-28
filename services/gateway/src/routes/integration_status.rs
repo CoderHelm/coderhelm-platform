@@ -107,7 +107,7 @@ pub struct Extend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Path {
     /// What it is, in a card's words: "an API token", "the Jira app",
-    /// "the team's Atlassian sign-in", "Coderhelm's app".
+    /// "the team's Atlassian sign-in", "CoderHelm's app".
     pub how: String,
     /// The path's own state, from its own record.
     pub state: CardState,
@@ -402,7 +402,7 @@ fn list(words: &[&str]) -> String {
 }
 
 /// What a connected card says. A product with one use keeps its path's own
-/// words ("Signed in with Coderhelm's app."). One with several says what it
+/// words ("Signed in with CoderHelm's app."). One with several says what it
 /// is used for, then what each other use takes.
 fn connected_reason(uses: &[Use], decided: &[(UseState, Option<&Path>)]) -> String {
     let on: Vec<&UseState> = decided
@@ -661,21 +661,21 @@ mod tests {
     /// record, a key): one card, decided by the first that is set up.
     #[test]
     fn the_preferred_path_decides_a_use() {
-        let app = |s| Path::new("Coderhelm's app", s, RUNS);
+        let app = |s| Path::new("CoderHelm's app", s, RUNS);
         let remote = |s| Path::new("Figma's own server", s, RUNS);
         let key = |s| Path::new("a key", s, RUNS);
         // An app sign-in that works wins over everything else.
         let p = product_state(
             RUNS,
             &[
-                app(ok("Signed in with Coderhelm's app.")),
+                app(ok("Signed in with CoderHelm's app.")),
                 remote(off()),
                 key(ok("")),
             ],
             &[],
         );
-        assert_eq!(p.card, ok("Signed in with Coderhelm's app."));
-        assert_eq!(p.how, "Coderhelm's app");
+        assert_eq!(p.card, ok("Signed in with CoderHelm's app."));
+        assert_eq!(p.how, "CoderHelm's app");
         // A sign-in never finished doesn't hide a key that works.
         let p = product_state(RUNS, &[app(off()), remote(off()), key(ok(""))], &[]);
         assert_eq!(p.card, ok(""));

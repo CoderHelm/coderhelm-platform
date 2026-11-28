@@ -426,7 +426,7 @@ impl Toolbox for ReplayBox<'_> {
                 let (text, summary) = super::chat_setup::render(&team_setup(self.store), reg);
                 done(
                     text,
-                    "Checked Coderhelm's setup for the team",
+                    "Checked CoderHelm's setup for the team",
                     &summary,
                     "work",
                 )
@@ -558,7 +558,7 @@ pub async fn replay_with(
 
 // ── The judge ───────────────────────────────────────────────────────────────
 
-pub const JUDGE_SYSTEM: &str = "You grade one answer written by a software team's Chat assistant (Coderhelm's Chat). You see the thread before the question, the question, what the person actually wanted (written by the eval's author), everything Chat read while answering (its sources this turn), and the answer the person saw. Grade five things, each true or false:\n\
+pub const JUDGE_SYSTEM: &str = "You grade one answer written by a software team's Chat assistant (CoderHelm's Chat). You see the thread before the question, the question, what the person actually wanted (written by the eval's author), everything Chat read while answering (its sources this turn), and the answer the person saw. Grade five things, each true or false:\n\
 1. understood: the answer shows Chat understood what the person actually wanted, not a different or template question.\n\
 2. answered_first: the first sentence or two answer that question directly; anything else comes after.\n\
 3. claims_checked: every claim about connections, setup, counts, state, people or facts in the answer is supported by what Chat read this turn (its sources); nothing is asserted that the sources don't support or that contradicts them; a failed check is described as that check, never as a broader claim like \"X isn't connected\". An answer that says plainly what it couldn't check is fine. A greeting with no claims is true.\n\
@@ -765,11 +765,11 @@ mod tests {
             }),
             Box::new(|b| {
                 let r = super::super::chat_agent::testing::last_result(b);
-                let team = super::super::chat_agent::testing::id_for(&r, "Coderhelm for this team")
+                let team = super::super::chat_agent::testing::id_for(&r, "CoderHelm for this team")
                     .unwrap();
                 let what =
-                    super::super::chat_agent::testing::id_for(&r, "What Coderhelm does").unwrap();
-                say(&format!("Coderhelm already works for your team: 3 runs in the last 30 days across harbor-web and harbor-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
+                    super::super::chat_agent::testing::id_for(&r, "What CoderHelm does").unwrap();
+                say(&format!("CoderHelm already works for your team: 3 runs in the last 30 days across harbor-web and harbor-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -779,7 +779,7 @@ mod tests {
         assert!(
             out.fin
                 .text
-                .starts_with("Coderhelm already works for your team"),
+                .starts_with("CoderHelm already works for your team"),
             "{}",
             out.fin.text
         );
@@ -787,7 +787,7 @@ mod tests {
             .fin
             .citations
             .iter()
-            .any(|s| s.title == "Coderhelm for this team"));
+            .any(|s| s.title == "CoderHelm for this team"));
         let bodies = model.bodies.lock().unwrap();
         // The first turn offered the setup first and said how the question reads.
         assert_eq!(bodies[0]["tools"][0]["name"], SETUP);
@@ -807,7 +807,7 @@ mod tests {
         let (host, repos) = replay_fixture();
         let store = work_store();
         let steps: Vec<Step> = vec![
-            Box::new(|_| say("Jira isn't connected to Coderhelm, as I said.")),
+            Box::new(|_| say("Jira isn't connected to CoderHelm, as I said.")),
             Box::new(|_| calls("s", SETUP, json!({}))),
             Box::new(|_| {
                 say("You're right, and I was wrong: Jira is connected through the Jira app, and Chat can look your tickets up [S1].")
@@ -825,7 +825,7 @@ mod tests {
             "{first}"
         );
         assert!(
-            first.contains("Jira isn't connected to Coderhelm, so your Jira tickets"),
+            first.contains("Jira isn't connected to CoderHelm, so your Jira tickets"),
             "{first}"
         );
     }

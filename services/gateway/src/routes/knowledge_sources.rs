@@ -249,7 +249,7 @@ pub fn if_they_leave(via: &str, who: &str, label: &str) -> String {
         "oauth" => format!("It belongs to the team, so it keeps working if {who} leaves. Reconnect only if {label} stops accepting it."),
         "sign_in" => format!("It uses {who}'s own {label} sign-in. If {who} leaves or the sign-in stops working, syncing stops (pages already here stay searchable), admins are told, and any admin can sign in again to take it over."),
         "saved_key" => format!("It uses the API token saved for the team, so it keeps working if {who} leaves, until someone revokes that token in {label}."),
-        "github_app" => "It uses the Coderhelm GitHub App, installed for the organization, so it doesn't depend on any one person.".to_string(),
+        "github_app" => "It uses the CoderHelm GitHub App, installed for the organization, so it doesn't depend on any one person.".to_string(),
         "aws_role" => "It uses the team's read-only role in that AWS account, so it doesn't depend on any one person.".to_string(),
         "public" => "It reads public pages, so no one's access is involved.".to_string(),
         "upload" => "It reads an export someone uploaded; nothing is connected, so nothing changes when they leave.".to_string(),
@@ -491,7 +491,7 @@ pub fn return_to_of(body: &[u8]) -> String {
 /// What a sign-in that isn't set up says: one sentence, then who can fix it.
 fn not_set_up(kind: Kind) -> String {
     format!(
-        "{label} sign-in isn't set up on this Coderhelm yet. Ask whoever runs Coderhelm to set up {label} sign-in.",
+        "{label} sign-in isn't set up on this CoderHelm yet. Ask whoever runs CoderHelm to set up {label} sign-in.",
         label = kind.label()
     )
 }
@@ -2018,7 +2018,7 @@ async fn hook_target(state: &AppState, token: &str) -> Option<(String, String, S
 /// signing secret); Notion posts to `/webhooks/knowledge/notion` for the
 /// whole install. A verified event only starts a sync; content is always
 /// read back with the source's own connection.
-/// A provider's change event (the fields Coderhelm reads; the rest is
+/// A provider's change event (the fields CoderHelm reads; the rest is
 /// ignored). Sanity sends the changed document's projection; Notion sends
 /// an event naming its workspace.
 #[derive(utoipa::ToSchema)]

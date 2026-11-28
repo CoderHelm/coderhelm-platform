@@ -1,4 +1,4 @@
-//! A connected AWS account and what Coderhelm can do with it.
+//! A connected AWS account and what CoderHelm can do with it.
 //!
 //! One record per account (`AWS_CONN#<account>` in the AWS insights table),
 //! made when a team connects its CoderHelmLogReader role. Besides logs, the
@@ -286,7 +286,7 @@ impl AwsAccount {
         a.checked_at = now.to_string();
         if !c.works {
             a.check_error = if c.error.is_empty() {
-                "Coderhelm couldn't take on the role.".into()
+                "CoderHelm couldn't take on the role.".into()
             } else {
                 c.error.clone()
             };

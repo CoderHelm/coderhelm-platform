@@ -571,7 +571,7 @@ pub const UNCONFIRMED_RULE: &str = "UNCONFIRMED FACTS: for each fact the PR's ow
      differing from production is expected. `why` then says in a few words why the change \
      doesn't rest on it. ";
 
-/// How the reviewer checks tests of UI state (and Coderhelm's own test
+/// How the reviewer checks tests of UI state (and CoderHelm's own test
 /// fixes in self-review).
 /// How the reviewer judges code on a critical path.
 pub const CRITICAL_PATH_RULE: &str = "CRITICAL PATHS: analyse critically and never hedge. When \

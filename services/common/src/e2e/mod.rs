@@ -25,7 +25,7 @@
 //!   a missing label, or a reason the workflow doesn't show.
 //! - [`fix_ticket`] reads the ticket and shapes the description.
 //! - [`integrity`] refuses fixes that ask less of a test.
-//! - [`attribution`] decides whether a failure on Coderhelm's own pull
+//! - [`attribution`] decides whether a failure on CoderHelm's own pull
 //!   request comes from the change, from the page and the code it runs.
 //! - [`bug_rules`] tells a bug from a flake and holds a bug fix to the app,
 //!   with a unit test, keeping only the changes that matter.

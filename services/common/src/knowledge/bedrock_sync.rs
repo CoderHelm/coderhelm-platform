@@ -15,7 +15,7 @@
 //! - **A custom data source** ([`Target::Custom`], hosted and self-hosted):
 //!   documents are pushed straight into the knowledge base with
 //!   `IngestKnowledgeBaseDocuments` and removed with
-//!   `DeleteKnowledgeBaseDocuments` (no ingestion job). Hosted Coderhelm calls
+//!   `DeleteKnowledgeBaseDocuments` (no ingestion job). Hosted CoderHelm calls
 //!   them with the team's own `CoderHelmLogReader` role, taken on with the
 //!   team's External ID; the role's stack names the knowledge bases it may
 //!   write to (`SyncKnowledgeBases`). A self-hosted install in the same
@@ -163,7 +163,7 @@ pub struct Status {
     pub last_sync_at: String,
     #[serde(default)]
     pub last_success_at: String,
-    /// Documents in Bedrock now, as far as Coderhelm copied them.
+    /// Documents in Bedrock now, as far as CoderHelm copied them.
     #[serde(default)]
     pub documents: u32,
     #[serde(default)]
@@ -321,7 +321,7 @@ pub fn can_copy(b: &Base) -> bool {
 }
 
 /// The access warning the admin confirms, word for word as the page shows it.
-pub const ACCESS_WARNING: &str = "A Bedrock knowledge base has no per-person access. Everyone with Bedrock access to it, and every agent or application that retrieves from it, can read every document copied into it, whatever their access in Coderhelm or in the app the document came from.";
+pub const ACCESS_WARNING: &str = "A Bedrock knowledge base has no per-person access. Everyone with Bedrock access to it, and every agent or application that retrieves from it, can read every document copied into it, whatever their access in CoderHelm or in the app the document came from.";
 
 // ── Documents ────────────────────────────────────────────────────────────────
 
@@ -485,7 +485,7 @@ pub fn fingerprint(team_name: &str, base: &Base, f: &FileMeta) -> String {
 }
 
 /// Where a document links to: the original page for a synced item, the
-/// base's page in Coderhelm for an uploaded file.
+/// base's page in CoderHelm for an uploaded file.
 pub fn link(app_url: &str, base: &Base, f: &FileMeta) -> String {
     if !f.url.is_empty() {
         f.url.clone()
@@ -1107,7 +1107,7 @@ pub fn plain_error(code: &str, message: &str) -> String {
                     crate::live::PENDING_PERMISSION_FIX
                 )
             } else {
-                format!("The role Coderhelm uses isn't allowed to ({detail}). Update the role's stack with this knowledge base in SyncKnowledgeBases, or check the bucket policy.")
+                format!("The role CoderHelm uses isn't allowed to ({detail}). Update the role's stack with this knowledge base in SyncKnowledgeBases, or check the bucket policy.")
             }
         }
         "ResourceNotFoundException" | "NoSuchBucket" => {
@@ -1121,7 +1121,7 @@ pub fn plain_error(code: &str, message: &str) -> String {
         "ThrottlingException" | "ServiceQuotaExceededException" | "SlowDown" => {
             "AWS is limiting requests right now; the next sync tries again.".into()
         }
-        "" => format!("Coderhelm couldn't reach AWS ({detail})."),
+        "" => format!("CoderHelm couldn't reach AWS ({detail})."),
         _ => format!("AWS refused it ({detail})."),
     }
 }
@@ -1425,7 +1425,7 @@ pub async fn session_for(
                 crate::live::aws_account::list(dynamo, accounts_table, team_id)
                     .await
                     .map_err(|_| {
-                        "Coderhelm couldn't read your connected AWS accounts. Try again in a minute."
+                        "CoderHelm couldn't read your connected AWS accounts. Try again in a minute."
                             .to_string()
                     })?
             };

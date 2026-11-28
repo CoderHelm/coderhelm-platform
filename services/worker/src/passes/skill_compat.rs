@@ -1,5 +1,5 @@
 //! Checks a team's repository items against what the team really has in
-//! Coderhelm, and keeps a translated version of each (see
+//! CoderHelm, and keeps a translated version of each (see
 //! `common::skill_compat` for the format and the checks on the answer).
 //!
 //! Runs after every sync and every sweep, and when an admin asks for a
@@ -44,7 +44,7 @@ const RETRY_EFFORT: &str = "high";
 pub const TRIES: [(&str, bool); 2] = [(EFFORT, false), (RETRY_EFFORT, false)];
 const MAX_TOKENS: i32 = 32_000;
 
-/// Tools Coderhelm's agents have beside the coding agent's own list (which
+/// Tools CoderHelm's agents have beside the coding agent's own list (which
 /// is read live from the coder, so a tool added there shows up here).
 const EXTRA_TOOLS: &[(&str, &str)] = &[
     (
@@ -113,7 +113,7 @@ const WRITES_REPO: &[&str] = &[
     "run_codegen",
 ];
 
-/// Commands a skill may name that Coderhelm does another way, and the tools
+/// Commands a skill may name that CoderHelm does another way, and the tools
 /// that do it. Each is offered to the check only when the team's inventory
 /// has every tool it names, so a tool that ships later turns its commands
 /// into translated steps on the next check.
@@ -121,12 +121,12 @@ const TRANSLATIONS: &[(&str, &[&str], &str)] = &[
     (
         "git clone, git checkout, cat, head, tail, ls, find, tree",
         &["read_tree", "list_directory", "read_file"],
-        "Coderhelm already has the repository: it reads its files through the GitHub API, no clone needed",
+        "CoderHelm already has the repository: it reads its files through the GitHub API, no clone needed",
     ),
     (
         "grep, grep -r, rg, git grep",
         &["search_code"],
-        "Searches the repository's code with Coderhelm's code search",
+        "Searches the repository's code with CoderHelm's code search",
     ),
     (
         "git diff, gh pr diff, the files a pull request changes",
@@ -176,7 +176,7 @@ fn first_sentence(text: &str) -> String {
     common::truncate_str(&flat, end).to_string()
 }
 
-/// Which of Coderhelm's agents have a tool, when not all of them: a skill
+/// Which of CoderHelm's agents have a tool, when not all of them: a skill
 /// or command is read by whichever is on the work, so the check says which
 /// can follow a step.
 const PASSES: &[(&str, &[&str])] = &[
@@ -209,7 +209,7 @@ fn passes_of(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Coderhelm's own tools as an item can rely on them: the coding agent's
+/// CoderHelm's own tools as an item can rely on them: the coding agent's
 /// real tool list, then the other agents' tools.
 pub fn builtin_tools() -> Vec<Tool> {
     let mut out: Vec<Tool> = super::implement::coder_tools()
@@ -234,7 +234,7 @@ pub fn builtin_tools() -> Vec<Tool> {
     out
 }
 
-/// Coderhelm's tools on an install with or without the code sandbox: a
+/// CoderHelm's tools on an install with or without the code sandbox: a
 /// script runs only where there is one.
 pub fn builtin_for(sandbox: bool) -> Vec<Tool> {
     let mut v = builtin_tools();
@@ -245,7 +245,7 @@ pub fn builtin_for(sandbox: bool) -> Vec<Tool> {
 }
 
 /// The inventory an item is checked against: a team agent's own read-only
-/// tools (from its file), or what Coderhelm's agents that read a skill or
+/// tools (from its file), or what CoderHelm's agents that read a skill or
 /// command have.
 pub fn inventory_for(base: &Inventory, m: &SkillMeta, body: &str) -> Inventory {
     if m.kind == common::skills::Kind::Agent {
@@ -634,7 +634,7 @@ async fn check_one(
     (m.path.clone(), m.hash.clone(), fp, outdated, Some(r))
 }
 
-/// Everything the team's items can rely on in Coderhelm right now.
+/// Everything the team's items can rely on in CoderHelm right now.
 pub async fn inventory(state: &WorkerState, team_id: &str) -> Inventory {
     let table = &state.config.settings_table_name;
     let sandbox = super::skill_run::sandbox_ready(&state.config);
@@ -910,8 +910,8 @@ mod tests {
         ) -> (Result<Value, String>, TokenUsage) {
             assert!(attempt < TRIES.len());
             assert!(system.contains("Read the WHOLE text"));
-            assert!(shared.starts_with("## Coderhelm inventory"));
-            assert!(!user.contains("## Coderhelm inventory"));
+            assert!(shared.starts_with("## CoderHelm inventory"));
+            assert!(!user.contains("## CoderHelm inventory"));
             assert!(user.contains("skill `triage`"));
             assert_eq!(
                 schema["required"],
@@ -983,9 +983,9 @@ mod tests {
                     "uses": ["logs_search"], "write": "none", "needs": "", "fix": "", "connect": "none" }] },
                 { "title": "Shell", "does": "Run a local doctor command", "dropped": true,
                   "requirements": [{ "asks": "a local CLI", "kind": "command", "status": "missing",
-                    "uses": [], "write": "none", "needs": "Shell access", "fix": "Coderhelm has no terminal.", "connect": "none" }] }
+                    "uses": [], "write": "none", "needs": "Shell access", "fix": "CoderHelm has no terminal.", "connect": "none" }] }
             ],
-            "translated": "1. Search the logs with `logs_search` on Service logs.\nGAP: Shell — run the doctor — not connected in Coderhelm"
+            "translated": "1. Search the logs with `logs_search` on Service logs.\nGAP: Shell — run the doctor — not connected in CoderHelm"
         });
         let m = meta("skills/triage/SKILL.md", "h1", "", "");
         let (a, translated) = check_item(&Fake(answer), &inv(), &m, "body").await.unwrap();
@@ -994,7 +994,7 @@ mod tests {
         assert_eq!(a.status, "translated");
         assert_eq!(
             a.summary,
-            "2 of 2 steps run · 1 with Coderhelm's tools · 1 not needed here"
+            "2 of 2 steps run · 1 with CoderHelm's tools · 1 not needed here"
         );
         assert!(a.needs.is_empty());
         assert_eq!(a.model, "fake-light");
@@ -1132,7 +1132,7 @@ mod tests {
         let req = |asks: &str, status: &str, uses: &[&str]| {
             json!({ "asks": asks, "kind": "command", "status": status, "uses": uses, "write": "none",
                     "needs": if status == "missing" { "Shell access" } else { "" },
-                    "fix": if status == "missing" { "Coderhelm has no terminal." } else { "" },
+                    "fix": if status == "missing" { "CoderHelm has no terminal." } else { "" },
                     "connect": "none", "server": "" })
         };
         let answer = json!({
@@ -1150,7 +1150,7 @@ mod tests {
             ],
             "translated": "1. Read src/app.ts with `read_file` (uses the GitHub API instead of git clone).\n\
                            2. Search for TODO with `search_code`.\n3. Compare with `get_diff`.\n\
-                           4. Look react up with `check_package`.\nGAP: Rebuild — clean and build — not possible in Coderhelm"
+                           4. Look react up with `check_package`.\nGAP: Rebuild — clean and build — not possible in CoderHelm"
         });
         let m = meta("skills/triage/SKILL.md", "h1", "", "");
         let (a, translated) = check_item(&Fake(answer), &i, &m, body).await.unwrap();
@@ -1400,7 +1400,7 @@ mod tests {
         assert!(ca[0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("## Coderhelm inventory for this team"));
+            .starts_with("## CoderHelm inventory for this team"));
         assert!(ca[1].get("cache_control").is_none());
         assert_ne!(ca[1], cb[1]);
         assert!(ca[1]["text"].as_str().unwrap().contains("skill `triage`"));

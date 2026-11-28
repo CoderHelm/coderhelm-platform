@@ -155,7 +155,7 @@ fn query_names(q: &str) -> Named {
     Named::Words
 }
 
-/// A ticket key as runs keep it: Jira's (`ABC-123`) and Coderhelm's own
+/// A ticket key as runs keep it: Jira's (`ABC-123`) and CoderHelm's own
 /// (`SEC-25142555683B`, `ALERT-3DCB8D72`, `E2E-FIX-1a2b`): letters first,
 /// then dash-joined parts with at least one digit after the first dash.
 pub fn ticket_key(k: &str) -> bool {
@@ -539,8 +539,8 @@ pub async fn find(state: &AppState, team_id: &str, ask: &RunAsk) -> Result<Vec<F
     Ok(out)
 }
 
-/// What Coderhelm's runs did for a team over a window: counted from the
-/// runs themselves, for "what does Coderhelm already do for us".
+/// What CoderHelm's runs did for a team over a window: counted from the
+/// runs themselves, for "what does CoderHelm already do for us".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tally {
     pub days: u32,

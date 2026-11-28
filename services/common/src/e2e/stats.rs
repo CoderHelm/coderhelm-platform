@@ -126,7 +126,7 @@ pub fn summary(r: &TestRecord, now: DateTime<Utc>) -> Value {
         // Where a quarantined test stands and what happens next; `null`
         // for a test that is not quarantined.
         "quarantine": super::quarantine::standing(r, &s, now),
-        // Whether Coderhelm may start a fix by itself: `eligible`, or why
+        // Whether CoderHelm may start a fix by itself: `eligible`, or why
         // not.
         "auto_fix": super::quarantine::auto_hold(r, &s, now)
             .map(|h| h.code())

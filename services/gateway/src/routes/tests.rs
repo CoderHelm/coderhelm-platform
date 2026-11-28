@@ -781,7 +781,7 @@ pub async fn fix(
 
 /// POST /api/tests/:id/remove: opens a pull request that deletes a
 /// quarantined test and what only it used. The team approves and merges it;
-/// Coderhelm never does.
+/// CoderHelm never does.
 pub async fn remove(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1044,7 +1044,7 @@ async fn jwks(http: &reqwest::Client, refresh: bool) -> Result<Vec<Value>, Strin
     Ok(keys)
 }
 
-/// Checks a GitHub Actions OIDC token: signed by GitHub, for Coderhelm, not
+/// Checks a GitHub Actions OIDC token: signed by GitHub, for CoderHelm, not
 /// expired. Returns its claims.
 pub async fn verify_oidc(http: &reqwest::Client, token: &str) -> Result<OidcClaims, String> {
     use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
@@ -1104,7 +1104,7 @@ async fn teams_for(
     if out.is_empty() {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "This repository isn't set up for E2E results in Coderhelm. Turn them on in the dashboard; the repo appears after its first workflow run.",
+            "This repository isn't set up for E2E results in CoderHelm. Turn them on in the dashboard; the repo appears after its first workflow run.",
         ));
     }
     Ok(out)
@@ -1128,7 +1128,7 @@ async fn signed(
         warn!(error = %e, "Refused a CI call");
         fail(
             StatusCode::UNAUTHORIZED,
-            "That token isn't a valid GitHub Actions OIDC token for Coderhelm.",
+            "That token isn't a valid GitHub Actions OIDC token for CoderHelm.",
         )
     })
 }
@@ -1302,7 +1302,7 @@ fn regex_escape(s: &str) -> String {
         .collect()
 }
 
-/// A test's title as Playwright's `--grep` sees it. Coderhelm keeps titles as
+/// A test's title as Playwright's `--grep` sees it. CoderHelm keeps titles as
 /// `describe › title`; Playwright matches the title path joined by spaces.
 fn grep_pattern(title: &str) -> String {
     title

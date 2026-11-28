@@ -52,7 +52,7 @@ pub const ABILITIES: &[Ability] = &[
     Ability {
         key: "logs",
         name: "CloudWatch logs and alarms",
-        why: "Reads error lines and alarm states so Coderhelm can find what broke and propose a fix.",
+        why: "Reads error lines and alarm states so CoderHelm can find what broke and propose a fix.",
         actions: &[
             "logs:DescribeLogGroups",
             "logs:StartQuery",
@@ -172,7 +172,7 @@ pub const ABILITIES: &[Ability] = &[
     Ability {
         key: "sync",
         name: "Copying knowledge into Bedrock",
-        why: "Adds, updates and removes the documents Coderhelm copies into the Bedrock knowledge bases a team names for it (a custom data source), and starts a sync of the S3 data source it writes to. Only the knowledge bases named in the stack's SyncKnowledgeBases parameter, and only when a team turns it on; nothing else in them is read or changed.",
+        why: "Adds, updates and removes the documents CoderHelm copies into the Bedrock knowledge bases a team names for it (a custom data source), and starts a sync of the S3 data source it writes to. Only the knowledge bases named in the stack's SyncKnowledgeBases parameter, and only when a team turns it on; nothing else in them is read or changed.",
         actions: &[
             "bedrock:IngestKnowledgeBaseDocuments",
             "bedrock:DeleteKnowledgeBaseDocuments",
@@ -323,7 +323,7 @@ pub const WAF_RESULT_WRITES: &[&str] = &["s3:PutObject"];
 pub struct Chosen<'a> {
     pub knowledge_bases: &'a [String],
     pub buckets: &'a [String],
-    /// Knowledge bases Coderhelm copies a team's knowledge into.
+    /// Knowledge bases CoderHelm copies a team's knowledge into.
     pub sync_knowledge_bases: &'a [String],
     /// The team switched infrastructure vulnerabilities on in this account.
     pub infrastructure: bool,

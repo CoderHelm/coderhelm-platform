@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Creates a read-only IAM role that allows Coderhelm to query your CloudWatch Logs and metrics,
+  Creates a read-only IAM role that allows CoderHelm to query your CloudWatch Logs and metrics,
   read Airflow (MWAA) as a Viewer, and search the Bedrock knowledge bases you name.
-  Only when you name them in SyncKnowledgeBases, it may also copy your chosen Coderhelm
+  Only when you name them in SyncKnowledgeBases, it may also copy your chosen CoderHelm
   knowledge bases into those Bedrock knowledge bases. With
   InfrastructureVulnerabilities "on" it also reads, read-only, which versions
   your EC2, EKS, RDS, ElastiCache and OpenSearch resources run. With
@@ -18,7 +18,7 @@ Description: >
 Parameters:
   ExternalId:
     Type: String
-    Description: The External ID provided by Coderhelm (do not change this value).
+    Description: The External ID provided by CoderHelm (do not change this value).
     MinLength: 1
     AllowedPattern: "^[a-f0-9\\-]{36}$"
     ConstraintDescription: Must be a valid UUID.
@@ -26,7 +26,7 @@ Parameters:
   CoderHelmAccountId:
     Type: String
     Default: "654654210434"
-    Description: The AWS account ID of Coderhelm, or of your self-hosted install (do not change this value).
+    Description: The AWS account ID of CoderHelm, or of your self-hosted install (do not change this value).
     AllowedPattern: "^\\d{12}$"
 
   TrustedRolePrefix:
@@ -193,8 +193,8 @@ Resources:
     Properties:
       RoleName: CoderHelmLogReader
       Description: >
-        Read-only role for Coderhelm to query CloudWatch Logs.
-        No data is stored - only error summaries are returned to Coderhelm.
+        Read-only role for CoderHelm to query CloudWatch Logs.
+        No data is stored - only error summaries are returned to CoderHelm.
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -729,7 +729,7 @@ Resources:
 Outputs:
   RoleArn:
     Description: >
-      Copy this Role ARN and paste it into Coderhelm's AWS Connection settings.
+      Copy this Role ARN and paste it into CoderHelm's AWS Connection settings.
     Value: !GetAtt CoderHelmLogReaderRole.Arn
 
   ExternalId:

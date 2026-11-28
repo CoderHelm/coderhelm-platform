@@ -6,7 +6,7 @@
 //! plan written before that field), and CoderHelm files them itself, with the
 //! team's own connection:
 //!
-//! - in the source ticket's Jira project, through the Coderhelm app's
+//! - in the source ticket's Jira project, through the CoderHelm app's
 //!   create-ticket trigger, each linked to the source ("relates to"),
 //!   typed by the project and labelled `coderhelm-followup` and
 //!   `coderhelm:followup:<source>` ([`labels`]), never with the team's
@@ -734,7 +734,7 @@ pub fn description(d: &Draft, source: &str, source_title: &str, run_url: &str) -
 /// Where the follow-ups go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tracker {
-    /// The source ticket's Jira project, through the Coderhelm app.
+    /// The source ticket's Jira project, through the CoderHelm app.
     Jira { project: String, site: String },
     /// Issues in the repository, through the GitHub App.
     Github { repo: String },
@@ -848,13 +848,13 @@ pub fn refusal(status: u16, body: &serde_json::Value, site: &str, project: &str)
                 .filter(|w| !w.is_empty())
                 .unwrap_or("Create Issues");
             format!(
-                "the Coderhelm app on {on} lacks the Jira project permission {words} in \
+                "the CoderHelm app on {on} lacks the Jira project permission {words} in \
                  {project}. A Jira admin grants it in {project}'s project settings, Permissions, \
                  to the atlassian-addons-project-access role (the role Jira gives its apps)"
             )
         }
         "unauthorized" => format!(
-            "the Coderhelm app on {on} didn't accept CoderHelm's shared secret; the app \
+            "the CoderHelm app on {on} didn't accept CoderHelm's shared secret; the app \
              registers again by itself on its next event"
         ),
         "no_issue_type" => format!(
@@ -867,10 +867,10 @@ pub fn refusal(status: u16, body: &serde_json::Value, site: &str, project: &str)
                 _ => "create the ticket in",
             };
             if details.is_empty() {
-                format!("the Coderhelm app on {on} couldn't {what} {project} (HTTP {status})")
+                format!("the CoderHelm app on {on} couldn't {what} {project} (HTTP {status})")
             } else {
                 format!(
-                    "the Coderhelm app on {on} couldn't {what} {project} (HTTP {status}): {details}"
+                    "the CoderHelm app on {on} couldn't {what} {project} (HTTP {status}): {details}"
                 )
             }
         }

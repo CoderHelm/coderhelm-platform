@@ -462,9 +462,9 @@ pub fn settle(r: &mut TestRecord, now: DateTime<Utc>) -> Settled {
     out
 }
 
-// ── which tests Coderhelm fixes by itself ─────────────────────────────────
+// ── which tests CoderHelm fixes by itself ─────────────────────────────────
 
-/// Why Coderhelm is not starting a fix for a test by itself right now.
+/// Why CoderHelm is not starting a fix for a test by itself right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hold {
     /// A real regression: a person's call.
@@ -522,7 +522,7 @@ fn removal_in_flight(r: &TestRecord) -> bool {
 /// time this week.
 const UNQUARANTINED_MIN_RATE: f64 = 0.05;
 
-/// `None` when Coderhelm may start a fix for this test by itself.
+/// `None` when CoderHelm may start a fix for this test by itself.
 pub fn auto_hold(r: &TestRecord, s: &Stats, now: DateTime<Utc>) -> Option<Hold> {
     if r.health == State::Broken {
         return Some(Hold::Broken);
@@ -735,7 +735,7 @@ impl Budget {
     /// The cap in one line, with why there is one.
     pub fn line(&self) -> String {
         if !self.on {
-            return "Automatic fix pull requests are turned off for this team, so Coderhelm fixes a test only when someone asks.".to_string();
+            return "Automatic fix pull requests are turned off for this team, so CoderHelm fixes a test only when someone asks.".to_string();
         }
         if self.spent() {
             format!(
@@ -747,7 +747,7 @@ impl Budget {
             )
         } else {
             format!(
-                "Coderhelm has started {} of this week's {} automatic fixes for this repository.",
+                "CoderHelm has started {} of this week's {} automatic fixes for this repository.",
                 self.used, self.cap
             )
         }
@@ -782,7 +782,7 @@ pub struct Standing {
     pub attempt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_link: Option<Link>,
-    /// Why Coderhelm has not fixed it by itself, in one line. Empty while
+    /// Why CoderHelm has not fixed it by itself, in one line. Empty while
     /// work is in flight.
     pub why: String,
     /// `eligible`, or a [`Hold::code`].
@@ -835,11 +835,11 @@ fn why_line(hold: Option<&Hold>, p: &Progress, r: &TestRecord) -> String {
             "It has no failure in the last {RATE_WINDOW_DAYS} days to fix from."
         ),
         Some(Hold::Tried) => format!(
-            "{} fixes did not hold, so Coderhelm does not start another by itself. Ask for a fix, or remove the test.",
+            "{} fixes did not hold, so CoderHelm does not start another by itself. Ask for a fix, or remove the test.",
             r.care.fix_failures
         ),
         Some(Hold::CoolingOff(until)) => format!(
-            "The last fix did not hold. Coderhelm tries again by itself after {}.",
+            "The last fix did not hold. CoderHelm tries again by itself after {}.",
             day_of(until)
         ),
     }
@@ -869,7 +869,7 @@ pub fn standing(r: &TestRecord, s: &Stats, now: DateTime<Utc>) -> Option<Standin
     match (removal.map(|m| m.status.as_str()), r.fix_status.as_deref()) {
         (Some("running"), _) => {
             st.state = "removal_running".into();
-            st.headline = "Coderhelm is writing a pull request that removes this test".into();
+            st.headline = "CoderHelm is writing a pull request that removes this test".into();
             st.link = run_link(removal.and_then(|m| m.run_id.as_deref()), "Open the run");
         }
         (Some("opened"), _) => {
@@ -888,7 +888,7 @@ pub fn standing(r: &TestRecord, s: &Stats, now: DateTime<Utc>) -> Option<Standin
         }
         (_, Some("fixing")) => {
             st.state = "fix_running".into();
-            st.headline = "Coderhelm is writing a fix".into();
+            st.headline = "CoderHelm is writing a fix".into();
             st.link = pr_link(fix_url, "Fix PR")
                 .or_else(|| run_link(r.care.fix_run_id.as_deref(), "Open the run"));
         }
@@ -975,7 +975,7 @@ pub fn overlay(rows: &mut [Value], budgets: &HashMap<String, Budget>) {
         let why = if !b.on || b.spent() {
             b.line()
         } else if n == 0 {
-            "Next in line for an automatic fix: Coderhelm starts it on its next look at this repository.".to_string()
+            "Next in line for an automatic fix: CoderHelm starts it on its next look at this repository.".to_string()
         } else {
             format!(
                 "Waiting its turn for an automatic fix: {n} quarantined longer are ahead of it, and {} of this week's {} are used.",
@@ -1111,7 +1111,7 @@ pub fn removal_evidence(
     out
 }
 
-/// Whether Coderhelm may propose removing a test by itself: `Err` says which
+/// Whether CoderHelm may propose removing a test by itself: `Err` says which
 /// part of the rule is not met. A person may ask for a removal at any time;
 /// this is only for the pull request nobody asked for.
 pub fn may_propose_removal(
@@ -1149,10 +1149,10 @@ pub fn may_propose_removal(
     Ok(())
 }
 
-/// The rule in one sentence, for a pull request Coderhelm proposed itself.
+/// The rule in one sentence, for a pull request CoderHelm proposed itself.
 pub fn removal_rule() -> String {
     format!(
-        "Proposed by Coderhelm under its rule: quarantined for over {REMOVAL_MIN_DAYS} days, {REMOVAL_MIN_FAILED_FIXES} fixes that did not hold, and other healthy tests cover the same file or tag."
+        "Proposed by CoderHelm under its rule: quarantined for over {REMOVAL_MIN_DAYS} days, {REMOVAL_MIN_FAILED_FIXES} fixes that did not hold, and other healthy tests cover the same file or tag."
     )
 }
 
@@ -1193,7 +1193,7 @@ pub fn removal_ticket(r: &TestRecord, evidence: &[String], by: &str) -> String {
 const BLOCK_START: &str = "<!-- coderhelm:test-removal -->";
 const BLOCK_END: &str = "<!-- /coderhelm:test-removal -->";
 
-/// The section of a removal pull request's description that Coderhelm
+/// The section of a removal pull request's description that CoderHelm
 /// writes from the test's record.
 pub fn removal_block(m: &Removal) -> String {
     let who = if m.by == "coderhelm" {
@@ -1202,7 +1202,7 @@ pub fn removal_block(m: &Removal) -> String {
         format!("Asked for by {} on the Tests page.", m.by)
     };
     format!(
-        "{BLOCK_START}\n## Why removing it is reasonable\n\n{}\n\n{who} Coderhelm never merges a removal: it is your team's to approve.\n{BLOCK_END}",
+        "{BLOCK_START}\n## Why removing it is reasonable\n\n{}\n\n{who} CoderHelm never merges a removal: it is your team's to approve.\n{BLOCK_END}",
         m.evidence
             .iter()
             .map(|l| format!("- {l}"))
@@ -1686,7 +1686,7 @@ mod tests {
             (st.state.as_str(), st.hold.as_str()),
             ("fix_failed", "tried")
         );
-        assert_eq!(st.why, "2 fixes did not hold, so Coderhelm does not start another by itself. Ask for a fix, or remove the test.");
+        assert_eq!(st.why, "2 fixes did not hold, so CoderHelm does not start another by itself. Ask for a fix, or remove the test.");
         assert_eq!(
             st.attempt.as_deref(),
             Some("Fix didn't hold: failed 1 of 20 repeat runs.")
@@ -1704,7 +1704,7 @@ mod tests {
         assert_eq!(st.hold, "cooling_off");
         assert_eq!(
             st.why,
-            "The last fix did not hold. Coderhelm tries again by itself after 26 November 2026."
+            "The last fix did not hold. CoderHelm tries again by itself after 26 November 2026."
         );
         // ...and after the week it is eligible again.
         let later = now + Duration::days(5);
@@ -2006,7 +2006,7 @@ mod tests {
         b.used = 1;
         assert_eq!(
             b.line(),
-            "Coderhelm has started 1 of this week's 2 automatic fixes for this repository."
+            "CoderHelm has started 1 of this week's 2 automatic fixes for this repository."
         );
         b.on = false;
         assert!(b
@@ -2051,7 +2051,7 @@ mod tests {
             },
         )]);
         overlay(&mut rows, &open);
-        assert_eq!(rows[1]["quarantine"]["why"], "Next in line for an automatic fix: Coderhelm starts it on its next look at this repository.");
+        assert_eq!(rows[1]["quarantine"]["why"], "Next in line for an automatic fix: CoderHelm starts it on its next look at this repository.");
         assert_eq!(rows[0]["quarantine"]["why"], "Waiting its turn for an automatic fix: 1 quarantined longer are ahead of it, and 1 of this week's 2 are used.");
     }
 
@@ -2201,7 +2201,7 @@ mod tests {
         ] {
             assert!(body.contains(needle), "{needle}");
         }
-        assert!(removal_ticket(&r, &evidence, "coderhelm").contains("Proposed by Coderhelm under its rule: quarantined for over 30 days, 2 fixes that did not hold"));
+        assert!(removal_ticket(&r, &evidence, "coderhelm").contains("Proposed by CoderHelm under its rule: quarantined for over 30 days, 2 fixes that did not hold"));
 
         let m = Removal {
             status: "opened".into(),
@@ -2211,7 +2211,7 @@ mod tests {
         };
         let block = removal_block(&m);
         assert!(block.contains("## Why removing it is reasonable\n\n- Quarantined since 2 November 2026 (34 days), automatically.\n- Still covering"));
-        assert!(block.contains("Coderhelm never merges a removal: it is your team's to approve."));
+        assert!(block.contains("CoderHelm never merges a removal: it is your team's to approve."));
         let body = "## Summary\nRemoves one test.\n";
         let once = with_removal_block(body, &block).unwrap();
         assert!(

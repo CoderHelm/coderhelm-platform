@@ -1,4 +1,4 @@
-//! Confluence through the Coderhelm app a team installed in its Jira.
+//! Confluence through the CoderHelm app a team installed in its Jira.
 //!
 //! The Jira app already has Confluence access on its site (its manifest asks
 //! for page read and write scopes), so a team with the app on a site that has
@@ -121,7 +121,7 @@ pub fn with_jira_app(mut saved: Vec<Connector>, app: Option<&JiraApp>) -> Vec<Co
             Some(a) => c.site = a.site.clone(),
             None => {
                 c.status = "error".into();
-                c.status_message = "The Coderhelm app in Jira can't reach Confluence. The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).".into();
+                c.status_message = "The CoderHelm app in Jira can't reach Confluence. The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).".into();
             }
         },
         Some(_) => {}

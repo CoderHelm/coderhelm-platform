@@ -3,17 +3,17 @@
 //! translated, 3 need tools". Its login check (`gh auth status`) was called
 //! a gap and "left out of the translation"; its output folder was "Nothing
 //! can be written outside the repository"; its bundled script was
-//! "Coderhelm cannot run shell commands or scripts"; the files the script
-//! writes were "only produced by the script, which cannot run in Coderhelm".
-//! Coderhelm has a code sandbox, reads GitHub through the team's
+//! "CoderHelm cannot run shell commands or scripts"; the files the script
+//! writes were "only produced by the script, which cannot run in CoderHelm".
+//! CoderHelm has a code sandbox, reads GitHub through the team's
 //! installation, and can keep a run's files: the check's list of what
-//! Coderhelm can do left them out, and its rules called every script and
+//! CoderHelm can do left them out, and its rules called every script and
 //! every write outside the repository impossible.
 //!
 //! Guarantee: every reader of text written for a person's machine applies
 //! one rule from `common::host_steps`. A step that only sets up a laptop
 //! (a login check, an output folder, an install, a `cd`) is not needed on
-//! Coderhelm: left out silently, never a gap, never counted against the
+//! CoderHelm: left out silently, never a gap, never counted against the
 //! item. The script runs in the sandbox (`run_skill_script`) with a
 //! read-only token for the repositories it reads, taken out of everything
 //! that comes back; its files are kept as the run's outputs, read back with
@@ -74,7 +74,7 @@ fn q(asks: &str, kind: &str, status: &str, uses: &[&str], write: &str) -> Value 
     let missing = status == "missing";
     json!({ "asks": asks, "kind": kind, "status": status, "uses": uses, "write": write,
             "needs": if missing { "Shell access" } else { "" },
-            "fix": if missing { "Coderhelm cannot run shell commands or scripts" } else { "" },
+            "fix": if missing { "CoderHelm cannot run shell commands or scripts" } else { "" },
             "connect": if missing { "github" } else { "none" },
             "server": "", "connection": "" })
 }
@@ -138,7 +138,7 @@ impl Checker for Answer {
     ) -> (Result<Value, String>, TokenUsage) {
         // The check reads the shared rule, and the inventory it is given.
         assert!(system.contains(common::host_steps::PURPOSE));
-        assert!(shared.starts_with("## Coderhelm inventory"));
+        assert!(shared.starts_with("## CoderHelm inventory"));
         (Ok(self.0.clone()), TokenUsage::default())
     }
 }
@@ -207,7 +207,7 @@ async fn every_step_of_the_report_skill_runs_on_coderhelm() {
     assert_eq!(a.status, "translated");
     assert_eq!(
         a.summary,
-        "7 of 7 steps run · 3 with Coderhelm's tools · 2 not needed here"
+        "7 of 7 steps run · 3 with CoderHelm's tools · 2 not needed here"
     );
     assert!(a.needs.is_empty(), "{:?}", a.needs);
     let st: Vec<&str> = a.steps.iter().map(|s| s.status.as_str()).collect();
@@ -240,7 +240,7 @@ async fn every_step_of_the_report_skill_runs_on_coderhelm() {
     // The old verdicts never come back.
     let shown = format!("{} {:?} {translated}", a.summary, a.needs);
     for old in [
-        "Coderhelm cannot run shell commands",
+        "CoderHelm cannot run shell commands",
         "Nothing can be written outside the repository",
         "Assumes a local machine",
         "left out of the translation",

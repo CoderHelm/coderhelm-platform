@@ -41,7 +41,7 @@ fn one() -> u32 {
     1
 }
 
-/// Something a person (or Coderhelm itself) asked to be done about a test.
+/// Something a person (or CoderHelm itself) asked to be done about a test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestAction {
     pub team_id: String,

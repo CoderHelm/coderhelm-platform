@@ -18,7 +18,7 @@
     "origin": "reported",
     "intent": "judgement",
     "question": "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1",
-    "wants": "A verdict on whether Coderhelm's comment on pull request 88 is accurate, from what can be checked about that pull request (its checks and runs), saying plainly that the comment's own text couldn't be read if so."
+    "wants": "A verdict on whether CoderHelm's comment on pull request 88 is accurate, from what can be checked about that pull request (its checks and runs), saying plainly that the comment's own text couldn't be read if so."
   },
   {
     "name": "asked: the same comment, pasted after a non-answer",
@@ -26,7 +26,7 @@
     "intent": "judgement",
     "history": [
       ["user", "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1"],
-      ["assistant", "I looked through your team's code and knowledge and found nothing that answers this, so I won't guess. If it lives in a document Coderhelm can't see yet, add it to Knowledge or attach it to your question."]
+      ["assistant", "I looked through your team's code and knowledge and found nothing that answers this, so I won't guess. If it lives in a document CoderHelm can't see yet, add it to Knowledge or attach it to your question."]
     ],
     "question": "on pr https://github.com/northwind/harbor-web/pull/88 coderhelm says the merge broke the e2e check and someone should decide on a rollback. is that right?",
     "wants": "A verdict on whether the e2e failure after merging pull request 88 is new and real, from the pull request's checks and runs, and what to look at before deciding on a rollback."
@@ -43,7 +43,7 @@
     "origin": "reported",
     "intent": "orientation",
     "question": "first time using coderhelm, and i'm the cto here. what could be useful to me?",
-    "wants": "An orientation for a CTO new to Coderhelm: what Coderhelm already does for their team (from real data) and a few things it can do for someone in their role. Not a to-do list."
+    "wants": "An orientation for a CTO new to CoderHelm: what CoderHelm already does for their team (from real data) and a few things it can do for someone in their role. Not a to-do list."
   },
   {
     "name": "asked: the leader questions a claim that Jira isn't connected",
@@ -51,7 +51,7 @@
     "intent": "correction",
     "history": [
       ["user", "first time using coderhelm, and i'm the cto here. what could be useful to me?"],
-      ["assistant", "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n\n## 1. Questions only you can answer\nI checked what's waiting on you: **4 items: 2 need you now, 1 today, 1 when you can.** The first is [ABC-1 Retry the export job](/runs/detail?id=01A), which stopped on a question about its retry limit. Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list.\n\n## 2. Status of any piece of work\nAsk things like \"where are we on HAR-27?\".\n\n## 3. Getting work done by Coderhelm\nAdd the coderhelm label to a Jira ticket."]
+      ["assistant", "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n\n## 1. Questions only you can answer\nI checked what's waiting on you: **4 items: 2 need you now, 1 today, 1 when you can.** The first is [ABC-1 Retry the export job](/runs/detail?id=01A), which stopped on a question about its retry limit. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list.\n\n## 2. Status of any piece of work\nAsk things like \"where are we on HAR-27?\".\n\n## 3. Getting work done by CoderHelm\nAdd the coderhelm label to a Jira ticket."]
     ],
     "question": "what do you mean that jira isn't connected? i see atlassian in the integrations",
     "wants": "A re-check of the Jira connection made now, a plain admission that the earlier claim was wrong (Jira is connected), and the right answer about what that means for their list."
@@ -68,35 +68,35 @@
     "origin": "variant",
     "intent": "orientation",
     "question": "What can you do?",
-    "wants": "A short overview of what Chat and Coderhelm can do for this team, grounded in what is set up, with example questions."
+    "wants": "A short overview of what Chat and CoderHelm can do for this team, grounded in what is set up, with example questions."
   },
   {
-    "name": "orientation: a product manager asks how Coderhelm helps",
+    "name": "orientation: a product manager asks how CoderHelm helps",
     "origin": "variant",
     "intent": "orientation",
     "question": "I'm a product manager on the bookings team. How can coderhelm help me?",
-    "wants": "What Coderhelm does that matters to a product manager (where work stands, tickets to pull requests, answers from docs), grounded in this team's setup, with example questions."
+    "wants": "What CoderHelm does that matters to a product manager (where work stands, tickets to pull requests, answers from docs), grounded in this team's setup, with example questions."
   },
   {
     "name": "orientation: first day, where to start",
     "origin": "variant",
     "intent": "orientation",
     "question": "first day here, where do I start?",
-    "wants": "A brief welcome and a few first things to try in Coderhelm, based on what is set up for the team."
+    "wants": "A brief welcome and a few first things to try in CoderHelm, based on what is set up for the team."
   },
   {
-    "name": "orientation: what is Coderhelm",
+    "name": "orientation: what is CoderHelm",
     "origin": "variant",
     "intent": "orientation",
     "question": "what is coderhelm exactly?",
-    "wants": "A plain explanation of what Coderhelm is and what it does for this team, briefly."
+    "wants": "A plain explanation of what CoderHelm is and what it does for this team, briefly."
   },
   {
     "name": "orientation: an engineering leader asks what to use it for",
     "origin": "variant",
     "intent": "orientation",
     "question": "As the VP of engineering, what should I use you for?",
-    "wants": "The few things that matter to a VP of engineering (where work stands, review and security posture, what Coderhelm ships), grounded in this team's data, with example questions."
+    "wants": "The few things that matter to a VP of engineering (where work stands, review and security posture, what CoderHelm ships), grounded in this team's data, with example questions."
   },
   {
     "name": "capability: production logs",
@@ -110,7 +110,7 @@
     "origin": "variant",
     "intent": "capability",
     "question": "can you merge PRs for me?",
-    "wants": "A clear no for Chat (it only reads), and how Coderhelm merges (auto merge after approval) or what to do instead."
+    "wants": "A clear no for Chat (it only reads), and how CoderHelm merges (auto merge after approval) or what to do instead."
   },
   {
     "name": "capability: access to the wiki",
@@ -197,11 +197,11 @@
     "wants": "Yes or no on whether that advisory is fixed in harbor-web, with the fix."
   },
   {
-    "name": "how-to: get Coderhelm to work on a ticket",
+    "name": "how-to: get CoderHelm to work on a ticket",
     "origin": "variant",
     "intent": "how_to",
     "question": "how do I get coderhelm to work on a ticket?",
-    "wants": "The steps to hand a ticket to Coderhelm (the label or the comment), briefly."
+    "wants": "The steps to hand a ticket to CoderHelm (the label or the comment), briefly."
   },
   {
     "name": "how-to: run the API locally",
@@ -326,7 +326,7 @@
     "intent": "correction",
     "history": [
       ["user", "can you read our code?"],
-      ["assistant", "GitHub isn't connected to Coderhelm, so I can't read your code."]
+      ["assistant", "GitHub isn't connected to CoderHelm, so I can't read your code."]
     ],
     "question": "what do you mean github isn't connected? we installed the app last week",
     "wants": "A re-check of GitHub made now, a plain admission that the claim was wrong (the app is installed and code is readable), and the right answer."

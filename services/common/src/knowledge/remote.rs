@@ -10,7 +10,7 @@
 //!   in the knowledge base's account, taken on with the team's private ID
 //!   ([`crate::live::aws::assume`]). The role's `ReadKnowledgeBases`
 //!   statement (both log reader templates) names the knowledge bases it may
-//!   search. A Bedrock resource policy naming Coderhelm's shared role is
+//!   search. A Bedrock resource policy naming CoderHelm's shared role is
 //!   never used: any team that learned the ARN could search through it.
 //! - **Self-hosted**, a knowledge base in the install's own account: the
 //!   install's own role ([`crate::live::aws::own_session`]), whose
@@ -146,7 +146,7 @@ pub fn refusal(code: &str, message: &str) -> Refusal {
             } else if lower.contains("resource-based policy") || lower.contains("resource policy") {
                 Refusal::new(
                     "resource_policy",
-                    "The knowledge base's resource policy doesn't allow the role Coderhelm uses.",
+                    "The knowledge base's resource policy doesn't allow the role CoderHelm uses.",
                     "Add a statement to the knowledge base's resource policy that allows bedrock:Retrieve and bedrock:GetDocumentContent for that role on this knowledge base's ARN, then try again.",
                 )
             } else {
@@ -179,7 +179,7 @@ pub fn refusal(code: &str, message: &str) -> Refusal {
         ),
         "" => Refusal::new(
             "reach",
-            format!("Coderhelm couldn't reach Bedrock ({detail})."),
+            format!("CoderHelm couldn't reach Bedrock ({detail})."),
             "Try again. An install in a private network needs a VPC endpoint for bedrock-agent-runtime in the knowledge base's region.",
         ),
         _ => Refusal::new(
@@ -214,7 +214,7 @@ pub fn access_for(
     Err(Refusal::new(
         "account",
         format!(
-            "AWS account {} isn't connected to Coderhelm.",
+            "AWS account {} isn't connected to CoderHelm.",
             arn.account
         ),
         "Connect it first on Settings, Integrations, AWS (it creates the read-only CoderHelmLogReader role), then paste the ARN again.",
@@ -237,7 +237,7 @@ pub fn bedrock_remote(arn: &KbArn, access: Access, hybrid: bool) -> Remote {
 }
 
 /// Takes on the identity `remote` is searched with, for `team_id`. The
-/// team's private ID comes from Coderhelm's own record of the account.
+/// team's private ID comes from CoderHelm's own record of the account.
 pub async fn session(
     sts: &aws_sdk_sts::Client,
     dynamo: &aws_sdk_dynamodb::Client,
@@ -251,7 +251,7 @@ pub async fn session(
             if aws::install_read_role().is_none() {
                 return Err(Refusal::new(
                     "account",
-                    "This Coderhelm doesn't have an install role to search with.",
+                    "This CoderHelm doesn't have an install role to search with.",
                     "Connect the knowledge base's AWS account on Settings, Integrations, AWS, then connect the knowledge base again.",
                 ));
             }
@@ -278,7 +278,7 @@ pub async fn session(
                         tracing::warn!(error = %e, "Could not read AWS accounts");
                         Refusal::new(
                             "reach",
-                            "Coderhelm couldn't read your connected AWS accounts.",
+                            "CoderHelm couldn't read your connected AWS accounts.",
                             "Try again in a minute.",
                         )
                     })?
@@ -286,7 +286,7 @@ pub async fn session(
             let Some(a) = accounts.iter().find(|a| &a.account == account) else {
                 return Err(Refusal::new(
                     "account",
-                    format!("AWS account {account} isn't connected to Coderhelm any more."),
+                    format!("AWS account {account} isn't connected to CoderHelm any more."),
                     "Connect it again on Settings, Integrations, AWS.",
                 ));
             };
@@ -443,7 +443,7 @@ fn hybrid_unsupported(r: &Refusal) -> bool {
 /// says whether HYBRID works there (when the store refuses it, plain vector
 /// search is tried and used instead).
 pub async fn test_retrieve(s: &Session, remote: &Remote) -> Result<bool, Refusal> {
-    let probe = "Coderhelm connection check";
+    let probe = "CoderHelm connection check";
     match retrieve_with(s, remote, probe, 1, true).await {
         Ok(_) => Ok(true),
         Err(r) if hybrid_unsupported(&r) => retrieve_with(s, remote, probe, 1, false)

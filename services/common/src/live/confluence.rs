@@ -1,6 +1,6 @@
 //! Confluence Cloud through its REST API, with an Atlassian API token, with
 //! the Atlassian sign-in the team made for Knowledge (reading only), or
-//! through the Coderhelm app the team installed in its Jira ([`Access`]).
+//! through the CoderHelm app the team installed in its Jira ([`Access`]).
 //!
 //! Reads are GETs to the team's own `*.atlassian.net` site (or the same calls
 //! made by the Jira app): a page by id, a search, a page's children. The one write appends to the end of a page, and
@@ -191,13 +191,13 @@ pub fn text_to_storage(text: &str) -> String {
     out
 }
 
-/// How Coderhelm reaches Confluence.
+/// How CoderHelm reaches Confluence.
 #[derive(Debug, Clone, Copy)]
 pub enum Access<'a> {
     /// The connection's email and this API token (opened), straight to the
     /// site.
     Token(&'a str),
-    /// The team's Coderhelm Jira app: its Confluence web trigger and the
+    /// The team's CoderHelm Jira app: its Confluence web trigger and the
     /// shared secret it checks. The app makes the same calls with its own
     /// Confluence access (see `coderhelm-jira/src/confluence.js`).
     JiraApp { url: &'a str, secret: &'a str },
@@ -224,7 +224,7 @@ pub struct Answer {
     pub hidden: usize,
 }
 
-/// The calls Coderhelm makes. Nothing else can be sent.
+/// The calls CoderHelm makes. Nothing else can be sent.
 enum Op<'b> {
     WhoAmI,
     Page(&'b str),
@@ -308,7 +308,7 @@ impl Confluence<'_> {
                             "status": "current",
                             "title": title,
                             "body": { "representation": "storage", "value": format!("{old}{html}") },
-                            "version": { "number": version + 1, "message": "Added by Coderhelm" }
+                            "version": { "number": version + 1, "message": "Added by CoderHelm" }
                         })),
                     ),
                 };
@@ -326,7 +326,7 @@ impl Confluence<'_> {
                 if !url.starts_with("https://") {
                     return Err(StepError::new(
                         "reach",
-                        "The Coderhelm app in Jira hasn't shared its Confluence address.",
+                        "The CoderHelm app in Jira hasn't shared its Confluence address.",
                         "The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).",
                     ));
                 }
@@ -365,8 +365,8 @@ impl Confluence<'_> {
             }),
             401 if app => Err(StepError::new(
                 "sign_in",
-                "The Coderhelm app in Jira didn't accept Coderhelm's secret.",
-                "Open Coderhelm Settings in Jira and save them again.",
+                "The CoderHelm app in Jira didn't accept CoderHelm's secret.",
+                "Open CoderHelm Settings in Jira and save them again.",
             )),
             401 if signed_in => Err(StepError::new(
                 "sign_in",
@@ -385,7 +385,7 @@ impl Confluence<'_> {
             )),
             403 if app => Err(StepError::new(
                 "read",
-                "The Coderhelm app can't see this in Confluence.",
+                "The CoderHelm app can't see this in Confluence.",
                 "Give the app access to the space (space permissions), or use a page it can see.",
             )),
             403 => Err(StepError::new(
@@ -542,7 +542,7 @@ impl Confluence<'_> {
         }
         if !self.conn.may_write_page(id) {
             return Err(refused(
-                format!("Coderhelm may not write to page {id}."),
+                format!("CoderHelm may not write to page {id}."),
                 "An admin can allow it in Settings under Integrations, Confluence (writes on, and the page on the list). Put the text in your reply for a person to add.",
             ));
         }
@@ -893,7 +893,7 @@ mod tests {
         let http = Fake::answering(vec![(401, r#"{"error":"forbidden"}"#)]);
         let c = app_conn();
         let e = app(&c, &http).whoami().await.unwrap_err();
-        assert!(e.fix.contains("Coderhelm Settings in Jira"), "{}", e.fix);
+        assert!(e.fix.contains("CoderHelm Settings in Jira"), "{}", e.fix);
     }
 
     #[tokio::test]

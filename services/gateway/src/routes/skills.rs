@@ -7,7 +7,7 @@
 //! items; only admins connect, disconnect, sync or switch them. Reading and
 //! limits live in `common::skills`. Nothing from a repository is ever run.
 //!
-//! An agent's page shows the questions Coderhelm's agents put to it and the
+//! An agent's page shows the questions CoderHelm's agents put to it and the
 //! answers, and lets an admin try it with a question of their own. A try runs
 //! in the worker exactly as an agent's ask does: no tools, one turn.
 
@@ -209,7 +209,7 @@ pub async fn connect(
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Coderhelm's GitHub App isn't installed on that repository. Add it to the app's \
+            "CoderHelm's GitHub App isn't installed on that repository. Add it to the app's \
              repositories in GitHub, then try again.",
         ));
     }
@@ -528,7 +528,7 @@ pub async fn set_reviews(
 }
 
 /// POST /api/skills/recheck `{repo, path?}` — checks a repository's items
-/// (or one) again against what the team has in Coderhelm, now. One model
+/// (or one) again against what the team has in CoderHelm, now. One model
 /// call per item, done by the worker.
 pub async fn recheck(
     State(state): State<Arc<AppState>>,

@@ -487,7 +487,7 @@ pub async fn delete_source(
 }
 
 /// The team's private ID for AWS roles, made on first use and never changed.
-/// Only Coderhelm knows which team an ID belongs to, so a role that requires it
+/// Only CoderHelm knows which team an ID belongs to, so a role that requires it
 /// can only be used on that team's behalf.
 pub async fn external_id(
     dynamo: &aws_sdk_dynamodb::Client,

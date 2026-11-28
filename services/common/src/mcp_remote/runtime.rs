@@ -227,7 +227,7 @@ pub fn discovers(s: &ServerRecord) -> bool {
 /// The words for a sign-in page that is failing on the provider's side.
 pub fn provider_down(name: &str, status: u16) -> String {
     format!(
-        "{name}'s sign-in page is failing on {name}'s side (HTTP {status}), so Coderhelm didn't send you there. Nothing on your side needs changing. Try again in a few minutes."
+        "{name}'s sign-in page is failing on {name}'s side (HTTP {status}), so CoderHelm didn't send you there. Nothing on your side needs changing. Try again in a few minutes."
     )
 }
 
@@ -245,7 +245,7 @@ pub async fn probe_authorize(http: &dyn Http, name: &str, url: &str) -> Result<(
         Ok(r) if r.status >= 500 => Err(provider_down(name, r.status)),
         Ok(_) | Err(super::http::HttpError::Refused(_)) => Ok(()),
         Err(super::http::HttpError::Unreachable(m)) => Err(format!(
-            "Coderhelm couldn't reach {name}'s sign-in page ({m}). Try again in a few minutes."
+            "CoderHelm couldn't reach {name}'s sign-in page ({m}). Try again in a few minutes."
         )),
     }
 }
@@ -319,11 +319,11 @@ pub fn provider_error(provider: &str, code: &str, description: &str) -> String {
     };
     match code {
         "access_denied" if desc.is_empty() => format!(
-            "{who} answered access_denied: access wasn't granted. Either Cancel was chosen on its sign-in page, or {who} doesn't let this account use Coderhelm's app (for example, the app isn't shared with your organization, or your account can't reach the site). Start again, and ask an admin of {who} if it keeps happening."
+            "{who} answered access_denied: access wasn't granted. Either Cancel was chosen on its sign-in page, or {who} doesn't let this account use CoderHelm's app (for example, the app isn't shared with your organization, or your account can't reach the site). Start again, and ask an admin of {who} if it keeps happening."
         ),
         "access_denied" => format!("{who} didn't grant access (access_denied).{said}"),
         "invalid_scope" => format!(
-            "{who} refused the permissions Coderhelm asked for (invalid_scope).{said} Whoever set up the app must add every scope listed in the sign-in setup to it."
+            "{who} refused the permissions CoderHelm asked for (invalid_scope).{said} Whoever set up the app must add every scope listed in the sign-in setup to it."
         ),
         "unauthorized_client" | "invalid_client" | "invalid_request" => format!(
             "{who} refused the sign-in request ({code}).{said} The app's settings (client id, redirect address) don't match what {who} has registered."
@@ -470,7 +470,7 @@ impl Runtime {
         serde_json::from_slice(&plain).map_err(|_| "stored tokens are not valid".to_string())
     }
 
-    /// Coderhelm's client on the server's authorization server, its secret
+    /// CoderHelm's client on the server's authorization server, its secret
     /// opened for this request.
     pub async fn client(&self, s: &ServerRecord) -> Result<Client, String> {
         let o = s
@@ -478,7 +478,7 @@ impl Runtime {
             .as_ref()
             .ok_or("This server doesn't sign in with OAuth.")?;
         if o.client_id.is_empty() {
-            return Err("Coderhelm has no client on this server's sign-in server yet.".into());
+            return Err("CoderHelm has no client on this server's sign-in server yet.".into());
         }
         let client_secret = if o.client_secret_sealed.is_empty() {
             None
@@ -1022,7 +1022,7 @@ impl Runtime {
         Err(format!("{}: the server didn't answer.", s.name))
     }
 
-    /// Calls a tool for Coderhelm itself (a knowledge source reading through
+    /// Calls a tool for CoderHelm itself (a knowledge source reading through
     /// a person's sign-in), not for an agent: the tool doesn't need to be on
     /// the agents' allow list, so the caller must only ever name read-only
     /// tools it knows. Signs with the owner's connection (renewed when about
@@ -1060,7 +1060,7 @@ impl Runtime {
         Err(ConnError::Temporary("The server didn't answer.".into()))
     }
 
-    /// Starts a sign-in: makes sure Coderhelm has a client on the server's
+    /// Starts a sign-in: makes sure CoderHelm has a client on the server's
     /// authorization server (metadata document, else dynamic registration),
     /// records the PKCE verifier and the expected issuer against a fresh
     /// `state` bound to this person, and returns where to send their browser.
@@ -1168,7 +1168,7 @@ impl Runtime {
     /// authorization server's metadata) unless they were read less than
     /// [`DISCOVERY_TTL_SECS`] ago (`force` reads them anyway). A catalog
     /// server the vendor moved gets the catalog's new address first. The
-    /// client Coderhelm has on the authorization server is kept while the
+    /// client CoderHelm has on the authorization server is kept while the
     /// issuer is the same; a new issuer gets a new client. Saved when
     /// anything changed. When the server can't be asked, the saved settings
     /// stand (the sign-in itself then says what is wrong).
@@ -1262,7 +1262,7 @@ impl Runtime {
                     o.registration = Registration::Dynamic.as_str().into();
                 }
                 Registration::Manual => {
-                    return Err("This server doesn't let Coderhelm register itself. Register an OAuth app with the vendor (redirect address below) and paste its client id.".into())
+                    return Err("This server doesn't let CoderHelm register itself. Register an OAuth app with the vendor (redirect address below) and paste its client id.".into())
                 }
             }
             s.oauth = Some(o.clone());
@@ -1465,7 +1465,7 @@ impl Runtime {
         }
         let resp = self.http.send(req).await.map_err(|e| {
             fail(
-                format!("Coderhelm couldn't reach the sign-in server: {e}"),
+                format!("CoderHelm couldn't reach the sign-in server: {e}"),
                 "",
             )
         })?;
@@ -2237,7 +2237,7 @@ mod tests {
             busy(r.rt.auth_header(&s, &Owner::Team, false).await.unwrap_err());
         assert!(limited && after == Some(120), "{why}");
         assert!(
-            why.contains("asked Coderhelm to slow down (HTTP 429)"),
+            why.contains("asked CoderHelm to slow down (HTTP 429)"),
             "{why}"
         );
         // A wait longer than the run's own is not slept through.

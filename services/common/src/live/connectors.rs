@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::aws::AwsTarget;
 
 const PREFIX: &str = "CONNECTOR#";
-/// A Confluence connection reached through the team's installed Coderhelm
+/// A Confluence connection reached through the team's installed CoderHelm
 /// Jira app instead of an API token.
 pub const VIA_JIRA_APP: &str = "jira_app";
 /// A Confluence connection reached with the Atlassian sign-in the team made
@@ -151,8 +151,8 @@ pub struct Connector {
     pub write_enabled: bool,
     /// Confluence page ids an append may touch. Nothing else is writable.
     pub write_pages: Vec<String>,
-    /// Confluence: how Coderhelm reaches it. Empty: the API token above.
-    /// [`VIA_JIRA_APP`]: through the Coderhelm app installed in the team's
+    /// Confluence: how CoderHelm reaches it. Empty: the API token above.
+    /// [`VIA_JIRA_APP`]: through the CoderHelm app installed in the team's
     /// Jira (no token; the site is the app's site).
     pub via: String,
     /// Metrics and Airflow: the team's AWS role (the log reader).
@@ -347,7 +347,7 @@ impl Connector {
         })
     }
 
-    /// Reached through the team's Coderhelm Jira app, not a key of its own.
+    /// Reached through the team's CoderHelm Jira app, not a key of its own.
     pub fn via_jira_app(&self) -> bool {
         self.via == VIA_JIRA_APP
     }

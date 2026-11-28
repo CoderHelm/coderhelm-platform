@@ -6069,7 +6069,7 @@ impl GitHubClient {
         self.post_empty(&url, &serde_json::json!({})).await
     }
 
-    /// Deletes a branch. Used only for the short-lived branches Coderhelm
+    /// Deletes a branch. Used only for the short-lived branches CoderHelm
     /// makes itself to check a generated test against older code.
     pub async fn delete_branch(
         &self,
@@ -6192,7 +6192,7 @@ impl GitHubClient {
         }
         // Label doesn't exist — create it
         let create_url = format!("{API_BASE}/repos/{owner}/{repo}/labels");
-        let payload = serde_json::json!({ "name": label, "color": "7B61FF", "description": "Managed by Coderhelm" });
+        let payload = serde_json::json!({ "name": label, "color": "7B61FF", "description": "Managed by CoderHelm" });
         self.post(&create_url, &payload).await?;
         Ok(())
     }

@@ -195,7 +195,7 @@ impl Run {
 pub enum IngestOutcome {
     /// Claimed and still being read.
     Reading,
-    /// The run uploaded no test report Coderhelm can read.
+    /// The run uploaded no test report CoderHelm can read.
     NoTests,
     /// The run's tests were read.
     Read {
@@ -291,7 +291,7 @@ pub struct Cause {
     pub out_of_date: Option<String>,
 }
 
-/// A pull request as Coderhelm last read it from GitHub.
+/// A pull request as CoderHelm last read it from GitHub.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSeen {
     pub url: String,
@@ -340,7 +340,7 @@ pub struct Release {
     pub hours: u32,
 }
 
-/// What Coderhelm is doing about a quarantined test, beyond its health.
+/// What CoderHelm is doing about a quarantined test, beyond its health.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Care {
     /// The run writing the current fix.
@@ -523,7 +523,7 @@ pub struct Settings {
     /// tests run against (see [`super::report_source`]).
     #[serde(default)]
     pub report_sources: Vec<super::report_source::ReportSource>,
-    /// Fix and removal runs Coderhelm starts by itself, per repository per
+    /// Fix and removal runs CoderHelm starts by itself, per repository per
     /// week. Each is a full coding run, so this bounds what they cost;
     /// a person's request is never counted.
     #[serde(default = "default_auto_fixes_per_week")]

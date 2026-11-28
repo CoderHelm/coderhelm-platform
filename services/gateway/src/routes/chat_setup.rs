@@ -1,10 +1,10 @@
-//! Chat's `coderhelm_setup` lookup: what Coderhelm is set up to do for the
+//! Chat's `coderhelm_setup` lookup: what CoderHelm is set up to do for the
 //! asker's team, checked when it is called. Each connection is checked
 //! with the same test the integrations page uses (GitHub's installation and
-//! token, `common::jira_connection` for Jira), Coderhelm's runs over the
+//! token, `common::jira_connection` for Jira), CoderHelm's runs over the
 //! last 30 days are counted from the runs themselves, and the records the
 //! asker may read (reviews, findings, alerts, quarantined tests) are counted
-//! from the pages that show them. With it comes what Coderhelm does, in
+//! from the pages that show them. With it comes what CoderHelm does, in
 //! plain words, each with a question to ask.
 //!
 //! It is what an orientation ("I'm new, what can you do for me?"), a
@@ -26,7 +26,7 @@ pub const RUN_DAYS: u32 = 30;
 pub fn def() -> Value {
     json!({
         "name": SETUP,
-        "description": "What Coderhelm is set up to do for this team, checked now: each connection (GitHub, Jira, connected apps) with exactly what works and what doesn't, the repositories and knowledge bases, how many runs Coderhelm made in the last 30 days and how they ended, how many reviews, findings, alerts and quarantined tests it keeps, the asker's Coderhelm role, what Chat can read for this answer and what it can't do. Also what Coderhelm does, each with an example question. Call it for an orientation (\"I'm new\", \"what can you do for me\"), for whether Chat or Coderhelm can do something, before any claim about what is connected or how much Coderhelm does, and again whenever the person questions such a claim. No input.",
+        "description": "What CoderHelm is set up to do for this team, checked now: each connection (GitHub, Jira, connected apps) with exactly what works and what doesn't, the repositories and knowledge bases, how many runs CoderHelm made in the last 30 days and how they ended, how many reviews, findings, alerts and quarantined tests it keeps, the asker's CoderHelm role, what Chat can read for this answer and what it can't do. Also what CoderHelm does, each with an example question. Call it for an orientation (\"I'm new\", \"what can you do for me\"), for whether Chat or CoderHelm can do something, before any claim about what is connected or how much CoderHelm does, and again whenever the person questions such a claim. No input.",
         "input_schema": {"type": "object", "properties": {}}
     })
 }
@@ -76,7 +76,7 @@ pub struct Counted {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Setup {
     pub checked_at: String,
-    /// The asker's Coderhelm role, and whether it may change integrations.
+    /// The asker's CoderHelm role, and whether it may change integrations.
     pub role: String,
     pub can_change_integrations: bool,
     pub github_linked: bool,
@@ -89,7 +89,7 @@ pub struct Setup {
     pub reads: Vec<String>,
 }
 
-/// One thing Coderhelm does.
+/// One thing CoderHelm does.
 pub struct Feature {
     pub name: &'static str,
     pub does: &'static str,
@@ -102,19 +102,19 @@ pub struct Feature {
 pub const FEATURES: &[Feature] = &[
     Feature {
         name: "Tickets to pull requests",
-        does: "A Jira ticket or GitHub issue with the coderhelm label (or a /coderhelm comment) becomes a run: Coderhelm plans the change, writes it on a coderhelm/ branch, runs the build and tests, reviews its own work and opens the pull request. It then fixes failing CI, answers review comments and resolves conflicts.",
+        does: "A Jira ticket or GitHub issue with the coderhelm label (or a /coderhelm comment) becomes a run: CoderHelm plans the change, writes it on a coderhelm/ branch, runs the build and tests, reviews its own work and opens the pull request. It then fixes failing CI, answers review comments and resolves conflicts.",
         helps: "engineers, engineering managers",
-        ask: "What's Coderhelm running right now?",
+        ask: "What's CoderHelm running right now?",
     },
     Feature {
         name: "Pull request reviews",
         does: "Reviews pull requests with the review label: line comments, a risk level, and a verdict that asks for changes only for a named, evidenced problem.",
         helps: "engineers, tech leads, engineering leaders",
-        ask: "What did Coderhelm's reviews flag this week?",
+        ask: "What did CoderHelm's reviews flag this week?",
     },
     Feature {
         name: "Where work stands",
-        does: "Chat answers from the team's tickets, pull requests and Coderhelm's runs, with the date each last changed.",
+        does: "Chat answers from the team's tickets, pull requests and CoderHelm's runs, with the date each last changed.",
         helps: "engineering leaders, product managers, engineering managers",
         ask: "Where are we on the checkout redesign?",
     },
@@ -146,12 +146,12 @@ pub const FEATURES: &[Feature] = &[
         name: "Team controls",
         does: "Agent permissions (allow, ask or deny each action), custom roles, monthly token limits, usage and audit records, and an API and MCP server for the team's own AI tools.",
         helps: "engineering leaders, admins",
-        ask: "What can Coderhelm's agents do without asking us?",
+        ask: "What can CoderHelm's agents do without asking us?",
     },
 ];
 
 /// What Chat itself can't do, whatever is connected.
-pub const CHAT_CANNOT: &str = "Chat only reads: it can't change code, settings or records, and it can't run commands, scripts, tests or deploys. To have Coderhelm change code, label a ticket or issue for a run.";
+pub const CHAT_CANNOT: &str = "Chat only reads: it can't change code, settings or records, and it can't run commands, scripts, tests or deploys. To have CoderHelm change code, label a ticket or issue for a run.";
 
 fn count_words(c: &Counted) -> String {
     match &c.n {
@@ -164,7 +164,7 @@ fn count_words(c: &Counted) -> String {
 fn runs_words(t: &Tally) -> String {
     if t.started == 0 {
         return format!(
-            "Coderhelm's runs in the last {} days: none started.",
+            "CoderHelm's runs in the last {} days: none started.",
             t.days
         );
     }
@@ -181,7 +181,7 @@ fn runs_words(t: &Tally) -> String {
     }
     let repos: Vec<String> = t.repos.iter().map(|(r, n)| format!("{r} ({n})")).collect();
     format!(
-        "Coderhelm's runs in the last {} days: {}{} started ({}); {} opened a pull request; by repository: {}; the newest started {}.",
+        "CoderHelm's runs in the last {} days: {}{} started ({}); {} opened a pull request; by repository: {}; the newest started {}.",
         t.days,
         if t.capped { "at least " } else { "" },
         t.started,
@@ -192,7 +192,7 @@ fn runs_words(t: &Tally) -> String {
     )
 }
 
-/// The team's setup as a source the answer cites, and what Coderhelm does
+/// The team's setup as a source the answer cites, and what CoderHelm does
 /// as another. Returns the text the model reads and the step's summary.
 pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
     let mut lines = vec![format!(
@@ -204,7 +204,7 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
         lines.push(format!("- {}: {}", c.name, c.check.words()));
     }
     lines.push(format!(
-        "Repositories Coderhelm works in: {}{}",
+        "Repositories CoderHelm works in: {}{}",
         s.repos.len(),
         if s.repos.is_empty() {
             String::new()
@@ -241,13 +241,13 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
     match &s.runs {
         Some(Ok(t)) => lines.push(runs_words(t)),
         Some(Err(e)) => lines.push(format!(
-            "Coderhelm's runs couldn't be counted just now ({e})."
+            "CoderHelm's runs couldn't be counted just now ({e})."
         )),
-        None => lines.push("Coderhelm's runs: this person's role can't see runs.".into()),
+        None => lines.push("CoderHelm's runs: this person's role can't see runs.".into()),
     }
     if !s.records.is_empty() {
         lines.push(format!(
-            "Records Coderhelm keeps that this person can see: {}.",
+            "Records CoderHelm keeps that this person can see: {}.",
             s.records
                 .iter()
                 .map(count_words)
@@ -256,7 +256,7 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
         ));
     }
     lines.push(format!(
-        "The person asking: Coderhelm role {}{}; GitHub account {}.",
+        "The person asking: CoderHelm role {}{}; GitHub account {}.",
         if s.role.is_empty() {
             "unknown"
         } else {
@@ -282,7 +282,7 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
     lines.push(CHAT_CANNOT.into());
     let team = reg.add(SourceRef {
         kind: "coderhelm".into(),
-        title: "Coderhelm for this team".into(),
+        title: "CoderHelm for this team".into(),
         loc: "Settings and runs".into(),
         as_of: s.checked_at.clone(),
         passage: lines.join("\n"),
@@ -300,8 +300,8 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
         .collect();
     let what = reg.add(SourceRef {
         kind: "coderhelm".into(),
-        title: "What Coderhelm does".into(),
-        loc: "Coderhelm".into(),
+        title: "What CoderHelm does".into(),
+        loc: "CoderHelm".into(),
         passage: features.join("\n"),
         url: Some("https://docs.coderhelm.com".into()),
         ..Default::default()
@@ -332,12 +332,12 @@ pub fn render(s: &Setup, reg: &mut Registry) -> (String, String) {
 pub fn github_check(installation: Option<u64>, token: bool, repos: usize) -> Check {
     match (installation, token) {
         (Some(_), true) => Check::Ok(format!(
-            "Coderhelm's GitHub app is installed and its token works; {repos} repositories enabled"
+            "CoderHelm's GitHub app is installed and its token works; {repos} repositories enabled"
         )),
         (Some(_), false) => {
             Check::Failed("the GitHub app is installed, but its token couldn't be fetched".into())
         }
-        (None, _) => Check::Off("Coderhelm's GitHub app isn't installed for this team".into()),
+        (None, _) => Check::Off("CoderHelm's GitHub app isn't installed for this team".into()),
     }
 }
 
@@ -460,7 +460,7 @@ mod tests {
                 },
                 Counted {
                     what: "open security findings",
-                    n: Err("Coderhelm couldn't read the security findings just now.".into()),
+                    n: Err("CoderHelm couldn't read the security findings just now.".into()),
                     at_least: false,
                 },
             ],
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(reg.len(), 2);
         assert!(text.contains("id=\"S1\"") && text.contains("id=\"S2\""));
         assert!(
-            text.contains("GitHub: works: Coderhelm's GitHub app is installed"),
+            text.contains("GitHub: works: CoderHelm's GitHub app is installed"),
             "{text}"
         );
         assert!(text.contains("Jira: works: Jira is connected"), "{text}");
@@ -488,7 +488,7 @@ mod tests {
         assert!(text.contains("31 opened a pull request"));
         assert!(text.contains("pull request reviews: at least 100"));
         assert!(text.contains("open security findings: couldn't be counted just now"));
-        assert!(text.contains("Coderhelm role admin (can change integrations)"));
+        assert!(text.contains("CoderHelm role admin (can change integrations)"));
         assert!(text.contains(CHAT_CANNOT));
         for f in FEATURES {
             assert!(text.contains(f.name) && text.contains(f.ask), "{}", f.name);
@@ -524,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             github_check(None, false, 0),
-            Check::Off("Coderhelm's GitHub app isn't installed for this team".into())
+            Check::Off("CoderHelm's GitHub app isn't installed for this team".into())
         );
     }
 

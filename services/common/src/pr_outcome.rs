@@ -1,4 +1,4 @@
-//! What happened to a pull request Coderhelm opened, read from GitHub's PR
+//! What happened to a pull request CoderHelm opened, read from GitHub's PR
 //! object: merged (when, by whom), closed without merging, or still open.
 //! Shared by the merge webhook and the backfill so both record the same
 //! fields the analytics read.
@@ -38,7 +38,7 @@ pub fn outcome(pr: &Value) -> Outcome {
     Outcome::Open
 }
 
-/// Commits on a pull request that a person pushed (not Coderhelm, not a bot)
+/// Commits on a pull request that a person pushed (not CoderHelm, not a bot)
 /// and that change the work itself. A merge commit (GitHub's "Update
 /// branch", or a person merging the base in) brings other people's merged
 /// work along; counting it made every updated PR look rewritten by people.

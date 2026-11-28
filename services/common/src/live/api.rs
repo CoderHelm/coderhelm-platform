@@ -145,7 +145,7 @@ async fn send(
         StepError::new(
             "reach",
             format!("We couldn't reach {} ({}).", ep.host, http_why(&e)),
-            "Check the address for a typo. If your API only accepts approved callers, it needs to allow Coderhelm.",
+            "Check the address for a typo. If your API only accepts approved callers, it needs to allow CoderHelm.",
         )
     };
     let client = reqwest::Client::builder()
@@ -398,7 +398,7 @@ pub async fn connect_checks(url: &str, key: &str) -> ConnectReport {
     });
 
     let writes = match &schema {
-        Some(s) if s.has_mutations => "This API can also change data. Coderhelm can't: anything that isn't a pure read is refused before it is sent.",
+        Some(s) if s.has_mutations => "This API can also change data. CoderHelm can't: anything that isn't a pure read is refused before it is sent.",
         _ => "Anything that isn't a pure read is refused before it is sent.",
     };
     checks.push(Check::pass("read_only", L_READ_ONLY, writes));

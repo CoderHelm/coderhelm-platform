@@ -58,7 +58,7 @@ pub const ROLES: &[RoleInfo] = &[
         key: "member",
         label: "Member",
         level: 1,
-        summary: "Works with Coderhelm: plans, runs, reviews and recommendations.",
+        summary: "Works with CoderHelm: plans, runs, reviews and recommendations.",
         assignable: true,
     },
     RoleInfo {
@@ -591,7 +591,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "learning",
-        label: "Pin a prompt variant, revert or restore what Coderhelm learned, and tune the reward weights",
+        label: "Pin a prompt variant, revert or restore what CoderHelm learned, and tune the reward weights",
 
         short_label: "Manage what agents learned",
         min_role: "admin",
@@ -846,7 +846,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "support",
-        label: "Let Coderhelm support into the workspace, and manage every support ticket the team files",
+        label: "Let CoderHelm support into the workspace, and manage every support ticket the team files",
 
         short_label: "Manage support access",
         min_role: "admin",

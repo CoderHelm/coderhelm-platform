@@ -693,7 +693,7 @@ mod tests {
         for (author, kind, text) in [
             ("CoderHelm", "app", "Questions only a person can answer"),
             (
-                "Coderhelm",
+                "Coderhelm", // brand-spelling: allow: Jira's name for the app
                 "",
                 "I'm building the rest of the plan meanwhile",
             ),

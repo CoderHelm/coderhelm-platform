@@ -15,7 +15,7 @@ A **hybrid** install runs entirely in your AWS account, like any self-hosted Cod
 
 Each part is a separate choice, at install time (the [install guide](/self-host/install/)) or later in **Settings, System, Hybrid**. **Fully private** (your own domain or the AWS address, your own GitHub App and apps) sends nothing to CoderHelm and needs no registration.
 
-On a hybrid install, **Other apps** is one choice for the whole install: **Use Coderhelm's apps (easiest)**, the default, or **Fully private** ([Other apps](#other-apps)). That only decides which app a sign-in goes through: nothing reaches your install or CoderHelm until someone connects a tool.
+On a hybrid install, **Other apps** is one choice for the whole install: **Use CoderHelm's apps (easiest)**, the default, or **Fully private** ([Other apps](#other-apps)). That only decides which app a sign-in goes through: nothing reaches your install or CoderHelm until someone connects a tool.
 
 ## Trust model
 
@@ -151,7 +151,7 @@ The Setup checks show the link as `hybrid_jira` (in Settings, Setup and the inst
 
 **Settings, System, Hybrid, Other apps** is one choice for the whole install. The install guide offers the same choice under **What CoderHelm sets up for you** and applies it when the install registers.
 
-- **Use Coderhelm's apps (easiest)** is the default. Every tool CoderHelm has an app for uses it: today Atlassian (the Jira app and the Confluence sign-in), Notion, Google Drive and Figma. A tool CoderHelm adds in a later release is on as soon as your install runs that release, with nothing more to choose.
+- **Use CoderHelm's apps (easiest)** is the default. Every tool CoderHelm has an app for uses it: today Atlassian (the Jira app and the Confluence sign-in), Notion, Google Drive and Figma. A tool CoderHelm adds in a later release is on as soon as your install runs that release, with nothing more to choose.
 - **Fully private** means no tool signs in or sends events through CoderHelm. Each tool uses your team's own app, which you set up on that tool's card in **Settings, Integrations**.
 
 GitHub is not part of this choice: it keeps its own, under **GitHub** on the same page.
@@ -162,7 +162,7 @@ A few things hold either way:
 - **Nothing starts by itself.** With CoderHelm's apps, **Connect** on a tool signs in through CoderHelm's app; until someone connects, no sign-in exists, no event is relayed and nothing is synced. Jira events come through only once CoderHelm's Jira app is installed on your site with your install id, or a site is linked.
 - **A tool CoderHelm can't offer yet** (its app for that provider isn't set up on the hosted side) is shown as not ready and uses your own app until it is.
 
-An install that chose per tool in an earlier release moves to this choice once, on its first start after the update: if any tool was on CoderHelm's app, it gets **Use Coderhelm's apps**; if every tool chosen was on its own app, it gets **Fully private**. For one release, the settings API still takes the older `apps` (per tool) and `integrations` fields: any tool on CoderHelm's app means CoderHelm's apps, and only own apps means fully private. New callers send `apps_mode`, `coderhelm` or `private`.
+An install that chose per tool in an earlier release moves to this choice once, on its first start after the update: if any tool was on CoderHelm's app, it gets **Use CoderHelm's apps**; if every tool chosen was on its own app, it gets **Fully private**. For one release, the settings API still takes the older `apps` (per tool) and `integrations` fields: any tool on CoderHelm's app means CoderHelm's apps, and only own apps means fully private. New callers send `apps_mode`, `coderhelm` or `private`.
 
 ## Integrations
 

@@ -19,7 +19,7 @@ use super::discovery::AuthServer;
 use super::http::{HttpRequest, HttpResponse};
 
 /// The name the sign-in page shows.
-pub const CLIENT_NAME: &str = "Coderhelm";
+pub const CLIENT_NAME: &str = "CoderHelm";
 
 fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -27,7 +27,7 @@ fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-/// A PKCE pair: the verifier stays with Coderhelm, the challenge goes in the
+/// A PKCE pair: the verifier stays with CoderHelm, the challenge goes in the
 /// authorization address.
 #[derive(Clone)]
 pub struct Pkce {
@@ -163,7 +163,7 @@ impl ClientAuth {
     }
 }
 
-/// The OAuth client Coderhelm signs in as on one authorization server.
+/// The OAuth client CoderHelm signs in as on one authorization server.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Client {
     pub client_id: String,
@@ -183,7 +183,7 @@ impl std::fmt::Debug for Client {
 /// How a server's client id was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registration {
-    /// Coderhelm's published Client ID Metadata Document.
+    /// CoderHelm's published Client ID Metadata Document.
     MetadataDocument,
     /// RFC 7591 dynamic registration.
     Dynamic,
@@ -203,7 +203,7 @@ impl Registration {
 
 /// Which registration to use, in the spec's order of preference after a
 /// pre-registered client: a metadata document (when the server supports it
-/// and Coderhelm publishes one), then dynamic registration, then asking.
+/// and CoderHelm publishes one), then dynamic registration, then asking.
 pub fn choose_registration(a: &AuthServer, metadata_document_url: Option<&str>) -> Registration {
     if a.cimd_supported && metadata_document_url.is_some() {
         Registration::MetadataDocument
@@ -308,17 +308,17 @@ pub fn registration_refused(status: u16, doc: &serde_json::Value) -> String {
         || why.to_ascii_lowercase().contains("not approved");
     if approved_only {
         return format!(
-            "{APPROVED_APPS_ONLY}, so Coderhelm can't sign in to it from this install. Use a key instead."
+            "{APPROVED_APPS_ONLY}, so CoderHelm can't sign in to it from this install. Use a key instead."
         );
     }
     if why.is_empty() && code.is_empty() {
         format!(
-            "The sign-in server turned Coderhelm away (HTTP {status}) without saying why. Try again in a minute, or use a key instead."
+            "The sign-in server turned CoderHelm away (HTTP {status}) without saying why. Try again in a minute, or use a key instead."
         )
     } else {
         let said = if why.is_empty() { code } else { why };
         format!(
-            "The sign-in server turned Coderhelm away (HTTP {status}): {}. Use a key instead.",
+            "The sign-in server turned CoderHelm away (HTTP {status}): {}. Use a key instead.",
             crate::truncate_str(said, 200).trim_end_matches('.')
         )
     }
@@ -332,7 +332,7 @@ pub fn parse_registration(r: &HttpResponse) -> Result<Client, String> {
     }
     let client_id = doc["client_id"].as_str().unwrap_or("").to_string();
     if client_id.is_empty() {
-        return Err("The sign-in server registered Coderhelm but sent no client id.".into());
+        return Err("The sign-in server registered CoderHelm but sent no client id.".into());
     }
     let client_secret = doc["client_secret"]
         .as_str()
@@ -562,7 +562,7 @@ pub fn sign_in_unavailable(provider: &str, status: u16, rate_limited: bool) -> S
         format!("{}'s", provider.trim())
     };
     let what = if rate_limited {
-        "asked Coderhelm to slow down"
+        "asked CoderHelm to slow down"
     } else {
         "was briefly unavailable"
     };
@@ -752,7 +752,7 @@ mod tests {
             sign_in_unavailable(&who, 503, false),
             "Atlassian's sign-in server was briefly unavailable (HTTP 503); retrying."
         );
-        // A hybrid install renews through Coderhelm's broker: the provider
+        // A hybrid install renews through CoderHelm's broker: the provider
         // comes from the source it is for.
         assert_eq!(
             sign_in_provider(
@@ -776,7 +776,7 @@ mod tests {
         );
         assert_eq!(
             sign_in_unavailable("Slack", 429, true),
-            "Slack's sign-in server asked Coderhelm to slow down (HTTP 429); retrying."
+            "Slack's sign-in server asked CoderHelm to slow down (HTTP 429); retrying."
         );
         for s in [
             sign_in_unavailable("Atlassian", 503, false),
@@ -826,7 +826,7 @@ mod tests {
         );
         assert_eq!(
             m,
-            "The sign-in server turned Coderhelm away (HTTP 400): scope is too long. Use a key instead."
+            "The sign-in server turned CoderHelm away (HTTP 400): scope is too long. Use a key instead."
         );
     }
 

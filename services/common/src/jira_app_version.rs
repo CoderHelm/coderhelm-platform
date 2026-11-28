@@ -1,4 +1,4 @@
-//! Which version of the Coderhelm Jira app a site runs, and what it lacks.
+//! Which version of the CoderHelm Jira app a site runs, and what it lacks.
 //!
 //! Forge rolls a minor version out to every site by itself, but a site on an
 //! older major version stays there until its Jira admin accepts the update.
@@ -314,16 +314,16 @@ pub fn assess(seen: Option<&Seen>, latest: Option<&Latest>, _site: &str) -> Opti
         format!(" Missing: {}.", missing.join(", "))
     };
     let message = format!(
-        "Your Jira site runs an older Coderhelm app {what}.{lacks} {}",
+        "Your Jira site runs an older CoderHelm app {what}.{lacks} {}",
         admin_steps(&install_url)
     );
     let run_note = if missing.is_empty() {
         format!(
-            "Comments on this ticket may be incomplete: its Jira site runs an older Coderhelm app {what}. An Atlassian site admin can accept the update in Atlassian Administration, Connected apps."
+            "Comments on this ticket may be incomplete: its Jira site runs an older CoderHelm app {what}. An Atlassian site admin can accept the update in Atlassian Administration, Connected apps."
         )
     } else {
         format!(
-            "Comments on this ticket may be incomplete: its Jira site runs an older Coderhelm app {what} without {}. An Atlassian site admin can accept the update in Atlassian Administration, Connected apps.",
+            "Comments on this ticket may be incomplete: its Jira site runs an older CoderHelm app {what} without {}. An Atlassian site admin can accept the update in Atlassian Administration, Connected apps.",
             missing.join(", ")
         )
     };
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(b.manage_url, "https://admin.atlassian.com/");
         assert_eq!(b.install_url, "");
         assert!(b.message.starts_with(
-            "Your Jira site runs an older Coderhelm app (version 6.8.0, latest 6.11.0). Missing: "
+            "Your Jira site runs an older CoderHelm app (version 6.8.0, latest 6.11.0). Missing: "
         ));
         assert!(b.message.contains("threaded replies"));
         assert!(b.message.ends_with(ADMIN_STEPS));

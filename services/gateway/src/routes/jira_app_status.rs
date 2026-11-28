@@ -1,4 +1,4 @@
-//! Whether the team's Jira site runs the latest Coderhelm Jira app
+//! Whether the team's Jira site runs the latest CoderHelm Jira app
 //! (`common::jira_app_version`).
 //!
 //! Every Forge event and registration carries the app's version; [`record`]

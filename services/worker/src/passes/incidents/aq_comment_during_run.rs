@@ -126,7 +126,7 @@ async fn an_answer_written_while_the_run_builds_is_acknowledged_read_and_applied
     // CoderHelm's own reply comes back as a comment event: never read.
     let own = (
         "10043".to_string(),
-        "Coderhelm".to_string(),
+        "Coderhelm".to_string(), // brand-spelling: allow: Jira's name for the app
         "app".to_string(),
         tc::ack_reply(),
     );

@@ -463,7 +463,7 @@ fn apply_reader_fields(source: &mut Source, body: &Value) -> Result<(), (StatusC
                 if u.is_empty() || u.len() > 200 || u.chars().any(char::is_control) {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
-                        "Enter the cluster user Coderhelm signs in as.",
+                        "Enter the cluster user CoderHelm signs in as.",
                     ));
                 }
                 source.user = u.to_string();
@@ -1628,7 +1628,7 @@ async fn target_from(
     Ok(t)
 }
 
-/// Proves Coderhelm can use the role, and that nobody can without the private
+/// Proves CoderHelm can use the role, and that nobody can without the private
 /// ID. Returns the session and the checks to show.
 async fn role_checks(
     state: &AppState,
@@ -1639,7 +1639,7 @@ async fn role_checks(
     if live_aws::opens_without_private_id(&state.sts, t).await {
         let e = StepError::new(
             "sign_in",
-            "That role can be used without your private ID, so other Coderhelm accounts could reach it.",
+            "That role can be used without your private ID, so other CoderHelm accounts could reach it.",
             "Run the setup script again: it puts the private ID back on the role.",
         );
         return (
@@ -1659,7 +1659,7 @@ async fn role_checks(
                 id: "role",
                 label: LABEL,
                 ok: true,
-                detail: "Coderhelm can use the role, and only with your private ID.".into(),
+                detail: "CoderHelm can use the role, and only with your private ID.".into(),
                 fix: None,
             }],
             Ok(s.into_session()),
@@ -2166,7 +2166,7 @@ pub async fn private_network_plan(
     if !available {
         return Ok(Json(json!({
             "available": false,
-            "why": "This Coderhelm runs outside your AWS account, so it can't reach inside your VPC. Give the cluster a read-only https address on the internet, or run Coderhelm self-hosted in the cluster's AWS account and add a private network there.",
+            "why": "This CoderHelm runs outside your AWS account, so it can't reach inside your VPC. Give the cluster a read-only https address on the internet, or run CoderHelm self-hosted in the cluster's AWS account and add a private network there.",
         })));
     }
     let host = reqwest::Url::parse(&source.url)

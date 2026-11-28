@@ -25,9 +25,12 @@ pub const SETUP_BRANCH: &str = "coderhelm/e2e-results-setup";
 /// The artifact the upload step writes. Any artifact is read; the name only
 /// makes the step easy to recognise.
 pub const UPLOAD_ARTIFACT: &str = "coderhelm-e2e-results";
-pub const UPLOAD_STEP_NAME: &str = "Upload E2E results for Coderhelm";
+pub const UPLOAD_STEP_NAME: &str = "Upload E2E results for CoderHelm";
+/// The name earlier setup pull requests gave the upload step, still in
+/// the workflows they changed.
+const EARLIER_UPLOAD_STEP_NAME: &str = "Upload E2E results for Coderhelm"; // brand-spelling: allow: in teams' workflows
 pub const QUARANTINE_STEP_ID: &str = "coderhelm_quarantine";
-pub const QUARANTINE_STEP_NAME: &str = "Get quarantined tests from Coderhelm";
+pub const QUARANTINE_STEP_NAME: &str = "Get quarantined tests from CoderHelm";
 /// Where the quarantine step asks for the list: this install's API (a
 /// self-hosted install has its own address).
 pub fn quarantine_url() -> String {
@@ -56,7 +59,7 @@ pub const JEST_CONFIGS: &[&str] = &["jest.config.ts", "jest.config.js", "jest.co
 
 // ── runners ──────────────────────────────────────────────────────────────
 
-/// A test runner whose results Coderhelm reads. Playwright writes its own
+/// A test runner whose results CoderHelm reads. Playwright writes its own
 /// JSON or HTML report; the rest write JUnit XML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -210,7 +213,7 @@ fn script_names(cmd: &str) -> Vec<String> {
     out
 }
 
-/// Whether the runner's config writes a report Coderhelm reads. `None` when
+/// Whether the runner's config writes a report CoderHelm reads. `None` when
 /// there is no config to look at.
 pub fn reporter_writes_results(
     runner: Runner,
@@ -272,7 +275,7 @@ pub struct WorkflowFacts {
     pub upload_paths: Vec<String>,
     /// The quarantine step is in the job.
     pub quarantine: bool,
-    /// Coderhelm's own upload step is in the job.
+    /// CoderHelm's own upload step is in the job.
     pub ours: bool,
 }
 
@@ -399,7 +402,10 @@ pub fn inspect(yaml: &str, scripts: &Map<String, Json>) -> Option<WorkflowFacts>
             .and_then(|w| get(w, "name"))
             .and_then(as_str)
             .unwrap_or("");
-        if name == UPLOAD_STEP_NAME || artifact.starts_with(UPLOAD_ARTIFACT) {
+        if name == UPLOAD_STEP_NAME
+            || name == EARLIER_UPLOAD_STEP_NAME
+            || artifact.starts_with(UPLOAD_ARTIFACT)
+        {
             ours = true;
         }
         let covers = paths.iter().any(|p| path_covers(job.runner, p));
@@ -583,7 +589,7 @@ pub struct Options {
     #[serde(default)]
     pub quarantine: bool,
     /// Fix an upload step that exists but sends nothing: run it when tests
-    /// fail, and add Coderhelm's own step when the paths don't match.
+    /// fail, and add CoderHelm's own step when the paths don't match.
     #[serde(default)]
     pub repair: bool,
 }
@@ -745,9 +751,9 @@ fn upload_step(runner: Runner, matrix: bool, dash: usize, key: usize) -> Vec<Str
     out
 }
 
-/// The step that asks Coderhelm which tests are quarantined. It says in the
+/// The step that asks CoderHelm which tests are quarantined. It says in the
 /// run's log and summary which tests it skips, or that every test runs
-/// because Coderhelm couldn't be reached, so a green run never hides what was
+/// because CoderHelm couldn't be reached, so a green run never hides what was
 /// left out. `guard`: the test step's own `if:`, copied so the step is
 /// skipped whenever the tests are.
 fn quarantine_step(dash: usize, key: usize, guard: Option<&str>) -> Vec<String> {
@@ -757,9 +763,9 @@ fn quarantine_step(dash: usize, key: usize, guard: Option<&str>) -> Vec<String> 
     let mut out = vec![
         format!("{d}- name: {QUARANTINE_STEP_NAME}"),
         format!(
-            "{k}# Asks Coderhelm which tests are quarantined, signed with this run's GitHub token."
+            "{k}# Asks CoderHelm which tests are quarantined, signed with this run's GitHub token."
         ),
-        format!("{k}# If Coderhelm can't be reached, every test runs as before."),
+        format!("{k}# If CoderHelm can't be reached, every test runs as before."),
         format!("{k}id: {QUARANTINE_STEP_ID}"),
     ];
     if let Some(g) = guard {
@@ -771,8 +777,8 @@ fn quarantine_step(dash: usize, key: usize, guard: Option<&str>) -> Vec<String> 
         format!("{k}  TOKEN=$(curl -sf -H \"Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN\" \"$ACTIONS_ID_TOKEN_REQUEST_URL&audience=coderhelm\" | jq -r .value) || TOKEN=\"\""),
         format!("{k}  if ! GREP=$(curl -sf -H \"Authorization: Bearer $TOKEN\" {url} | jq -er '.playwright_grep_invert // \"\"'); then"),
         format!("{k}    GREP=\"\""),
-        format!("{k}    echo \"::notice::Coderhelm quarantine list unavailable; running every test\""),
-        format!("{k}    echo \"**Quarantined (skipped):** none, Coderhelm could not be reached so every test ran\" >> \"$GITHUB_STEP_SUMMARY\""),
+        format!("{k}    echo \"::notice::CoderHelm quarantine list unavailable; running every test\""),
+        format!("{k}    echo \"**Quarantined (skipped):** none, CoderHelm could not be reached so every test ran\" >> \"$GITHUB_STEP_SUMMARY\""),
         format!("{k}  elif [ -n \"$GREP\" ]; then"),
         format!("{k}    echo \"::notice::Skipping quarantined tests: $GREP\""),
         format!("{k}    echo \"**Quarantined (skipped):** \\`$GREP\\`\" >> \"$GITHUB_STEP_SUMMARY\""),
@@ -932,7 +938,7 @@ pub fn plan(yaml: &str, scripts: &Map<String, Json>, opts: Options) -> Result<Pl
         let (cmd_line, cmd_col, cmd_text) = command_position(&lines, run, runner, scripts).ok_or(
             "The test command couldn't be changed safely; add the quarantine step by hand.",
         )?;
-        // The step that asks Coderhelm, right before the test step.
+        // The step that asks CoderHelm, right before the test step.
         let first = item_first_line(&lines, step, dash);
         let guard = match step.get("if") {
             Some(Node::Scalar { value, .. }) if !value.trim().is_empty() => Some(value.as_str()),
@@ -975,7 +981,7 @@ pub fn plan(yaml: &str, scripts: &Map<String, Json>, opts: Options) -> Result<Pl
             }
         }
         added.push("quarantine".into());
-        notes.push("Asks Coderhelm for quarantined tests before the test step and skips them. If Coderhelm can't be reached, every test runs.".into());
+        notes.push("Asks CoderHelm for quarantined tests before the test step and skips them. If CoderHelm can't be reached, every test runs.".into());
 
         // The job may ask GitHub for a signed token.
         let perm_note = add_id_token_permission(&mut lines, &root, job_node, &facts.job.job_id)?;
@@ -1078,7 +1084,7 @@ fn add_id_token_permission(
                 vec![
                     format!("{k}permissions:"),
                     format!("{k}  contents: read"),
-                    format!("{k}  id-token: write # lets the job ask GitHub for a signed token Coderhelm checks"),
+                    format!("{k}  id-token: write # lets the job ask GitHub for a signed token CoderHelm checks"),
                 ],
             ));
             Ok(Some(
@@ -1291,7 +1297,7 @@ impl CiState {
     }
 }
 
-/// A setup pull request Coderhelm opened (or is opening) for a repo.
+/// A setup pull request CoderHelm opened (or is opening) for a repo.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupPr {
     /// "queued", "reading", "opening", "open", "merged", "closed",
@@ -1421,7 +1427,7 @@ pub fn likely_cause(
             false,
         ),
         _ => (
-            "The artifact arrives without a report Coderhelm can read. Check that the reporter writes into the uploaded folder.".into(),
+            "The artifact arrives without a report CoderHelm can read. Check that the reporter writes into the uploaded folder.".into(),
             false,
         ),
     }
@@ -1451,21 +1457,21 @@ pub fn pr_request(
     let job = facts.job.job_name.as_deref().unwrap_or(&facts.job.job_id);
     let quarantine = plan.added.iter().any(|a| a == "quarantine");
     let title = if repair {
-        "Fix the E2E results upload for Coderhelm".to_string()
+        "Fix the E2E results upload for CoderHelm".to_string()
     } else if quarantine {
-        "Send E2E results to Coderhelm and skip quarantined tests".to_string()
+        "Send E2E results to CoderHelm and skip quarantined tests".to_string()
     } else {
-        "Send E2E results to Coderhelm".to_string()
+        "Send E2E results to CoderHelm".to_string()
     };
     let mut body = format!(
-        "## Summary\n\nChanges `{path}` so Coderhelm can read the results of the **{job}** job{}.\n\n## Changes\n\n",
+        "## Summary\n\nChanges `{path}` so CoderHelm can read the results of the **{job}** job{}.\n\n## Changes\n\n",
         if quarantine { " and keep quarantined tests from failing the build" } else { "" }
     );
     for n in &plan.notes {
         body.push_str(&format!("- {n}\n"));
     }
     body.push_str(
-        "\nNothing else in the workflow changes: comments, order and every other job stay as they were.\n\n## Verification\n\nAfter this merges, the next run of the job sends its results. The Tests page in Coderhelm shows them arriving.\n",
+        "\nNothing else in the workflow changes: comments, order and every other job stay as they were.\n\n## Verification\n\nAfter this merges, the next run of the job sends its results. The Tests page in CoderHelm shows them arriving.\n",
     );
     PrRequest {
         branch: SETUP_BRANCH.to_string(),
