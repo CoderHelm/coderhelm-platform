@@ -37,7 +37,8 @@
 //!   request comes back as the limit it would have met, and the caller waits
 //!   (`common::github_wait`).
 //! - **A conditional request that comes back unchanged costs nothing**
-//!   (GitHub doesn't count a 304), so it isn't counted here either.
+//!   (GitHub doesn't count a 304), so it isn't counted here either, and a
+//!   sweep at its own cap may still ask one ([`decide_read`]).
 
 /// Percent of the hourly budget background work never spends: it stops
 /// while less than this is left.
@@ -323,6 +324,51 @@ pub fn decide(
         };
     }
     Spend::Go
+}
+
+/// Percent over its hourly cap a sweep's conditional reads may still go.
+///
+/// A conditional read (one sent with the validator GitHub gave it) that
+/// comes back 304 isn't counted by GitHub, so a sweep at its cap that only
+/// asks whether things changed costs nothing. Holding those reads at the cap
+/// left an idle installation's sweeps refused every hour, each refusal
+/// logged as a rate limit, while GitHub had most of the hour left. A read
+/// that did change comes back whole and is counted; this grace bounds how
+/// many of those a sweep makes past its cap. The share kept for runs and a
+/// spent limit hold conditional reads like any other.
+pub const CONDITIONAL_GRACE_PCT: u64 = 25;
+
+/// [`decide`] for a request that may be a conditional read: `conditional`
+/// when it carries a validator, so an unchanged answer is free.
+pub fn decide_read(
+    caller: &str,
+    budget: Option<Budget>,
+    limited_until: Option<u64>,
+    spent_this_hour: u64,
+    now: u64,
+    conditional: bool,
+) -> Spend {
+    let d = decide(caller, budget, limited_until, spent_this_hour, now);
+    match (d, hourly_cap(caller)) {
+        (
+            Spend::Hold {
+                why: Hold::HourlyCap,
+                ..
+            },
+            Some(cap),
+        ) if conditional && spent_this_hour < cap + cap * CONDITIONAL_GRACE_PCT / 100 => Spend::Go,
+        _ => d,
+    }
+}
+
+impl Hold {
+    /// Whether this hold is a rate limit worth the install's alarm
+    /// ([`RATE_LIMITED_EVENT`]): GitHub's limit spent, or a share kept for
+    /// runs or people that work had to wait for. A sweep reaching its own
+    /// hourly cap is CoderHelm pacing itself, with GitHub's budget left.
+    pub fn alarms(self) -> bool {
+        !matches!(self, Hold::HourlyCap)
+    }
 }
 
 /// How many more counted requests a background caller may make for an
@@ -897,6 +943,57 @@ mod tests {
             // Past the reset it is over.
             assert_eq!(decide(c, None, Some(NOW - 1), 0, NOW), Spend::Go, "{c}");
         }
+    }
+
+    #[test]
+    fn a_conditional_read_goes_past_a_sweeps_cap_but_never_into_the_runs_share() {
+        let c = caller::SWEEP_REVIEW;
+        let cap = hourly_cap(c).unwrap();
+        let grace = cap + cap * CONDITIONAL_GRACE_PCT / 100;
+        // At the cap an unconditional read is held, a conditional one goes.
+        assert!(matches!(
+            decide_read(c, budget(4_500), None, cap, NOW, false),
+            Spend::Hold {
+                why: Hold::HourlyCap,
+                ..
+            }
+        ));
+        assert_eq!(
+            decide_read(c, budget(4_500), None, cap, NOW, true),
+            Spend::Go
+        );
+        assert_eq!(
+            decide_read(c, budget(4_500), None, grace - 1, NOW, true),
+            Spend::Go
+        );
+        // Past the grace, reads that kept changing are held too.
+        assert!(matches!(
+            decide_read(c, budget(4_500), None, grace, NOW, true),
+            Spend::Hold {
+                why: Hold::HourlyCap,
+                ..
+            }
+        ));
+        // The runs' share and a spent limit hold a conditional read.
+        assert!(matches!(
+            decide_read(c, budget(2_500), None, 0, NOW, true),
+            Spend::Hold {
+                why: Hold::ReservedForRuns,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decide_read(c, budget(0), Some(NOW + 60), 0, NOW, true),
+            Spend::Hold {
+                why: Hold::LimitSpent,
+                ..
+            }
+        ));
+        // A sweep's own cap is pacing, not a rate limit worth an alarm.
+        assert!(!Hold::HourlyCap.alarms());
+        assert!(Hold::LimitSpent.alarms());
+        assert!(Hold::ReservedForRuns.alarms());
+        assert!(Hold::ReservedForPeople.alarms());
     }
 
     #[test]

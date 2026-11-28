@@ -92,7 +92,11 @@ fn every_rate_limit_is_one_structured_line() {
     // The client itself, before its tests (which build the error directly).
     let client = GITHUB.split("\n#[cfg(test)]\nmod ").next().unwrap();
     assert!(!client.contains("Box::new(RateLimited {"));
-    assert_eq!(client.matches("Box::new(RateLimited::logged(").count(), 2);
+    // A request held here goes through `RateLimited::held`, which logs the
+    // same line for every hold but a sweep's own hourly cap (`wi`).
+    assert_eq!(client.matches("Box::new(RateLimited::logged(").count(), 1);
+    assert_eq!(client.matches("Box::new(RateLimited::held(").count(), 1);
+    assert!(client.contains("return Self::logged(wait_secs, message, \"budget\");"));
     assert!(GITHUB.contains("event = common::github_budget::RATE_LIMITED_EVENT"));
     assert_eq!(
         common::github_budget::RATE_LIMITED_EVENT,

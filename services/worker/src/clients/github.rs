@@ -171,7 +171,27 @@ impl RateLimited {
         );
         RateLimited { wait_secs, message }
     }
+
+    /// A request not sent (`common::github_budget`). A limit spent or a
+    /// share kept for runs or people is logged as the rate-limit line; a
+    /// sweep at its own hourly cap is pacing, with GitHub's budget left, so
+    /// it is an info line the alarm doesn't count.
+    fn held(wait_secs: u64, message: String, why: common::github_budget::Hold) -> Self {
+        if why.alarms() {
+            return Self::logged(wait_secs, message, "budget");
+        }
+        tracing::info!(
+            event = PACED_EVENT,
+            wait_secs,
+            "A sweep's GitHub request waits for its next hour: {message}"
+        );
+        RateLimited { wait_secs, message }
+    }
 }
+
+/// The line a sweep's request held at the sweep's own hourly cap is logged
+/// with: not a rate limit, GitHub's budget is left.
+pub const PACED_EVENT: &str = "github_sweep_paced";
 
 #[cfg(test)]
 impl RateLimited {
@@ -1567,30 +1587,40 @@ impl GitHubClient {
         });
         let now = Self::now_epoch();
         let kept = built.as_ref().and_then(|r| self.kept_read(r));
-        if let Some((key, url)) = &kept {
+        // Work nobody waits on shares its reads with every worker process
+        // (`github_shared`): a sweep landing on a process that never made
+        // this read still asks conditionally.
+        let shared = super::github_shared::shares(super::github_budget::caller());
+        let mut held = kept
+            .as_ref()
+            .and_then(|(key, _)| super::github_cache::get(key));
+        if let (None, Some((key, _)), true) = (&held, &kept, shared) {
+            if let Some(k) = super::github_shared::get(self.installation_id, key).await {
+                super::github_cache::put(key, k.clone());
+                held = Some(k);
+            }
+        }
+        if let Some((_, url)) = &kept {
             if super::github_cache::immutable(url) {
-                if let Some(resp) = super::github_cache::get(key).and_then(|k| k.response(url)) {
+                if let Some(resp) = held.as_ref().and_then(|k| k.response(url)) {
                     super::github_budget::served_kept(self.installation_id, now);
                     return Ok(resp);
                 }
             }
         }
-        let asked = kept
-            .as_ref()
-            .and_then(|(key, _)| super::github_cache::get(key))
-            .filter(|k| !k.etag.is_empty());
+        let asked = held.filter(|k| !k.etag.is_empty());
         let req = match &asked {
             Some(k) => req.header(reqwest::header::IF_NONE_MATCH, k.etag.as_str()),
             None => req,
         };
         if let common::github_budget::Spend::Hold { why, wait_secs } =
-            super::github_budget::admit(self.installation_id, now)
+            super::github_budget::admit(self.installation_id, now, asked.is_some())
         {
             let url = built.as_ref().map(|r| r.url().as_str()).unwrap_or("");
-            return Err(Box::new(RateLimited::logged(
+            return Err(Box::new(RateLimited::held(
                 wait_secs.max(1),
                 not_sent_message(url, why),
-                "budget",
+                why,
             )));
         }
         let resp = match req.send().await {
@@ -1632,7 +1662,17 @@ impl GitHubClient {
                 return Ok(again);
             }
         }
-        keep_read(&key, &url, resp).await
+        let answered = keep_read(&key, &url, resp).await?;
+        // A read that came back whole and was kept is kept for the other
+        // processes too, when it is new or changed.
+        if shared && answered.status() == reqwest::StatusCode::OK {
+            if let Some(k) = super::github_cache::get(&key)
+                .filter(|k| asked.as_ref().is_none_or(|a| a.etag != k.etag))
+            {
+                super::github_shared::put(self.installation_id, &key, &k).await;
+            }
+        }
+        Ok(answered)
     }
 
     /// The key and URL a request's answer is kept under, when it is a read
@@ -7356,12 +7396,12 @@ mod body_limit_tests {
 }
 
 #[cfg(test)]
-mod budget_tests {
+pub(crate) mod budget_tests {
     use super::*;
     use crate::clients::github_budget as ledger;
     use common::github_budget::caller as who;
 
-    fn client(installation_id: u64) -> GitHubClient {
+    pub(crate) fn client(installation_id: u64) -> GitHubClient {
         let c =
             GitHubClient::new("1", "test-key", installation_id, &reqwest::Client::new()).unwrap();
         *c.token_cache.lock().unwrap() = Some(CachedToken {
@@ -7375,7 +7415,7 @@ mod budget_tests {
     /// A GitHub that answers a read with a validator and its budget, the
     /// same read asked conditionally with 304, and `/spent` with the hourly
     /// limit used up. Returns its address and how many requests reached it.
-    async fn github(remaining: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) async fn github(remaining: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7427,7 +7467,15 @@ mod budget_tests {
         (format!("http://{addr}"), hits)
     }
 
-    fn counts(installation_id: u64) -> HashMap<&'static str, ledger::Counts> {
+    /// A read of `url` as any of the client's reads makes it.
+    pub(crate) async fn read(
+        c: &GitHubClient,
+        url: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        c.get(url).await
+    }
+
+    pub(crate) fn counts(installation_id: u64) -> HashMap<&'static str, ledger::Counts> {
         ledger::drain_of(installation_id)
             .into_iter()
             .flat_map(|u| u.counts)

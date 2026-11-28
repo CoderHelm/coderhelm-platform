@@ -348,6 +348,12 @@ async fn sweep_repo(
     )?;
     let pulls = github.list_open_pulls(owner, name).await?;
     for pr in pulls.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        // The installation's budget for this sweep is spent for now: stop
+        // here (said once an hour), rather than a warning for every pull
+        // request the rest of the repository has.
+        if github.held() {
+            break;
+        }
         if pr["draft"].as_bool().unwrap_or(false) {
             continue;
         }
