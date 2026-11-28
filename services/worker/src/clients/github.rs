@@ -6262,6 +6262,25 @@ impl GitHubClient {
             .unwrap_or_default())
     }
 
+    /// The newest push runs of one workflow (by id), on any branch or tag,
+    /// newest first: a job's recent record.
+    pub async fn list_recent_push_runs(
+        &self,
+        owner: &str,
+        repo: &str,
+        workflow_id: u64,
+        per_page: usize,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs?event=push&per_page={}",
+            per_page.clamp(1, 100)
+        );
+        Ok(self.get(&url).await?["workflow_runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Runs a whole workflow run again (every job, so a skipped one is
     /// evaluated again).
     pub async fn rerun_workflow_run(

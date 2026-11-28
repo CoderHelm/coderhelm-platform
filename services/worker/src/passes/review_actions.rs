@@ -391,6 +391,22 @@ pub(crate) async fn post_merge_actions(
         &head_sha[..head_sha.len().min(7)],
         cfg.merge_method
     )];
+    // What landed on the base branch is the commit GitHub made for the merge
+    // (a squash or merge commit, not the pull request's head): that commit
+    // is released and its deploy watched. Unreadable falls back to the head,
+    // which is what lands for a rebase or fast-forward merge.
+    let merge_sha = match github.get_pull_request(owner, repo, pr_number).await {
+        Ok(p) => p["merge_commit_sha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(head_sha)
+            .to_string(),
+        Err(e) => {
+            warn!(pr_number, error = %e, "Couldn't read the merge commit; using the head");
+            head_sha.to_string()
+        }
+    };
+    let merge_sha = merge_sha.as_str();
 
     // Release tag. In batch mode we do NOT tag here — we arm a single coalesced
     // sweep for the repo, so several merges in the window share one release tag
@@ -439,7 +455,7 @@ pub(crate) async fn post_merge_actions(
                 cfg.tag_batch_minutes
             ));
         } else {
-            match cut_tag_if_new(github, cfg, owner, repo, head_sha).await {
+            match cut_tag_if_new(github, cfg, owner, repo, merge_sha).await {
                 Ok(Cut::NotOnDefaultBranch(d)) => lines.push(not_released_line(base_branch, &d)),
                 Ok(Cut::New(tag)) => {
                     super::release_notes::after_tag(
@@ -451,7 +467,7 @@ pub(crate) async fn post_merge_actions(
                         repo,
                         base_branch,
                         &tag,
-                        head_sha,
+                        merge_sha,
                     )
                     .await;
                     lines.push(format!("🏷️ Tagged `{tag}`."));
@@ -470,25 +486,26 @@ pub(crate) async fn post_merge_actions(
     // Health guard runs at merge time — EXCEPT for a batched tag, where the prod
     // deploy fires later off the sweep's tag, so the sweep owns the health check
     // (scheduling it here would watch the wrong, pre-deploy checks).
-    if cfg.health_check && !batched_tag {
-        let baseline = super::health_check::failing_checks(github, owner, repo, base_branch).await;
-        if super::health_check::schedule(
+    // Its baseline is the merge commit's parent, never the branch: right
+    // after the merge the branch's head is the merge itself.
+    if cfg.health_check
+        && !batched_tag
+        && super::health_check::schedule(
             state,
+            github,
             team_id,
             installation_id,
             owner,
             repo,
             pr_number,
             base_branch,
-            head_sha,
-            baseline,
+            merge_sha,
         )
         .await
-        {
-            lines.push(
-                "🩺 Post-merge health check scheduled: I'll watch this merge commit's deploy until it finishes, keep watching for 15 minutes after it goes green, and flag any NEW failures.".to_string(),
-            );
-        }
+    {
+        lines.push(
+            "🩺 Post-merge health check scheduled: I'll watch this merge commit's deploy until it finishes, keep watching for 15 minutes after it goes green, and flag any failure this merge caused.".to_string(),
+        );
     }
     lines
 }
@@ -906,13 +923,13 @@ pub async fn run_tag_sweep(
                 &head,
             )
             .await;
-            // Prod deploy fires off the tag → schedule the health guard now.
+            // The production deploy fires off the tag: schedule the health
+            // guard now, with the baseline of the tagged commit's parent
+            // (the branch's head is the tagged commit itself by now).
             if cfg.health_check && msg.pr_number > 0 {
-                let baseline =
-                    super::health_check::failing_checks(&github, owner, repo, &msg.base_branch)
-                        .await;
                 super::health_check::schedule(
                     state,
+                    &github,
                     &msg.team_id,
                     msg.installation_id,
                     owner,
@@ -920,7 +937,6 @@ pub async fn run_tag_sweep(
                     msg.pr_number,
                     &msg.base_branch,
                     &head,
-                    baseline,
                 )
                 .await;
             }
