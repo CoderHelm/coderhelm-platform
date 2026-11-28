@@ -1,0 +1,5 @@
+# we. `we_chat_starts_from_the_map`
+
+**What happened:** A person asked Chat how one of the team's repositories is put together. The team's app map was built and its lookups were offered, but Chat looked the repository over, read a few files and searched the code, and never opened the map. The map went first only for questions that matched a fixed list of phrases ("fit together", "what calls", "how does X work"), and "put together" was not on it. Even a question that matched could be answered from file reads alone.
+
+**The guarantee:** Whether an answer may be in the code is read from the kind of question and what it names, never from its wording: a fact, a how-to or a verdict that names no piece of the team's work. For such a question, with the map built, the map's lookups are offered first, Chat is told to start from the map and read the code only for the exact lines it needs, and an answer that read the code without opening the map is sent back to the map once. Questions about a ticket, a status, what needs the person, and small talk are handled as before. Production and the evals prepare each question with the same code.
