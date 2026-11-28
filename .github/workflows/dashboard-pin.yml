@@ -1,0 +1,80 @@
+name: Dashboard pin
+
+# Moves the dashboard a release ships (dashboardRef in selfhost/versions.json)
+# to the newest commit of CoderHelm/coderhelm main whose own checks all
+# passed, through ONE pull request from the fixed branch dashboard-pin
+# (.github/scripts/dashboard_pin.py). No person runs anything:
+#
+#   - the pull request is labelled ch-review, so CoderHelm reviews it and
+#     merges it once its review approves the head and CI is green; the
+#     scheduled deploy (deploy.yml) then ships main, and the nightly beta
+#     (auto-release.yml) carries the new dashboard to installs;
+#   - when the dashboard moves again, the branch is rebuilt on main with the
+#     new pin and the same pull request is updated; one that already pins
+#     the target is left alone, and one main has caught up with is closed;
+#   - its commit is made through GitHub's API with no author or signature of
+#     our own, so GitHub signs it as the token's bot (verified), which main's
+#     signed-commit rule requires. The script refuses to move the branch to
+#     a commit GitHub did not mark verified.
+#
+# The token. With the dashboard pin App set up (an App of the organization
+# with Contents and Pull requests: Read and write on this repository only;
+# its client id in the variable DASHBOARD_PIN_APP_CLIENT_ID, its private key
+# in the secret DASHBOARD_PIN_APP_KEY), its token pushes and opens the pull
+# request, and those events start CI as any pull request's do. Without it,
+# the workflow's own token does, and GitHub starts no workflow for what that
+# token does, so the script starts CI on the branch itself (ci.yml's
+# workflow_dispatch); its checks land on the head commit, where the pull
+# request's required checks are read. Opening the pull request with the
+# workflow's own token also needs the repository setting that lets GitHub
+# Actions create pull requests; without that or the App, the run fails and
+# says so, with the pin already on the branch.
+on:
+  schedule:
+    # Twice an hour: the dashboard's checks on main take a few minutes.
+    - cron: "23,53 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One at a time: two runs would race on the one branch.
+concurrency:
+  group: dashboard-pin
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    name: Pin the dashboard's newest green commit
+    # Only main's reviewed copy of this file and its script write the branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the pin commit and the branch
+      pull-requests: write # the one pull request and its label
+      actions: write # start CI on the branch, without the App
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: app
+        name: The dashboard pin App's token
+        if: vars.DASHBOARD_PIN_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.DASHBOARD_PIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DASHBOARD_PIN_APP_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the pin pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          READ_TOKEN: ${{ github.token }}
+          APP: ${{ steps.app.outcome }}
+        run: |
+          if [ "$APP" = success ]; then
+            python3 .github/scripts/dashboard_pin.py
+          else
+            python3 .github/scripts/dashboard_pin.py --dispatch-ci
+          fi
