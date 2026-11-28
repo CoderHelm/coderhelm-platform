@@ -3,6 +3,9 @@
 # to a commit of CoderHelm/coderhelm, by its full SHA. The commit must be on
 # that repository's main. Then open a PR with the change: the release
 # workflow builds exactly that commit, so the bump is reviewed like code.
+# Usually nobody runs this: .github/workflows/dashboard-pin.yml keeps one
+# pull request that pins main's newest green commit. This is for pinning a
+# given commit by hand, or in the same PR as an API change it needs.
 #
 #   bash scripts/bump-dashboard.sh              # main's current commit
 #   bash scripts/bump-dashboard.sh <sha>        # a given commit on main
