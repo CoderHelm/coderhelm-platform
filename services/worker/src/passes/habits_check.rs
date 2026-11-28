@@ -334,7 +334,7 @@ const NO_RUNNER_MARKS: &[&str] = &[
 
 /// Whether a run's output says its runner wasn't there: the shell couldn't
 /// find the command, or the package manager says the dependencies are missing.
-fn runner_missing(output: &str) -> bool {
+pub(crate) fn runner_missing(output: &str) -> bool {
     has_any(output, NO_RUNNER_MARKS)
         || output.lines().any(|l| {
             let l = l.trim().to_ascii_lowercase();
@@ -1232,7 +1232,11 @@ pub const E2E_SPEC: &str = "an end-to-end spec: it runs against a preview, not i
 
 /// Whether `file` is an end-to-end spec: its package's runner drives a
 /// browser, or it sits in the repository's end-to-end suite.
-fn is_e2e_spec(tree: &[String], file: &str, texts: &dyn Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn is_e2e_spec(
+    tree: &[String],
+    file: &str,
+    texts: &dyn Fn(&str) -> Option<String>,
+) -> bool {
     use test_package::Runner as R;
     let runner = test_package::package_of(tree, file, texts).and_then(|p| p.runner);
     matches!(runner, Some(R::Playwright | R::Cypress | R::Wdio))
