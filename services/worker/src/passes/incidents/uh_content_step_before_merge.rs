@@ -168,5 +168,7 @@ fn code_that_throws_on_missing_content_is_flagged_by_the_checklist_and_the_revie
     // The same check in an end-to-end spec is its own rule (fail by name).
     assert!(content_gap::content_throws("e2e/tests/site/seo.spec.ts", patch).is_empty());
     let review = include_str!("../review_pr.rs");
-    assert!(review.contains("content_throw_findings(&files)"));
+    assert!(review.contains("diff_check_findings(&files"));
+    let rules = include_str!("../review_rules.rs");
+    assert!(rules.contains("out.extend(content_throw_findings(diff));"));
 }
