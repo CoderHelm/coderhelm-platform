@@ -1,0 +1,5 @@
+# wl. `wl_dashboard_pin_by_automation`
+
+**What happened:** A dashboard change reached installs only after someone ran `scripts/bump-dashboard.sh` by hand, committed the new pin signed, opened a pull request and merged it. When nobody did, merged dashboard fixes stayed on the dashboard's `main` and no release carried them.
+
+**The guarantee:** `.github/workflows/dashboard-pin.yml` runs on a schedule (and by hand), from `main` only, with only the permissions it needs. It pins the newest commit of the dashboard's `main` whose own checks all passed, and only one ahead of the current pin. It keeps exactly one pull request, from the fixed branch `dashboard-pin`, updated in place. The commit is made through GitHub's API with no author or signature of its own, so GitHub signs it verified, and the branch never moves to a commit that is not. The pull request is labelled `ch-review`, so CoderHelm reviews and merges it, and when the workflow's own token pushed it, CI is started on the branch explicitly.
