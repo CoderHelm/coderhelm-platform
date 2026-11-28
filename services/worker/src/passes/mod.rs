@@ -1429,6 +1429,7 @@ mod resolved;
 pub mod restack;
 pub mod resume;
 mod review;
+pub mod review_acceptance;
 pub mod review_actions;
 pub mod review_activity;
 pub mod review_agent;

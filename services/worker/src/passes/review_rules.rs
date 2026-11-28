@@ -45,28 +45,88 @@ pub const TESTS_RULE: &str =
 /// person sees in the browser carries a spec for it.
 pub const E2E_RULE: &str = "an end-to-end spec with every change a person sees in the browser (the repository has an end-to-end suite)";
 
+/// The title of the end-to-end spec check's finding.
+pub const E2E_TITLE: &str = "No end-to-end spec for a change a person sees";
+
 /// The review's finding for a change a person sees that adds no
 /// end-to-end spec to the repository's suite, from the changed paths and
-/// the repository's tree alone. It blocks by rule (`mandatory`): the fix
-/// round writes the spec. None when no spec is needed or one is there.
+/// the repository's tree alone. It blocks by rule (`mandatory`) only with
+/// the evidence that the suite can load what the change alters
+/// (`common::preview::e2e_reach`: the package it drives, or a package that
+/// serves pages), and the finding says which: the fix round writes the
+/// spec. A visible change the suite can't load (a CMS studio's schema, a
+/// package with no page) gets the same words as advice, made a note: a
+/// spec there would prove nothing about the change. None when no spec is
+/// needed or one is there.
+///
+/// The miss behind it: CMS studio schema changes were held for a missing
+/// spec the suite had no way to open, round after round, against people's
+/// rebuttals.
 pub fn e2e_finding(changed: &[String], tree: &[String]) -> Option<Finding> {
     let suite = common::preview::e2e_suite(tree);
     let need = common::preview::e2e_need(changed, suite.as_ref());
-    let body = need.instruction()?;
-    let common::preview::E2eNeed::Required { visible, .. } = &need else {
+    let common::preview::E2eNeed::Required {
+        suite,
+        visible,
+        covered: false,
+    } = &need
+    else {
         return None;
     };
-    Some(Finding {
-        file: visible.first().cloned().unwrap_or_default(),
-        severity: "blocking".into(),
-        category: "tests".into(),
-        title: "No end-to-end spec for a change a person sees".into(),
-        body,
-        evidence: Some("verified-defect".into()),
+    let reach = common::preview::e2e_reach(visible, suite, tree);
+    if let Some((first, _)) = reach.reached.first() {
+        let reached: Vec<String> = reach.reached.iter().map(|(f, _)| f.clone()).collect();
+        let body = common::preview::E2eNeed::Required {
+            suite: suite.clone(),
+            visible: reached,
+            covered: false,
+        }
+        .instruction()?;
+        let shown: Vec<String> = reach
+            .reached
+            .iter()
+            .take(2)
+            .map(|(_, why)| why.clone())
+            .collect();
+        return Some(Finding {
+            file: first.clone(),
+            severity: "blocking".into(),
+            category: "tests".into(),
+            title: E2E_TITLE.into(),
+            body: format!("{body}\n\nThe suite reaches it: {}.", shown.join("; ")),
+            evidence: Some("verified-defect".into()),
+            caused_by_diff: Some(true),
+            required: Some(E2E_RULE.to_string()),
+            ..Default::default()
+        });
+    }
+    let (first, why) = reach.unreached.first()?;
+    let mut f = Finding {
+        file: first.clone(),
+        severity: "low".into(),
+        category: "follow-up".into(),
+        title: E2E_TITLE.into(),
+        body: format!(
+            "The change alters what a person sees ({}), but the repository's {} end-to-end suite can't load it: {why}.",
+            reach
+                .unreached
+                .iter()
+                .take(3)
+                .map(|(f, _)| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            suite.runner
+        ),
+        evidence: Some("unverified-concern".into()),
         caused_by_diff: Some(true),
-        required: Some(E2E_RULE.to_string()),
+        optional: Some(true),
         ..Default::default()
-    })
+    };
+    super::review_policy::demote(
+        &mut f,
+        "Advice, not a block: nothing shows the end-to-end suite reaches this, so a spec would prove nothing about the change.",
+    );
+    Some(f)
 }
 
 /// The rule that end-to-end code against another company's page uses only
@@ -120,6 +180,51 @@ pub fn wider_findings(found: &[super::minimal_change::Widening]) -> Vec<Finding>
             ..Default::default()
         })
         .collect()
+}
+
+/// The review's findings, with no model, for a change wider than its
+/// ticket (`minimal_change::check`) and for app code that fails when CMS
+/// content is missing, each anchored to the line it is about. A test-size
+/// finding blocks only with evidence against the test: a test the change's
+/// own code is exercised by (`minimal_change::exercises_change`) is advice
+/// for its size alone, while cases that repeat each other
+/// (`minimal_change::repeated_cases`) still name what to fold.
+pub fn diff_check_findings(
+    diff: &super::minimal_change::Diff,
+    base: &[(String, String)],
+    ticket: &str,
+    has_probe: bool,
+) -> Vec<Finding> {
+    use super::minimal_change::{self as mc, Kind};
+    let found = mc::check(diff, base, ticket, has_probe);
+    let repeated = mc::repeated_cases(diff);
+    let mut out = wider_findings(&found);
+    for (f, w) in out.iter_mut().zip(found.iter()) {
+        if w.kind != Kind::TestSize || repeated.contains(w) {
+            continue;
+        }
+        let Some(what) = mc::exercises_change(&w.path, diff) else {
+            continue;
+        };
+        f.body = format!("The tests are {} for this change.", w.what);
+        f.required = None;
+        super::review_policy::demote(
+            f,
+            &format!(
+                "Advice, not a block: `{}` exercises {what}, which this change edits. A test of the changed behaviour is never cut for its size alone.",
+                w.path
+            ),
+        );
+    }
+    out.extend(content_throw_findings(diff));
+    // Each one names the line it is about, or it can't block
+    // (`review_discipline::unactionable`).
+    for f in out.iter_mut() {
+        if let Some((_, _, patch)) = diff.iter().find(|(p, _, _)| *p == f.file) {
+            f.line = anchor_line(patch, &f.body);
+        }
+    }
+    out
 }
 
 /// The review's finding for app code that throws, asserts or exits when
@@ -810,6 +915,11 @@ pub fn mandatory_label(f: &Finding) -> Option<String> {
         }
         REQUIRED_WHY if f.required.as_deref() == Some(SMALLEST_RULE) => {
             "Blocking (required: the ticket's scope)".to_string()
+        }
+        REQUIRED_WHY
+            if f.required.as_deref() == Some(super::review_acceptance::ACCEPTANCE_RULE) =>
+        {
+            "Blocking (required: the ticket's acceptance)".to_string()
         }
         REQUIRED_WHY => "Blocking (required rule)".to_string(),
         FAILING_CHECK_WHY => "Blocking (failing check)".to_string(),

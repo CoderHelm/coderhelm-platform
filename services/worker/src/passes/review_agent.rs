@@ -7,6 +7,7 @@
 //! Risk is carried through here as the model's estimate; the computed blast-radius
 //! risk engine layers on top in a later step and overrides it.
 
+use super::review_acceptance::ACCEPTANCE_PROMPT_RULE;
 use crate::agent::llm::{self, ToolDefinition, ToolExecutor};
 use crate::agent::provider::{self, ModelProvider};
 use crate::clients::github::{BotReviewThread, GitHubClient, InlineComment};
@@ -306,6 +307,11 @@ pub struct ReviewOutput {
     /// so flagged for a person and never followed.
     #[serde(default)]
     pub memory_conflicts: Vec<MemoryConflict>,
+    /// The reviewer's read of each of the ticket's acceptance lines against
+    /// the diff (`review_acceptance`): an unmet one blocks only with the
+    /// diff line that shows it.
+    #[serde(default)]
+    pub acceptance: Vec<super::review_acceptance::AcceptanceRead>,
 }
 
 /// A repository memory the reviewer found the code contradicts.
@@ -1781,6 +1787,7 @@ pub fn review_system_prompt(
          {COPY_RULE}\
          {TONE_RULE}\
          {PROGRESS_NOTES_RULE}\
+         {ACCEPTANCE_PROMPT_RULE}\
          CI EVIDENCE: this PR's current CI results are provided below. Never claim an install, \
          build, or typecheck \"will fail\" when a GREEN check on this same head already ran it — \
          cite the check instead. A RED check is evidence for a finding; name it.\
@@ -1807,6 +1814,7 @@ pub fn review_system_prompt(
          \"prior\": [{{\"index\": <int>, \"status\": \"fixed\" | \"answered\" | \"gone\" | \"open\"}}]  (one per earlier unresolved comment listed, if any; \"gone\" when the code it was about is no longer in the change. A comment you call settled or no longer applying in the summary gets that status here: one verdict per comment),\n  \
          \"labels\": [{{\"name\": \"label\", \"reason\": \"changed file(s) that need it\"}}]  (only if a PR-labels section is given),\n  \
          \"tests_note\": \"which tests will run and where, or why none are needed\"  (only if a PR-labels section is given),\n  \
+         \"acceptance\": [{{\"criterion\": \"a TICKET ACCEPTANCE LINE, copied\", \"met\": \"yes\" | \"no\" | \"partly\" | \"unclear\", \"where\": \"path:line of the diff that shows a line not met\", \"shows\": \"that diff line, copied exactly\", \"why\": \"one sentence\"}}]  (one per listed acceptance line, only when they are listed),\n  \
          \"change_of_mind\": \"one sentence: the new information that changed your verdict\"  (only when your previous review of this same commit is listed and your verdict differs)\n}}\n\
          A `suggestion` becomes a one-click GitHub \"Commit suggestion\": it REPLACES lines `line`..`end_line` \
          (just `line` without end_line) at the PR head with exactly its text. Give one ONLY when the whole fix is \
@@ -2091,6 +2099,19 @@ pub fn merge_review(mut first: ReviewOutput, second: ReviewOutput) -> ReviewOutp
     for u in second.unconfirmed_facts {
         if !first.unconfirmed_facts.iter().any(|e| e.fact == u.fact) {
             first.unconfirmed_facts.push(u);
+        }
+    }
+    // Each part read the ticket's lines against its own files: a line one
+    // part shows unmet stays unmet.
+    for a in second.acceptance {
+        match first
+            .acceptance
+            .iter_mut()
+            .find(|e| e.criterion.trim() == a.criterion.trim())
+        {
+            Some(e) if !a.shows.trim().is_empty() && e.shows.trim().is_empty() => *e = a,
+            Some(_) => {}
+            None => first.acceptance.push(a),
         }
     }
     if !second.summary.trim().is_empty() {
