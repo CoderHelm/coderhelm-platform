@@ -414,21 +414,23 @@ fn the_ready_decision_keeps_the_rules_across_combinations() {
     assert_eq!(n, 4 * 2 * 2 * 2 * 2 * 2);
 }
 
-/// The CI fix's ends: a fix that changed nothing is followed by another
-/// attempt, and every give-up goes through the one hand-off (the draft says
-/// what fails, the run needs a person); no CI path says "completed" past the
-/// outcome rule.
+/// The CI fix's ends: a fix that changed nothing ends the loop with its
+/// reading of where the fix lives (`common::red_reach`), never another
+/// model attempt at the same approach, and every give-up goes through the
+/// one hand-off (the draft says what fails, the run needs a person); no CI
+/// path says "completed" past the outcome rule.
 #[test]
-fn a_ci_fix_that_changes_nothing_tries_again_then_holds_and_needs_attention() {
+fn a_ci_fix_that_changes_nothing_ends_the_loop_with_its_reading() {
     let src = include_str!("../resume.rs");
     let handle = fn_src(src, "pub async fn run(");
     let no_change = &handle[handle
         .find("if result.files_modified.is_empty() {")
         .unwrap()..];
     let no_change = &no_change[..no_change.find("super::GaveUp::NoChange").unwrap()];
-    assert!(no_change.contains("if attempt < max_attempts\n"));
-    assert!(no_change.contains("next_attempt_feedback("));
-    assert!(no_change.contains("continue 'fix;"));
+    assert!(no_change.contains("common::red_reach::after_round("));
+    assert!(no_change.contains("return finish_reach("));
+    assert!(!no_change.contains("next_attempt_feedback("));
+    assert!(!no_change.contains("continue 'fix;"));
     assert!(no_change.contains("return hand_off_red_ci("));
     assert!(!no_change.contains("complete_run_with_status("));
     assert!(!no_change.contains("mark_pr_ready("));

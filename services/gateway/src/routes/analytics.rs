@@ -638,6 +638,11 @@ impl RunRow {
         if self.ci_end == common::content_gap::CI_END {
             return CiEnd::RedOnBase;
         }
+        // Red only on a change outside the repository or a permission the
+        // app lacks, named before merge (`common::red_reach`).
+        if common::red_reach::ends_done(&self.ci_end) {
+            return CiEnd::RedOnBase;
+        }
         CiEnd::GaveUp(gave_up_label(&self.ci_end, self))
     }
 }
