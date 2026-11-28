@@ -206,6 +206,54 @@ pub fn successor_candidates(superseded: &WfRun, later: &[WfRun]) -> Vec<WfRun> {
     out
 }
 
+/// How many recent push runs of a workflow make a job's record.
+const RECORD_RUNS: usize = 20;
+
+/// The runs a job's record is read from, out of its workflow's recent push
+/// runs (`recent`): the finished runs on the same ref kind before `run`
+/// (newest first; superseded ones left out, they ran nothing), and, for a
+/// run on `base_branch`, the later finished runs there (oldest first): the
+/// branch only moves forward, so each holds the merge. A run on a tag is
+/// compared with other tag runs. Also says where the record was read.
+pub fn record_window(
+    run: &WfRun,
+    recent: &[WfRun],
+    base_branch: &str,
+) -> (Vec<WfRun>, Vec<WfRun>, String) {
+    let on_branch = run.head_branch == base_branch;
+    let same_ref = |r: &&WfRun| {
+        r.id != run.id
+            && r.head_sha != run.head_sha
+            && r.status == "completed"
+            && !r.superseded()
+            && (r.head_branch == base_branch) == on_branch
+    };
+    let mut before: Vec<WfRun> = recent
+        .iter()
+        .filter(same_ref)
+        .filter(|r| r.created_at < run.created_at)
+        .cloned()
+        .collect();
+    before.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+    let mut later: Vec<WfRun> = if on_branch {
+        recent
+            .iter()
+            .filter(same_ref)
+            .filter(|r| r.created_at > run.created_at)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    later.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let on = if on_branch {
+        format!("`{base_branch}`")
+    } else {
+        "release tags".to_string()
+    };
+    (before, later, on)
+}
+
 /// A superseded run of the merge commit, followed to the run that deployed it.
 #[derive(Debug, Clone, Default)]
 pub struct Follow {
@@ -337,6 +385,169 @@ pub enum Verdict {
     StillRunning(Vec<Job>),
     /// The deploy was cancelled and nothing later deployed the commit.
     Cancelled(Vec<Job>),
+    /// The deploy finished; what failed in it is older than the merge or
+    /// fails on its own, so none of it is blamed on the merge.
+    NotBlamed(Vec<Excused>),
+}
+
+impl Verdict {
+    /// The failures a red verdict names; none for any other.
+    pub fn failed_jobs(&self) -> Vec<Job> {
+        match self {
+            Verdict::Failed(jobs) => jobs.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Why a failure in the merge's deploy is not blamed on the merge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    /// Failing on the commit the merge sits on (its first parent).
+    RedOnParent(String),
+    /// Failed on the run of the same workflow just before this one: the
+    /// last deploy before this merge.
+    RedOnLastRun(String),
+    /// Failed on `failed` of the `of` runs before this one, on `on`.
+    Flaky {
+        failed: usize,
+        of: usize,
+        on: String,
+    },
+    /// A later run on the branch, which holds the merge, passed it.
+    PassedLater(String),
+}
+
+/// A failure the comment names with why it is not the merge's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Excused {
+    pub job: Job,
+    pub why: Why,
+}
+
+/// Who a failure that is new against the parent belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Blame {
+    /// New, attributable and confirmed: green on the parent, no failure in
+    /// its recent record, and no later run passed it. It failed on this
+    /// merge's commit only.
+    Merge,
+    /// New against the parent, but its recent record could not be read: it
+    /// is reported red, and no revert is opened on an unconfirmed failure.
+    Unconfirmed,
+    /// Not the merge's.
+    Not(Why),
+}
+
+/// A job's recent record on the ref its run is on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Record {
+    /// The finished runs of its workflow before this one, newest first: the
+    /// commit and whether this job failed there.
+    pub before: Vec<(String, bool)>,
+    /// The first later run on the branch (which holds the merge) that
+    /// passed, by its commit.
+    pub passed_later: Option<String>,
+    /// Where the record was read: the branch, or "release tags".
+    pub on: String,
+}
+
+/// Who a failure new against the parent belongs to, from the job's recent
+/// record (`None`: the record could not be read). Measured, never a list of
+/// names: a job that failed on the run just before, or on any run in its
+/// recent record, fails without this merge; one a later run passed did not
+/// stay broken by it.
+pub fn blame(record: Option<&Record>) -> Blame {
+    let Some(r) = record else {
+        return Blame::Unconfirmed;
+    };
+    if let Some((sha, true)) = r.before.first() {
+        return Blame::Not(Why::RedOnLastRun(sha.clone()));
+    }
+    let failed = r.before.iter().filter(|(_, f)| *f).count();
+    if failed > 0 {
+        return Blame::Not(Why::Flaky {
+            failed,
+            of: r.before.len(),
+            on: r.on.clone(),
+        });
+    }
+    if let Some(sha) = &r.passed_later {
+        return Blame::Not(Why::PassedLater(sha.clone()));
+    }
+    Blame::Merge
+}
+
+/// The failures in the deploy that are on the baseline (failing on the
+/// commit the merge sits on).
+pub fn old_failures(jobs: &[Job], baseline: &HashSet<String>, parent: &str) -> Vec<Excused> {
+    jobs.iter()
+        .filter(|j| j.failed() && baseline.contains(&j.name))
+        .map(|j| Excused {
+            job: j.clone(),
+            why: Why::RedOnParent(parent.to_string()),
+        })
+        .collect()
+}
+
+/// What the comment says beside its verdict.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Notes {
+    /// Failures named with why they are not the merge's.
+    pub excused: Vec<Excused>,
+    /// Red, but not confirmed as the merge's: no revert for these.
+    pub unconfirmed: Vec<Job>,
+    /// The default branch, when it does not hold the deployed commit.
+    pub off_default: Option<String>,
+}
+
+/// A verdict after each failure was judged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settled {
+    pub verdict: Verdict,
+    pub notes: Notes,
+    /// The failures a revert may cite: new, attributable and confirmed.
+    pub confirmed: Vec<Job>,
+}
+
+/// The verdict once every failure is judged: red only for failures that
+/// are the merge's (confirmed or not yet confirmable); everything else is
+/// named in one line with why it is not blamed on the merge.
+pub fn settle(verdict: Verdict, old: Vec<Excused>, blames: Vec<(Job, Blame)>) -> Settled {
+    let mut red: Vec<Job> = Vec::new();
+    let mut confirmed: Vec<Job> = Vec::new();
+    let mut unconfirmed: Vec<Job> = Vec::new();
+    let mut excused = old;
+    for (job, b) in blames {
+        match b {
+            Blame::Merge => {
+                confirmed.push(job.clone());
+                red.push(job);
+            }
+            Blame::Unconfirmed => {
+                unconfirmed.push(job.clone());
+                red.push(job);
+            }
+            Blame::Not(why) => excused.push(Excused { job, why }),
+        }
+    }
+    let verdict = match verdict {
+        Verdict::Failed(_) if !red.is_empty() => Verdict::Failed(red),
+        Verdict::Failed(_) | Verdict::Green if !excused.is_empty() => {
+            Verdict::NotBlamed(std::mem::take(&mut excused))
+        }
+        Verdict::Failed(_) => Verdict::Green,
+        v => v,
+    };
+    Settled {
+        verdict,
+        notes: Notes {
+            excused,
+            unconfirmed,
+            off_default: None,
+        },
+        confirmed,
+    }
 }
 
 /// The delay before the next tick while the deploy runs.
@@ -497,10 +708,108 @@ fn job_line(j: &Job) -> String {
     }
 }
 
-/// The comment for one verdict on one merge.
+fn why_text(w: &Why) -> String {
+    match w {
+        Why::RedOnParent(p) if p.is_empty() => "already failing before the merge".to_string(),
+        Why::RedOnParent(p) => format!(
+            "already failing on `{}`, the commit this merge sits on",
+            short(p)
+        ),
+        Why::RedOnLastRun(p) => format!(
+            "it also failed on the run before this one, on `{}`",
+            short(p)
+        ),
+        Why::Flaky { failed, of, on } => {
+            format!("it failed on {failed} of the {of} runs before this one on {on}")
+        }
+        Why::PassedLater(p) => format!(
+            "it passed again on `{}`, a later commit that holds this merge",
+            short(p)
+        ),
+    }
+}
+
+/// The one line that names what failed and why it is not blamed on the
+/// merge.
+pub fn excused_line(excused: &[Excused]) -> String {
+    format!(
+        "Failed, but not blamed on this merge: {}.",
+        excused
+            .iter()
+            .map(|e| format!("{} ({})", link(&e.job.name, &e.job.url), why_text(&e.why)))
+            .collect::<Vec<_>>()
+            .join("; ")
+    )
+}
+
+/// The line said when the default branch does not hold the deployed commit.
+pub fn off_default_line(merge_sha: &str, default_branch: &str) -> String {
+    format!(
+        "⚠️ `{default_branch}` does not hold `{}`: this deploy ran code from another branch, not \
+         what `{default_branch}` holds.",
+        short(merge_sha)
+    )
+}
+
+/// The comment for one verdict on one merge, with nothing beside it.
+#[cfg(test)]
 pub fn render(merge_sha: &str, verdict: &Verdict, follows: &[Follow]) -> String {
+    render_with(merge_sha, verdict, follows, &Notes::default())
+}
+
+/// The comment for one verdict on one merge, with what the check found
+/// beside it: failures not blamed on the merge, red ones it could not
+/// confirm, and a deployed commit the default branch does not hold.
+pub fn render_with(
+    merge_sha: &str,
+    verdict: &Verdict,
+    follows: &[Follow],
+    notes: &Notes,
+) -> String {
     let sha = short(merge_sha);
-    let out = match verdict {
+    let mut out = match (verdict, notes.off_default.as_deref()) {
+        (Verdict::Green, Some(d)) => format!(
+            "⚠️ **Post-merge health check: deployed, but not from `{d}`**: the deploy of `{sha}` \
+             completed and stayed green for the full {}-minute watch window, but `{d}` does not \
+             hold `{sha}`, so this is not called healthy: what went out is code `{d}` does not \
+             have.",
+            WATCH_WINDOW_SECS / 60
+        ),
+        (Verdict::NotBlamed(excused), _) => format!(
+            "🟡 **Post-merge health check: nothing failed because of this merge**: the deploy \
+             of `{sha}` finished. {}",
+            excused_line(excused)
+        ),
+        (v, _) => base_text(sha, v),
+    };
+    if !notes.excused.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&excused_line(&notes.excused));
+    }
+    if !notes.unconfirmed.is_empty() {
+        out.push_str(&format!(
+            "\n\nNo revert for {}: I could not read its recent runs to confirm this merge caused it.",
+            notes
+                .unconfirmed
+                .iter()
+                .map(|j| link(&j.name, &j.url))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let (Some(d), false) = (
+        notes.off_default.as_deref(),
+        matches!(verdict, Verdict::Green),
+    ) {
+        out.push_str("\n\n");
+        out.push_str(&off_default_line(merge_sha, d));
+    }
+    finish(out, merge_sha, follows)
+}
+
+fn base_text(sha: &str, verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::NotBlamed(excused) => excused_line(excused),
         Verdict::Green => format!(
             "💚 **Post-merge health check passed**: the deploy of `{sha}` completed and stayed \
              green for the full {}-minute watch window (no new failures vs. the pre-merge \
@@ -527,8 +836,7 @@ pub fn render(merge_sha: &str, verdict: &Verdict, follows: &[Follow]) -> String 
              Run the deploy again if this commit should go out.",
             jobs.iter().map(job_line).collect::<Vec<_>>().join("\n")
         ),
-    };
-    finish(out, merge_sha, follows)
+    }
 }
 
 /// The comment while part of the deploy waits for an approval: the result of
@@ -696,12 +1004,100 @@ async fn find_successor(
     Ok(None)
 }
 
-/// Reads the merge commit's deploy, following superseded runs. Returns the
-/// jobs, the follows (for the comment) and the follows to carry forward.
-async fn read_deploy(
+/// Whether `job` failed on `run` (another commit's run of its workflow): a
+/// run that succeeded ran it clean; a failed run is read job by job, since
+/// one red job in a workflow says nothing of the others.
+async fn failed_on(
     github: &GitHubClient,
     msg: &HealthCheckMessage,
-) -> Result<(Vec<Job>, Vec<Follow>, Vec<FollowedDeploy>), BoxErr> {
+    job: &Job,
+    run: &WfRun,
+) -> Result<bool, BoxErr> {
+    if !FAILING.contains(&run.conclusion.as_str()) {
+        return Ok(false);
+    }
+    Ok(check_runs_of(github, msg, &run.head_sha)
+        .await?
+        .iter()
+        .any(|j| j.suite_id == run.suite_id && j.name == job.name && j.failed()))
+}
+
+/// A failing job's recent record: its workflow's recent push runs, each
+/// earlier one read for this job. `None` when the job is not an Actions
+/// job of the deploy or GitHub could not say.
+async fn record_of(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    job: &Job,
+    runs: &[WfRun],
+) -> Option<Record> {
+    let run = runs
+        .iter()
+        .find(|r| job.suite_id != 0 && r.suite_id == job.suite_id)?;
+    let recent: Vec<WfRun> = github
+        .list_recent_push_runs(
+            &msg.repo_owner,
+            &msg.repo_name,
+            run.workflow_id,
+            RECORD_RUNS,
+        )
+        .await
+        .map_err(|e| warn!(pr = msg.pr_number, job = %job.name, error = %e, "Health check: could not read the job's recent runs"))
+        .ok()?
+        .iter()
+        .map(WfRun::from_json)
+        .collect();
+    let (before, later, on) = record_window(run, &recent, &msg.base_branch);
+    let mut record = Record {
+        on,
+        ..Default::default()
+    };
+    for r in &before {
+        let failed = failed_on(github, msg, job, r).await.ok()?;
+        record.before.push((r.head_sha.clone(), failed));
+    }
+    record.passed_later = later
+        .iter()
+        .find(|r| r.conclusion == "success")
+        .map(|r| r.head_sha.clone());
+    Some(record)
+}
+
+/// Each failure new against the parent, with who it belongs to.
+async fn blames_of(
+    github: &GitHubClient,
+    msg: &HealthCheckMessage,
+    failed: &[Job],
+    runs: &[WfRun],
+) -> Vec<(Job, Blame)> {
+    let mut out = Vec::new();
+    for j in failed {
+        let record = record_of(github, msg, j, runs).await;
+        out.push((j.clone(), blame(record.as_ref())));
+    }
+    out
+}
+
+/// The default branch, when it does not hold the merge commit (a deploy of
+/// a commit only another branch has). `None` when it holds it or GitHub
+/// could not say: the check claims only what it read.
+async fn off_default(github: &GitHubClient, msg: &HealthCheckMessage) -> Option<String> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let default_branch = github.get_default_branch(owner, repo).await.ok()?;
+    let status = github
+        .compare_status(owner, repo, &msg.merge_sha, &default_branch)
+        .await
+        .map_err(|e| warn!(pr = msg.pr_number, error = %e, "Health check: could not read whether the default branch holds the merge"))
+        .ok()?;
+    (!super::review_actions::default_branch_holds(&status)).then_some(default_branch)
+}
+
+/// The merge's deploy as read: its jobs, the follows (for the comment), the
+/// follows to carry forward, and the workflow runs the jobs belong to.
+type Deploy = (Vec<Job>, Vec<Follow>, Vec<FollowedDeploy>, Vec<WfRun>);
+
+/// Reads the merge commit's deploy, following superseded runs.
+async fn read_deploy(github: &GitHubClient, msg: &HealthCheckMessage) -> Result<Deploy, BoxErr> {
     let own_checks = check_runs_of(github, msg, &msg.merge_sha).await?;
     let own_runs = runs_of(github, msg, &msg.merge_sha).await?;
     let mut follows: Vec<Follow> = Vec::new();
@@ -784,7 +1180,13 @@ async fn read_deploy(
         &approvals,
         &orphans,
     );
-    Ok((jobs, follows, carried))
+    let runs: Vec<WfRun> = own_runs
+        .iter()
+        .filter(|r| r.deploys_commit())
+        .cloned()
+        .chain(follows.iter().map(|f| f.successor.clone()))
+        .collect();
+    Ok((jobs, follows, carried, runs))
 }
 
 pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), BoxErr> {
@@ -798,7 +1200,7 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
     let mut msg = msg;
     let merged_at = *msg.merged_at.get_or_insert(now);
 
-    let (jobs, follows, carried) = match read_deploy(&github, &msg).await {
+    let (jobs, follows, carried, runs) = match read_deploy(&github, &msg).await {
         Ok(r) => r,
         Err(e) => {
             // A failed read is no verdict: look again on the next tick.
@@ -838,6 +1240,18 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
         } => {
             msg.green_since = None;
             if speaks(msg.quiet, None) {
+                // Only what is the merge's is red while the rest waits.
+                let failed: Vec<Job> = if failed.is_empty() {
+                    failed
+                } else {
+                    settle(
+                        Verdict::Failed(Vec::new()),
+                        Vec::new(),
+                        blames_of(&github, &msg, &failed, &runs).await,
+                    )
+                    .verdict
+                    .failed_jobs()
+                };
                 let body = render_interim(&msg.merge_sha, finished, &failed, &waiting, &follows);
                 upsert_comment(&github, &msg, &body).await;
             }
@@ -878,16 +1292,37 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
                     "Health check: SAFETY CEILING reached with the deploy still running"
                 );
             }
+            // Each failure is judged before anything is said: what was red
+            // on the parent, failed on the run before, fails across the
+            // job's recent record or passed again later is named with why,
+            // never blamed on the merge.
+            let candidates = verdict.failed_jobs();
+            let blames = if candidates.is_empty() {
+                Vec::new()
+            } else {
+                blames_of(&github, &msg, &candidates, &runs).await
+            };
+            let old = old_failures(&jobs, &baseline, &msg.baseline_sha);
+            let Settled {
+                verdict,
+                mut notes,
+                confirmed,
+            } = settle(verdict, old, blames);
             if !speaks(msg.quiet, Some(&verdict)) {
-                info!(pr = msg.pr_number, sha = %msg.merge_sha, ?verdict, "Health check: quiet watch, nothing failed, nothing to report");
+                info!(pr = msg.pr_number, sha = %msg.merge_sha, ?verdict, "Health check: quiet watch, nothing failed because of the merge, nothing to report");
                 return Ok(());
             }
-            let mut body = render(&msg.merge_sha, &verdict, &follows);
-            // A failed deploy of CoderHelm's own change: the revert is
-            // opened, ready for the team's approval, with these failures as
-            // its evidence. Never merged here.
+            // A deploy of a commit the default branch does not hold is
+            // never called healthy, and is said on every verdict.
+            notes.off_default = off_default(&github, &msg).await;
+            let mut body = render_with(&msg.merge_sha, &verdict, &follows, &notes);
+            // A failed deploy of CoderHelm's own change, new, attributable
+            // to this merge and confirmed: the revert is opened, ready for
+            // the team's approval, with these failures as its evidence.
+            // Never merged here, and never for a failure not confirmed.
             let mut again = false;
-            if let Verdict::Failed(jobs) = &verdict {
+            if let (Verdict::Failed(_), false) = (&verdict, confirmed.is_empty()) {
+                let jobs = &confirmed;
                 if let Some((line, retry)) = propose_revert(state, &github, &msg, jobs).await {
                     body = with_revert_line(&body, &line);
                     again = retry;
@@ -1030,12 +1465,39 @@ async fn upsert_comment(github: &GitHubClient, msg: &HealthCheckMessage, body: &
     }
 }
 
-/// Schedule the first health check after a merge (SQS-delayed). Captures nothing
-/// itself — the caller passes the pre-merge `baseline_failed`. Returns false if
-/// the queue isn't configured.
+/// The baseline of a merge: the checks failing on the commit it sits on
+/// (its first parent), and that commit. Never read from a branch name: by
+/// the time a watch starts, the branch's head is the merge itself (or a
+/// later merge), whose own early failures would hide in the baseline and
+/// whose old ones would not be there.
+pub async fn parent_baseline(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    merge_sha: &str,
+) -> (String, Vec<String>) {
+    match github.commit_tree_parents(owner, repo, merge_sha).await {
+        Ok((_, parents)) => match parents.first() {
+            Some(parent) => (
+                parent.clone(),
+                failing_checks(github, owner, repo, parent).await,
+            ),
+            None => (String::new(), Vec::new()),
+        },
+        Err(e) => {
+            warn!(repo = %format!("{owner}/{repo}"), sha = %short(merge_sha), error = %e, "Health check: could not read the merge's parent; no baseline");
+            (String::new(), Vec::new())
+        }
+    }
+}
+
+/// Schedule the first health check after a merge (SQS-delayed), with the
+/// baseline read from the merge commit's first parent. Returns false if the
+/// queue isn't configured.
 #[allow(clippy::too_many_arguments)]
 pub async fn schedule(
     state: &WorkerState,
+    github: &GitHubClient,
     team_id: &str,
     installation_id: u64,
     owner: &str,
@@ -1043,7 +1505,6 @@ pub async fn schedule(
     pr_number: u64,
     base_branch: &str,
     merge_sha: &str,
-    baseline_failed: Vec<String>,
 ) -> bool {
     // The one watch of this merge: `schedule_own` finds it and starts none.
     let _ = common::claim::claim(
@@ -1054,6 +1515,7 @@ pub async fn schedule(
         WATCH_CLAIM_SECS,
     )
     .await;
+    let (baseline_sha, baseline_failed) = parent_baseline(github, owner, repo, merge_sha).await;
     let msg = HealthCheckMessage {
         team_id: team_id.to_string(),
         installation_id,
@@ -1063,6 +1525,7 @@ pub async fn schedule(
         base_branch: base_branch.to_string(),
         merge_sha: merge_sha.to_string(),
         baseline_failed,
+        baseline_sha,
         attempts: 0,
         green_since: None,
         merged_at: Some(chrono::Utc::now().timestamp()),
@@ -1101,13 +1564,7 @@ pub async fn schedule_own(
     {
         return true;
     }
-    let baseline = match github.commit_tree_parents(owner, repo, merge_sha).await {
-        Ok((_, parents)) => match parents.first() {
-            Some(parent) => failing_checks(github, owner, repo, parent).await,
-            None => Vec::new(),
-        },
-        Err(_) => Vec::new(),
-    };
+    let (baseline_sha, baseline) = parent_baseline(github, owner, repo, merge_sha).await;
     let msg = HealthCheckMessage {
         team_id: team_id.to_string(),
         installation_id,
@@ -1117,6 +1574,7 @@ pub async fn schedule_own(
         base_branch: base_branch.to_string(),
         merge_sha: merge_sha.to_string(),
         baseline_failed: baseline,
+        baseline_sha,
         attempts: 0,
         green_since: None,
         merged_at: Some(chrono::Utc::now().timestamp()),

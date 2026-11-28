@@ -961,8 +961,9 @@ fn github_source() -> String {
     "github".into()
 }
 
-/// Post-merge health check job. Baseline = checks already failing at merge time,
-/// so pre-existing failures are ignored ("not a previous error").
+/// Post-merge health check job. Baseline = checks failing on the commit the
+/// merge sits on (its first parent), so failures older than the merge are
+/// never blamed on it.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct HealthCheckMessage {
     pub team_id: String,
@@ -972,9 +973,14 @@ pub struct HealthCheckMessage {
     pub pr_number: u64,
     pub base_branch: String,
     pub merge_sha: String,
-    /// Check-run names already failing at merge — excluded from new-failure alerts.
+    /// Check-run names failing on the commit the merge sits on (its first
+    /// parent): never blamed on the merge.
     #[serde(default)]
     pub baseline_failed: Vec<String>,
+    /// The commit `baseline_failed` was read from (the merge's first
+    /// parent), named when a failure is said to be older than the merge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub baseline_sha: String,
     /// How many ticks this check has sent so far. Sets the back-off between
     /// ticks only; it never ends the check (the deploy's own runs do).
     #[serde(default)]

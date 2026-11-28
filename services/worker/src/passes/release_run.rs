@@ -151,6 +151,11 @@ pub fn next(steps: &[Step], i: usize, merged: bool) -> Next {
     if s.status.finished() {
         return Next::Wait;
     }
+    // Shipped in a release tag (`follow_shipped`): it went out whatever an
+    // earlier step said, so it is followed to its outcome.
+    if s.status == Status::Running && !s.tag_sha.is_empty() {
+        return Next::Check;
+    }
     for id in &s.after {
         let Some(d) = steps.iter().find(|x| &x.id == id) else {
             continue;
@@ -211,8 +216,55 @@ pub fn run_outcome(run: &Value) -> Option<Result<String, String>> {
     })
 }
 
+/// Seconds between ticks while a merged production deploy held by an
+/// earlier step waits to be seen in a release tag (the longest delay a
+/// queue message takes).
+const RELEASE_LOOK_DELAY: i32 = 900;
+
+/// A merged change's production tag deploy held by an earlier step (a
+/// staging run that went red, often on a test after the deploy itself):
+/// the repository's release can still ship the merge in a tag, and when one
+/// does, production has it whatever the earlier step said. Such a step is
+/// looked up in the release tags each tick until a tag holds the merge.
+/// A step declined by a person or refused by the team's permissions holds
+/// the rest as before: only a failed run is followed past.
+pub fn awaits_release(steps: &[Step], i: usize, merged: bool) -> bool {
+    let s = &steps[i];
+    merged
+        && s.kind == Kind::Deploy
+        && s.env == Env::Production
+        && matches!(s.trigger, Some(On::Tag(_)))
+        && !s.status.finished()
+        && matches!(next(steps, i, merged), Next::Held(_))
+        && holder(steps, i, 0).is_some_and(|h| steps[h].status == Status::Failed)
+}
+
+/// The step that holds step `i` (the first one up its chain that finished
+/// without being done), the way [`next`] finds it.
+fn holder(steps: &[Step], i: usize, depth: usize) -> Option<usize> {
+    if depth > steps.len() {
+        return None;
+    }
+    for id in &steps[i].after {
+        let Some(di) = steps.iter().position(|x| &x.id == id) else {
+            continue;
+        };
+        let d = &steps[di];
+        if d.status.finished() && d.status != Status::Done {
+            return Some(di);
+        }
+        if d.status != Status::Done && di != i {
+            if let Some(h) = holder(steps, di, depth + 1) {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
 /// When to tick again: soon while a workflow runs, slowly while waiting on
-/// a person; `None` when every step has finished or is held.
+/// a person or on a release tag to ship a held production deploy; `None`
+/// when every step has finished or is held.
 pub fn delay(steps: &[Step], merged: bool) -> Option<i32> {
     let open: Vec<usize> = (0..steps.len())
         .filter(|i| {
@@ -224,7 +276,9 @@ pub fn delay(steps: &[Step], merged: bool) -> Option<i32> {
         .filter(|i| !steps[*i].status.finished())
         .collect();
     if open.is_empty() {
-        return None;
+        return (0..steps.len())
+            .any(|i| awaits_release(steps, i, merged))
+            .then_some(RELEASE_LOOK_DELAY);
     }
     if open.iter().any(|i| steps[*i].status == Status::Running) {
         Some(RUNNING_DELAY)
@@ -1641,6 +1695,28 @@ async fn tick(
     let asked_before = approval_line(&rec.steps);
     for i in 0..rec.steps.len() {
         match next(&rec.steps, i, merged) {
+            // Held by an earlier step, but the repository's release may
+            // have shipped the merge anyway (the batched tag goes out once
+            // the branch is green): a tag that holds it means production
+            // has it, and the step follows that tag's deploy.
+            Next::Held(_) if awaits_release(&rec.steps, i, merged) => {
+                let cfg =
+                    super::review_actions::OnApproveConfig::load(state, &msg.team_id, owner, repo)
+                        .await;
+                match tag_holding(&github, owner, repo, &cfg.tag_prefix, &merge_sha).await {
+                    Ok(Some((tag, sha))) => {
+                        let s = rec.steps[i].clone();
+                        if s.status == Status::Approval && !s.approval_id.is_empty() {
+                            retire_card(state, &msg.team_id, &s.approval_id, &tag).await;
+                        }
+                        follow_shipped(&mut rec.steps[i], &tag, &sha);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(pr, error = %e, "release: could not read the release tags");
+                    }
+                }
+            }
             Next::Wait | Next::Held(_) => {}
             Next::Check => {
                 let r = rec.clone();
