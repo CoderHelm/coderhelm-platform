@@ -67,7 +67,7 @@ These steps stay manual too:
 
 ## Order with the platform deploy
 
-The platform deploys on its own schedule (`deploy.yml`, every 10 minutes). The Jira app does not wait for it. If a change adds a web trigger that the gateway must store, merge the gateway change first, or in the same PR, and let the platform deploy before the next site update. The platform deploy has no hook that refreshes trigger URLs. They belong to each installation and are re-sent on install, on a major upgrade, and when an admin saves settings.
+The platform deploys on its own (`deploy.yml`, once CI passes on main, with a 10-minute schedule as the fallback). The Jira app does not wait for it. If a change adds a web trigger that the gateway must store, merge the gateway change first, or in the same PR, and let the platform deploy before the next site update. The platform deploy has no hook that refreshes trigger URLs. They belong to each installation and are re-sent on install, on a major upgrade, and when an admin saves settings.
 
 ## Rolling back
 

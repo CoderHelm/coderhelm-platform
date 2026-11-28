@@ -59,6 +59,11 @@ name: Auto release
 #             moved: GitHub refuses a ref that exists. Then Release
 #             (release.yml) is started on the tag, which builds and signs
 #             that tag's own files.
+#   release-run  waits for that Release run, and runs its failed jobs again
+#             once when GitHub lost the runner or cancelled or timed out a
+#             job (never when a build step failed: .github/scripts/release_wait.py).
+#             No environment, no secrets: a read-only checkout and a token
+#             that may run Actions again.
 #   publish   in "release-auto" too. Waits for that Release run, checks the
 #             published release as an install does, uploads the Launch Stack
 #             and role templates, moves the channel's pointer (latest.json,
@@ -194,13 +199,14 @@ jobs:
             exit 1
           fi
           deployed() {
-            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&head_sha=$COMMIT&per_page=20" --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | .id'); do
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&head_sha=$COMMIT&per_page=20" --jq '.workflow_runs[] | select(.event == "workflow_run" or .event == "schedule" or .event == "workflow_dispatch") | .id'); do
               if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" --jq '[.jobs[] | select(.name == "CDK Deploy" and .conclusion == "success")] | length')" -gt 0 ]; then echo "$run"; return 0; fi
             done
             return 1
           }
           # The nightly run waits for the deploy of main's head (the deploy
-          # runs every 10 minutes); by hand, it must be deployed already.
+          # follows CI on main, with a 10-minute schedule as its fallback);
+          # by hand, it must be deployed already.
           tries=1
           [ "$mode" = nightly ] && tries=45
           for i in $(seq 1 "$tries"); do
@@ -465,9 +471,45 @@ jobs:
           done
           gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
 
+  # A Release run that GitHub's infrastructure ended (a lost runner, a job
+  # the system cancelled or timed out) is run again once; a build that
+  # failed is not (.github/scripts/release_wait.py). Only this job may run
+  # Actions again, and it runs no release step itself.
+  release-run:
+    name: Release run on ${{ matrix.tag }}
+    needs: [plan, tag]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
+    runs-on: ubuntu-latest
+    # Two Release runs at most (the first and its one retry), each with its
+    # Build job's time limit.
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.releases) }}
+    permissions:
+      contents: read # the script, at this workflow's own commit
+      actions: write # read the Release run and run its failed jobs again
+      checks: read # the failed jobs' annotations (a lost runner, a time limit)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release_wait.py
+          sparse-checkout-cone-mode: false
+      - name: Wait for the Release run, retrying a lost runner once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+          COMMIT: ${{ matrix.commit }}
+        run: python3 .github/scripts/release_wait.py "$TAG" "$COMMIT"
+
   publish:
     name: Publish ${{ matrix.tag }}
-    needs: [plan, tag]
+    # After release-run, whatever it concluded: each publish checks its own
+    # tag's Release run, so a failed one never holds the other back.
+    needs: [plan, tag, release-run]
     # Each release on its own: a failed one never holds the other back.
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest

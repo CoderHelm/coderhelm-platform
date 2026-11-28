@@ -8,8 +8,8 @@
 # zips and rust-build.json, which names the Rust inputs digest
 # (scripts/rust-inputs.mjs), the commit the run deployed, the run that
 # compiled them and their sha256. A run is used only when it is deploy.yml
-# itself, on main of this repository, started by its schedule or by hand, and
-# finished successfully.
+# itself, on main of this repository, started by CI on main, its schedule or
+# by hand, and finished successfully.
 #
 #   deploy   <out> <inputs>           the newest such run with the same inputs
 #                                     digest (a deploy with no Rust change)
@@ -44,7 +44,7 @@ else
 fi
 
 runs=$(gh api "repos/$repo/actions/workflows/deploy.yml/runs?$query" --jq \
-  ".workflow_runs[] | select(.path == \".github/workflows/deploy.yml\" and .head_branch == \"main\" and .head_repository.full_name == \"$repo\" and .conclusion == \"success\" and (.event == \"schedule\" or .event == \"workflow_dispatch\")) | [.id, .head_sha] | @tsv" 2>/dev/null) \
+  ".workflow_runs[] | select(.path == \".github/workflows/deploy.yml\" and .head_branch == \"main\" and .head_repository.full_name == \"$repo\" and .conclusion == \"success\" and (.event == \"workflow_run\" or .event == \"schedule\" or .event == \"workflow_dispatch\")) | [.id, .head_sha] | @tsv" 2>/dev/null) \
   || miss "could not list deploy runs"
 
 work=$(mktemp -d)

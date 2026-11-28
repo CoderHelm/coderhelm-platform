@@ -181,6 +181,11 @@ jobs:
     name: Build
     needs: check
     runs-on: ubuntu-latest
+    # A full build from scratch finishes well inside the hour; a step that
+    # hangs (a lost runner can leave one running) fails here, not at
+    # GitHub's six-hour limit, and auto-release.yml's release-run job runs
+    # it again once.
+    timeout-minutes: 60
     # Read-only token, no secrets, no OIDC: this job runs the build scripts.
     permissions:
       contents: read
