@@ -37,11 +37,48 @@ class Pins(unittest.TestCase):
         self.assertTrue(cw.check_text("w", wf(["- uses: docker://alpine:3"])))
 
 
+GUARD = ("github.event.workflow_run.event == 'push' && "
+         "github.event.workflow_run.head_repository.full_name == github.repository")
+
+
+def wr(guard=GUARD, branches="[main]", checkout_with=None):
+    w = f"\n        with:\n          ref: {checkout_with}" if checkout_with else ""
+    return (
+        "name: t\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\n"
+        + (f"    branches: {branches}\n" if branches else "")
+        + "permissions:\n  contents: read\njobs:\n  a:\n"
+        + (f"    if: {guard}\n" if guard else "")
+        + f"    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.4.0{w}\n"
+        + "  b:\n    needs: a\n    if: success()\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo b\n"
+    )
+
+
 class Triggers(unittest.TestCase):
-    def test_pull_request_target_and_workflow_run_fail(self):
-        for on in ("pull_request_target:\n  branches: [main]", "workflow_run:\n  workflows: [CI]"):
-            p = cw.check_text("w", wf([f"- uses: actions/checkout@{SHA} # v4.4.0"], on=on))
-            self.assertTrue(any("hands this repository's secrets" in x for x in p), on)
+    def test_pull_request_target_fails(self):
+        p = cw.check_text("w", wf([f"- uses: actions/checkout@{SHA} # v4.4.0"], on="pull_request_target:\n  branches: [main]"))
+        self.assertTrue(any("hands this repository's secrets" in x for x in p))
+
+    def test_workflow_run_held_to_this_repositorys_main_passes(self):
+        self.assertEqual(cw.check_text("w", wr()), [])
+
+    def test_workflow_run_on_any_branch_fails(self):
+        for branches in (None, "[main, release]", "['*']"):
+            p = cw.check_text("w", wr(branches=branches))
+            self.assertTrue(any("branches: [main]" in x for x in p), branches)
+
+    def test_workflow_run_without_the_push_and_repository_guard_fails(self):
+        # A fork's pull request from its own branch named main matches
+        # branches: [main]; only the guard tells it apart.
+        for guard in (None, "github.event.workflow_run.conclusion == 'success'",
+                      "github.event.workflow_run.event == 'push'",
+                      "github.event.workflow_run.head_repository.full_name == github.repository"):
+            p = cw.check_text("w", wr(guard=guard))
+            self.assertTrue(any("without an if: requiring" in x for x in p), guard)
+
+    def test_workflow_run_never_checks_out_the_triggering_commit(self):
+        for ref in ("${{ github.event.workflow_run.head_sha }}", "${{ github.event.workflow_run.head_branch }}"):
+            p = cw.check_text("w", wr(checkout_with=ref))
+            self.assertTrue(any("never the triggering run's commit" in x for x in p), ref)
 
 
 class Scripts(unittest.TestCase):
