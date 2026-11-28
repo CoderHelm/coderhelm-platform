@@ -3947,8 +3947,10 @@ async fn run_once(
         "Review severity second pass"
     );
 
-    // 4) Optional sandbox verification ("receipts"): actually run the affected
-    // tests/build. A hard failure forces REQUEST_CHANGES.
+    // 4) Optional sandbox verification ("receipts"): run each changed
+    // package's checks and changed unit tests in its own folder. A check or
+    // test that ran and failed requests changes; one that couldn't run is
+    // CoderHelm's own problem and never does.
     let mut verify_md = String::new();
     let mut verify_failed = false;
     if cfg.verify_tests {
@@ -3960,7 +3962,7 @@ async fn run_once(
                     .collect()
             })
             .unwrap_or_default();
-        if let Some((passed, md)) = review_agent::verify_in_sandbox(
+        if let Some(v) = review_agent::verify_in_sandbox(
             state,
             &msg.team_id,
             &github,
@@ -3971,8 +3973,10 @@ async fn run_once(
         )
         .await
         {
-            verify_md = md;
-            verify_failed = !passed;
+            // Only a check or test the change made fail holds the merge; a
+            // run CoderHelm couldn't make is said once, as its own problem.
+            verify_failed = v.blocks();
+            verify_md = v.md;
         }
     }
 

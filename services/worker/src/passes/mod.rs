@@ -1458,6 +1458,7 @@ pub mod review_sweep;
 pub mod review_thread_reply;
 pub mod review_tidy;
 pub mod review_verdict;
+pub mod review_verify;
 mod reviewer_guide;
 pub mod rewards;
 pub mod role_wait;

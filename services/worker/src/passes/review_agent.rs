@@ -2538,11 +2538,12 @@ pub fn to_postable(
     }
 }
 
-/// Verify the PR in the CodeBuild sandbox ("receipts"): run the repo's typecheck/
-/// build + the affected unit tests against the PR head, and return (passed, a
-/// markdown block for the review). None when the sandbox isn't configured, no
-/// command could be derived, or the build couldn't run — i.e. no signal, never a
-/// false failure.
+/// Verify the PR in the CodeBuild sandbox ("receipts"): each changed
+/// package's own checks and changed unit tests, in its folder, with the
+/// scripts its manifest has (`review_verify::plan`). `None` when the sandbox
+/// isn't configured or nothing could be planned. Only a check or test that
+/// ran and failed blocks (`Verification::blocks`); a run that couldn't run
+/// says so as CoderHelm's own problem and never holds the merge.
 pub async fn verify_in_sandbox(
     state: &WorkerState,
     team_id: &str,
@@ -2551,21 +2552,57 @@ pub async fn verify_in_sandbox(
     repo: &str,
     head_sha: &str,
     changed_files: &[String],
-) -> Option<(bool, String)> {
+) -> Option<super::review_verify::Verification> {
+    use super::review_verify::{self as rv, Kind, Step};
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return None;
     }
-    // Derive commands at the PR head so we test the PR's own code.
-    let checks = super::detect_check_commands(github, owner, repo, head_sha).await;
-    let test = super::detect_ci_test(github, owner, repo, head_sha)
+    // Everything is read at the PR head, so the PR's own code is tested.
+    let tree: Vec<String> = github
+        .get_tree(owner, repo, head_sha)
         .await
-        .and_then(|t| super::build_scoped_test_cmd(&t, changed_files));
-    let cmd = match (checks, test) {
-        (Some(c), Some(t)) => format!("{c} && {t}"),
-        (Some(c), None) => c,
-        (None, Some(t)) => t,
-        (None, None) => return None,
-    };
+        .ok()?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    let mut workflows: Vec<(String, String)> = Vec::new();
+    if let Ok(entries) = github
+        .list_directory(owner, repo, ".github/workflows", head_sha)
+        .await
+    {
+        for e in entries
+            .iter()
+            .filter(|e| e.name.ends_with(".yml") || e.name.ends_with(".yaml"))
+        {
+            if let Ok(t) = github.read_file(owner, repo, &e.path, head_sha).await {
+                workflows.push((e.path.clone(), t));
+            }
+        }
+    }
+    let mut texts: std::collections::HashMap<String, String> = Default::default();
+    for p in common::test_env::script_files(None, &tree, changed_files) {
+        if let Ok(t) = github.read_file(owner, repo, &p, head_sha).await {
+            texts.insert(p, t);
+        }
+    }
+    let read = |p: &str| texts.get(p).cloned();
+    let mut plan = rv::plan(&tree, changed_files, &workflows, &read);
+    if !plan.steps.iter().any(|s| s.kind != Kind::Install) {
+        // Infrastructure with no package manifest: validate its modules.
+        if let Some(tf) = super::terraform::detect(github, owner, repo, head_sha, &[]).await {
+            plan.steps.push(Step {
+                kind: Kind::Check,
+                dir: ".".into(),
+                cmd: tf.validate_cmd(),
+                needs: None,
+                deps: Vec::new(),
+            });
+        }
+    }
+    if plan.steps.is_empty() {
+        return None;
+    }
+    let cmd = rv::script(&plan.steps);
     let node = super::detect_node_version(github, owner, repo, head_sha).await;
     let terraform = if cmd.contains("terraform ") {
         super::terraform::detect(github, owner, repo, head_sha, &[])
@@ -2589,31 +2626,30 @@ pub async fn verify_in_sandbox(
     .replace('/', "-");
 
     // A re-review of the same head reuses the source already uploaded.
-    let source = sandbox
+    let source = match sandbox
         .ensure_source(&run_id, head_sha, || {
             github.download_tarball(owner, repo, head_sha)
         })
         .await
-        .ok()?;
-
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return Some(rv::Verification::not_run(
+                &format!("the pull request's source couldn't be uploaded to the sandbox ({e})"),
+                &plan.left_out,
+            ))
+        }
+    };
     match sandbox
         .run_checks(&source, &cmd, node.as_deref(), terraform.as_deref(), None)
         .await
     {
-        Ok(o) if o.ran => {
-            let cmd_short = common::truncate_str(&cmd, 200);
-            let md = if o.passed {
-                format!("#### 🧪 Verification\n✅ Ran `{cmd_short}` in the sandbox — passed.")
-            } else {
-                format!(
-                    "#### 🧪 Verification\n🔴 Ran `{cmd_short}` — **FAILED** (exit {}).\n\n```\n{}\n```",
-                    o.exit_code.unwrap_or(-1),
-                    common::head_tail_str(&o.output, 3000)
-                )
-            };
-            Some((o.passed, md))
-        }
-        _ => None,
+        Ok(o) if o.ran => Some(rv::judge(&plan, changed_files, &o.output)),
+        Ok(o) => Some(rv::Verification::not_run(&o.reason, &plan.left_out)),
+        Err(e) => Some(rv::Verification::not_run(
+            &format!("the sandbox build couldn't start ({e})"),
+            &plan.left_out,
+        )),
     }
 }
 
