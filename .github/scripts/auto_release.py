@@ -2,8 +2,8 @@
 """Plans the automatic self-host releases (.github/workflows/auto-release.yml).
 
     python3 .github/scripts/auto_release.py plan --repo OWNER/NAME --mode MODE \\
-        [--commit SHA] [--version vX.Y.Z] [--evidence FILE] --notes-dir DIR \\
-        [--github-output "$GITHUB_OUTPUT"]
+        [--commit SHA] [--version vX.Y.Z] [--evidence FILE] [--min-gap-hours H] \\
+        --notes-dir DIR [--github-output "$GITHUB_OUTPUT"]
 
 Run in a full clone of main (all tags fetched). Two update channels
 (docs/self-host/updates.md, "Channels"):
@@ -21,7 +21,11 @@ Modes:
   beta      the beta for SHA, or a skip: SHA already has a release tag, a
             later commit already has one, or nothing that ships in a
             self-host release changed since the last release of either kind
-            (SHIPPED: the paths the release bundle is built from);
+            (SHIPPED: the paths the release bundle is built from). With
+            --min-gap-hours (the beta deploy.yml starts after each deploy),
+            also a skip while the newest published release is younger than
+            that: a burst of deploys makes one beta, and the next deploy
+            after the gap, or the nightly, releases what waited;
   stable    the stable release for SHA, or a skip (the same reasons, counted
             from the last stable release);
   promote   the newest beta that is ready (below), as a stable release; with
@@ -452,6 +456,32 @@ def _blockers(repo):
     return [{"number": i["number"], "text": "%s\n%s" % (i.get("title") or "", i.get("body") or "")} for i in json.loads(out or "[]")]
 
 
+def too_soon(published, now, hours):
+    """Why a beta waits: the newest of `published` (datetimes of published
+    releases) is under `hours` old. None when it may be cut."""
+    if not hours:
+        return None
+    seen = [p for p in published if p]
+    if not seen:
+        return None
+    newest = max(seen)
+    age = (now - newest).total_seconds() / 3600
+    if age >= hours:
+        return None
+    return ("the newest release was published %.1f hour(s) ago, under the %g-hour gap between betas: "
+            "the next deploy after the gap, or the nightly, releases this" % (age, hours))
+
+
+def _published(repo):
+    """When each published release (beta or stable) was published; [] when unreadable."""
+    try:
+        rows = json.loads(_run("gh", "api", "repos/%s/releases?per_page=30" % repo))
+    except (subprocess.CalledProcessError, ValueError):
+        return []
+    return [_when(r.get("published_at")) for r in rows
+            if not r.get("draft") and is_release(r.get("tag_name"))]
+
+
 def _release(repo, tag):
     try:
         return json.loads(_run("gh", "api", "repos/%s/releases/tags/%s" % (repo, tag)))
@@ -490,6 +520,8 @@ def main(argv):
     p.add_argument("--commit", help="the deployed commit (stable, beta)")
     p.add_argument("--version", help="promote: a beta tag, or the stable version it would become")
     p.add_argument("--evidence", help="promote: the installs' release reports (a DynamoDB Query's JSON)")
+    p.add_argument("--min-gap-hours", type=float, default=0,
+                   help="beta: skip while the newest published release is younger than this")
     p.add_argument("--notes-dir", required=True)
     p.add_argument("--github-output")
     a = ap.parse_args(argv)
@@ -523,6 +555,10 @@ def main(argv):
     else:
         channel = a.mode
         r = git_plan(a.repo, a.commit, channel, now.strftime("%Y%m%d"))
+        if not r["skip"] and channel == "beta":
+            wait = too_soon(_published(a.repo), now, a.min_gap_hours)
+            if wait:
+                r = {"skip": True, "reason": "%s would be cut, but %s" % (r["tag"], wait)}
         lines.append("%s: %s" % (channel, r["reason"]))
         if not r["skip"]:
             assert (STABLE if channel == "stable" else BETA).match(r["tag"])

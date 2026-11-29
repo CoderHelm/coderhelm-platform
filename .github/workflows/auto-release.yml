@@ -4,9 +4,10 @@ name: Auto release
 # and no stored signing key (docs/self-host/updates-security.md, "Automatic
 # releases"). Two update channels (docs/self-host/updates.md, "Channels"):
 #
-#   beta     nightly: vX.Y.Z-beta.YYYYMMDD of main's deployed head, when
-#            anything that ships changed since the last release. A GitHub
-#            prerelease; launch/beta.json names it.
+#   beta     vX.Y.Z-beta.YYYYMMDD of main's deployed head, when anything
+#            that ships changed since the last release: after a deploy of
+#            main (at most one every BETA_GAP_HOURS), and nightly as the
+#            fallback. A GitHub prerelease; launch/beta.json names it.
 #   stable   vX.Y.Z: the newest beta proven on a live install, promoted
 #            on that evidence, never on age (same commit, same number
 #            without the suffix; .github/scripts/auto_release.py, "ready"):
@@ -20,7 +21,18 @@ name: Auto release
 #            (and beta.json, when newer).
 #
 # What starts it:
-#   schedule 06:17     nightly: tonight's beta (once main's head is deployed).
+#   a deploy of main   deploy.yml, once its CDK deploy succeeded, runs this
+#                      by hand on main with mode beta-after-deploy: a beta
+#                      of main's head when that head is the deployed commit,
+#                      unless the newest published release is under
+#                      BETA_GAP_HOURS old. Installs on the beta channel
+#                      install at most every two hours by default, and a
+#                      beta needs a post-update watch on a live install
+#                      before it can be promoted, so a burst of merges makes
+#                      one beta; the next deploy after the gap, or the
+#                      nightly, releases what waited.
+#   schedule 06:17     nightly: tonight's beta (once main's head is
+#                      deployed), the fallback when no deploy cut one.
 #   a beta's publish   the promotion, right after each beta is published (a
 #                      run of this file by hand, mode promote): GitHub's
 #                      schedule can start hours late, so promotion never
@@ -96,10 +108,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "promote: a beta becomes stable now. beta or stable: a release of main's head now (once deployed)."
+        description: "promote: a beta becomes stable now. beta or stable: a release of main's head now (once deployed). beta-after-deploy: what each deploy of main starts (a beta, unless the newest release is younger than the gap)."
         required: true
         type: choice
-        options: [promote, beta, stable]
+        options: [promote, beta, stable, beta-after-deploy]
         default: promote
       version:
         description: "promote only: the beta (vX.Y.Z-beta.YYYYMMDD) or the stable vX.Y.Z it becomes, once proven on a live install. Empty: the newest proven beta."
@@ -112,6 +124,12 @@ on:
     - cron: "17 10 * * *"
 
 permissions: {}
+
+env:
+  # The least time between two betas cut after deploys (mode
+  # beta-after-deploy): twice the beta channel's default time between
+  # installs, so each beta can be installed and watched before the next.
+  BETA_GAP_HOURS: "4"
 
 # One release at a time; a queued run plans again and finds the new tags.
 concurrency:
@@ -188,7 +206,7 @@ jobs:
               else mode=nightly; fi ;;
             *) echo "::error::Only deploy.yml, the schedule or a run by hand on main may start this, not $GITHUB_WORKFLOW_REF"; exit 1 ;;
           esac
-          case "$mode" in promote | beta | stable | nightly) ;; *) echo "::error::unknown mode \"$mode\""; exit 1 ;; esac
+          case "$mode" in promote | beta | stable | nightly | beta-after-deploy) ;; *) echo "::error::unknown mode \"$mode\""; exit 1 ;; esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Mode: $mode"
           [ "$mode" = promote ] && exit 0
@@ -206,9 +224,12 @@ jobs:
           }
           # The nightly run waits for the deploy of main's head (the deploy
           # follows CI on main, with a 10-minute schedule as its fallback);
-          # by hand, it must be deployed already.
+          # by hand, it must be deployed already. After a deploy, main's
+          # head is that deploy's commit unless main moved on since; then
+          # the newer commit's own deploy starts its beta.
           tries=1
           [ "$mode" = nightly ] && tries=45
+          [ "$mode" = beta-after-deploy ] && tries=3
           for i in $(seq 1 "$tries"); do
             if ok=$(deployed); then
               echo "Deployed by run $ok"
@@ -217,8 +238,8 @@ jobs:
             fi
             [ "$i" -lt "$tries" ] && sleep 60
           done
-          if [ "$mode" = nightly ]; then
-            echo "::warning::No successful CDK deploy of $COMMIT on main yet: no beta tonight"
+          if [ "$mode" = nightly ] || [ "$mode" = beta-after-deploy ]; then
+            echo "::warning::No successful CDK deploy of $COMMIT on main yet: no beta now"
             exit 0
           fi
           echo "::error::No successful CDK deploy of $COMMIT on main"
@@ -243,8 +264,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if python3 .github/scripts/main_ci.py "$COMMIT"; then exit 0; fi
-          if [ "$MODE" = nightly ]; then
-            echo "::warning::CI has not passed on $COMMIT on main: no beta tonight"
+          if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
+            echo "::warning::CI has not passed on $COMMIT on main: no beta now"
             echo "red=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -259,14 +280,16 @@ jobs:
           REPORTS: ${{ needs.evidence.outputs.reports }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$MODE" = nightly ]; then
-            # Tonight's beta, once main's head is deployed (the guard waited)
-            # and CI passed on it.
+          gap=0
+          if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
+            # A beta of main's head, once it is deployed and CI passed on
+            # it; after a deploy, only past the gap since the newest release.
             if [ -z "$COMMIT" ] || [ "$CI_RED" = true ]; then echo "count=0" >> "$GITHUB_OUTPUT"; exit 0; fi
+            [ "$MODE" = beta-after-deploy ] && gap="$BETA_GAP_HOURS"
             MODE=beta
           fi
           git fetch --no-tags origin '+refs/tags/v*:refs/tags/v*' '+refs/heads/main:refs/remotes/origin/main'
-          args=(--repo "$GITHUB_REPOSITORY" --mode "$MODE" --notes-dir "$RUNNER_TEMP/notes" --github-output "$GITHUB_OUTPUT")
+          args=(--repo "$GITHUB_REPOSITORY" --mode "$MODE" --min-gap-hours "$gap" --notes-dir "$RUNNER_TEMP/notes" --github-output "$GITHUB_OUTPUT")
           [ -n "$COMMIT" ] && args+=(--commit "$COMMIT")
           [ "$MODE" = promote ] && [ -n "$VERSION" ] && args+=(--version "$VERSION")
           # The installs' reports; none read (empty) promotes nothing.

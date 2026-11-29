@@ -25,9 +25,10 @@ name: Deploy
 # and the self-host releases (which ship only commits this workflow
 # deployed) refuse it too. The next merge to main that passes CI ships.
 #
-# The hosted deploy never waits on self-host releases, and cuts none by
-# itself: the nightly beta and its promotion to stable run on their own
-# schedule (.github/workflows/auto-release.yml). Run this by hand with
+# The hosted deploy never waits on self-host releases. After a deploy that
+# shipped something, it starts a beta of main's head (the "beta" job below;
+# auto-release.yml cuts at most one per gap, and its nightly run is the
+# fallback); promotion to stable runs on its own. Run this by hand with
 # "stable release" for an urgent fix: after the deploy, the deployed commit
 # is released to the stable channel right away.
 on:
@@ -268,3 +269,28 @@ jobs:
       commit: ${{ github.sha }}
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+  # Every other successful deploy of main starts a beta of main's head
+  # (auto-release.yml, mode beta-after-deploy), so merged work reaches the
+  # beta channel without waiting for the nightly. That run releases only a
+  # deployed head CI passed on, skips when nothing that ships changed, and
+  # cuts at most one beta per gap (BETA_GAP_HOURS there), so a burst of
+  # deploys makes one; the next deploy after the gap, or the nightly,
+  # releases what waited. Promotion to stable is unchanged. It is started,
+  # not called: this run (and the deploy lock) ends now, and the release
+  # reuses this deploy's build once this run has succeeded.
+  beta:
+    name: Start the beta
+    needs: [gate, deploy]
+    # Skipped with deploy: no beta without one. A run by hand with "stable
+    # release" releases to stable above instead.
+    if: success() && needs.gate.outputs.changed == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.stable_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start auto-release.yml
+    steps:
+      - name: Start a beta of the deployed head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy

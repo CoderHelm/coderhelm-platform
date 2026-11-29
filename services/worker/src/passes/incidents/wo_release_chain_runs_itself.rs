@@ -3,7 +3,9 @@
 //! until someone started the deploy by hand. Then a self-host release's
 //! build lost its runner partway through (the step never finished and left
 //! no logs), the Release run failed after a long wait, and nothing ran it
-//! again, so the release stopped until someone did.
+//! again, so the release stopped until someone did. And a deploy never
+//! published a beta: betas came only from a nightly schedule GitHub could
+//! drop, so deployed work waited up to a day, or longer, for installs.
 //!
 //! Guarantees: the deploy starts when CI finishes on main (`workflow_run`),
 //! only for this repository's push runs on main, and deploys only a commit
@@ -12,7 +14,10 @@
 //! hand stays; deploys are still serialized and never cancelled. The
 //! release's Build job fails a hang within the hour, and a Release run
 //! that GitHub's infrastructure ended is run again once, while a build step
-//! that failed is never retried.
+//! that failed is never retried. Each deploy that shipped something starts
+//! a beta of the deployed head, at most one per gap since the newest
+//! release, so a burst of deploys makes one beta; the nightly stays as the
+//! fallback and promotion is unchanged.
 
 const DEPLOY: &str = include_str!("../../../../../.github/workflows/deploy.yml");
 const GATE: &str = include_str!("../../../../../.github/scripts/deploy_gate.py");
@@ -21,6 +26,7 @@ const RELEASE: &str = include_str!("../../../../../.github/workflows/release.yml
 const WAIT: &str = include_str!("../../../../../.github/scripts/release_wait.py");
 const CHECK: &str = include_str!("../../../../../.github/scripts/check_workflows.py");
 const REUSE: &str = include_str!("../../../../../.github/scripts/rust-build-reuse.sh");
+const PLAN: &str = include_str!("../../../../../.github/scripts/auto_release.py");
 
 /// The lines from `  name:` (a job, two spaces in) to the next job.
 fn job(text: &'static str, name: &str) -> &'static str {
@@ -106,4 +112,26 @@ fn a_lost_runner_is_retried_once_and_a_failed_build_never() {
     assert!(WAIT.contains("return \"build\", f\"{name}: \\\"{failed[0]}\\\" failed\""));
     let build = job(RELEASE, "build");
     assert!(build.contains("    timeout-minutes: 60\n"), "{build}");
+}
+
+#[test]
+fn a_deploy_starts_a_beta_at_most_once_per_gap() {
+    let beta = job(DEPLOY, "beta");
+    assert!(beta.contains("needs: [gate, deploy]"), "{beta}");
+    assert!(
+        beta.contains("if: success() && needs.gate.outputs.changed == 'true'"),
+        "only after a deploy that ran: {beta}"
+    );
+    assert!(beta.contains(
+        "gh workflow run auto-release.yml -R \"$GITHUB_REPOSITORY\" --ref main -f mode=beta-after-deploy"
+    ));
+    assert!(beta.contains("actions: write"), "{beta}");
+    assert!(AUTO.contains("options: [promote, beta, stable, beta-after-deploy]"));
+    assert!(AUTO.contains("  BETA_GAP_HOURS: \"4\"\n"));
+    assert!(AUTO.contains("[ \"$MODE\" = beta-after-deploy ] && gap=\"$BETA_GAP_HOURS\""));
+    assert!(AUTO.contains("--min-gap-hours \"$gap\""));
+    assert!(PLAN.contains("wait = too_soon(_published(a.repo), now, a.min_gap_hours)"));
+    // The nightly stays, and promotion is untouched.
+    assert!(AUTO.contains("    - cron: \"17 6 * * *\"\n"));
+    assert!(AUTO.contains("    - cron: \"17 10 * * *\"\n"));
 }

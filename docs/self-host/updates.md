@@ -25,7 +25,7 @@ The first self-host release is **v0.7.0**. Older `v0.2.x` to `v0.6.0` tags in th
 Each install follows one channel, chosen in **Settings, then System, then Automatic updates**:
 
 - **Stable** *(the default)*: betas that live installs showed working. Version numbers look like `v0.8.38`.
-- **Beta (nightly)**: a new build of `main` each night that anything in a self-host release changed, the morning after it merged. Version numbers look like `v0.8.38-beta.20261105`. Beta installs get stable releases too.
+- **Beta (nightly)**: a new build of `main` soon after it is deployed, at most one every few hours, and each night as a fallback, whenever anything in a self-host release changed. Version numbers look like `v0.8.38-beta.20261105`. Beta installs get stable releases too.
 
 How a release moves from one to the other:
 

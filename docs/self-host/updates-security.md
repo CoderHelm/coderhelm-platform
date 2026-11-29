@@ -55,7 +55,8 @@ A release is a `vX.Y.Z` tag (or a nightly beta, `vX.Y.Z-beta.YYYYMMDD`) on `Code
 
 **Automatic (the usual way).** `.github/workflows/auto-release.yml` on `main` cuts three kinds of release ([Channels](./updates.md#channels)):
 
-- **The nightly beta**, on its schedule (06:17 UTC): the commit `main`'s hosted deploy shipped, once that deploy succeeded (the run waits for it).
+- **A beta after a deploy**: each successful deploy of `main` starts a run for the commit it shipped, which releases a beta when anything that ships changed and the newest published release is at least a few hours old (`BETA_GAP_HOURS` in the workflow), so a burst of deploys makes one beta.
+- **The nightly beta**, on its schedule (06:17 UTC), the fallback: the commit `main`'s hosted deploy shipped, once that deploy succeeded (the run waits for it).
 - **A promotion**, after each beta is published, on its backstop schedule (10:17 UTC) or by hand: the newest beta a live install showed working ([Channels](./updates.md#channels): installed with a healthy watch, a finished run, a Chat answer where Chat is used; never rolled back, no open `release-blocker` issue naming it) becomes `vX.Y.Z` on the same commit. The reports are read with `coderhelm-prod-release-evidence`, a role that may only Query their one partition of the hosted settings table, assumed by `auto-release.yml` on `main` in `release-auto` alone.
 - **An urgent stable release**, when a maintainer runs `deploy.yml` by hand with "stable release": the commit that deploy shipped, in that same deploy run, so it is exactly that commit even when more pull requests merged into `main` meanwhile.
 
