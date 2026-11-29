@@ -205,8 +205,8 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// Pure: the first line of an error, short enough for a title.
 fn short_reason(reason: &str) -> String {
-    let line = reason.lines().next().unwrap_or("").trim();
-    let line = line.trim_end_matches('.');
+    let plain = plain(reason);
+    let line = plain.as_str();
     if line.chars().count() > 120 {
         format!("{}...", line.chars().take(117).collect::<String>())
     } else {
@@ -260,17 +260,19 @@ pub(crate) fn check_close(end: CheckEnd<'_>, pr_url: &str, session_url: &str) ->
             "neutral",
             format!("Review didn't finish: {}", short_reason(reason)),
             format!(
-                "The review hit a service error and runs again shortly. Error: {}",
-                common::truncate_str(reason, 300)
+                "This try of the review stopped: {}. That is a problem on CoderHelm's side, and \
+                 CoderHelm runs the review again on its own shortly.",
+                plain(reason)
             ),
         ),
         CheckEnd::Failed { reason } => (
             "neutral",
             format!("Review didn't finish: {}", short_reason(reason)),
             format!(
-                "Every try of this review hit a service error, so there is no verdict for this \
-                 commit; any earlier verdict stands. Error: {}",
-                common::truncate_str(reason, 300)
+                "Every try of this review stopped on a problem on CoderHelm's side: {}. There is \
+                 no verdict for this commit yet; any earlier verdict stands, and CoderHelm runs \
+                 the review again on its own within a day.",
+                plain(reason)
             ),
         ),
     };
@@ -280,6 +282,12 @@ pub(crate) fn check_close(end: CheckEnd<'_>, pr_url: &str, session_url: &str) ->
         summary: format!("{body}\n\n{session}"),
         details_url: None,
     }
+}
+
+/// Pure: why a review stopped, as the PR's note says it
+/// (`review_pr::plain_reason`).
+fn plain(reason: &str) -> String {
+    super::review_pr::plain_reason(reason)
 }
 
 /// Pure: how a check handed to a retry reads while the retry waits.
@@ -293,8 +301,28 @@ pub(crate) fn retry_wait(reason: &str, due: i64) -> (String, String) {
             short_reason(reason)
         ),
         format!(
-            "The review hit a service error and runs again at {at}, in this check. Error: {}",
-            common::truncate_str(reason, 300)
+            "This try of the review stopped: {}. That is a problem on CoderHelm's side; \
+             CoderHelm runs the review again at {at}, in this check, going on from what it \
+             already read.",
+            plain(reason)
+        ),
+    )
+}
+
+/// Pure: how a check reads while it waits for the stuck-review sweep, after
+/// every retry of the review stopped on the same problem. `when` is
+/// `review_pr::runs_again`.
+pub(crate) fn sweep_wait(reason: &str, when: &str) -> (String, String) {
+    (
+        format!(
+            "Review didn't finish: {}; CoderHelm runs it again {when}",
+            short_reason(reason)
+        ),
+        format!(
+            "Every retry of this review stopped: {}. That is a problem on CoderHelm's side, not \
+             in this pull request. CoderHelm runs the review again on its own {when}, in this \
+             check; any earlier verdict stands until then.",
+            plain(reason)
         ),
     )
 }

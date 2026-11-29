@@ -328,6 +328,8 @@ pub mod registry_check;
 /// Linked tickets and pull requests closed in favor of this one: their criteria are
 /// part of the change and checked before it is called ready.
 pub mod related_tickets;
+/// Rendered text with nothing missing (`rendered::empty_slot`).
+pub mod rendered;
 /// What CoderHelm says back to a person, written from the thread and the run's records.
 pub mod reply_compose;
 /// Who asked for a run: one identity per person, for per-person analytics.
@@ -342,6 +344,8 @@ pub mod review_lessons;
 pub mod review_live;
 /// The "PR Overview" a review leads with: what the PR does, file by file.
 pub mod review_overview;
+/// A review sized to fit its time, read in parts across invocations.
+pub mod review_parts;
 pub mod review_session;
 pub mod review_stats;
 /// CoderHelm's earlier reviews on a pull request, collapsed once it posts a

@@ -928,6 +928,12 @@ pub fn finish(
     if words < 3 {
         return None;
     }
+    // A reply with a gap in it ("Review of hit the budget", the commit it
+    // named taken out) reads worse than the draft.
+    if let Some(gap) = crate::rendered::empty_slot(&kept) {
+        tracing::info!(gap = %gap, "A composed reply had a gap; the draft is posted");
+        return None;
+    }
     Some((kept, dropped))
 }
 
@@ -1062,8 +1068,11 @@ pub async fn apply(
                     others,
                     how,
                     ack: String::new(),
+                    meta: Meta {
+                        gist: cv::gist_of(&got.text),
+                        ..meta
+                    },
                     text: got.text,
-                    meta,
                 },
                 _ => Decision::Reply {
                     to,
@@ -1084,6 +1093,11 @@ pub async fn apply(
                 return Decision::Post { body, meta };
             }
             let text = cv::shape(&got.text, place.budget(), place.markdown());
+            // The stored gist is what was posted, not the draft.
+            let meta = Meta {
+                gist: cv::gist_of(&text),
+                ..meta
+            };
             let own = view
                 .said
                 .iter()

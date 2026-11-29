@@ -295,6 +295,9 @@ pub enum Finished<'a> {
     /// Not reviewed on purpose: `reason` says why (a push after an approval
     /// that changed no code or data). The earlier verdict stands.
     Skipped { reason: &'a str },
+    /// Read in parts: this job's time is used and the review goes on in its
+    /// next job at once (`review_parts`). Still being reviewed.
+    Continuing { reason: &'a str, budget_secs: i64 },
 }
 
 /// Only the job that owns the record may end it. Not ended by this job: a
@@ -362,6 +365,14 @@ pub async fn mark_finished(
         ),
         Finished::Failed { reason } => (PHASE_FAILED, Some(reason), None),
         Finished::Skipped { reason } => (PHASE_SKIPPED, Some(reason), None),
+        Finished::Continuing {
+            reason,
+            budget_secs,
+        } => (
+            PHASE_REVIEWING,
+            Some(reason),
+            Some(now + budget_secs.max(60) + QUEUED_FOR_SECS),
+        ),
     };
     let update = finish_update(reason.is_some(), expires_at.is_some());
     let mut req = dynamo

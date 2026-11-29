@@ -615,8 +615,7 @@ pub fn stopped_close(details_url: &str) -> Close {
         conclusion: "neutral",
         title: "Review didn't finish: it stopped without a result".into(),
         summary: "The review this check waited for stopped without a result, so there is no \
-                  new verdict for this commit; any earlier verdict stands. It runs again on \
-                  the next push, or comment **@coderhelm re-review** to run it now."
+                  new verdict for this commit yet; any earlier verdict stands."
             .into(),
         details_url: Some(details_url.to_string()),
     }

@@ -1468,6 +1468,13 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The gist a comment's hidden marker stores for `body`: its first
+/// sentence, as [`Say`]'s own gist is made. A reply the composer rewrote
+/// stores the gist of what was posted, never of the draft it replaced.
+pub fn gist_of(body: &str) -> String {
+    cut_words(&no_arrows(&first_sentence(&visible(body))), 160)
+}
+
 fn first_sentence(s: &str) -> String {
     let line = s
         .lines()
