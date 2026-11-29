@@ -1,24 +1,24 @@
 //! fa. Two tickets asked for the same change: one for the work, and a
 //! sibling titled "Merge and deploy" the first, whose body restated it. Two
-//! runs built it from the default branch an hour apart, each with one
+//! runs built it from the default branch a while apart, each with one
 //! commit per file written. Both made the same small edits (the same query
 //! line, the same import) and their code generator committed the same
 //! generated files, so several commits of the two branches had the same
 //! patch id. The first ticket's run had already opened its own pull request
-//! (#41, onto the default branch). Every retry of that ticket continued #41
+//! (#21, onto the default branch). Every retry of that ticket continued #21
 //! on its kept branch, whose old commits read as copies of the sibling's
-//! open pull request (#40) "under new hashes", and stopped before the pull
+//! open pull request (#20) "under new hashes", and stopped before the pull
 //! request step: first "rebasing onto that branch didn't apply cleanly",
-//! then "too many commits to replay", then "neither did merging #40's
+//! then "too many commits to replay", then "neither did merging #20's
 //! branch in". Several runs stopped the same way, each on the
-//! same kept branch with the same four commits, until a person stepped in.
+//! same kept branch with the same commits, until a person stepped in.
 //!
-//! Today the branch's own change is rebuilt on #40's branch and the run
-//! stacks on it. Two gaps were left. #41 already existed with the default
+//! Today the branch's own change is rebuilt on #20's branch and the run
+//! stacks on it. Two gaps were left. #21 already existed with the default
 //! branch as its base, and a reused pull request never moved: its diff
-//! showed all of #40 beside this change while its description said it was
+//! showed all of #20 beside this change while its description said it was
 //! stacked and showed only this change. And on the next attempt, whose base
-//! starts again from the default branch, #40's own commits on the branch
+//! starts again from the default branch, #20's own commits on the branch
 //! (the same hashes) read as copies again: the change was rebuilt and force
 //! pushed on every retry.
 //!
@@ -37,63 +37,75 @@ use super::fixture::*;
 use crate::passes::pr::stack_base;
 use crate::passes::stack::{self, Copy, Dependency};
 
-const SIBLING: &str = "coderhelm/harbor-40";
-const OWN: &str = "coderhelm/harbor-41";
+const SIBLING: &str = "coderhelm/shop-20";
+const OWN: &str = "coderhelm/shop-21";
 
 fn open_pr(n: u64, head: &str, base: &str) -> Value {
     json!({
         "number": n,
-        "title": format!("HARBOR-{n}: wing card shows the slot photo"),
-        "head": {"ref": head, "repo": {"full_name": "harbor/web"}},
+        "title": format!("SHOP-{n}: title card shows the author photo"),
+        "head": {"ref": head, "repo": {"full_name": "acme/storefront"}},
         "base": {"ref": base},
     })
 }
 
 #[test]
 fn a_reused_pull_request_moves_onto_the_branch_the_run_is_stacked_on() {
-    let open = vec![open_pr(40, SIBLING, "main"), open_pr(41, OWN, "main")];
+    let open = vec![open_pr(20, SIBLING, "main"), open_pr(21, OWN, "main")];
     let own = &open[1];
-    // The run rebuilt its change on #40's branch: its base is that branch.
+    // The run rebuilt its change on #20's branch: its base is that branch.
     assert_eq!(
-        stack_base(own, SIBLING, &open, "harbor", "web").as_deref(),
+        stack_base(own, SIBLING, &open, "acme", "storefront").as_deref(),
         Some(SIBLING),
-        "#41 kept the default branch as its base while its branch was stacked on #40"
+        "#21 kept the default branch as its base while its branch was stacked on #20"
     );
     // Already there: nothing to move.
-    let moved = open_pr(41, OWN, SIBLING);
-    assert_eq!(stack_base(&moved, SIBLING, &open, "harbor", "web"), None);
+    let moved = open_pr(21, OWN, SIBLING);
+    assert_eq!(
+        stack_base(&moved, SIBLING, &open, "acme", "storefront"),
+        None
+    );
     // A base a person chose (a long-lived branch, no open pull request) is
     // left alone, and so is the default branch.
-    assert_eq!(stack_base(own, "release-2", &open, "harbor", "web"), None);
-    let stacked = open_pr(41, OWN, SIBLING);
-    assert_eq!(stack_base(&stacked, "main", &open, "harbor", "web"), None);
+    assert_eq!(
+        stack_base(own, "release-2", &open, "acme", "storefront"),
+        None
+    );
+    let stacked = open_pr(21, OWN, SIBLING);
+    assert_eq!(
+        stack_base(&stacked, "main", &open, "acme", "storefront"),
+        None
+    );
     // A fork's branch is never a base.
     let fork = vec![json!({
         "number": 39,
-        "head": {"ref": "wing-photo", "repo": {"full_name": "someone/web"}},
+        "head": {"ref": "author-photo", "repo": {"full_name": "someone/storefront"}},
         "base": {"ref": "main"},
     })];
-    assert_eq!(stack_base(own, "wing-photo", &fork, "harbor", "web"), None);
+    assert_eq!(
+        stack_base(own, "author-photo", &fork, "acme", "storefront"),
+        None
+    );
 }
 
 fn copy(commits: &[&str], shared: &[&str]) -> Copy {
     Copy {
         dep: Dependency {
-            number: 40,
+            number: 20,
             branch: SIBLING.into(),
-            title: "HARBOR-40: merge and deploy HARBOR-41".into(),
+            title: "SHOP-20: merge and deploy SHOP-21".into(),
             ..Default::default()
         },
         commits: commits.iter().map(|s| s.to_string()).collect(),
         shared: shared.iter().map(|s| s.to_string()).collect(),
-        own: vec!["HARBOR-41: wing card shows the slot photo".into()],
+        own: vec!["SHOP-21: title card shows the author photo".into()],
         files: BTreeMap::new(),
     }
 }
 
 #[test]
 fn a_branch_built_on_the_other_pull_request_is_stacked_without_a_rebuild() {
-    // The retry's branch, already rebuilt on #40: #40's own commits (the
+    // The retry's branch, already rebuilt on #20: #20's own commits (the
     // same hashes) and then this change. Nothing was copied.
     let their = ["a1a1a1a", "b2b2b2b", "c3c3c3c"].map(String::from);
     let matched = vec!["a1a1a1a".to_string(), "b2b2b2b".to_string()];
@@ -106,7 +118,7 @@ fn a_branch_built_on_the_other_pull_request_is_stacked_without_a_rebuild() {
     );
     let why = stack::built_on_why(&c);
     assert!(
-        why.contains("built on #40's branch `coderhelm/harbor-40`"),
+        why.contains("built on #20's branch `coderhelm/shop-20`"),
         "{why}"
     );
     assert!(!why.contains("under other hashes"));

@@ -1,4 +1,4 @@
-//! c. The studio's typegen ran in the sandbox with the team's network
+//! c. The content app's typegen ran in the sandbox with the team's network
 //! allowlist on. It needed the CMS API, which wasn't on the list; the proxy
 //! printed `CODERHELM_EGRESS_BLOCKED <host>`, the generator failed, and the
 //! run ended "its generated files were not regenerated", blaming the change.
@@ -32,7 +32,7 @@ fn a_generator_build_may_reach_the_hosts_its_generator_needs() {
     // A check build that runs the typegen gets them too; one that doesn't,
     // doesn't: a limited network stays limited.
     assert!(sandbox::runs_generator(
-        &format!("cd apps/studio && {} && pnpm run lint", cmds[0]),
+        &format!("cd apps/cms && {} && pnpm run lint", cmds[0]),
         &cmds
     ));
     let lint = sandbox::build_allowlist(
@@ -48,7 +48,7 @@ fn a_generator_build_may_reach_the_hosts_its_generator_needs() {
 /// `read_outcome`, and the pipeline's stop.
 async fn gate_ending(run_id: &str, sb: &FakeSandbox) -> Ending {
     let mut end = Ending::default();
-    let cmd = "cd apps/studio && pnpm run typegen";
+    let cmd = "cd apps/cms && pnpm run typegen";
     let o = sandbox::codegen_outcome(sb, "/aws/codebuild/sandbox", "s1", "out.tgz", false).await;
     let pass = match generators::read_outcome(o, cmd, || true) {
         Read::Refused(f) => {
@@ -72,7 +72,7 @@ async fn gate_ending(run_id: &str, sb: &FakeSandbox) -> Ending {
 async fn a_refused_host_is_a_tooling_failure_naming_it() {
     let run_id = "01JRUNEGRESS00000000000000";
     let log = codebuild_log(&[
-        "Error: getaddrinfo ENOTFOUND proj9.api.sanity.io",
+        "Error: getaddrinfo ENOTFOUND api.cms.example.test",
         &format!("CODERHELM_EGRESS_BLOCKED {CMS_HOST}"),
         "CODERHELM_CODEGEN_END exit=1",
     ]);

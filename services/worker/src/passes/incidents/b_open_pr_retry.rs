@@ -52,7 +52,11 @@ fn retry(
         }
     }
     end.said(pr_holder::continue_note(number, &earlier));
-    gh.commit(&me, BRANCH, &[("apps/web/src/blocks/card.tsx", "v2")]);
+    gh.commit(
+        &me,
+        BRANCH,
+        &[("apps/storefront/src/blocks/card.tsx", "v2")],
+    );
     end.status = common::run_status::AWAITING_CI.into();
     end.pr = Some(number);
     end
@@ -60,7 +64,11 @@ fn retry(
 
 fn with_open_pr() -> FakeGitHub {
     let mut gh = FakeGitHub::new();
-    gh.commit(RUN_1, BRANCH, &[("apps/web/src/blocks/card.tsx", "v1")]);
+    gh.commit(
+        RUN_1,
+        BRANCH,
+        &[("apps/storefront/src/blocks/card.tsx", "v1")],
+    );
     gh.prs.push(FakePr {
         number: PR,
         branch: BRANCH.into(),

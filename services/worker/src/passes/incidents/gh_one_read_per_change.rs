@@ -125,17 +125,19 @@ fn the_last_of_the_hour_is_kept_for_people() {
     }
 }
 
-/// "Waiting for GitHub's hourly limit" written at 14:52:39, 14:53:35,
-/// 14:53:54 and 14:54:18: the last three are repeats of the first.
+/// "Waiting for GitHub's hourly limit" written at 10:00, 10:01,
+/// 10:02 and 10:03: the last three are repeats of the first.
 #[test]
 fn the_same_wait_note_is_one_note() {
     use chrono::TimeZone;
-    let first = "2030-03-12T14:52:39.512391044+00:00";
-    for (h, m, s) in [(14, 53, 35), (14, 53, 54), (14, 54, 18)] {
+    let first = "2030-03-12T10:00:00.000000000+00:00";
+    for (h, m, s) in [(10, 1, 0), (10, 2, 0), (10, 3, 0)] {
         let at = chrono::Utc.with_ymd_and_hms(2030, 3, 12, h, m, s).unwrap();
         assert!(first >= run_lists::repeat_cutoff(at).as_str());
     }
     // A quarter of an hour on, the same words are news again.
-    let later = chrono::Utc.with_ymd_and_hms(2030, 3, 12, 15, 8, 0).unwrap();
+    let later = chrono::Utc
+        .with_ymd_and_hms(2030, 3, 12, 10, 16, 0)
+        .unwrap();
     assert!(first < run_lists::repeat_cutoff(later).as_str());
 }

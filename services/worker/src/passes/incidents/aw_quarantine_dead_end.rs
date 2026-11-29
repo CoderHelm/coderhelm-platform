@@ -13,8 +13,8 @@
 //!   a quarantined test whose health had gone back to healthy;
 //! - one test had failed a few times and then passed dozens of runs in a
 //!   row on several pull requests and branches. It stayed quarantined,
-//!   under "Likely cause: Environment ... passed on retry in 0 of the last
-//!   30 runs", a sentence its history had long disproved.
+//!   under a "Likely cause: Environment" sentence about its retries that
+//!   its history had long disproved.
 //!
 //! Guarantee: a quarantined test always shows where it stands and what
 //! happens next (`common::e2e::quarantine::standing`): the fix pull request
@@ -125,7 +125,7 @@ fn the_test_that_went_back_to_passing_leaves_by_itself_and_its_cause_is_withdraw
     r.ticket_url = Some(format!("https://github.com/{OWNER}/{REPO}/issues/88"));
     r.cause = Some(Cause {
         label: "environment".into(),
-        evidence: "The failure is deterministic and tied to the preview setup: passed on retry in 0 of the last 30 runs.".into(),
+        evidence: "Fails the same way on every retry against the stage environment (none of the last 20 passed).".into(),
         depends_on: None,
         independent: None,
         at: Some((now() - Duration::hours(23)).to_rfc3339()),

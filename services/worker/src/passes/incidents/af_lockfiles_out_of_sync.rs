@@ -1,6 +1,6 @@
-//! af. A security update's pull request changed three `package.json` files
-//! (a pnpm workspace root and two npm packages with lockfiles of their own)
-//! and none of their lockfiles. Every CI job failed at its frozen install.
+//! af. A security update's pull request changed several `package.json`
+//! files (a pnpm workspace root and worker packages with npm lockfiles of
+//! their own) and none of their lockfiles. Every CI job failed at its frozen install.
 //! A person pressed Retry. The retry planned its bumps by rule, then found
 //! the open pull request red and handed it to a model instead of building
 //! its plan: the model read registry pages, ran a codegen command whose
@@ -36,9 +36,9 @@ const OLD_ENDING: &str =
 const OLD_ROUND: &str = "the last fix round didn't finish";
 const OLD_NOTE: &str = "has CI failures — fixing";
 
-const SEC_BRANCH: &str = "coderhelm/security-updates-2026-01-05-a1b2c3";
-const PHOTOS_LOCK: &str = "lambdas/photos/package-lock.json";
-const INVOICES_LOCK: &str = "lambdas/invoices/package-lock.json";
+const SEC_BRANCH: &str = "coderhelm/security-updates-2030-04-01-a1b2c3";
+const MAILER_LOCK: &str = "workers/mailer/package-lock.json";
+const EXPORT_LOCK: &str = "workers/invoice-export/package-lock.json";
 const ROOT_LOCK: &str = "pnpm-lock.yaml";
 
 /// The fixture monorepo with two npm packages that keep lockfiles of their
@@ -48,12 +48,12 @@ fn tree() -> Vec<String> {
     tree.extend(
         [
             "pnpm-workspace.yaml",
-            "lambdas/photos/package.json",
-            PHOTOS_LOCK,
-            "lambdas/photos/index.mjs",
-            "lambdas/invoices/package.json",
-            INVOICES_LOCK,
-            "lambdas/invoices/index.mjs",
+            "workers/mailer/package.json",
+            MAILER_LOCK,
+            "workers/mailer/main.mjs",
+            "workers/invoice-export/package.json",
+            EXPORT_LOCK,
+            "workers/invoice-export/main.mjs",
         ]
         .iter()
         .map(|p| p.to_string()),
@@ -67,9 +67,9 @@ fn pr_changes() -> Vec<String> {
     [
         "package.json",
         "apps/web/package.json",
-        "lambdas/photos/package.json",
-        "lambdas/invoices/package.json",
-        "lambdas/photos/index.test.mjs",
+        "workers/mailer/package.json",
+        "workers/invoice-export/package.json",
+        "workers/mailer/main.test.mjs",
     ]
     .iter()
     .map(|p| p.to_string())
@@ -79,15 +79,15 @@ fn pr_changes() -> Vec<String> {
 /// The three failing workflows' logs, as GitHub Actions printed them.
 fn ci_logs() -> String {
     [
-        "Workflow 'Deploy Photos Lambda' failed",
-        "2026-01-05T10:00:01.0000000Z npm error code EUSAGE",
-        "2026-01-05T10:00:01.0000000Z npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.",
-        "2026-01-05T10:00:01.0000000Z npm error Invalid: lock file's undici@6.28.1 does not satisfy undici@8.12.4",
-        "2026-01-05T10:00:01.0000000Z npm error Missing: acme-streams@2.0.1 from lock file",
+        "Workflow 'Deploy worker' failed",
+        "2030-04-01T09:00:00Z npm error code EUSAGE",
+        "2030-04-01T09:00:00Z npm error `npm ci` can only install packages when your package.json and package-lock.json are in sync. Please update your lock file with `npm install` before continuing.",
+        "2030-04-01T09:00:00Z npm error Invalid: lock file's acme-http@1.2.0 does not satisfy acme-http@2.0.0",
+        "2030-04-01T09:00:00Z npm error Missing: acme-streams@3.0.0 from lock file",
         "--- Next workflow ---",
         "Workflow 'Lint' failed",
-        "2026-01-05T10:00:03.0000000Z  ERR_PNPM_LOCKFILE_CONFIG_MISMATCH  Cannot proceed with the frozen installation. The current \"overrides\" configuration doesn't match the value found in the lockfile",
-        "2026-01-05T10:00:03.0000000Z Update your lockfile using \"pnpm install --no-frozen-lockfile\"",
+        "2030-04-01T09:00:10Z  ERR_PNPM_LOCKFILE_CONFIG_MISMATCH  Cannot proceed with the frozen installation. The current \"overrides\" configuration doesn't match the value found in the lockfile",
+        "2030-04-01T09:00:10Z Update your lockfile using \"pnpm install --no-frozen-lockfile\"",
     ]
     .join("\n")
 }
@@ -109,30 +109,32 @@ async fn out_of_sync_lockfiles_are_regenerated_by_code_before_any_model_round() 
     // doesn't answer for the nested packages).
     let tools = generators::lockfiles_to_repair(&tree(), &pr_changes());
     let locks: Vec<&str> = tools.iter().map(|t| t.lockfile.as_str()).collect();
-    assert_eq!(locks, vec![INVOICES_LOCK, PHOTOS_LOCK, ROOT_LOCK]);
+    assert_eq!(locks, vec![ROOT_LOCK, EXPORT_LOCK, MAILER_LOCK]);
     assert_eq!(
         tools.iter().map(|t| t.manager).collect::<Vec<_>>(),
-        ["npm", "npm", "pnpm"]
+        ["pnpm", "npm", "npm"]
     );
     // A pull request that changes one nested manifest regenerates that
     // package's lockfile alone, and one that changes no manifest, none.
-    let one =
-        generators::lockfiles_to_repair(&tree(), &["lambdas/invoices/package.json".to_string()]);
+    let one = generators::lockfiles_to_repair(
+        &tree(),
+        &["workers/invoice-export/package.json".to_string()],
+    );
     assert_eq!(one.len(), 1);
-    assert_eq!(one[0].lockfile, INVOICES_LOCK);
+    assert_eq!(one[0].lockfile, EXPORT_LOCK);
     assert!(generators::lockfiles_to_repair(
         &tree(),
-        &["apps/web/src/blocks/hero.tsx".to_string()]
+        &["apps/web/src/app/events/page.tsx".to_string()]
     )
     .is_empty());
     // A lockfile edited by hand is written again by its manager too.
-    let hand = generators::lockfiles_to_repair(&tree(), &[PHOTOS_LOCK.to_string()]);
+    let hand = generators::lockfiles_to_repair(&tree(), &[MAILER_LOCK.to_string()]);
     assert_eq!(hand.len(), 1);
 
     // One sandbox build, each manager in its own folder, never a frozen
     // install.
     let cmd = ls::repair_command(&tools);
-    assert!(cmd.contains("cd 'lambdas/photos' && ((npm install --package-lock-only"));
+    assert!(cmd.contains("cd 'workers/mailer' && ((npm install --package-lock-only"));
     assert!(cmd.contains("pnpm install --lockfile-only --ignore-scripts"));
     assert!(!cmd.contains("--frozen-lockfile)") && !cmd.contains("npm ci"));
 
@@ -140,19 +142,19 @@ async fn out_of_sync_lockfiles_are_regenerated_by_code_before_any_model_round() 
     // and a manifest one manager reformatted on the way.
     let archive = tarball(&[
         (
-            INVOICES_LOCK,
-            b"{\"lockfileVersion\":3,\"invoices\":true}".to_vec(),
+            EXPORT_LOCK,
+            b"{\"lockfileVersion\":3,\"export\":true}".to_vec(),
         ),
         (
-            PHOTOS_LOCK,
-            b"{\"lockfileVersion\":3,\"photos\":true}".to_vec(),
+            MAILER_LOCK,
+            b"{\"lockfileVersion\":3,\"mailer\":true}".to_vec(),
         ),
         (
             ROOT_LOCK,
-            b"lockfileVersion: '9.0'\noverrides:\n  undici: 8.12.4\n".to_vec(),
+            b"lockfileVersion: '9.0'\noverrides:\n  acme-http: 2.0.0\n".to_vec(),
         ),
         (
-            "lambdas/invoices/package.json",
+            "workers/invoice-export/package.json",
             b"{ \"reformatted\": true }".to_vec(),
         ),
     ]);
@@ -172,14 +174,14 @@ async fn out_of_sync_lockfiles_are_regenerated_by_code_before_any_model_round() 
     )
     .await;
     let (files, repair) = generators::read_lock_repair(&tools, &o);
-    assert_eq!(repair.written, vec![INVOICES_LOCK, PHOTOS_LOCK, ROOT_LOCK]);
+    assert_eq!(repair.written, vec![ROOT_LOCK, EXPORT_LOCK, MAILER_LOCK]);
     assert!(
         repair.failed.is_empty() && repair.not_run.is_none(),
         "{repair:?}"
     );
     // Only lockfiles are committed.
     let committed: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(committed, vec![INVOICES_LOCK, PHOTOS_LOCK, ROOT_LOCK]);
+    assert_eq!(committed, vec![ROOT_LOCK, EXPORT_LOCK, MAILER_LOCK]);
     let mut gh = FakeGitHub::new();
     gh.commit(
         "lockfile repair",
@@ -237,15 +239,15 @@ async fn out_of_sync_lockfiles_are_regenerated_by_code_before_any_model_round() 
 async fn a_lockfile_its_manager_cannot_write_is_named_and_the_others_still_land() {
     let tools = generators::lockfiles_to_repair(&tree(), &pr_changes());
     let archive = tarball(&[
-        (INVOICES_LOCK, b"{\"lockfileVersion\":3}".to_vec()),
+        (EXPORT_LOCK, b"{\"lockfileVersion\":3}".to_vec()),
         (ROOT_LOCK, b"lockfileVersion: '9.0'\n".to_vec()),
     ]);
     let log = codebuild_log(&[
         "CODERHELM_LOCKFILE 0 0",
-        "CODERHELM_LOCKFILE 1 1",
+        "CODERHELM_LOCKFILE 1 0",
+        "CODERHELM_LOCKFILE 2 1",
         "npm error code ETARGET",
         "npm error notarget No matching version found for acme-streams@9.9.9.",
-        "CODERHELM_LOCKFILE 2 0",
         "CODERHELM_CODEGEN_END exit=0",
         "===CODERHELM_CODEGEN_UPLOADED===",
     ]);
@@ -259,9 +261,9 @@ async fn a_lockfile_its_manager_cannot_write_is_named_and_the_others_still_land(
     .await;
     let (files, repair) = generators::read_lock_repair(&tools, &o);
     assert_eq!(files.len(), 2);
-    assert_eq!(repair.written, vec![INVOICES_LOCK, ROOT_LOCK]);
+    assert_eq!(repair.written, vec![ROOT_LOCK, EXPORT_LOCK]);
     assert_eq!(repair.failed.len(), 1);
-    assert_eq!(repair.failed[0].0, PHOTOS_LOCK);
+    assert_eq!(repair.failed[0].0, MAILER_LOCK);
     assert!(
         repair.failed[0].1.contains("acme-streams@9.9.9"),
         "{:?}",
@@ -324,7 +326,7 @@ fn a_retry_of_a_dependency_fix_rebuilds_its_change_from_its_plan() {
 #[test]
 fn a_model_cannot_write_a_lockfile() {
     for path in [
-        PHOTOS_LOCK,
+        MAILER_LOCK,
         ROOT_LOCK,
         "yarn.lock",
         "services/Cargo.lock",
@@ -343,7 +345,7 @@ fn a_model_cannot_write_a_lockfile() {
     }
     for path in [
         "package.json",
-        "lambdas/photos/index.mjs",
+        "workers/mailer/main.mjs",
         "docs/lockfiles.md",
     ] {
         assert!(implement::lockfile_write_refusal(path).is_none(), "{path}");
@@ -413,8 +415,8 @@ fn drive(attempts: &[Attempt], max: usize, redrives: u32) -> (Vec<String>, &'sta
 
 #[test]
 fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
-    const NO_WIP_COMPARE: &str = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/compare/abc123...coderhelm-wip/coderhelm/security-updates-2026-01-05-a1b2c3): {\"message\":\"Not Found\"}";
-    const NO_WIP_REF: &str = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/git/ref/heads/coderhelm-wip/coderhelm/security-updates-2026-01-05-a1b2c3)";
+    const NO_WIP_COMPARE: &str = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/compare/abc123...coderhelm-wip/coderhelm/security-updates-2030-04-01-a1b2c3): {\"message\":\"Not Found\"}";
+    const NO_WIP_REF: &str = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/git/ref/heads/coderhelm-wip/coderhelm/security-updates-2030-04-01-a1b2c3)";
     const COMPARE: &str = "its changes couldn't be read (HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/compare/abc123...def456))";
     const PUSH: &str = "the one commit couldn't be pushed (HTTP status client error (422 Unprocessable Entity): Update is not a fast forward)";
     const CONFLICT: &str = "HTTP status client error (409 Conflict) for url (https://api.github.com/repos/acme/site/git/refs/heads/x)";

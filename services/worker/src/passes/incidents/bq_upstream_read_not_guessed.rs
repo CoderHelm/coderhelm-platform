@@ -1,9 +1,10 @@
 //! bq. A card said "1 new log finding: Seen again: Request failed with 503
-//! in AUTH GUARD": two lines of an Axios 503 logged by an API's auth guard,
+//! in TaxQuoteClient": two lines of an Axios 503 logged by a checkout API's
+//! tax client,
 //! "the evidence does not show which upstream service returned the 503, nor
 //! any effect on other services or endpoints", an AWS account id line, and a
 //! "Review findings" link. The error happens most days; two lines was its
-//! usual rate, and nothing had read the guard's code, which names the
+//! usual rate, and nothing had read the client's code, which names the
 //! service it calls. Each analysis also sent every line of a burst to the
 //! model as its own evidence.
 //!
@@ -26,10 +27,10 @@ use common::log_incident::{
     Look, Lookup, Plan,
 };
 
-const GROUP: &str = "/ecs/prod-harbor-api";
-const REPO: &str = "acme/harbor-api";
+const GROUP: &str = "/ecs/prod-orders-api";
+const REPO: &str = "acme/orders-api";
 const NOW: &str = "2030-03-14T15:10:00Z";
-const LINE: &str = "[Nest] 1  - 3/14/2030, 2:26:14 PM   ERROR [AuthGuard] AxiosError: Request failed with status code 503";
+const LINE: &str = "level=error at=2030-03-14T14:30:00Z logger=TaxQuoteClient msg=\"AxiosError: Request failed with status code 503\"";
 /// What the card said.
 const OLD_WORDS: [&str; 3] = [
     "The evidence does not show",
@@ -43,15 +44,14 @@ fn now() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// The guard as the team wrote it.
-const GUARD: &str = r#"import { Injectable, CanActivate } from '@nestjs/common';
-@Injectable()
-export class AuthGuard implements CanActivate {
-  constructor(private http: HttpService, private config: ConfigService) {}
-  async canActivate(ctx) {
-    const base = this.config.get<string>('IDENTITY_URL') ?? 'http://identity.harbor.internal';
-    const res = await this.http.axiosRef.get(`${base}/v1/session`, { timeout: 5000 });
-    return res.data.valid;
+/// The client as the team wrote it.
+const CLIENT: &str = r#"import axios from 'axios';
+
+export class TaxQuoteClient {
+  async quote(cart) {
+    const base = process.env.TAX_URL ?? 'http://tax.acme.internal';
+    const res = await axios.post(`${base}/v1/quote`, cart, { timeout: 3000 });
+    return res.data;
   }
 }
 "#;
@@ -67,11 +67,11 @@ impl Look for Account {
         Ok(vec![])
     }
     async fn code(&self, query: &str) -> Vec<CodeRef> {
-        if query == "class AuthGuard" {
+        if query == "class TaxQuoteClient" {
             vec![CodeRef {
                 repo: REPO.into(),
-                path: "src/auth/auth.guard.ts".into(),
-                fragment: "export class AuthGuard implements CanActivate {".into(),
+                path: "src/tax/taxQuoteClient.ts".into(),
+                fragment: "export class TaxQuoteClient {".into(),
             }]
         } else {
             vec![]
@@ -84,7 +84,7 @@ impl Look for Account {
         None
     }
     async fn read(&self, repo: &str, path: &str) -> Option<String> {
-        (repo == REPO && path == "src/auth/auth.guard.ts").then(|| GUARD.to_string())
+        (repo == REPO && path == "src/tax/taxQuoteClient.ts").then(|| CLIENT.to_string())
     }
 }
 
@@ -103,17 +103,18 @@ fn finding(today: u64, per_day: u64) -> Finding {
         lines: today,
     });
     Finding {
-        rec_id: "01auth".into(),
+        rec_id: "01tax".into(),
         status: "pending".into(),
         severity: Severity::Warning,
-        title: "Request failed with 503 in AUTH GUARD".into(),
-        summary: "The sample shows an AxiosError with status 503 logged by the AUTH GUARD.".into(),
+        title: "Request failed with 503 in TaxQuoteClient".into(),
+        summary: "The sample shows an AxiosError with status 503 logged by the tax quote client."
+            .into(),
         source_log_group: GROUP.into(),
         source_account_id: "111122223333".into(),
         error_pattern: "Request failed with status code 503".into(),
         first_seen_at: "2030-03-09T09:00:00Z".into(),
-        last_seen_at: "2030-03-14T14:26:14Z".into(),
-        reopen_count: 3,
+        last_seen_at: "2030-03-14T14:30:00Z".into(),
+        reopen_count: 2,
         daily_lines: daily,
         log_streams: vec![
             Counted {
@@ -170,10 +171,10 @@ async fn a_rise_names_the_upstream_from_the_code_with_the_numbers() {
         "{}",
         d.decision
     );
-    assert_eq!(d.upstream, "identity.harbor.internal");
+    assert_eq!(d.upstream, "tax.acme.internal");
     assert_eq!(
         d.facts[0],
-        "AuthGuard (src/auth/auth.guard.ts in acme/harbor-api) calls identity.harbor.internal (IDENTITY_URL), with a 5000 timeout, and no retry."
+        "TaxQuoteClient (src/tax/taxQuoteClient.ts in acme/orders-api) calls tax.acme.internal (TAX_URL), with a 3000 timeout, and no retry."
     );
     assert!(
         d.facts.contains(
@@ -184,7 +185,7 @@ async fn a_rise_names_the_upstream_from_the_code_with_the_numbers() {
         d.facts
     );
     assert!(
-        d.steps[0].starts_with("Retry AuthGuard's call to identity.harbor.internal once"),
+        d.steps[0].starts_with("Retry TaxQuoteClient's call to tax.acme.internal once"),
         "{:?}",
         d.steps
     );
@@ -212,11 +213,11 @@ async fn a_rise_names_the_upstream_from_the_code_with_the_numbers() {
         "{text}"
     );
     assert!(
-        text.contains("(\"Upstream\", \"identity.harbor.internal\")"),
+        text.contains("(\"Upstream\", \"tax.acme.internal\")"),
         "{text}"
     );
     assert!(
-        text.contains("AuthGuard call to identity.harbor.internal answered 503"),
+        text.contains("TaxQuoteClient call to tax.acme.internal answered 503"),
         "{text}"
     );
     for old in OLD_WORDS {

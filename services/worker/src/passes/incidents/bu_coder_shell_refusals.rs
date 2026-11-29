@@ -1,13 +1,13 @@
-//! bu. A coding run needed to know whether a vendor's page could be shown
-//! in an iframe (its `X-Frame-Options` and `frame-ancestors`) and what the
-//! vendor's embed script did. The coder sent `curl -sI <page>` and `curl
+//! bu. A coding run needed to know whether a shipping-rates widget's page
+//! could be framed by the storefront (its `X-Frame-Options` and
+//! `frame-ancestors`) and what the widget's loader script did. The coder sent `curl -sI <page>` and `curl
 //! -sS -m 20 <script>`; both came back "Not allowed: not a command for
 //! here", and the reason reached the run page only after the step was
 //! saved. A week of runs showed the same wall for other shapes: reads
 //! chained with `;`, `git show`/`git log`, and `corepack enable && pnpm
 //! install && <test>` chains. Meanwhile every `pnpm ...` command the
-//! sandbox did run ended with exit 127 after about half a minute: the sandbox ran the
-//! bare command, with no install and no pnpm, and the coder sent the same
+//! sandbox did run ended with exit 127 within seconds: the sandbox ran the bare
+//! command, with no install and no pnpm, and the coder sent the same
 //! command again and again.
 //!
 //! Guarantee: a read-only `curl`/`wget` is a page fetch with the page
@@ -28,13 +28,13 @@ use crate::passes::implement::{
 };
 
 const CHECKS: &str =
-    "corepack enable && pnpm install --frozen-lockfile && pnpm --filter web check-types";
+    "corepack enable && pnpm install --frozen-lockfile && pnpm --filter storefront typecheck";
 
 #[test]
 fn the_page_checks_run_as_fetches() {
     for line in [
-        "curl -sI https://www.example.com/booking-portal/1",
-        "curl -sS -m 20 https://www.example.com/assets/booking-embed.js",
+        "curl -sI https://rates.example.net/widget/v3",
+        "curl -sS -m 10 https://rates.example.net/loader.js",
     ] {
         match classify(line) {
             Shell::Fetch(f) => assert_eq!(f.urls.len(), 1, "{line}"),
@@ -59,7 +59,7 @@ fn the_page_checks_run_as_fetches() {
 #[test]
 fn a_test_command_runs_after_the_install_and_a_missing_tool_is_said_once() {
     // A plain test command: the repository's whole install runs first.
-    let parts = vec!["pnpm --filter web vitest run src/a.test.ts".to_string()];
+    let parts = vec!["pnpm --filter storefront vitest run src/cart.test.ts".to_string()];
     let setup = setup_for(Some(CHECKS), &parts);
     assert_eq!(
         setup.as_deref(),

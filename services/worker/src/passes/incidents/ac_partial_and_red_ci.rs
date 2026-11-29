@@ -1,16 +1,16 @@
 //! ac. Two runs on one repository.
 //!
-//! The first, from a Jira ticket, did seven of its eight planned tasks. The
-//! eighth asked to adapt a scroll hook to a taller bar; the coder read the
-//! hook, found it measures the bar at runtime, and said so: "The last task
-//! needed no code change ... `useScrollOffset.ts` stays as it is". The plan
-//! check only knew a task as done when its file changed, and its list of
-//! no-change phrases didn't include those words, so two more steps asked the
-//! same task, the coder gave the same answer, and the progress guard stopped
-//! the run. A separate salvage path then opened a pull request titled
-//! "⚠️ Partial: …" whose body was "Closes #0" (the ticket wasn't a GitHub
-//! issue) and "the agent ran out of time" (it hadn't), marked the run
-//! completed, and the pull request was later marked ready.
+//! The first, from a Jira ticket, did four of its five planned tasks. The
+//! fifth asked to make a date helper handle two new locales; the coder read
+//! the helper, found it already reads the locale when it runs, and said so
+//! in its notes. The plan check only knew a task as done when its file
+//! changed, and its list of no-change phrases didn't include those words, so
+//! two more steps asked the same task, the coder gave the same answer, and
+//! the progress guard stopped the run. A separate salvage path then opened
+//! a pull request titled "⚠️ Partial: …" whose body was "Closes #0" (the
+//! ticket wasn't a GitHub issue) and "the agent ran out of time" (it
+//! hadn't), marked the run completed, and the pull request was later marked
+//! ready.
 //!
 //! The second run's pull request failed its end-to-end check. The fix pass
 //! read a job log that only showed the report upload, changed nothing, and
@@ -162,13 +162,13 @@ fn a_run_stopped_mid_implement_opens_the_standard_held_draft() {
         3,
         "aaa11122",
         "implement_started",
-        "coderhelm-wip/coderhelm/web-12",
-        Some("task 8 of 8 (`web/src/hooks/useScrollOffset.ts`: adapt the scroll offset)"),
+        "coderhelm-wip/coderhelm/shop-30",
+        Some("task 5 of 5 (`apps/storefront/src/lib/formatDate.ts`: handle the new locales)"),
     );
     let stop = outcome::Stop::from_recorded(&why);
     let words = stop.words();
     assert!(
-        words.contains("made no change to the branch while working on task 8 of 8"),
+        words.contains("made no change to the branch while working on task 5 of 5"),
         "{words}"
     );
     for old in [OLD_PARTIAL, OLD_CLOSES, OLD_TIME] {
@@ -179,8 +179,8 @@ fn a_run_stopped_mid_implement_opens_the_standard_held_draft() {
 #[test]
 fn issue_zero_never_renders_in_any_body() {
     for (github, n) in [(true, 0u64), (false, 0), (false, 7)] {
-        let line = outcome::ticket_line(github, n, "WEB-12");
-        assert_eq!(line, "Source ticket: WEB-12");
+        let line = outcome::ticket_line(github, n, "SHOP-30");
+        assert_eq!(line, "Source ticket: SHOP-30");
     }
     assert_eq!(outcome::ticket_line(true, 7, "GH-7"), "Closes #7");
     let pr = include_str!("../pr.rs");
@@ -191,26 +191,25 @@ fn issue_zero_never_renders_in_any_body() {
     assert!(!outcome::guard_body(old).contains("#0"));
 }
 
-/// The coder's own words from the stopped run (file renamed). The old
-/// phrase list matched neither line, so the task stayed open for two steps.
-const CODER_NOTES: &str = "The last task needed no code change, so the branch now covers all \
-eight tasks. `useScrollOffset.ts` stays as it is because it measures the sticky bar's height when \
-the page runs, so a 12px taller bar is picked up on its own.";
+/// The coder's notes on the fifth task, in words the old phrase list
+/// didn't know, so the task stayed open for two steps.
+const CODER_NOTES: &str = "Four tasks changed their files.\nThe fifth task needed no code change: \
+`formatDate.ts` already reads the shopper's locale when it runs, so the two new locales work as \
+they are.";
 
 fn the_plan() -> String {
-    (1..=7)
-        .map(|i| format!("- [ ] web/src/blocks/part{i}.tsx: adjust the padding"))
+    (1..=4)
+        .map(|i| format!("- [ ] apps/storefront/src/checkout/step{i}.tsx: show the order date"))
         .chain(std::iter::once(
-            "- [ ] web/src/hooks/useScrollOffset.ts: adapt the scroll offset to the taller bar"
-                .to_string(),
+            "- [ ] apps/storefront/src/lib/formatDate.ts: handle the new locales".to_string(),
         ))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 fn coverage_of(tasks: &[plan_coverage::PlanTask]) -> Coverage {
-    let changed: Vec<String> = (1..=7)
-        .map(|i| format!("web/src/blocks/part{i}.tsx"))
+    let changed: Vec<String> = (1..=4)
+        .map(|i| format!("apps/storefront/src/checkout/step{i}.tsx"))
         .collect();
     plan_coverage::coverage(tasks, &changed)
 }
@@ -223,12 +222,13 @@ fn a_planned_file_the_coder_says_needs_no_change_settles_and_stays_settled() {
     assert_eq!(cov.required_missing().len(), 1);
     // The coder's words settle the task.
     assert!(
-        plan_coverage::declined_by_coder(CODER_NOTES, "web/src/hooks/useScrollOffset.ts").is_some()
+        plan_coverage::declined_by_coder(CODER_NOTES, "apps/storefront/src/lib/formatDate.ts")
+            .is_some()
     );
     let settled = plan_coverage::settle_declined(&mut tasks, &cov, CODER_NOTES);
     assert_eq!(
         settled,
-        vec!["web/src/hooks/useScrollOffset.ts".to_string()]
+        vec!["apps/storefront/src/lib/formatDate.ts".to_string()]
     );
     let cov = coverage_of(&tasks);
     assert_eq!(
@@ -257,23 +257,25 @@ fn the_step_after_one_that_changed_nothing_takes_a_different_approach() {
     let md = the_plan();
     let tasks = plan_coverage::plan_tasks(&md);
     let cov = coverage_of(&tasks);
-    let files: Vec<String> = (1..=7)
-        .map(|i| format!("web/src/blocks/part{i}.tsx"))
+    let files: Vec<String> = (1..=4)
+        .map(|i| format!("apps/storefront/src/checkout/step{i}.tsx"))
         .collect();
     let fb = plan_coverage::narrowed_feedback(&cov, &files).unwrap();
     assert!(fb.contains("takes a different approach: one task only"));
-    assert!(fb.contains("task 8 of 8"));
-    assert!(fb.contains("web/src/hooks/useScrollOffset.ts"));
+    assert!(fb.contains("task 5 of 5"));
+    assert!(fb.contains("apps/storefront/src/lib/formatDate.ts"));
     assert!(fb.contains(plan_coverage::NO_CHANGE_LINE));
-    assert!(fb.contains("- `web/src/blocks/part1.tsx`"));
+    assert!(fb.contains("- `apps/storefront/src/checkout/step1.tsx`"));
     // The usual ask is not what a stalled step gets.
     assert_ne!(fb, plan_coverage::round_feedback(&cov));
     // A coder that answers with the line settles the task.
     let line = format!(
-        "{} web/src/hooks/useScrollOffset.ts: it measures the bar at runtime",
+        "{} apps/storefront/src/lib/formatDate.ts: it reads the locale when it runs",
         plan_coverage::NO_CHANGE_LINE
     );
-    assert!(plan_coverage::declined_by_coder(&line, "web/src/hooks/useScrollOffset.ts").is_some());
+    assert!(
+        plan_coverage::declined_by_coder(&line, "apps/storefront/src/lib/formatDate.ts").is_some()
+    );
     // The pipeline passes the supervisor's rung and uses the narrowed ask,
     // with the rung's change of approach beside it.
     let src = include_str!("../mod.rs");
@@ -287,10 +289,8 @@ fn the_step_after_one_that_changed_nothing_takes_a_different_approach() {
 
 fn red() -> Ci {
     ready::ci_standing(
-        &[
-            serde_json::json!({"name": "Deploy Preview", "status": "completed",
-            "conclusion": "failure", "app": {"slug": "github-actions"}}),
-        ],
+        &[serde_json::json!({"name": "preview", "status": "completed",
+            "conclusion": "failure", "app": {"slug": "github-actions"}})],
         &[],
     )
 }
@@ -298,7 +298,7 @@ fn red() -> Ci {
 fn running() -> Ci {
     ready::ci_standing(
         &[
-            serde_json::json!({"name": "Deploy Preview", "status": "in_progress",
+            serde_json::json!({"name": "preview", "status": "in_progress",
             "conclusion": null, "app": {"slug": "github-actions"}}),
         ],
         &[],
@@ -307,10 +307,8 @@ fn running() -> Ci {
 
 fn green() -> Ci {
     ready::ci_standing(
-        &[
-            serde_json::json!({"name": "Deploy Preview", "status": "completed",
-            "conclusion": "success", "app": {"slug": "github-actions"}}),
-        ],
+        &[serde_json::json!({"name": "preview", "status": "completed",
+            "conclusion": "success", "app": {"slug": "github-actions"}})],
         &[],
     )
 }
@@ -321,8 +319,8 @@ fn green() -> Ci {
 fn a_draft_with_failing_ci_is_held_with_the_check_named() {
     let f = Facts {
         draft: true,
-        title: "WEB-14: Line up the side menu".into(),
-        body: "Source ticket: WEB-14\n\n## Summary\nx\n\n## Changes\n- y\n\n## Verification\nz"
+        title: "SHOP-31: Show the gift card balance".into(),
+        body: "Source ticket: SHOP-31\n\n## Summary\nx\n\n## Changes\n- y\n\n## Verification\nz"
             .into(),
         ci: red(),
         ..Default::default()
@@ -333,7 +331,7 @@ fn a_draft_with_failing_ci_is_held_with_the_check_named() {
             assert!(
                 reasons[0]
                     .what
-                    .contains("CI is failing on this head: `Deploy Preview`"),
+                    .contains("CI is failing on this head: `preview`"),
                 "{reasons:?}"
             )
         }
@@ -376,9 +374,9 @@ fn the_ready_decision_keeps_the_rules_across_combinations() {
                     for security in [false, true] {
                         for body_unfinished in [false, true] {
                             let body = if body_unfinished {
-                                format!("Source ticket: WEB-1\n\n{unfinished}\n\n## Summary\nx")
+                                format!("Source ticket: SHOP-1\n\n{unfinished}\n\n## Summary\nx")
                             } else {
-                                "Source ticket: WEB-1\n\n## Summary\nx".to_string()
+                                "Source ticket: SHOP-1\n\n## Summary\nx".to_string()
                             };
                             let f = Facts {
                                 draft: true,

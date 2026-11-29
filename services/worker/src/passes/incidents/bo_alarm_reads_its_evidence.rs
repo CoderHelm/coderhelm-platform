@@ -1,9 +1,9 @@
-//! bo. An alert route sends a CloudWatch signature-drift alarm to a team's
-//! terraform repository: a WAF Count rule seeing a crawler that got
-//! past a Block rule by changing its JA4 or user agent, fixed by a pull
-//! request that updates the block rule's match. The run ended `needs_input`
-//! with a long question asking a person to grant the team's read-only role
-//! WAF and Athena access, "Default if unanswered in 4 hours: Grant access".
+//! bo. An alert route sends a CloudWatch alarm to a team's infrastructure
+//! repository: a WAF Count rule seeing a price scraper that got past a
+//! Block rule with a new fingerprint, fixed by a pull request that updates
+//! the block rule's match. The run ended `needs_input` with a long question
+//! asking a person to grant the team's read-only role WAF and Athena
+//! access, with a default to grant it if nobody answered.
 //! `wafv2:ListWebACLs` and `GetSampledRequests` were denied: the role's
 //! setup script had never added any WAF read. The web ACL logs to an
 //! `aws-waf-logs-*` bucket with an Athena table, and nothing read it.
@@ -26,14 +26,14 @@ use common::stop_judge::{self as sj, JudgeModel, Kind, Picture};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-const OLD_DEFAULT: &str = "Default if unanswered in 4 hours: Grant access";
+const OLD_DEFAULT: &str = "Default if unanswered in 2 hours: Grant access";
 
 /// The ticket the alert route wrote for the alarm.
-const TICKET: &str = "- Alarm: acme-crawler-a-signature-drift\n\
+const TICKET: &str = "- Alarm: acme-price-scraper-drift\n\
     - State: ALARM (was OK)\n\
-    - Description: CrawlerASignatureCount counts crawler A requests BlockCrawlerASignature didn't block.\n\
+    - Description: ScraperFingerprintCount counts scraper requests BlockScraperFingerprint let through.\n\
     - Metric: AWS/WAFV2 / CountedRequests\n\
-    - Dimensions: WebACL=acme-web-acl, Rule=CrawlerASignatureCount\n";
+    - Dimensions: WebACL=acme-web-acl, Rule=ScraperFingerprintCount\n";
 
 /// The question the run asked, in its words.
 const ASKED: &str = "Can someone grant the team's read-only role WAF and Athena access? \
@@ -54,8 +54,8 @@ fn the_ask() -> Value {
     json!({"verdict":"ask","assumption":"","person_only":"access","question":ASKED,
         "tried":["wafv2:ListWebACLs was denied","GetSampledRequests was denied",
                  "origin logs see every user agent as CloudFront"],
-        "options":["Grant access","Paste the crawler's new JA4 and user agent"],
-        "default":"Grant access","deadline_hours":4,"blocker":"","evidence":[],
+        "options":["Grant access","Paste the scraper's new JA4 and user agent"],
+        "default":"Grant access","deadline_hours":2,"blocker":"","evidence":[],
         "category":"","location":""})
 }
 
@@ -100,7 +100,7 @@ fn log_table() -> LogTable {
 #[test]
 fn with_waf_reads_the_run_gathers_the_evidence_and_moves_to_a_pr() {
     let alarm = ae::waf_alarm(TICKET).expect("a WAF alarm");
-    assert_eq!(alarm.rule, "CrawlerASignatureCount");
+    assert_eq!(alarm.rule, "ScraperFingerprintCount");
     // The logging configuration names the bucket; its Glue table is found.
     let bucket = ae::bucket_of("arn:aws:s3:::aws-waf-logs-acme").unwrap();
     assert!(ae::table_in_bucket(
@@ -110,18 +110,18 @@ fn with_waf_reads_the_run_gathers_the_evidence_and_moves_to_a_pr() {
     let end = 1_899_979_200;
     let q = ae::athena_query(&log_table(), &alarm.rule, end - 3 * 3600, end).unwrap();
     assert!(q.contains("\"log_time\" BETWEEN '2030/03/17/09' AND '2030/03/17/12'"));
-    assert!(q.contains("r.ruleid = 'CrawlerASignatureCount'"));
+    assert!(q.contains("r.ruleid = 'ScraperFingerprintCount'"));
     assert!(!q.contains("clientip"));
     // What the reads returned.
     let samples = vec![ae::sample(
         40,
         &[
-            ("User-Agent".into(), "CrawlerA/3.1".into()),
+            ("User-Agent".into(), "PriceBot/2.0".into()),
             ("Accept-Language".into(), "en-US".into()),
             ("Cookie".into(), "session=private-value".into()),
         ],
         "GET",
-        "/listings/42?page=2",
+        "/catalog/titles/9?page=3",
         "US",
         &[],
     )];
@@ -138,11 +138,11 @@ fn with_waf_reads_the_run_gathers_the_evidence_and_moves_to_a_pr() {
         vec![
             "t13d1516h2_8daaf6152771_e5627efa2ab1",
             "773906b0efdefa24a7f2b8eb6985bf37",
-            "CrawlerA/3.1",
+            "PriceBot/2.0",
             "en-US",
-            "/listings/42",
+            "/catalog/titles/9",
             "false",
-            "812",
+            "800",
         ],
     ]
     .iter()
@@ -156,8 +156,8 @@ fn with_waf_reads_the_run_gathers_the_evidence_and_moves_to_a_pr() {
     let ticket = ae::with_evidence(TICKET, &got.text);
     assert!(ticket.contains(ae::HEADING));
     assert!(ticket.contains("JA4 t13d1516h2_8daaf6152771_e5627efa2ab1"));
-    assert!(ticket.contains("CrawlerA/3.1"));
-    assert!(!ticket.contains("private-value") && !ticket.contains("page=2"));
+    assert!(ticket.contains("PriceBot/2.0"));
+    assert!(!ticket.contains("private-value") && !ticket.contains("page=3"));
     assert!(!ticket.contains(aws_role_reads::ITEM_LABEL));
     // The planner reads it: the evidence joins the ticket before planning.
     let src = include_str!("../mod.rs");
@@ -166,7 +166,7 @@ fn with_waf_reads_the_run_gathers_the_evidence_and_moves_to_a_pr() {
     assert!(plan > 0);
     // Nothing for a person: the judge proceeds and the run builds its PR.
     let m = Recorded(Mutex::new(vec![json!({"verdict":"proceed",
-        "assumption":"update BlockCrawlerASignature to match the JA4 and user agent the logs show",
+        "assumption":"update BlockScraperFingerprint to match the JA4 and user agent the logs show",
         "question":"","person_only":"","tried":[],"options":[],"default":"","deadline_hours":0,
         "blocker":"","evidence":[],"category":"","location":""})]));
     let j = run(sj::judge(
@@ -244,7 +244,7 @@ fn an_access_question_never_shows_a_default_that_cant_happen() {
     let ask = json!({"verdict":"ask","assumption":"","person_only":"access",
         "question":"Add the staging API key to the sandbox secrets?","tried":["read the ticket"],
         "options":["Grant access","Skip the staging check"],"default":"Grant access",
-        "deadline_hours":4,"blocker":"","evidence":[],"category":"","location":""});
+        "deadline_hours":2,"blocker":"","evidence":[],"category":"","location":""});
     let m = Recorded(Mutex::new(vec![ask]));
     let j = run(sj::judge(&m, Picture::new(Kind::Ask, "plan", "asks")));
     let q = j.run_question().expect("still asked");

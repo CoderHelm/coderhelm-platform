@@ -1,6 +1,6 @@
-//! by. A web pull request ended with "restore ... to base" commits for
-//! files it never meant to touch: an account form hook, a tour
-//! service, date validation, logging and their tests.
+//! by. A storefront pull request ended with "restore ... to base" commits
+//! for files it never meant to touch: a profile settings hook, a price
+//! formatter, a currency helper and their tests.
 //! After red checks, the revert went back to the last green head and put
 //! back every file that differed from it, including files a merge
 //! of the base had brought in, so old base code landed in the pull
@@ -24,17 +24,17 @@ use crate::passes::write_guard::{RoundFor, ScopeGuard};
 use serde_json::json;
 
 const PLANNED: &[&str] = &[
-    "apps/web/src/components/blocks/booking-embed.tsx",
-    "apps/web/src/lib/routing/routing-service.ts",
-    "e2e/tests/browse/slot-booking.spec.ts",
+    "apps/storefront/src/cart/gift-note.tsx",
+    "apps/storefront/src/cart/cart-totals.ts",
+    "apps/storefront/e2e/cart/gift-note.spec.ts",
 ];
 
 /// Files a merge of the base changed: never the pull request's.
 const BASE_FILES: &[&str] = &[
-    "apps/web/src/components/account/use-account-form.ts",
-    "apps/web/src/features/tours/services/tourService.ts",
-    "apps/web/src/lib/validation-utils.ts",
-    "apps/web/src/test/lib/validation-utils-dates.test.ts",
+    "apps/storefront/src/profile/use-profile-settings.ts",
+    "apps/storefront/src/catalog/price-format.ts",
+    "packages/ui/src/currency.ts",
+    "packages/ui/src/currency.test.ts",
 ];
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -45,7 +45,7 @@ fn plan() -> crate::passes::plan::PlanResult {
     crate::passes::plan::PlanResult {
         tasks: PLANNED
             .iter()
-            .map(|p| format!("- [ ] {p}: [modify] The slot booking change\n"))
+            .map(|p| format!("- [ ] {p}: [modify] The gift note change\n"))
             .collect(),
         ..Default::default()
     }
@@ -64,7 +64,13 @@ fn red_checks_never_roll_back_to_a_green_head_so_no_base_file_comes_back() {
 #[test]
 fn the_build_of_the_plan_refuses_an_unplanned_file_until_it_says_why() {
     // A fresh branch: the pull request changes nothing yet.
-    let g = ScopeGuard::for_round(RoundFor::PlanTasks, &[], Some(&plan()), "acme/site", "");
+    let g = ScopeGuard::for_round(
+        RoundFor::PlanTasks,
+        &[],
+        Some(&plan()),
+        "acme/storefront",
+        "",
+    );
     assert!(g.bounded(), "the plan's files anchor the build");
     for p in PLANNED {
         assert!(g.check(p, None).is_ok(), "{p}");
@@ -74,19 +80,28 @@ fn the_build_of_the_plan_refuses_an_unplanned_file_until_it_says_why() {
     assert!(refused.contains("the plan's tasks"), "{refused}");
     // With a stated reason the plan gains the file and the pull request
     // says why.
-    let why = "the booking route reads its tour flag from this service";
+    let why = "the cart totals read the gift note price from this formatter";
     assert!(g.check(stray, Some(why)).is_ok());
     assert!(g.outside().iter().any(|(p, w)| p == stray && w == why));
     // A plan that names no file leaves the build unbounded, and the
     // dependency and generator runs stay unbounded.
     let empty = crate::passes::plan::PlanResult::default();
-    assert!(
-        !ScopeGuard::for_round(RoundFor::PlanTasks, &[], Some(&empty), "acme/site", "").bounded()
-    );
-    assert!(
-        !ScopeGuard::for_round(RoundFor::Build, &s(PLANNED), Some(&plan()), "acme/site", "")
-            .bounded()
-    );
+    assert!(!ScopeGuard::for_round(
+        RoundFor::PlanTasks,
+        &[],
+        Some(&empty),
+        "acme/storefront",
+        ""
+    )
+    .bounded());
+    assert!(!ScopeGuard::for_round(
+        RoundFor::Build,
+        &s(PLANNED),
+        Some(&plan()),
+        "acme/storefront",
+        ""
+    )
+    .bounded());
 }
 
 fn commit(sha: &str, login: &str, parents: usize) -> serde_json::Value {
@@ -171,7 +186,7 @@ fn churn_is_folded_after_every_round_and_before_ready() {
 }
 
 /// Audited runs: a planned-work round restored the shared file the plan
-/// changes and rebuilt it again and again; a web run restored files over
+/// changes and rebuilt it again and again; a storefront run restored files over
 /// and over and kept editing its page object. In planned-work, proof and fix rounds a
 /// planned file is never restored; any other file only to the base.
 #[test]
@@ -185,7 +200,7 @@ fn a_round_on_the_pull_request_never_restores_a_planned_file() {
         RoundFor::TestFix,
         RoundFor::Habits,
     ] {
-        let g = ScopeGuard::for_round(round, &pr, Some(&plan()), "acme/site", "");
+        let g = ScopeGuard::for_round(round, &pr, Some(&plan()), "acme/storefront", "");
         let page = PLANNED[2];
         let no = g.restore(page, "main", "main").unwrap_err();
         assert!(no.contains("a file the plan changes"), "{round:?}: {no}");
@@ -200,9 +215,21 @@ fn a_round_on_the_pull_request_never_restores_a_planned_file() {
         assert!(old.contains("only to the pull request's base"), "{old}");
     }
     // The build of the plan and a person's ask are not held by it.
-    let build = ScopeGuard::for_round(RoundFor::PlanTasks, &pr, Some(&plan()), "acme/site", "");
+    let build = ScopeGuard::for_round(
+        RoundFor::PlanTasks,
+        &pr,
+        Some(&plan()),
+        "acme/storefront",
+        "",
+    );
     assert!(build.restore(PLANNED[2], "main", "main").is_ok());
-    let person = ScopeGuard::for_round(RoundFor::PersonAsk, &pr, Some(&plan()), "acme/site", "");
+    let person = ScopeGuard::for_round(
+        RoundFor::PersonAsk,
+        &pr,
+        Some(&plan()),
+        "acme/storefront",
+        "",
+    );
     assert!(person.restore(PLANNED[2], "main", "main").is_ok());
     // Both restore tools ask it before anything else is done.
     assert!(

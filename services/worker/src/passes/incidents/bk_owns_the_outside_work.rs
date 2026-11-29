@@ -1,33 +1,33 @@
-//! bk. A ticket run embedded a vendor's booking portal on four pages. The
-//! code was done and its pull request open; the run then ended "needs an
-//! outside change" and the ticket's comment handed people a list of work
-//! CoderHelm could do itself:
+//! bk. A ticket run added a shipping-rates widget to the three checkout
+//! pages. The code was done and its pull request open; the run then ended
+//! "needs an outside change" and the ticket's comment handed people a list
+//! of work CoderHelm could do itself:
 //!
-//! - "Confirm 'Deploy Preview' and 'E2E on preview' ran ... CoderHelm could
-//!   not: ran `a page check find [...]`: the read API returned 400 Bad
+//! - "Confirm 'Deploy review env' and 'e2e (review env)' ran ... CoderHelm
+//!   could not: ran `a page check find [...]`: the read API returned 400 Bad
 //!   Request (a person on the team)". The step only read workflow runs. The
 //!   gate's deploy rule fired on the word "Deploy" in a workflow's name, and
 //!   a failed attempt with no listed reason defaulted to "a credential".
 //! - "Tag the v* production release under approval ... CoderHelm could not:
 //!   the repository has no production deploy workflow CoderHelm can start
-//!   (it deploys with `cd apps/studio && npm run deploy` ...)". The release
+//!   (it deploys with `cd apps/admin && npm run deploy` ...)". The release
 //!   runs on a pushed tag, which CoderHelm cuts after one approval; the
-//!   studio scripts had nothing to do with it.
-//! - Three more steps (a lint, a page check, the preview check) carried the
-//!   same 400 as their reason: every check step ran the note's one confirm
-//!   "query", a page check written as `check_url https://... find [...]`,
-//!   against the CMS's GROQ read API, which answered 400 to each. The
-//!   `check_url` tool itself was never broken.
+//!   admin app's scripts had nothing to do with it.
+//! - Two more steps (a lint and a page check) carried the same 400 as their
+//!   reason: every check step ran the note's one confirm "query", a page
+//!   check written as `check_url https://... find [...]`, against the CMS's
+//!   query API, which answered 400 to each. The `check_url` tool itself was
+//!   never broken.
 //! - "Look at <page>. CoderHelm cannot: how a page looks is a judgement only
 //!   a person can make" (a review sign-off), "... CoderHelm does this once
-//!   step 7 is done" (a step number the ticket never showed), and a vendor
+//!   step 7 is done" (a step number the ticket never showed), and a widget
 //!   setting needed only if a check failed, listed as a chore.
-//! - The comment opened on the commenter's raw Jira account id: the site's
-//!   older Jira app sends the id where the name belongs.
+//! - The comment opened on the commenter's raw Jira account id: an older
+//!   Jira app sends the id where the name belongs.
 //! - The run recorded `handoff_human=0` with all of this handed over: the
 //!   outside steps never reached the hand-off counts.
 //!
-//! Why today's gate missed it: the end of the run decided its status from
+//! Why the gate missed it: the end of the run decided its status from
 //! `outside_work::held`, which listed every person step and every failed
 //! CoderHelm step without asking the gate; the guard test only checked that
 //! each file called the gate somewhere, and `outside_work.rs` did (for the
@@ -37,7 +37,7 @@
 //! `set_run_complete`, which wrote the status.
 //!
 //! Guarantee: one executor for outside steps; each step's action comes from
-//! its own words (a GROQ query, a page check, a read of workflow runs, the
+//! its own words (a CMS query, a page check, a read of workflow runs, the
 //! head's checks, the release steps), never another step's query; a failed
 //! attempt reaches a person only for a permission or a credential in its own
 //! cause; a tool failure is diagnosed once, its steps take another way, and
@@ -58,8 +58,8 @@ use crate::passes::outside_work::{
 };
 use crate::passes::release_plan::{self, Deploy, Env, Mechanics, On};
 
-/// The page check the planner wrote where a GROQ query belongs.
-const PAGE_CHECK_QUERY: &str = "check_url https://www.site.example/{north,south,east,west}/slots/book find ['Slot booking','Open booking in a new tab']";
+/// The page check the planner wrote where a CMS query belongs.
+const PAGE_CHECK_QUERY: &str = "check_url https://shop.example.test/checkout/{cart,shipping,review} find ['Shipping options','Estimated delivery']";
 
 fn step(by: &str, kind: &str, target: &str, text: &str, how: &str) -> NoteStep {
     NoteStep {
@@ -78,42 +78,43 @@ fn step(by: &str, kind: &str, target: &str, text: &str, how: &str) -> NoteStep {
     }
 }
 
-/// The run's outside steps as the planner wrote them (names made up).
+/// The run's outside steps as the planner wrote them.
 fn the_steps() -> Vec<NoteStep> {
     vec![
         NoteStep {
-            values: vec!["draft=false".into(), "labels += CI:E2E, E2E:slots".into()],
-            ..step("coderhelm", "e2e", "staging", "Open the PR ready for review, then add labels CI:E2E and E2E:slots keeping existing labels", "GitHub PR and labels API")
+            values: vec!["draft=false".into(), "labels += e2e:run, e2e:cart".into()],
+            ..step("coderhelm", "e2e", "staging", "Open the PR ready for review, then add labels e2e:run and e2e:cart keeping existing labels", "GitHub PR and labels API")
         },
-        step("coderhelm", "verify", "staging", "Run e2e eslint on the two new e2e files; record exit 0", "sandbox: cd e2e && pnpm install --ignore-workspace && npx eslint pages/book-slot.ts tests/book-slot.spec.ts"),
-        step("coderhelm", "verify", "staging", "Confirm 'Deploy Preview' and 'E2E on preview' ran (not skipped) and the spec passed; read the framing result; if refused, flag it on the ticket and stop", "github_history workflow_runs and the PR e2e comment"),
+        step("coderhelm", "verify", "staging", "Run e2e eslint on the two new e2e files; record exit 0", "sandbox: cd e2e && pnpm install --ignore-workspace && npx eslint pages/shipping-widget.ts tests/shipping-widget.spec.ts"),
+        step("coderhelm", "verify", "staging", "Confirm 'Deploy review env' and 'e2e (review env)' ran (not skipped) and the spec passed; read the frame check result; if refused, flag it on the ticket and stop", "github_history workflow_runs and the PR e2e comment"),
         NoteStep {
-            why_person: "Only read access to the vendor's booking API; no portal admin".into(),
+            why_person: "Only read access to the widget provider's API; no admin login".into(),
             grant: "None via a connection".into(),
-            ..step("person", "other", "production", "Only if framing is refused: allow the site and the preview hosts in frame-ancestors", "the vendor's portal settings")
+            ..step("person", "other", "production", "Only if framing is refused: allow the storefront and the preview hosts in frame-ancestors", "the widget provider's settings")
         },
-        step("coderhelm", "verify", "staging", "check_url the four paths on the preview, then on staging after merge, for 200 and the iframe title and link text", "check_url with find"),
+        step("coderhelm", "verify", "staging", "check_url the three checkout pages on the preview, then on stage after merge, for 200 and the widget's heading and rate text", "check_url with find"),
         NoteStep {
-            why_person: "No real devices or payment method".into(),
+            why_person: "No real devices or payment card".into(),
             grant: "None".into(),
-            ..step("person", "verify", "staging", "One paid registration in a private window on Chrome, desktop Safari, iOS Safari and Android Chrome", "real devices on the preview or staging")
+            ..step("person", "verify", "staging", "One real-card order in a private window on two desktop browsers and two phones", "real devices on the preview or stage")
         },
-        step("coderhelm", "deploy", "production", "Tag the v* production release under approval", "deploy-production.yml on v* tag"),
-        step("coderhelm", "verify", "production", "opsctl cache purge-all --env prod --yes, then check_url the four production paths", "opsctl and check_url"),
+        step("coderhelm", "deploy", "production", "Tag the v* production release under approval", "release.yml on v* tag"),
+        step("coderhelm", "verify", "production", "opsctl purge --all, then check_url the three production checkout pages", "opsctl and check_url"),
     ]
 }
 
 fn the_note() -> OutsideChange {
     OutsideChange {
-        system: "the vendor's portal; the preview end-to-end run; the site release".into(),
-        change: "Confirm framing on the preview; real-device paid checkout; production release"
-            .into(),
+        system:
+            "the widget provider's settings; the preview end-to-end run; the storefront release"
+                .into(),
+        change: "Confirm framing on the preview; real-device checkout; production release".into(),
         steps: the_steps(),
         confirm: Some(Confirm {
             query: PAGE_CHECK_QUERY.into(),
             expect: "200 and all strings".into(),
-            page: "/north/slots/book".into(),
-            e2e: "e2e/tests/book-slot.spec.ts passes, not skipped".into(),
+            page: "/checkout/shipping".into(),
+            e2e: "e2e/tests/shipping-widget.spec.ts passes, not skipped".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -121,47 +122,47 @@ fn the_note() -> OutsideChange {
 }
 
 /// What the repository offers: a CMS it reads, a labelled end-to-end run,
-/// the studio's deploy scripts, production deploys on a `v*` tag, a cache
-/// purge workflow.
+/// the admin app's deploy scripts, production deploys on a `v*` tag, a
+/// cache purge workflow.
 fn the_repo() -> Abilities {
     Abilities {
         source: Some(ContentSource {
-            project_id: "proj1".into(),
-            dataset: "production".into(),
-            origin: "apps/studio/.env".into(),
+            project_id: "cms1".into(),
+            dataset: "live".into(),
+            origin: "apps/admin/.env".into(),
         }),
         deploys: vec![
             Route {
                 name: "deploy".into(),
-                file: "apps/studio/package.json".into(),
-                command: "cd apps/studio && npm run deploy".into(),
+                file: "apps/admin/package.json".into(),
+                command: "cd apps/admin && npm run deploy".into(),
                 trigger: Trigger::Script,
             },
             Route {
-                name: "deploy:production".into(),
-                file: "apps/studio/package.json".into(),
-                command: "cd apps/studio && npm run deploy:production".into(),
+                name: "deploy:live".into(),
+                file: "apps/admin/package.json".into(),
+                command: "cd apps/admin && npm run deploy:live".into(),
                 trigger: Trigger::Script,
             },
         ],
         e2e: vec![Route {
-            name: "E2E on preview".into(),
-            file: ".github/workflows/deploy-preview.yml".into(),
+            name: "e2e (review env)".into(),
+            file: ".github/workflows/review-env.yml".into(),
             command: String::new(),
-            trigger: Trigger::Label("CI:E2E".into()),
+            trigger: Trigger::Label("e2e:run".into()),
         }],
         release: Mechanics {
             deploys: vec![Deploy {
                 env: Env::Production,
-                name: "Deploy Production".into(),
-                file: ".github/workflows/deploy-production.yml".into(),
+                name: "Release".into(),
+                file: ".github/workflows/release.yml".into(),
                 on: On::Tag("v*".into()),
                 paths: Vec::new(),
                 paths_ignore: Vec::new(),
             }],
             purge: Some(release_plan::Runner {
-                name: "Purge cache".into(),
-                file: ".github/workflows/purge.yml".into(),
+                name: "Purge CDN".into(),
+                file: ".github/workflows/cdn-purge.yml".into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -178,30 +179,30 @@ fn the_old_results() -> OutsideChange {
         c.steps[i].result = old.clone();
     }
     c.steps[0].done = true;
-    c.steps[0].result = "added `CI:E2E`, `E2E:slots` to #12".into();
-    c.steps[6].result = "not done: the repository has no production deploy workflow CoderHelm can start (it deploys with `cd apps/studio && npm run deploy` or `cd apps/studio && npm run deploy:production`); grant: add a deploy workflow with a manual start (`workflow_dispatch:` in its triggers)".into();
+    c.steps[0].result = "added `e2e:run`, `e2e:cart` to #3".into();
+    c.steps[6].result = "not done: the repository has no production deploy workflow CoderHelm can start (it deploys with `cd apps/admin && npm run deploy` or `cd apps/admin && npm run deploy:live`); grant: add a deploy workflow with a manual start (`workflow_dispatch:` in its triggers)".into();
     c.confirm.as_mut().unwrap().result =
         "the query failed: the read API returned 400 Bad Request".into();
     c
 }
 
-/// The comment the ticket got, as it was posted (names made up).
+/// The comment the ticket got, as it was posted.
 const OLD_COMMENT: &str = "**Needed from you:**\n\
-1. Confirm 'Deploy Preview' and 'E2E on preview' ran (not skipped) and the spec passed; read the framing result: github_history workflow_runs and the PR e2e comment. CoderHelm could not: ran `a page check find ['Slot booking']`: the read API returned 400 Bad Request. (a person on the team)\n\
-2. Tag the v* production release under approval: deploy-production.yml on v* tag. CoderHelm could not: the repository has no production deploy workflow CoderHelm can start (it deploys with `cd apps/studio && npm run deploy`). To let it: add a deploy workflow with a manual start (`workflow_dispatch:` in its triggers). (a person on the team)\n\
+1. Confirm 'Deploy review env' and 'e2e (review env)' ran (not skipped) and the spec passed; read the frame check result: github_history workflow_runs and the PR e2e comment. CoderHelm could not: ran `a page check find ['Shipping options']`: the read API returned 400 Bad Request. (a person on the team)\n\
+2. Tag the v* production release under approval: release.yml on v* tag. CoderHelm could not: the repository has no production deploy workflow CoderHelm can start (it deploys with `cd apps/admin && npm run deploy`). To let it: add a deploy workflow with a manual start (`workflow_dispatch:` in its triggers). (a person on the team)\n\
 \n\
 **What CoderHelm does and checked**\n\
-- Run e2e eslint on the two new e2e files; record exit 0: sandbox: cd e2e && npx eslint pages/book-slot.ts. CoderHelm could not: ran `a page check find ['Slot booking']`: the read API returned 400 Bad Request.\n\
-- After merging: a page check the four paths on the preview, for 200 and the iframe title. CoderHelm could not: ran `a page check find ['Slot booking']`: the read API returned 400 Bad Request.\n\
-- cache purge-all --env prod --yes, then a page check the four production paths. CoderHelm does this once step 7 is done.\n\
-- Look at /north/slots/book. CoderHelm cannot: how a page looks is a judgement only a person can make.\n";
+- Run e2e eslint on the two new e2e files; record exit 0: sandbox: cd e2e && npx eslint pages/shipping-widget.ts. CoderHelm could not: ran `a page check find ['Shipping options']`: the read API returned 400 Bad Request.\n\
+- After merging: a page check the three checkout pages on the preview, for 200 and the widget's heading. CoderHelm could not: ran `a page check find ['Shipping options']`: the read API returned 400 Bad Request.\n\
+- purge --all, then a page check the three production checkout pages. CoderHelm does this once step 7 is done.\n\
+- Look at /checkout/shipping. CoderHelm cannot: how a page looks is a judgement only a person can make.\n";
 
 #[test]
 fn every_step_gets_its_own_action_and_the_page_check_never_reaches_the_cms() {
     let a = the_repo();
     let c = the_note();
     let actions: Vec<Action> = c.steps.iter().map(|s| ow::action_for(s, &a, &c)).collect();
-    assert!(matches!(&actions[0], Action::Label(l, _) if l.contains("CI:E2E")));
+    assert!(matches!(&actions[0], Action::Label(l, _) if l.contains("e2e:run")));
     assert!(
         matches!(&actions[1], Action::HeadChecks(cmd) if cmd.contains("eslint")),
         "{:?}",
@@ -209,18 +210,18 @@ fn every_step_gets_its_own_action_and_the_page_check_never_reaches_the_cms() {
     );
     assert_eq!(
         actions[2],
-        Action::ReadRuns(vec!["Deploy Preview".into(), "E2E on preview".into()])
+        Action::ReadRuns(vec!["Deploy review env".into(), "e2e (review env)".into()])
     );
     // The preview's pages are read from the preview's end-to-end run.
     assert_eq!(actions[4], Action::ReadRuns(Vec::new()));
     // The release and what follows it are the release steps'.
     assert_eq!(actions[6], Action::Release);
     assert_eq!(actions[7], Action::Release);
-    // The cause of the 400: the confirm is a page check, not GROQ, and is
-    // never sent to the CMS.
+    // The cause of the 400: the confirm is a page check, not a CMS query,
+    // and is never sent to the CMS.
     assert!(!ow::is_groq(PAGE_CHECK_QUERY));
-    assert!(ow::is_groq("*[_type == \"settings\"]{_id, blankLayout}"));
-    assert!(ow::is_groq("count(*[_type == \"page\"])"));
+    assert!(ow::is_groq("*[_type == \"promo\"]{_id, title}"));
+    assert!(ow::is_groq("count(*[_type == \"author\"])"));
     // No two steps share one action that failed for all of them.
     let queries = actions
         .iter()
@@ -230,12 +231,12 @@ fn every_step_gets_its_own_action_and_the_page_check_never_reaches_the_cms() {
     // The confirm's pages, written out, for the release's own check.
     let checks = release_plan::checks_of(&c);
     assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].0.len(), 4);
+    assert_eq!(checks[0].0.len(), 3);
     assert_eq!(
         checks[0].1,
         vec![
-            "Slot booking".to_string(),
-            "Open booking in a new tab".to_string()
+            "Shipping options".to_string(),
+            "Estimated delivery".to_string()
         ]
     );
     // The release's steps: the next tag under one approval, the purge, the
@@ -265,9 +266,9 @@ fn as_executed() -> OutsideChange {
         "the gate keeps the two person steps"
     );
     let runs = vec![
-        json!({"name": "E2E on preview", "status": "completed", "conclusion": "success", "id": 9}),
-        json!({"name": "Deploy Preview", "status": "completed", "conclusion": "success", "id": 8}),
-        json!({"name": "Lint", "status": "completed", "conclusion": "success", "id": 7}),
+        json!({"name": "e2e (review env)", "status": "completed", "conclusion": "success", "id": 30}),
+        json!({"name": "Deploy review env", "status": "completed", "conclusion": "success", "id": 20}),
+        json!({"name": "lint", "status": "completed", "conclusion": "success", "id": 10}),
     ];
     let checks = vec![
         json!({"name": "lint", "status": "completed", "conclusion": "success"}),
@@ -282,7 +283,7 @@ fn as_executed() -> OutsideChange {
         match ow::action_for(s, &a, &snapshot) {
             Action::Label(..) => {
                 s.done = true;
-                s.result = "added `CI:E2E`, `E2E:slots` to #12".into();
+                s.result = "added `e2e:run`, `e2e:cart` to #3".into();
             }
             Action::HeadChecks(_) => {
                 assert_eq!(checks_verdict(&checks), Some(Ok(2)));
@@ -314,7 +315,7 @@ fn the_run_does_its_steps_and_asks_once_for_the_release_and_the_device_checkout(
     assert!(left.doable.is_empty(), "{:?}", left.doable);
     assert_eq!(left.human.len(), 2, "{:?}", left.human);
     assert!(
-        left.human[0].contains("paid registration"),
+        left.human[0].contains("real-card order"),
         "{}",
         left.human[0]
     );
@@ -414,7 +415,7 @@ fn the_comment_as_posted_would_not_pass_the_sink() {
     );
     assert!(!sunk.text.contains("CoderHelm could not"), "{}", sunk.text);
     // A genuine item passes it: a credential, the device checkout.
-    let ok = "**Needed from you:**\n1. One paid registration on real devices. CoderHelm cannot: No real devices or payment method. (QA)\n";
+    let ok = "**Needed from you:**\n1. One real-card order on real devices. CoderHelm cannot: No real devices or payment card. (QA)\n";
     let s = person_gate::sink(ok);
     assert!(!s.defect(), "{s:?}");
     assert_eq!(s.text, ok);
@@ -485,19 +486,19 @@ fn a_failed_attempt_reaches_a_person_only_for_a_permission_or_a_credential() {
         &ctx,
     );
     assert_eq!(words.class(), Class::Do, "{words:?}");
-    let refused = person_gate::decide(&attempt("GitHub answered 403 to `POST /repos/acme/site/actions/workflows/release.yml/dispatches`: the GitHub App needs Actions: write"), &ctx);
+    let refused = person_gate::decide(&attempt("GitHub answered 403 to `POST /repos/acme/storefront/actions/workflows/release.yml/dispatches`: the GitHub App needs Actions: write"), &ctx);
     assert!(matches!(refused, Outcome::Human(_)), "{refused:?}");
     // Testing stopped by the same refusal is still CoderHelm's: the
     // permission is said once in setup checks, never as a tester's chore.
     let testing = person_gate::Ask {
-        text: "Confirm 'Deploy Preview' ran".into(),
+        text: "Confirm 'Deploy review env' ran".into(),
         ..attempt("CoderHelm's GitHub App is not allowed to start workflows in this repository")
     };
     assert_eq!(person_gate::decide(&testing, &ctx).class(), Class::Do);
     // A step that names a workflow called "Deploy ..." is not a deploy.
     let read = person_gate::Ask {
         kind: Kind::Step,
-        text: "Confirm 'Deploy Preview' and 'E2E on preview' ran".into(),
+        text: "Confirm 'Deploy review env' and 'e2e (review env)' ran".into(),
         ..Default::default()
     };
     assert_eq!(person_gate::decide(&read, &ctx).class(), Class::Do);
@@ -508,17 +509,17 @@ fn a_reply_names_the_person_never_their_account_id() {
     use common::conversation::{reply_body, Heard, How};
     let to = Heard {
         id: "c1".into(),
-        author: "557058:0f0e0000-aaaa-bbbb-cccc-000000000000".into(),
-        author_id: "557058:0f0e0000-aaaa-bbbb-cccc-000000000000".into(),
-        text: "Leave out the heading and intro text; the page title is enough.".into(),
+        author: "000000:00000000-aaaa-bbbb-cccc-000000000000".into(),
+        author_id: "000000:00000000-aaaa-bbbb-cccc-000000000000".into(),
+        text: "Keep the gift card wording; only the button label changes.".into(),
         ..Default::default()
     };
     // Under an older comment: a quote of it, no name, no header.
     let b = reply_body(&to, How::MentionQuote, false, "", "Done.");
-    assert!(!b.contains("557058"), "{b}");
+    assert!(!b.contains("000000:"), "{b}");
     assert_eq!(
         b,
-        "\"Leave out the heading and intro text; the page title is enough.\"\n\nDone."
+        "\"Keep the gift card wording; only the button label changes.\"\n\nDone."
     );
     // Under the newest: only the answer.
     let named = Heard {
@@ -554,7 +555,7 @@ fn the_recorded_plan_puts_every_step_on_coderhelm_but_the_approval_and_the_check
     assert_eq!(person.len(), 2, "{person:?}");
     let asks = ow::left(&as_executed()).human;
     assert_eq!(asks.len(), 2);
-    assert!(asks.iter().any(|a| a.contains("paid registration")));
+    assert!(asks.iter().any(|a| a.contains("real-card order")));
     assert!(asks.iter().any(|a| a.contains("production release")));
     // A step written with no executor, or in other words, is CoderHelm's.
     assert_eq!(ow::Doer::parse(""), ow::Doer::CoderHelm);
@@ -591,8 +592,9 @@ const OWN_WORK: &[&str] = &[
 
 #[test]
 fn zero_doable_items_reach_a_person_across_the_history() {
-    // Every person item the team's runs produced (outside steps, the
-    // outside reports' lines, the questions), names made up.
+    // A small made-up history of person items (outside steps, outside
+    // report lines, questions): some only a person can do, and some that
+    // are CoderHelm's own work written as a person's.
     let h: History =
         serde_json::from_str(include_str!("bk_history_person_items.json")).expect("fixture");
     let mut by_class: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -651,6 +653,23 @@ fn zero_doable_items_reach_a_person_across_the_history() {
         );
     }
     assert_eq!(by_class.values().sum::<usize>(), total - skipped(&h));
+    // The history keeps the gate under test: own work written as a
+    // person's, genuine asks that still reach one, and steps the pull
+    // request itself does.
+    let own = h
+        .steps
+        .iter()
+        .map(|s| format!("{} {}", s.step, s.how))
+        .chain(h.lines.iter().cloned())
+        .chain(h.questions.iter().cloned())
+        .filter(|t| {
+            let t = t.to_lowercase();
+            OWN_WORK.iter().any(|w| t.contains(w))
+        })
+        .count();
+    assert!(own >= 10, "{own}");
+    assert!(human.len() >= 3, "{human:?}");
+    assert!(skipped(&h) > 0);
 }
 
 /// History steps the pull request itself does: no item at all.

@@ -1,10 +1,10 @@
 //! al. CoderHelm opened a pull request that fetched with a bare `fetch`.
 //! A reviewer asked for a test of the empty state and a person pushed a
-//! commit on top, "Use the shared image builder", before merging. Two weeks
+//! commit on top, "Use the shared price formatter", before merging. Two weeks
 //! later CoderHelm opened another pull request in the same folder with the
 //! same bare call, the same reviewer asked for the same test, and a person
 //! made the same edit again. Nothing had been kept from the first one but
-//! "PR #101 was rewritten by people before merging", a sentence no coder
+//! "PR #210 was rewritten by people before merging", a sentence no coder
 //! can act on; nobody could say how often its pull requests were edited,
 //! closed or reverted without reading the runs one by one.
 //!
@@ -100,11 +100,11 @@ async fn deliver(m: &Memory, pr: &Value, action: &str, human: Option<u64>) {
 fn peoples_edit() -> (Vec<Value>, mapping::PeopleEdits) {
     let commits = vec![
         json!({"sha": "c0", "author": {"login": "coderhelm[bot]", "type": "Bot"}, "parents": [{"sha": "p"}],
-               "commit": {"message": "GH-101: card block"}}),
+               "commit": {"message": "GH-210: card block"}}),
         json!({"sha": "c1", "author": {"login": "sam", "type": "User"}, "parents": [{"sha": "c0"}],
-               "commit": {"message": "Use the shared image builder\n\nThe raw URL skips the CDN."}}),
+               "commit": {"message": "Use the shared price formatter\n\nRaw cents show without the currency."}}),
         json!({"sha": "c2", "author": {"login": "sam", "type": "User"}, "parents": [{"sha": "c1"}, {"sha": "m"}],
-               "commit": {"message": "Merge branch 'main' into coderhelm/gh-101"}}),
+               "commit": {"message": "Merge branch 'main' into coderhelm/gh-210"}}),
     ];
     let mine = common::pr_outcome::human_edit_commits(&commits);
     let edits = mapping::PeopleEdits {
@@ -115,7 +115,7 @@ fn peoples_edit() -> (Vec<Value>, mapping::PeopleEdits) {
         diff: mapping::diff_excerpts(&[
             (
                 "apps/web/src/blocks/card.tsx".into(),
-                "@@ -3,3 +3,3 @@\n export function Card(p) {\n-  const src = p.image.asset.url\n+  const src = imageUrl(p.image)\n   return <img src={src} />".into(),
+                "@@ -3,3 +3,3 @@\n export function Card(p) {\n-  const label = p.price.cents\n+  const label = formatPrice(p.price)\n   return <span>{label}</span>".into(),
             ),
             ("pnpm-lock.yaml".into(), "@@\n-x\n+y".into()),
         ]),
@@ -133,7 +133,7 @@ fn reviews(pr_assoc: &str) -> (Vec<Value>, Vec<Value>) {
         ],
         vec![
             json!({"user": {"login": "pat", "type": "User"}, "author_association": pr_assoc,
-                    "path": "apps/web/src/blocks/card.tsx", "body": "What does this render with no image?"}),
+                    "path": "apps/web/src/blocks/card.tsx", "body": "What does this show with no price?"}),
         ],
     )
 }
@@ -155,10 +155,10 @@ fn edited_outcome(pr: u64) -> Outcome {
     }
 }
 
-const REPLY: &str = r#"People replaced the raw asset URL with the shared builder.
+const REPLY: &str = r#"People replaced the raw cents with the shared formatter.
 ```json
-{"lesson": {"rule": "Build image URLs with the shared `imageUrl` helper in `apps/web`, never from `image.asset.url`.",
-            "check": "Search the diff under `apps/web/src` for `asset.url`: there should be none.",
+{"lesson": {"rule": "Format prices with the shared `formatPrice` helper in `apps/web`, never from `price.cents`.",
+            "check": "Search the diff under `apps/web/src` for `price.cents`: there should be none.",
             "applies_to": "apps/web", "duplicate_of": null},
  "contradicts": [],
  "reviewer_asks": [
@@ -212,20 +212,20 @@ async fn every_pull_request_is_counted_once_from_its_webhooks() {
     let m = Memory::default();
     let (team, repo) = (sc::team_sk(sc::ALL), sc::repo_agg_sk(sc::ALL, &full()));
 
-    // #101: one change request, a person's commit, an approval, merged.
-    let pr = pull(101, "coderhelm/gh-101", "2026-10-01T10:00:00Z");
+    // #210: one change request, a person's commit, an approval, merged.
+    let pr = pull(210, "coderhelm/gh-210", "2026-10-01T10:00:00Z");
     deliver(&m, &pr, "opened", None).await;
     for (id, state, at) in [
         (1, "CHANGES_REQUESTED", "2026-10-01T11:00:00Z"),
         (2, "APPROVED", "2026-10-01T15:00:00Z"),
     ] {
         let e = sc::review_event(&review_payload(&pr, id, "pat", state, at)).unwrap();
-        sc::record(&m, TEAM, &full(), 101, &e).await.unwrap();
+        sc::record(&m, TEAM, &full(), 210, &e).await.unwrap();
     }
     // The person's push to the branch finds the pull request by its branch.
-    let push = json!({"ref": "refs/heads/coderhelm/gh-101", "commits": [
-        {"id": "c1", "message": "Use the shared image builder", "author": {"username": "sam"}},
-        {"id": "c2", "message": "Merge branch 'main' into coderhelm/gh-101", "author": {"username": "sam"}},
+    let push = json!({"ref": "refs/heads/coderhelm/gh-210", "commits": [
+        {"id": "c1", "message": "Use the shared price formatter", "author": {"username": "sam"}},
+        {"id": "c2", "message": "Merge branch 'main' into coderhelm/gh-210", "author": {"username": "sam"}},
     ]});
     let branch = sc::pushed_branch(&push).unwrap();
     let found = m
@@ -233,14 +233,14 @@ async fn every_pull_request_is_counted_once_from_its_webhooks() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(found.pr, 101);
+    assert_eq!(found.pr, 210);
     let shas = sc::human_push_shas(&push);
     assert_eq!(
         shas,
         vec!["c1"],
         "a merge of the base branch is not an edit"
     );
-    sc::record(&m, TEAM, &full(), 101, &sc::Event::HumanPush { shas })
+    sc::record(&m, TEAM, &full(), 210, &sc::Event::HumanPush { shas })
         .await
         .unwrap();
     let (commits, _) = peoples_edit();
@@ -356,11 +356,11 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
         .with_timezone(&chrono::Utc);
 
     // The first pull request: people's commit and the reviewer's words.
-    let first = edited_outcome(101);
-    assert_eq!(first.words, vec!["Use the shared image builder"]);
+    let first = edited_outcome(210);
+    assert_eq!(first.words, vec!["Use the shared price formatter"]);
     assert_eq!(
         first.diff,
-        vec!["apps/web/src/blocks/card.tsx\n-  const src = p.image.asset.url\n+  const src = imageUrl(p.image)"],
+        vec!["apps/web/src/blocks/card.tsx\n-  const label = p.price.cents\n+  const label = formatPrice(p.price)"],
         "their lines only, and never the lockfile's"
     );
     assert_eq!(first.reviews.len(), 1, "a stranger's review is never read");
@@ -369,22 +369,22 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
     let id = learn(&mut kept, &mut prefs, &first, REPLY, 1).await;
     assert_eq!(id.as_deref(), Some("L1"));
     let l = &kept[0];
-    assert!(l.text.contains("`imageUrl`") && l.check.contains("`asset.url`"));
+    assert!(l.text.contains("`formatPrice`") && l.check.contains("`price.cents`"));
     assert_eq!(l.applies_to, "apps/web");
     assert_eq!(
         l.evidence[0],
-        "PR #101: people edited it before merging (`apps/web/src/blocks/card.tsx`)"
+        "PR #210: people edited it before merging (`apps/web/src/blocks/card.tsx`)"
     );
     assert_eq!(
         l.evidence[1],
-        "PR #101 in people's words: \"Use the shared image builder\""
+        "PR #210 in people's words: \"Use the shared price formatter\""
     );
-    assert!(l.evidence[2].contains("+  const src = imageUrl(p.image)"));
+    assert!(l.evidence[2].contains("+  const label = formatPrice(p.price)"));
     // The next run in this repository is given the rule and its check.
     let block = lessons::prompt_block(&lessons::recall(&kept, "coder", now));
     said.said(block.clone());
-    assert!(said.says("Build image URLs with the shared `imageUrl` helper"));
-    assert!(said.says("Check: Search the diff under `apps/web/src` for `asset.url`"));
+    assert!(said.says("Format prices with the shared `formatPrice` helper"));
+    assert!(said.says("Check: Search the diff under `apps/web/src` for `price.cents`"));
     said.never_says(OLD_LESSON);
     said.never_says(GENERIC);
     // One pull request is not yet confidence for the guide file.
@@ -413,7 +413,7 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
     );
 
     // Two weeks later the same edit and the same ask on another pull request.
-    let second = edited_outcome(117);
+    let second = edited_outcome(226);
     let id = learn(&mut kept, &mut prefs, &second, REPLY, 2).await;
     assert_eq!(
         id.as_deref(),
@@ -423,7 +423,7 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
     assert_eq!((kept.len(), kept[0].seen), (1, 2));
     assert_eq!(
         kept[0].prs,
-        vec![format!("{}#101", full()), format!("{}#117", full())]
+        vec![format!("{}#210", full()), format!("{}#226", full())]
     );
     assert!(lessons::guide_ready(&kept[0], now));
     assert_eq!((prefs.len(), prefs[0].seen), (1, 2));
@@ -441,7 +441,7 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
     // A change elsewhere, reviewed by someone else, is not given pat's asks.
     let other = rp::likely_reviewers(
         Some(codeowners),
-        &["apps/studio/schema.ts".to_string()],
+        &["apps/admin/schema.ts".to_string()],
         &[],
         now,
     );
@@ -465,14 +465,14 @@ async fn a_close_and_a_revert_teach_from_what_people_said_and_contradiction_demo
     let now = chrono::DateTime::parse_from_rfc3339("2026-10-21T00:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    learn(&mut kept, &mut prefs, &edited_outcome(101), REPLY, 1).await;
-    learn(&mut kept, &mut prefs, &edited_outcome(117), REPLY, 2).await;
+    learn(&mut kept, &mut prefs, &edited_outcome(210), REPLY, 1).await;
+    learn(&mut kept, &mut prefs, &edited_outcome(226), REPLY, 2).await;
 
     // Closed without merging, with a comment as it closed.
     let comments = vec![
         json!({"user": {"login": "sam", "type": "User"}, "author_association": "MEMBER",
                "created_at": "2026-10-10T11:58:00Z",
-               "body": "Closing: banner copy lives in the CMS singleton, we never hardcode it in a component."}),
+               "body": "Closing: banner copy lives in the CMS settings document, we never hardcode it in a component."}),
         json!({"user": {"login": "coderhelm[bot]", "type": "Bot"}, "author_association": "NONE",
                "created_at": "2026-10-10T12:01:00Z", "body": "What was wrong with it?"}),
     ];
@@ -488,7 +488,7 @@ async fn a_close_and_a_revert_teach_from_what_people_said_and_contradiction_demo
     };
     assert_eq!(closed.words.len(), 1);
     let reply = r#"```json
-{"lesson": {"rule": "Site copy such as the banner text lives in the CMS `siteSettings` singleton; never hardcode it in a component under `apps/web`.",
+{"lesson": {"rule": "Site copy such as the banner text lives in the CMS settings document; never hardcode it in a component under `apps/web`.",
             "check": "The diff adds no user-facing string literal to a `.tsx` file under `apps/web/src`.", "applies_to": "apps/web"},
  "contradicts": [], "reviewer_asks": []}
 ```"#;
@@ -499,7 +499,7 @@ async fn a_close_and_a_revert_teach_from_what_people_said_and_contradiction_demo
         Some("L3")
     );
     assert_eq!(kept[1].source, "closed");
-    assert!(kept[1].evidence[1].contains("banner copy lives in the CMS singleton"));
+    assert!(kept[1].evidence[1].contains("banner copy lives in the CMS settings document"));
 
     // A close nobody explained teaches no rule, whatever a model would say.
     let silent = Outcome {
@@ -531,15 +531,15 @@ async fn a_close_and_a_revert_teach_from_what_people_said_and_contradiction_demo
     );
     assert_eq!(kept.len(), 2);
 
-    // The team then moves image building into the component itself and
-    // edits a pull request back to the raw URL: the kept lesson is
+    // The team then moves price formatting into a Money component and
+    // edits a pull request back to the raw cents: the kept lesson is
     // contradicted, once per pull request, and demoted.
     let against = r#"```json
 {"lesson": null, "contradicts": ["L1", "L1", "L404"], "reviewer_asks": []}
 ```"#;
     let undo = Outcome {
         pr: 130,
-        words: vec!["imageUrl is gone, the loader handles asset URLs now".into()],
+        words: vec!["formatPrice is gone, the Money component formats prices now".into()],
         ..edited_outcome(130)
     };
     learn(&mut kept, &mut prefs, &undo, against, 6).await;
@@ -604,7 +604,7 @@ async fn a_confident_lesson_goes_to_the_guide_file_as_one_pull_request() {
     };
 
     // After one pull request nothing is proposed.
-    learn(&mut kept, &mut prefs, &edited_outcome(101), REPLY, 1).await;
+    learn(&mut kept, &mut prefs, &edited_outcome(210), REPLY, 1).await;
     *store.lessons.lock().unwrap() = kept.clone();
     assert_eq!(
         guide_pr::propose(&repo, &store, &full(), day(21))
@@ -616,7 +616,7 @@ async fn a_confident_lesson_goes_to_the_guide_file_as_one_pull_request() {
     // After the second the lesson is ready. With guide pull requests turned
     // off for this repository nothing is written to it, and the lesson
     // still reaches the next run's prompt.
-    learn(&mut kept, &mut prefs, &edited_outcome(117), REPLY, 2).await;
+    learn(&mut kept, &mut prefs, &edited_outcome(226), REPLY, 2).await;
     *store.lessons.lock().unwrap() = kept.clone();
     *store.switch.lock().unwrap() = Some(guide::Switch {
         enabled: true,
@@ -631,7 +631,7 @@ async fn a_confident_lesson_goes_to_the_guide_file_as_one_pull_request() {
     assert!(repo.writes.lock().unwrap().is_empty() && repo.prs.lock().unwrap().is_empty());
     assert_eq!(repo.branches.lock().unwrap().len(), 1);
     assert!(
-        lessons::prompt_block(&lessons::recall(&kept, "coder", day(21))).contains("`imageUrl`")
+        lessons::prompt_block(&lessons::recall(&kept, "coder", day(21))).contains("`formatPrice`")
     );
     // Turned on (as it is unless a team turns it off): one pull request, on
     // a branch of its own.
@@ -660,9 +660,9 @@ async fn a_confident_lesson_goes_to_the_guide_file_as_one_pull_request() {
         (head.as_str(), base),
         (writes[0].0.as_str(), BASE.to_string())
     );
-    assert!(body.contains("From #101, #117."));
+    assert!(body.contains("From #210, #226."));
     assert!(
-        body.contains("Use the shared image builder"),
+        body.contains("Use the shared price formatter"),
         "the evidence is in the description"
     );
     assert!(body
@@ -703,7 +703,7 @@ async fn a_confident_lesson_goes_to_the_guide_file_as_one_pull_request() {
     let guide_now = repo.file(BASE, "AGENTS.md").unwrap();
     assert!(guide_now.contains("Run `pnpm test` before a commit."));
     assert_eq!(guide::section_lines(&guide_now).len(), 1);
-    assert!(guide_now.contains("`imageUrl`"));
+    assert!(guide_now.contains("`formatPrice`"));
 
     // The run reads that file every time, and the worker settles a closed
     // guide pull request instead of scoring it as code work.

@@ -1,8 +1,8 @@
-//! cn. A ticket asked to show slot descriptions without literal HTML
-//! entities. The proof check before the pull request listed gaps that asked
-//! to confirm things: which stored descriptions hold entities, and whether
-//! the live page shows them. The fix round did that work: four database
-//! queries, three page checks and a run of the checks, at a real cost. It wrote
+//! cn. A ticket asked to show title blurbs on the catalog pages without
+//! literal HTML entities. The proof check before the pull request listed gaps that asked
+//! to confirm things: which stored blurbs hold entities, and whether
+//! the live page shows them. The fix round did that work: a few database
+//! queries, some page checks and a run of the checks, at a real cost. It wrote
 //! no code, because the gaps asked for answers, not changes. The check
 //! then saw the same branch head, said "the code hasn't changed since the
 //! last check, so that result stands", reused the result from before the
@@ -42,10 +42,10 @@ fn answers() -> RunEvidence {
             "L1".into(),
             "Production database",
             LookupOutcome::Answered,
-            "SELECT count(*) FROM tour WHERE description ~ '&[a-z]+;'",
-            "48 rows",
+            "SELECT count(*) FROM titles WHERE blurb ~ '&[a-z]+;'",
+            "30 rows",
         )],
-        checks: vec!["test: vitest run src/utils/html-text.test.ts: PASS".into()],
+        checks: vec!["test: vitest run src/lib/decode-entities.test.ts: PASS".into()],
         ..Default::default()
     }
 }

@@ -67,11 +67,11 @@ fn lockfile(versions: &[(&str, &str)]) -> String {
 /// an upload middleware about to cross a major, a development tool, and
 /// two packages the change never touches.
 const BASE: &[(&str, &str)] = &[
-    ("@lattice/common", "10.6.1"),
-    ("@lattice/core", "10.6.1"),
-    ("@lattice/platform-http", "10.6.1"),
+    ("@quill/router", "4.2.0"),
+    ("@quill/core", "4.2.0"),
+    ("@quill/http-adapter", "4.2.0"),
     ("shape-check", "3.2.0"),
-    ("upload-kit", "1.4.5"),
+    ("form-upload", "3.1.0"),
     ("lint-kit", "8.0.0"),
     ("xml-read", "1.1.0"),
     ("glob-walk", "2.4.0"),
@@ -79,11 +79,11 @@ const BASE: &[(&str, &str)] = &[
 
 /// The head the reviewed pull request had: one member of the family raised.
 const SPLIT_HEAD: &[(&str, &str)] = &[
-    ("@lattice/common", "10.6.3"),
-    ("@lattice/core", "10.6.1"),
-    ("@lattice/platform-http", "10.6.1"),
+    ("@quill/router", "4.2.2"),
+    ("@quill/core", "4.2.0"),
+    ("@quill/http-adapter", "4.2.0"),
     ("shape-check", "4.0.1"),
-    ("upload-kit", "2.0.2"),
+    ("form-upload", "4.0.0"),
     ("lint-kit", "8.0.0"),
     ("xml-read", "1.1.0"),
     ("glob-walk", "2.4.0"),
@@ -91,11 +91,11 @@ const SPLIT_HEAD: &[(&str, &str)] = &[
 
 /// The head the pipeline makes: the family moved as one.
 const WHOLE_HEAD: &[(&str, &str)] = &[
-    ("@lattice/common", "10.6.3"),
-    ("@lattice/core", "10.6.3"),
-    ("@lattice/platform-http", "10.6.3"),
+    ("@quill/router", "4.2.2"),
+    ("@quill/core", "4.2.2"),
+    ("@quill/http-adapter", "4.2.2"),
     ("shape-check", "4.0.1"),
-    ("upload-kit", "2.0.2"),
+    ("form-upload", "4.0.0"),
     ("lint-kit", "8.0.0"),
     ("xml-read", "1.1.0"),
     ("glob-walk", "2.4.0"),
@@ -126,25 +126,25 @@ fn registry() -> Vec<fam::Known> {
         source: Some(repo.into()),
     };
     vec![
-        known("@lattice/common", "lattice-js/lattice"),
-        known("@lattice/core", "lattice-js/lattice"),
-        known("@lattice/platform-http", "lattice-js/lattice"),
+        known("@quill/router", "quill-dev/quill"),
+        known("@quill/core", "quill-dev/quill"),
+        known("@quill/http-adapter", "quill-dev/quill"),
     ]
 }
 
 /// The family, found the way the run finds it at its start.
 fn family() -> fam::Family {
     let base = copies(BASE);
-    let candidates = fam::candidates("@lattice/common", "10.6.1", &base);
-    assert_eq!(candidates, vec!["@lattice/core", "@lattice/platform-http"]);
+    let candidates = fam::candidates("@quill/router", "4.2.0", &base);
+    assert_eq!(candidates, vec!["@quill/core", "@quill/http-adapter"]);
     let mut f =
-        fam::detect("@lattice/common", "10.6.1", LOCK, &base, &registry(), &[]).expect("a family");
+        fam::detect("@quill/router", "4.2.0", LOCK, &base, &registry(), &[]).expect("a family");
     let published = f
         .members
         .iter()
-        .map(|m| (m.clone(), vec!["10.6.3".to_string()]))
+        .map(|m| (m.clone(), vec!["4.2.2".to_string()]))
         .collect();
-    f.target = fam::target(&f, &["10.6.3".to_string()], &published).unwrap();
+    f.target = fam::target(&f, &["4.2.2".to_string()], &published).unwrap();
     f
 }
 
@@ -154,10 +154,10 @@ fn family() -> fam::Family {
 #[test]
 fn a_family_moves_together_and_a_split_one_fails_the_set() {
     let f = family();
-    assert_eq!(f.key, "lattice-js/lattice");
-    assert_eq!(f.target, "10.6.3");
+    assert_eq!(f.key, "quill-dev/quill");
+    assert_eq!(f.target, "4.2.2");
     let mut plan = df::DepPlan {
-        bumps: vec![bump("@lattice/common", "10.6.1", "10.6.3", "f-common")],
+        bumps: vec![bump("@quill/router", "4.2.0", "4.2.2", "f-common")],
         deferred: vec![],
     };
     let mut families = vec![f];
@@ -170,9 +170,9 @@ fn a_family_moves_together_and_a_split_one_fails_the_set() {
     assert_eq!(
         told,
         vec![
-            "@lattice/common@10.6.3",
-            "@lattice/core@10.6.3",
-            "@lattice/platform-http@10.6.3"
+            "@quill/router@4.2.2",
+            "@quill/core@4.2.2",
+            "@quill/http-adapter@4.2.2"
         ]
     );
     // The reviewed head: found by the probe's own check of the lockfile it
@@ -184,7 +184,7 @@ fn a_family_moves_together_and_a_split_one_fails_the_set() {
         &[(LOCK.to_string(), lockfile(SPLIT_HEAD))],
     );
     assert_eq!(split.len(), 1, "{split:?}");
-    assert!(split[0].contains("`@lattice/core` at 10.6.1"));
+    assert!(split[0].contains("`@quill/core` at 4.2.0"));
     let (whole, _) = df::lockfile_violations(
         &families,
         &bumps,
@@ -223,13 +223,8 @@ fn a_family_moves_together_and_a_split_one_fails_the_set() {
         .contains("super::upgrade_quality::families(state, github, msg, &mut plan)"));
     // The pull request states it.
     let text = fam::section(&families, &[], &[]);
-    assert!(
-        text.contains("move together from 10.6.1 to 10.6.3"),
-        "{text}"
-    );
-    assert!(
-        text.contains("the registry names `lattice-js/lattice` as the source repository of each")
-    );
+    assert!(text.contains("move together from 4.2.0 to 4.2.2"), "{text}");
+    assert!(text.contains("the registry names `quill-dev/quill` as the source repository of each"));
 }
 
 /// The project: typed, with a build and tests, and a deployment image
@@ -248,11 +243,11 @@ fn project() -> (Vec<String>, Vec<(String, String)>) {
     let files = vec![
         (
             "package.json".to_string(),
-            r#"{"packageManager":"pnpm@9.12.3","scripts":{"build":"lattice build","test":"vitest run","lint":"eslint ."}}"#.to_string(),
+            r#"{"packageManager":"pnpm@9.4.0","scripts":{"build":"quill build","test":"vitest run","lint":"eslint ."}}"#.to_string(),
         ),
         (
             "Dockerfile".to_string(),
-            "FROM node:22-slim\nRUN npm install -g pnpm@9.1.0\nCOPY . .\nRUN pnpm install --frozen-lockfile && pnpm build\n".to_string(),
+            "FROM node:20-alpine\nRUN npm install -g pnpm@9.0.0\nCOPY . .\nRUN pnpm install --frozen-lockfile && pnpm build\n".to_string(),
         ),
     ];
     (tree, files)
@@ -295,7 +290,7 @@ fn the_type_check_runs_though_ci_has_none_and_is_recorded_on_the_head() {
         shown,
         vec![
             "pnpm install --frozen-lockfile",
-            "npx -y pnpm@9.1.0 install --frozen-lockfile --ignore-scripts",
+            "npx -y pnpm@9.0.0 install --frozen-lockfile --ignore-scripts",
             "npx --no-install tsc --noEmit",
             "pnpm run build",
             "pnpm run lint",
@@ -351,9 +346,9 @@ fn the_type_check_runs_though_ci_has_none_and_is_recorded_on_the_head() {
         text.contains("- type check: `npx --no-install tsc --noEmit`: passes."),
         "{text}"
     );
-    assert!(text.contains("`Dockerfile` installs pnpm 9.1.0"), "{text}");
+    assert!(text.contains("`Dockerfile` installs pnpm 9.0.0"), "{text}");
     assert!(
-        text.contains("with pnpm 9.12.3 as `package.json` declares"),
+        text.contains("with pnpm 9.4.0 as `package.json` declares"),
         "{text}"
     );
     // The settle stage cites the record: the item never survives, and no
@@ -584,24 +579,24 @@ fn notes() -> Vec<PackageNotes> {
             "3.2.0",
             "4.0.1",
             "safeParse",
-            "src/orders.controller.ts",
+            "src/routes/orders.ts",
             "`safeParse` reports issues in a new format; `message` is replaced by `error`",
         ),
         PackageNotes {
             parents: vec![ParentSupport {
-                parent: "@lattice/platform-http".into(),
-                version: "10.6.3".into(),
-                declares: "^1.4.0".into(),
+                parent: "@quill/http-adapter".into(),
+                version: "4.2.2".into(),
+                declares: "^3.1.0".into(),
                 admits: Some(false),
                 ..Default::default()
             }],
             ..note(
-                "upload-kit",
-                "1.4.5",
-                "2.0.2",
-                "FileInterceptor",
-                "src/files.controller.ts",
-                "`FileInterceptor` rejects an oversized file with a new error code",
+                "form-upload",
+                "3.1.0",
+                "4.0.0",
+                "single",
+                "src/routes/files.ts",
+                "`single` rejects an oversized file with a new error code",
             )
         },
     ]
@@ -610,12 +605,12 @@ fn notes() -> Vec<PackageNotes> {
 fn call_site_files() -> Vec<(String, String)> {
     vec![
         (
-            "src/orders.controller.ts".to_string(),
-            "@Controller('orders')\nexport class OrdersController {\n  @Post()\n  create(@Body() body: unknown) { return schema.safeParse(body); }\n}\n".to_string(),
+            "src/routes/orders.ts".to_string(),
+            "router.post('/orders', (req, res) => res.json(schema.safeParse(req.body)));\n".to_string(),
         ),
         (
-            "src/files.controller.ts".to_string(),
-            "@Controller('files')\nexport class FilesController {\n  @Post('upload')\n  @UseInterceptors(FileInterceptor('document', { limits: { fileSize: 2 * 1024 * 1024 } }))\n  upload() {}\n}\n".to_string(),
+            "src/routes/files.ts".to_string(),
+            "const upload = formUpload({ limits: { fileSize: 5 * 1024 * 1024 } });\nrouter.post('/files/upload', upload.single('file'), save);\n".to_string(),
         ),
     ]
 }
@@ -659,9 +654,9 @@ fn a_changed_error_body_is_found_and_unchanged_is_never_written_without_a_probe(
         asked,
         vec![
             "POST /orders (an empty JSON object (the validation error))",
-            "POST /files/upload (a small upload in the field `document`)",
+            "POST /files/upload (a small upload in the field `file`)",
             "POST /orders (a malformed JSON body (the parser error))",
-            "POST /files/upload (an upload over the size limit the file states (2048 KiB))",
+            "POST /files/upload (an upload over the size limit the file states (5120 KiB))",
         ]
     );
     // The proof sends them to both builds, and reads the answers back.
@@ -676,25 +671,25 @@ fn a_changed_error_body_is_found_and_unchanged_is_never_written_without_a_probe(
     };
     let script = rp::script(&plan);
     assert!(script.contains("CODERHELM_PROOF_PROBE 4 $ch_t"));
-    assert!(script.contains("head -c 2162688 /dev/zero >> /tmp/coderhelm-probe-4.in"));
+    assert!(script.contains("head -c 5308416 /dev/zero >> /tmp/coderhelm-probe-4.in"));
     assert!(script.contains("-X POST -H 'Content-Type: multipart/form-data; boundary=coderhelmprobe' --data-binary @/tmp/coderhelm-probe-4.in"));
     let read = rp::parse(
-        "CODERHELM_PROOF_PROBE 1 1 400 application/json aaaa eyJtZXNzYWdlIjpbIm5hbWUiXX0=\nCODERHELM_PROOF_PROBE 1 2 400 application/json aaaa \nCODERHELM_PROOF install=0 start=up port=38411\n",
+        "CODERHELM_PROOF_PROBE 1 1 400 application/json aaaa eyJmaWVsZHMiOlsidGl0bGUiXX0=\nCODERHELM_PROOF_PROBE 1 2 400 application/json aaaa \nCODERHELM_PROOF install=0 start=up port=38411\n",
         &plan,
     );
     assert_eq!(
         read.probes[0].as_ref().unwrap().excerpt,
-        "{\"message\":[\"name\"]}"
+        "{\"fields\":[\"title\"]}"
     );
     assert!(read.probes[0].as_ref().unwrap().stable);
     assert!(read.probes[1].is_none());
     // Base against head.
     let base = answers(
-        "{\"message\":[\"name must be a string\"],\"error\":\"Bad Request\"}",
+        "{\"error\":\"invalid_body\",\"fields\":[\"title\"]}",
         "aaaa",
     );
     let head = answers(
-        "{\"issues\":[{\"path\":[\"name\"],\"code\":\"invalid_type\"}]}",
+        "{\"issues\":[{\"path\":[\"title\"],\"code\":\"invalid_type\"}]}",
         "bbbb",
     );
     let compared = bh::compare(&planned.requests, &base, &head);
@@ -717,10 +712,10 @@ fn a_changed_error_body_is_found_and_unchanged_is_never_written_without_a_probe(
         ..Default::default()
     };
     let upload = bh::Behaviour {
-        package: "upload-kit".into(),
-        from: "1.4.5".into(),
-        to: "2.0.2".into(),
-        compared: of("upload-kit"),
+        package: "form-upload".into(),
+        from: "3.1.0".into(),
+        to: "4.0.0".into(),
+        compared: of("form-upload"),
         ..Default::default()
     };
     assert_eq!(shape.changes().len(), 1);
@@ -783,7 +778,7 @@ fn a_changed_error_body_is_found_and_unchanged_is_never_written_without_a_probe(
     end.said(body.clone());
     end.never_says("Contract unchanged");
     assert!(end.says(bh::TAKEN_OUT), "{body}");
-    assert!(end.says("Known behaviour change: `POST /orders` (an empty JSON object (the validation error)) answered 400 application/json on the base branch's build and 400 application/json on this head's: body before `{\"message\":[\"name must be a string\"]"), "{body}");
+    assert!(end.says("Known behaviour change: `POST /orders` (an empty JSON object (the validation error)) answered 400 application/json on the base branch's build and 400 application/json on this head's: body before `{\"error\":\"invalid_body\",\"fields\":[\"title\"]"), "{body}");
     assert!(end.says("Its notes list a breaking change in an API this repository calls: `safeParse` reports issues in a new format"), "{body}");
     assert!(end.says("Who could care: no other repository names these endpoints (searched 2 other repositories of the team, for `/orders`)."), "{body}");
     assert!(
@@ -808,25 +803,24 @@ fn each_major_says_where_it_runs_how_it_is_fixed_and_whether_it_is_probed() {
     // Behind a request, through a framework package the application
     // imports, fixed by an override that leaves the parent's range.
     let paths = [safety::PathIn {
-        root: "@lattice/platform-http".into(),
+        root: "@quill/http-adapter".into(),
         declared: safety::Declared::Production,
-        importers: vec!["src/files.controller.ts".into()],
+        importers: vec!["src/routes/files.ts".into()],
         ..Default::default()
     }];
-    let used = vec!["src/files.controller.ts:12".to_string()];
+    let used = vec!["src/routes/files.ts:12".to_string()];
     let upload = safety::evidence(&safety::MajorIn {
-        package: "upload-kit",
-        from: "1.4.5",
-        to: "2.0.2",
+        package: "form-upload",
+        from: "3.1.0",
+        to: "4.0.0",
         ecosystem: "npm",
         why_major: "GHSA-eeee lists no patched release on the 1 line",
         paths: &paths,
         used_in: &used,
-        searched:
-            "`upload-kit` and the APIs its notes name (`FileInterceptor`) in the repository's code",
+        searched: "`form-upload` and the APIs its notes name (`single`) in the repository's code",
         verdict: sec::Verdict::NotReachable,
         parents: &n[1].parents,
-        selector: "upload-kit@1",
+        selector: "form-upload@3",
         ..Default::default()
     });
     // A development tool's dependency.
@@ -857,12 +851,12 @@ fn each_major_says_where_it_runs_how_it_is_fixed_and_whether_it_is_probed() {
     };
     let mut end = Ending::default();
     end.said(facts.section(HEAD));
-    assert!(end.says("- `upload-kit` 1.4.5 to 2.0.2 (major): runs in production."));
-    assert!(end.says("Path through `@lattice/platform-http` (production): `@lattice/platform-http` is imported by `src/files.controller.ts`."));
-    assert!(end.says("Use in this repository: `src/files.controller.ts:12`."));
+    assert!(end.says("- `form-upload` 3.1.0 to 4.0.0 (major): runs in production."));
+    assert!(end.says("Path through `@quill/http-adapter` (production): `@quill/http-adapter` is imported by `src/routes/files.ts`."));
+    assert!(end.says("Use in this repository: `src/routes/files.ts:12`."));
     assert!(end.says("That is not proof of safety"));
-    assert!(end.says("Fixed by an override scoped to its version line (`upload-kit@1`)"));
-    assert!(end.says("Outside a declared range: `@lattice/platform-http` 10.6.3 declares `^1.4.0` for it, and the override installs 2.0.2, outside that range."));
+    assert!(end.says("Fixed by an override scoped to its version line (`form-upload@3`)"));
+    assert!(end.says("Outside a declared range: `@quill/http-adapter` 4.2.2 declares `^3.1.0` for it, and the override installs 4.0.0, outside that range."));
     assert!(end.says("Needs a functional probe: it runs in production and the repository uses it"));
     assert!(end.says("- `glob-walk` 2.4.0 to 4.0.4 (major): runs in development only."));
     // A production major with no probe behind it never lets the word
@@ -914,7 +908,7 @@ fn the_description_carries_all_five_for_the_head_it_is_of() {
         "**Families released together**",
         "The head installs every member at one version.",
         "**Verified in the sandbox on commit `5e1f00d`**",
-        "- frozen install, deployment version: `npx -y pnpm@9.1.0 install --frozen-lockfile --ignore-scripts`: passes.",
+        "- frozen install, deployment version: `npx -y pnpm@9.0.0 install --frozen-lockfile --ignore-scripts`: passes.",
     ] {
         assert!(text.contains(part), "{part} is missing from:\n{text}");
     }
@@ -999,7 +993,7 @@ fn the_description_carries_all_five_for_the_head_it_is_of() {
         "**Families released together**",
         "The head installs every member at one version.",
         "**Verified in the sandbox on commit `5e1f00d`**",
-        "- frozen install, deployment version: `npx -y pnpm@9.1.0 install --frozen-lockfile --ignore-scripts`: passes.",
+        "- frozen install, deployment version: `npx -y pnpm@9.0.0 install --frozen-lockfile --ignore-scripts`: passes.",
     ] {
         assert!(
             described.contains(part),

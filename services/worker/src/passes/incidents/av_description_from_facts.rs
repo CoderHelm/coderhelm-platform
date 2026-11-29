@@ -38,7 +38,7 @@ use common::pr_claims::{self, Kind};
 use common::pr_conventions::{self, Convention, Form, Inputs, Key, Sample, Sep, Source};
 use common::rewards::lessons::{self, Distilled, NotCheckable};
 
-const OLD_TITLE: &str = "fix(deps): security updates for web (3 packages, 4 advisories)";
+const OLD_TITLE: &str = "fix(deps): security updates for storefront (2 packages, 3 advisories)";
 const OLD_COMMIT: &str = "KEY-1: fix(deps): glob-walk 2.1.0 to 2.1.4";
 
 /// 1. The description check catches every wrong statement, and the
@@ -100,7 +100,7 @@ fn the_convention_check_catches_the_title_and_the_sample_key() {
     // What people merged in that repository.
     let merged: Vec<Sample> = (400..424)
         .map(|n| Sample {
-            text: format!("HARBOR-{n}: Change number {n}"),
+            text: format!("SHOP-{n}: Change number {n}"),
             bot: false,
         })
         .chain((0..6).map(|n| Sample {
@@ -130,27 +130,24 @@ fn the_convention_check_catches_the_title_and_the_sample_key() {
     );
     // A key is real only as the run's ticket or in the tracker.
     assert!(!pr_conventions::real_key("KEY-1", None, Some(true)));
-    assert!(!pr_conventions::real_key("HARBOR-806", None, None));
+    assert!(!pr_conventions::real_key("SHOP-412", None, None));
     // Written now: the repository's form with a real key, or the closest
     // valid form with one sentence saying why, and never an invented key.
     let run = conventions::ForRun {
         title: c.clone(),
         commit: c.clone(),
-        key: Key::Real("HARBOR-806".into()),
+        key: Key::Real("SHOP-412".into()),
     };
     let now = run.title(OLD_TITLE);
     assert_eq!(
         now.text,
-        "HARBOR-806: Update 3 packages to fix 4 security advisories"
+        "SHOP-412: Update 2 packages to fix 3 security advisories"
     );
     assert_eq!(
-        pr_conventions::violation(&c, &now.text, &["HARBOR-806".to_string()]),
+        pr_conventions::violation(&c, &now.text, &["SHOP-412".to_string()]),
         None
     );
-    assert_eq!(
-        run.commit(OLD_COMMIT),
-        "HARBOR-806: Glob-walk 2.1.0 to 2.1.4"
-    );
+    assert_eq!(run.commit(OLD_COMMIT), "SHOP-412: Glob-walk 2.1.0 to 2.1.4");
     let keyless = conventions::ForRun {
         key: Key::None(
             "creating a ticket for a run that has none is off in the team's settings".into(),
@@ -158,7 +155,7 @@ fn the_convention_check_catches_the_title_and_the_sample_key() {
         ..run
     };
     let now = keyless.title(OLD_TITLE);
-    assert_eq!(now.text, "Update 3 packages to fix 4 security advisories");
+    assert_eq!(now.text, "Update 2 packages to fix 3 security advisories");
     assert!(now.note.is_some(), "said once on the pull request");
     assert!(common::placeholders::found(&keyless.commit(OLD_COMMIT), &[]).is_empty());
     // The pipeline applies it where the title and commits are written.
@@ -188,11 +185,11 @@ fn the_lesson_check_catches_the_sample_key() {
     // no longer holds a sample key.
     let style = commit_style::learn(
         &[
-            "HARBOR-1: a",
-            "HARBOR-2: b",
-            "HARBOR-3: c",
-            "HARBOR-4: d",
-            "HARBOR-5: e",
+            "SHOP-1: a",
+            "SHOP-2: b",
+            "SHOP-3: c",
+            "SHOP-4: d",
+            "SHOP-5: e",
         ]
         .iter()
         .map(|s| s.to_string())

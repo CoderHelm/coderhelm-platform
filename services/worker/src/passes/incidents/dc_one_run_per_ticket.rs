@@ -21,18 +21,18 @@ use common::one_run::{self, Claim, Holder};
 use super::fixture::*;
 use crate::models::TicketMessage;
 
-const KEY: &str = "WEB-77";
+const KEY: &str = "SHOP-7";
 const TRACKER_RUN: &str = "01JRUNTRACKER0000000000000";
 const ISSUE_RUN: &str = "01JRUNISSUE000000000000000";
-const ISSUE: u64 = 41;
+const ISSUE: u64 = 5;
 
 /// The tracker's ticket, as its webhook sends it.
 fn tracker_ticket() -> TicketMessage {
     TicketMessage {
         source: TicketSource::Jira,
         ticket_id: KEY.into(),
-        title: "Make the accordion block work without JavaScript".into(),
-        body: "Every answer is in the server HTML.".into(),
+        title: "Show the shipping answers without JavaScript".into(),
+        body: "Every shipping answer is in the server HTML.".into(),
         repo_owner: OWNER.into(),
         repo_name: REPO.into(),
         ..Default::default()
@@ -43,8 +43,8 @@ fn tracker_ticket() -> TicketMessage {
 /// ticket: the plan is titled after the tracker ticket, the issue body is
 /// what `plan_execute` writes, the sender is CoderHelm's own bot.
 fn issue_ticket(body_edited_away: bool) -> TicketMessage {
-    let title = format!("{KEY}: Make the accordion block work without JavaScript");
-    let description = "Every answer is in the server HTML.";
+    let title = format!("{KEY}: Show the shipping answers without JavaScript");
+    let description = "Every shipping answer is in the server HTML.";
     let named = one_run::named_ticket(&title, description);
     assert_eq!(named.as_deref(), Some(KEY), "the task names its ticket");
     let body =
@@ -175,7 +175,7 @@ fn the_order_does_not_matter_and_an_ended_run_hands_the_ticket_on() {
     );
     // Another ticket is never held by this one.
     let mut other = tracker_ticket();
-    other.ticket_id = "WEB-78".into();
+    other.ticket_id = "SHOP-8".into();
     assert_eq!(start(&mut claims, &runs, &other, "01JOTHER", None), Ok(()));
 }
 

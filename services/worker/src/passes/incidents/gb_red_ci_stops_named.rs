@@ -1,11 +1,11 @@
-//! gb. A pull request that removed a link from a slot booking page had
-//! its end-to-end check fail on "selecting a slot adds it to the cart while
-//! booking is open" with `Total$0`. Three fix attempts later the
-//! supervisor rolled several of the pull request's files back to an older
-//! green head, and other runs rolled back the same way. The test failed the
-//! same way on the result: the booking vendor's portal had opened booking,
-//! so it was red on every branch. Rolling back fixed nothing and threw the
-//! change away.
+//! gb. A pull request that reworded the wishlist page's heading had its
+//! end-to-end check fail on "applying a gift card lowers the order total":
+//! the total stayed at 25.00. After repeated fix attempts the supervisor
+//! rolled several of the pull request's files back to an older green head,
+//! and other runs rolled back the same way. The test failed the same way on
+//! the result: the payment sandbox had retired its test gift cards, so it
+//! was red on every branch. Rolling back fixed nothing and threw the change
+//! away.
 //!
 //! Guarantee: red checks never roll a ticket run's branch back to an older
 //! head or take a planned task out (`resume::take_out_failing_bumps` only
@@ -21,19 +21,20 @@ use crate::passes::push_checks;
 use crate::passes::supervisor::{self, Ending, ReplayStop};
 use common::push_gate::{self, FixLedger};
 
-const TEST: &str = "tests/browse/slot-booking.spec.ts:141:7 › Slot booking › selecting a slot adds it to the cart while booking is open";
+const TEST: &str =
+    "e2e/checkout/gift-card.spec.ts:30:5 › Checkout › applying a gift card lowers the order total";
 
 fn log() -> String {
     format!(
-        "2030-03-12T09:15:00.1Z   ✘  1 [chromium] › {TEST} (12.4s)\n\
-         2030-03-12T09:15:00.2Z     Error: Choosing \"Acme Day Slot (morning)\" did not add it to the portal's Booking total\n\
-         2030-03-12T09:15:00.3Z     Received: Total$0"
+        "2030-03-12T09:15:00.1Z   ✘  1 [chromium] › {TEST} (10.0s)\n\
+         2030-03-12T09:15:00.2Z     Error: Applying gift card \"TEST-CARD\" left the order total unchanged\n\
+         2030-03-12T09:15:00.3Z     Received: 25.00"
     )
 }
 
 #[test]
 fn the_failing_test_is_named_and_the_rounds_stop_after_two_fixes() {
-    let keys = push_checks::failing_keys(&[], &log(), &["E2E on preview".into()]);
+    let keys = push_checks::failing_keys(&[], &log(), &["e2e (stage)".into()]);
     assert_eq!(keys, vec![TEST.to_string()]);
     let mut ledger = FixLedger::default();
     for _ in 0..push_gate::MAX_FIXES_PER_TEST {
@@ -41,12 +42,12 @@ fn the_failing_test_is_named_and_the_rounds_stop_after_two_fixes() {
         ledger.record_push(&keys);
     }
     let stop = ledger.stop(&keys).expect("stop after two fixes");
-    let text = stop.text("Received: Total$0");
+    let text = stop.text("Received: 25.00");
     assert!(
-        text.contains("selecting a slot adds it to the cart"),
+        text.contains("applying a gift card lowers the order total"),
         "{text}"
     );
-    assert!(text.contains("Total$0"));
+    assert!(text.contains("25.00"));
     assert!(text.contains("No more fixes are pushed and nothing was rolled back"));
     // The ledger is kept on the run between invocations.
     assert_eq!(FixLedger::from_json(&ledger.to_json()), ledger);
@@ -67,21 +68,21 @@ fn red_checks_never_roll_the_branch_back() {
         assert!(!out.contains(rollback), "{rollback}");
     }
     // The stop, with the test named on the pull request and the run, is the
-    // ending: an eight-task run with red checks fails with its work kept,
+    // ending: a five-task run with red checks fails with its work kept,
     // never finishes on a rolled-back branch, never waits on a person.
     let hand_off = fn_src(src, "async fn hand_off_red_ci(");
     assert!(hand_off.contains("ci_failing_section("));
-    assert_eq!(supervisor::replay(ReplayStop::RedCi, 8, 8), Ending::Failed);
+    assert_eq!(supervisor::replay(ReplayStop::RedCi, 5, 5), Ending::Failed);
 }
 
 #[test]
 fn an_unreadable_log_is_reproduced_never_the_reason() {
     let brief = push_gate::logs_unread_brief(
-        &["E2E on preview".into()],
-        &["cd apps/web && CI=true pnpm exec vitest run".into()],
+        &["e2e (stage)".into()],
+        &["cd apps/storefront && CI=true pnpm exec vitest run".into()],
     );
     assert!(brief.contains("reproduce the failure in the sandbox first"));
-    assert!(brief.contains("`cd apps/web && CI=true pnpm exec vitest run`"));
+    assert!(brief.contains("`cd apps/storefront && CI=true pnpm exec vitest run`"));
     let held = crate::passes::resume::held_tried(
         &["I could not read the CI logs, so the cause is unknown.".to_string()],
         &[],

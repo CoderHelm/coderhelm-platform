@@ -1,7 +1,7 @@
-//! ga. A pull request that removed a duplicated filter chip changed a shared
-//! slug helper and added hundreds of lines of unit tests for a few dozen
-//! lines of code, with fixtures named `wing-a` and `wing-b` although the run had
-//! queried the database and quoted the two real records' ids. CI went red on
+//! ga. A pull request that stopped the cart listing one gift card twice changed a
+//! shared money helper and added hundreds of lines of unit tests for a few
+//! dozen lines of code, with fixtures named `card-a` and `card-b` although the
+//! run had queried the database and quoted the two real records' ids. CI went red on
 //! a test outside the diff. Each CI fix round's sandbox reported "2 of 2
 //! checks passed": its test step was the first workflow line with a test
 //! command, another package's `npm test` with `--passWithNoTests`, so no
@@ -34,7 +34,7 @@ use common::push_gate::{self, FileChange, FixLedger, Verdict};
 
 const WEB: &str =
     r#"{"scripts":{"test":"vitest","lint":"next lint","check-types":"tsc --noEmit"}}"#;
-const LAMBDA: &str = r#"{"scripts":{"test":"jest"}}"#;
+const WORKER: &str = r#"{"scripts":{"test":"jest"}}"#;
 
 fn manifests() -> Vec<(String, String)> {
     vec![
@@ -42,17 +42,17 @@ fn manifests() -> Vec<(String, String)> {
             String::new(),
             r#"{"scripts":{"build":"turbo build"}}"#.into(),
         ),
-        ("apps/web".into(), WEB.into()),
-        ("lambdas/resizer".into(), LAMBDA.into()),
+        ("apps/storefront".into(), WEB.into()),
+        ("workers/mailer".into(), WORKER.into()),
     ]
 }
 
 fn touched() -> Vec<String> {
     [
-        "apps/web/src/utils/filterMaps.ts",
-        "apps/web/src/components/blocks/WingsFilter.tsx",
-        "apps/web/src/test/utils/filterMaps.test.ts",
-        "apps/web/src/test/components/wing-filter-dedupe.test.tsx",
+        "apps/storefront/src/lib/money.ts",
+        "apps/storefront/src/components/cart/CartLines.tsx",
+        "apps/storefront/src/test/lib/money.test.ts",
+        "apps/storefront/src/test/cart/cart-lines.test.tsx",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -71,7 +71,7 @@ fn the_owning_packages_whole_suite_replaces_another_packages_test_line() {
         },
         Step {
             kinds: vec![CheckKind::Tests],
-            cmd: "(cd lambdas/resizer && npm test) -- --passWithNoTests filterMaps.test.ts".into(),
+            cmd: "(cd workers/mailer && npm test) -- --passWithNoTests money.test.ts".into(),
             scope: None,
         },
     ];
@@ -86,10 +86,10 @@ fn the_owning_packages_whole_suite_replaces_another_packages_test_line() {
         cmds,
         vec![
             "pnpm check-types",
-            // A shared helper changed: the web package's whole suite, so a
+            // A shared helper changed: the storefront package's whole suite, so a
             // caller outside the diff is tested too.
-            "cd apps/web && CI=true pnpm exec vitest run",
-            "cd apps/web && pnpm run lint",
+            "cd apps/storefront && CI=true pnpm exec vitest run",
+            "cd apps/storefront && pnpm run lint",
         ]
     );
     assert!(!cmds.iter().any(|c| c.contains("passWithNoTests")));
@@ -144,19 +144,19 @@ fn a_fix_whose_tests_failed_or_never_ran_is_not_pushed() {
 
 #[test]
 fn a_revert_message_that_adds_tests_back_is_rewritten_and_its_tests_must_go() {
-    let patch = "@@ -560,40 +560,3 @@\n-export function dedupeWingsBySlug(wings) {\n-  return wings;\n-}\n export const slugToId = (s) => s;";
+    let patch = "@@ -10,20 +10,3 @@\n-export function mergeCardLines(lines) {\n-  return lines;\n-}\n export const toCents = (n) => n;";
     let commit = vec![
         FileChange {
-            path: "apps/web/src/utils/filterMaps.ts".into(),
+            path: "apps/storefront/src/lib/money.ts".into(),
             status: "modified".into(),
             additions: 0,
-            deletions: 37,
+            deletions: 30,
             patch: patch.into(),
         },
         FileChange {
-            path: "apps/web/src/test/components/tours-block-dedup.test.tsx".into(),
+            path: "apps/storefront/src/test/cart/gift-card-lines.test.tsx".into(),
             status: "added".into(),
-            additions: 64,
+            additions: 60,
             deletions: 0,
             patch: String::new(),
         },
@@ -164,16 +164,16 @@ fn a_revert_message_that_adds_tests_back_is_rewritten_and_its_tests_must_go() {
     let old = "Revert the change that broke CI; it is deferred on the pull request";
     let msg = push_gate::true_message(old, &commit);
     assert!(
-        msg.starts_with("Change filterMaps.ts, tours-block-dedup.test.tsx (+64/-37)"),
+        msg.starts_with("Change money.ts, gift-card-lines.test.tsx (+60/-30)"),
         "{msg}"
     );
     assert!(msg.contains("adds test lines to"));
     // The helper it takes out is still imported by a test: held.
     let removed = push_gate::removed_symbols(&commit);
-    assert_eq!(removed[0].0, "dedupeWingsBySlug");
+    assert_eq!(removed[0].0, "mergeCardLines");
     let tests = vec![(
-        "apps/web/src/test/utils/filterMaps.test.ts".to_string(),
-        "import { dedupeWingsBySlug, slugToId } from '../../utils/filterMaps';".to_string(),
+        "apps/storefront/src/test/lib/money.test.ts".to_string(),
+        "import { mergeCardLines, toCents } from '../../lib/money';".to_string(),
     )];
     let stale = push_gate::still_expected(&removed, &tests);
     assert_eq!(stale.len(), 1);
@@ -188,11 +188,11 @@ fn a_revert_message_that_adds_tests_back_is_rewritten_and_its_tests_must_go() {
 
 #[test]
 fn a_test_red_after_two_pushed_fixes_stops_named_without_a_rollback() {
-    let log = "2030-03-16T23:37:45.4879187Z  FAIL  src/test/app/global-error.test.tsx > global-error.tsx > reports the error via reportClientError";
-    let keys = push_checks::failing_keys(&[], log, &["Test Suite".into()]);
+    let log = "2030-03-16T23:00:00.000Z  FAIL  src/test/app/not-found.test.tsx > not-found.tsx > links back to the catalog";
+    let keys = push_checks::failing_keys(&[], log, &["unit".into()]);
     assert_eq!(
         keys,
-        vec!["src/test/app/global-error.test.tsx > global-error.tsx > reports the error via reportClientError"]
+        vec!["src/test/app/not-found.test.tsx > not-found.tsx > links back to the catalog"]
     );
     let mut ledger = FixLedger::default();
     ledger.record_push(&keys);
@@ -201,10 +201,10 @@ fn a_test_red_after_two_pushed_fixes_stops_named_without_a_rollback() {
     let stop = ledger
         .stop(&keys)
         .expect("two pushed fixes, still red: stop");
-    let text = stop.text("In HTML, <html> cannot be a child of <div>.");
-    assert!(text.contains("global-error.test.tsx") && text.contains("<html> cannot be"));
+    let text = stop.text("Expected the link to point at /catalog, got /");
+    assert!(text.contains("not-found.test.tsx") && text.contains("point at /catalog"));
     assert!(text.contains("nothing was rolled back"));
-    // The run had four attempts and a rollback; the stop now comes first.
+    // The run had several attempts and a rollback; the stop now comes first.
     let src = include_str!("../resume.rs");
     let stop_at = src.find("ledger.stop(&failing_keys)").unwrap();
     assert!(stop_at < src.find("// Implement fix").unwrap());
@@ -212,33 +212,33 @@ fn a_test_red_after_two_pushed_fixes_stops_named_without_a_rollback() {
 
 #[test]
 fn invented_fixture_ids_and_repeated_cases_go_back_to_the_coder() {
-    // The run looked up the two records behind the duplicate chip.
+    // The run looked up the two records behind the doubled line.
     let lookups = vec![
-        "- [L1] Asked Production database: SELECT id, name FROM wing WHERE ... Came back: 1a2b3c4d… 'Guest-wing' (active); 5e6f7a8b… 'Guest-Wing' (inactive)".to_string(),
+        "- [L1] Asked Production database: SELECT id, code FROM gift_card WHERE ... Came back: 1a2b3c4d… 'GIFT-50' (active); 5e6f7a8b… 'gift-50' (expired)".to_string(),
     ];
     let mut cases = String::new();
-    for (i, name) in ["Guest-wing", "Guest-Wing", "guest wing", "GUEST-WING"]
+    for (i, name) in ["GIFT-50", "gift-50", "Gift 50", "GIFT_50"]
         .iter()
         .enumerate()
     {
         cases.push_str(&format!(
-            "+  it('keeps one chip for {name}', () => {{\n+    const out = dedupeWingsBySlug([{{ id: 'wing-{}', label: '{name}' }}]);\n+    expect(out).toHaveLength(1);\n+  }});\n",
+            "+  it('lists {name} once', () => {{\n+    const out = mergeCardLines([{{ id: 'card-{}', code: '{name}' }}]);\n+    expect(out).toHaveLength(1);\n+  }});\n",
             ["a", "b", "c", "d"][i]
         ));
     }
     let mut big = cases.clone();
     for i in 0..360 {
-        big.push_str(&format!("+  expect(slugToId('s{i}')).toBe('s{i}');\n"));
+        big.push_str(&format!("+  expect(toCents({i})).toBe({i});\n"));
     }
     let code: String = (0..50).map(|i| format!("+  const k{i} = {i};\n")).collect();
     let diff = vec![
         (
-            "apps/web/src/test/utils/filterMaps.test.ts".to_string(),
+            "apps/storefront/src/test/lib/money.test.ts".to_string(),
             "modified".to_string(),
             big,
         ),
         (
-            "apps/web/src/utils/filterMaps.ts".to_string(),
+            "apps/storefront/src/lib/money.ts".to_string(),
             "modified".to_string(),
             code,
         ),
@@ -246,12 +246,12 @@ fn invented_fixture_ids_and_repeated_cases_go_back_to_the_coder() {
     let ids = minimal_change::made_up_ids(&diff, &lookups);
     assert_eq!(ids.len(), 1);
     assert_eq!(ids[0].kind, Kind::MadeUpIds);
-    assert!(ids[0].what.contains("`wing-a`") && ids[0].what.contains("`wing-d`"));
+    assert!(ids[0].what.contains("`card-a`") && ids[0].what.contains("`card-d`"));
     assert!(!ids[0].excusable());
-    // Hundreds of test lines for 50 of code: the size check #742 added fires
+    // Hundreds of test lines for 50 of code: the size check added since fires
     // on this diff today (the run predates it), and so does the new check
     // for cases that differ only in their values.
-    let found = minimal_change::check(&diff, &[], "Only one guest-wing filter shows", false);
+    let found = minimal_change::check(&diff, &[], "The cart lists each gift card once", false);
     let sizes: Vec<&str> = found
         .iter()
         .filter(|w| w.kind == Kind::TestSize)

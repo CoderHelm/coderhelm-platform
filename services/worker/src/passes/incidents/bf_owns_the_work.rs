@@ -251,8 +251,8 @@ fn the_second_pull_requests_three_items() {
     // A deploy CoderHelm has no credentials for: one missing thing, the
     // command once.
     let deploy = Step {
-        what: "Deploy the staging Studio".into(),
-        how: "cd apps/studio && npm run deploy:staging".into(),
+        what: "Deploy the stage admin app".into(),
+        how: "cd apps/admin && npm run release:stage".into(),
         when: When::AfterMerge,
         owner: "a person on the team".into(),
         state: State::Person {
@@ -268,7 +268,7 @@ fn the_second_pull_requests_three_items() {
     assert_eq!(person_gate::decide(&deploy.ask(), &ctx).class(), Class::Do);
     // A look at a field: the reviewer's sign-off, folded into the review.
     let look = Step {
-        what: "Look at Studio: the slot page document, hero Tagline field".into(),
+        what: "Look at Storefront: the gift card page, amount picker".into(),
         how: String::new(),
         when: When::Any,
         owner: "the reviewer".into(),
@@ -289,19 +289,18 @@ fn the_second_pull_requests_three_items() {
     // The look is part of the review: shown in Verification, never a
     // chore under "Needed from you".
     assert!(
-        lead.contains("See it: Studio: the slot page document, hero Tagline field."),
+        lead.contains("See it: Storefront: the gift card page, amount picker."),
         "{lead}"
     );
     assert!(!lead.contains("judgement only a person"), "{lead}");
     assert_eq!(pr_facts::needed_lines(&f).len(), 1, "{lead}");
-    assert_eq!(lead.matches("npm run deploy:staging").count(), 1, "{lead}");
+    assert_eq!(lead.matches("npm run release:stage").count(), 1, "{lead}");
     // A checklist step owned by CoderHelm is CoderHelm's work.
     let e2e = Finding {
         point: "end_to_end".into(),
-        detail: "No step lists the 17 documents over the limit.".into(),
-        settle:
-            "Add a checklist step owned by CoderHelm to query and post all 17 over-limit documents."
-                .into(),
+        detail: "No step lists the titles whose blurb is over the limit.".into(),
+        settle: "Add a checklist step owned by CoderHelm to query and post every over-limit title."
+            .into(),
         ..Default::default()
     };
     let feature = SettleFacts {
@@ -317,10 +316,10 @@ fn question(text: &str, suggestions: &[&str]) -> Question {
     Question {
         id: "q1".into(),
         question: text.into(),
-        why: "the four pages need a heading".into(),
+        why: "the three author pages need a heading".into(),
         suggestions: suggestions.iter().map(|s| s.to_string()).collect(),
-        checked: vec!["the library pages' current headings".into()],
-        changes: "the heading text on four pages".into(),
+        checked: vec!["the author pages' current headings".into()],
+        changes: "the heading text on three pages".into(),
         ..Default::default()
     }
 }
@@ -334,11 +333,11 @@ fn page_copy_with_a_default_is_decided_never_asked_and_never_twice() {
     };
     let qs = vec![
         question(
-            "What H1 and intro copy should each of the four library pages use? (Default: '{Library} Slot Booking' plus one sentence.)",
+            "What H1 and intro copy should each of the three author pages use? (Default: 'Books by {Author}' plus one sentence.)",
             &[],
         ),
         question(
-            "Which heading and intro sentence should the four library pages show? (Default: '{Library} Slot Booking' plus one sentence.)",
+            "Which heading and intro sentence should the three author pages show? (Default: 'Books by {Author}' plus one sentence.)",
             &[],
         ),
     ];
@@ -355,7 +354,7 @@ fn an_irreversible_customer_facing_choice_is_one_yes_no_with_the_work_done() {
         ..Default::default()
     };
     let q = question(
-        "Should the migration email customers whose bookings move to the new library?",
+        "Should the migration email customers whose wishlists move to the new account page?",
         &["email them once", "send nothing"],
     );
     let s = screen::screen(

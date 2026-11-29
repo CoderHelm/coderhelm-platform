@@ -13,9 +13,8 @@
 //!    take to production.
 //!
 //! The coder had asked for the full checks twice and was refused both times
-//! ("not run: not enough time left") after two lockfile regenerations of
-//! about three minutes each in the same step. Nothing carried the check
-//! anywhere.
+//! ("not run: not enough time left") after two lockfile regenerations in
+//! the same step. Nothing carried the check anywhere.
 //!
 //! Guarantee: a run settles its own open items before it finishes. What
 //! CoderHelm can run (a check of the repository's own, the package
@@ -43,7 +42,7 @@ fn item(point: &str, check: &str, detail: &str, settle: &str) -> Finding {
     }
 }
 
-/// The five items, as the run wrote them (package names removed).
+/// The five Open items on the pull request.
 fn five() -> Vec<Finding> {
     vec![
         item(
@@ -56,7 +55,7 @@ fn five() -> Vec<Finding> {
             "assumption",
             "",
             "The root overrides force parents onto a new major they never declared, and nothing shows those parents work.",
-            "Confirm with the web and Studio build results and the tests, and pin back within the current major any override whose parent breaks.",
+            "Confirm with the storefront and admin build results and the tests, and pin back within the current major any override whose parent breaks.",
         ),
         item(
             "assumption",
@@ -86,7 +85,7 @@ fn run_facts() -> Facts {
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
         "apps/web/package.json",
-        "apps/studio/package.json",
+        "apps/admin/package.json",
         "README.md",
     ]
     .iter()
@@ -239,7 +238,7 @@ fn a_failing_build_takes_out_what_breaks_it_and_ships_what_passes() {
     rec.record_checks(
         &steps(),
         &[Some(2), Some(0), Some(0)],
-        "apps/studio build: error TS2305: Module '\"schema-kit\"' has no exported member 'defineKind'",
+        "apps/admin build: error TS2305: Module '\"form-kit\"' has no export 'createField'",
     );
     // The same build ran the audit.
     rec.record_audits(&[audit(Outcome::Counts(Counts {
@@ -256,11 +255,11 @@ fn a_failing_build_takes_out_what_breaks_it_and_ships_what_passes() {
     };
     assert_eq!(settle::next(&plan, &rec, &dep), Next::TakeOutSet);
     let note = crate::passes::resume::settle_revert_note(
-        &["`schema-kit` 3.4.0 to 4.0.1 deferred: the checks CoderHelm ran in its sandbox failed with it applied".to_string()],
+        &["`form-kit` 3.0.0 to 4.0.0 deferred: the checks CoderHelm ran in its sandbox failed with it applied".to_string()],
         2,
     );
     assert!(note.contains("took out that set of 1 bump and kept the 2 sets before it"));
-    assert!(note.contains("`schema-kit` 3.4.0 to 4.0.1 deferred"));
+    assert!(note.contains("`form-kit` 3.0.0 to 4.0.0 deferred"));
     // Any other run: the coder gets the real output, in a round of its own.
     assert_eq!(settle::next(&plan, &rec, &room()), Next::FixRound);
     let feedback = settle::fix_feedback(&rec, &five()[1..2]);

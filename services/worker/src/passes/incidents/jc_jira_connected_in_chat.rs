@@ -1,5 +1,5 @@
 //! jc. A new user on a self-hosted install asked chat what was waiting on
-//! him. Chat answered "Jira isn't connected to Coderhelm", while Settings,
+//! them. Chat answered "Jira isn't connected to Coderhelm", while Settings,
 //! Integrations showed Atlassian connected and runs from Jira tickets
 //! worked. The install linked its Jira site through CoderHelm before the
 //! Jira app had its ticket lookup, and copied the hosted links once. The app

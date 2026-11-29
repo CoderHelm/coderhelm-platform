@@ -1,13 +1,13 @@
 //! da. Two runs on one ticket finished every planned task, opened their draft
 //! pull requests, and were then stopped with "CoderHelm stopped this run and
-//! handed it to you: its tasks were done and it had continued 4 more times
-//! without finishing". The four continuations were: two steps that ran out of
+//! handed it to you: its tasks were done and it had continued several more times
+//! without finishing". The continuations were: two steps that ran out of
 //! time inside the proof check's and the rules' fix rounds (each round closed
 //! a finding), one step the run asked for by design so the changed tests could
 //! run with and without the change, and the step whose fix round that check
 //! started. A fixed count of continuations after the work stopped a run that
 //! was still closing things. The stop left `guard_open` on the run, so when
-//! the pull request's `Deploy Preview` check went red with a readable error,
+//! the pull request's `preview` check went red with a readable error,
 //! the CI fix round's first pass hit the stop and the run was failed instead
 //! of fixed.
 //!

@@ -1,13 +1,13 @@
-//! m. A data-pipeline pull request kept one column of an item stable by no
+//! m. A data-pipeline pull request kept one column of a title stable by no
 //! longer advancing `updated_at` on some update and upsert paths. Two
 //! incremental readers depended on that timestamp: one took
 //! `MAX(updated_at)` as its sync watermark, the other used
-//! `GREATEST(parent.updated_at, MAX(child.updated_at))` as a change key. So
+//! `GREATEST(work.updated_at, MAX(edition.updated_at))` as a change key. So
 //! edited rows refetched every run and other changes stopped reaching the
-//! search index. The same change picked a winner among sibling rows by start
-//! date and broke ties differently from the full sync, which ordered by
-//! start, `updated_at`, then id; and it skipped records without a parent
-//! silently. Nothing showed the change on real data.
+//! search index. The same change picked a winner among a work's editions by
+//! publication date and broke ties differently from the full sync, which
+//! ordered by date, `updated_at`, then id; and it skipped titles without a
+//! work silently. Nothing showed the change on real data.
 //!
 //! Guarantee: the plan check sends back a plan that changes how a cursor
 //! column is written without listing its readers, or picks a winner among
@@ -30,46 +30,46 @@ fn file(path: &str, patch: &str) -> (String, String, String) {
     (path.into(), "modified".into(), patch.into())
 }
 
-/// The shipped change: the upsert keeps `updated_at` unless the group
-/// changed, the incremental path orders by start alone, and items without a
-/// parent are skipped with nothing said.
+/// The shipped change: the upsert keeps `updated_at` unless the series
+/// changed, the incremental path orders by date alone, and titles without a
+/// work are skipped with nothing said.
 fn shipped() -> Vec<(String, String, String)> {
     vec![
         file(
-            "pipeline/sql/upsert_items.sql",
-            "@@ -4,6 +4,6 @@\n ON CONFLICT (id) DO UPDATE SET\n   group_id = EXCLUDED.group_id,\n   first_seen_at = item.first_seen_at,\n-  updated_at = EXCLUDED.updated_at\n+  updated_at = CASE WHEN item.group_id IS DISTINCT FROM EXCLUDED.group_id THEN EXCLUDED.updated_at ELSE item.updated_at END\n",
+            "jobs/sql/upsert_titles.sql",
+            "@@ -4,6 +4,6 @@\n ON CONFLICT (id) DO UPDATE SET\n   series_id = EXCLUDED.series_id,\n   listed_at = title.listed_at,\n-  updated_at = EXCLUDED.updated_at\n+  updated_at = CASE WHEN title.series_id IS DISTINCT FROM EXCLUDED.series_id THEN EXCLUDED.updated_at ELSE title.updated_at END\n",
         ),
         file(
-            "pipeline/sql/incremental_current.sql",
-            "@@ -1,3 +1,5 @@\n SELECT c.*\n FROM child c\n+WHERE c.parent_id = $1\n+ORDER BY c.start_date DESC\n+LIMIT 1\n",
+            "jobs/sql/incremental_edition.sql",
+            "@@ -1,3 +1,5 @@\n SELECT c.*\n FROM edition c\n+WHERE c.work_id = $1\n+ORDER BY c.published_on DESC\n+LIMIT 1\n",
         ),
         file(
-            "pipeline/sync_items.py",
-            "@@ -1,4 +1,6 @@\n def sync_items(rows):\n     for row in rows:\n+        if row.get(\"parent_id\") is None:\n+            continue\n         upsert(row)\n",
+            "jobs/sync_titles.py",
+            "@@ -1,4 +1,6 @@\n def sync_titles(rows):\n     for row in rows:\n+        if row.get(\"work_id\") is None:\n+            continue\n         upsert(row)\n",
         ),
     ]
 }
 
 /// The fix: `GREATEST(existing, new)`, the full sync's ordering, the
-/// missing parents collected and reported once, and tests for each.
+/// missing works collected and reported once, and tests for each.
 fn fixed() -> Vec<(String, String, String)> {
     vec![
         file(
-            "pipeline/sql/upsert_items.sql",
-            "@@ -4,6 +4,6 @@\n ON CONFLICT (id) DO UPDATE SET\n   group_id = EXCLUDED.group_id,\n   first_seen_at = item.first_seen_at,\n-  updated_at = EXCLUDED.updated_at\n+  updated_at = GREATEST(item.updated_at, EXCLUDED.updated_at)\n",
+            "jobs/sql/upsert_titles.sql",
+            "@@ -4,6 +4,6 @@\n ON CONFLICT (id) DO UPDATE SET\n   series_id = EXCLUDED.series_id,\n   listed_at = title.listed_at,\n-  updated_at = EXCLUDED.updated_at\n+  updated_at = GREATEST(title.updated_at, EXCLUDED.updated_at)\n",
         ),
         file(
-            "pipeline/sql/incremental_current.sql",
-            "@@ -1,3 +1,5 @@\n SELECT c.*\n FROM child c\n+WHERE c.parent_id = $1\n+ORDER BY c.start_date DESC NULLS LAST, c.updated_at DESC, c.id DESC\n+LIMIT 1\n",
+            "jobs/sql/incremental_edition.sql",
+            "@@ -1,3 +1,5 @@\n SELECT c.*\n FROM edition c\n+WHERE c.work_id = $1\n+ORDER BY c.published_on DESC NULLS LAST, c.updated_at DESC, c.id DESC\n+LIMIT 1\n",
         ),
         file(
-            "pipeline/sync_items.py",
-            "@@ -1,4 +1,14 @@\n def sync_items(rows):\n+    missing = set()\n     for row in rows:\n+        if row.get(\"parent_id\") is None:\n+            missing.add(row[\"id\"])\n+            continue\n         upsert(row)\n+\n+\n+\n+    if missing:\n+        logger.warning(\"%d items without a parent: %s\", len(missing), sorted(missing)[:20])\n+    summary[\"missing_parent\"] = len(missing)\n",
+            "jobs/sync_titles.py",
+            "@@ -1,4 +1,14 @@\n def sync_titles(rows):\n+    missing = set()\n     for row in rows:\n+        if row.get(\"work_id\") is None:\n+            missing.add(row[\"id\"])\n+            continue\n         upsert(row)\n+\n+\n+\n+    if missing:\n+        logger.warning(\"%d titles without a work: %s\", len(missing), sorted(missing)[:20])\n+    summary[\"missing_work\"] = len(missing)\n",
         ),
         (
-            "pipeline/tests/test_items.py".into(),
+            "jobs/tests/test_titles.py".into(),
             "added".into(),
-            "@@ -0,0 +1,8 @@\n+def test_updated_at_still_advances_when_group_is_unchanged():\n+    assert after.updated_at > before.updated_at\n+\n+def test_tie_on_start_date_and_null_start_pick_the_same_child_in_both_modes():\n+    assert incremental(rows) == full(rows)\n".into(),
+            "@@ -0,0 +1,8 @@\n+def test_updated_at_still_advances_when_series_is_unchanged():\n+    assert after.updated_at > before.updated_at\n+\n+def test_tie_on_published_on_and_null_date_pick_the_same_edition_in_both_modes():\n+    assert incremental(rows) == full(rows)\n".into(),
         ),
     ]
 }
@@ -77,8 +77,8 @@ fn fixed() -> Vec<(String, String, String)> {
 /// The full sync's selection, next to the incremental one.
 fn full_sync() -> (String, String) {
     (
-        "pipeline/sql/full_current.sql".into(),
-        "SELECT DISTINCT ON (c.parent_id) c.*\nFROM child c\nORDER BY c.start_date DESC NULLS LAST, c.updated_at DESC, c.id DESC\n".into(),
+        "jobs/sql/full_edition.sql".into(),
+        "SELECT DISTINCT ON (c.work_id) c.*\nFROM edition c\nORDER BY c.published_on DESC NULLS LAST, c.updated_at DESC, c.id DESC\n".into(),
     )
 }
 
@@ -86,15 +86,15 @@ fn full_sync() -> (String, String) {
 fn search_hits() -> Vec<(String, Vec<String>)> {
     vec![
         (
-            "pipeline/sql/incremental_watermark.sql".into(),
-            vec!["3: SELECT MAX(updated_at) AS watermark FROM item".into()],
+            "jobs/sql/title_watermark.sql".into(),
+            vec!["3: SELECT MAX(updated_at) AS watermark FROM title".into()],
         ),
         (
-            "search/change_key.sql".into(),
+            "search/title_change_key.sql".into(),
             vec!["7: GREATEST(p.updated_at, MAX(c.updated_at)) AS change_key".into()],
         ),
         (
-            "pipeline/tests/test_items.py".into(),
+            "jobs/tests/test_titles.py".into(),
             vec!["2: assert MAX(updated_at)".into()],
         ),
     ]
@@ -112,12 +112,12 @@ fn facts(files: &[(String, String, String)]) -> Facts {
 
 fn plan(design_extra: &str) -> PlanResult {
     PlanResult {
-        proposal: "Keep first_seen_at stable when an item is re-synced.".into(),
+        proposal: "Keep listed_at stable when a title is re-synced.".into(),
         design: format!(
-            "Stop advancing updated_at in the upsert when only the group is unchanged.\n\
-             Pick the latest child row per parent by start_date in the incremental sync.\n{design_extra}"
+            "Stop advancing updated_at in the upsert when only the series is unchanged.\n\
+             Pick the latest edition row per work by published_on in the incremental sync.\n{design_extra}"
         ),
-        tasks: "- [ ] pipeline/sql/upsert_items.sql: [modify] keep updated_at unchanged\n".into(),
+        tasks: "- [ ] jobs/sql/upsert_titles.sql: [modify] keep updated_at unchanged\n".into(),
         spec: String::new(),
         repo_tasks: vec![],
         fix: None,
@@ -134,7 +134,7 @@ fn the_plan_check_asks_for_the_readers_and_the_other_path() {
     assert!(lines.iter().any(|l| l.contains("GREATEST(existing, new)")));
     // The plan that lists them passes.
     let done = plan(&format!(
-        "\n### {}\n- pipeline/sql/incremental_watermark.sql (MAX watermark)\n- search/change_key.sql (GREATEST change key)\n### {}\n- pipeline/sql/full_current.sql orders by start_date DESC NULLS LAST, updated_at DESC, id DESC\n",
+        "\n### {}\n- jobs/sql/title_watermark.sql (MAX watermark)\n- search/title_change_key.sql (GREATEST change key)\n### {}\n- jobs/sql/full_edition.sql orders by published_on DESC NULLS LAST, updated_at DESC, id DESC\n",
         data_rules::READERS_HEADING,
         data_rules::PARITY_HEADING
     ));
@@ -150,7 +150,7 @@ fn the_plan_check_asks_for_the_readers_and_the_other_path() {
 #[test]
 fn the_checklist_fails_the_shipped_change_and_passes_the_fix() {
     let f = facts(&shipped());
-    let items = data_rules::items(&f, "Keep first_seen_at stable.");
+    let items = data_rules::items(&f, "Keep listed_at stable.");
     let mut end = Ending::default();
     for i in &items {
         end.said(i.line());
@@ -158,11 +158,11 @@ fn the_checklist_fails_the_shipped_change_and_passes_the_fix() {
     assert_eq!(items.len(), 3, "{items:?}");
     assert!(items.iter().all(|i| i.status == Status::Fail), "{items:?}");
     assert!(end.says("GREATEST(existing, new)"));
-    assert!(end.says("pipeline/sql/incremental_watermark.sql"));
-    assert!(end.says("search/change_key.sql"));
-    assert!(!end.says("pipeline/tests/test_items.py"));
+    assert!(end.says("jobs/sql/title_watermark.sql"));
+    assert!(end.says("search/title_change_key.sql"));
+    assert!(!end.says("jobs/tests/test_titles.py"));
     assert!(end.says(
-        "orders by `start_date desc` but `pipeline/sql/full_current.sql` orders by `start_date desc nulls last, updated_at desc, id desc`"
+        "orders by `published_on desc` but `jobs/sql/full_edition.sql` orders by `published_on desc nulls last, updated_at desc, id desc`"
     ));
     assert!(end.says("skipped silently"));
     // The coder is sent back with every one.
@@ -172,7 +172,7 @@ fn the_checklist_fails_the_shipped_change_and_passes_the_fix() {
     assert!(fb.contains(data_rules::SKIP_ITEM));
 
     let text = format!(
-        "### {}\n- pipeline/sql/incremental_watermark.sql\n- search/change_key.sql\n### {}\n- pipeline/sql/full_current.sql\n",
+        "### {}\n- jobs/sql/title_watermark.sql\n- search/title_change_key.sql\n### {}\n- jobs/sql/full_edition.sql\n",
         data_rules::READERS_HEADING,
         data_rules::PARITY_HEADING
     );
@@ -185,8 +185,8 @@ fn the_checklist_fails_the_shipped_change_and_passes_the_fix() {
 fn the_proof_check_holds_a_data_change_until_it_is_shown_on_real_data() {
     assert!(data_rules::touches_data(&shipped()));
     let ev = RunEvidence {
-        sources: vec!["warehouse (database, read only)".into()],
-        notes: "Evidence:\n- Confirmed: child rows carry start_date (L1)".into(),
+        sources: vec!["catalog (database, read only)".into()],
+        notes: "Evidence:\n- Confirmed: edition rows carry published_on (L1)".into(),
         data_change: true,
         ..Default::default()
     };
@@ -194,9 +194,9 @@ fn the_proof_check_holds_a_data_change_until_it_is_shown_on_real_data() {
     assert!(gaps.iter().any(|g| g.point == "real_data"), "{gaps:?}");
     let mut shown = ev.clone();
     shown.notes.push_str(
-        "\n\nBefore and after (warehouse):\n\
-         - parent 41, two children tied on start_date: before child 7 (incremental) vs child 8 (full), after child 8 in both\n\
-         - parent 42, a child with no start_date: before child 9, after child 10 (same as the full sync)\n",
+        "\n\nBefore and after (catalog):\n\
+         - work 10, two editions tied on published_on: before edition 1 (incremental) vs edition 2 (full), after edition 2 in both\n\
+         - work 20, an edition with no published_on: before edition 3, after edition 4 (same as the full sync)\n",
     );
     assert!(!proof::recorded_gaps(&shown)
         .iter()

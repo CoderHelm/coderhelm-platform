@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use super::fixture::Ending;
 
 fn step(key: &str) -> Value {
-    json!({"key": key, "kind": "screen", "view": "f:harbor-web/x.tsx", "note": "A step.", "evidence": [{"file": "harbor-web/x.tsx", "line": 2, "token": "x"}]})
+    json!({"key": key, "kind": "screen", "view": "f:storefront/x.tsx", "note": "A step.", "evidence": [{"file": "storefront/x.tsx", "line": 2, "token": "x"}]})
 }
 
 fn journey(id: &str, title: &str, entry: &str, keys: &[&str]) -> Value {
@@ -32,10 +32,10 @@ fn journey(id: &str, title: &str, entry: &str, keys: &[&str]) -> Value {
 #[test]
 fn a_retrace_retires_what_it_replaces_and_one_journey_stands_per_goal() {
     let tail = [
-        "req:POST /api/booths/hold",
+        "req:POST /api/gift-cards/reserve",
         "n:stripe",
         "hook:POST /stripe/webhook",
-        "screen:web:/booths/booked",
+        "screen:web:/gift-cards/sent",
     ];
     let with = |head: &[&str], extra: &[&str]| -> Vec<String> {
         head.iter()
@@ -49,70 +49,70 @@ fn a_retrace_retires_what_it_replaces_and_one_journey_stands_per_goal() {
     }
     let full = with(
         &[
-            "screen:web:/booths",
-            "part:harbor-web/BoothForm.tsx#BoothForm",
-            "req:GET /api/booths",
-            "screen:web:/booths/pick",
-            "req:POST /api/booths/quote",
+            "screen:web:/gift-cards",
+            "part:storefront/GiftCardForm.tsx#GiftCardForm",
+            "req:GET /api/gift-cards",
+            "screen:web:/gift-cards/design",
+            "req:POST /api/gift-cards/price",
         ],
         &[],
     );
     let short = with(
         &[
-            "screen:web:/booths",
-            "part:harbor-web/BoothForm.tsx#BoothForm",
+            "screen:web:/gift-cards",
+            "part:storefront/GiftCardForm.tsx#GiftCardForm",
         ],
         &[],
     );
     let longer = with(
         &[
-            "screen:web:/booths",
-            "part:harbor-web/BoothForm.tsx#BoothForm",
-            "req:GET /api/booths",
-            "screen:web:/booths/pick",
-            "req:POST /api/booths/quote",
+            "screen:web:/gift-cards",
+            "part:storefront/GiftCardForm.tsx#GiftCardForm",
+            "req:GET /api/gift-cards",
+            "screen:web:/gift-cards/design",
+            "req:POST /api/gift-cards/price",
         ],
         &["screen:web:/account"],
     );
     let from_form = with(
         &[
-            "part:harbor-web/BoothForm.tsx#BoothForm",
-            "req:GET /api/booths",
-            "screen:web:/booths/pick",
+            "part:storefront/GiftCardForm.tsx#GiftCardForm",
+            "req:GET /api/gift-cards",
+            "screen:web:/gift-cards/design",
         ],
         &[],
     );
     let mut catch_all = journey(
-        "book-an-event",
-        "Book an event",
+        "write-a-review",
+        "Write a review",
         "screen:web:/[...slug]",
         &[
             "screen:web:/[...slug]",
-            "req:GET /api/events",
-            "req:POST /api/events/book",
-            "screen:web:/events/booked",
+            "req:GET /api/titles",
+            "req:POST /api/reviews",
+            "screen:web:/reviews/posted",
         ],
     );
-    catch_all["split"] = json!(["screen:web:/events/(event)"]);
+    catch_all["split"] = json!(["screen:web:/titles/(title)"]);
     // The stored map as the earlier release left it.
     let store = json!({"schema": fl::SCHEMA, "asked": {}, "flows": [
-        journey("book-a-booth", "Book a booth", "screen:web:/booths", &refs(&full)),
-        journey("book-a-booth-2", "Book a booth", "screen:web:/booths", &refs(&short)),
-        journey("book-a-booth-3", "Book a booth", "screen:web:/booths/pick", &refs(&full[3..])),
-        journey("a-book-a-booth", "Book a booth", "part:harbor-web/BoothForm.tsx#BoothForm", &refs(&from_form)),
-        journey("a-book-a-booth-2", "Book a booth", "screen:web:/booths", &refs(&longer)),
+        journey("send-a-gift-card", "Send a gift card", "screen:web:/gift-cards", &refs(&full)),
+        journey("send-a-gift-card-2", "Send a gift card", "screen:web:/gift-cards", &refs(&short)),
+        journey("send-a-gift-card-3", "Send a gift card", "screen:web:/gift-cards/design", &refs(&full[3..])),
+        journey("a-send-a-gift-card", "Send a gift card", "part:storefront/GiftCardForm.tsx#GiftCardForm", &refs(&from_form)),
+        journey("a-send-a-gift-card-2", "Send a gift card", "screen:web:/gift-cards", &refs(&longer)),
         catch_all,
     ]});
     // The renderer split from the catch-all is traced.
-    let todo = json!({"entries": [{"key": "screen:web:/events/(event)", "hash": "h"}]});
+    let todo = json!({"entries": [{"key": "screen:web:/titles/(title)", "hash": "h"}]});
     let fresh = journey(
-        "book-an-event",
-        "Book an event",
-        "screen:web:/events/(event)",
+        "write-a-review",
+        "Write a review",
+        "screen:web:/titles/(title)",
         &[
-            "screen:web:/events/(event)",
-            "req:POST /api/events/book",
-            "screen:web:/events/booked",
+            "screen:web:/titles/(title)",
+            "req:POST /api/reviews",
+            "screen:web:/reviews/posted",
         ],
     );
     let m = fl::merge(&store, &todo, vec![fresh]);
@@ -124,23 +124,23 @@ fn a_retrace_retires_what_it_replaces_and_one_journey_stands_per_goal() {
     assert_eq!(
         got,
         [
-            ("book-a-booth", "Book a booth"),
-            ("book-an-event", "Book an event")
+            ("send-a-gift-card", "Send a gift card"),
+            ("write-a-review", "Write a review")
         ]
     );
-    // The booth journey kept is the most complete, standing for every entry.
+    // The gift card journey kept is the most complete, standing for every entry.
     assert_eq!(flows[0]["steps"].as_array().unwrap().len(), longer.len());
     assert_eq!(
         flows[0]["from"],
         json!([
-            "part:harbor-web/BoothForm.tsx#BoothForm",
-            "screen:web:/booths",
-            "screen:web:/booths/pick"
+            "part:storefront/GiftCardForm.tsx#GiftCardForm",
+            "screen:web:/gift-cards",
+            "screen:web:/gift-cards/design"
         ])
     );
     // The renderer's trace retired the catch-all's journey.
-    assert_eq!(flows[1]["entry"], "screen:web:/events/(event)");
-    assert_eq!(flows[1]["steps"][0]["key"], "screen:web:/events/(event)");
+    assert_eq!(flows[1]["entry"], "screen:web:/titles/(title)");
+    assert_eq!(flows[1]["steps"][0]["key"], "screen:web:/titles/(title)");
     let mut end = Ending::default();
     for f in flows {
         end.said(f["id"].as_str().unwrap());

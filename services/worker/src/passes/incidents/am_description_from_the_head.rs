@@ -2,14 +2,14 @@
 //! review round and the wrong description:
 //!
 //! - its table still showed the plan: several packages as major version
-//!   jumps ("2.3.1 to 4.0.4 (major)") when the final manifest keeps each
+//!   jumps ("2.1.0 to 4.0.0 (major)") when the final manifest keeps each
 //!   inside its current major through a scoped override, and a headline
 //!   that counted major versions the head no longer makes;
 //! - its count of fixed advisories had never been compared with what the
 //!   final lockfile installs;
 //! - the round that fixed the code wrote "I can't edit the PR description
 //!   from here" and left the corrections to a person;
-//! - the repository's second app, a CMS studio no CI job builds, took a
+//! - the repository's second app, a docs app no CI job builds, took a
 //!   package an override moved to a new major, and nothing built it.
 //!
 //! Guarantee: the description is a function of the head. A dependency pull
@@ -30,11 +30,11 @@ use common::dep_head::{self, Fixed, LockAt};
 use common::runtime_proof as rp;
 use common::security_fixes::{self as sec, Advisory, Bump, Finding, FindingState, FixUnit};
 
-/// The fixture monorepo's lockfile: the site, the studio no CI job builds,
-/// and the studio's tooling bringing in `glob-walk` on the 2 line.
+/// The fixture monorepo's lockfile: the site, the docs app no CI job builds,
+/// and the docs app's tooling bringing in `glob-walk` on the 2 line.
 fn lockfile(glob_walk: &str, path_match: &str) -> String {
     format!(
-        "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      turbo:\n        specifier: ^2.0.0\n        version: 2.0.1\n  apps/web:\n    dependencies:\n      path-match:\n        specifier: ^3.1.0\n        version: {path_match}\n  apps/studio:\n    dependencies:\n      studio-kit:\n        specifier: ^3.0.0\n        version: 3.2.0\npackages:\n  glob-walk@{glob_walk}: {{}}\n  path-match@{path_match}: {{}}\n  studio-kit@3.2.0: {{}}\n  turbo@2.0.1: {{}}\nsnapshots:\n  glob-walk@{glob_walk}: {{}}\n  path-match@{path_match}: {{}}\n  studio-kit@3.2.0:\n    dependencies:\n      glob-walk: {glob_walk}\n  turbo@2.0.1: {{}}\n"
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      turbo:\n        specifier: ^2.0.0\n        version: 2.0.1\n  apps/web:\n    dependencies:\n      path-match:\n        specifier: ^3.1.0\n        version: {path_match}\n  apps/docs:\n    dependencies:\n      docs-kit:\n        specifier: ^3.0.0\n        version: 3.2.0\npackages:\n  glob-walk@{glob_walk}: {{}}\n  path-match@{path_match}: {{}}\n  docs-kit@3.2.0: {{}}\n  turbo@2.0.1: {{}}\nsnapshots:\n  glob-walk@{glob_walk}: {{}}\n  path-match@{path_match}: {{}}\n  docs-kit@3.2.0:\n    dependencies:\n      glob-walk: {glob_walk}\n  turbo@2.0.1: {{}}\n"
     )
 }
 
@@ -52,7 +52,7 @@ fn unit() -> FixUnit {
         bundle: true,
         // The plan: both as major version jumps.
         bumps: vec![
-            bump("glob-walk", "2.3.1", "4.0.4"),
+            bump("glob-walk", "2.1.0", "4.0.0"),
             bump("path-match", "3.1.2", "11.0.1"),
         ],
         ..Default::default()
@@ -75,7 +75,7 @@ fn findings() -> Vec<(Finding, FindingState)> {
     };
     vec![
         (
-            f("GHSA-aaaa-0001", "glob-walk", "2.3.1", "2.3.2"),
+            f("GHSA-aaaa-0001", "glob-walk", "2.1.0", "2.1.1"),
             FindingState::default(),
         ),
         (
@@ -104,35 +104,35 @@ fn the_table_and_headline_are_what_the_head_resolves() {
     let links = sec::BodyLinks::default();
     // What the pull request said: the plan.
     let planned = sec::pr_body_linked(&unit, &pairs, "Bumped.", &check, &links);
-    assert!(planned.contains("2.3.1 to 4.0.4 (major)"));
+    assert!(planned.contains("2.1.0 to 4.0.0 (major)"));
     // The head: scoped overrides keep each on its line.
     let head = dep_head::resolve(
         &unit,
         "5e1f00d7a9",
         &[lock_at(
-            &lockfile("2.3.1", "3.1.2"),
-            &lockfile("2.3.2", "3.1.5"),
+            &lockfile("2.1.0", "3.1.2"),
+            &lockfile("2.1.1", "3.1.5"),
         )],
     );
     let body = sec::pr_body_at_head(&unit, &pairs, "Bumped.", &check, &links, &head);
     let mut end = Ending::default();
     end.said(body.clone());
-    assert!(end.says("| `glob-walk` | 2.3.1 to 2.3.2 |"), "{body}");
+    assert!(end.says("| `glob-walk` | 2.1.0 to 2.1.1 |"), "{body}");
     assert!(end.says("| `path-match` | 3.1.2 to 3.1.5 |"), "{body}");
     assert!(
         end.says("Fixes 2 of 2 advisories in 2 package version lines (0 cross a major version), read from the lockfile on the head `5e1f00d`."),
         "{body}"
     );
     end.never_says("(major)");
-    end.never_says("4.0.4");
+    end.never_says("4.0.0");
     end.never_says("11.0.1");
     // A head that stops short of the patch is not counted as a fix.
     let short = dep_head::resolve(
         &unit,
         "0ddba11",
         &[lock_at(
-            &lockfile("2.3.1", "3.1.2"),
-            &lockfile("2.3.2", "3.1.4"),
+            &lockfile("2.1.0", "3.1.2"),
+            &lockfile("2.1.1", "3.1.4"),
         )],
     );
     assert_eq!(short.fixed(&unit, &fs[1].0), Fixed::No);
@@ -150,7 +150,7 @@ fn the_table_and_headline_are_what_the_head_resolves() {
         "{body}"
     );
     assert!(
-        body.contains("2.3.1 to 4.0.4 planned; not read from the head"),
+        body.contains("2.1.0 to 4.0.0 planned; not read from the head"),
         "{body}"
     );
     assert!(!body.contains("Fixes "), "{body}");
@@ -172,8 +172,8 @@ fn a_rebuild_replaces_the_stale_sections_in_place() {
         &unit,
         "5e1f00d7a9",
         &[lock_at(
-            &lockfile("2.3.1", "3.1.2"),
-            &lockfile("2.3.2", "3.1.5"),
+            &lockfile("2.1.0", "3.1.2"),
+            &lockfile("2.1.1", "3.1.5"),
         )],
     );
     let fresh = sec::pr_body_at_head(&unit, &pairs, "Bumped.", &check, &links, &head);
@@ -181,7 +181,7 @@ fn a_rebuild_replaces_the_stale_sections_in_place() {
     let rebuilt = common::upgrade_notes::replace_sections(&open, &fresh, &sections);
     assert!(rebuilt.starts_with("<!-- coderhelm:draft -->\nDraft: waiting on CI."));
     assert!(!rebuilt.contains("(major)"), "{rebuilt}");
-    assert!(rebuilt.contains("| `glob-walk` | 2.3.1 to 2.3.2 |"));
+    assert!(rebuilt.contains("| `glob-walk` | 2.1.0 to 2.1.1 |"));
     assert!(rebuilt.contains(sec::MARKER));
     assert_eq!(
         common::upgrade_notes::replace_sections(&rebuilt, &fresh, &sections),
@@ -262,14 +262,14 @@ fn a_rebuild_keeps_every_other_owned_section() {
         &unit,
         "5e1f00d7a9",
         &[lock_at(
-            &lockfile("2.3.1", "3.1.2"),
-            &lockfile("2.3.2", "3.1.5"),
+            &lockfile("2.1.0", "3.1.2"),
+            &lockfile("2.1.1", "3.1.5"),
         )],
     );
     let fresh = sec::pr_body_at_head(&unit, &pairs, "Bumped.", &check, &links, &head);
     let rebuilt = security_fixes::rebuilt_body(&open, &fresh);
     assert!(
-        rebuilt.contains("| `glob-walk` | 2.3.1 to 2.3.2 |"),
+        rebuilt.contains("| `glob-walk` | 2.1.0 to 2.1.1 |"),
         "{rebuilt}"
     );
     assert!(!rebuilt.contains("(major)"), "{rebuilt}");
@@ -317,19 +317,19 @@ fn a_round_never_hands_the_description_to_a_person() {
     assert!(!description::clean(body).contains("can't edit"));
 }
 
-/// The studio no CI job builds takes the changed `glob-walk` line through
+/// The docs app no CI job builds takes the changed `glob-walk` line through
 /// its tooling: it is found from the lockfile and built from its manifest's
 /// build script; when its build can't run in the sandbox, the pull request
 /// names it as not proven.
 #[test]
 fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
     let asked = vec![
-        ("glob-walk".to_string(), "2.3.1".to_string()),
+        ("glob-walk".to_string(), "2.1.0".to_string()),
         ("path-match".to_string(), "3.1.2".to_string()),
     ];
     let projects = common::reachability::lock_projects(
         "pnpm-lock.yaml",
-        &lockfile("2.3.1", "3.1.2"),
+        &lockfile("2.1.0", "3.1.2"),
         &[],
         &asked,
     )
@@ -339,7 +339,7 @@ fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
         .filter(|p| !p.uses.is_empty())
         .map(|p| rp::AffectedProject {
             manifest: Some(match p.dir.as_str() {
-                "apps/studio" => r#"{"scripts":{"build":"studio build"}}"#.to_string(),
+                "apps/docs" => r#"{"scripts":{"build":"docs build"}}"#.to_string(),
                 _ => r#"{"scripts":{"build":"next build"}}"#.to_string(),
             }),
             dir: p.dir,
@@ -347,7 +347,7 @@ fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
         })
         .collect();
     let dirs: Vec<&str> = affected.iter().map(|a| a.dir.as_str()).collect();
-    assert_eq!(dirs, vec!["apps/studio", "apps/web"]);
+    assert_eq!(dirs, vec!["apps/docs", "apps/web"]);
     // CI builds the site only.
     let ci = [rp::CiBuild {
         cmd: "pnpm --filter web build".into(),
@@ -358,13 +358,13 @@ fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
     }];
     let mut plan = rp::discover("pnpm-lock.yaml", &ci, &[]);
     rp::add_projects(&mut plan, "pnpm-lock.yaml", &affected);
-    let studio = plan
+    let docs = plan
         .builds
         .iter()
-        .position(|b| b.dir == "apps/studio")
+        .position(|b| b.dir == "apps/docs")
         .unwrap();
-    assert_eq!(plan.builds[studio].cmd, "pnpm run build");
-    // The studio's build breaks only with the bumps: blamed, which is what
+    assert_eq!(plan.builds[docs].cmd, "pnpm run build");
+    // The docs app's build breaks only with the bumps: blamed, which is what
     // the take-out acts on.
     let base = rp::ProofResult {
         ran: true,
@@ -373,7 +373,7 @@ fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
         ..Default::default()
     };
     let mut head = base.clone();
-    head.builds[studio] = Some(1);
+    head.builds[docs] = Some(1);
     let blamed = rp::blamed(&plan, &base, &head);
     assert_eq!(
         blamed,
@@ -382,14 +382,14 @@ fn the_app_no_ci_job_builds_is_built_or_named_as_not_proven() {
     let drive = include_str!("../dep_fix.rs");
     assert!(fn_src(drive, "async fn proof_plan(").contains("affected_projects("));
     assert!(fn_src(drive, "async fn proof_plan(").contains("rp::add_lockfile("));
-    // The studio's build needs a token the sandbox lacks: it fails on the
+    // The docs app's build needs a secret the sandbox lacks: it fails on the
     // base branch too, so it is not blamed and is named as not proven.
     let mut base_red = base.clone();
-    base_red.builds[studio] = Some(1);
+    base_red.builds[docs] = Some(1);
     assert!(rp::blamed(&plan, &base_red, &head).is_empty());
     let mut end = Ending::default();
     end.said(rp::report(&plan, Some(&base_red), Some(&head)));
-    assert!(end.says("Project `apps/studio` takes `glob-walk@2.3.1`: **not proven here**"));
+    assert!(end.says("Project `apps/docs` takes `glob-walk@2.1.0`: **not proven here**"));
     assert!(end.says("fails on the base branch too"));
     end.never_says("Covers the project of");
 }

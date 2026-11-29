@@ -27,34 +27,34 @@ use common::pr_facts::{CheckFact, Facts, FileChange, Outcome};
 use common::preview::{self as pv, Stage};
 
 const WORKFLOW: &str = r#"
-name: Deploy Preview
+name: preview
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, closed]
     branches: [main]
 jobs:
-  deploy_preview:
-    name: Deploy Preview App
+  preview_app:
+    name: preview deploy
     if: >-
       github.event.action != 'closed' &&
       github.event.pull_request.draft != true &&
       (github.event.action != 'labeled' ||
-       github.event.label.name == 'CI:PREVIEW' ||
-       github.event.label.name == 'CI:E2E' ||
-       startsWith(github.event.label.name, 'E2E:'))
+       github.event.label.name == 'deploy:preview' ||
+       github.event.label.name == 'e2e-all' ||
+       startsWith(github.event.label.name, 'e2e:'))
     runs-on: ubuntu-latest
     steps: [{run: deploy}]
-  e2e_preview:
-    name: E2E on preview
-    needs: deploy_preview
+  e2e_on_preview:
+    name: e2e (preview)
+    needs: preview_app
     if: >-
-      (contains(github.event.pull_request.labels.*.name, 'CI:E2E') ||
-       contains(join(github.event.pull_request.labels.*.name, ','), 'E2E:')) &&
-      !contains(github.event.pull_request.labels.*.name, 'CI:STAGING')
+      (contains(github.event.pull_request.labels.*.name, 'e2e-all') ||
+       contains(join(github.event.pull_request.labels.*.name, ','), 'e2e:')) &&
+      !contains(github.event.pull_request.labels.*.name, 'deploy:stage')
     runs-on: ubuntu-latest
     steps: [{run: e2e}]
   cleanup:
-    name: Cleanup PR Preview
+    name: preview teardown
     if: github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps: [{run: bye}]
@@ -66,9 +66,9 @@ fn s(v: &[&str]) -> Vec<String> {
 
 fn changed() -> Vec<String> {
     s(&[
-        "apps/web/src/components/booking/use-booking-form.ts",
-        "apps/web/src/lib/validation.ts",
-        "apps/web/src/test/lib/validation.test.ts",
+        "apps/storefront/src/components/cart/use-cart-form.ts",
+        "apps/storefront/src/lib/validation.ts",
+        "apps/storefront/src/test/lib/validation.test.ts",
     ])
 }
 
@@ -80,11 +80,11 @@ fn the_workflows_say_which_labels_start_the_preview_and_its_e2e() {
     )];
     let c = changed();
     let labels = s(&[
-        "CI:PREVIEW",
-        "CI:E2E",
-        "CI:STAGING",
-        "E2E:booking",
-        "E2E:payments",
+        "deploy:preview",
+        "e2e-all",
+        "deploy:stage",
+        "e2e:cart",
+        "e2e:search",
     ]);
     let p = pv::plan(&pv::PlanInput {
         workflows: &w,
@@ -97,22 +97,22 @@ fn the_workflows_say_which_labels_start_the_preview_and_its_e2e() {
     });
     assert_eq!(
         p.add,
-        s(&["E2E:booking"]),
+        s(&["e2e:cart"]),
         "the change's own area, never staging"
     );
-    assert_eq!(p.draft_gated, s(&["Deploy Preview App", "E2E on preview"]));
+    assert_eq!(p.draft_gated, s(&["preview deploy", "e2e (preview)"]));
     // The test map names the area when the repository keeps one.
-    let areas = s(&["booking"]);
+    let areas = s(&["cart"]);
     let mapped = pv::plan(&pv::PlanInput {
         workflows: &w,
         changed: &c,
         base: "main",
-        repo_labels: &s(&["CI:E2E"]),
+        repo_labels: &s(&["e2e-all"]),
         on_pr: &[],
         preferred: &[],
         areas: &areas,
     });
-    assert_eq!(mapped.add, s(&["E2E:booking"]));
+    assert_eq!(mapped.add, s(&["e2e:cart"]));
 }
 
 fn facts(preview: Option<pv::State>) -> Facts {
@@ -136,17 +136,17 @@ fn facts(preview: Option<pv::State>) -> Facts {
                 url: String::new(),
             },
             CheckFact {
-                name: "Deploy Preview App".into(),
+                name: "preview deploy".into(),
                 outcome: Outcome::DidNotRun,
                 url: String::new(),
             },
             CheckFact {
-                name: "E2E on preview".into(),
+                name: "e2e (preview)".into(),
                 outcome: Outcome::DidNotRun,
                 url: String::new(),
             },
             CheckFact {
-                name: "Deploy to Staging".into(),
+                name: "deploy (stage)".into(),
                 outcome: Outcome::DidNotRun,
                 url: String::new(),
             },
@@ -161,20 +161,20 @@ fn a_skipped_preview_check_is_a_gap_never_evidence() {
     let f = facts(None);
     assert_eq!(
         common::pr_facts::preview_gaps(&f),
-        s(&["Deploy Preview App", "E2E on preview"])
+        s(&["preview deploy", "e2e (preview)"])
     );
     let b = common::pr_facts::body_of(&f, &[]);
     assert!(b.evidence.contains(&format!(
-        "`Deploy Preview App`: {}",
+        "`preview deploy`: {}",
         common::pr_facts::GAP_WORDS
     )));
     assert!(!b
         .evidence
-        .contains("`E2E on preview`: skipped (its conditions left this PR out)"));
+        .contains("`e2e (preview)`: skipped (its conditions left this PR out)"));
     // A staging deploy is not this pull request's to start.
     assert!(b
         .evidence
-        .contains("`Deploy to Staging`: skipped (its conditions left this PR out)"));
+        .contains("`deploy (stage)`: skipped (its conditions left this PR out)"));
 }
 
 #[test]
@@ -182,18 +182,19 @@ fn the_pages_are_shown_at_both_widths_once_the_preview_is_checked() {
     let st = pv::State {
         head: "abc1234def".into(),
         stage: Stage::Checked,
-        url: "https://pr-1.preview-web.example.com".into(),
+        url: "https://pr-1.preview.acme.example".into(),
         shots: vec![
             pv::Shot {
-                page: "/booking".into(),
+                page: "/cart".into(),
                 width: "desktop".into(),
-                src: "https://github.com/org/web/blob/c1/pr-1/abc/booking-desktop.png?raw=true"
-                    .into(),
+                src:
+                    "https://github.com/acme/storefront/blob/c1/pr-1/abc/cart-desktop.png?raw=true"
+                        .into(),
             },
             pv::Shot {
-                page: "/booking".into(),
+                page: "/cart".into(),
                 width: "phone".into(),
-                src: "https://github.com/org/web/blob/c1/pr-1/abc/booking-phone.png?raw=true"
+                src: "https://github.com/acme/storefront/blob/c1/pr-1/abc/cart-phone.png?raw=true"
                     .into(),
             },
         ],
@@ -203,14 +204,14 @@ fn the_pages_are_shown_at_both_widths_once_the_preview_is_checked() {
     match b.screens {
         Some(common::pr_body::Screens::Pages(p)) => {
             assert_eq!(p.len(), 1);
-            assert!(p[0].1.ends_with("booking-desktop.png?raw=true"));
-            assert!(p[0].2.ends_with("booking-phone.png?raw=true"));
+            assert!(p[0].1.ends_with("cart-desktop.png?raw=true"));
+            assert!(p[0].2.ends_with("cart-phone.png?raw=true"));
         }
         other => panic!("pages expected, got {other:?}"),
     }
     assert!(b
         .evidence
-        .contains("Preview: https://pr-1.preview-web.example.com"));
+        .contains("Preview: https://pr-1.preview.acme.example"));
     // Still deploying: it says so, never "no runnable preview".
     let deploying = pv::State {
         head: "abc1234def".into(),
@@ -227,23 +228,23 @@ fn the_pages_are_shown_at_both_widths_once_the_preview_is_checked() {
 #[test]
 fn how_to_check_is_the_changed_specs_and_tests() {
     let suite = pv::Suite {
-        dir: "apps/web/e2e".into(),
+        dir: "apps/storefront/e2e".into(),
         runner: "playwright".into(),
     };
     let mut c = changed();
-    c.push("apps/web/e2e/tests/booking.spec.ts".into());
+    c.push("apps/storefront/e2e/tests/cart.spec.ts".into());
     let how = pv::how_to_check(&c, Some(&suite), "npx vitest run");
     assert!(
-        how.contains("npx playwright test tests/booking.spec.ts"),
+        how.contains("npx playwright test tests/cart.spec.ts"),
         "{how}"
     );
-    assert!(how.contains("apps/web/src/test/lib/validation.test.ts"));
+    assert!(how.contains("apps/storefront/src/test/lib/validation.test.ts"));
 }
 
 #[test]
 fn the_run_page_says_what_it_waits_on_in_one_line() {
     let standing = common::merge_standing::decide(
-        "org/web",
+        "acme/storefront",
         &common::merge_standing::Facts {
             head: "abc1234def".into(),
             reviewer_on: true,
@@ -281,16 +282,16 @@ fn open_items_name_the_job_that_covers_the_change_and_failures_are_read() {
     use common::pr_facts::{Closer, OpenItem};
     let jobs = common::ci_cover::covering_jobs(
         &[(
-            "web.yml".to_string(),
-            "on:\n  pull_request:\n    paths: ['apps/web/**']\njobs:\n  unit:\n    name: Web unit tests\n    defaults:\n      run:\n        working-directory: apps/web\n    steps:\n      - run: npm test\n".to_string(),
+            "storefront.yml".to_string(),
+            "on:\n  pull_request:\n    paths: ['apps/storefront/**']\njobs:\n  unit:\n    name: Storefront unit tests\n    defaults:\n      run:\n        working-directory: apps/storefront\n    steps:\n      - run: npm test\n".to_string(),
         )],
         &changed(),
         "main",
     );
     let mut failure = fr::read(
-        "E2E on preview",
+        "e2e (preview)",
         &fr::Sources {
-            comment: "1 failed\n  1) [chromium] › tests/booking.spec.ts:9:3 › Booking › shows the locker length error\n    Error: expect(locator).toBeVisible() failed".into(),
+            comment: "1 failed\n  1) [chromium] › tests/cart.spec.ts:9:3 › Cart › shows the gift note length error\n    Error: expect(locator).toBeVisible() failed".into(),
             ..Default::default()
         },
     )
@@ -306,7 +307,7 @@ fn open_items_name_the_job_that_covers_the_change_and_failures_are_read() {
     let mut f = facts(None);
     f.open = vec![
         OpenItem {
-            text: "Run `cd services/image-resizer-fn && npm test` before merge".into(),
+            text: "Run `cd workers/invoice-export && npm test` before merge".into(),
             closer: Closer::CoderHelm,
         },
         OpenItem {
@@ -314,26 +315,26 @@ fn open_items_name_the_job_that_covers_the_change_and_failures_are_read() {
             closer: Closer::CoderHelm,
         },
         OpenItem {
-            text: "Run `cd apps/web && npm test`".into(),
+            text: "Run `cd apps/storefront && npm test`".into(),
             closer: Closer::CoderHelm,
         },
     ];
-    f.how_to_check = "`cd services/image-resizer-fn && npm test`".into();
+    f.how_to_check = "`cd workers/invoice-export && npm test`".into();
     crate::passes::description_facts::with_preview(&mut f, Some(&st));
     let texts: Vec<&str> = f.open.iter().map(|o| o.text.as_str()).collect();
-    assert_eq!(texts, vec!["Run `cd apps/web && npm test`"]);
-    assert_eq!(f.how_to_check, "`cd apps/web && npm test`");
+    assert_eq!(texts, vec!["Run `cd apps/storefront && npm test`"]);
+    assert_eq!(f.how_to_check, "`cd apps/storefront && npm test`");
     assert!(f
         .evidence
         .iter()
-        .any(|e| e.contains("`Web unit tests` in `apps/web` runs `npm test`")));
+        .any(|e| e.contains("`Storefront unit tests` in `apps/storefront` runs `npm test`")));
     let read = f
         .evidence
         .iter()
-        .find(|e| e.starts_with("`E2E on preview` failed"))
+        .find(|e| e.starts_with("`e2e (preview)` failed"))
         .expect("the failure, read");
     assert!(
-        read.contains("tests/booking.spec.ts › shows the locker length error"),
+        read.contains("tests/cart.spec.ts › shows the gift note length error"),
         "{read}"
     );
     assert!(read.contains("This change caused it"), "{read}");

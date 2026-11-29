@@ -32,10 +32,10 @@ const RELEASE_UPDATE: &str =
     "https://coderhelm-public.s3.amazonaws.com/launch/v1.2.3/coderhelm-log-reader-update.yaml";
 
 /// The ticket the alert route wrote for the alarm.
-const TICKET: &str = "- Alarm: acme-crawler-a-signature-drift\n\
+const TICKET: &str = "- Alarm: acme-checkout-rate-count\n\
     - State: ALARM (was OK)\n\
     - Metric: AWS/WAFV2 / CountedRequests\n\
-    - Dimensions: WebACL=acme-web-acl, Rule=CrawlerASignatureCount\n";
+    - Dimensions: WebACL=acme-web-acl, Rule=CheckoutRateCount\n";
 
 struct Recorded(Mutex<Vec<Value>>);
 

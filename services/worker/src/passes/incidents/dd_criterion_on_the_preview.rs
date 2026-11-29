@@ -1,5 +1,5 @@
 //! dd. A ticket asked that a page's answers be in the HTML the server
-//! sends, so they show with scripts turned off and crawlers read them. The
+//! sends, so they show with scripts turned off and search engines read them. The
 //! run rewrote the block as markup that needs no script, wrote unit tests
 //! that render the component on its own, and pushed. Its pull request had
 //! nothing that fetched the preview's page as the server sends it: the
@@ -14,7 +14,7 @@
 //! plan's criteria map (`common::e2e_proof::criteria_or_map`), so an empty
 //! ticket body never means nothing to prove. A criterion about what the
 //! server sends (its page source, the page with scripts off, what a
-//! crawler reads: `Criterion::about_served`) is also proven on the served
+//! search engine reads: `Criterion::about_served`) is also proven on the served
 //! page itself: the page is fetched as the server sends it on the preview
 //! and on staging (`e2e_proof::served_legs`, a plain GET through
 //! `web_check::fetch_page`, no script run) and each side is judged against
@@ -36,7 +36,7 @@ const BODY: &str = "";
 const HEAD: &str = "d0d1d2d3d4d5";
 
 /// The plan's criteria map: the only place the run's criteria were written.
-const DESIGN: &str = "## Approach\nRender the block with native markup.\n\n## Criteria map\n- Every answer, including those behind Show more, is in the server HTML | page: /acme/tours | e2e: e2e/tests/site/questions.spec.ts › every answer is served | asserts: all answers are in the page source\n- One item opens at a time | page: /acme/tours | e2e: e2e/tests/site/questions.spec.ts › one open | asserts: opening one closes the other\n";
+const DESIGN: &str = "## Approach\nRender the block with native markup.\n\n## Criteria map\n- Every answer, including those behind Show more, is in the server HTML | page: /help/shipping | e2e: e2e/tests/site/questions.spec.ts › every answer is served | asserts: all answers are in the page source\n- One item opens at a time | page: /help/shipping | e2e: e2e/tests/site/questions.spec.ts › one open | asserts: opening one closes the other\n";
 
 /// The preview's page as its server sent it: the block is loaded on the
 /// client only, so the served HTML has the section and no answers.
@@ -64,7 +64,7 @@ fn served(url: &str, shown: Option<bool>, quote: &str) -> Served {
 fn proof(criterion: &str, change: Option<Served>, base: Option<Served>) -> Proof {
     Proof {
         criterion: criterion.into(),
-        page: "/acme/tours".into(),
+        page: "/help/shipping".into(),
         test: "e2e/tests/site/questions.spec.ts › every answer is served".into(),
         record: Record {
             head: HEAD.into(),
@@ -89,14 +89,14 @@ fn an_empty_ticket_body_still_has_the_plans_criteria_to_prove() {
     let criteria = ep::criteria_or_map(TITLE, BODY, &[], &map);
     assert_eq!(criteria.len(), 2, "{criteria:?}");
     assert!(criteria.iter().all(|c| c.needs_e2e()));
-    assert_eq!(criteria[0].page.as_deref(), Some("/acme/tours"));
+    assert_eq!(criteria[0].page.as_deref(), Some("/help/shipping"));
     // The served-page criterion is known as one; the click one is not.
     assert!(criteria[0].about_served());
     assert!(!criteria[1].about_served());
     // A ticket that has its own criteria keeps them.
     let own = ep::criteria_or_map(
         TITLE,
-        "Expected\nThe answers show on /acme/tours with JavaScript off",
+        "Expected\nThe answers show on /help/shipping with JavaScript off",
         &[],
         &map,
     );
@@ -110,14 +110,14 @@ fn the_served_page_is_read_without_its_scripts() {
     assert!(view.contains("<h2>Questions</h2>"), "{view}");
     assert!(!view.contains("__chunks"), "{view}");
     assert!(!view.contains(".x{}"), "{view}");
-    // Structured data is what the server sends for crawlers: kept.
+    // Structured data is what the server sends for search engines: kept.
     let ld = ep::served_view(
         "<head><script type=\"application/ld+json\">{\"@type\":\"FAQPage\"}</script></head>",
     );
     assert!(ld.contains("FAQPage"), "{ld}");
     assert_eq!(
-        page_url("https://pr-12.preview.example.dev/", "/acme/tours"),
-        "https://pr-12.preview.example.dev/acme/tours"
+        page_url("https://pr-30.preview.example.dev/", "/help/shipping"),
+        "https://pr-30.preview.example.dev/help/shipping"
     );
 }
 
@@ -128,13 +128,13 @@ fn the_judgment_reads_each_side_and_an_unanswered_check_is_never_a_pass() {
         ServedCheck {
             criterion: criterion.into(),
             side: "preview",
-            url: "https://pr-12.preview.example.dev/acme/tours".into(),
+            url: "https://pr-30.preview.example.dev/help/shipping".into(),
             view: ep::served_view(PREVIEW_HTML),
         },
         ServedCheck {
             criterion: criterion.into(),
             side: "staging",
-            url: "https://staging.example.dev/acme/tours".into(),
+            url: "https://staging.example.dev/help/shipping".into(),
             view: ep::served_view(PREVIEW_HTML),
         },
     ];
@@ -160,12 +160,12 @@ fn missing_from_the_served_page_is_coder_work_though_the_browser_test_passes() {
     let p = proof(
         criterion,
         Some(served(
-            "https://pr-12.preview.example.dev/acme/tours",
+            "https://pr-30.preview.example.dev/help/shipping",
             Some(false),
             "section#questions holds only a loading placeholder",
         )),
         Some(served(
-            "https://staging.example.dev/acme/tours",
+            "https://staging.example.dev/help/shipping",
             Some(false),
             "",
         )),
@@ -175,7 +175,7 @@ fn missing_from_the_served_page_is_coder_work_though_the_browser_test_passes() {
     match ep::outcome(&p) {
         Outcome::CoderWork(w) => {
             assert!(w.contains("server HTML"), "{w}");
-            assert!(w.contains("pr-12.preview.example.dev"), "{w}");
+            assert!(w.contains("pr-30.preview.example.dev"), "{w}");
         }
         o => panic!("{o:?}"),
     }
@@ -193,12 +193,12 @@ fn shown_on_the_preview_and_missing_on_staging_is_proven_and_a_failed_fetch_is_u
     let proven = proof(
         criterion,
         Some(served(
-            "https://pr-12.preview.example.dev/acme/tours",
+            "https://pr-30.preview.example.dev/help/shipping",
             Some(true),
-            "<details><summary>Can I book online?</summary>Yes",
+            "<details><summary>Do you ship abroad?</summary>Yes",
         )),
         Some(served(
-            "https://staging.example.dev/acme/tours",
+            "https://staging.example.dev/help/shipping",
             Some(false),
             "answers are empty hidden divs",
         )),
@@ -207,14 +207,14 @@ fn shown_on_the_preview_and_missing_on_staging_is_proven_and_a_failed_fetch_is_u
     assert_eq!(standing_of(&[proven], HEAD), Standing::Done(vec![]));
 
     // A preview that answers with an error page is coder work.
-    let mut down = served("https://pr-12.preview.example.dev/acme/tours", None, "");
+    let mut down = served("https://pr-30.preview.example.dev/help/shipping", None, "");
     down.status = 500;
     let p = proof(criterion, Some(down), None);
     assert!(ep::outcome(&p).is_coder_work(), "{:?}", ep::outcome(&p));
 
     // Not judged and no browser test: unverified with why, never a pass.
     let unjudged = Served {
-        url: "https://pr-12.preview.example.dev/acme/tours".into(),
+        url: "https://pr-30.preview.example.dev/help/shipping".into(),
         note: "the judgment didn't answer".into(),
         ..Default::default()
     };

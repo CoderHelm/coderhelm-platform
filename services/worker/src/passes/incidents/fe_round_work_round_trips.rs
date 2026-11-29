@@ -1,7 +1,7 @@
 //! fe. Fix rounds lost the work they had done, and ran out of time doing it
 //! again.
 //!
-//! - A pull request touched a route folder Next.js spells `%5Fmarkdown` (a
+//! - A pull request touched a route folder Next.js spells `%5Fexport` (a
 //!   URL segment that starts with `_`). The round's file was read back for
 //!   landing with the path pasted into the contents URL as it is; GitHub
 //!   decoded `%5F` to `_`, answered 404 for a file that was there, and the
@@ -13,7 +13,7 @@
 //!   two minutes, the checks two to six). The run page said "Resume
 //!   continues from there", but the next round reset the WIP branch to the
 //!   pull request's head and did the same work again in the same budget:
-//!   dozens of checkpoint commits thrown away on one run.
+//!   many checkpoint commits thrown away on one run.
 //!
 //! Guarantee: every contents URL percent-encodes each path segment and the
 //! ref, so a path holding `%`, `#`, `?`, a space or brackets reads and
@@ -49,25 +49,25 @@ fn served(url: &str) -> (String, Option<String>) {
 #[test]
 fn a_path_with_special_characters_is_the_file_github_serves() {
     for path in [
-        "apps/web/src/app/%5Fmarkdown/[[...slug]]/route.ts",
-        "apps/web/src/app/(site)/[library]/page.tsx",
+        "apps/storefront/src/app/%5Fexport/[format]/route.ts",
+        "apps/storefront/src/app/(shop)/[author]/page.tsx",
         "docs/notes on #3?.md",
         "data/100%.json",
         "plain/path.ts",
     ] {
         for git_ref in [
-            "coderhelm-wip/coderhelm/gh-41-card-block",
+            "coderhelm-wip/coderhelm/gh-7-wishlist-share",
             "main",
             "a1b2c3d",
         ] {
-            let url = contents_url("acme", "site", path, Some(git_ref));
+            let url = contents_url("acme", "storefront", path, Some(git_ref));
             assert_eq!(
                 served(&url),
                 (path.to_string(), Some(git_ref.to_string())),
                 "{url}"
             );
         }
-        let put = contents_url("acme", "site", path, None);
+        let put = contents_url("acme", "storefront", path, None);
         assert_eq!(served(&put), (path.to_string(), None), "{put}");
     }
 }
@@ -75,14 +75,14 @@ fn a_path_with_special_characters_is_the_file_github_serves() {
 #[test]
 fn a_file_github_wont_give_back_is_not_a_missing_branch() {
     // The run's own error, names invented.
-    let file_404 = "`apps/web/src/app/%5Fmarkdown/[[...slug]]/route.ts` couldn't be read from the WIP branch (HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/contents/apps/web/src/app/%5Fmarkdown/[[...slug]]/route.ts?ref=coderhelm-wip/coderhelm/gh-41-card-block))";
+    let file_404 = "`apps/storefront/src/app/%5Fexport/[format]/route.ts` couldn't be read from the WIP branch (HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/storefront/contents/apps/storefront/src/app/%5Fexport/[format]/route.ts?ref=coderhelm-wip/coderhelm/gh-7-wishlist-share))";
     assert_eq!(fault_of(file_404), Fault::Unreadable);
     assert!(
         keeps_work(fault_of(file_404)),
         "the branch holding the work is kept"
     );
     // A branch that really isn't there still reads as one.
-    let ref_404 = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/site/git/ref/heads/coderhelm-wip/coderhelm/gh-41-card-block)";
+    let ref_404 = "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/storefront/git/ref/heads/coderhelm-wip/coderhelm/gh-7-wishlist-share)";
     assert_eq!(fault_of(ref_404), Fault::WipMissing);
 }
 

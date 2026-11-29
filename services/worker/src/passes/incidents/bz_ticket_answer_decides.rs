@@ -20,20 +20,19 @@ use common::ticket_decisions::{
     from_comments, remember, settle, settle_known, Known, DECIDED_HEADING,
 };
 
-const QUESTION: &str = "Final heading and intro copy per library? Proposed default: '{Library} \
-    Slot Booking' plus one portal sentence. I am building the default now; a different \
-    answer changes it in src/utils/slot-portal-copy.ts.";
+const QUESTION: &str = "Final heading and intro copy per author page? Proposed default: 'Books by \
+    {Author}' plus one sentence about the author. I am building the default now; a \
+    different answer changes it in src/catalog/author-page-copy.ts.";
 
 /// The answer as it was kept: handled by the earlier run.
 fn handled_answer() -> Comment {
     Comment {
-        ticket_id: "ABC-76".into(),
+        ticket_id: "SHOP-12".into(),
         comment_id: "10001".into(),
         author: "a-product-owner".into(),
-        text:
-            "Skip the H1 and intro copy; the page title alone is fine\n Book a Slot | Example Site"
-                .into(),
-        at: "2030-03-14T16:16:36Z".into(),
+        text: "Skip the H1 and intro copy; the page title alone is fine\n {Author} | Acme Books"
+            .into(),
+        at: "2030-03-14T16:00:00Z".into(),
         run_id: "an-earlier-run".into(),
         state: State::Handled,
         class: Some(Class::Answer),
@@ -44,17 +43,17 @@ fn handled_answer() -> Comment {
     }
 }
 
-const DESCRIPTION: &str = "Ticket: [ABC-76](https://example.atlassian.net/browse/ABC-76)
+const DESCRIPTION: &str = "Ticket: [SHOP-12](https://example.atlassian.net/browse/SHOP-12)
 
 ## Summary
-Embeds the booking portal on the four slot booking pages.
+Adds an author page for each author in the catalog.
 
 ### Decisions pending product input
-- Final H1 and intro copy per library: built with the default '{Library} Slot Booking' and one portal sentence until product confirms.
-- Whether the portal opens in a new tab on phones
+- Final H1 and intro copy per author page: built with the default 'Books by {Author}' and one sentence until product confirms.
+- Whether the title list paginates on phones
 
 ## Testing
-- Unit tests for the route and the embed
+- Unit tests for the route and the title list
 ";
 
 #[test]
@@ -71,11 +70,11 @@ fn an_answer_an_earlier_run_handled_is_still_the_answer() {
 #[test]
 fn the_description_never_lists_an_answered_item_as_pending() {
     let answers: Vec<Answer> = from_comments(&[handled_answer()]);
-    let criteria = vec!["Each page shows an H1 and intro copy above the portal".to_string()];
+    let criteria = vec!["Each page shows an H1 and intro copy above the title list".to_string()];
     let s = settle(DESCRIPTION, &answers, &criteria);
     assert!(!s.body.contains("until product confirms"), "{}", s.body);
     // The unanswered item stays pending.
-    assert!(s.body.contains("opens in a new tab on phones"));
+    assert!(s.body.contains("paginates on phones"));
     assert!(s.body.contains(DECIDED_HEADING));
     assert!(s.body.contains("Skip the H1 and intro copy"));
     // The answer against the criterion is said in one line.
@@ -84,28 +83,30 @@ fn the_description_never_lists_an_answered_item_as_pending() {
         .lines()
         .find(|l| l.contains("goes against the acceptance criterion"))
         .expect("one line on the conflict");
-    assert!(conflict.contains("H1 and intro copy above the portal"));
+    assert!(conflict.contains("H1 and intro copy above the title list"));
 }
 
 #[test]
 fn every_description_write_settles_with_what_the_run_knows() {
     remember(
         7,
-        "acme/site",
-        "ABC-76",
+        "acme/storefront",
+        "SHOP-12",
         Known {
             answers: from_comments(&[handled_answer()]),
             criteria: Vec::new(),
         },
     );
-    let s = settle_known(7, "acme/site", DESCRIPTION);
+    let s = settle_known(7, "acme/storefront", DESCRIPTION);
     assert_eq!(s.removed.len(), 1);
     // Another repository's description is not this ticket's.
     assert!(settle_known(7, "acme/other", DESCRIPTION)
         .removed
         .is_empty());
     // Nor is another installation's (another team's).
-    assert!(settle_known(8, "acme/site", DESCRIPTION).removed.is_empty());
+    assert!(settle_known(8, "acme/storefront", DESCRIPTION)
+        .removed
+        .is_empty());
 
     let save = include_str!("../description.rs");
     let at = save.find("pub async fn save(").unwrap();

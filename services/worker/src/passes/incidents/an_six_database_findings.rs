@@ -1,15 +1,15 @@
-//! an. Security, Infrastructure showed six database findings for one
+//! an. Security, Infrastructure showed several database findings for one
 //! account. Every one was a runbook with one command and a console path;
 //! none had a pull request, although the databases were defined in the
-//! team's code. The same CVE stood on all six: on an operating system
-//! update, on an Aurora PostgreSQL patch and on a MySQL upgrade. A
+//! team's code. The same CVE stood on all of them: on an operating system
+//! update, on a minor engine patch and on a major engine upgrade. A
 //! database Terraform had named (`identifier_prefix` plus its generated
 //! suffix) was "not found in code" because its live name is written
 //! nowhere. An Aurora cluster defined through a module was not found
 //! either. On one cluster a patch and an upgrade were pending at once, as
 //! two unrelated rows; an operating system update pending on both of its
 //! instances was one row and the other was dropped. An account with more
-//! than a hundred databases was read one page deep.
+//! databases than one page holds was read one page deep.
 //!
 //! Guarantee: an advisory is attached only where it applies (service,
 //! engine, version range, kind of action, date), and an action AWS

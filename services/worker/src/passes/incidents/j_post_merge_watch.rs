@@ -1,5 +1,5 @@
 //! j. After an auto-merge, the post-merge health check gave up on a timer:
-//! 15 looks 90 seconds apart (about 22 minutes), then it posted "Post-merge
+//! a fixed number of looks (about twenty minutes), then it posted "Post-merge
 //! health check inconclusive: deploy checks were still running after the
 //! watch window". The deploy (staging, production, then e2e) took longer.
 //! It also read the check runs of the base BRANCH, not the merge commit, so
