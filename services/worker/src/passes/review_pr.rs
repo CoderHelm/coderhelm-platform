@@ -2828,6 +2828,8 @@ async fn run_once(
                             only_base_merged: own_change_unchanged,
                             base_branch,
                             origin: carried,
+                            full_review_url: "",
+                            notes: &[],
                         },
                         standing.clone(),
                         self_authored,
@@ -2925,6 +2927,8 @@ async fn run_once(
                         only_base_merged: true,
                         base_branch,
                         origin,
+                        full_review_url: "",
+                        notes: &[],
                     },
                     standing.clone(),
                     self_authored,
@@ -4975,6 +4979,12 @@ pub(crate) struct CarriedApproval<'a> {
     pub base_branch: &'a str,
     /// The review the verdict rests on ([`carry_origin`]).
     pub origin: &'a CarryOrigin,
+    /// That review's link on the pull request (empty when it couldn't be
+    /// read from GitHub).
+    pub full_review_url: &'a str,
+    /// Its open notes and findings, each listed with a link to its inline
+    /// comment (`review_supersede::carried_notes`).
+    pub notes: &'a [common::review_supersede::CarriedNote],
 }
 
 /// The full review a carried verdict rests on: the commit it was written
@@ -4985,6 +4995,9 @@ pub(crate) struct CarryOrigin {
     /// `APPROVE`, or what it asked for instead (`REQUEST_CHANGES`).
     pub verdict: String,
     pub with_notes: bool,
+    /// The full review as it was posted, without the rating footer (empty
+    /// on a record older than that): what brings it back if it was cut.
+    pub posted: String,
 }
 
 impl CarryOrigin {
@@ -5025,33 +5038,40 @@ pub(crate) fn carry_origin(
     if text.is_empty() {
         return None;
     }
-    let (sha, full) = match carried_from(&text) {
-        Some(origin) if !text.contains(CARRIED_REVIEW_MARK) => {
-            let full = finished(&origin)?;
+    // The review behind a carry is a full review of the commit the carry
+    // names, with the carry's verdict.
+    let behind = |origin: &str| {
+        finished(origin).filter(|full| {
             let full_text = content(full);
-            // The review behind a carry is a review, with its verdict.
-            if full_text.is_empty()
-                || full.verdict != r.verdict
-                || (carried_from(&full_text).is_some() && !full_text.contains(CARRIED_REVIEW_MARK))
-            {
-                return None;
-            }
-            (origin, full_text)
-        }
-        _ => (r.head_sha.clone(), text),
+            !full_text.is_empty() && full.verdict == r.verdict && carried_from(&full_text).is_none()
+        })
     };
+    let (sha, full) = match carried_from(&text) {
+        None => (r.head_sha.clone(), r),
+        Some(origin) => match behind(&origin) {
+            Some(full) => (origin, full),
+            // An older carry with the review copied in stands on its own
+            // when the review it copied isn't kept.
+            None if text.contains(CARRIED_REVIEW_MARK) => (r.head_sha.clone(), r),
+            None => return None,
+        },
+    };
+    let full_text = content(full);
     Some(CarryOrigin {
         sha,
         verdict: r.verdict.clone(),
-        with_notes: full.contains("Approved with notes"),
+        with_notes: full_text.contains("Approved with notes"),
+        posted: full.posted_body.trim().to_string(),
     })
 }
 
 /// The body of a verdict carried to `head` without a review: one short
 /// review naming the verdict, why the earlier review still holds for
-/// `head`, and that review's commit. Its mark names the commit of the full
-/// review it rests on (`review_supersede::CARRIES_MARK`), so that review
-/// stays in sight while earlier carries are rewritten and hidden.
+/// `head`, the full review it rests on (linked) and that review's open
+/// notes and findings, one line each with a link to its inline comment, so
+/// a reader never has to look for them. Its mark names the commit of the
+/// full review (`review_supersede::CARRIES_MARK`), so that review stays in
+/// sight while earlier carries are rewritten and hidden.
 pub(crate) fn carried_approval_body(c: &CarriedApproval<'_>, head: &str) -> String {
     use common::review_supersede::CARRIES_MARK;
     let short = |s: &str| s[..s.len().min(7)].to_string();
@@ -5072,19 +5092,106 @@ pub(crate) fn carried_approval_body(c: &CarriedApproval<'_>, head: &str) -> Stri
     } else {
         format!("the new commits change only docs, comments or whitespace since `{approved}`")
     };
-    let holds = if c.origin.approves() {
-        format!(
-            "CoderHelm's review of `{origin}` holds for this commit, so it was not reviewed again."
-        )
+    let review = if c.full_review_url.is_empty() {
+        format!("CoderHelm's full review of `{origin}`")
     } else {
         format!(
-            "CoderHelm's review of `{origin}` still holds for this commit: what it asks for is \
-             still to do."
+            "CoderHelm's [full review of `{origin}`]({})",
+            c.full_review_url
         )
     };
-    format!(
+    let holds = if c.origin.approves() {
+        format!("{review} holds for this commit, so it was not reviewed again.")
+    } else {
+        format!("{review} still holds for this commit: what it asks for is still to do.")
+    };
+    let mut out = format!(
         "{CARRIES_MARK}{} -->\n{verdict} on `{head}`: {why}. {holds}",
         c.origin.sha
+    );
+    if !c.notes.is_empty() {
+        let what = if c.origin.approves() {
+            "Its open notes and findings"
+        } else {
+            "What it asks for"
+        };
+        out.push_str(&format!("\n\n{what} ({}):", c.notes.len()));
+        for n in c.notes {
+            let at = match n.line {
+                Some(l) => format!("`{}:{l}`", n.path),
+                None => format!("`{}`", n.path),
+            };
+            let at = if n.url.is_empty() {
+                at
+            } else {
+                format!("[{at}]({})", n.url)
+            };
+            out.push_str(&format!("\n- {at} {}", n.finding));
+        }
+    }
+    out
+}
+
+/// The full review a carry to a new head rests on, as GitHub shows it now:
+/// its link and its open notes. A review an earlier pass took out of sight
+/// is brought back first ([`common::review_supersede::repair`]): its body
+/// restored from the stored record, it and its comments shown again.
+/// Best effort: a read GitHub refuses leaves the carry without the link and
+/// the list, never without its verdict.
+async fn carried_review_view(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &ReviewMessage,
+    origin: &CarryOrigin,
+) -> (String, Vec<common::review_supersede::CarriedNote>) {
+    use common::review_supersede as rs;
+    let (owner, repo, number) = (&msg.repo_owner, &msg.repo_name, msg.pr_number);
+    let reviews = match super::conversation::pr_reviews(github, owner, repo, number).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(pr = number, error = %e, "Could not read the reviews for the carried verdict's link");
+            return (String::new(), Vec::new());
+        }
+    };
+    let Some(full) = rs::full_review_of(&reviews, &origin.sha) else {
+        return (String::new(), Vec::new());
+    };
+    let threads = match github.list_review_threads_detail(owner, repo, number).await {
+        Ok(v) => super::conversation::threads_of(&v),
+        Err(e) => {
+            tracing::info!(pr = number, error = %e, "Could not read the review threads for the carried verdict's notes");
+            Vec::new()
+        }
+    };
+    let fix = rs::repair(full, &threads);
+    let restored = match (fix.restore, origin.posted.is_empty()) {
+        (Some(id), false) => Some((
+            id,
+            format!(
+                "{}{}",
+                origin.posted,
+                rating_footer(
+                    common::public_urls::app_url(&state.config.stage),
+                    owner,
+                    repo,
+                    number
+                )
+            ),
+        )),
+        _ => None,
+    };
+    super::conversation::bring_back_review(
+        github,
+        owner,
+        repo,
+        number,
+        restored.as_ref().map(|(id, b)| (*id, b.as_str())),
+        &fix.unhide,
+    )
+    .await;
+    (
+        rs::review_url(owner, repo, number, full.id),
+        rs::carried_notes(&threads, full.id),
     )
 }
 
@@ -5126,7 +5233,13 @@ async fn carry_approval(
     } else {
         "COMMENT"
     };
-    let carried = carried_approval_body(carry, head);
+    let (url, notes) = carried_review_view(state, github, msg, carry.origin).await;
+    let carry = CarriedApproval {
+        full_review_url: &url,
+        notes: &notes,
+        ..*carry
+    };
+    let carried = carried_approval_body(&carry, head);
     let body = format!(
         "{carried}{}",
         rating_footer(
@@ -7450,12 +7563,15 @@ mod verdict_tests {
             sha: "abc1234def".into(),
             verdict: verdict.into(),
             with_notes,
+            posted: String::new(),
         };
         let carry = |approved, only_base_merged, origin| super::CarriedApproval {
             approved,
             only_base_merged,
             base_branch: "main",
             origin,
+            full_review_url: "",
+            notes: &[],
         };
         let notes = origin("APPROVE", true);
         let merged = super::carried_approval_body(&carry("fed9876aaa", true, &notes), "0a1b2c3");
@@ -7463,9 +7579,32 @@ mod verdict_tests {
             merged,
             "<!-- coderhelm:carries abc1234def -->\n✅ **Approved with notes** on `0a1b2c3`: \
              the PR's own change is unchanged since `fed9876`; the new commits only bring in \
-             `main`. CoderHelm's review of `abc1234` holds for this commit, so it was not \
-             reviewed again."
+             `main`. CoderHelm's full review of `abc1234` holds for this commit, so it was \
+             not reviewed again."
         );
+        // With the review read from GitHub: a direct link to it, and each
+        // open note on its own line, linked to its inline comment.
+        let listed = [common::review_supersede::CarriedNote {
+            path: "src/a.ts".into(),
+            line: Some(41),
+            finding: "The error text is not translated.".into(),
+            url: "https://github.com/acme/web/pull/7#discussion_r5".into(),
+        }];
+        let linked = super::carried_approval_body(
+            &super::CarriedApproval {
+                full_review_url: "https://github.com/acme/web/pull/7#pullrequestreview-11",
+                notes: &listed,
+                ..carry("fed9876aaa", true, &notes)
+            },
+            "0a1b2c3",
+        );
+        assert!(linked.contains(
+            "CoderHelm's [full review of `abc1234`](https://github.com/acme/web/pull/7#pullrequestreview-11) holds"
+        ), "{linked}");
+        assert!(linked.ends_with(
+            "\n\nIts open notes and findings (1):\n- [`src/a.ts:41`](https://github.com/acme/web/pull/7#discussion_r5) The error text is not translated."
+        ), "{linked}");
+        assert!(!linked.contains("below"), "{linked}");
         assert_eq!(
             common::review_supersede::carried_from(&merged).as_deref(),
             Some("abc1234def")

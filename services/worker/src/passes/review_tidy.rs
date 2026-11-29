@@ -206,7 +206,8 @@ mod tests {
     #[test]
     fn the_thread_query_reads_outdated_lines() {
         let src = include_str!("../clients/github.rs");
-        assert!(src.contains("nodes{ id isResolved isOutdated line path comments(first:50)"));
+        assert!(src
+            .contains("nodes{ id isResolved isOutdated line originalLine path comments(first:50)"));
         let t = super::super::conversation::threads_of(&[json!({
             "id": "T1", "isResolved": false, "isOutdated": true, "line": null, "path": "a.ts",
             "comments": {"nodes": [{"id": "C1", "isMinimized": false, "body": "x", "author": {"login": "coderhelm"}, "pullRequestReview": {"databaseId": 1}}]}

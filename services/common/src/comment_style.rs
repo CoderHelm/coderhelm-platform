@@ -499,13 +499,21 @@ const NOD: &[&str] = &["understood", "sure", "will do", "on it", "noted"];
 
 /// Whether `url` points at the thread a comment on `place` sits on: the
 /// pull request or issue itself (any anchor on it), or the Jira ticket. A
-/// pull request's files or a commit on it are code, not the thread.
+/// pull request's files or a commit on it are code, not the thread, and an
+/// anchor on one review or one inline comment of it is that review or
+/// comment (a carried verdict links to the review it rests on and to each
+/// note it lists).
 pub fn links_here(url: &str, place: &Place) -> bool {
     let u = url
         .trim()
         .trim_end_matches(['.', ',', ';', ':', '!', '?'])
         .to_ascii_lowercase();
     match place {
+        Place::Github { .. }
+            if u.contains("#pullrequestreview-") || u.contains("#discussion_r") =>
+        {
+            false
+        }
         Place::Github { repo, number } => {
             let rest = u
                 .strip_prefix("https://")
@@ -1089,6 +1097,15 @@ mod tests {
         ));
         assert!(!links_here(
             "https://github.com/acme/web/commit/15401ad",
+            &here
+        ));
+        // One review, or one inline comment, is not the thread.
+        assert!(!links_here(
+            "https://github.com/acme/web/pull/1547#pullrequestreview-11",
+            &here
+        ));
+        assert!(!links_here(
+            "https://github.com/acme/web/pull/1547#discussion_r21",
             &here
         ));
         let jira = Place::jira("ABC-12");
