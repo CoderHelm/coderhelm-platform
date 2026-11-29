@@ -188,6 +188,38 @@ class Wiring(unittest.TestCase):
         self.assertFalse(checkout["with"]["persist-credentials"])
 
 
+class BetaAfterDeploy(unittest.TestCase):
+    """A deploy that shipped something starts one beta; a skipped run starts none."""
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        cls.jobs = yaml.safe_load((HERE.parent / "workflows" / "deploy.yml").read_text())["jobs"]
+
+    def test_only_after_a_deploy_that_ran(self):
+        beta = self.jobs["beta"]
+        self.assertIn("deploy", beta["needs"])
+        self.assertIn("needs.gate.outputs.changed == 'true'", beta["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", beta["if"])
+
+    def test_stable_by_hand_or_a_beta_never_both(self):
+        self.assertIn("&& inputs.stable_release", self.jobs["release"]["if"])
+        self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.stable_release)", self.jobs["beta"]["if"])
+
+    def test_a_burst_of_merges_starts_at_most_one_beta_per_gap(self):
+        # Each deploy that ran starts one run; the gap in auto_release.py
+        # (too_soon) cuts at most one of them.
+        import auto_release as ar
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        published = []
+        for minutes in (0, 25, 50, 75):
+            t = now + timedelta(minutes=minutes)
+            if not ar.too_soon(published, t, 4):
+                published.append(t)
+        self.assertEqual(published, [now])
+
+
 def yaml_name(path):
     import yaml
     return yaml.safe_load(path.read_text())["name"]
