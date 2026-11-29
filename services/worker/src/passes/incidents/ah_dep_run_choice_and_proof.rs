@@ -2,7 +2,7 @@
 //! passed and its pull request open, and four things were wrong with it:
 //!
 //! - two packages were forced onto a new major version through an override
-//!   (a 7.x copy pointed at `^8`, a 2.x copy at `^4`) although a patched
+//!   (each an older copy pointed at the next major) although a patched
 //!   release existed on the installed line. The unit listed one bump per
 //!   package, to the highest target of all of the package's copies, so a
 //!   copy on the 7 line read "to 8.y, a major version" because another copy

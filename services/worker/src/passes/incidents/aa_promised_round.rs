@@ -41,10 +41,10 @@ const HEAD: &str = "a1b2c3d";
 
 fn body() -> String {
     format!(
-        "{}\n\n## Summary\nRe-index bookings written behind the sync cursor.",
+        "{}\n\n## Summary\nExport invoices that were paid after the nightly cutoff.",
         own_review::section(&[
-            "The backfill skips bookings with no slot (`harbor/backfill.py:88`)".to_string(),
-            "The cursor reads the vendor's own timestamp (`harbor/cursor.py:41`)".to_string(),
+            "The export drops invoices with no order (`jobs/invoice_export.py:120`)".to_string(),
+            "The cutoff compares local time with UTC (`jobs/cutoff.py:30`)".to_string(),
         ])
     )
 }
@@ -53,7 +53,7 @@ fn facts(own_fixing: bool) -> Facts {
     Facts {
         draft: true,
         body: body(),
-        title: "fix(sync): re-index bookings written behind the cursor".into(),
+        title: "fix(export): include invoices paid after the cutoff".into(),
         ci: Ci {
             green: true,
             why: String::new(),

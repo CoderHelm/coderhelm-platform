@@ -1,6 +1,6 @@
-//! dh. A ticket listed two acceptance criteria: one filter chip per wing
-//! on a slots page, and the page view tracked there. The pull request
-//! changed the chip code, added an end-to-end spec for the chip, and its
+//! dh. A ticket listed two acceptance criteria: one row per title on the
+//! wishlist page, and the page view tracked there. The pull request
+//! changed the list code, added an end-to-end spec for the rows, and its
 //! two-way proof passed. Its description listed the files and the checks,
 //! and nothing tied either to the criteria: the tracking criterion had
 //! changed code and no test at all, and no line of the description, the
@@ -25,35 +25,35 @@ use common::trace::{self, Inputs, State};
 
 const HEAD: &str = "c0ffee1234567890c0ffee1234567890c0ffee12";
 
-const TICKET: &str = "On /club/slots the wing filter shows two Guest-Wing chips.\n\nAcceptance Criteria\n- Only one guest-wing filter chip shows on /club/slots\n- Page views of the slots page are tracked";
+const TICKET: &str = "On /account/wishlist a title saved twice shows two rows.\n\nAcceptance Criteria\n- Only one row per title shows on /account/wishlist\n- Page views are tracked";
 
-const DESIGN: &str = "## Criteria map\n- Only one guest-wing filter chip shows | page: /club/slots | e2e: e2e/slots.spec.ts › shows one guest-wing filter chip | asserts: one Guest-Wing chip | code: filterMaps.ts, dedupeWingsBySlug\n- Page views of the slots page are tracked | page: /club/slots | e2e: none: an analytics call | asserts: a page view event\n";
+const DESIGN: &str = "## Criteria map\n- Only one row per title shows | page: /account/wishlist | e2e: e2e/wishlist.spec.ts › shows one row per title | asserts: one row for the saved title | code: saved-titles.ts, dedupeByTitleId\n- Page views are tracked | page: /account/wishlist | e2e: none: an analytics call | asserts: a page view event\n";
 
 fn diff() -> Vec<(String, String, String)> {
     vec![
         (
-            "apps/web/src/utils/filterMaps.ts".into(),
+            "apps/storefront/src/lib/saved-titles.ts".into(),
             "modified".into(),
-            "@@ -1 +1,4 @@\n+export function dedupeWingsBySlug(rows: Row[]) {\n+  return uniqBy(rows, (r) => r.slug);\n+}\n".into(),
+            "@@ -1 +1,4 @@\n+export function dedupeByTitleId(rows: Row[]) {\n+  return uniqBy(rows, (r) => r.titleId);\n+}\n".into(),
         ),
         (
-            "apps/web/src/lib/analytics.ts".into(),
+            "apps/storefront/src/lib/analytics.ts".into(),
             "modified".into(),
             "@@ -1 +1,2 @@\n+export function trackPageView(page: string) {}\n".into(),
         ),
         (
-            "e2e/slots.spec.ts".into(),
+            "e2e/wishlist.spec.ts".into(),
             "added".into(),
-            "@@ -0,0 +1,3 @@\n+test('shows one guest-wing filter chip', async ({ page }) => {\n+  await page.goto('/club/slots');\n+});\n".into(),
+            "@@ -0,0 +1,3 @@\n+test('shows one row per title', async ({ page }) => {\n+  await page.goto('/account/wishlist');\n+});\n".into(),
         ),
     ]
 }
 
-fn proven_chip() -> Proof {
+fn proven_rows() -> Proof {
     Proof {
-        criterion: "Only one guest-wing filter chip shows on /club/slots".into(),
-        page: "/club/slots".into(),
-        test: "e2e/slots.spec.ts › shows one guest-wing filter chip".into(),
+        criterion: "Only one row per title shows on /account/wishlist".into(),
+        page: "/account/wishlist".into(),
+        test: "e2e/wishlist.spec.ts › shows one row per title".into(),
         record: Record {
             head: HEAD.into(),
             base: Leg {
@@ -65,7 +65,7 @@ fn proven_chip() -> Proof {
             change: Leg {
                 ran: true,
                 passed: 1,
-                target: "https://pr-41.example.test".into(),
+                target: "https://pr-50.example.test".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -77,7 +77,7 @@ fn proven_chip() -> Proof {
 fn the_trace() -> trace::Trace {
     let acceptance = crate::passes::stop_judge::acceptance(TICKET);
     let map = ep::parse_map(DESIGN);
-    let criteria = ep::criteria_or_map("Duplicate chip", TICKET, &acceptance, &map);
+    let criteria = ep::criteria_or_map("Duplicate wishlist row", TICKET, &acceptance, &map);
     assert_eq!(criteria.len(), 2, "{criteria:?}");
     trace::build(&Inputs {
         head: HEAD,
@@ -85,7 +85,7 @@ fn the_trace() -> trace::Trace {
         from_plan: false,
         map: &map,
         files: &diff(),
-        proofs: &[proven_chip()],
+        proofs: &[proven_rows()],
         test_runs: &[],
     })
 }
@@ -93,12 +93,12 @@ fn the_trace() -> trace::Trace {
 #[test]
 fn each_criterion_is_traced_and_the_unproven_one_is_open() {
     let t = the_trace();
-    let chip = &t.rows[0];
-    assert_eq!(chip.code[0].path, "apps/web/src/utils/filterMaps.ts");
-    assert_eq!(chip.code[0].symbols, vec!["dedupeWingsBySlug"]);
-    assert_eq!(chip.proof.state, State::Proven);
+    let rows = &t.rows[0];
+    assert_eq!(rows.code[0].path, "apps/storefront/src/lib/saved-titles.ts");
+    assert_eq!(rows.code[0].symbols, vec!["dedupeByTitleId"]);
+    assert_eq!(rows.proof.state, State::Proven);
     let views = &t.rows[1];
-    assert_eq!(views.code[0].path, "apps/web/src/lib/analytics.ts");
+    assert_eq!(views.code[0].path, "apps/storefront/src/lib/analytics.ts");
     assert!(views.tests.is_empty());
     assert_eq!(views.proof.state, State::Missing);
 
@@ -116,7 +116,7 @@ fn each_criterion_is_traced_and_the_unproven_one_is_open() {
         files_complete: true,
         ..Default::default()
     };
-    description_facts::with_two_way(&mut f, &[proven_chip()]);
+    description_facts::with_two_way(&mut f, &[proven_rows()]);
     description_facts::with_trace(&mut f, t.clone());
     // The open item names the criterion and what is missing, once.
     let open: Vec<_> = f
@@ -128,7 +128,7 @@ fn each_criterion_is_traced_and_the_unproven_one_is_open() {
     assert!(open[0].why.contains("no test"));
 
     // The table is in the description, in its checks, from the facts.
-    let shaped = description_facts::shape("", "fix: one Guest-Wing chip", f, None);
+    let shaped = description_facts::shape("", "fix: one row per title", f, None);
     let body = &shaped.body;
     assert!(
         body.contains("| Criterion | Code | Tests | Proof |"),
@@ -142,7 +142,7 @@ fn each_criterion_is_traced_and_the_unproven_one_is_open() {
     assert!(body.find("Acceptance criteria, traced").unwrap() > fold);
     // Built again from the same facts, the same table: nothing piles up.
     let again =
-        description_facts::shape(body, "fix: one Guest-Wing chip", shaped.facts.clone(), None);
+        description_facts::shape(body, "fix: one row per title", shaped.facts.clone(), None);
     assert_eq!(again.body.matches("Acceptance criteria, traced").count(), 1);
 }
 
@@ -168,7 +168,7 @@ fn an_open_criterion_drives_a_fix_round_like_any_open_gap() {
     assert!(items[0].contains("Page views") && items[0].contains("no test"));
 
     // A criterion whose two-way proof sends its own item is sent once.
-    let mut both_green = proven_chip();
+    let mut both_green = proven_rows();
     both_green.record.base = Leg {
         ran: true,
         passed: 1,
@@ -176,7 +176,7 @@ fn an_open_criterion_drives_a_fix_round_like_any_open_gap() {
     };
     let acceptance = crate::passes::stop_judge::acceptance(TICKET);
     let map = ep::parse_map(DESIGN);
-    let criteria = ep::criteria_or_map("Duplicate chip", TICKET, &acceptance, &map);
+    let criteria = ep::criteria_or_map("Duplicate wishlist row", TICKET, &acceptance, &map);
     let not_the_ticket = trace::build(&Inputs {
         head: HEAD,
         criteria: &criteria,
@@ -190,7 +190,7 @@ fn an_open_criterion_drives_a_fix_round_like_any_open_gap() {
     assert_eq!(proof_items.len(), 1);
     let trace_items = trace::coder_items(&not_the_ticket);
     assert!(
-        !trace_items.iter().any(|i| i.contains("guest-wing")),
+        !trace_items.iter().any(|i| i.contains("row per title")),
         "{trace_items:?}"
     );
     let merged =

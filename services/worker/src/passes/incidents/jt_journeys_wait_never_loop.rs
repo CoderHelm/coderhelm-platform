@@ -32,32 +32,32 @@ const NOW: i64 = 1_800_000_000 / 86_400 * 86_400 + 15 * 3_600;
 
 fn repo_of() -> BTreeMap<String, String> {
     [
-        ("harbor-api", "harbor/harbor-api"),
-        ("harbor-etl", "harbor/harbor-etl"),
-        ("harbor-web", "harbor/harbor-web"),
+        ("orders-api", "acme/orders-api"),
+        ("catalog-sync", "acme/catalog-sync"),
+        ("storefront", "acme/storefront"),
     ]
     .into_iter()
     .map(|(f, r)| (f.to_string(), r.to_string()))
     .collect()
 }
 
-/// A todo of `web` entries through the site and the API, and `etl` entries
-/// whose journeys also read the data jobs.
-fn todo(web: usize, etl: usize) -> Value {
+/// A todo of `web` entries through the site and the API, and `sync` entries
+/// whose journeys also read the catalog jobs.
+fn todo(web: usize, sync: usize) -> Value {
     let mut entries = Vec::new();
     for i in 0..web {
         entries.push(json!({"id": format!("S{i}"), "key": format!("screen:web:/w{i}"), "hash": "h", "why": "new",
-            "files": [format!("harbor-web/app/w{i}/page.tsx"), "harbor-api/src/app.controller.ts"]}));
+            "files": [format!("storefront/app/w{i}/page.tsx"), "orders-api/src/orders.controller.ts"]}));
     }
-    for i in 0..etl {
+    for i in 0..sync {
         entries.push(json!({"id": format!("E{i}"), "key": format!("screen:web:/e{i}"), "hash": "h", "why": "new",
-            "files": [format!("harbor-web/app/e{i}/page.tsx"), "harbor-etl/jobs/export.py"]}));
+            "files": [format!("storefront/app/e{i}/page.tsx"), "catalog-sync/jobs/sync_titles.py"]}));
     }
-    json!({"entries": entries, "table": {}, "heads": {"harbor/harbor-api": "a1", "harbor/harbor-etl": "b1", "harbor/harbor-web": "c1"}})
+    json!({"entries": entries, "table": {}, "heads": {"acme/orders-api": "a1", "acme/catalog-sync": "b1", "acme/storefront": "c1"}})
 }
 
 fn forbidden() -> Box<dyn std::error::Error + Send + Sync> {
-    "HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/harbor/harbor-etl/tarball/b1)".into()
+    "HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/catalog-sync/tarball/b1)".into()
 }
 
 /// The journeys step's scheduling, replayed on a fake queue and clock with
@@ -182,7 +182,7 @@ async fn a_403_on_one_repository_traces_every_other_journey_and_retries_it_later
     let fail = read.unwrap_err();
     assert!(matches!(fail, tr::RepoFail::Failed { .. }));
     let mut unread = json!({});
-    tr::note_unread(&mut unread, "harbor/harbor-etl", &fail, NOW);
+    tr::note_unread(&mut unread, "acme/catalog-sync", &fail, NOW);
     // Only the journeys through it wait; the other ten are traced.
     let t = todo(10, 4);
     let (ready, waiting) = tr::split_ready(&t, &repo_of(), &unread, NOW);
@@ -190,15 +190,15 @@ async fn a_403_on_one_repository_traces_every_other_journey_and_retries_it_later
     assert_eq!(waiting.len(), 4);
     assert!(waiting
         .iter()
-        .all(|(e, r)| r == "harbor/harbor-etl" && e["id"].as_str().unwrap().starts_with('E')));
+        .all(|(e, r)| r == "acme/catalog-sync" && e["id"].as_str().unwrap().starts_with('E')));
     // The status names it in one plain line.
-    let line = common::app_map::unread_line(&["harbor/harbor-etl".to_string()]);
+    let line = common::app_map::unread_line(&["acme/catalog-sync".to_string()]);
     let mut end = Ending::default();
     end.said(line.clone());
-    assert!(line.starts_with("harbor-etl couldn't be read"), "{line}");
+    assert!(line.starts_with("catalog-sync couldn't be read"), "{line}");
     end.never_says("the journeys couldn't be traced; the candidates are used");
     // The ten traced, the four wait: one resume at the retry time.
-    let until = unread["harbor/harbor-etl"]["until"].as_i64().unwrap();
+    let until = unread["acme/catalog-sync"]["until"].as_i64().unwrap();
     assert_eq!(until, NOW + tr::REPO_RETRY_SECS);
     let p = tr::PassEnd {
         progressed: true,
@@ -210,8 +210,8 @@ async fn a_403_on_one_repository_traces_every_other_journey_and_retries_it_later
     assert_eq!(tr::next_resume(&p, NOW), Some(until));
     // Before it, the repository isn't asked again; after it, it is, and once
     // it reads the four are traced and the status clears.
-    assert!(!tr::readable_now(&unread, "harbor/harbor-etl", until - 1));
-    assert!(tr::readable_now(&unread, "harbor/harbor-etl", until));
+    assert!(!tr::readable_now(&unread, "acme/catalog-sync", until - 1));
+    assert!(tr::readable_now(&unread, "acme/catalog-sync", until));
     let ok = tr::read_repo(
         || async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(vec![1u8]) },
         |_| async {},
@@ -219,7 +219,7 @@ async fn a_403_on_one_repository_traces_every_other_journey_and_retries_it_later
     )
     .await;
     assert!(ok.is_ok());
-    unread.as_object_mut().unwrap().remove("harbor/harbor-etl");
+    unread.as_object_mut().unwrap().remove("acme/catalog-sync");
     let (ready, waiting) = tr::split_ready(&todo(0, 4), &repo_of(), &unread, until);
     assert_eq!((ready.len(), waiting.len()), (4, 0));
     assert_eq!(common::app_map::unread_line(&[]), "");

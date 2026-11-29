@@ -57,7 +57,7 @@ fn a_followup_is_known_however_it_arrives() {
     // for a run started from its run record.
     let body = ft::description(
         &Draft {
-            summary: "Validate alt on banner images".into(),
+            summary: "Validate the currency on promo prices".into(),
             description: "Add the check.".into(),
         },
         "ABC-10",
@@ -66,7 +66,10 @@ fn a_followup_is_known_however_it_arrives() {
     );
     assert_eq!(ft::source_of_body(&body), Some("ABC-10".into()));
     assert_eq!(ft::source_of_labels(&["coderhelm"]), None);
-    assert_eq!(ft::source_of_body("Add alt text to the banner."), None);
+    assert_eq!(
+        ft::source_of_body("Add a currency code to the promo."),
+        None
+    );
 }
 
 #[test]
@@ -150,42 +153,42 @@ fn family() -> Vec<common::followup_dedupe::Candidate> {
     vec![
         c(
             12,
-            "Stop using file names as alt text in the image fragment",
+            "Stop using raw cents as the price label in the price fragment",
             "completed",
         ),
         c(
             22,
-            "Stop using file names as alt text in the image fragment query",
+            "Stop using raw cents as the price label in the price fragment query",
             "completed",
         ),
         c(
             14,
-            "Replace generic placeholder alt text with real or empty alt",
+            "Replace hard-coded dollar signs with locale or plain price",
             "running",
         ),
         c(
             19,
-            "Replace generic placeholder alt text with real or empty alt text",
+            "Replace hard-coded dollar signs with locale or plain price text",
             "running",
         ),
         c(
             16,
-            "Fix alt on the unused banner and card components",
+            "Fix prices on the unused promo and bundle components",
             "completed",
         ),
         c(
             18,
-            "Remove the unused banner and card components",
+            "Remove the unused promo and bundle components",
             "awaiting_ci",
         ),
         c(
             21,
-            "Apply the missing-alt warning to every image field",
+            "Apply the missing-currency warning to every price field",
             "completed",
         ),
         c(
             20,
-            "Editor: warn when an image's alt is missing",
+            "Checkout: warn when a price's currency is missing",
             "awaiting_ci",
         ),
     ]
@@ -224,7 +227,7 @@ async fn a_duplicate_closes_only_when_the_check_and_the_matcher_lean_the_same_wa
     let c = &plan.close[1];
     assert_eq!(
         fd::close_comment(&c.keep, &c.topic),
-        "Duplicate of ABC-12 (Stop using file names as alt text in the image fragment). \
+        "Duplicate of ABC-12 (Stop using raw cents as the price label in the price fragment). \
          Closing; the work continues there. Closed by CoderHelm."
     );
     // Without the check's answer nothing closes.

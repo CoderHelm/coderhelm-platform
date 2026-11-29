@@ -1,5 +1,5 @@
-//! ds. A made-up library's Insights line of deploys CoderHelm started went
-//! flat and stayed flat for weeks. Its install reached
+//! ds. A team's Insights line of deploys CoderHelm started went flat and
+//! stayed flat for weeks. Its install reached
 //! GitHub through CoderHelm's token broker, so its gateway had no GitHub App
 //! key of its own: asking GitHub for the app's slug failed, and every
 //! completed workflow run was dropped before it reached the worker, without
@@ -23,14 +23,14 @@ use serde_json::json;
 const BOT: &str = "coderhelm[bot]";
 
 fn at(d: u32, h: u32, m: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2030, 3, d, h, m, 0).unwrap()
+    Utc.with_ymd_and_hms(2030, 4, d, h, m, 0).unwrap()
 }
 
 /// A preview deploy of the bot's push, as the webhook brings it.
 fn preview_run() -> serde_json::Value {
     json!({
         "id": 12345678901u64,
-        "name": "Deploy Preview",
+        "name": "preview",
         "event": "pull_request",
         "status": "completed",
         "conclusion": "success",
@@ -39,21 +39,20 @@ fn preview_run() -> serde_json::Value {
     })
 }
 
-/// Thirty to seventy deploys a day across the library's repositories, every
-/// day for the three weeks to the last record (the 6th at 21:26 in this
-/// made-up month).
+/// A deploy every half hour across the team's repositories, every day for
+/// the three weeks to the last record (the 10th at noon).
 fn records() -> Vec<(DateTime<Utc>, String)> {
-    let last = at(6, 21, 26);
+    let last = at(10, 12, 0);
     let mut out = Vec::new();
     let mut t = last - Duration::days(21);
     let mut i = 0usize;
     while t <= last {
-        let repo = ["library/web", "library/api", "library/wings"][i % 3];
+        let repo = ["acme/storefront", "acme/orders-api", "acme/catalog-sync"][i % 3];
         out.push((t, repo.to_string()));
-        t += Duration::minutes(29);
+        t += Duration::minutes(30);
         i += 1;
     }
-    out.push((last, "library/web".to_string()));
+    out.push((last, "acme/storefront".to_string()));
     out.sort();
     out
 }
@@ -67,7 +66,7 @@ fn a_gateway_without_the_apps_key_still_sends_coderhelms_runs() {
     assert!(ds::may_be_ours(&run, BOT), "the worker reads it as its own");
     // A person's run still never goes.
     let mut person = run.clone();
-    person["triggering_actor"] = json!({"login": "harbormaster", "type": "User"});
+    person["triggering_actor"] = json!({"login": "dana", "type": "User"});
     person["actor"] = person["triggering_actor"].clone();
     assert!(!ds::worth_reading(&person, None));
 }
@@ -91,40 +90,47 @@ fn the_gateway_asks_no_app_key_before_queuing_a_run() {
 }
 
 #[test]
-fn seventeen_quiet_days_read_as_stalled_and_the_hole_is_read_back() {
+fn two_quiet_weeks_read_as_stalled_and_the_hole_is_read_back() {
     let records = records();
     let times: Vec<DateTime<Utc>> = records.iter().map(|(t, _)| *t).collect();
-    let now = at(23, 18, 0);
+    let now = at(24, 12, 0);
     // The bots kept working: dozens of runs since the last record.
-    match health::read(&times, 220, now) {
-        health::Reading::Stalled { since, .. } => assert_eq!(since, at(6, 21, 26)),
+    match health::read(&times, 200, now) {
+        health::Reading::Stalled { since, .. } => assert_eq!(since, at(10, 12, 0)),
         r => panic!("not stalled: {r:?}"),
     }
     let l = health::loop_of(
         "stalled",
-        "2030-03-06T21:26:00Z",
-        "2030-03-23T18:00:00Z",
-        220,
+        "2030-04-10T12:00:00Z",
+        "2030-04-24T12:00:00Z",
+        200,
         None,
     );
     assert_eq!(l.state, State::Quiet, "the Learning health page is red");
     // The hole, from where recording stopped, read once.
     let gap = health::first_gap(&times, now, None).expect("a hole");
-    assert_eq!(gap, at(6, 21, 26));
+    assert_eq!(gap, at(10, 12, 0));
     assert_eq!(health::first_gap(&times, now, Some(gap)), None);
     // Each repository from its own newest record before the hole.
-    let repos: Vec<String> = ["library/web", "Library/API", "library/wings", "library/new"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let repos: Vec<String> = [
+        "acme/storefront",
+        "Acme/Orders-API",
+        "acme/catalog-sync",
+        "acme/new",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let starts = health::repo_starts(&records, &repos, gap, now - Duration::days(182));
-    assert_eq!(starts["library/web"], at(6, 21, 26));
-    assert!(starts["library/api"] <= gap && starts["library/api"] > gap - Duration::hours(2));
-    assert_eq!(starts["library/new"], gap);
+    assert_eq!(starts["acme/storefront"], at(10, 12, 0));
+    assert!(
+        starts["acme/orders-api"] <= gap && starts["acme/orders-api"] > gap - Duration::hours(2)
+    );
+    assert_eq!(starts["acme/new"], gap);
     // Recording came back after the fix: the hole is still found.
     let mut back = times.clone();
-    back.push(at(24, 9, 0));
-    assert_eq!(health::first_gap(&back, at(24, 10, 0), None), Some(gap));
+    back.push(at(25, 9, 0));
+    assert_eq!(health::first_gap(&back, at(25, 10, 0), None), Some(gap));
 }
 
 #[test]

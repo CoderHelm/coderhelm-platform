@@ -178,16 +178,14 @@ fn never_a_red_head() {
 
 #[test]
 fn a_freeze_holds_the_release_until_it_ends() {
-    let now = chrono::Utc
-        .with_ymd_and_hms(2026, 11, 24, 16, 0, 0)
-        .unwrap();
+    let now = chrono::Utc.with_ymd_and_hms(2030, 6, 10, 16, 0, 0).unwrap();
     assert_eq!(
-        review_actions::freeze_wait(Some("2026-11-24T16:20:00Z"), now),
+        review_actions::freeze_wait(Some("2030-06-10T16:20:00Z"), now),
         1_205
     );
     assert_eq!(review_actions::freeze_wait(None, now), 900);
     assert_eq!(
-        review_actions::freeze_wait(Some("2026-11-25T16:00:00Z"), now),
+        review_actions::freeze_wait(Some("2030-06-11T16:00:00Z"), now),
         3_600
     );
 }
@@ -220,7 +218,7 @@ fn the_deploy_is_said_once_with_its_tag_and_time() {
     s.run_id = 1001;
     s.status = Status::Done;
     let at = chrono::Utc
-        .with_ymd_and_hms(2026, 11, 24, 16, 45, 0)
+        .with_ymd_and_hms(2030, 6, 10, 16, 45, 0)
         .unwrap();
     let line = release_run::deploy_outcome_line(&s, Status::Running, "o", "r", at).unwrap();
     assert_eq!(

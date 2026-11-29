@@ -1,7 +1,7 @@
 //! ca. A ticket's pull request was closed by a person who expected a
 //! linked ticket's pull request to cover it. The pull request that was
 //! kept never read the linked ticket: when it was called ready, the
-//! drawer's Book button still pointed to the old address.
+//! footer's Returns link still pointed to the old address.
 //!
 //! Guarantee: the Jira app sends the ticket's issue links and the tickets
 //! its text names, with their summaries and descriptions; the gateway
@@ -19,35 +19,35 @@ use common::related_tickets::{
 };
 use serde_json::json;
 
-const DRAWER: &str = "src/components/nav/booking-drawer.tsx";
+const FOOTER: &str = "apps/storefront/src/components/site-footer.tsx";
 
-/// The closed pull request's change: the drawer button to the new page.
-const CLOSED_PATCH: &str = "@@ -18,7 +18,7 @@ export function BookingDrawer() {
+/// The closed pull request's change: the footer link to the new page.
+const CLOSED_PATCH: &str = "@@ -40,7 +40,7 @@ export function SiteFooter() {
    return (
-     <Drawer>
--      <Button href=\"https://www.example.com/old-slots/book\">Book</Button>
-+      <Button href=\"/library-a/slots/book\">Book</Button>
-     </Drawer>
+     <footer>
+-      <Link href=\"https://www.example.com/old-help/returns\">Returns</Link>
++      <Link href=\"/help/returns\">Returns</Link>
+     </footer>
    );
 ";
 
 #[test]
 fn the_linked_ticket_reaches_the_plan() {
     let event = json!({"related": [{
-        "key": "ABC-207",
+        "key": "SHOP-12",
         "relation": "relates to",
-        "summary": "Drawer Book button goes to the new slot booking page",
+        "summary": "Footer Returns link goes to the new help page",
         "status": "Closed",
-        "description": "Acceptance criteria\n- The drawer's \"Book\" button links to /library-a/slots/book\n"
+        "description": "Acceptance criteria\n- The footer's \"Returns\" link links to /help/returns\n"
     }]});
     let related = from_payload(&event);
     assert_eq!(related.len(), 1);
     let c = fold(&related);
     assert_eq!(c.len(), 1);
-    assert_eq!(c[0].from, "ABC-207");
+    assert_eq!(c[0].from, "SHOP-12");
     let note = plan_note(&related);
-    assert!(note.contains("ABC-207 (relates to)"), "{note}");
-    assert!(note.contains("links to /library-a/slots/book"));
+    assert!(note.contains("SHOP-12 (relates to)"), "{note}");
+    assert!(note.contains("links to /help/returns"));
     assert_eq!(
         criteria("Acceptance criteria\n- one\n- two\n\nNotes\n- not one"),
         ["one", "two"]
@@ -57,18 +57,18 @@ fn the_linked_ticket_reaches_the_plan() {
 #[test]
 fn the_head_still_pointing_at_the_old_address_is_not_covered() {
     let timeline = json!([{"event": "cross-referenced", "source": {"issue": {
-        "number": 624, "title": "Drawer Book button to the new page", "state": "closed",
-        "pull_request": {"merged_at": null}, "repository": {"full_name": "acme/site"}}}}]);
-    assert_eq!(closed_in_favor(&timeline, "acme/site")[0].0, 624);
-    let moves = moved_links(DRAWER, CLOSED_PATCH);
+        "number": 58, "title": "Footer Returns link to the new page", "state": "closed",
+        "pull_request": {"merged_at": null}, "repository": {"full_name": "acme/storefront"}}}}]);
+    assert_eq!(closed_in_favor(&timeline, "acme/storefront")[0].0, 58);
+    let moves = moved_links(FOOTER, CLOSED_PATCH);
     assert_eq!(moves.len(), 1);
-    let head = "<Button href=\"https://www.example.com/old-slots/book\">Book</Button>";
+    let head = "<Link href=\"https://www.example.com/old-help/returns\">Returns</Link>";
     let v = check_source(&moves[0], Some(head));
     match &v {
         Verdict::NotCovered(why) => assert!(why.contains("still uses"), "{why}"),
         other => panic!("{other:?}"),
     }
-    let fixed = "<Button href=\"/library-a/slots/book\">Book</Button>";
+    let fixed = "<Link href=\"/help/returns\">Returns</Link>";
     assert!(matches!(
         check_source(&moves[0], Some(fixed)),
         Verdict::Covered(_)
@@ -77,17 +77,15 @@ fn the_head_still_pointing_at_the_old_address_is_not_covered() {
 
 #[test]
 fn a_link_criterion_is_checked_on_the_preview_and_the_rest_is_listed() {
-    let e =
-        link_expectation("The drawer's \"Book\" button links to /library-a/slots/book").unwrap();
-    let old =
-        r#"<div role="dialog"><a href="https://www.example.com/old-slots/book">Book</a></div>"#;
+    let e = link_expectation("The footer's \"Returns\" link links to /help/returns").unwrap();
+    let old = r#"<footer><a href="https://www.example.com/old-help/returns">Returns</a></footer>"#;
     assert!(matches!(
         check_page("the preview", old, &e),
         Some(Verdict::NotCovered(_))
     ));
     let c = fold(&from_payload(
-        &json!({"related": [{"key": "ABC-207", "description":
-        "Acceptance criteria\n- The drawer's \"Book\" button links to /library-a/slots/book"}]}),
+        &json!({"related": [{"key": "SHOP-12", "description":
+        "Acceptance criteria\n- The footer's \"Returns\" link links to /help/returns"}]}),
     ));
     let s = section(&[(
         c[0].clone(),

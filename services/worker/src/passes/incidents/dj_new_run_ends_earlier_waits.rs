@@ -1,6 +1,6 @@
-//! dj. A made-up library's booking ticket waited on a person's answer about
-//! which booking page to embed. Ten minutes later an edit to the ticket
-//! started a fresh run, which built the page and opened its pull request;
+//! dj. A storefront ticket waited on a person's answer about which
+//! checkout step should show the gift note. Soon after, an edit to the
+//! ticket started a fresh run, which built the page and opened its pull request;
 //! the first run went on waiting, reminded once a day, its question long
 //! moot. One alarm did the same: each firing started a run beside the one
 //! still asking, and two of them were still waiting days after a third had
@@ -26,18 +26,18 @@ fn runs() -> Vec<(String, String, String)> {
     let r =
         |id: &str, status: &str, repo: &str| (id.to_string(), status.to_string(), repo.to_string());
     vec![
-        r(ASKED, NEEDS_INPUT, "harbor/booking"),
-        r(ASKED_AGAIN, NEEDS_INPUT, "Harbor/Booking"),
-        r(FAILED_RUN, FAILED, "harbor/booking"),
-        r(OTHER_REPO, NEEDS_INPUT, "harbor/wings"),
-        r(LATER, NEEDS_INPUT, "harbor/booking"),
+        r(ASKED, NEEDS_INPUT, "acme/storefront"),
+        r(ASKED_AGAIN, NEEDS_INPUT, "Acme/Storefront"),
+        r(FAILED_RUN, FAILED, "acme/storefront"),
+        r(OTHER_REPO, NEEDS_INPUT, "acme/orders-api"),
+        r(LATER, NEEDS_INPUT, "acme/storefront"),
     ]
 }
 
 #[test]
 fn a_fresh_run_ends_the_tickets_earlier_waits() {
     let runs = runs();
-    let ended = one_run::earlier_waits(FRESH, "harbor/booking", &runs);
+    let ended = one_run::earlier_waits(FRESH, "acme/storefront", &runs);
     assert_eq!(
         ended,
         vec![ASKED, ASKED_AGAIN],
@@ -45,7 +45,7 @@ fn a_fresh_run_ends_the_tickets_earlier_waits() {
     );
     // Never itself, never a newer run, never a run in another repository,
     // never a run that ended some other way.
-    assert!(one_run::earlier_waits(ASKED, "harbor/booking", &runs).is_empty());
+    assert!(one_run::earlier_waits(ASKED, "acme/storefront", &runs).is_empty());
     let note = one_run::ended_wait_note(FRESH);
     assert!(
         note.contains(FRESH) && note.contains("no longer waits"),

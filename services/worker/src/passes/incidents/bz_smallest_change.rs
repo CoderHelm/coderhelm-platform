@@ -1,23 +1,22 @@
 //! bz. Two pull requests did far more than their tickets, and guessed
 //! where they should have measured.
 //!
-//! A data-pipeline ticket asked to link four full-day tours to Food Tasting as
-//! well as their own activity. The plan added a second overrides map and two
-//! helpers beside the existing `TOUR_MULTI_STOP_OVERRIDES`, and
-//! switched the insert-only link sync to a replacing upsert that deleted links
-//! nobody asked about. The build added warnings, summary counters and an
-//! INFO-to-DEBUG change in shared code (the data rules' "report unexpected
-//! data once per run" item asked for them on a four-entry fix), and a test
-//! hundreds of lines long with fake hooks and an invented payload. The right
-//! change: four map entries; an insert with `ON CONFLICT DO NOTHING` in the
-//! three write branches; one small test.
+//! A catalog job ticket asked to put three cookbooks on the Gift Ideas
+//! shelf as well as their own. The plan added a second overrides map and
+//! two helpers beside the existing `TITLE_SHELF_OVERRIDES`, and switched
+//! the insert-only shelf sync to a replacing upsert that deleted links
+//! nobody asked about. The build added warnings, summary counters and a
+//! log level change in shared code, and a test hundreds of lines long with
+//! a fake database hook and an invented payload. The right change: three
+//! map entries; an insert with `ON CONFLICT DO NOTHING` in the two write
+//! branches; one small test.
 //!
-//! A web ticket embedded a vendor's booking portal in a frame. Its vendor
-//! end-to-end tests were rewritten again and again on guesses (no inner
-//! scroll, a click that adds to an order, invented test ids), and when the
-//! criterion "no double scrollbars on desktop" met the vendor's behaviour,
-//! the test was changed to expect the vendor's behaviour instead of the
-//! page losing its footer and bottom padding.
+//! A storefront ticket embedded a chat provider's widget in a frame. Its
+//! end-to-end tests were rewritten again and again on guesses (a fixed
+//! frame size, invented test ids), and when the criterion "no sideways
+//! page scrolling on phones" met the widget's behaviour, the test was
+//! changed to expect the widget's behaviour instead of the page capping
+//! the frame's width.
 //!
 //! Guarantee: the plan writes Reuse, Must not change, Measure first,
 //! Smallest change and Proof, and is sent back when it proposes a
@@ -41,16 +40,16 @@ use crate::passes::plan_shape;
 use crate::passes::review_rules;
 use serde_json::json;
 
-const MAP_FILE: &str = "dags/tours/stops.py";
-const SYNC_FILE: &str = "dags/tours/sync_links.py";
+const MAP_FILE: &str = "jobs/catalog/shelves.py";
+const SYNC_FILE: &str = "jobs/catalog/sync_shelves.py";
 
-const TOUR_TICKET: &str = "Link four full-day tours to Food Tasting\n\nThese full-day tours should show under Food Tasting as well as their own activity: \"Dawn Reef Tour\", \"Taste and Stroll\", \"Bay Explorers\", \"Tide Week\".";
+const SHELF_TICKET: &str = "Add three cookbooks to Gift Ideas\n\nThese cookbooks should show under Gift Ideas as well as their own shelf: \"Soup for Six\", \"Bread at Home\", \"Pasta Nights\".";
 
-const PORTAL_TICKET: &str = "Embed the booking portal on the slots page\n\nShow the vendor's booking portal in an iframe on the slots page.\n\nAcceptance criteria:\n- The portal loads inside the page\n- No double scrollbars on desktop\n";
+const CHAT_TICKET: &str = "Embed the help chat on the order help page\n\nShow the chat provider's widget in an iframe on the order help page.\n\nAcceptance criteria:\n- The chat loads inside the page\n- No sideways page scrolling on phones\n";
 
-const BASE_MAP: &str = "TOUR_MULTI_STOP_OVERRIDES = {\n    \"harbor sampler tour\": [\"multi-stop\"],\n}\n\n\ndef get_tour_multi_stop_names(name):\n    return TOUR_MULTI_STOP_OVERRIDES.get(name.lower(), [])\n";
+const BASE_MAP: &str = "TITLE_SHELF_OVERRIDES = {\n    \"atlas of maps\": [\"reference\"],\n}\n\n\ndef get_title_shelf_names(name):\n    return TITLE_SHELF_OVERRIDES.get(name.lower(), [])\n";
 
-const BASE_SYNC: &str = "def write_links(cur, tour_id, activities):\n    for activity_id in activities:\n        cur.execute(\n            \"INSERT INTO tour_stops (tour_id, activity_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n            (tour_id, activity_id),\n        )\n";
+const BASE_SYNC: &str = "def write_links(cur, title_id, shelves):\n    for shelf_id in shelves:\n        cur.execute(\n            \"INSERT INTO title_shelves (title_id, shelf_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n            (title_id, shelf_id),\n        )\n";
 
 fn plan(design: &str, tasks: &str) -> PlanResult {
     PlanResult {
@@ -60,134 +59,138 @@ fn plan(design: &str, tasks: &str) -> PlanResult {
     }
 }
 
-/// The plan the run wrote for the tours ticket, in its shape.
-fn tours_plan_before() -> PlanResult {
+/// The plan the run wrote for the shelf ticket, in its shape.
+fn shelf_plan_before() -> PlanResult {
     plan(
-        "## Approach\nAdd `TOUR_TASTING_OVERRIDES` and `get_tour_tasting_names` to hold the tasting links. \
-         The link sync upserts each tour's links and deletes stale ones so the table matches. \
-         Report skipped tours once per run with summary counters, and move the per-record INFO log to debug.\n",
-        &format!("- [ ] {MAP_FILE}: add the tasting map and helper\n- [ ] {SYNC_FILE}: replace links per tour\n- [ ] tests/test_sync_links.py: cover the sync"),
+        "## Approach\nAdd `TITLE_GIFT_OVERRIDES` and `get_title_gift_names` to hold the gift links. \
+         The shelf sync upserts each title's links and deletes stale ones so the table matches. \
+         Report skipped titles once per run with summary counters, and move the per-record INFO log to debug.\n",
+        &format!("- [ ] {MAP_FILE}: add the gift map and helper\n- [ ] {SYNC_FILE}: replace links per title\n- [ ] tests/test_sync_shelves.py: cover the sync"),
     )
 }
 
 /// The small, correct plan.
-fn tours_plan_after() -> PlanResult {
+fn shelf_plan_after() -> PlanResult {
     plan(
-        "## Reuse\n- `TOUR_MULTI_STOP_OVERRIDES` and `get_tour_multi_stop_names` in dags/tours/stops.py\n\n\
-         ## Must not change\nNo deletes: existing links stay. Logging and the other pipelines stay as they are.\n\n\
+        "## Reuse\n- `TITLE_SHELF_OVERRIDES` and `get_title_shelf_names` in jobs/catalog/shelves.py\n\n\
+         ## Must not change\nNo deletes: existing links stay. Logging and the other jobs stay as they are.\n\n\
          ## Measure first\nNone: the change stays inside this repository.\n\n\
-         ## Smallest change\n4 entries in `TOUR_MULTI_STOP_OVERRIDES`; in the 3 write branches insert links for \
-         `get_tour_multi_stop_names` with ON CONFLICT DO NOTHING.\n\n\
-         ## Proof\nOne test: the 4 names get Food Tasting and their own activity, others only their own, nothing deleted.\n\n\
-         ## Out of scope\nNone: the ticket names the four tours and nothing else.\n",
-        &format!("- [ ] {MAP_FILE}: 4 entries\n- [ ] {SYNC_FILE}: insert the extra links\n- [ ] tests/test_stops.py: one test"),
+         ## Smallest change\n3 entries in `TITLE_SHELF_OVERRIDES`; in the 2 write branches insert links for \
+         `get_title_shelf_names` with ON CONFLICT DO NOTHING.\n\n\
+         ## Proof\nOne test: the 3 titles get Gift Ideas and their own shelf, others only their own, nothing deleted.\n\n\
+         ## Out of scope\nNone: the ticket names the three titles and nothing else.\n",
+        &format!("- [ ] {MAP_FILE}: 3 entries\n- [ ] {SYNC_FILE}: insert the extra shelf links\n- [ ] tests/test_shelves.py: one test"),
     )
 }
 
-fn portal_plan_before() -> PlanResult {
+fn chat_plan_before() -> PlanResult {
     plan(
-        "## Reuse\n- `SlotsPage` in web/src/pages/slots.tsx\n\n## Must not change\nThe header.\n\n\
-         ## Measure first\nThe vendor portal renders in an iframe with no inner scroll; clicking a slot adds it to the booking total.\n\n\
-         ## Smallest change\nAn iframe block on the slots page.\n\n\
-         ## Proof\ne2e spec for the portal. If the frame scrolls, update the test to match the vendor.\n",
-        "- [ ] web/src/pages/slots.tsx: embed\n- [ ] e2e/portal.spec.ts: spec",
+        "## Reuse\n- `HelpPage` in apps/storefront/src/pages/help.tsx\n\n## Must not change\nThe order list.\n\n\
+         ## Measure first\nThe chat widget renders in an iframe of a fixed size; opening it never covers the page.\n\n\
+         ## Smallest change\nAn iframe block on the help page.\n\n\
+         ## Proof\ne2e spec for the widget. If the frame scrolls sideways, update the test to match the vendor.\n",
+        "- [ ] apps/storefront/src/pages/help.tsx: embed\n- [ ] e2e/help-chat.spec.ts: spec",
     )
 }
 
-fn portal_plan_after() -> PlanResult {
+fn chat_plan_after() -> PlanResult {
     plan(
-        "## Reuse\n- `SlotsPage` in web/src/pages/slots.tsx and its layout\n\n## Must not change\nThe header and other pages.\n\n\
-         ## Measure first\nprobe_page on the portal at 1280x900: the embed script caps the frame at the window height below its top (640px) and the portal scrolls inside it; every slot button is disabled until booking opens; nights are `booking-night-tag-N`.\n\n\
-         ## Smallest change\nAn iframe block on the slots page; drop the footer and bottom padding there so the frame fills the window, as the vendor's embed docs recommend.\n\n\
-         ## Proof\nOne e2e spec from the probe record: the page itself has no scrollbar at 1280x900, the frame is 640px, night tags are listed.\n\n\
-         ## Out of scope\n- Booking after it opens: decided with the default: the spec checks only what the probe saw.\n",
-        "- [ ] web/src/pages/slots.tsx: embed, no footer\n- [ ] e2e/portal.spec.ts: spec from the probe",
+        "## Reuse\n- `HelpPage` in apps/storefront/src/pages/help.tsx and its layout\n\n## Must not change\nThe order list and other pages.\n\n\
+         ## Measure first\nprobe_page on the widget at 400x800: the loader script sets the frame wider than the window and the chat scrolls inside it; the send button is disabled until a message is typed; messages are `chat-msg-N`.\n\n\
+         ## Smallest change\nAn iframe block on the help page; cap the frame at the window width there so the page never scrolls sideways, as the widget's docs recommend.\n\n\
+         ## Proof\nOne e2e spec from the probe record: the page has no sideways scroll at 400x800, the frame fits the window, the message list is present.\n\n\
+         ## Out of scope\n- Sending a message: decided with the default: the spec checks only what the probe saw.\n",
+        "- [ ] apps/storefront/src/pages/help.tsx: embed, capped width\n- [ ] e2e/help-chat.spec.ts: spec from the probe",
     )
 }
 
 #[test]
 fn the_plans_are_sent_back_until_they_are_the_small_change() {
-    let existing = vec!["TOUR_MULTI_STOP_OVERRIDES".to_string()];
-    // Before: the tours plan has no sections, a parallel map, a replacing
+    let existing = vec!["TITLE_SHELF_OVERRIDES".to_string()];
+    // Before: the shelf plan has no sections, a parallel map, a replacing
     // sync, a log change and reporting.
-    let g = plan_shape::plan_gaps(&tours_plan_before(), TOUR_TICKET, false, &existing);
+    let g = plan_shape::plan_gaps(&shelf_plan_before(), SHELF_TICKET, false, &existing);
     let all = g.join("\n");
     assert!(all.contains("lacks `## Reuse`"), "{all}");
     assert!(
-        all.contains("`TOUR_TASTING_OVERRIDES` next to the existing `TOUR_MULTI_STOP_OVERRIDES`"),
+        all.contains("`TITLE_GIFT_OVERRIDES` next to the existing `TITLE_SHELF_OVERRIDES`"),
         "{all}"
     );
     assert!(all.contains("delete or overwrite"), "{all}");
     assert!(all.contains("changes logging"), "{all}");
     assert!(all.contains("adds reporting"), "{all}");
     // After: nothing to send back.
-    assert!(plan_shape::plan_gaps(&tours_plan_after(), TOUR_TICKET, false, &existing).is_empty());
-    // The portal plan guessed the outside page and planned to bend the
-    // test to the vendor against a criterion.
-    let g = plan_shape::plan_gaps(&portal_plan_before(), PORTAL_TICKET, false, &[]);
+    assert!(plan_shape::plan_gaps(&shelf_plan_after(), SHELF_TICKET, false, &existing).is_empty());
+    // The chat plan guessed the outside page and planned to bend the
+    // test to the widget against a criterion.
+    let g = plan_shape::plan_gaps(&chat_plan_before(), CHAT_TICKET, false, &[]);
     let all = g.join("\n");
     assert!(all.contains("plans no measurement"), "{all}");
     assert!(
         all.contains("product change that meets the criterion first"),
         "{all}"
     );
-    assert!(plan_shape::plan_gaps(&portal_plan_after(), PORTAL_TICKET, false, &[]).is_empty());
+    assert!(plan_shape::plan_gaps(&chat_plan_after(), CHAT_TICKET, false, &[]).is_empty());
     // The planner is told the sections, and the ticket's own words are
     // searched before it plans.
     assert!(plan_shape::PLANNER.contains("## Must not change"));
-    let terms = plan_shape::ticket_terms("Link four full-day tours to Food Tasting", TOUR_TICKET);
-    assert!(terms.contains(&"Tasting".to_string()), "{terms:?}");
-    assert!(terms.contains(&"Dawn Reef Tour".to_string()), "{terms:?}");
+    let terms = plan_shape::ticket_terms("Add three cookbooks to Gift Ideas", SHELF_TICKET);
+    assert!(terms.contains(&"Gift".to_string()), "{terms:?}");
+    assert!(terms.contains(&"Soup for Six".to_string()), "{terms:?}");
 }
 
 #[test]
 fn the_coder_searches_first_and_never_adds_a_twin() {
     let g = ExploreGuard::for_build();
     let twin = format!(
-        "{BASE_MAP}\nTOUR_TASTING_OVERRIDES = {{\n    \"dawn reef tour\": [\"tasting\"],\n}}\n"
+        "{BASE_MAP}\nTITLE_GIFT_OVERRIDES = {{\n    \"soup for six\": [\"gift-ideas\"],\n}}\n"
     );
     // The run's first write came before any search.
     let first = json!({"path": MAP_FILE, "edits": []});
     assert!(g.check_first_write(&first).is_err());
-    g.saw("search_code", &json!({"query": "Food Tasting"}));
+    g.saw("search_code", &json!({"query": "Gift Ideas"}));
     let named =
-        json!({"path": MAP_FILE, "reuses": "`TOUR_MULTI_STOP_OVERRIDES` in dags/tours/stops.py"});
+        json!({"path": MAP_FILE, "reuses": "`TITLE_SHELF_OVERRIDES` in jobs/catalog/shelves.py"});
     assert!(g.check_first_write(&named).is_ok());
     // A second map beside the first is refused; entries in it are not.
     assert!(g.check_edit(MAP_FILE, BASE_MAP, &twin, &named).is_err());
     let entries = BASE_MAP.replace(
-        "    \"harbor sampler tour\": [\"multi-stop\"],\n",
-        "    \"harbor sampler tour\": [\"multi-stop\"],\n    \"dawn reef tour\": [\"tasting\", \"reading\"],\n",
+        "    \"atlas of maps\": [\"reference\"],\n",
+        "    \"atlas of maps\": [\"reference\"],\n    \"soup for six\": [\"gift-ideas\", \"cooking\"],\n",
     );
     assert!(g.check_edit(MAP_FILE, BASE_MAP, &entries, &named).is_ok());
 }
 
 fn diff_before() -> Vec<(String, String, String)> {
-    let map = "@@ -1,3 +1,14 @@\n TOUR_MULTI_STOP_OVERRIDES = {\n+TOUR_TASTING_OVERRIDES = {\n+    \"dawn reef tour\": [\"tasting\"],\n+}\n+def get_tour_tasting_names(name):\n+    return TOUR_TASTING_OVERRIDES.get(name.lower(), [])\n";
-    let sync = "@@ -1,6 +1,20 @@\n def write_links(cur, tour_id, activities):\n-    for activity_id in activities:\n+    cur.execute(\"DELETE FROM tour_stops WHERE tour_id = %s AND NOT (activity_id = ANY(%s))\", (tour_id, activities))\n+    for activity_id in activities:\n         cur.execute(\n-            \"INSERT INTO tour_stops (tour_id, activity_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n+            \"INSERT INTO tour_stops (tour_id, activity_id) VALUES (%s, %s) ON CONFLICT (tour_id, activity_id) DO UPDATE SET activity_id = EXCLUDED.activity_id\",\n+        linked += 1\n+        skipped += 1\n+        log.warning(\"skipped tours: %s\", skipped_ids)\n";
+    let map = "@@ -1,3 +1,14 @@\n TITLE_SHELF_OVERRIDES = {\n+TITLE_GIFT_OVERRIDES = {\n+    \"soup for six\": [\"gift-ideas\"],\n+}\n+def get_title_gift_names(name):\n+    return TITLE_GIFT_OVERRIDES.get(name.lower(), [])\n";
+    let sync = "@@ -1,6 +1,20 @@\n def write_links(cur, title_id, shelves):\n-    for shelf_id in shelves:\n+    cur.execute(\"DELETE FROM title_shelves WHERE title_id = %s AND NOT (shelf_id = ANY(%s))\", (title_id, shelves))\n+    for shelf_id in shelves:\n         cur.execute(\n-            \"INSERT INTO title_shelves (title_id, shelf_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n+            \"INSERT INTO title_shelves (title_id, shelf_id) VALUES (%s, %s) ON CONFLICT (title_id, shelf_id) DO UPDATE SET shelf_id = EXCLUDED.shelf_id\",\n+        linked += 1\n+        skipped += 1\n+        log.warning(\"skipped titles: %s\", skipped_ids)\n";
     let log = "@@ -1,3 +1,3 @@\n-logger.setLevel(logging.INFO)\n+logger.setLevel(logging.DEBUG)\n";
     let test: String = std::iter::once("+class FakeDbHook:\n".to_string())
-        .chain((0..16).map(|i| format!("+    \"tour_field_{i}\": \"value\",\n")))
+        .chain((0..16).map(|i| format!("+    \"title_field_{i}\": \"value\",\n")))
         .chain((0..420).map(|i| format!("+    assert rows[{i}]\n")))
         .collect();
     vec![
         (MAP_FILE.into(), "modified".into(), map.into()),
         (SYNC_FILE.into(), "modified".into(), sync.into()),
-        ("dags/common/logs.py".into(), "modified".into(), log.into()),
-        ("tests/test_sync_links.py".into(), "added".into(), test),
+        (
+            "jobs/common/logging_setup.py".into(),
+            "modified".into(),
+            log.into(),
+        ),
+        ("tests/test_sync_shelves.py".into(), "added".into(), test),
     ]
 }
 
 fn diff_after() -> Vec<(String, String, String)> {
-    let map = "@@ -1,3 +1,7 @@\n TOUR_MULTI_STOP_OVERRIDES = {\n     \"harbor sampler tour\": [\"multi-stop\"],\n+    \"dawn reef tour\": [\"tasting\", \"reading\"],\n+    \"taste and stroll\": [\"tasting\", \"reading\"],\n+    \"bay explorers\": [\"tasting\", \"multi-stop\"],\n+    \"tide week\": [\"tasting\", \"multi-stop\"],\n }\n";
-    let sync = "@@ -1,6 +1,11 @@\n def write_links(cur, tour_id, activities):\n-    for activity_id in activities:\n+    for activity_id in activities + extra_activities(tour_name):\n         cur.execute(\n             \"INSERT INTO tour_stops (tour_id, activity_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n";
+    let map = "@@ -1,3 +1,6 @@\n TITLE_SHELF_OVERRIDES = {\n     \"atlas of maps\": [\"reference\"],\n+    \"soup for six\": [\"gift-ideas\", \"cooking\"],\n+    \"bread at home\": [\"gift-ideas\", \"cooking\"],\n+    \"pasta nights\": [\"gift-ideas\", \"cooking\"],\n }\n";
+    let sync = "@@ -1,6 +1,11 @@\n def write_links(cur, title_id, shelves):\n-    for shelf_id in shelves:\n+    for shelf_id in shelves + extra_shelves(title_name):\n         cur.execute(\n             \"INSERT INTO title_shelves (title_id, shelf_id) VALUES (%s, %s) ON CONFLICT DO NOTHING\",\n";
     let test: String = (0..24)
         .map(|i| format!("+    assert links[{i}]\n"))
         .collect();
     vec![
         (MAP_FILE.into(), "modified".into(), map.into()),
         (SYNC_FILE.into(), "modified".into(), sync.into()),
-        ("tests/test_stops.py".into(), "added".into(), test),
+        ("tests/test_shelves.py".into(), "added".into(), test),
     ]
 }
 
@@ -197,7 +200,7 @@ fn the_wider_diff_goes_back_and_the_small_one_passes() {
         (MAP_FILE.to_string(), BASE_MAP.to_string()),
         (SYNC_FILE.to_string(), BASE_SYNC.to_string()),
     ];
-    let found = minimal_change::check(&diff_before(), &base, TOUR_TICKET, false);
+    let found = minimal_change::check(&diff_before(), &base, SHELF_TICKET, false);
     let kinds: Vec<Kind> = found.iter().map(|w| w.kind).collect();
     for k in [
         Kind::Parallel,
@@ -212,7 +215,7 @@ fn the_wider_diff_goes_back_and_the_small_one_passes() {
     // The habits check's fix round gets each as a line to make smaller;
     // a reason excuses neither the deletes nor the invented payload.
     let notes = format!(
-        "Wider than the ticket: {SYNC_FILE}: keeps the table in step\nWider than the ticket: tests/test_sync_links.py: thorough"
+        "Wider than the ticket: {SYNC_FILE}: keeps the table in step\nWider than the ticket: tests/test_sync_shelves.py: thorough"
     );
     let facts = PrFacts {
         wider: minimal_change::standing(&found, &notes)
@@ -249,19 +252,19 @@ fn the_wider_diff_goes_back_and_the_small_one_passes() {
     );
     // The right change passes every check.
     assert!(
-        minimal_change::check(&diff_after(), &base, TOUR_TICKET, false).is_empty(),
+        minimal_change::check(&diff_after(), &base, SHELF_TICKET, false).is_empty(),
         "{:?}",
-        minimal_change::check(&diff_after(), &base, TOUR_TICKET, false)
+        minimal_change::check(&diff_after(), &base, SHELF_TICKET, false)
     );
 }
 
 #[test]
-fn a_test_bent_to_the_vendor_against_a_criterion_is_a_required_finding() {
-    let patch = "@@ -10,4 +10,4 @@\n   const frame = page.frameLocator('iframe');\n-  expect(await pageScrolls(page)).toBe(false);\n+  expect(await pageScrolls(page)).toBe(true);\n";
-    let criteria = crate::passes::stop_judge::acceptance(PORTAL_TICKET);
-    let flips = minimal_change::vendor_flips("e2e/portal.spec.ts", patch, true, &criteria);
+fn a_test_bent_to_the_widget_against_a_criterion_is_a_required_finding() {
+    let patch = "@@ -12,4 +12,4 @@\n   const frame = page.frameLocator('iframe');\n-  expect(await pageScrollsSideways(page)).toBe(false);\n+  expect(await pageScrollsSideways(page)).toBe(true);\n";
+    let criteria = crate::passes::stop_judge::acceptance(CHAT_TICKET);
+    let flips = minimal_change::vendor_flips("e2e/help-chat.spec.ts", patch, true, &criteria);
     assert_eq!(flips.len(), 1);
-    assert_eq!(flips[0].criterion, "No double scrollbars on desktop");
+    assert_eq!(flips[0].criterion, "No sideways page scrolling on phones");
     let f = review_rules::vendor_flip_findings(&flips);
     assert_eq!(
         review_rules::mandatory(&f[0]),
@@ -270,21 +273,21 @@ fn a_test_bent_to_the_vendor_against_a_criterion_is_a_required_finding() {
     assert!(f[0].body.contains("Change the product side first"));
 }
 
-/// The shape the data-pipeline run really had: its plan named the right
-/// map, then reused the existing multi-stop link helper, which deletes
-/// every link it isn't given, on a sync path that only inserted. The run
-/// deleted links nobody asked about. The helper's body says what it does,
+/// A second shape of the same failure: the plan names the right map, then
+/// reuses the existing shelf link helper, which deletes every link it
+/// isn't given, on a sync path that only inserts, so links nobody asked
+/// about are deleted. The helper's body says what it does,
 /// so the plan is sent back; the plan that inserts with `ON CONFLICT DO
 /// NOTHING` and reuses only the read-only lookup passes.
 #[test]
 fn a_replacing_helper_reused_on_an_insert_only_path_is_sent_back() {
-    const HELPERS: &str = "TOUR_MULTI_STOP_OVERRIDES = {\n    \"harbor sampler tour\": [\"multi-stop\"],\n}\n\n\ndef get_tour_multi_stop_names(name):\n    return TOUR_MULTI_STOP_OVERRIDES.get(name.lower(), [])\n\n\ndef upsert_multi_stop_links(cur, group_id, activity_ids):\n    cur.execute(\"DELETE FROM tour_stops WHERE tour_id = %s AND NOT (activity_id = ANY(%s))\", (group_id, activity_ids))\n    for activity_id in activity_ids:\n        cur.execute(\"INSERT INTO tour_stops VALUES (%s, %s) ON CONFLICT DO NOTHING\", (group_id, activity_id))\n";
+    const HELPERS: &str = "TITLE_SHELF_OVERRIDES = {\n    \"atlas of maps\": [\"reference\"],\n}\n\n\ndef get_title_shelf_names(name):\n    return TITLE_SHELF_OVERRIDES.get(name.lower(), [])\n\n\ndef sync_shelf_links(cur, group_id, shelf_ids):\n    cur.execute(\"DELETE FROM title_shelves WHERE title_id = %s AND NOT (shelf_id = ANY(%s))\", (group_id, shelf_ids))\n    for shelf_id in shelf_ids:\n        cur.execute(\"INSERT INTO title_shelves VALUES (%s, %s) ON CONFLICT DO NOTHING\", (group_id, shelf_id))\n";
     let reuse_replacing = plan(
-        "## Reuse\n- `TOUR_MULTI_STOP_OVERRIDES` and `upsert_multi_stop_links` in dags/tours/stops.py (the other two sources already use them)\n\n\
-         ## Must not change\nSingle-activity tours.\n\n## Measure first\nNone: the change stays inside this repository.\n\n\
-         ## Smallest change\n4 entries in `TOUR_MULTI_STOP_OVERRIDES`; call `upsert_multi_stop_links` in the 3 write branches.\n\n\
-         ## Proof\nOne test of the links per tour.\n",
-        &format!("- [ ] {MAP_FILE}: 4 entries\n- [ ] {SYNC_FILE}: link the extra activities\n- [ ] tests/test_stops.py: one test"),
+        "## Reuse\n- `TITLE_SHELF_OVERRIDES` and `sync_shelf_links` in jobs/catalog/shelves.py (the other job already uses them)\n\n\
+         ## Must not change\nTitles on one shelf.\n\n## Measure first\nNone: the change stays inside this repository.\n\n\
+         ## Smallest change\n3 entries in `TITLE_SHELF_OVERRIDES`; call `sync_shelf_links` in the 2 write branches.\n\n\
+         ## Proof\nOne test of the links per title.\n",
+        &format!("- [ ] {MAP_FILE}: 3 entries\n- [ ] {SYNC_FILE}: link the extra shelves\n- [ ] tests/test_shelves.py: one test"),
     );
     let sources = |p: &PlanResult| -> Vec<(String, String, String)> {
         plan_shape::reused_functions(p)
@@ -298,10 +301,10 @@ fn a_replacing_helper_reused_on_an_insert_only_path_is_sent_back() {
     ];
     let facts = plan_shape::write_facts(&sources(&reuse_replacing), &planned);
     assert!(facts.path_inserts_only, "{facts:?}");
-    let g = plan_shape::write_gaps(&reuse_replacing, TOUR_TICKET, &facts);
+    let g = plan_shape::write_gaps(&reuse_replacing, SHELF_TICKET, &facts);
     assert!(
         g.iter()
-            .any(|l| l.contains("`upsert_multi_stop_links` without what it does to stored rows")),
+            .any(|l| l.contains("`sync_shelf_links` without what it does to stored rows")),
         "{g:?}"
     );
     assert!(
@@ -313,16 +316,16 @@ fn a_replacing_helper_reused_on_an_insert_only_path_is_sent_back() {
     // replacement; a ticket that asks to replace the links may.
     let said = plan(
         &reuse_replacing.design.replace(
-            "(the other two sources already use them)",
-            "(it replaces a tour's links: DELETE then insert)",
+            "(the other job already uses them)",
+            "(it replaces a title's links: DELETE then insert)",
         ),
         &reuse_replacing.tasks,
     );
-    let g = plan_shape::write_gaps(&said, TOUR_TICKET, &facts);
+    let g = plan_shape::write_gaps(&said, SHELF_TICKET, &facts);
     assert_eq!(g.len(), 1, "{g:?}");
-    assert!(plan_shape::write_gaps(&said, "Replace each tour's activity links", &facts).is_empty());
+    assert!(plan_shape::write_gaps(&said, "Replace each title's shelf links", &facts).is_empty());
     // The small plan reuses only the map and the read-only lookup.
-    let small = tours_plan_after();
+    let small = shelf_plan_after();
     let facts = plan_shape::write_facts(&sources(&small), &planned);
-    assert!(plan_shape::write_gaps(&small, TOUR_TICKET, &facts).is_empty());
+    assert!(plan_shape::write_gaps(&small, SHELF_TICKET, &facts).is_empty());
 }

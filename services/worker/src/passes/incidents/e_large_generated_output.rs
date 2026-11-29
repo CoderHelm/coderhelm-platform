@@ -1,5 +1,5 @@
-//! e. The studio's typegen changed two files: `apps/studio/schema.json` and
-//! the site's types, written through `../web/...` and over 5 MB. The sandbox
+//! e. A content type generator changed two files: the schema it extracts
+//! and the site's types, written through a `../` path and over 5 MB. The sandbox
 //! dropped the large one without a word; the run said "regenerated 1
 //! file(s)", the plan check found the types task not done, and the run
 //! ended with no pull request.
@@ -23,13 +23,13 @@ fn large_types() -> Vec<u8> {
 
 #[tokio::test]
 async fn a_large_generated_file_written_through_a_parent_path_is_committed_and_counted_done() {
-    // The generator, as detection reads it from the studio's config.
+    // The generator, as detection reads it from the content package's config.
     let repo = monorepo();
     let gens = generators::detect(&repo);
     let typegen = gens
         .iter()
         .find(|g| g.outputs.iter().any(|o| o == TYPES))
-        .unwrap_or_else(|| panic!("the studio typegen writes {TYPES}: {gens:?}"));
+        .unwrap_or_else(|| panic!("the type generator writes {TYPES}: {gens:?}"));
     assert!(typegen.outputs.iter().all(|o| !o.contains("..")));
 
     // The build packs both changed files from the repository root.
@@ -62,22 +62,18 @@ async fn a_large_generated_file_written_through_a_parent_path_is_committed_and_c
     assert_eq!(committed, vec![SCHEMA_JSON.to_string(), TYPES.to_string()]);
     let mut gh = FakeGitHub::new();
     gh.commit("generator", BRANCH, &[(SCHEMA_JSON, "new"), (TYPES, "new")]);
-    gh.commit(
-        "coder",
-        BRANCH,
-        &[
-            ("apps/studio/schemaTypes/blocks/card.ts", "x"),
-            ("apps/studio/schemaTypes/index.ts", "x"),
-            ("apps/web/src/blocks/card.tsx", "x"),
-            ("apps/web/src/blocks/index.ts", "x"),
-            ("apps/web/src/lib/sanity/queries.ts", "x"),
-            ("e2e/events.spec.ts", "x"),
-        ],
-    );
+    // The coder wrote every other planned file.
+    let tasks = plan_coverage::plan_tasks(&plan_tasks_md());
+    let hand: Vec<(&str, &str)> = tasks
+        .iter()
+        .filter(|t| t.path != TYPES)
+        .map(|t| (t.path.as_str(), "x"))
+        .collect();
+    assert_eq!(hand.len(), 6);
+    gh.commit("coder", BRANCH, &hand);
     end.said(format!("Regenerated {} file(s)", committed.len()));
 
-    // The plan spells the task `apps/studio/../web/...`; it is done.
-    let tasks = plan_coverage::plan_tasks(&plan_tasks_md());
+    // The plan spells the task through `../`; it is done.
     assert!(tasks.iter().any(|t| t.path == TYPES), "{tasks:?}");
     let settled = typegen.outputs.clone();
     let cov = plan_coverage::settle_generated(
@@ -93,7 +89,13 @@ async fn a_large_generated_file_written_through_a_parent_path_is_committed_and_c
 
     // The proof judge flags the types file anyway: dropped, in either
     // spelling, and nothing holds the pull request.
-    for spelled in [TYPES, &format!("apps/studio/{TYPES_FROM_STUDIO}")] {
+    for spelled in [
+        TYPES,
+        &format!(
+            "{}/{TYPES_FROM_STUDIO}",
+            SCHEMA_JSON.rsplit_once('/').unwrap().0
+        ),
+    ] {
         let reply = judge_reply(&[(
             "planned_work",
             &format!("`{spelled}` is not regenerated with the card block."),

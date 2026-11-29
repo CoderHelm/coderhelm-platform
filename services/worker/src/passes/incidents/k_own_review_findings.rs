@@ -1,7 +1,7 @@
 //! k. CoderHelm's own pull request got CoderHelm's own review: three
 //! findings, all posted as notes, and the verdict APPROVE (posted as a
-//! comment, since GitHub refuses a verdict on the bot's own PR). Three
-//! seconds later the PR was marked ready for review and the merge armed,
+//! comment, since GitHub refuses a verdict on the bot's own PR). Seconds
+//! later the PR was marked ready for review and the merge armed,
 //! waiting on approvals: a person got a PR with three known open issues,
 //! none fixed and no thread resolved.
 //!
@@ -27,21 +27,21 @@ use crate::passes::review_severity;
 
 const OLD: &str = "Approved with notes";
 
-/// The three findings the review posted, as the model answered them.
+/// The three findings the review posted.
 fn the_three_findings() -> Vec<Finding> {
     serde_json::from_value(serde_json::json!([
-        {"file": "jobs/common/upsert.py", "line": 204, "severity": "medium", "category": "correctness",
+        {"file": "jobs/titles/merge.py", "line": 40, "severity": "medium", "category": "correctness",
          "evidence": "unverified-concern",
-         "title": "Kept updated_at hides the row from both incremental cursors",
-         "body": "`jobs/common/upsert.py:204` keeps updated_at while other columns change; the watermark in `jobs/sync_utils.py:57` reads MAX(updated_at), so the change never reaches the index until the nightly rebuild."},
-        {"file": "jobs/common/upsert.py", "line": 163, "severity": "low", "category": "correctness",
+         "title": "A kept modified_at hides the change from the incremental reader",
+         "body": "`jobs/titles/merge.py:40` leaves modified_at unchanged while the price changes; the reader in `jobs/readers.py:10` reads MAX(modified_at), so the change never reaches the search index until the weekly rebuild."},
+        {"file": "jobs/titles/merge.py", "line": 60, "severity": "low", "category": "correctness",
          "evidence": "verified-defect", "basis": "data",
          "title": "Ties on the sort key still flip between runs",
-         "body": "A query on the source table found several groups with tied start dates. Most look old, so the impact is likely small."},
-        {"file": "jobs/sync_pipeline.py", "line": 328, "severity": "medium", "category": "convention",
+         "body": "A query on the titles table found several groups with tied publication dates. Most look old, so the impact is likely small."},
+        {"file": "jobs/run_sync.py", "line": 120, "severity": "medium", "category": "convention",
          "evidence": "verified-defect",
          "title": "Skipped records get no WARNING and no count",
-         "body": "The team rules ask for a WARNING with the record id and a count in the run summary; `if not start: continue` skips silently."}
+         "body": "The team rules ask for a WARNING with the title id and a count in the run summary; `if not isbn: continue` skips silently."}
     ]))
     .unwrap()
 }
@@ -74,7 +74,7 @@ fn the_own_review_requests_changes_and_lists_every_non_optional_finding() {
     let open = own_review::required(&findings, &[]);
     assert_eq!(open.len(), 3);
     let body = completeness::with_section(
-        "## Summary\nKeeps the text.\n\n## Changes\n- The upsert.\n",
+        "## Summary\nKeeps the prices current.\n\n## Changes\n- The merge.\n",
         Section::OpenFindings,
         own_review::section(&open),
     );

@@ -1,4 +1,4 @@
-//! jf. A run on a Jira audit ticket finished the audit, wrote several
+//! jf. A run on a Jira ticket asking for an audit finished the audit, wrote several
 //! follow-up ticket drafts into proposal.md and stopped with a question
 //! saying the run had no Jira access to file them, asking a person to
 //! connect Jira or file them by hand, marked as needing a
@@ -31,25 +31,25 @@ use crate::passes::fix_location::{
 use crate::passes::followups;
 use crate::passes::outside_work::NoteStep;
 
-/// proposal.md as the run wrote it, with the names changed.
-const PROPOSAL: &str = "# Audit: alt-text fallbacks on shared image components
+/// The audit run's proposal.md.
+const PROPOSAL: &str = "# Audit: currency formatting in shared price components
 
 ## Problem
-The ticket asks for an audit that sorts each component into (a), (b) or (c). Follow-up tickets then carry the fixes.
+The ticket asks for an audit that sorts each price display into (a), (b) or (c). Follow-up tickets then carry the fixes.
 
 ## Answer (the audit)
-| Class | Component (line) | Today | Decision |
+| Class | Component | Today | Decision |
 |---|---|---|---|
-| (a) schema | `image-with-alt.ts` | alt optional | Add validation |
+| (a) helper | `format-price.ts` | locale fixed to en-US | Take the shopper's locale |
 
 ## Follow-up tickets to file (additive only: no deletes, no replacements)
-1. Record in the ticket that `Hero.tsx`, `FeatureSection.tsx` and `ContactCard.tsx` are not rendered. There is no code change; any future wiring takes a required alt.
-2. Add alt-required validation to `imageWithAlt` (when an asset is set). Then run typegen and take a before-count per dataset.
-3. Add alt-required validation to writer images. Fill in the missing alt on the production writers with `setIfMissing`.
-4. Replace the placeholder fallbacks (`richtext`, `add-on-block`, `slot-promo`) with schema-required alt.
-5. Replace the whitespace alts (`WritersCarousel.tsx:40` with the writer name, `SubNavigationMenu.tsx:79` with `\"\"`).
-6. `wing-navigation-client.tsx:41`: drop the generic \"Wing icon\".
-7. Promotion alt quality: replace \"bookshelf\" on `a1b2c3d4` with a real description.
+1. Record in the ticket that `PromoStrip.tsx`, `GiftCardTeaser.tsx` and `LegacyBadge.tsx` are not rendered. There is no code change; any future use takes the shared helper.
+2. Pass the shopper's locale to `formatPrice` (when a locale is known). Then compare cart totals before and after per currency.
+3. Show the currency code on invoice lines. Backfill the missing code on open invoices from the order record.
+4. Replace the hard-coded dollar prefixes (`price-tag`, `bundle-card`, `shipping-row`) with the shared helper.
+5. Round item prices once in `CartLines.tsx` and `OrderSummary.tsx`, not per line.
+6. `wishlist-share-button.tsx`: drop the price from the share text.
+7. Gift card balance wording: say \"balance\" instead of \"credit\" on the account page.
 
 ## Scope
 An audit only.
@@ -58,19 +58,19 @@ An audit only.
 const TASKS: &str =
     "NO_CODE_CHANGE: the full classification and 7 additive follow-up tickets are in proposal.md.";
 
-/// The plan's decision as the run wrote it.
+/// The plan's decision.
 fn plan() -> FixDecision {
     FixDecision {
         fix_location: FixLocation::Unknown,
         intent: TicketIntent::Question,
-        cause: "The three named components are unused; the real gaps are the optional alt in the shared schema.".into(),
+        cause: "The three named components are unused; the real gap is the fixed locale in the shared helper.".into(),
         outside_change: Some(OutsideChange {
             system: "Jira".into(),
             change: "File the 7 additive follow-up tickets listed in proposal.md".into(),
             where_: "Jira ABC project".into(),
             steps: vec![
                 NoteStep {
-                    step: "Post the audit table, the production records and the follow-up list on the ticket".into(),
+                    step: "Post the audit table and the follow-up list on the ticket".into(),
                     by: "coderhelm".into(),
                     tool: "ticket comment".into(),
                     ..Default::default()
@@ -145,12 +145,14 @@ fn the_stuck_run_s_seven_drafts_come_from_its_proposal() {
     assert_eq!(drafts.len(), 7, "{drafts:?}");
     assert_eq!(
         drafts[1].summary,
-        "Add alt-required validation to imageWithAlt (when an asset is set)"
+        "Pass the shopper's locale to formatPrice (when a locale is known)"
     );
-    assert!(drafts[1].description.contains("before-count per dataset"));
+    assert!(drafts[1]
+        .description
+        .contains("before and after per currency"));
     assert_eq!(
         drafts[5].summary,
-        "wing-navigation-client.tsx:41: drop the generic \"Wing icon\""
+        "wishlist-share-button.tsx: drop the price from the share text"
     );
     // Filed once per draft for this source, whichever run files it.
     let ids: Vec<String> = drafts.iter().map(|x| ft::draft_id("ABC-123", x)).collect();
@@ -165,7 +167,7 @@ fn the_stuck_run_s_seven_drafts_come_from_its_proposal() {
     );
     // In the source ticket's project, labelled like every CoderHelm ticket.
     assert_eq!(
-        ft::tracker("ABC-123", true, SITE, "acme/web", Some(true)),
+        ft::tracker("ABC-123", true, SITE, "acme/storefront", Some(true)),
         Tracker::Jira {
             project: "ABC".into(),
             site: SITE.into()
@@ -316,15 +318,15 @@ fn the_app_s_refusal_is_named_exactly() {
 #[test]
 fn without_jira_the_drafts_go_to_issues_or_the_comment_and_the_run_completes() {
     assert_eq!(
-        ft::tracker("#41", false, "", "acme/web", None),
+        ft::tracker("#41", false, "", "acme/storefront", None),
         Tracker::Github {
-            repo: "acme/web".into()
+            repo: "acme/storefront".into()
         }
     );
-    let t = ft::tracker("#41", false, "", "acme/web", Some(false));
+    let t = ft::tracker("#41", false, "", "acme/storefront", Some(false));
     let drafts = ft::drafts(&[], PROPOSAL);
     let c = ft::comment(&drafts, &[], &t);
     assert!(c.contains("They weren't filed because"), "{c}");
-    assert!(c.contains("7. Promotion alt quality"), "{c}");
+    assert!(c.contains("7. Gift card balance wording"), "{c}");
     assert!(!c.to_lowercase().contains("connect"), "{c}");
 }

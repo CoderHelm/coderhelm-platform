@@ -47,10 +47,10 @@ fn cfg() -> SecurityConfig {
     }
 }
 
-/// The repository as it stood: 180 findings in the bundle pull request,
-/// last written when it opened the day before, and 3 open with no fix yet.
+/// The repository as it stood: 40 findings in the bundle pull request,
+/// last written when it opened the day before, and 2 open with no fix yet.
 fn the_repository() -> Vec<(Finding, FindingState)> {
-    let mut all: Vec<(Finding, FindingState)> = (0..180)
+    let mut all: Vec<(Finding, FindingState)> = (0..40)
         .map(|i| {
             let (mut f, st) = in_pr(&format!("f{i:03}"), REPO, PR, TICKET);
             f.tier = Some(if i < 4 { Tier::P1 } else { Tier::P2 });
@@ -58,7 +58,7 @@ fn the_repository() -> Vec<(Finding, FindingState)> {
             (f, st)
         })
         .collect();
-    for i in 0..3 {
+    for i in 0..2 {
         let (mut f, mut st) = in_pr(&format!("n{i}"), REPO, PR, TICKET);
         f.status = Status::Open;
         f.pr = None;
@@ -95,7 +95,7 @@ async fn before_the_sweep_nothing_could_be_asked_for() {
             .iter()
             .filter(|r| *r == "already has an open PR")
             .count(),
-        180
+        40
     );
 }
 
@@ -108,7 +108,7 @@ async fn the_sweep_puts_yesterdays_stale_records_right_with_no_step_by_a_person(
     let now = day_after();
 
     let r = reconcile(&github, &mut all, &Scope::All, now).await;
-    assert_eq!((r.prs_read, r.released), (1, 180), "one read of GitHub");
+    assert_eq!((r.prs_read, r.released), (1, 40), "one read of GitHub");
     assert!(all.iter().all(|(f, _)| f.status != Status::PrOpen));
 
     // Each finding keeps who closed its pull request, when, and which.
@@ -131,21 +131,18 @@ async fn the_sweep_puts_yesterdays_stale_records_right_with_no_step_by_a_person(
         "{line}"
     );
 
-    // A person asks: every finding with a fix gets one. The 3 with no
+    // A person asks: every finding with a fix gets one. The 2 with no
     // fixed version are skipped for that reason, never for the pull request.
     let (fixes, reasons) = asked(&all, now);
-    assert_eq!(fixes, 180);
-    assert_eq!(reasons, vec!["no fixed version"; 3]);
+    assert_eq!(fixes, 40);
+    assert_eq!(reasons, vec!["no fixed version"; 2]);
 
     // Automatic fixes do not open the same bundle again against the
     // person's wishes: nothing is planned for a week, then it is.
     assert!(sec::plan_units(&all, &cfg(), now).is_empty());
     assert!(sec::plan_units(&all, &cfg(), now + Duration::days(6)).is_empty());
     let later = sec::plan_units(&all, &cfg(), now + Duration::days(8));
-    assert_eq!(
-        later.iter().map(|u| u.finding_ids.len()).sum::<usize>(),
-        180
-    );
+    assert_eq!(later.iter().map(|u| u.finding_ids.len()).sum::<usize>(), 40);
 
     // The same sweep again: one read, nothing written.
     let saves = github.saves();
@@ -164,7 +161,7 @@ async fn the_webhook_and_the_cancel_release_at_once_and_agree_with_the_sweep() {
         number: PR,
     };
     let r = reconcile(&github, &mut by_webhook, &scope, day_after()).await;
-    assert_eq!(r.released, 180);
+    assert_eq!(r.released, 40);
     // The sweep, had the webhook never arrived, ends in the same place.
     let mut by_sweep = the_repository();
     reconcile(&github, &mut by_sweep, &Scope::All, day_after()).await;
@@ -219,7 +216,7 @@ async fn github_not_answering_releases_nothing_and_the_next_sweep_heals() {
         day_after() + Duration::minutes(20),
     )
     .await;
-    assert_eq!(r.released, 180);
+    assert_eq!(r.released, 40);
 }
 
 #[tokio::test]
@@ -229,7 +226,7 @@ async fn retry_on_the_run_is_a_new_request_from_the_findings_as_they_are_now() {
         repo: REPO.into(),
         bundle: true,
         ticket: TICKET.into(),
-        finding_ids: ids(&all)[..180].to_vec(),
+        finding_ids: ids(&all)[..40].to_vec(),
         ..Default::default()
     };
     let now = day_after();
@@ -248,7 +245,7 @@ async fn retry_on_the_run_is_a_new_request_from_the_findings_as_they_are_now() {
     // One was fixed another way since the plan was made.
     all[7].0.status = Status::Fixed;
     let asked = mark_retry(&mut all, &unit, "admin@example.com", now);
-    assert_eq!(asked.len(), 179);
+    assert_eq!(asked.len(), 39);
     assert!(!asked.contains(&all[7].0.id));
 
     // The request starts as any a person made: one pull request for the
@@ -256,7 +253,7 @@ async fn retry_on_the_run_is_a_new_request_from_the_findings_as_they_are_now() {
     let units = sec::requested_units(&all, &cfg(), now);
     assert_eq!(units.len(), 1);
     let new = &units[0];
-    assert_eq!(new.finding_ids.len(), 179);
+    assert_eq!(new.finding_ids.len(), 39);
     assert!(new.bundle);
     assert_ne!(new.ticket, TICKET, "a new run, not the old plan");
     assert_ne!(new.branch, "", "on a branch of its own");

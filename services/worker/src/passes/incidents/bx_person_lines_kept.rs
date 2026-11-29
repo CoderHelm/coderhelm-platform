@@ -21,30 +21,30 @@ use crate::clients::github::{person_commits, FileOp};
 use common::person_lines::{guard, note, refusal, PersonEdit, Undo, NOTE_MARKER};
 use serde_json::json;
 
-const SPEC: &str = "e2e/tests/browse/slot-booking.spec.ts";
+const SPEC: &str = "e2e/tests/account/wishlist.spec.ts";
 
 /// The spec as the person left it: two failing assertions out, the
-/// book button found by its new name.
+/// move button found by its new name.
 const PERSONS_SPEC: &str = "\
 import { test, expect } from '@playwright/test';
 
-test('booking page embeds the portal', async ({ page }) => {
-  await page.goto('/library-a/slots/book');
-  await expect(page.frameLocator('iframe').first()).toBeTruthy();
-  await page.getByRole('button', { name: 'Book now' }).click();
+test('wishlist keeps a saved title', async ({ page }) => {
+  await page.goto('/account/wishlist');
+  await expect(page.getByTestId('wishlist-row').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Move to cart' }).click();
 });
 ";
 
 /// The person's commit, as GitHub's patch shows it.
 const PERSONS_PATCH: &str = "\
 @@ -3,8 +3,6 @@ import { test, expect } from '@playwright/test';
- test('booking page embeds the portal', async ({ page }) => {
-   await page.goto('/library-a/slots/book');
--  await expect(page.getByRole('heading', { name: 'Slot Booking' })).toBeVisible();
--  await expect(page.getByRole('dialog', { name: 'Book' }).getByRole('heading', { name: 'Price Per Night' })).toBeVisible();
-   await expect(page.frameLocator('iframe').first()).toBeTruthy();
--  await page.getByRole('button', { name: 'Book' }).click();
-+  await page.getByRole('button', { name: 'Book now' }).click();
+ test('wishlist keeps a saved title', async ({ page }) => {
+   await page.goto('/account/wishlist');
+-  await expect(page.getByRole('heading', { name: 'My Wishlist' })).toBeVisible();
+-  await expect(page.getByRole('region', { name: 'Saved' }).getByRole('cell', { name: 'Paperback' })).toBeVisible();
+   await expect(page.getByTestId('wishlist-row').first()).toBeVisible();
+-  await page.getByRole('button', { name: 'Add' }).click();
++  await page.getByRole('button', { name: 'Move to cart' }).click();
  });
 ";
 
@@ -53,17 +53,17 @@ const PERSONS_PATCH: &str = "\
 const ROUNDS_SPEC: &str = "\
 import { test, expect } from '@playwright/test';
 
-test('booking page embeds the portal', async ({ page }) => {
-  await page.goto('/library-a/slots/book');
-  await expect(page.getByRole('heading', { name: 'Slot Booking' })).toBeVisible();
-  await expect(page.getByRole('dialog', { name: 'Book' }).getByRole('heading', { name: 'Price Per Night' })).toBeVisible();
-  await expect(page.frameLocator('iframe').first()).toBeTruthy();
-  await page.getByRole('button', { name: 'Book' }).click();
+test('wishlist keeps a saved title', async ({ page }) => {
+  await page.goto('/account/wishlist');
+  await expect(page.getByRole('heading', { name: 'My Wishlist' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Saved' }).getByRole('cell', { name: 'Paperback' })).toBeVisible();
+  await expect(page.getByTestId('wishlist-row').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Add' }).click();
 });
 
-test('booking page has a title', async ({ page }) => {
-  await page.goto('/library-a/slots/book');
-  await expect(page).toHaveTitle(/Book/);
+test('wishlist page has a title', async ({ page }) => {
+  await page.goto('/account/wishlist');
+  await expect(page).toHaveTitle(/Wishlist/);
 });
 ";
 
@@ -75,17 +75,17 @@ fn persons_edit() -> PersonEdit {
 fn a_round_that_writes_back_what_a_person_removed_commits_only_its_own_change() {
     let g = guard(SPEC, Some(PERSONS_SPEC), ROUNDS_SPEC, &[persons_edit()]);
     // The person's fix stands.
-    assert!(!g.content.contains("Price Per Night"), "{}", g.content);
-    assert!(!g.content.contains("'Slot Booking'"));
-    assert!(g.content.contains("name: 'Book now'"));
-    assert!(!g.content.contains("{ name: 'Book' }).click()"));
+    assert!(!g.content.contains("Paperback"), "{}", g.content);
+    assert!(!g.content.contains("'My Wishlist'"));
+    assert!(g.content.contains("name: 'Move to cart'"));
+    assert!(!g.content.contains("{ name: 'Add' }).click()"));
     // The round's own new test goes through.
-    assert!(g.content.contains("booking page has a title"));
+    assert!(g.content.contains("wishlist page has a title"));
     assert!(g
         .kept
         .iter()
         .all(|k| k.undo == Undo::RestoresWhatTheyRemoved || k.undo == Undo::RemovesTheirLine));
-    assert!(g.kept.iter().any(|k| k.line.contains("Price Per Night")));
+    assert!(g.kept.iter().any(|k| k.line.contains("Paperback")));
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn a_write_that_only_reverts_the_person_is_refused_with_why() {
     // The second commit: the spec restored from an older commit, nothing
     // else.
     let older = ROUNDS_SPEC
-        .split("\ntest('booking page has a title'")
+        .split("\ntest('wishlist page has a title'")
         .next()
         .unwrap();
     let g = guard(SPEC, Some(PERSONS_SPEC), older, &[persons_edit()]);

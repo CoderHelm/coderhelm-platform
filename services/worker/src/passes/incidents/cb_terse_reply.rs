@@ -27,11 +27,11 @@ use crate::passes::branch_update::{asks_rebase, reply, MergeWhy, Outcome};
 const T0: i64 = 1_900_000_000_000;
 const SHA: &str = "7c0ffee3a9d1b5";
 
-/// What the model wrote (names changed).
-const LONG_REPLY: &str = "@sam you asked for a rebase with main: the branch is now up to date with main as a merge commit (7c0ffee), because force pushes aren't allowed here, so the result is the same code as a rebase. It's pushed to [pull request #482](https://github.com/acme/web/pull/482).";
+/// A long reply of the kind the model wrote.
+const LONG_REPLY: &str = "@sam you asked for a rebase with main: the branch is now up to date with main as a merge commit (7c0ffee), because force pushes aren't allowed here, so the result is the same code as a rebase. It's pushed to [pull request #64](https://github.com/acme/storefront/pull/64).";
 
 fn place() -> Place {
-    Place::github("acme", "web", 482)
+    Place::github("acme", "storefront", 64)
 }
 
 /// The thread: CoderHelm's status from earlier, then sam's comment.
@@ -41,7 +41,7 @@ fn thread(also_after: bool) -> View {
         author: "sam".into(),
         text: "@CoderHelm rebase with main".into(),
         at_ms: T0 + 60_000,
-        url: "https://github.com/acme/web/pull/482#issuecomment-900".into(),
+        url: "https://github.com/acme/storefront/pull/64#issuecomment-900".into(),
         ..Default::default()
     }];
     if also_after {
@@ -118,8 +118,8 @@ impl Composer for Recorded {
 
 fn facts() -> Facts {
     Facts::default()
-        .github_pr("acme/web", 482, "Slot map page", "open")
-        .github_commit("acme/web", SHA, "Merge main into coderhelm/abc-1")
+        .github_pr("acme/storefront", 64, "Settings page", "open")
+        .github_commit("acme/storefront", SHA, "Merge main into coderhelm/abc-1")
         .state("the branch update is pushed")
 }
 
@@ -203,7 +203,7 @@ async fn whatever_a_model_writes_the_thread_rules_hold() {
     assert_eq!(model.0.load(Ordering::SeqCst), 1);
     assert_eq!(log.len(), 1, "{log:?}");
     let body = log[0].strip_prefix("reply 900: ").expect("a reply to sam");
-    for never in ["> ", "replying to", "@sam", "you asked", "pull/482", "#482"] {
+    for never in ["> ", "replying to", "@sam", "you asked", "pull/64", "#64"] {
         assert!(!body.contains(never), "{never}: {body}");
     }
     assert!(body.contains("7c0ffee"), "{body}");
@@ -235,12 +235,12 @@ async fn under_an_older_comment_the_reply_quotes_it_and_nothing_more() {
 #[test]
 fn the_old_reply_breaks_the_rules_and_tidy_fixes_what_it_can() {
     let old = format!(
-        "> @CoderHelm rebase with main\n\n@sam, replying to [your comment](https://github.com/acme/web/pull/482#issuecomment-900).\n\n{LONG_REPLY}"
+        "> @CoderHelm rebase with main\n\n@sam, replying to [your comment](https://github.com/acme/storefront/pull/64#issuecomment-900).\n\n{LONG_REPLY}"
     );
     assert!(!lint_on(&old, &place()).is_empty());
     let after = tidy(&old, &place());
     assert!(
-        !after.contains("replying to") && !after.contains("@sam") && !after.contains("pull/482"),
+        !after.contains("replying to") && !after.contains("@sam") && !after.contains("pull/64"),
         "{after}"
     );
     assert!(!after.to_lowercase().contains("you asked"), "{after}");

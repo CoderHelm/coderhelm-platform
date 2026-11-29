@@ -34,20 +34,19 @@ use crate::passes::reviewer_guide::{Check, State};
 const HEAD: &str = "5ab6c7d8e9f00112233445566778899aabbccdde";
 const PAGE_ID: &str = "7e1d2c3b-4a59-4687-b0a1-c2d3e4f5a6b7";
 
-/// The description as the writer before the upgrade left it (names made
-/// up): its lead with the checks frozen as running, the written prose, and
+/// The description as the writer before the upgrade left it: its lead with the checks frozen as running, the written prose, and
 /// the older reviewer block beside the lead.
 fn written_before() -> String {
     format!(
         "<!-- coderhelm:lead -->
-<!-- coderhelm:body v1 ticket=HARBOR-12 head=5ab6c7d -->
-Adds a length warning to the banner block's caption in the Studio (HARBOR-12).<!-- ch:summary-end -->
+<!-- coderhelm:body v1 ticket=SHOP-40 head=5ab6c7d -->
+Adds a length warning to the gift message box at checkout (SHOP-40).<!-- ch:summary-end -->
 
 ### Review focus
 
-- Approach: decide whether this does what HARBOR-12 asks. CoderHelm's conclusion: nothing is out of the ordinary.
-- Read first: `apps/studio/blocks/banner-validation.ts` (the largest change to code).
-- See it: Studio: Home page ({PAGE_ID}), banner caption field.
+- Approach: decide whether this does what SHOP-40 asks. CoderHelm's conclusion: nothing is out of the ordinary.
+- Read first: `apps/storefront/src/checkout/gift-message-limit.ts` (the largest change to code).
+- See it: Checkout, gift options step ({PAGE_ID}), message field.
 
 **Rollback:** Revert this pull request; nothing outside the code changes with it.
 
@@ -61,21 +60,21 @@ On 5ab6c7d (head of this PR):
 | Unit tests (CI) | Not run: still running when this was written |
 | Type check (CI) | Not run: still running when this was written |
 | Build (CI) | Not run: still running when this was written |
-| Test Coverage Report (CI) | Not run: still running when this was written |
+| Coverage summary (CI) | Not run: still running when this was written |
 
 <!-- /coderhelm:lead -->
 
 ## Summary
 
-Adds a length warning to the banner block's caption in the Studio.
+Adds a length warning to the gift message box at checkout.
 
 ## Changes
 
-* `apps/studio/blocks/banner-validation.ts`: the length rule.
+* `apps/storefront/src/checkout/gift-message-limit.ts`: the length rule.
 
 <!-- coderhelm:reviewer-guide -->
 **For the reviewer**
-* **Look first:** `apps/studio/blocks/banner-validation.ts`, the largest change to code.
+* **Look first:** `apps/storefront/src/checkout/gift-message-limit.ts`, the largest change to code.
 * **Roll back:** revert this pull request; nothing outside the code changes with it.
 <!-- /coderhelm:reviewer-guide -->
 "
@@ -104,7 +103,7 @@ fn rebuilt(body: &str) -> String {
     }
     let body = &description::fresh_base(body);
     let files = vec![(
-        "apps/studio/blocks/banner-validation.ts".to_string(),
+        "apps/storefront/src/checkout/gift-message-limit.ts".to_string(),
         "added".to_string(),
         format!("@@ -1 +1,18 @@\n{}", "+line\n".repeat(18)),
     )];
@@ -129,10 +128,10 @@ fn rebuilt(body: &str) -> String {
         run_url: "",
         notes: vec![],
         evidence: vec![],
-        repo_url: "https://github.com/acme/site",
+        repo_url: "https://github.com/acme/storefront",
     });
     let shaped =
-        description_facts::shape_for(body, "Warn on long banner captions", facts, None, None);
+        description_facts::shape_for(body, "Warn on long gift messages", facts, None, None);
     let next = description::with_stamp(&shaped.body, HEAD);
     // What `description::save` writes.
     let reviewed = common::pr_review::review(&description::clean(&next));
@@ -188,18 +187,18 @@ fn an_old_layout_description_on_an_unchanged_head_is_rebuilt_once() {
 #[test]
 fn an_old_description_without_markers_keeps_no_old_line() {
     let unmarked = format!(
-        "Adds a length warning to the banner block's caption in the Studio (HARBOR-12).
+        "Adds a length warning to the gift message box at checkout (SHOP-40).
 
 ### Review focus
 
-- Approach: decide whether this does what HARBOR-12 asks. CoderHelm's conclusion: nothing is out of the ordinary.
-- Read first: `apps/studio/blocks/banner-validation.ts` (the largest change to code).
-- See it: Studio: Home page ({PAGE_ID}), banner caption field.
+- Approach: decide whether this does what SHOP-40 asks. CoderHelm's conclusion: nothing is out of the ordinary.
+- Read first: `apps/storefront/src/checkout/gift-message-limit.ts` (the largest change to code).
+- See it: Checkout, gift options step ({PAGE_ID}), message field.
 
 **For the reviewer**
-* **Look first:** `apps/studio/blocks/banner-validation.ts`, the largest change to code.
+* **Look first:** `apps/storefront/src/checkout/gift-message-limit.ts`, the largest change to code.
 * **Roll back:** revert this pull request; nothing outside the code changes with it.
-* **Not verified on `5ab6c7d`:** `Lint` (still running); `Studio build` (did not run).
+* **Not verified on `5ab6c7d`:** `Lint` (still running); `Storybook build` (did not run).
 
 **Rollback:** Revert this pull request; nothing outside the code changes with it.
 
@@ -211,7 +210,7 @@ fn an_old_description_without_markers_keeps_no_old_line() {
 | Unit tests (CI) | Not run: still running when this was written |
 | Type check (CI) | Not run: still running when this was written |
 | Build (CI) | Not run: still running when this was written |
-| Test Coverage Report (CI) | Not run: still running when this was written |
+| Coverage summary (CI) | Not run: still running when this was written |
 
 Closes #12
 "
@@ -228,7 +227,7 @@ Closes #12
         "For the reviewer",
         "nothing is out of the ordinary",
         "(still running)",
-        "Test Coverage Report",
+        "Coverage summary",
         PAGE_ID,
     ] {
         assert!(!new.contains(line), "{line:?} is still in: {new}");
@@ -423,7 +422,7 @@ Fixes #34
         run_url: "",
         notes: vec![],
         evidence: vec![],
-        repo_url: "https://github.com/acme/site",
+        repo_url: "https://github.com/acme/storefront",
     });
     let shaped = description_facts::shape_for(&base, "Fix GHSA-xxxx-0011", facts, None, None);
     let next = description::with_stamp(&shaped.body, HEAD);

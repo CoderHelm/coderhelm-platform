@@ -1,4 +1,4 @@
-//! k. A ticket about a wrong tour time (a schedule data fix) failed in
+//! l. A ticket about a wrong shipping cutoff (a warehouse data fix) failed in
 //! the plan pass at its time limit: "The step reached its time limit and
 //! the run couldn't continue in a fresh step: no work is committed to
 //! continue from." It planned (with two reviewers and a revision), switched
@@ -28,24 +28,24 @@ use crate::passes::{plan_judge, ticket_history::TicketHistory};
 
 const OLD: &str = "no work is committed to continue from";
 
-/// The schedule data fix the planner wrote: one migration that sets the
-/// right start time and bumps `updated_at`, with the release block the old
+/// The warehouse data fix the planner wrote: one migration that sets the
+/// right cutoff time and bumps `updated_at`, with the release block the old
 /// check pushed it to write, and both environments listed as unchecked.
-fn schedule_fix() -> PlanResult {
+fn cutoff_fix() -> PlanResult {
     PlanResult {
-        proposal: "Correct the Saturday sunset tour from 9am to 8am.".into(),
-        design: "A data migration runs UPDATE tour_schedule SET start_time = '08:00', \
-                 updated_at = now() WHERE tour_id = 42. No schema change."
+        proposal: "Move the east warehouse's same-day shipping cutoff from 2pm to 3pm.".into(),
+        design: "A data migration runs UPDATE shipping_cutoff SET cutoff = '15:00', \
+                 updated_at = now() WHERE warehouse_id = 7. No schema change."
             .into(),
-        tasks: "- [ ] src/database/migrations/1900000000000-FixTourTime.ts: [create] Set the \
-                tour's start time to 08:00 and bump updated_at\n"
+        tasks: "- [ ] src/migrations/2030000000000-FixShippingCutoff.ts: [create] Set the \
+                warehouse's cutoff to 15:00 and bump updated_at\n"
             .into(),
-        spec: "Given the tour page, the Saturday time reads 8am.".into(),
+        spec: "Given the checkout page, the same-day cutoff reads 3pm.".into(),
         repo_tasks: vec![],
         fix: Some(FixDecision {
-            cause: "The tour is stored with a 9am start; the ticket says 8am.".into(),
+            cause: "The warehouse is stored with a 2pm cutoff; the ticket says 3pm.".into(),
             evidence: FixEvidence {
-                data_shows: "tour_schedule row 42 has start_time 09:00".into(),
+                data_shows: "shipping_cutoff row 7 has cutoff 14:00".into(),
                 environments: vec![
                     EnvCheck {
                         env: "production".into(),
@@ -64,7 +64,7 @@ fn schedule_fix() -> PlanResult {
                 fields: vec![FieldChange {
                     old: vec!["updated_at".into()],
                     new: String::new(),
-                    types: vec!["tour_schedule".into()],
+                    types: vec!["shipping_cutoff".into()],
                 }],
                 ..Default::default()
             }),
@@ -215,8 +215,8 @@ fn the_pipeline_hands_planning_off_and_bounds_the_replans() {
 }
 
 #[test]
-fn a_schedule_data_fix_owes_no_release_split_and_no_environment_proof() {
-    let plan = schedule_fix();
+fn a_warehouse_data_fix_owes_no_release_split_and_no_environment_proof() {
+    let plan = cutoff_fix();
     let g = release_plan::plan_gaps(&plan, &Mechanics::default());
     assert!(
         !g.iter().any(|x| x.contains("removes `updated_at`")),
@@ -227,7 +227,7 @@ fn a_schedule_data_fix_owes_no_release_split_and_no_environment_proof() {
         "{g:?}"
     );
     // No release at all: a data migration that removes nothing needs none.
-    let mut bare = schedule_fix();
+    let mut bare = cutoff_fix();
     bare.fix.as_mut().unwrap().release = None;
     assert!(release_plan::plan_gaps(&bare, &Mechanics::default()).is_empty());
     // Its claims are about one stored row, not an environment.

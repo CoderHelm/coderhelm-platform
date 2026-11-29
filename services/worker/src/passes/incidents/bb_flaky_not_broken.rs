@@ -64,8 +64,8 @@ fn logs() -> String {
 
 fn changed() -> Vec<String> {
     vec![
-        "apps/web/src/components/card-block.tsx".to_string(),
-        "apps/studio/schemas/card.ts".to_string(),
+        "apps/storefront/src/catalog/title-card.tsx".to_string(),
+        "apps/storefront/src/catalog/title-card.css".to_string(),
     ]
 }
 
@@ -136,7 +136,8 @@ fn broken_is_never_waved_through_as_flaky() {
     let failing = vec![WORKFLOW.to_string()];
     // The failure names a file the pull request changed: the change's,
     // whatever the record says.
-    let own = "  1) e2e/cards.spec.ts:12:3\n    at apps/web/src/components/card-block.tsx:40:9";
+    let own =
+        "  1) e2e/catalog.spec.ts:20:5\n    at apps/storefront/src/catalog/title-card.tsx:30:7";
     let touch = fc::touch(own, &changed());
     assert!(matches!(touch, Touch::Changed(_)));
     let j = fc::judge(&failing, &[], &touch, None, &record(), 61, now());

@@ -1,11 +1,11 @@
-//! bl. A ticket asked for a Studio warning when a listing summary runs past
-//! 200 characters. CoderHelm made the change and opened the pull request,
+//! bl. A ticket asked for a warning in the admin app when a title's blurb
+//! runs past 300 characters. CoderHelm made the change and opened the pull request,
 //! and its description read:
 //!
 //! - several checks as "Not run: still running when this was written", in the
 //!   results table, never changed when they finished;
 //! - "Needed from you: give CoderHelm the deploy credentials for this
-//!   environment or run `cd apps/studio && npm run deploy:staging` once ...
+//!   environment or run `cd apps/admin && npm run deploy:staging` once ...
 //!   Why a person: a credential only a person holds", in a repository that
 //!   deploys staging from a pull request label CoderHelm adds itself, and
 //!   with no attempt behind the credential claim;
@@ -13,7 +13,7 @@
 //!   way back twice ("Rollback" and "Roll back"), from its lead and an older
 //!   "For the reviewer" block;
 //! - "CoderHelm's conclusion: nothing is out of the ordinary";
-//! - a Studio page by its raw document id beside its name;
+//! - an admin page by its raw record id beside its name;
 //! - "Not verified on ...: ... (still running); ... (did not run)" as one
 //!   line.
 //!
@@ -50,12 +50,12 @@ use crate::passes::reviewer_guide::{Check, State};
 
 const HEAD: &str = "abc1234a0b1c2d3e4f5061728394a5b6c7d8e9f0";
 const PAGE_ID: &str = "0f3c2a1b-9d8e-4c7b-a6f5-e4d3c2b1a0f9";
-const DEPLOY: &str = "cd apps/studio && npm run deploy:staging";
+const DEPLOY: &str = "cd apps/admin && npm run deploy:staging";
 
-/// The description as it was posted (names made up), lead and old block.
+/// The description as it was posted, lead and old block.
 fn posted_before() -> String {
     format!(
-        "Adds a Studio warning on the listing block summary when it is longer than 200 characters (HARBOR-88).
+        "Adds an admin warning on a title's blurb when it is longer than 300 characters (SHOP-77).
 
 ### Needed from you
 
@@ -67,16 +67,16 @@ fn posted_before() -> String {
 
 ### Review focus
 
-- Approach: decide whether this does what HARBOR-88 asks. CoderHelm's conclusion: nothing is out of the ordinary.
-- Read first: `apps/studio/schemaTypes/blocks/listing-block-validation.ts` (the largest change to code, 20 added lines); then the other 2 files.
-- See it: Studio: Slots page ({PAGE_ID}), listing Summary field.
+- Approach: decide whether this does what SHOP-77 asks. CoderHelm's conclusion: nothing is out of the ordinary.
+- Read first: `apps/admin/src/catalog/blurb-limit.ts` (the largest change to code, 20 added lines); then the other 2 files.
+- See it: Admin: Titles editor ({PAGE_ID}), Blurb field.
 
 **For the reviewer**
-* **Look first:** `apps/studio/schemaTypes/blocks/listing-block-validation.ts`, the largest change to code (20 added lines).
+* **Look first:** `apps/admin/src/catalog/blurb-limit.ts`, the largest change to code (20 added lines).
 * **Roll back:** revert this pull request; nothing outside the code changes with it.
-* **Not verified on `abc1234`:** `Test Coverage Report` (still running); `E2E after staging deploy` (did not run).
+* **Not verified on `abc1234`:** `coverage` (still running); `e2e (stage)` (did not run).
 
-**Risk:** Low. One schema file and its test.
+**Risk:** Low. One validation file and its test.
 
 **Rollback:** Revert this pull request; nothing outside the code changes with it.
 
@@ -86,7 +86,7 @@ On abc1234 (head of this PR):
 
 | Check | Result |
 |---|---|
-| Test Coverage Report (CI) | Not run: still running when this was written |
+| coverage (CI) | Not run: still running when this was written |
 | Lint (CI) | Not run: still running when this was written |
 "
     )
@@ -105,17 +105,17 @@ fn files() -> Vec<(String, String, String)> {
     let patch = |n: usize| format!("@@ -1 +1,{n} @@\n{}", "+line\n".repeat(n));
     vec![
         (
-            "apps/studio/schemaTypes/blocks/listing-block-validation.ts".into(),
+            "apps/admin/src/catalog/blurb-limit.ts".into(),
             "added".into(),
             patch(20),
         ),
         (
-            "apps/studio/schemaTypes/blocks/listing-block.ts".into(),
+            "apps/admin/src/catalog/title-form.ts".into(),
             "modified".into(),
             patch(3),
         ),
         (
-            "apps/studio/schemaTypes/blocks/listing-block-validation.test.ts".into(),
+            "apps/admin/src/catalog/blurb-limit.test.ts".into(),
             "added".into(),
             patch(12),
         ),
@@ -123,30 +123,24 @@ fn files() -> Vec<(String, String, String)> {
 }
 
 fn checks(state: State) -> Vec<Check> {
-    [
-        "Test Coverage Report",
-        "Lint",
-        "Type check",
-        "Unit tests",
-        "Build",
-    ]
-    .iter()
-    .map(|n| Check {
-        name: n.to_string(),
-        url: format!("https://ci.example.com/{}", n.replace(' ', "-")),
-        state,
-    })
-    .collect()
+    ["coverage", "Lint", "Type check", "Unit tests", "Build"]
+        .iter()
+        .map(|n| Check {
+            name: n.to_string(),
+            url: format!("https://ci.example.com/{}", n.replace(' ', "-")),
+            state,
+        })
+        .collect()
 }
 
 /// The run's outside work, as the planner wrote it: the staging deploy
 /// handed to a person, and the page to look at by its id.
 fn the_note() -> OutsideChange {
     OutsideChange {
-        system: "the Studio on staging".into(),
-        change: "Deploy the Studio so the warning shows to editors".into(),
+        system: "the admin app on stage".into(),
+        change: "Deploy the admin app so the warning shows to editors".into(),
         steps: vec![NoteStep {
-            step: "Deploy the Studio schema to staging".into(),
+            step: "Deploy the admin app to stage".into(),
             by: "person".into(),
             owner: "a person on the team".into(),
             how: DEPLOY.into(),
@@ -157,10 +151,10 @@ fn the_note() -> OutsideChange {
             ..Default::default()
         }],
         confirm: Some(Confirm {
-            query: "*[_type == \"listingBlock\"][0]{_type, \"len\": length(summary)}".into(),
-            expect: "{_type: listingBlock, len: 240}".into(),
-            page: format!("Studio: Slots page ({PAGE_ID}), listing Summary field"),
-            result: "[{\"_type\":\"listingBlock\",\"len\":240}]".into(),
+            query: "SELECT id, length(blurb) AS len FROM titles WHERE id = 'T-100'".into(),
+            expect: "{id: T-100, len: 320}".into(),
+            page: format!("Admin: Titles editor ({PAGE_ID}), Blurb field"),
+            result: "[{\"id\":\"T-100\",\"len\":320}]".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -180,7 +174,7 @@ fn the_repo() -> Abilities {
     }
 }
 
-const WRITTEN: &str = "## Description\n\nAdds a Studio warning on the listing block summary past 200 characters.\n\n## Changes\n\n* `apps/studio/schemaTypes/blocks/listing-block-validation.ts`: the length rule.\n* `apps/studio/schemaTypes/blocks/listing-block.ts`: uses it.\n\n## Type of change\n\n- [x] New feature\n";
+const WRITTEN: &str = "## Description\n\nAdds an admin warning on a title's blurb past 300 characters.\n\n## Changes\n\n* `apps/admin/src/catalog/blurb-limit.ts`: the length rule.\n* `apps/admin/src/catalog/title-form.ts`: uses it.\n\n## Type of change\n\n- [x] New feature\n";
 
 const TEMPLATE: &str = "## Description\n<!-- What and why -->\n\n## Type of change\n- [ ] Bug fix\n- [ ] New feature\n\n## How has this been tested?\n\n## Checklist\n- [ ] I have read the contributing guide\n";
 
@@ -199,8 +193,8 @@ fn built(state: State, template: Option<&str>) -> (String, common::pr_facts::Fac
         floor: &floor,
         checks: Some(&checks),
         why: Some(Why {
-            reference: "HARBOR-88".into(),
-            title: "Warn on long listing summaries".into(),
+            reference: "SHOP-77".into(),
+            title: "Warn on long title blurbs".into(),
             url: String::new(),
         }),
         dependency: None,
@@ -208,11 +202,11 @@ fn built(state: State, template: Option<&str>) -> (String, common::pr_facts::Fac
         run_url: "https://app.example.com/runs/detail?id=run-88",
         notes: vec![],
         evidence: vec![],
-        repo_url: "https://github.com/acme/site",
+        repo_url: "https://github.com/acme/storefront",
     });
     let shaped = description_facts::shape_for(
         WRITTEN,
-        "HARBOR-88: Warn on long listing summaries",
+        "SHOP-77: Warn on long title blurbs",
         f,
         None,
         template,
@@ -253,7 +247,7 @@ fn the_final_review_fixes_the_posted_description() {
         end.never_says(old);
     }
     assert!(end.says("| Lint (CI) | Running; updated here when it ends |"));
-    assert!(end.says("**Still running on `abc1234`:** `Test Coverage Report`"));
+    assert!(end.says("**Still running on `abc1234`:** `coverage`"));
     assert_eq!(
         r.body
             .matches("revert this pull request; nothing outside")
@@ -265,7 +259,7 @@ fn the_final_review_fixes_the_posted_description() {
         "{}",
         r.body
     );
-    assert!(end.says("See it: Studio: Slots page, listing Summary field."));
+    assert!(end.says("See it: Admin: Titles editor, Blurb field."));
 }
 
 /// 2. The run's own build: no running check as a result, rebuilt until the
@@ -306,7 +300,7 @@ fn the_description_is_built_with_nothing_frozen_doable_or_said_twice() {
     let deploy = facts
         .steps
         .iter()
-        .find(|s| s.what.contains("Deploy the Studio"))
+        .find(|s| s.what.contains("Deploy the admin app"))
         .expect("the deploy step");
     assert!(deploy.owner.eq_ignore_ascii_case("coderhelm"), "{deploy:?}");
     // The final review has nothing left to fix in it.
@@ -340,7 +334,7 @@ fn the_template_is_the_structure() {
     assert!(at("## How has this been tested?") < at("## Checklist"));
     // The summary under Description, the review focus after it, the checks
     // under the testing section, the writer's ticked box kept.
-    assert!(at("## Description") < at("Adds a Studio warning"));
+    assert!(at("## Description") < at("Adds an admin warning"));
     assert!(at("### Review focus") < at("## Type of change"));
     assert!(at("## How has this been tested?") < at("| Check | Result |"));
     assert!(seen.contains("- [x] New feature"), "{seen}");
@@ -362,11 +356,11 @@ fn the_template_is_the_structure() {
 fn outside_work_never_stops_the_change_or_the_pull_request() {
     let outside = FixDecision {
         fix_location: FixLocation::OutsideCode,
-        cause: "Editors need the warning in the Studio.".into(),
+        cause: "Editors need the warning in the admin app.".into(),
         outside_change: Some(the_note()),
         ..Default::default()
     };
-    let tasks = "- [ ] apps/studio/schemaTypes/blocks/listing-block-validation.ts: the length rule";
+    let tasks = "- [ ] apps/admin/src/catalog/blurb-limit.ts: the length rule";
     assert_eq!(
         fix_location::route_for_plan(Some(&outside), tasks),
         Way::CodeAndOutside,
@@ -406,15 +400,15 @@ fn label_repo() -> Abilities {
     let files: Vec<(String, String)> = vec![
         (
             ".github/workflows/deploy-staging.yml".into(),
-            "name: Deploy staging\non:\n  pull_request:\n    types: [labeled, synchronize]\njobs:\n  deploy:\n    if: contains(github.event.pull_request.labels.*.name, 'deploy-staging')\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: cd apps/studio && npm run deploy:staging\n".into(),
+            "name: Deploy staging\non:\n  pull_request:\n    types: [labeled, synchronize]\njobs:\n  deploy:\n    if: contains(github.event.pull_request.labels.*.name, 'deploy-staging')\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: cd apps/admin && npm run deploy:staging\n".into(),
         ),
         (
             ".github/workflows/deploy-production.yml".into(),
             "name: Deploy production\non:\n  workflow_dispatch:\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run deploy:production\n".into(),
         ),
         (
-            "apps/studio/package.json".into(),
-            "{\"scripts\": {\"deploy:staging\": \"node scripts/ship.js --env staging\", \"deploy:production\": \"node scripts/ship.js --env production\"}}".into(),
+            "apps/admin/package.json".into(),
+            "{\"scripts\": {\"deploy:staging\": \"node scripts/release.js stage\", \"deploy:production\": \"node scripts/release.js prod\"}}".into(),
         ),
     ];
     let tree: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
@@ -460,7 +454,7 @@ fn a_label_triggered_staging_deploy_job_is_coderhelms() {
     // person: the gate says what the attempt found, not a guess.
     let tried = common::person_gate::Ask {
         kind: common::person_gate::Kind::Attempt,
-        text: "Deploy the Studio schema to staging".into(),
+        text: "Deploy the admin app to stage".into(),
         how: DEPLOY.into(),
         why_not: "the deploy token is missing; provide the token in the sandbox secrets".into(),
         ..Default::default()
@@ -543,7 +537,7 @@ fn the_deploy_step_is_executed_not_only_reworded() {
 fn feedback_naming_outside_work_keeps_the_code_change() {
     let coded = FixDecision {
         fix_location: FixLocation::Code,
-        cause: "Editors need the warning in the Studio.".into(),
+        cause: "Editors need the warning in the admin app.".into(),
         ..Default::default()
     };
     assert_eq!(
@@ -562,7 +556,7 @@ fn feedback_naming_outside_work_keeps_the_code_change() {
     let d = fix_location::with_outside_part(
         Some(&coded),
         "the CMS",
-        "Set the limit field on the listing type",
+        "Set the limit field on the title type",
     );
     assert_eq!(d.fix_location, FixLocation::Both);
     assert_eq!(fix_location::route(Some(&d)), Way::CodeAndOutside);

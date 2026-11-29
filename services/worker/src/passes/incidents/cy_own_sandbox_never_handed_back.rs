@@ -31,20 +31,20 @@ use super::fixture::*;
 use crate::passes::own_review_ledger::{self as ledger, Approach, Blocker, Ledger, Plan};
 use common::agent_policy::sandbox::{domain_allowed, own_hosts, run_allowlist};
 
-const STAGING: &str = "staging-web.example.com";
-const PREVIEW: &str = "pr-12.preview-web.example.com";
+const STAGING: &str = "stage.shop.example.com";
+const PREVIEW: &str = "pr-30.preview.shop.example.com";
 const FINDING: &str =
-    "Fix is unproven: no repeat run shows the test passes (`e2e/pages/browse-pages.ts:352`)";
+    "Fix is unproven: no repeat run shows the test passes (`e2e/pages/search-results.ts:40`)";
 
-/// The round's account, as the run wrote it.
+/// The round's account.
 fn blocked_account() -> String {
     format!(
-        "I couldn't do the 20 repeat runs the review asks for. The sandbox's network allowlist \
+        "I couldn't do the 10 repeat runs the review asks for. The sandbox's network allowlist \
          blocks both sites the test can run against.\n\
-         - Against staging: 20 of 20 failed with `net::ERR_TUNNEL_CONNECTION_FAILED`. The \
+         - Against staging: 10 of 10 failed with `net::ERR_TUNNEL_CONNECTION_FAILED`. The \
          sandbox log says `CODERHELM_EGRESS_BLOCKED {STAGING}`.\n\n\
-         NEEDS A PERSON: {FINDING} :: outside_reach :: Add `{STAGING}` and `*.preview-web.example.com` \
-         to CoderHelm's sandbox network allowlist, or run the spec with --repeat-each=20 from a \
+         NEEDS A PERSON: {FINDING} :: outside_reach :: Add `{STAGING}` and `*.preview.shop.example.com` \
+         to CoderHelm's sandbox network allowlist, or run the spec with --repeat-each=10 from a \
          machine that can reach the preview."
     )
 }
@@ -57,7 +57,7 @@ fn blocked_log() -> Vec<serde_json::Value> {
             "type": "tool_result",
             "tool_use_id": "t1",
             "content": format!(
-                "exit 1\n  1) [chromium] > tests/browse/libraries.spec.ts:111:3\n    Error: page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://{STAGING}/libraries/guest-slots\n  20 failed\nCODERHELM_EGRESS_BLOCKED {STAGING}\n"
+                "exit 1\n  1) [chromium] > tests/search/results.spec.ts:30:5\n    Error: page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://{STAGING}/search?q=atlas\n  10 failed\nCODERHELM_EGRESS_BLOCKED {STAGING}\n"
             )
         }]
     })]
@@ -86,7 +86,7 @@ fn the_sandbox_reaches_the_teams_own_hosts_and_playwrights_downloads() {
     // Its settings: the domain `check_url` reads, and the preview template.
     let own = own_hosts(
         &["example.com".to_string()],
-        &["https://pr-{pr}.preview-web.example.com".to_string()],
+        &["https://pr-{pr}.preview.shop.example.com".to_string()],
     );
     let list = run_allowlist(&team, &own);
     for h in [
@@ -144,7 +144,7 @@ fn playwrights_browsers_come_through_the_proxys_mirror_and_are_kept() {
 
 #[test]
 fn tests_that_never_started_are_never_counted_as_failures() {
-    let out = "Error: Failed to download Chrome for Testing 153.0.8010.12 (playwright chromium v1243), caused by\nError: Download failure, code=1\n  Error: browserType.launch: Executable doesn't exist at /root/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome\n  120 failed\n";
+    let out = "Error: Failed to download Chrome for Testing 140.0.0.0 (playwright chromium v1200), caused by\nError: Download failure, code=1\n  Error: browserType.launch: Executable doesn't exist at /root/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome\n  10 failed\n";
     let r = crate::passes::test_bug::counts_of(out);
     assert!(r.is_err(), "{r:?}");
     assert!(r.unwrap_err().contains("never started"));
@@ -152,8 +152,8 @@ fn tests_that_never_started_are_never_counted_as_failures() {
     use common::e2e::bug_rules::{nature, Nature};
     assert_ne!(nature(None, None, &[]), Nature::Deterministic);
     // A run that did start is counted as before.
-    let ran = crate::passes::test_bug::counts_of("  19 passed\n  1 failed\n").unwrap();
-    assert_eq!((ran.passed, ran.failed), (19, 1));
+    let ran = crate::passes::test_bug::counts_of("  9 passed\n  1 failed\n").unwrap();
+    assert_eq!((ran.passed, ran.failed), (9, 1));
 }
 
 #[test]
@@ -192,8 +192,8 @@ fn a_round_blocked_by_coderhelms_own_sandbox_is_never_a_persons_step() {
 fn the_person_gate_keeps_coderhelms_own_allowlist_as_its_own_work() {
     use common::person_gate::{decide, Ask, Class, Context, Kind};
     for text in [
-        "Add `staging-web.example.com` to CoderHelm's sandbox network allowlist (outside every system CoderHelm reaches)",
-        "Run the spec 20 times from a machine that can reach the preview",
+        "Add `stage.shop.example.com` to CoderHelm's sandbox network allowlist (outside every system CoderHelm reaches)",
+        "Run the spec 10 times from a machine that can reach the preview",
     ] {
         let o = decide(&Ask::new(Kind::OpenItem, text), &Context::default());
         assert_eq!(o.class(), Class::Do, "{text}: {o:?}");
@@ -212,16 +212,16 @@ fn the_review_judges_the_evidence_its_rounds_could_get() {
     assert_eq!(items.len(), 1);
     let mut findings: Vec<crate::passes::review_agent::Finding> =
         serde_json::from_value(serde_json::json!([{
-            "file": "e2e/pages/browse-pages.ts", "line": 352, "severity": "high",
+            "file": "e2e/pages/search-results.ts", "line": 40, "severity": "high",
             "category": "correctness", "evidence": "verified-defect",
             "title": "Fix is unproven: no repeat run shows the test passes",
-            "body": "Run the spec with --repeat-each=20 and show 20 of 20 passing."
+            "body": "Run the spec with --repeat-each=10 and show 10 of 10 passing."
         }]))
         .unwrap();
     // Changed code: the deferred-item rule doesn't apply, this one does.
     let changed = std::collections::HashMap::from([(
-        "e2e/pages/browse-pages.ts".to_string(),
-        std::collections::HashSet::from([352u64]),
+        "e2e/pages/search-results.ts".to_string(),
+        std::collections::HashSet::from([40u64]),
     )]);
     let made = crate::passes::review_discipline::judge(
         &mut findings,
@@ -236,10 +236,10 @@ fn the_review_judges_the_evidence_its_rounds_could_get() {
     // A finding that names a defect in the code still holds.
     let mut defect: Vec<crate::passes::review_agent::Finding> =
         serde_json::from_value(serde_json::json!([{
-            "file": "e2e/pages/browse-pages.ts", "line": 352, "severity": "high",
+            "file": "e2e/pages/search-results.ts", "line": 40, "severity": "high",
             "category": "correctness", "evidence": "verified-defect",
             "title": "The count is read before the list renders",
-            "body": "`sessions().count()` runs once, right after open."
+            "body": "`results().count()` runs once, right after the search."
         }]))
         .unwrap();
     crate::passes::review_discipline::judge(

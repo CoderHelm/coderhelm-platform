@@ -1,4 +1,4 @@
-//! bw. A product owner's review of a dependency pull request asked three
+//! bw. A reviewer of a dependency pull request asked three
 //! things of every one: the type check is run on the changed package even
 //! when CI doesn't run one, and a failing type check is a failure the
 //! bisect acts on; packages of one family (`@scope/common`, `@scope/core`,

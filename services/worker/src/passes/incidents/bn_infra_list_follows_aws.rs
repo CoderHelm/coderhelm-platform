@@ -8,9 +8,8 @@
 //! same version stood as two rows. Meanwhile AWS listed a serverless
 //! platform update on both clusters and an operating system update on each
 //! of their instances, and the page showed neither. The operating
-//! system updates it did show were handed over as runbooks, and a person
-//! asking "this should refresh, right?" had no way to know when the list
-//! was last read. The read kept every resource it had seen for three days,
+//! system updates it did show were handed over as runbooks, and the page
+//! never said when the list was last read. The read kept every resource it had seen for three days,
 //! and the match took all of them as running: nothing told a resource that
 //! is gone apart from one a read failed to list.
 //!
@@ -42,10 +41,10 @@ use crate::passes::infra_findings;
 const ACCOUNT: &str = "111122223333";
 const REGION: &str = "us-east-1";
 const CVE: &str = "CVE-2030-10017";
-const INFRA: &str = "acme/platform-infra";
-const GONE: &str = "old-bookings-db";
-const STAGING: &str = "staging-bookings-db";
-const PROD: &str = "prod-bookings-db";
+const INFRA: &str = "acme/ops";
+const GONE: &str = "legacy-reports-db";
+const STAGING: &str = "stage-orders-db";
+const PROD: &str = "prod-orders-db";
 const BEFORE: &str = "2030-03-13T00:20:00Z";
 const NOW: &str = "2030-03-15T00:20:00Z";
 
@@ -74,11 +73,11 @@ fn pending(on: &str, action: &str, description: &str) -> RawPending {
     }
 }
 
-fn members(version: &str) -> Vec<RawDatabase> {
+fn cluster_dbs(version: &str) -> Vec<RawDatabase> {
     vec![
         db(
             "db",
-            "prod-bookings-db-1",
+            "prod-orders-db-1",
             "aurora-postgresql",
             version,
             PROD,
@@ -86,7 +85,7 @@ fn members(version: &str) -> Vec<RawDatabase> {
         ),
         db(
             "db",
-            "prod-bookings-db-2",
+            "prod-orders-db-2",
             "aurora-postgresql",
             version,
             PROD,
@@ -94,7 +93,7 @@ fn members(version: &str) -> Vec<RawDatabase> {
         ),
         db(
             "db",
-            "staging-bookings-db-1",
+            "stage-orders-db-1",
             "aurora-postgresql",
             version,
             STAGING,
@@ -103,8 +102,8 @@ fn members(version: &str) -> Vec<RawDatabase> {
     ]
 }
 
-/// Two days ago: the old instance, both clusters on 16.11 with an upgrade
-/// to 16.13, the engine patch to 16.11.6 and an operating system update.
+/// Two days ago: the old instance, both clusters on 15.2 with an upgrade
+/// to 15.4, the engine patch to 15.2.3 and an operating system update.
 fn before() -> RawAccount {
     let mut pend = vec![
         pending(
@@ -122,12 +121,12 @@ fn before() -> RawAccount {
         pend.push(pending(
             &arn("cluster", c),
             "db-upgrade",
-            "Upgrade to Aurora PostgreSQL 16.13",
+            "Upgrade to Aurora PostgreSQL 15.4",
         ));
         pend.push(pending(
             &arn("cluster", c),
             "system-update",
-            "Upgrade to Aurora PostgreSQL 16.11.6",
+            "Upgrade to Aurora PostgreSQL 15.2.3",
         ));
         pend.push(pending(
             &arn("cluster", c),
@@ -135,15 +134,15 @@ fn before() -> RawAccount {
             "New Operating System patch is available",
         ));
     }
-    let mut instances = members("16.11");
-    instances.push(db("db", GONE, "mysql", "8.0.45", "", false));
+    let mut instances = cluster_dbs("15.2");
+    instances.push(db("db", GONE, "mysql", "8.0.30", "", false));
     RawAccount {
         account: ACCOUNT.into(),
         region: REGION.into(),
         read_at: BEFORE.into(),
         db_clusters: vec![
-            db("cluster", STAGING, "aurora-postgresql", "16.11", "", false),
-            db("cluster", PROD, "aurora-postgresql", "16.11", "", false),
+            db("cluster", STAGING, "aurora-postgresql", "15.2", "", false),
+            db("cluster", PROD, "aurora-postgresql", "15.2", "", false),
         ],
         db_instances: instances,
         pending: pend,
@@ -151,7 +150,7 @@ fn before() -> RawAccount {
     }
 }
 
-/// Now, as AWS answers: the instance is gone, both clusters run 16.13, and
+/// Now, as AWS answers: the instance is gone, both clusters run 15.4, and
 /// AWS lists an operating system update and a serverless platform update
 /// on each cluster and an operating system update on each instance.
 fn now_read() -> RawAccount {
@@ -168,11 +167,7 @@ fn now_read() -> RawAccount {
             "Upgrade to platform version 4",
         ));
     }
-    for i in [
-        "prod-bookings-db-1",
-        "prod-bookings-db-2",
-        "staging-bookings-db-1",
-    ] {
+    for i in ["prod-orders-db-1", "prod-orders-db-2", "stage-orders-db-1"] {
         pend.push(pending(
             &arn("db", i),
             "system-update",
@@ -184,35 +179,35 @@ fn now_read() -> RawAccount {
         region: REGION.into(),
         read_at: NOW.into(),
         db_clusters: vec![
-            db("cluster", STAGING, "aurora-postgresql", "16.13", "", false),
-            db("cluster", PROD, "aurora-postgresql", "16.13", "", false),
+            db("cluster", STAGING, "aurora-postgresql", "15.4", "", false),
+            db("cluster", PROD, "aurora-postgresql", "15.4", "", false),
         ],
-        db_instances: members("16.13"),
+        db_instances: cluster_dbs("15.4"),
         pending: pend,
         ..Default::default()
     }
 }
 
 /// The Terraform: the clusters through a module each environment calls,
-/// and a redirect module with a Lambda function that nothing calls.
+/// and an old export module with a Lambda function that nothing calls.
 const MODULE: &str = "variable \"engine_version\" {}\nresource \"aws_rds_cluster\" \"this\" {\n  engine_version = var.engine_version\n}\n";
-const ENV: &str = "terraform {\n  backend \"s3\" {}\n}\nmodule \"bookings\" {\n  source         = \"../../modules/aurora\"\n  engine_version = \"16.11\"\n}\n";
-const REDIRECT: &str = "resource \"aws_lambda_function\" \"edge_redirect\" {\n  function_name = \"edge-redirect\"\n  handler       = \"index.handler\"\n  runtime       = \"python3.9\"\n}\n";
+const ENV: &str = "terraform {\n  backend \"s3\" {}\n}\nmodule \"orders\" {\n  source         = \"../../modules/aurora\"\n  engine_version = \"15.2\"\n}\n";
+const OLD_EXPORT: &str = "resource \"aws_lambda_function\" \"invoice_export_v1\" {\n  function_name = \"invoice-export-v1\"\n  handler       = \"index.handler\"\n  runtime       = \"python3.9\"\n}\n";
 
 fn code() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (INFRA, "modules/aurora/main.tf", MODULE),
         (INFRA, "envs/prod/main.tf", ENV),
         (INFRA, "envs/staging/main.tf", ENV),
-        (INFRA, "modules/redirect/main.tf", REDIRECT),
+        (INFRA, "modules/legacy-export/main.tf", OLD_EXPORT),
     ]
 }
 
 fn lambda() -> Resource {
     inv::lambdas_from_terraform(
         INFRA,
-        "modules/redirect/main.tf",
-        REDIRECT,
+        "modules/legacy-export/main.tf",
+        OLD_EXPORT,
         ACCOUNT,
         REGION,
         BEFORE,
@@ -233,7 +228,7 @@ fn placed(mut rs: Vec<Resource>) -> Vec<Resource> {
         r.defined_in = Some(Location {
             repo: INFRA.into(),
             file: "modules/aurora/main.tf".into(),
-            address: "module.bookings.aws_rds_cluster.this".into(),
+            address: "module.orders.aws_rds_cluster.this".into(),
             how: "terraform_module".into(),
             tool: "terraform".into(),
             confidence: Confidence::High,
@@ -246,7 +241,7 @@ fn placed(mut rs: Vec<Resource>) -> Vec<Resource> {
                 file: format!("envs/{env}/main.tf"),
                 line: 6,
                 attribute: "engine_version".into(),
-                value: "16.11".into(),
+                value: "15.2".into(),
                 via: "module_input".into(),
                 shared: String::new(),
             }),
@@ -258,9 +253,9 @@ fn placed(mut rs: Vec<Resource>) -> Vec<Resource> {
 
 fn bulletin() -> Bulletin {
     Bulletin {
-        id: "2026-901-AWS".into(),
+        id: "2030-014-AWS".into(),
         title: "Issue with Aurora PostgreSQL".into(),
-        url: "https://aws.amazon.com/security/security-bulletins/2026-901-AWS/".into(),
+        url: "https://aws.amazon.com/security/security-bulletins/2030-014-AWS/".into(),
         severity: "important".into(),
         published: "2030-03-02".into(),
         updated: "2030-03-02".into(),
@@ -269,7 +264,7 @@ fn bulletin() -> Bulletin {
             service: "rds".into(),
             heading: "RDS/Aurora".into(),
             who: Who::CustomerInAws,
-            reason: "Customers should upgrade to Aurora PostgreSQL 16.11.6 or later.".into(),
+            reason: "Customers should upgrade to Aurora PostgreSQL 15.2.3 or later.".into(),
             ..Default::default()
         }],
         ..Default::default()
@@ -327,12 +322,12 @@ fn legacy_cve_row(cluster: &str) -> Record {
             kind: Some(Kind::RdsCluster),
             name: cluster.into(),
             resources: vec![arn("cluster", cluster)],
-            title: format!("Aurora cluster {cluster}: Upgrade to Aurora PostgreSQL 16.11.6"),
+            title: format!("Aurora cluster {cluster}: Upgrade to Aurora PostgreSQL 15.2.3"),
             cves: vec![CVE.into()],
             fix: matching::Fix {
                 kind: Some(FixKind::Runbook),
                 summary: "Apply system update in AWS".into(),
-                from: "16.11".into(),
+                from: "15.2".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -402,7 +397,7 @@ fn before_the_gone_instance_and_the_uncalled_function_stay_open() {
     );
     assert!(
         open.iter()
-            .any(|t| t.contains("edge-redirect") && t.contains("python3.9")),
+            .any(|t| t.contains("invoice-export-v1") && t.contains("python3.9")),
         "{open:#?}"
     );
 }
@@ -416,10 +411,10 @@ fn after_a_full_read_the_list_is_what_aws_says_now() {
     let (stored_res, recs) = stored();
     let raw = now_read();
     let fresh = placed(raw.resources());
-    // The code read in full: the redirect module is called by nothing.
+    // The code read in full: the old export module is called by nothing.
     let uncalled = inv::uncalled_modules(&code());
     assert!(
-        uncalled.contains(&format!("{INFRA}:modules/redirect")),
+        uncalled.contains(&format!("{INFRA}:modules/legacy-export")),
         "{uncalled:?}"
     );
     assert!(
@@ -438,7 +433,7 @@ fn after_a_full_read_the_list_is_what_aws_says_now() {
     assert!(gone.iter().any(|sk| sk.ends_with(&format!(":db:{GONE}"))));
     assert!(gone
         .iter()
-        .any(|sk| sk.contains("aws_lambda_function.edge_redirect")));
+        .any(|sk| sk.contains("aws_lambda_function.invoice_export_v1")));
 
     let present: BTreeSet<String> = fresh.iter().map(|r| r.id.clone()).collect();
     let coverage = Coverage {
@@ -475,7 +470,7 @@ fn after_a_full_read_the_list_is_what_aws_says_now() {
         assert_eq!(r.removed_at.as_deref(), Some(at(NOW).to_rfc3339().as_str()));
         assert!(r.view()["actionable"] == false);
     }
-    // Rows 6 and 7 (the CVE's 16.11.6 target) are the engine patch rows.
+    // Rows 6 and 7 (the CVE's 15.2.3 target) are the engine patch rows.
     let merged = by(&|r| r.status == Status::Merged);
     assert_eq!(merged.len(), 2);
     for m in &merged {
@@ -629,7 +624,7 @@ fn the_cve_is_a_pull_request_and_os_upgrade_is_an_approved_apply() {
     let patch = on(PROD, Meaning::EnginePatch);
     assert!(patch.cves.is_empty(), "the CVE is the pull request's");
     assert!(
-        patch.fix.advisory_note.contains("engine upgrade to 16.13"),
+        patch.fix.advisory_note.contains("engine upgrade to 15.4"),
         "{}",
         patch.fix.advisory_note
     );

@@ -1,11 +1,11 @@
-//! cx. An AWS WAF signature-drift alarm (a Count rule counting a crawler's
-//! requests that got past a Block rule) reached a team's terraform
+//! cx. An AWS WAF alarm on a rate rule (a Count rule counting checkout
+//! requests over a rate that a Block rule let through) reached a team's ops
 //! repository. The account's role stack predated the template's WAF reads,
 //! so the alarm's evidence was refused; CoderHelm refused the alarm's own
 //! metric itself ("AWS/WAFV2 isn't a namespace Coderhelm reads"); several
-//! New Relic lookups were labelled "no lookups were made"; and the run
-//! ended `needs_outside_change` with "Needed from you: Nothing", asking a
-//! person to run an Athena query.
+//! lookups in the team's metrics tool were labelled "no lookups were
+//! made"; and the run ended `needs_outside_change` with "Needed from you:
+//! Nothing", asking a person to run an Athena query.
 //!
 //! Guarantee: any namespace is read (the role is the boundary); the rule's
 //! matches are read without Athena (sampled requests, the log objects in
@@ -29,12 +29,12 @@ const ACCOUNT: &str = "111122223333";
 const ROLE: &str = "arn:aws:iam::111122223333:role/CoderHelmLogReader";
 
 /// The ticket the alert route wrote, in the run's shape.
-const TICKET: &str = "ALARM: example-crawler-signature-drift\n\n\
-    - Alarm: example-crawler-signature-drift\n\
+const TICKET: &str = "ALARM: acme-checkout-rate\n\n\
+    - Alarm: acme-checkout-rate\n\
     - State: ALARM (was OK)\n\
-    - Description: ExampleCrawlerCount (Count) counts listing loads ExampleCrawlerBlock didn't block.\n\
+    - Description: CheckoutRateCount (Count) counts checkout requests over the rate CheckoutRateBlock didn't block.\n\
     - Metric: AWS/WAFV2 / CountedRequests\n\
-    - Dimensions: WebACL=example-web-acl, Rule=ExampleCrawlerCount\n\
+    - Dimensions: WebACL=acme-web-acl, Rule=CheckoutRateCount\n\
     - Statistic: SUM\n";
 
 /// The decision the planner wrote, in the run's shape: data-backed, its
@@ -43,27 +43,27 @@ fn decision() -> FixDecision {
     serde_json::from_value(json!({
         "fix_location": "outside_code",
         "intent": "bug",
-        "cause": "Since the morning both the block rule's blocks and the count rule's counts rose: part of the crawler's traffic no longer matches the identity. Which attribute changed is only in the WAF request logs.",
+        "cause": "Since the morning both the block rule's blocks and the count rule's counts rose: part of the checkout traffic over the rate no longer matches the block rule's scope. Which requests these are is only in the WAF request logs.",
         "evidence": {
             "basis": "data",
             "looked_up": [
                 "T2 metrics_query AWS/WAFV2 CountedRequests: refused",
-                "T3 NRQL aws.wafv2 hourly: count rule 310, 380, 450; block rule 250, 420, 360",
+                "T3 metrics tool, hourly: count rule 300, 400, 500; block rule 200, 400, 300",
                 "T4 aws_identity: neither role lists Athena"
             ],
-            "code_rule": "The block rule blocks listing loads that match the crawler's identity; the count rule counts what it misses.",
-            "data_shows": "T3: counts rose from 90-180 an hour to 310-450.",
-            "producer": {"kind": "source", "where": "Requests to web ACL example-web-acl that match the count rule but not the block rule; recorded in the WAF logs (S3 aws-waf-logs-example), unread"},
-            "scope": "About 200-300 requests an hour above the overnight residual"
+            "code_rule": "The block rule blocks checkout requests over the rate in its scope; the count rule counts what it misses.",
+            "data_shows": "T3: counts rose from 100-200 an hour to 300-500.",
+            "producer": {"kind": "source", "where": "Requests to web ACL acme-web-acl that match the count rule but not the block rule; recorded in the WAF logs (S3 aws-waf-logs-acme), unread"},
+            "scope": "About 300 requests an hour above the overnight level"
         },
         "outside_change": {
             "system": "AWS Athena, workgroup waf_logs",
-            "change": "Run the query on the WAF logs for the count rule's matches grouped by JA4 prefix, User-Agent, Accept-Language and cookie presence. Or grant CoderHelm's role Athena read so CoderHelm runs it.",
+            "change": "Run the query on the WAF logs for the count rule's matches grouped by path, User-Agent and client country. Or grant CoderHelm's role Athena read so CoderHelm runs it.",
             "where": "An engineer with the Athena workgroup, or an AWS admin approving CoderHelm's role stack update",
             "verify": "The result names one identity that makes up most of the rule's matches",
             "steps": [
                 {
-                    "step": "Read the crawler's new identity from the WAF logs",
+                    "step": "Read which checkout requests the block rule misses from the WAF logs",
                     "by": "person",
                     "owner": "an engineer with Athena access",
                     "how": "Athena workgroup waf_logs",
@@ -72,7 +72,7 @@ fn decision() -> FixDecision {
                     "kind": "other"
                 },
                 {
-                    "step": "Edit the identity values in envs/prod/main.tf and open the PR with the numbers",
+                    "step": "Edit the block rule's scope in waf/checkout.tf and open the PR with the numbers",
                     "by": "coderhelm",
                     "owner": "CoderHelm",
                     "how": "a CoderHelm run with the result",
@@ -104,8 +104,8 @@ fn the_waf_metric_is_read_and_every_lookup_counts() {
     // T2 again: the alarm's own metric, both rules, read in us-east-1.
     let q = metrics::check_query(
         &[
-            json!({"namespace":"AWS/WAFV2","metric":"CountedRequests","dimensions":{"WebACL":alarm.web_acl,"Rule":alarm.rule},"stat":"Sum"}),
-            json!({"namespace":"AWS/WAFV2","metric":"BlockedRequests","dimensions":{"WebACL":alarm.web_acl,"Rule":"ExampleCrawlerBlock"},"stat":"Sum"}),
+            json!({"namespace":"AWS/WAFV2","metric":"CountedRequests","dimensions":{"WebACL":alarm.web_acl,"Rule":alarm.rule,"Region":"us-east-1"},"stat":"Sum"}),
+            json!({"namespace":"AWS/WAFV2","metric":"BlockedRequests","dimensions":{"WebACL":alarm.web_acl,"Rule":"CheckoutRateBlock","Region":"us-east-1"},"stat":"Sum"}),
         ],
         Some(3600),
         Some("1d"),
@@ -146,13 +146,13 @@ fn without_the_roles_waf_reads_the_run_waits_and_raises_the_item() {
     assert!(left.human.is_empty(), "{:?}", left.human);
     // It met the role's refusals this run, so it waits; never an outside
     // change with nobody to make it.
-    let started = "2030-03-18T12:57:29Z";
-    let gaps = vec![gap("2030-03-18T12:57:36Z"), gap("2030-01-31T00:00:00Z")];
+    let started = "2030-05-03T09:00:00Z";
+    let gaps = vec![gap("2030-05-03T09:05:00Z"), gap("2030-01-31T00:00:00Z")];
     let refused = role_wait::refused_this_run(&gaps, started);
     let Ending::AwaitRole(waiting_on) = role_wait::ending(&left.human, refused) else {
         panic!("the run waits for the role's reads");
     };
-    let w = Waiting::of("run-1", &waiting_on, "2030-03-18T13:04:33Z");
+    let w = Waiting::of("run-1", &waiting_on, "2030-05-03T09:15:00Z");
     assert_eq!(w.accounts, vec![ACCOUNT]);
     let note = role_wait::waiting_note(&w);
     assert!(note.contains("\"AWS role reads\"") && note.contains("goes on by itself"));
@@ -199,17 +199,17 @@ fn once_the_role_reads_the_run_reads_the_logs_and_plans_its_pr() {
             ("Accept-Language".into(), "en-US,en;q=0.9".into()),
         ],
         "GET",
-        "/listings?wing=a",
+        "/checkout?step=pay",
         "US",
         &[],
     )];
     let loc = LogLocation::of(
-        "arn:aws:wafv2:us-east-1:111122223333:global/webacl/example-web-acl/0abc",
-        "arn:aws:s3:::aws-waf-logs-example",
+        "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/acme-web-acl/0abc",
+        "arn:aws:s3:::aws-waf-logs-acme",
     )
     .unwrap();
     assert!(loc.hour_prefixes(1_900_000_000, 1_900_007_000)[0]
-        .starts_with("AWSLogs/111122223333/WAFLogs/cloudfront/example-web-acl/"));
+        .starts_with("AWSLogs/111122223333/WAFLogs/us-east-1/acme-web-acl/"));
     let mut t = Tally::default();
     for i in 0..3 {
         let line = json!({
@@ -217,10 +217,9 @@ fn once_the_role_reads_the_run_reads_the_logs_and_plans_its_pr() {
             "terminatingRuleId": "Default_Action",
             "action": "ALLOW",
             "nonTerminatingMatchingRules": [{"ruleId": alarm.rule, "action": "COUNT"}],
-            "httpRequest": {"clientIp": "198.51.100.7", "country": "US", "uri": "/listings",
+            "httpRequest": {"clientIp": "198.51.100.7", "country": "US", "uri": "/checkout",
                 "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 Chrome/131.0.0.0"},
-                            {"name": "Accept-Language", "value": "en-US,en;q=0.9"}]},
-            "ja4Fingerprint": "t13d1517h2_8daaf6152771_b6f405a00624"
+                            {"name": "Accept-Language", "value": "en-US,en;q=0.9"}]}
         });
         t.add(&line.to_string(), &alarm.rule, 0, i64::MAX);
     }
@@ -228,7 +227,11 @@ fn once_the_role_reads_the_run_reads_the_logs_and_plans_its_pr() {
     lines.extend(t.lines(&alarm.rule));
     let got = ae::evidence(&alarm, lines, vec![]);
     assert!(got.refused.is_empty());
-    assert!(got.text.contains("t13d1517h2_8daaf6152771"));
+    assert!(
+        got.text.contains("3 of 3 log records named the rule"),
+        "{}",
+        got.text
+    );
     assert!(!got.text.contains("198.51.100.7"));
     assert!(!got.text.contains(aws_role_reads::ITEM_LABEL));
     // With the data, the plan is a code change: the run opens its PR.
@@ -237,7 +240,10 @@ fn once_the_role_reads_the_run_reads_the_logs_and_plans_its_pr() {
     d.outside_change = None;
     d.evidence.producer.kind = "source".into();
     assert_eq!(
-        fix_location::route_for_plan(Some(&d), "1. Update the identity in envs/prod/main.tf"),
+        fix_location::route_for_plan(
+            Some(&d),
+            "1. Update the block rule's scope in waf/checkout.tf"
+        ),
         Route::Code
     );
     // The waiting run starts again from its ticket, with its sender, so the

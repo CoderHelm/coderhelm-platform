@@ -39,8 +39,8 @@ fn tools(names: &[&str]) -> Vec<ToolDefinition> {
 /// The first plan, written in full: the plan the check sent back.
 fn first_plan() -> String {
     format!(
-        "```proposal.md\nAdd the card block to the page builder.\n```\n\
-         ```design.md\napps/web/src/blocks/Card.tsx renders the block; the schema adds it.\n```\n\
+        "```proposal.md\nAdd the title card block to the home page layout.\n```\n\
+         ```design.md\napps/storefront/src/blocks/Card.tsx renders the block; the schema adds it.\n```\n\
          ```tasks.md\n{}\n```\n\
          ```spec.md\nGiven a page with a card block, when it renders, then the card shows.\n```\n\
          ```fix_location.json\n{{\"fix_location\":\"code\",\"cause\":\"New block\"}}\n```",
@@ -56,7 +56,7 @@ fn revision_turns() -> (String, String) {
         "Revised for the two open items.\n\n\
          ```proposal.md\nAdd the card block; the earlier review's metadata case is handled.\n```\n\
          ```design.md\nCard.tsx renders the block; metadata keeps the earlier special case.\n```\n\
-         ```tasks.md\n{}\n- [ ] apps/web/src/lib/metadata.ts: [modify] Keep the special case\n```\n\
+         ```tasks.md\n{}\n- [ ] apps/storefront/src/lib/metadata.ts: [modify] Keep the special case\n```\n\
          ```spec.md\nGiven a card page, when its metadata renders, then the special case holds.\n```\n\
          ```fix_location.json\n{{\"fix_location\":\"code\",\"cause\":\"New wo",
         plan_tasks_md()
@@ -152,7 +152,7 @@ fn a_revision_that_comes_back_empty_never_replaces_the_valid_plan() {
     assert!(plan_sections::unusable(&kept).is_none(), "the run goes on");
 
     // A revision cut inside its tasks: the earlier tasks stand, named lost.
-    let cut = "```design.md\nD2\n```\n```tasks.md\n- [ ] apps/web/src/blocks/Card.tsx: [mod";
+    let cut = "```design.md\nD2\n```\n```tasks.md\n- [ ] apps/storefront/src/blocks/Card.tsx: [mod";
     let answer = plan_sections::read(cut);
     let (kept, lost) = plan_sections::merge(valid.clone(), plan_of(cut), &answer);
     assert_eq!(lost, vec!["tasks.md"]);

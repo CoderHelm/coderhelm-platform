@@ -1,4 +1,4 @@
-//! jg. A Retry of a Jira audit ticket (whose earlier run had written
+//! jg. A Retry of a Jira ticket asking for an audit (whose earlier run had written
 //! follow-up drafts) planned again instead of taking up that plan, filed
 //! follow-up tickets from its first plan, then had that plan sent back by a
 //! later check ("the plan stopped on a change outside the code that leaves
@@ -34,37 +34,37 @@ use crate::passes::fix_location::{
 use crate::passes::followups;
 use crate::passes::plan::PlanResult;
 
-/// The six tickets the first plan filed (keys renumbered).
+/// The six tickets the first plan filed.
 const FIRST: [(&str, &str); 6] = [
     (
         "ABC-92",
-        "Stop using image filenames as alt text in imageFragmentFields",
+        "Stop using the raw cents value as the label in priceFragmentFields",
     ),
     (
         "ABC-93",
-        "Require alt text on imageWithAlt and add alt to mediaAsset images",
+        "Require a currency code on formatPrice and add it to invoiceLine totals",
     ),
     (
         "ABC-94",
-        "Replace generic placeholder alt text with data-derived or empty alt",
+        "Replace hard-coded dollar prefixes with locale-derived or plain prices",
     ),
     (
         "ABC-95",
-        "Writer images: fall back to the writer name for alt; empty when the name is adjacent",
+        "Gift cards: fall back to the store currency for balances; blank when the balance is zero",
     ),
     (
         "ABC-96",
-        "Fix alt on the unused Hero, ContactCard, FeatureSection and WritersCarousel components",
+        "Fix prices on the unused PromoStrip, GiftCardTeaser, LegacyBadge and BundleCarousel components",
     ),
-    ("ABC-97", "Confirm hardcoded alt=\"\" images are decorative"),
+    ("ABC-97", "Confirm hardcoded price=\"0\" tags are placeholders"),
 ];
 
 /// The second plan's four drafts, as it wrote them.
 const SECOND: [&str; 4] = [
-    "Remove unused Hero, FeatureSection and ContactCard prototype components",
-    "Replace placeholder and whitespace alt text with data-derived or decorative alt",
-    "Studio: warn when image alt is missing on imageWithAlt and writer image",
-    "Content-image alt: apply the same missing-alt warning to block alt fields and title fallbacks on the web",
+    "Remove unused PromoStrip, LegacyBadge and GiftCardTeaser prototype components",
+    "Replace hard-coded and spaced dollar prefixes with locale-derived or plain prices",
+    "Checkout: warn when the currency code is missing on formatPrice and invoice totals",
+    "Shipping rates: apply the same missing-currency warning to rate fields and tax fallbacks on the cart",
 ];
 
 fn filed() -> Vec<Existing> {
@@ -85,7 +85,7 @@ fn second_plan() -> FixDecision {
     FixDecision {
         fix_location: FixLocation::Unknown,
         intent: TicketIntent::Question,
-        cause: "The three named components are unused prototypes that take plain URL strings; the real gaps are the optional alt on the shared schema and placeholder alts.".into(),
+        cause: "The three named components are unused prototypes that print raw numbers; the real gaps are the fixed locale in the shared helper and hard-coded prefixes.".into(),
         end_to_end: vec![
             EndToEndStep {
                 step: "File the 4 follow-up tickets linked to this one".into(),
@@ -93,19 +93,19 @@ fn second_plan() -> FixDecision {
                 ..Default::default()
             },
             EndToEndStep {
-                step: "Fill alt text on the production records that have none".into(),
+                step: "Set the currency on the catalog records that have none".into(),
                 by: "person".into(),
-                owner: "Content editor".into(),
+                owner: "Catalog editor".into(),
                 ..Default::default()
             },
         ],
         next_step: Some(NextStep {
-            action: "A content editor sets the alt text on the records that have none".into(),
-            why_person: "the run has no write connection to the content store".into(),
+            action: "A catalog editor sets the currency on the records that have none".into(),
+            why_person: "the run has no write connection to the catalog".into(),
             outcomes: vec![
                 Outcome {
                     if_: "all are set".into(),
-                    means: "the schema warning flags nothing".into(),
+                    means: "the checkout warning flags nothing".into(),
                 },
                 Outcome {
                     if_: "they stay empty".into(),
@@ -260,7 +260,7 @@ fn findings_are_the_deliverable_never_a_plan_that_stopped_short() {
 fn a_new_run_takes_up_the_findings_plan_instead_of_planning_again() {
     // The earlier run's plan: findings, drafts in proposal.md, no spec.
     let plan = PlanResult {
-        proposal: "# Audit\n\n## Follow-up tickets to file\n1. Add alt validation to `imageWithAlt`.\n2. Fall back to the writer name.\n".into(),
+        proposal: "# Audit\n\n## Follow-up tickets to file\n1. Pass the locale to `formatPrice`.\n2. Fall back to the store currency.\n".into(),
         design: String::new(),
         tasks: "NO_CODE_CHANGE: the audit and 2 follow-up tickets are in proposal.md.".into(),
         spec: String::new(),
