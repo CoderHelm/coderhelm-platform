@@ -15,8 +15,8 @@ use crate::passes::run_guard::*;
 use crate::passes::steps::Gate;
 
 /// What a run of that shape costs, and the steps it takes.
-const INCIDENT_USD: f64 = 44.0;
-const INCIDENT_CONTINUATIONS: usize = 11;
+const INCIDENT_USD: f64 = 40.0;
+const INCIDENT_CONTINUATIONS: usize = 10;
 
 fn gaps(n: usize) -> Vec<Finding> {
     (0..n)

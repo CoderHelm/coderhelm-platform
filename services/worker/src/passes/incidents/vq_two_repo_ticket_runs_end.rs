@@ -1,11 +1,12 @@
 //! vq. Two related tickets: one for a setting in an infrastructure
-//! repo ("harbor-infra"), one for the web page that reads it ("harbor").
+//! repo ("acme/infra"), one for the storefront page that reads it
+//! ("acme/shop").
 //! Both repos were connected.
 //!
-//! - The infra ticket said `Repo: harbor/harbor-infra`.
+//! - The infra ticket said `Repo: acme/infra`.
 //!   Routing picked that repo, then the plan's repo check counted more
-//!   mentions of the web repo in the plan and moved the run there. With
-//!   nothing to change in the web repo, it built a large end-to-end test as
+//!   mentions of the storefront repo in the plan and moved the run there.
+//!   With nothing to change there, it built a large end-to-end test as
 //!   stand-in work.
 //! - CoderHelm's own review called the test out of proportion and a fix
 //!   round cut it down. The scope judge called the removals out of scope,
@@ -15,8 +16,8 @@
 //!   that tried was refused for undoing the review's fix, and after two
 //!   rounds with no progress the run failed into a hand-off with an unknown
 //!   error.
-//! - The web ticket's run planned the infra change as a CoderHelm step "PR in
-//!   harbor/harbor-infra", which no executor can do. An earlier step waited
+//! - The storefront ticket's run planned the infra change as a CoderHelm step "PR in
+//!   acme/infra", which no executor can do. An earlier step waited
 //!   for a workflow its label never started, with no end, while
 //!   the CI wait kept an old head's pending checks and the note
 //!   said nothing was needed from anyone. Re-running failed jobs got a 403
@@ -39,11 +40,11 @@ use crate::passes::{finish_planned, infra_repo, outside_exec, outside_work, roun
 fn repos() -> Vec<TeamRepo> {
     vec![
         TeamRepo {
-            full_name: "harbor/harbor".into(),
+            full_name: "acme/shop".into(),
             enabled: true,
         },
         TeamRepo {
-            full_name: "harbor/harbor-infra".into(),
+            full_name: "acme/infra".into(),
             enabled: true,
         },
     ]
@@ -51,16 +52,16 @@ fn repos() -> Vec<TeamRepo> {
 
 #[test]
 fn the_repo_the_ticket_names_is_the_runs_repo() {
-    let body = "Summary\nRepo: harbor/harbor-infra. Add \"theme\" to the feature list. \
-                The page in harbor/harbor already reads it; harbor/harbor needs nothing.";
+    let body = "Summary\nRepo: acme/infra. Turn on gift_wrap in the storefront settings. \
+                The cart page in acme/shop already reads it; acme/shop needs nothing.";
     assert_eq!(
         ticket_named_repo(
-            "Add `theme` to the feature list (harbor-infra)",
+            "Turn on `gift_wrap` in the storefront settings (infra)",
             body,
             &repos()
         )
         .as_deref(),
-        Some("harbor/harbor-infra")
+        Some("acme/infra")
     );
     // Routing reads it before the project default and the model's pick,
     // and the plan's repo check stays in it.
@@ -85,37 +86,37 @@ fn a_change_planned_for_another_connected_repo_is_its_linked_pull_request() {
     let d = FixDecision {
         fix_location: FixLocation::Both,
         outside_change: Some(OutsideChange {
-            system: "the CDN through harbor-infra".into(),
-            change: "Add \"theme\" to the feature list".into(),
-            where_: "PR in harbor/harbor-infra; CI applies it on merge".into(),
+            system: "the storefront settings kept in acme/infra".into(),
+            change: "Turn on gift_wrap in the storefront settings".into(),
+            where_: "PR in acme/infra; CI applies it on merge".into(),
             ..Default::default()
         }),
         end_to_end: vec![EndToEndStep {
-            step: "Add theme to the feature list".into(),
+            step: "Turn on gift_wrap in the storefront settings".into(),
             by: "other_repo".into(),
             owner: String::new(),
-            repo: "harbor/harbor-infra".into(),
+            repo: "acme/infra".into(),
         }],
         ..Default::default()
     };
     assert_eq!(
-        infra_repo::named_other_repo(&d, "harbor/harbor", &info).as_deref(),
-        Some("harbor/harbor-infra")
+        infra_repo::named_other_repo(&d, "acme/shop", &info).as_deref(),
+        Some("acme/infra")
     );
     let src = include_str!("../mod.rs");
     assert!(src.contains("infra_repo::link_named_change("));
     // A step saved before this asks for that pull request: never run here.
     let c = OutsideChange {
         placed: Some(Placement {
-            repo: "harbor/harbor".into(),
-            branch: "coderhelm/theme".into(),
-            pr_number: 12,
+            repo: "acme/shop".into(),
+            branch: "coderhelm/gift-wrap".into(),
+            pr_number: 30,
         }),
         ..Default::default()
     };
     let s = NoteStep {
-        step: "Open the infra PR with the feature list entry; run its checks".into(),
-        how: "PR in harbor/harbor-infra; CI lint and plan".into(),
+        step: "Open the infra PR with the settings entry; run its checks".into(),
+        how: "PR in acme/infra; CI lint and plan".into(),
         by: "coderhelm".into(),
         kind: "other".into(),
         ..Default::default()
@@ -130,7 +131,7 @@ fn a_change_planned_for_another_connected_repo_is_its_linked_pull_request() {
 fn the_review_fix_round_keeps_the_cut_and_runs_no_template() {
     use crate::passes::review_fix::{scope, suite_shell};
     let finding = "A test out of proportion to the change. If the ticket truly needs it, say \
-                   why on a line `Wider than the ticket: e2e/tests/theme.spec.ts: <why>`.";
+                   why on a line `Wider than the ticket: e2e/tests/gift-wrap.spec.ts: <why>`.";
     assert_eq!(suite_shell::requester_command(&[finding]), None);
     assert!(scope::asks_for_less(
         "A test out of proportion to the change"
@@ -142,10 +143,10 @@ fn the_review_fix_round_keeps_the_cut_and_runs_no_template() {
 
 #[test]
 fn what_the_review_settled_is_not_planned_work_left() {
-    let item = "The task for e2e/tests/theme.spec.ts is only partly done: not Test 2 \
-                (`?theme=dark` turns on Dark) and not Test 3";
+    let item = "The task for e2e/tests/gift-wrap.spec.ts is only partly done: not Test 2 \
+                (`?wrap=1` shows the gift wrap option) and not Test 3";
     let taken = round_agree::settled_by_review(&[
-        "A test out of proportion to the change (`e2e/tests/theme.spec.ts:1`)".to_string(),
+        "A test out of proportion to the change (`e2e/tests/gift-wrap.spec.ts:1`)".to_string(),
     ]);
     assert_eq!(
         round_agree::sort(&[item.to_string()], &taken, &[])
@@ -156,8 +157,8 @@ fn what_the_review_settled_is_not_planned_work_left() {
     // A round refused for undoing the review fix ends ready, never stalled.
     let refusal = round_agree::undo_refusal(&[round_agree::Undo {
         sha: "0f0f0f0aaaa".into(),
-        path: "e2e/tests/theme.spec.ts".into(),
-        lines: vec!["test('dark theme')".into(); 3],
+        path: "e2e/tests/gift-wrap.spec.ts".into(),
+        lines: vec!["test('gift wrap option')".into(); 3],
     }]);
     let refused: Vec<crate::passes::write_guard::Refusal> = round_agree::undone_files(&refusal)
         .into_iter()
@@ -194,8 +195,8 @@ fn the_outside_wait_ends_follows_the_head_and_says_what_it_waits_on() {
         kind: "e2e".into(),
         run: Some(StepRun {
             state: outside_exec::RUNNING.into(),
-            workflow: ".github/workflows/deploy-staging.yml".into(),
-            started_at: "2026-01-05T10:00:00Z".into(),
+            workflow: ".github/workflows/stage-apply.yml".into(),
+            started_at: "2030-04-01T10:00:00Z".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -207,7 +208,7 @@ fn the_outside_wait_ends_follows_the_head_and_says_what_it_waits_on() {
     assert!(outside_exec::waiting_line(&c)
         .unwrap()
         .contains("stops waiting at"));
-    let later = chrono::DateTime::parse_from_rfc3339("2026-01-06T10:00:00Z")
+    let later = chrono::DateTime::parse_from_rfc3339("2030-04-02T10:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
     assert!(outside_exec::end_if_overdue(&mut s, later));
@@ -215,7 +216,7 @@ fn the_outside_wait_ends_follows_the_head_and_says_what_it_waits_on() {
     // The stale head's pending checks are dropped for the current head.
     let old = common::ci_watch::Wait {
         head: "4d4d4d4".into(),
-        pending: vec!["E2E (in_progress)".into()],
+        pending: vec!["e2e (in_progress)".into()],
         since: 1,
         reran: false,
     };

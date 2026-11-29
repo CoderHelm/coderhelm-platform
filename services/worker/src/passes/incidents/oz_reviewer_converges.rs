@@ -5,12 +5,12 @@
 //! findings. "A parallel structure next to an existing one" never named the
 //! function it duplicated across three rewrites of the file. "A test out of
 //! proportion to the change" moved from one test file to the next as each
-//! was trimmed, and landed on a test whose selected-chip and row-order
+//! was trimmed, and landed on a test whose empty-catalog and sort-order
 //! cases the review had asked to restore. CoderHelm's own fix rounds
 //! deferred both as making no progress, and the review kept blocking. A
-//! person had answered that the `/tours/<booth>` path pages should cover
-//! both rows; the run reverted that work as out of scope, and a later
-//! review called it missing.
+//! person had answered that the author pages needed the same fix; the run
+//! reverted that work as out of scope, and a later review called it
+//! missing.
 //!
 //! Guarantee (`review_discipline::judge`, run on every review before the
 //! verdict): a blocking finding names its file, its line and what it
@@ -28,17 +28,17 @@ use crate::passes::review_policy::named_holding;
 use crate::passes::review_verdict::Verdict;
 use serde_json::json;
 
-const MAPS: &str = "apps/web/src/utils/filterMaps.ts";
-const MAPS_TEST: &str = "apps/web/src/test/utils/filterMaps.test.ts";
-const GRID_TEST: &str = "apps/web/src/test/components/filter-nav-wing-grid.test.tsx";
-const DEDUPE_TEST: &str = "apps/web/src/test/components/wings-filter-dedupe.test.tsx";
-const VALIDATION_TEST: &str = "apps/web/src/test/components/tours-block-filter-validation.test.tsx";
+const MAPS: &str = "apps/storefront/lib/genre-index.ts";
+const MAPS_TEST: &str = "apps/storefront/test/genre-index.test.ts";
+const GRID_TEST: &str = "apps/storefront/test/genre-picker.test.tsx";
+const DEDUPE_TEST: &str = "apps/storefront/test/genre-picker-unique.test.tsx";
+const VALIDATION_TEST: &str = "apps/storefront/test/catalog-filters.test.tsx";
 const PARALLEL: &str = "A parallel structure next to an existing one";
 const TEST_SIZE: &str = "A test out of proportion to the change";
 
-/// The person's answer on the ticket, the day before.
-const ANSWER: &str = "Yes: the /tours/<booth> path pages should cover both rows too, the \
-     booth chip and the tour list.";
+/// reviewer-a's answer on the ticket, the day before.
+const ANSWER: &str = "reviewer-a: yes, the author pages need the same fix too. Their genre \
+     picker should show Poetry once as well.";
 
 fn finding(v: serde_json::Value) -> Finding {
     let mut base = json!({"line": 1, "severity": "blocking", "evidence": "verified-defect",
@@ -52,7 +52,7 @@ fn finding(v: serde_json::Value) -> Finding {
 fn size(file: &str) -> Finding {
     finding(
         json!({"file": file, "line": 4, "category": "tests", "title": TEST_SIZE,
-        "body": "The tests are 240 added lines against 40 lines of changed code for this change. Cut them to the cases the ticket names."}),
+        "body": "The tests are 300 added lines against 25 lines of changed code for this change. Cut them to the cases the ticket names."}),
     )
 }
 
@@ -77,17 +77,15 @@ fn the_parallel_structure_that_names_nothing_never_blocks() {
     assert_eq!(made.len(), 1);
     assert!(!fs[0].holds_merge());
     // Named and anchored, the same check blocks in a first review.
-    let mut named = vec![finding(
-        json!({"file": MAPS, "line": 120, "title": PARALLEL,
-        "body": "`apps/web/src/utils/filterMaps.ts` adds `dedupeWingOptionsBySlug` next to the existing `dedupeWingsBySlug`."}),
-    )];
+    let mut named = vec![finding(json!({"file": MAPS, "line": 57, "title": PARALLEL,
+        "body": "`apps/storefront/lib/genre-index.ts` adds `uniqueGenreOptionsByKey` next to the existing `uniqueGenresByKey`."}))];
     assert!(d::judge(&mut named, &facts(&[], &[], &[])).is_empty());
     assert!(named[0].note_only.is_none());
     // The check anchors it on the new definition's line.
-    let patch = "@@ -110,3 +110,9 @@ export const x = 1;\n context\n+export function dedupeWingOptionsBySlug(o) {\n+  return o;\n+}\n";
+    let patch = "@@ -56,3 +56,9 @@ export const x = 1;\n context\n+export function uniqueGenreOptionsByKey(o) {\n+  return o;\n+}\n";
     assert_eq!(
         crate::passes::review_rules::anchor_line(patch, &named[0].body),
-        111
+        57
     );
 }
 
@@ -106,13 +104,13 @@ fn the_test_size_finding_doesnt_move_and_never_undoes_a_request() {
     // The review's own earlier request on the dedupe test.
     let asked = vec![Earlier::of_thread(
         DEDUPE_TEST,
-        "**Should fix: Restore the selected-chip and row-order cases**\n\nThe rewrite dropped them; put back both cases.",
+        "**Should fix: Restore the empty-catalog and sort-order cases**\n\nThe rewrite dropped them; put back both cases.",
     )];
     let mut fs = vec![size(DEDUPE_TEST)];
     let made = d::judge(&mut fs, &facts(&asked, &[], &[]));
     assert_eq!(made.len(), 1);
     assert!(made[0].why.contains("would undo my earlier request"));
-    assert!(made[0].why.contains("Restore the selected-chip"));
+    assert!(made[0].why.contains("Restore the empty-catalog"));
 }
 
 #[test]
@@ -122,7 +120,7 @@ fn a_finding_the_rounds_deferred_holds_no_more_without_new_code() {
         format!("{TEST_SIZE} (`{VALIDATION_TEST}`)"),
     ];
     let mut fs = vec![
-        finding(json!({"file": MAPS, "line": 120, "title": PARALLEL,
+        finding(json!({"file": MAPS, "line": 57, "title": PARALLEL,
             "body": "`x` next to the existing `y`."})),
         size(VALIDATION_TEST),
     ];
@@ -131,11 +129,9 @@ fn a_finding_the_rounds_deferred_holds_no_more_without_new_code() {
     assert!(made.iter().all(|m| m.why.contains("deferred")));
     // New code on the line is new evidence: it may hold again.
     let changed: std::collections::HashMap<String, std::collections::HashSet<u64>> =
-        [(MAPS.to_string(), std::collections::HashSet::from([121u64]))].into();
-    let mut again = vec![finding(
-        json!({"file": MAPS, "line": 120, "title": PARALLEL,
-        "body": "`x` next to the existing `y`."}),
-    )];
+        [(MAPS.to_string(), std::collections::HashSet::from([58u64]))].into();
+    let mut again = vec![finding(json!({"file": MAPS, "line": 57, "title": PARALLEL,
+        "body": "`x` next to the existing `y`."}))];
     let f = Facts {
         changed_since_previous: Some(&changed),
         ..facts(&[], &deferred, &[])
@@ -151,33 +147,33 @@ fn a_finding_the_rounds_deferred_holds_no_more_without_new_code() {
 fn a_persons_answer_decides_scope() {
     let people = vec![ANSWER.to_string()];
     let mut out = vec![finding(
-        json!({"file": "apps/web/src/components/sanity-blocks/tours-block.tsx", "line": 30,
-        "title": "Path-page changes are outside the ticket",
-        "body": "The /tours/<booth> path pages changes are out of scope for a day slots chip fix; revert them."}),
+        json!({"file": "apps/storefront/components/AuthorPage.tsx", "line": 14,
+        "title": "Author-page changes are outside the ticket",
+        "body": "The author pages changes are out of scope for a catalog genre picker fix; revert them."}),
     )];
     let made = d::judge(&mut out, &facts(&[], &[], &people));
     assert_eq!(made.len(), 1);
     assert!(made[0].why.contains("a person asked for this"));
     // Called missing after the revert: it says whose answer it was.
     let mut missing = vec![finding(
-        json!({"file": "apps/web/src/components/sanity-blocks/tours-block.tsx", "line": 30,
+        json!({"file": "apps/storefront/components/AuthorPage.tsx", "line": 14,
         "category": "correctness", "defeats_goal": true,
-        "title": "Path pages no longer cover both rows",
-        "body": "The /tours/<booth> path pages are missing the booth chip dedupe."}),
+        "title": "Author pages lost the genre fix",
+        "body": "The author pages are missing the Poetry genre picker dedupe."}),
     )];
     d::judge(&mut missing, &facts(&[], &[], &people));
     assert!(missing[0].body.contains("A person asked for this"));
     assert!(missing[0]
         .body
-        .contains("path pages should cover both rows"));
+        .contains("the author pages need the same fix"));
 }
 
 #[test]
 fn the_last_round_approves_with_follow_up_notes_once_the_criteria_pass() {
     let proofs = json!([
-        {"criterion": "One Multi-Wing chip on the day slots page", "test": "e2e/slots.spec.ts › one chip",
+        {"criterion": "The catalog genre picker shows Poetry once", "test": "e2e/catalog.spec.ts › one poetry chip",
          "record": {"head": "abcdef0123", "base": {"ran": true, "passed": 0, "failed": 1}, "change": {"ran": true, "passed": 1, "failed": 0}}},
-        {"criterion": "Path pages cover both rows", "test": "e2e/tours.spec.ts › both rows",
+        {"criterion": "Author pages show each genre once", "test": "e2e/authors.spec.ts › one chip per genre",
          "record": {"head": "abcdef0123", "base": {"ran": true, "passed": 0, "failed": 1}, "change": {"ran": true, "passed": 3, "failed": 0}}}
     ])
     .to_string();
@@ -186,12 +182,12 @@ fn the_last_round_approves_with_follow_up_notes_once_the_criteria_pass() {
     // What the last review still raised: the two generic findings, anchored
     // and named this time, and a concern it couldn't show.
     let mut fs = vec![
-        finding(json!({"file": MAPS, "line": 120, "title": PARALLEL,
+        finding(json!({"file": MAPS, "line": 57, "title": PARALLEL,
             "body": "`a.ts` adds `x` next to the existing `y`."})),
         size(VALIDATION_TEST),
-        finding(json!({"file": MAPS, "line": 12, "category": "correctness",
-            "evidence": "unverified-concern", "title": "Inactive wings may still show",
-            "body": "Could a hidden wing still render?"})),
+        finding(json!({"file": MAPS, "line": 9, "category": "correctness",
+            "evidence": "unverified-concern", "title": "Retired genres may still show",
+            "body": "Could a retired genre still render?"})),
     ];
     let f = Facts {
         criteria_proven: proven,
@@ -206,14 +202,14 @@ fn the_last_round_approves_with_follow_up_notes_once_the_criteria_pass() {
     let verdict = Verdict::from_holding(named_holding(&fs, &[], &[], false, &own_open, &[]));
     assert_eq!(verdict.event(), "APPROVE");
     let body = format!(
-        "{}\n\nThe chip shows once.",
+        "{}\n\nPoetry shows once.",
         verdict_heading(&verdict, fs.len())
     );
     assert!(body.starts_with("✅ **Approved with notes**"));
     assert!(one::check(&body).is_empty());
     // A shown defect still holds, criteria or not.
-    let mut defect = vec![finding(json!({"file": MAPS, "line": 12, "category": "bug",
-        "title": "Crash on an empty wing list", "body": "`wings[0].id` throws on []."}))];
+    let mut defect = vec![finding(json!({"file": MAPS, "line": 9, "category": "bug",
+        "title": "Crash on an empty genre list", "body": "`genres[0].key` throws on []."}))];
     assert!(d::judge(&mut defect, &f).is_empty());
     assert!(defect[0].holds_merge());
 }

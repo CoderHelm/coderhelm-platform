@@ -2,16 +2,16 @@
 //! "new items aren't registered everywhere their siblings are", both for
 //! places that don't register anything:
 //!
-//! - a run added a validation helper beside a studio's document schemas.
-//!   The rule called it unregistered in the documents index, in the desk
-//!   structure, and in a one-off data migration that lists, once, the
+//! - a run added a validation helper beside a content admin's document
+//!   schemas. The rule called it unregistered in the documents index, in the
+//!   navigation structure, and in a one-off data migration that lists, once, the
 //!   document types it rewrote;
 //! - a run added a `heading` component beside the site's UI components. The
-//!   rule called it unregistered in the site's `package.json`, which names
+//!   rule called it unregistered in the storefront's `package.json`, which names
 //!   `@radix-ui/react-accordion` and the like as dependencies.
 //!
 //! People closed both drafts. The rule took a file for a registry when it
-//! named most of a sample of eight siblings (the first eight by name), and
+//! named most of a sample of the first few siblings by name, and
 //! told places apart by folder names: `migrations/`, `docs/`, `fixtures/`
 //! were never places, every other file could be. So a backfill kept in any
 //! other folder, or a generated types file, was a "registry"; and a real
@@ -33,32 +33,21 @@ use super::fixture::*;
 use crate::passes::feature::registration::{self, History, Kind, NewItem};
 use crate::passes::generators;
 
-const OLD: &str = "isn't registered in `apps/studio/backfills";
+const OLD: &str = "isn't registered in `apps/admin/backfills";
 
-/// A studio's document schemas, by the name of their type.
+/// The content admin's document schemas, by the name of their type.
 fn documents() -> Vec<String> {
     [
-        "annex",
-        "bookfair",
-        "bookfair-index",
-        "booth",
-        "carrel",
-        "crew",
-        "curator",
-        "harbor-page",
-        "lesson",
-        "lesson-index",
-        "library",
-        "locker",
-        "locker-index",
-        "periodical",
-        "print-room",
-        "shuttle",
-        "slot",
-        "tour",
-        "tour-index",
-        "wing",
-        "wing-index",
+        "author",
+        "author-index",
+        "book",
+        "book-index",
+        "coupon",
+        "genre",
+        "genre-index",
+        "gift-card",
+        "shelf",
+        "shelf-index",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -66,13 +55,13 @@ fn documents() -> Vec<String> {
 }
 
 fn doc_path(name: &str) -> String {
-    format!("apps/studio/schemaTypes/documents/{name}.ts")
+    format!("apps/admin/schemas/documents/{name}.ts")
 }
 
 fn doc_schema(name: &str) -> String {
     format!(
-        "import {{defineField, defineType}} from 'cms-kit'\n\nexport default defineType({{\n  \
-         name: '{name}',\n  type: 'document',\n  fields: [defineField({{name: 'title', type: 'string'}})],\n}})\n"
+        "import {{document, field}} from 'cms-kit'\n\nexport default document({{\n  \
+         name: '{name}',\n  fields: [field({{name: 'title', type: 'string'}})],\n}})\n"
     )
 }
 
@@ -108,26 +97,25 @@ fn index_of(upto: usize) -> String {
     s
 }
 
-/// The desk structure, listing every document type by name.
+/// The admin's navigation, listing every document type by name.
 fn structure() -> String {
     let items: String = documents()
         .iter()
-        .map(|d| format!("    S.documentTypeListItem('{d}'),\n"))
+        .map(|d| format!("  nav.entry('{d}'),\n"))
         .collect();
-    format!("export const structure = (S) =>\n  S.list().items([\n{items}  ])\n")
+    format!("export const navigation = [\n{items}]\n")
 }
 
-/// A one-off backfill: the types it rewrote, once. Kept beside the studio,
+/// A one-off backfill: the types it rewrote, once. Kept beside the admin,
 /// not in a folder called `migrations`.
 fn backfill() -> String {
-    "import {defineMigration} from 'cms-kit/migrate'\n\nexport default defineMigration({\n  \
-     title: 'Replace the slot url with a link object',\n  documentTypes: [\n    'annex',\n    \
-     'bookfair',\n    'booth',\n    'curator',\n    'locker-index',\n    'shuttle',\n    \
-     'tour-index',\n    'wing',\n  ],\n  migrate: {},\n})\n"
+    "import {backfill} from 'cms-kit/backfill'\n\nexport default backfill({\n  \
+     title: 'Turn the cover url into an image object',\n  types: [\n    'author',\n    \
+     'book',\n    'coupon',\n    'shelf',\n  ],\n  run: {},\n})\n"
         .to_string()
 }
 
-/// The site's generated types (the fixture's typegen writes them), naming
+/// The storefront's generated types (the fixture's typegen writes them), naming
 /// every document type.
 fn generated_types() -> String {
     let types: String = documents()
@@ -143,9 +131,9 @@ fn tree() -> Vec<String> {
     let mut t: Vec<String> = documents().iter().map(|d| doc_path(d)).collect();
     t.extend(
         [
-            "apps/studio/schemaTypes/documents/index.ts",
-            "apps/studio/structure.ts",
-            "apps/studio/backfills/replace-slot-url/index.ts",
+            "apps/admin/schemas/documents/index.ts",
+            "apps/admin/navigation.ts",
+            "apps/admin/backfills/cover-image/index.ts",
             TYPES,
         ]
         .iter()
@@ -159,12 +147,12 @@ fn tree() -> Vec<String> {
 fn found() -> Vec<(String, String)> {
     vec![
         (
-            "apps/studio/schemaTypes/documents/index.ts".to_string(),
+            "apps/admin/schemas/documents/index.ts".to_string(),
             index_of(documents().len()),
         ),
-        ("apps/studio/structure.ts".to_string(), structure()),
+        ("apps/admin/navigation.ts".to_string(), structure()),
         (
-            "apps/studio/backfills/replace-slot-url/index.ts".to_string(),
+            "apps/admin/backfills/cover-image/index.ts".to_string(),
             backfill(),
         ),
         (TYPES.to_string(), generated_types()),
@@ -175,15 +163,15 @@ fn found() -> Vec<(String, String)> {
 /// every new document; the backfill was written once.
 fn history(p: &str) -> History {
     match p {
-        "apps/studio/schemaTypes/documents/index.ts" => History::Read {
-            commits: 18,
+        "apps/admin/schemas/documents/index.ts" => History::Read {
+            commits: 9,
             earliest: index_of(3),
         },
-        "apps/studio/structure.ts" => History::Read {
-            commits: 14,
-            earliest: "export const structure = (S) =>\n  S.list().items([\n    S.documentTypeListItem('booth'),\n  ])\n".to_string(),
+        "apps/admin/navigation.ts" => History::Read {
+            commits: 7,
+            earliest: "export const navigation = [\n  nav.entry('book'),\n]\n".to_string(),
         },
-        "apps/studio/backfills/replace-slot-url/index.ts" => History::Read {
+        "apps/admin/backfills/cover-image/index.ts" => History::Read {
             commits: 1,
             earliest: backfill(),
         },
@@ -242,15 +230,15 @@ fn typegen_outputs() -> Vec<String> {
 
 #[test]
 fn a_one_off_backfill_lists_the_types_it_never_registers_them() {
-    let item = item("apps/studio/schemaTypes/documents/promo.ts");
+    let item = item("apps/admin/schemas/documents/promo.ts");
     let sibs = registration::siblings(&item, &tree(), None);
     assert_eq!(sibs.len(), documents().len(), "every sibling, not a sample");
-    // It names eight of twenty-one types: not the kind's list.
+    // It names four of ten types: not the kind's list.
     let places = registration::registration_places(
         &item,
         &sibs,
         &[(
-            "apps/studio/backfills/replace-slot-url/index.ts".to_string(),
+            "apps/admin/backfills/cover-image/index.ts".to_string(),
             backfill(),
         )],
     );
@@ -259,7 +247,7 @@ fn a_one_off_backfill_lists_the_types_it_never_registers_them() {
 
 #[test]
 fn a_generated_file_is_never_a_place() {
-    let item = item("apps/studio/schemaTypes/documents/promo.ts");
+    let item = item("apps/admin/schemas/documents/promo.ts");
     let sibs = registration::siblings(&item, &tree(), None);
     let places =
         registration::registration_places(&item, &sibs, &[(TYPES.to_string(), generated_types())]);
@@ -284,20 +272,21 @@ fn a_generated_file_is_never_a_place() {
 fn a_registry_kept_under_a_migrations_folder_is_still_a_registry() {
     // Migrations are a kind too: every new one is added to the index.
     let t: Vec<String> = [
-        "db/migrations/0001-create-booths.ts",
-        "db/migrations/0002-add-slots.ts",
-        "db/migrations/0003-add-carrels.ts",
-        "db/migrations/0004-add-tours.ts",
+        "db/migrations/0001-create-orders.ts",
+        "db/migrations/0002-add-carts.ts",
+        "db/migrations/0003-add-coupons.ts",
+        "db/migrations/0004-add-invoices.ts",
         "db/migrations/index.ts",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let item = &registration::new_items(&["db/migrations/0005-add-ferries.ts".to_string()], &t)[0];
+    let item =
+        &registration::new_items(&["db/migrations/0005-add-shipments.ts".to_string()], &t)[0];
     let sibs = registration::siblings(item, &t, None);
     assert_eq!(sibs.len(), 4);
-    let index = "import m1 from './0001-create-booths'\nimport m2 from './0002-add-slots'\n\
-                 import m3 from './0003-add-carrels'\nimport m4 from './0004-add-tours'\n\
+    let index = "import m1 from './0001-create-orders'\nimport m2 from './0002-add-carts'\n\
+                 import m3 from './0003-add-coupons'\nimport m4 from './0004-add-invoices'\n\
                  export const migrations = [m1, m2, m3, m4]\n";
     let places = registration::registration_places(
         item,
@@ -307,7 +296,7 @@ fn a_registry_kept_under_a_migrations_folder_is_still_a_registry() {
     assert_eq!(places, vec![("db/migrations/index.ts".to_string(), true)]);
     let grew = History::Read {
         commits: 4,
-        earliest: "import m1 from './0001-create-booths'\nexport const migrations = [m1]\n".into(),
+        earliest: "import m1 from './0001-create-orders'\nexport const migrations = [m1]\n".into(),
     };
     assert!(registration::grew_with_kind(
         "db/migrations/index.ts",
@@ -321,18 +310,14 @@ fn a_registry_kept_under_a_migrations_folder_is_still_a_registry() {
 fn the_helper_and_a_real_new_document_end_as_they_should() {
     // The run's helper: another kind, nothing to register.
     let helper = "import type {ValidationContext} from 'cms-kit'\n\n\
-                  export function endsAfterStart(value: unknown, context: ValidationContext) {\n  \
+                  export function priceAboveZero(value: unknown, context: ValidationContext) {\n  \
                   return true\n}\n";
-    assert!(replay(
-        "apps/studio/schemaTypes/documents/promo-validation.ts",
-        helper
-    )
-    .is_empty());
+    assert!(replay("apps/admin/schemas/documents/promo-validation.ts", helper).is_empty());
 
     // A real new document the branch didn't register: blocked on the two
     // registries only; the backfill and the generated types aren't places.
     let m = replay(
-        "apps/studio/schemaTypes/documents/promo.ts",
+        "apps/admin/schemas/documents/promo.ts",
         &doc_schema("promo"),
     );
     let mut end = Ending::default();
@@ -344,8 +329,8 @@ fn the_helper_and_a_real_new_document_end_as_they_should() {
     assert_eq!(
         paths,
         vec![
-            "apps/studio/schemaTypes/documents/index.ts",
-            "apps/studio/structure.ts"
+            "apps/admin/schemas/documents/index.ts",
+            "apps/admin/navigation.ts"
         ],
         "{:?}",
         end.words
@@ -357,12 +342,12 @@ fn the_helper_and_a_real_new_document_end_as_they_should() {
 
 #[test]
 fn a_list_that_never_grew_or_an_unread_history_never_blocks() {
-    let item = item("apps/studio/schemaTypes/documents/promo.ts");
+    let item = item("apps/admin/schemas/documents/promo.ts");
     let sibs = registration::siblings(&item, &tree(), None);
     let all: String = documents().iter().map(|d| format!("'{d}', ")).collect();
     // A backfill over every type: it lists the kind, written once.
-    let every = format!("export default defineMigration({{ documentTypes: [{all}] }})\n");
-    let p = "apps/studio/backfills/touch-all/index.ts".to_string();
+    let every = format!("export default backfill({{ types: [{all}] }})\n");
+    let p = "apps/admin/backfills/touch-all/index.ts".to_string();
     let places = vec![(p.clone(), every.clone(), true)];
     let (settled, listed) =
         registration::settle_places(places.clone(), &sibs, &|_| History::Read {
@@ -383,22 +368,24 @@ fn a_list_that_never_grew_or_an_unread_history_never_blocks() {
 #[test]
 fn a_dependency_in_a_manifest_is_still_no_registration() {
     let t: Vec<String> = [
-        "apps/web/src/components/ui/accordion.tsx",
-        "apps/web/src/components/ui/alert.tsx",
-        "apps/web/src/components/ui/card.tsx",
-        "apps/web/package.json",
+        "apps/storefront/src/components/ui/accordion.tsx",
+        "apps/storefront/src/components/ui/alert.tsx",
+        "apps/storefront/src/components/ui/card.tsx",
+        "apps/storefront/package.json",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let item =
-        &registration::new_items(&["apps/web/src/components/ui/heading.tsx".to_string()], &t)[0];
+    let item = &registration::new_items(
+        &["apps/storefront/src/components/ui/heading.tsx".to_string()],
+        &t,
+    )[0];
     let sibs = registration::siblings(item, &t, None);
     let pkg = r#"{"dependencies": {"@radix-ui/react-accordion": "1.2.11", "@radix-ui/react-alert-dialog": "1.1.11", "@radix-ui/react-hover-card": "1.1.11"}}"#;
     assert!(registration::registration_places(
         item,
         &sibs,
-        &[("apps/web/package.json".to_string(), pkg.to_string())]
+        &[("apps/storefront/package.json".to_string(), pkg.to_string())]
     )
     .is_empty());
 }

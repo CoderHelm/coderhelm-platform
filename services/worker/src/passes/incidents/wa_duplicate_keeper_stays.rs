@@ -226,11 +226,6 @@ fn each_pull_request_closes_through_the_gate_unless_a_person_holds_it() {
     // Jira gets the close note it always got, and nothing more.
     assert_eq!(src.matches("conversation::jira(").count(), 2);
     assert!(close.contains("Say::status(\"run\", said.clone())"));
-    let note = fd::pr_close_note(
-        "ABC-30",
-        "Retry export",
-        "harbor/web#41",
-        "coderhelm/abc-31",
-    );
-    assert!(note.contains("harbor/web#41") && note.contains("`coderhelm/abc-31` is kept"));
+    let note = fd::pr_close_note("ABC-30", "Retry export", "acme/shop#7", "coderhelm/abc-31");
+    assert!(note.contains("acme/shop#7") && note.contains("`coderhelm/abc-31` is kept"));
 }

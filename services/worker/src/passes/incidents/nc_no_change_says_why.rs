@@ -23,16 +23,16 @@ const EARLIER_RUN: &str = "01JRUNEARLIERALARM00000000";
 const PR: u64 = 31;
 
 /// The plan, as the planner wrote it for the alarm.
-const TASKS: &str = "NO_CHANGES_NEEDED: The current rule already matches the crawler: 610 \
-     requests blocked in the last hour, 90% on the expected fingerprint. The counting rule \
-     stayed under its 400 an hour threshold for 48 hours (at most 310). The remaining counts \
-     come from other crawlers.\n\nThe stream behind the open pull request is down to 3 requests.";
+const TASKS: &str = "NO_CHANGES_NEEDED: The current limit already holds the burst: 500 \
+     requests throttled in the last hour, all from the one partner key the alarm named. Checkout \
+     traffic stayed under its 1,000 a minute limit for 24 hours (at most 600). The rest of the \
+     throttled calls are retries from that key.\n\nThe partner key behind the open pull request is down to 5 requests.";
 
 fn plan_fix() -> FixDecision {
     let mut f = FixDecision::default();
     f.evidence.looked_up = vec![
-        "firewall logs, last hour: 610 blocked, 90% on the expected fingerprint".into(),
-        "counting rule, last 48 hours: at most 310 an hour against a 400 threshold".into(),
+        "gateway logs, last hour: 500 throttled, all from one partner key".into(),
+        "checkout rate, last 24 hours: at most 600 a minute against a 1,000 limit".into(),
     ];
     f
 }
@@ -42,7 +42,7 @@ fn open_pr() -> OpenPr {
         repo: format!("{OWNER}/{REPO}"),
         number: PR,
         url: format!("https://github.com/{OWNER}/{REPO}/pull/{PR}"),
-        title: "Block the scraper stream at the edge".into(),
+        title: "Lower the partner key's burst limit".into(),
         branch: BRANCH.into(),
     }
 }
@@ -76,7 +76,7 @@ fn a_no_change_ending_says_why_on_the_run_and_answers_the_alert() {
     let (end, ending) = replay(
         Some((
             Verdict::NotNeeded,
-            "The stream it blocks is down to 3 requests, so the rule it adds has nothing left to stop.".into(),
+            "The key it limits is down to 5 requests, so the lower limit has nothing left to hold back.".into(),
         )),
         true,
     );
@@ -90,12 +90,12 @@ fn a_no_change_ending_says_why_on_the_run_and_answers_the_alert() {
     // its record.
     assert!(ending
         .note
-        .starts_with("No change needed. The current rule already matches"));
-    assert!(ending.note.contains("at most 310"));
-    assert!(ending.note.contains("down to 3 requests"));
+        .starts_with("No change needed. The current limit already holds"));
+    assert!(ending.note.contains("at most 600"));
+    assert!(ending.note.contains("down to 5 requests"));
     assert!(ending
         .note
-        .contains("- firewall logs, last hour: 610 blocked"));
+        .contains("- gateway logs, last hour: 500 throttled"));
     assert_eq!(
         ending.record.reason,
         no_change::reason_of(TASKS),
@@ -123,11 +123,11 @@ fn a_no_change_ending_says_why_on_the_run_and_answers_the_alert() {
 
     // The alert hears back on its channels, with the reason's paragraph.
     let (paragraph, line) = ending.alert.clone().expect("the alert reply");
-    assert!(paragraph.starts_with("The current rule already matches the crawler"));
-    assert!(!paragraph.contains("down to 3 requests"), "one paragraph");
+    assert!(paragraph.starts_with("The current limit already holds the burst"));
+    assert!(!paragraph.contains("down to 5 requests"), "one paragraph");
     assert_eq!(line, call.line);
     let card = common::alert_notify::no_change_message(
-        "ALARM: crawler-rule-drift",
+        "ALARM: orders-api-throttle",
         &format!("{OWNER}/{REPO}"),
         &paragraph,
         &line,
@@ -137,7 +137,7 @@ fn a_no_change_ending_says_why_on_the_run_and_answers_the_alert() {
     assert!(card.summary.contains("No change needed"));
     let teams = common::notify::teams::render(&card).to_string();
     assert!(
-        teams.contains("The current rule already matches the crawler"),
+        teams.contains("The current limit already holds the burst"),
         "{teams}"
     );
     assert!(teams.contains("View run"), "{teams}");
@@ -151,7 +151,7 @@ fn a_pull_request_still_needed_stays_open_and_says_why() {
     let (_, ending) = replay(
         Some((
             Verdict::Keep,
-            "Its rule is not in the code yet and the stream still runs.".into(),
+            "Its limit is not in the code yet and the key still bursts.".into(),
         )),
         true,
     );
@@ -159,7 +159,7 @@ fn a_pull_request_still_needed_stays_open_and_says_why() {
     assert!(!call.closed);
     assert_eq!(
         call.line,
-        format!("Pull request #{PR} stays open: Its rule is not in the code yet and the stream still runs.")
+        format!("Pull request #{PR} stays open: Its limit is not in the code yet and the key still bursts.")
     );
     let (_, on_pr, close) = ending.on_pr.unwrap();
     assert!(!close);
@@ -167,7 +167,7 @@ fn a_pull_request_still_needed_stays_open_and_says_why() {
 
     // When closing fails, the run says so and recommends it.
     let (_, failed) = replay(
-        Some((Verdict::NotNeeded, "Nothing left to block.".into())),
+        Some((Verdict::NotNeeded, "Nothing left to hold back.".into())),
         false,
     );
     assert!(failed

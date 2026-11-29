@@ -1,5 +1,5 @@
 //! um. Runs handed people reads CoderHelm does itself. One asked a person
-//! to "read the Deploy Preview e2e result" because its app lacked Actions
+//! to "read the preview's e2e result" because its app lacked Actions
 //! write; reading a run needs no write. Another stopped with several
 //! requirements "that need access CoderHelm doesn't have", the first being
 //! to confirm the preview's e2e ran and passed. A third deferred a review
@@ -22,18 +22,18 @@ fn reading_results_and_pages_is_coderhelms_own() {
     let asks = [
         Ask {
             kind: Kind::Attempt,
-            text: "Read the Deploy Preview e2e result for the booking pages".into(),
+            text: "Read the deploy-preview e2e result for the checkout pages".into(),
             why_not: "the GitHub App lacks Actions: write".into(),
             ..Default::default()
         },
         Ask {
             kind: Kind::Step,
-            text: "Confirm 'Deploy Preview' and 'E2E on preview' ran (not skipped) and the spec passed".into(),
+            text: "Confirm 'deploy-preview' and 'e2e (preview)' ran (not skipped) and the spec passed".into(),
             ..Default::default()
         },
         Ask {
             kind: Kind::Step,
-            text: "Check DevTools on the pr-41 preview for a request to the analytics host when the tab is hidden".into(),
+            text: "Check DevTools on the pr-7 preview for a request to the analytics host when the tab is hidden".into(),
             ..Default::default()
         },
     ];
@@ -46,10 +46,10 @@ fn reading_results_and_pages_is_coderhelms_own() {
     }
     // Real access gaps still reach a person.
     assert!(!names_own_read(
-        "Grant the read-only role access to the WAF request logs"
+        "Grant the read-only role access to the load balancer access logs"
     ));
     assert!(!names_own_read(
-        "Do a real-device paid checkout on the preview"
+        "Pay for a real order with a real card on the preview"
     ));
 }
 

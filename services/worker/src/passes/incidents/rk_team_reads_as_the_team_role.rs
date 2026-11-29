@@ -1,6 +1,6 @@
 //! rk. A self-hosted install runs in the same AWS account as the team's
-//! resources. An AWS WAF alarm run's WAF tools were refused
-//! `wafv2:ListWebACLs`: `live::aws::assume` read with the worker's own
+//! resources. A load balancer alarm run's AWS reads were refused
+//! `elasticloadbalancing:DescribeLoadBalancers`: `live::aws::assume` read with the worker's own
 //! Lambda role instead of the team's `CoderHelmLogReader`. The refusal
 //! blamed the team's role and the run waited. The wait's re-check took on
 //! the reader, was allowed and started the run again, which was refused
@@ -27,8 +27,8 @@ const WORKER: &str = "arn:aws:iam::111122223333:role/coderhelm-prod-ServiceRole-
 fn worker_refused() -> String {
     format!(
         "User: arn:aws:sts::{ACCOUNT}:assumed-role/coderhelm-prod-ServiceRole-EXAMPLE/\
-         coderhelm-prod-worker is not authorized to perform: wafv2:ListWebACLs on resource: \
-         arn:aws:wafv2:us-east-1:{ACCOUNT}:regional/webacl/*"
+         coderhelm-prod-worker is not authorized to perform: elasticloadbalancing:DescribeLoadBalancers on resource: \
+         arn:aws:elasticloadbalancing:us-east-1:{ACCOUNT}:loadbalancer/*"
     )
 }
 
@@ -68,7 +68,7 @@ async fn a_same_account_reader_is_never_swapped_for_the_workers_own_role() {
     std::env::remove_var("AWS_ACCESS_KEY_ID");
     std::env::remove_var("AWS_SECRET_ACCESS_KEY");
     // Before: the worker's keys came back without asking STS, and every
-    // WAF read was made, and refused, as the worker's role.
+    // load balancer read was made, and refused, as the worker's role.
     match got {
         Ok(s) => {
             assert_ne!(s.access_key_id, "WORKER-KEY", "read as the worker's role");
@@ -99,8 +99,8 @@ fn the_recheck_and_the_run_take_on_the_same_role() {
 fn a_refusal_of_another_role_names_it_and_is_never_the_teams_item() {
     let msg = worker_refused();
     let (line, team_gap) = ae::failure_line(
-        "find the web ACL",
-        "wafv2:ListWebACLs",
+        "find the load balancer",
+        "elasticloadbalancing:DescribeLoadBalancers",
         Some("AccessDeniedException"),
         Some(&msg),
         READER,
@@ -118,15 +118,15 @@ fn a_refusal_of_another_role_names_it_and_is_never_the_teams_item() {
     // The team's own role refused: that is the team's setup item.
     let as_team = msg.replace("coderhelm-prod-ServiceRole-EXAMPLE", "CoderHelmLogReader");
     let (line, team_gap) = ae::failure_line(
-        "find the web ACL",
-        "wafv2:ListWebACLs",
+        "find the load balancer",
+        "elasticloadbalancing:DescribeLoadBalancers",
         Some("AccessDeniedException"),
         Some(&as_team),
         READER,
     );
     assert!(team_gap);
     assert!(
-        line.contains("doesn't allow wafv2:ListWebACLs yet"),
+        line.contains("doesn't allow elasticloadbalancing:DescribeLoadBalancers yet"),
         "{line}"
     );
     assert_eq!(
@@ -141,8 +141,8 @@ fn a_restarted_run_refused_what_the_recheck_read_never_waits_again() {
     let gap = Gap {
         account: ACCOUNT.into(),
         role_arn: READER.into(),
-        actions: vec!["wafv2:ListWebACLs".into()],
-        needed_for: "an AWS WAF rule's requests".into(),
+        actions: vec!["elasticloadbalancing:DescribeLoadBalancers".into()],
+        needed_for: "a load balancer's error counts".into(),
         seen_at: "2030-03-18T10:00:00Z".into(),
         ..Default::default()
     };
@@ -156,7 +156,10 @@ fn a_restarted_run_refused_what_the_recheck_read_never_waits_again() {
     let read = Waiting::of("run-1", std::slice::from_ref(&gap), "2030-03-18T10:05:00Z");
     match role_wait::ending_after(&[], vec![gap.clone()], Some(&read)) {
         Ending::OwnFailure(a) => {
-            assert_eq!(a, vec!["wafv2:ListWebACLs".to_string()]);
+            assert_eq!(
+                a,
+                vec!["elasticloadbalancing:DescribeLoadBalancers".to_string()]
+            );
             let line = role_wait::own_failure_line(&a);
             assert!(line.starts_with("CoderHelm's own failure"), "{line}");
             assert!(!line.contains('\n'));

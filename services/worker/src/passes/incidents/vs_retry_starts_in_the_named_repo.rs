@@ -1,15 +1,15 @@
-//! vs. A ticket said `Repo: harbor/harbor-infra`, and both harbor-infra and
-//! the web repo harbor were connected. An earlier run had been moved to
-//! harbor by the plan's repo check and opened a pull request there full of
+//! vs. A ticket said `Repo: acme/infra`, and both acme/infra and the
+//! storefront repo acme/shop were connected. An earlier run had been moved
+//! to acme/shop by the plan's repo check and opened a pull request there full of
 //! stand-in work. With the routing fix in (`vq_two_repo_ticket_runs_end`),
 //! a person pressed Retry on that run:
 //!
-//! - The retry cleared the repo, routing picked harbor-infra from the
+//! - The retry cleared the repo, routing picked acme/infra from the
 //!   ticket, and the retry took up the earlier run's cached plan as final.
 //!   A final plan skips the repo check the routing fix guarded.
 //! - The "plan files found in a different repo" switch before implementing
-//!   had no such guard, and moved the run back to harbor.
-//! - The multi-repo path then resolved harbor's branch to the earlier run's
+//!   had no such guard, and moved the run back to acme/shop.
+//! - The multi-repo path then resolved acme/shop's branch to the earlier run's
 //!   open pull request, and the stand-in work went on. Nothing had closed
 //!   it.
 //!
@@ -25,27 +25,27 @@ use super::fixture::fn_src;
 use crate::passes::repo_pick::{self, retry_start, switch_blocked, RetryStart};
 use crate::passes::ticket_history::{EarlierPr, PriorRun, TicketHistory};
 
-const NAMED: &str = "harbor/harbor-infra";
-const OTHER: &str = "harbor/harbor";
+const NAMED: &str = "acme/infra";
+const OTHER: &str = "acme/shop";
 
 fn mod_src() -> &'static str {
     include_str!("../mod.rs")
 }
 
-/// The earlier run (moved to harbor, its pull request 41 open there) and an
-/// even earlier one that opened a linked pull request in harbor on purpose.
+/// The earlier run (moved to acme/shop, its pull request 31 open there) and
+/// an even earlier one that opened a linked pull request there on purpose.
 fn history() -> TicketHistory {
     let pr = |repo: &str, n: u64| common::run_prs::RunPr {
         repo: repo.into(),
         pr_number: n,
-        branch: format!("coderhelm/harbor-{n}"),
+        branch: format!("coderhelm/infra-{n}"),
         ..Default::default()
     };
     let open = |repo: &str, n: u64, author: &str| EarlierPr {
         repo: repo.into(),
         number: n,
         author: author.into(),
-        branch: format!("coderhelm/harbor-{n}"),
+        branch: format!("coderhelm/infra-{n}"),
         state: "open".into(),
         created_at: format!("2030-01-0{}T10:00:00Z", n % 9),
         ..Default::default()
@@ -55,22 +55,22 @@ fn history() -> TicketHistory {
             PriorRun {
                 run_id: "01LINKED".into(),
                 repo: NAMED.into(),
-                pr_list: vec![pr(NAMED, 7), pr(OTHER, 38)],
+                pr_list: vec![pr(NAMED, 5), pr(OTHER, 20)],
                 ..Default::default()
             },
             PriorRun {
                 run_id: "01MOVED".into(),
                 repo: OTHER.into(),
-                pr_number: 41,
-                pr_list: vec![pr(OTHER, 41)],
+                pr_number: 31,
+                pr_list: vec![pr(OTHER, 31)],
                 ..Default::default()
             },
         ],
         prs: vec![
-            open(NAMED, 7, "coderhelm[bot]"),
-            open(OTHER, 38, "coderhelm[bot]"),
-            open(OTHER, 41, "coderhelm[bot]"),
-            open(OTHER, 44, "pat"),
+            open(NAMED, 5, "coderhelm[bot]"),
+            open(OTHER, 20, "coderhelm[bot]"),
+            open(OTHER, 31, "coderhelm[bot]"),
+            open(OTHER, 34, "dev-b"),
         ],
         ..Default::default()
     }
@@ -145,17 +145,17 @@ fn the_earlier_runs_pull_request_there_is_closed_once_through_the_gate() {
     // Only the retried run's own open pull request: never a person's, and
     // never one another run linked there on purpose.
     let left = h.own_open_prs_of_run("01MOVED", OTHER);
-    assert_eq!(left.iter().map(|p| p.number).collect::<Vec<_>>(), [41]);
+    assert_eq!(left.iter().map(|p| p.number).collect::<Vec<_>>(), [31]);
     let note = repo_pick::left_repo_note(NAMED, OTHER, &left[0].branch);
     assert!(note.contains(NAMED) && note.contains("is kept"));
     // Closed once: the supersede step after the new pull request opens
     // reads it as closed and neither notes nor closes it again.
-    h.mark_closed(OTHER, 41);
+    h.mark_closed(OTHER, 31);
     assert!(h.own_open_prs_of_run("01MOVED", OTHER).is_empty());
     assert!(!h
         .own_open_prs_elsewhere(&[NAMED.to_string()])
         .iter()
-        .any(|p| p.number == 41));
+        .any(|p| p.number == 31));
 
     let src = mod_src();
     // The agent-permission check comes before the note and the close.
@@ -190,7 +190,7 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     // CoderHelm's own open pull request in the named repo: the run continues
     // on its branch instead of opening a second one.
     let own = h.own_open_pr(NAMED).unwrap();
-    assert_eq!((own.number, own.branch.as_str()), (7, "coderhelm/harbor-7"));
+    assert_eq!((own.number, own.branch.as_str()), (5, "coderhelm/infra-5"));
     let src = mod_src();
     let run = fn_src(src, "\nasync fn run_passes(");
     let branch = run.find("let branch_name = if can_skip_implement").unwrap();

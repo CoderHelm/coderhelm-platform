@@ -1,32 +1,32 @@
-//! tq. Across a batch of recent runs, many had new or changed tests to run
-//! with and without the change, and not one ran both ways:
+//! tq. Across a set of runs, many had new or changed tests to run with and
+//! without the change, and none ran both ways:
 //!
 //! - several recorded "the package's install failed in the sandbox", all in
-//!   one pnpm workspace. The test files sat in a member (`apps/web`) whose
-//!   lockfile is the workspace root's, and the sandbox installed the member
-//!   on its own: `cd 'apps/web' && pnpm install --ignore-workspace
-//!   --frozen-lockfile`. With no lockfile in that folder pnpm stops with
-//!   `ERR_PNPM_NO_LOCKFILE` before any test, on every run. The run's own CI
-//!   install (`pnpm install --frozen-lockfile` at the root, cached per
-//!   manifest blob) was never used for these runs, and the failure said
-//!   nothing of why. One of them also listed a Playwright spec as a unit
-//!   test.
+//!   one pnpm workspace. The test files sat in a workspace package
+//!   (`apps/storefront`) whose lockfile is the workspace root's, and the
+//!   sandbox installed that package on its own: `cd 'apps/storefront' &&
+//!   pnpm install --ignore-workspace --frozen-lockfile`. With no lockfile in
+//!   that folder pnpm stops with `ERR_PNPM_NO_LOCKFILE` before any test, on
+//!   every run. The run's own CI install (`pnpm install --frozen-lockfile`
+//!   at the root, cached per manifest blob) was never used for these runs,
+//!   and the failure said nothing of why. One of them also listed a
+//!   Playwright spec as a unit test.
 //! - several recorded "no step of the run had the time for the two sandbox
 //!   runs". The check asked once for a step of its own; the fresh step ran
 //!   every other check first (the proof, the link checks, the new-feature
-//!   rules, live probes, the scope ledger) and came to the runs with less
-//!   than their 760 seconds left, and the one request was spent: one run
-//!   resumed for the runs and only reached them minutes later.
+//!   rules, live probes, the scope ledger) and came to the runs short of
+//!   the time they need, and the one request was spent: one run resumed
+//!   for the runs and only reached them much later.
 //! - a few recorded "the repository's CI runs no unit test command CoderHelm
-//!   can read" for a data pipeline whose CI loops `python "$t"` over its
-//!   tests, and listed fixture JSON files as tests too; one file without a
-//!   command stopped every file from running.
+//!   can read" for a Python repository whose CI runs each test file in a
+//!   shell loop, and listed fixture JSON files as tests too; one file
+//!   without a command stopped every file from running.
 //! - a few had no test to run (a change of only tests, or no test file).
 //!
 //! Guarantee: the runs install the way CI does (its job for the files, its
 //! install lines in order, its Node and pnpm versions, through the cached
-//! environment); without one a workspace member installs from the
-//! workspace root, falling back to the member and what it depends on. A
+//! environment); without one a workspace package installs from the
+//! workspace root, falling back to that package and what it depends on. A
 //! failed install says why (its error lines). An end-to-end spec and test
 //! data are never run as unit tests. The runs have a budget of their own:
 //! owed to a fresh step, which runs them first, before any other check,
@@ -49,27 +49,27 @@ fn tree(paths: &[&str]) -> Vec<String> {
     paths.iter().map(|p| p.to_string()).collect()
 }
 
-/// A web workspace like those runs': `apps/web` a member, the lockfile at
+/// A web workspace like those runs': `apps/storefront` a package, the lockfile at
 /// the root, an end-to-end package with its own lockfile.
 fn workspace() -> Vec<String> {
     tree(&[
         "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
-        "apps/web/package.json",
-        "apps/web/src/components/drawer.tsx",
-        "apps/web/src/test/components/drawer-reopen.test.tsx",
+        "apps/storefront/package.json",
+        "apps/storefront/src/cart/MiniCart.tsx",
+        "apps/storefront/src/cart/MiniCart.test.tsx",
         "e2e/package.json",
         "e2e/pnpm-lock.yaml",
-        "e2e/tests/browse/booking.spec.ts",
+        "e2e/tests/checkout/cart.spec.ts",
     ])
 }
 
 fn manifests(p: &str) -> Option<String> {
     match p {
-        "package.json" => Some(r#"{"name":"acme","packageManager":"pnpm@10.28.2"}"#.into()),
-        "apps/web/package.json" => Some(
-            r#"{"name":"web","scripts":{"test":"vitest","test:run":"vitest run"},"devDependencies":{"vitest":"3.0.0"}}"#
+        "package.json" => Some(r#"{"name":"acme","packageManager":"pnpm@10.0.0"}"#.into()),
+        "apps/storefront/package.json" => Some(
+            r#"{"name":"storefront","scripts":{"test":"vitest","test:run":"vitest run"},"devDependencies":{"vitest":"3.0.0"}}"#
                 .into(),
         ),
         "e2e/package.json" => Some(r#"{"devDependencies":{"@playwright/test":"1.48.0"}}"#.into()),
@@ -78,14 +78,14 @@ fn manifests(p: &str) -> Option<String> {
 }
 
 #[test]
-fn a_workspace_member_installs_from_the_root_and_says_why_when_it_fails() {
+fn a_workspace_package_installs_from_the_root_and_says_why_when_it_fails() {
     let t = workspace();
-    let test = "apps/web/src/test/components/drawer-reopen.test.tsx".to_string();
-    // What those runs ran: the member on its own, where pnpm finds no
+    let test = "apps/storefront/src/cart/MiniCart.test.tsx".to_string();
+    // What those runs ran: the package on its own, where pnpm finds no
     // lockfile.
-    let web = test_package::package_of(&t, &test, &manifests).unwrap();
-    let install = &test_package::check_steps(&web).unwrap()[0].cmd;
-    assert!(!install.contains("cd 'apps/web' &&"), "{install}");
+    let pkg = test_package::package_of(&t, &test, &manifests).unwrap();
+    let install = &test_package::check_steps(&pkg).unwrap()[0].cmd;
+    assert!(!install.contains("cd 'apps/storefront' &&"), "{install}");
     assert!(!install.contains("--ignore-workspace"), "{install}");
     assert!(install.starts_with("cd '.' && "), "{install}");
     // With CI's install for these files read, CI's install runs (in the
@@ -93,7 +93,7 @@ fn a_workspace_member_installs_from_the_root_and_says_why_when_it_fails() {
     let ci = TestEnv {
         kind: test_env::Kind::Node,
         install: vec!["pnpm install --frozen-lockfile".into()],
-        test: vec!["pnpm --filter web run test:run".into()],
+        test: vec!["pnpm --filter storefront run test:run".into()],
         ..Default::default()
     };
     let mut resolved = ci.clone();
@@ -109,18 +109,18 @@ fn a_workspace_member_installs_from_the_root_and_says_why_when_it_fails() {
     assert_eq!(
         plan.per_file,
         vec![Ok(
-            "(cd apps/web && npx --no-install vitest run src/test/components/drawer-reopen.test.tsx)"
+            "(cd apps/storefront && npx --no-install vitest run src/cart/MiniCart.test.tsx)"
                 .to_string()
         )]
     );
-    // Without CI's, the member's package installs from the root, once.
+    // Without CI's, the workspace package installs from the root, once.
     let plan = bench_plan(&[test.clone(), test.clone()], &t, None, None, &manifests);
     assert_eq!(plan.install.len(), 1);
     assert!(plan.install[0]
         .cmd
         .contains("pnpm install --frozen-lockfile"));
     // The Playwright spec one run listed is never a unit test.
-    let spec = "e2e/tests/browse/booking.spec.ts".to_string();
+    let spec = "e2e/tests/checkout/cart.spec.ts".to_string();
     let plan = bench_plan(&[spec], &t, None, None, &manifests);
     assert!(matches!(&plan.per_file[0], Err(w) if w == habits_check::E2E_SPEC));
     assert_eq!(NotRunWhy::of(habits_check::E2E_SPEC), NotRunWhy::EndToEnd);
@@ -132,7 +132,7 @@ fn a_workspace_member_installs_from_the_root_and_says_why_when_it_fails() {
     assert!(why.starts_with(habits_check::INSTALL_FAILED), "{why}");
     assert!(why.contains("ERR_PNPM_NO_LOCKFILE"), "{why}");
     let ci_out = format!(
-        "{} 1\nERR_PNPM_FETCH_401 GET https://npm.pkg.example/@acme%2fui: Unauthorized\n{STEP_MARK} 1 1\n",
+        "{} 1\nERR_PNPM_FETCH_401 GET https://npm.pkg.example/@acme%2fdesign: Unauthorized\n{STEP_MARK} 1 1\n",
         test_env::INSTALL_FAILED
     );
     let why = install_failure(&ci_out, &[Some(1)], 0).unwrap();
@@ -148,7 +148,7 @@ fn a_workspace_member_installs_from_the_root_and_says_why_when_it_fails() {
 
 #[test]
 fn the_runs_have_a_step_of_their_own_and_run_first_in_it() {
-    let files = vec!["apps/web/src/test/a.test.ts".to_string()];
+    let files = vec!["apps/storefront/src/a.test.ts".to_string()];
     // The coding step ends with 300 seconds left: the runs are owed.
     assert_eq!(proof_time(None, "h1", &files, 300, 0, true), ProofTime::Owe);
     // What those runs did next: the fresh step reached them after its
@@ -165,7 +165,7 @@ fn the_runs_have_a_step_of_their_own_and_run_first_in_it() {
             }],
             without: vec![FileRun {
                 code: Some(1),
-                output: "AssertionError: expected 'pagehide'".into(),
+                output: "AssertionError: expected cart_closed to be sent".into(),
             }],
         }),
     };
@@ -211,10 +211,10 @@ fn the_runs_have_a_step_of_their_own_and_run_first_in_it() {
 
 #[test]
 fn a_loop_ci_runs_the_test_and_its_fixtures_are_not_tests() {
-    // The data pipeline's CI: a loop runs each test file with `python`.
+    // The ledger's CI: a loop runs each test file with `python`.
     let ci = TestEnv {
         kind: test_env::Kind::Python,
-        install: vec!["uv pip install -r requirement.txt".into()],
+        install: vec!["pip install -r requirements.txt".into()],
         test: vec![
             "for t in tests/test_*.py; do".into(),
             "python \"$t\" || failed=1".into(),
@@ -223,25 +223,25 @@ fn a_loop_ci_runs_the_test_and_its_fixtures_are_not_tests() {
         ..Default::default()
     };
     let diff: Vec<(String, String, String)> = [
-        "dags/utils/booking_common.py",
-        "tests/fixtures/tour_stops.json",
-        "tests/fixtures/tour_live_names.json",
-        "tests/test_tour_stop.py",
+        "etl/invoices/totals.py",
+        "tests/fixtures/invoice_rows.json",
+        "tests/fixtures/tax_rates.json",
+        "tests/test_totals.py",
     ]
     .iter()
     .map(|p| (p.to_string(), "modified".to_string(), String::new()))
     .collect();
     let files = bench_files(&diff);
-    assert_eq!(files, vec!["tests/test_tour_stop.py"]);
-    let t = tree(&["tests/test_tour_stop.py", "requirement.txt"]);
+    assert_eq!(files, vec!["tests/test_totals.py"]);
+    let t = tree(&["tests/test_totals.py", "requirements.txt"]);
     let plan = bench_plan(&files, &t, None, Some(&ci), &|_| None);
     assert_eq!(
         plan.per_file,
-        vec![Ok("python tests/test_tour_stop.py".to_string())]
+        vec![Ok("python tests/test_totals.py".to_string())]
     );
     // A file no command runs is not run, with why; the others still run.
     let plan = bench_plan(
-        &["tests/test_tour_stop.py".into(), "scripts/check.sh".into()],
+        &["tests/test_totals.py".into(), "scripts/check.sh".into()],
         &t,
         None,
         Some(&ci),
@@ -258,8 +258,8 @@ fn a_loop_ci_runs_the_test_and_its_fixtures_are_not_tests() {
     };
     make.resolve_scripts(&tree(&["Makefile"]), &read);
     assert_eq!(
-        make.file_command("tests/test_tour_stop.py").as_deref(),
-        Some("python -m pytest tests/test_tour_stop.py")
+        make.file_command("tests/test_totals.py").as_deref(),
+        Some("python -m pytest tests/test_totals.py")
     );
 }
 

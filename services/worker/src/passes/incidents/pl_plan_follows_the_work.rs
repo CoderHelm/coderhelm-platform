@@ -114,7 +114,7 @@ async fn approving_one_task_leaves_the_plan_open_with_the_rest_to_approve() {
     // The rows as the old worker left them: the one approved task `done`
     // the moment its ticket was filed, and the plan `done` with it.
     plan(&m, "P1", "done");
-    task(&m, "P1", "T1", "0", "done", "HARBOR-1");
+    task(&m, "P1", "T1", "0", "done", "SHOP-1");
     task(&m, "P1", "T2", "1", "draft", "");
     task(&m, "P1", "T3", "2", "draft", "");
 
@@ -149,7 +149,7 @@ async fn approving_one_task_leaves_the_plan_open_with_the_rest_to_approve() {
     run(
         &m,
         "R1",
-        "HARBOR-1",
+        "SHOP-1",
         "merged",
         "2030-03-12T17:20:00Z",
         Some((42, "merged")),

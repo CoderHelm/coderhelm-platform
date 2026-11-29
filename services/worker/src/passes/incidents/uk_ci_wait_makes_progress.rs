@@ -20,11 +20,11 @@ use serde_json::json;
 #[test]
 fn a_wait_with_no_progress_reruns_once_then_stops_and_names_the_check() {
     let checks = json!({"total_count": 4, "check_runs": [
-        {"name": "Lint", "status": "completed", "conclusion": "success"},
-        {"name": "Unit Tests", "status": "completed", "conclusion": "success"},
-        {"name": "E2E on preview", "status": "queued",
-         "details_url": "https://github.com/o/web/actions/runs/9001/job/3"},
-        {"name": "preview/deploy", "status": "in_progress", "details_url": "https://hosting.example/d/1"}
+        {"name": "lint", "status": "completed", "conclusion": "success"},
+        {"name": "unit", "status": "completed", "conclusion": "success"},
+        {"name": "e2e (preview)", "status": "queued",
+         "details_url": "https://github.com/acme/shop/actions/runs/9001/job/3"},
+        {"name": "deploy-preview", "status": "in_progress", "details_url": "https://hosting.example/d/1"}
     ]});
     let pending = ci_watch::pending_of(&checks);
     assert_eq!(ci_watch::pending_run_ids(&checks), vec![9001]);
@@ -44,8 +44,8 @@ fn a_wait_with_no_progress_reruns_once_then_stops_and_names_the_check() {
     assert_eq!(steps[0], (STALL_SECS / 60, Step::Rerun));
     assert_eq!(steps[1], (2 * STALL_SECS / 60, Step::Stop));
     let note = ci_watch::stop_note(w.as_ref().unwrap(), 2 * STALL_SECS);
-    assert!(note.contains("E2E on preview (queued)"), "{note}");
-    assert!(note.contains("preview/deploy (in_progress)"));
+    assert!(note.contains("e2e (preview) (queued)"), "{note}");
+    assert!(note.contains("deploy-preview (in_progress)"));
 }
 
 #[test]

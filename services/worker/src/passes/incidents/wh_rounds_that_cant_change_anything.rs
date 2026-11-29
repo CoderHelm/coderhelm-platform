@@ -1,8 +1,8 @@
 //! wh. CI fix rounds met red checks no change to their branch could fix: a
 //! staging infrastructure apply that failed on shared state another pull
-//! request had changed, and an end-to-end test that failed because a CDN
-//! configured in another repository dropped a query string from its cache
-//! key. Each round read the failure correctly, wrote that the fix lived
+//! request had changed, and an end-to-end test that failed because an
+//! edge cache configured in another repository dropped a query string from
+//! its cache key. Each round read the failure correctly, wrote that the fix lived
 //! elsewhere, and changed no code. The loop then asked again "with a
 //! different approach", met the same answer, and ended the run failed. A
 //! second run on the same ticket did it all again, and two runs read the
@@ -28,19 +28,19 @@ use common::content_gap;
 use common::red_reach::{self, Reach, Reading, Red};
 
 /// A staging apply that fails on shared state the branch doesn't hold.
-const APPLY: &str = "\u{1b}[31m│\u{1b}[0m \u{1b}[1mError: deleting storage bucket (acme-staging-logs): operation DeleteBucket, status 4091, RequestID: Q1W2E3R4, the bucket still holds objects";
-const APPLY_ROUND: &str = "I made no code change this round. The staging apply fails on a bucket another pull request created in the shared staging state; this branch has no such resource and can't remove it.\n\nCause: outside_change: empty and release the shared staging logs bucket the other pull request created, or land that pull request first | where: the shared staging environment";
+const APPLY: &str = "\u{1b}[31m│\u{1b}[0m \u{1b}[1mError: destroying queue (acme-stage-mailer-dlq): operation DeleteQueue, code 900, RequestID: AAAA0001, the queue still holds messages";
+const APPLY_ROUND: &str = "I made no code change this round. The staging apply fails on a queue another pull request added to the shared staging state; this branch never declares it and can't drain it.\n\nCause: outside_change: drain and release the shared staging mailer queue the other pull request added, or land that pull request first | where: the shared staging environment";
 
-/// An end-to-end test that fails because the CDN, configured in another
-/// repository, drops a query string from its cache key.
-const CDN: &str = "Error: the server HTML did not press the ?panel= location: check that the CDN keeps 'panel' in the acme-web cache key";
-const CDN_ROUND: &str = "I didn't change any code. The preview keeps the full query string and the page renders the tab; staging's CDN drops `panel` from the cache key.\n\nCause: outside_change: add `panel` to the CDN cache key's query strings | where: the acme-infra repository";
+/// An end-to-end test that fails because the edge cache, configured in
+/// another repository, drops a query string from its cache key.
+const EDGE: &str = "Error: page 2 of the order history rendered page 1: check that the edge cache keeps 'page' in the acme-shop cache key";
+const EDGE_ROUND: &str = "I didn't change any code. The preview passes the whole query string and the list renders page 2; the staging edge cache leaves `page` out of its key.\n\nCause: outside_change: add `page` to the edge cache key's query strings | where: the acme/infra repository";
 
 fn red<'a>(check: &'a str, error: &'a str, changed: &'a [String]) -> Red<'a> {
     Red {
         check,
         error,
-        repo: "acme/acme-web",
+        repo: "acme/shop",
         changed,
         red_on_default: false,
     }
@@ -51,12 +51,12 @@ fn the_content_reading_alone_missed_these_shapes() {
     // No content words, no failing test parsed from the deploy job's
     // report: the earlier reading let a round go and, after it, went on.
     assert_eq!(content_gap::names_gap(APPLY), None);
-    assert_eq!(content_gap::names_gap(CDN), None);
+    assert_eq!(content_gap::names_gap(EDGE), None);
     assert_eq!(
-        content_gap::classify(CDN, false, &[]),
+        content_gap::classify(EDGE, false, &[]),
         content_gap::Verdict::NotContent
     );
-    for (round, failure) in [(APPLY_ROUND, APPLY), (CDN_ROUND, CDN)] {
+    for (round, failure) in [(APPLY_ROUND, APPLY), (EDGE_ROUND, EDGE)] {
         for test_failed in [false, true] {
             assert_eq!(
                 content_gap::after_round(round, failure, false, test_failed, &[]),
@@ -68,19 +68,19 @@ fn the_content_reading_alone_missed_these_shapes() {
 
 #[test]
 fn a_round_that_finds_the_fix_outside_ends_the_loop_with_what_and_where() {
-    let changed = vec!["apps/web/src/components/tabs.tsx".to_string()];
-    let r = red("Deploy Staging", CDN, &changed);
-    let reach = red_reach::after_round(&r, CDN_ROUND);
+    let changed = vec!["apps/storefront/src/components/OrderHistory.tsx".to_string()];
+    let r = red("stage-deploy", EDGE, &changed);
+    let reach = red_reach::after_round(&r, EDGE_ROUND);
     assert_eq!(
         reach,
         Reach::Outside {
-            what: "add `panel` to the CDN cache key's query strings".into(),
-            place: "the acme-infra repository".into(),
+            what: "add `page` to the edge cache key's query strings".into(),
+            place: "the acme/infra repository".into(),
         }
     );
-    let sec = red_reach::section(&reach, "Deploy Staging").unwrap();
+    let sec = red_reach::section(&reach, "stage-deploy").unwrap();
     assert!(sec.starts_with("## Before merge: a change outside this repository"));
-    assert!(sec.contains("- Where: the acme-infra repository"));
+    assert!(sec.contains("- Where: the acme/infra repository"));
     assert!(sec.contains("stopped its CI fix rounds"));
     assert!(sec.contains("ready for review"));
     for old in [
@@ -91,7 +91,7 @@ fn a_round_that_finds_the_fix_outside_ends_the_loop_with_what_and_where() {
         assert!(!sec.contains(old), "{old}");
     }
     // The apply on shared state: the same ending.
-    let r = red("Deploy Infrastructure Staging", APPLY, &changed);
+    let r = red("infra-stage", APPLY, &changed);
     assert!(matches!(
         red_reach::after_round(&r, APPLY_ROUND),
         Reach::Outside { ref place, .. } if place == "the shared staging environment"
@@ -114,17 +114,17 @@ fn a_round_that_finds_the_fix_outside_ends_the_loop_with_what_and_where() {
 #[test]
 fn a_claim_the_branch_can_reach_is_the_branchs_and_still_ends_the_loop() {
     // The branch changes the file the round names: the fix lives here.
-    let changed = vec!["infra/edge/cache.tf".to_string()];
-    let r = red("Deploy Staging", CDN, &changed);
+    let changed = vec!["infra/edge/cache-policy.tf".to_string()];
+    let r = red("stage-deploy", EDGE, &changed);
     let reach = red_reach::after_round(
         &r,
-        "Cause: outside_change: add `panel` in infra/edge/cache.tf | where: the CDN",
+        "Cause: outside_change: add `page` in infra/edge/cache-policy.tf | where: the edge cache",
     );
     assert!(matches!(reach, Reach::Here { .. }), "{reach:?}");
-    assert!(red_reach::section(&reach, "Deploy Staging").is_none());
+    assert!(red_reach::section(&reach, "stage-deploy").is_none());
     // A round that wrote no verdict: read from the default branch.
     let none: Vec<String> = vec![];
-    let mut r = red("Deploy Staging", APPLY, &none);
+    let mut r = red("stage-deploy", APPLY, &none);
     assert!(matches!(
         red_reach::after_round(&r, "no idea"),
         Reach::Here { .. }
@@ -139,7 +139,7 @@ fn a_claim_the_branch_can_reach_is_the_branchs_and_still_ends_the_loop() {
 #[test]
 fn a_missing_permission_is_named_once_and_the_run_completes() {
     let none: Vec<String> = vec![];
-    let r = red("E2E", CDN, &none);
+    let r = red("e2e", EDGE, &none);
     let reach = red_reach::after_round(
         &r,
         "I opened what I could.\nCause: permission: actions:write | for: re-run the failed end-to-end job",
@@ -151,10 +151,10 @@ fn a_missing_permission_is_named_once_and_the_run_completes() {
             what: "re-run the failed end-to-end job".into(),
         }
     );
-    let sec = red_reach::section(&reach, "E2E").unwrap();
+    let sec = red_reach::section(&reach, "e2e").unwrap();
     assert!(sec.contains("GitHub permission CoderHelm lacks"));
     assert!(sec.contains("did what it could without it"));
-    assert!(red_reach::run_note(&reach, "E2E", false).contains("names the permission once"));
+    assert!(red_reach::run_note(&reach, "e2e", false).contains("names the permission once"));
     // The run's one permission status, not one per run id.
     let src = include_str!("../resume.rs");
     let finish = fn_src(src, "\nasync fn finish_reach(");
@@ -163,14 +163,14 @@ fn a_missing_permission_is_named_once_and_the_run_completes() {
 
 #[test]
 fn a_later_run_on_the_ticket_reads_the_same_failure_before_any_round() {
-    let changed = vec!["apps/web/src/components/tabs.tsx".to_string()];
-    let first = red("CD INFRA STAGING", APPLY, &changed);
+    let changed = vec!["apps/storefront/src/components/OrderHistory.tsx".to_string()];
+    let first = red("infra / stage", APPLY, &changed);
     let reach = red_reach::after_round(&first, APPLY_ROUND);
     let kept = Reading::of(&first, &reach, "R1", "t0").unwrap();
     let all = red_reach::readings_from_json(&red_reach::with_reading(vec![], kept));
     // The next run: another job name, new request ids, same failure.
-    let again = "Error: deleting storage bucket (acme-staging-logs): operation DeleteBucket, status 4091, RequestID: Z9Y8X7, the bucket still holds objects";
-    let next = red("Deploy Infrastructure Staging", again, &changed);
+    let again = "Error: destroying queue (acme-stage-mailer-dlq): operation DeleteQueue, code 900, RequestID: BBBB0002, the queue still holds messages";
+    let next = red("infra-stage", again, &changed);
     assert_eq!(red_reach::before_round(&next, &all), Some(reach));
     assert!(
         red_reach::run_note(&red_reach::before_round(&next, &all).unwrap(), "x", true)
@@ -178,7 +178,7 @@ fn a_later_run_on_the_ticket_reads_the_same_failure_before_any_round() {
     );
     // Another failure gets its round.
     let other = red(
-        "Deploy Staging",
+        "stage-deploy",
         "Error: expect(received).toEqual(expected)",
         &changed,
     );

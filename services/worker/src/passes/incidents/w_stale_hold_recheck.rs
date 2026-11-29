@@ -51,13 +51,13 @@ fn held_description(version: Option<&str>) -> String {
         Some(v) => section.replace(&now, &proof::checked_by(v)),
         None => section.replace(&format!(" {now}"), ""),
     };
-    format!("## Summary\nOne Title Size setting for every library block.\n\n{section}")
+    format!("## Summary\nEvery shelf card now reads a single placement value.\n\n{section}")
 }
 
 fn facts(body: &str) -> Facts {
     Facts {
         draft: true,
-        title: "Add a Title Size setting to the library page blocks".into(),
+        title: "Shelf cards: one placement setting instead of two flags".into(),
         body: body.to_string(),
         ci: Ci {
             green: true,
@@ -93,7 +93,7 @@ fn a_hold_older_checks_wrote_is_checked_again_and_clears() {
     // goes and the pull request is ready.
     let after = rewritten(&held_description(None), &[]);
     assert!(!after.contains(STALE), "{after}");
-    assert!(after.contains("One Title Size setting"), "{after}");
+    assert!(after.contains("a single placement value"), "{after}");
     let f = facts(&after);
     assert_eq!(ready::decide(&f), Decision::Ready { open: vec![] });
 }
@@ -153,20 +153,20 @@ fn once_per_run_and_version_recorded_in_the_claim() {
 fn results_other_code_wrote_run_again_once_and_keep_their_rounds() {
     let mut l = Ledger::default();
     for r in [&mut l.rules, &mut l.links, &mut l.test_fix, &mut l.proof] {
-        r.head = "eee1234".into();
+        r.head = "abc0001".into();
         r.rounds = 2;
     }
     assert!(l.for_checks_version("v2"));
-    assert!(!l.rules.unchanged("eee1234"));
-    assert!(!l.links.unchanged("eee1234"));
-    assert!(!l.test_fix.unchanged("eee1234"));
+    assert!(!l.rules.unchanged("abc0001"));
+    assert!(!l.links.unchanged("abc0001"));
+    assert!(!l.test_fix.unchanged("abc0001"));
     assert_eq!(l.rules.rounds, 2, "the rounds a run had still count");
     // The proof check's gaps are never a check the change didn't pass.
-    assert!(l.proof.unchanged("eee1234"));
+    assert!(l.proof.unchanged("abc0001"));
     // The same code again: its results stand.
-    l.rules.head = "eee1234".into();
+    l.rules.head = "abc0001".into();
     assert!(!l.for_checks_version("v2"));
-    assert!(l.rules.unchanged("eee1234"));
+    assert!(l.rules.unchanged("abc0001"));
 }
 
 #[test]
@@ -176,14 +176,17 @@ fn the_step_is_rebuilt_from_the_run_record() {
     let item: HashMap<String, AttributeValue> = [
         ("team_id", s("TEAM#t")),
         ("run_id", s("R1")),
-        ("repo", s("o/web")),
-        ("branch", s("coderhelm/gh-41")),
-        ("base_branch", s("coderhelm/gh-40")),
+        ("repo", s("acme/shop")),
+        ("branch", s("coderhelm/shop-12")),
+        ("base_branch", s("coderhelm/shop-11")),
         ("installation_id", n(7)),
         ("ticket_source", s("jira")),
-        ("ticket_id", s("GH-41")),
-        ("ticket_body", s("Add a Title Size setting.")),
-        ("title", s("Title Size")),
+        ("ticket_id", s("SHOP-12")),
+        (
+            "ticket_body",
+            s("Replace the two shelf card flags with one placement setting."),
+        ),
+        ("title", s("Shelf card placement")),
         ("run_step", n(5)),
         ("requester_key", s("email:a@example.com")),
     ]
@@ -191,13 +194,13 @@ fn the_step_is_rebuilt_from_the_run_record() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let (msg, branch) = recheck::message_of(&item).expect("a step");
-    assert_eq!(branch, "coderhelm/gh-41");
+    assert_eq!(branch, "coderhelm/shop-12");
     assert_eq!(
         (msg.repo_owner.as_str(), msg.repo_name.as_str()),
-        ("o", "web")
+        ("acme", "shop")
     );
     assert_eq!(
-        msg.base_branch, "coderhelm/gh-40",
+        msg.base_branch, "coderhelm/shop-11",
         "the stacked base is kept"
     );
     assert_eq!(msg.continuation_run_id.as_deref(), Some("R1"));
@@ -218,15 +221,15 @@ fn the_step_is_rebuilt_from_the_run_record() {
 
 #[test]
 fn a_dip_coderhelm_caused_and_its_return_are_not_progress() {
-    // The counts: 29 at the end of a step, 18 after the rebuild
-    // at the start of the next, 29 again with nothing written.
+    // The counts: 20 at the end of a step, 12 after the rebuild
+    // at the start of the next, 20 again with nothing written.
     let mut g = GuardState::default();
-    assert!(g.apply(&Progress::TasksDone(29)));
+    assert!(g.apply(&Progress::TasksDone(20)));
     for _ in 0..8 {
         g.on_continuation(1.0);
-        assert!(!g.apply(&Progress::TasksDone(18)));
+        assert!(!g.apply(&Progress::TasksDone(12)));
         assert!(
-            !g.apply(&Progress::TasksDone(29)),
+            !g.apply(&Progress::TasksDone(20)),
             "a return with nothing written is not progress"
         );
     }
@@ -235,11 +238,11 @@ fn a_dip_coderhelm_caused_and_its_return_are_not_progress() {
     // Someone else moved the base and the run's coder redoes the work: that
     // is progress, still a bounded number of times.
     let mut g = GuardState::default();
-    assert!(g.apply(&Progress::TasksDone(29)));
+    assert!(g.apply(&Progress::TasksDone(20)));
     g.on_continuation(1.0);
-    assert!(!g.apply(&Progress::TasksDone(18)));
+    assert!(!g.apply(&Progress::TasksDone(12)));
     g.on_own_code();
-    assert!(g.apply(&Progress::TasksDone(24)));
+    assert!(g.apply(&Progress::TasksDone(16)));
     assert_eq!(g.continuations, 0);
 
     // The coder writing is reported from the one place every round writes,

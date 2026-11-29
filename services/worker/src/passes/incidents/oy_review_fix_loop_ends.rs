@@ -1,11 +1,11 @@
-//! oy. A data-pipeline ticket's run fixed the wing a few slots land on.
-//! After a merge of the base branch, each round of CoderHelm's own review
-//! raised something new: round 2 a model finding, round 3 "A test out of
-//! proportion to the change", round 4 "A parallel structure next to an
-//! existing one" in the shared helpers, which named as new a function the
-//! main branch had had for months (`get_wing_name_to_id_map`: the branch
+//! oy. An invoice ETL ticket's run fixed the tax region some invoices were
+//! filed under. After a merge of the base branch, each round of CoderHelm's
+//! own review raised something new: round 2 a model finding, round 3 "A
+//! test out of proportion to the change", round 4 "A parallel structure
+//! next to an existing one" in the region helpers, which named as new a
+//! function the base branch already had (`region_code_lookup`: the branch
 //! only added a parameter to it; the real new builder was
-//! `build_wing_name_map`). Every one held the merge, so the run went
+//! `region_codes_from_rows`). Every one held the merge, so the run went
 //! review, fix, review every few minutes, many fix rounds and past its
 //! spend ceiling. Meanwhile the review on the pull request stayed on an
 //! old head: rounds driven by the run's own review pass never asked the PR
@@ -30,20 +30,21 @@ use crate::passes::review_policy::{hold_late_blockers, Round, UpFront, ADVISORY_
 use crate::passes::review_rules::wider_findings;
 use std::collections::{HashMap, HashSet};
 
-const COMMON: &str = "dags/utils/booking_common.py";
+const COMMON: &str = "etl/regions.py";
+const TEST: &str = "tests/test_regions.py";
 
 /// The helpers file on the base branch.
-const BASE: &str = "def get_wing_id_map(conn):\n    return {}\n\n\
-def get_wing_name_to_id_map(conn):\n    return {}\n\n\
-def extract_wing_from_tour_name(name):\n    return None\n";
+const BASE: &str = "def load_regions(conn):\n    return []\n\n\
+def region_code_lookup(conn):\n    return {}\n\n\
+def region_from_postcode(postcode):\n    return None\n";
 
 /// The branch: a parameter added to the existing lookup, and a new builder.
 const PATCH: &str = "@@ -4,5 +4,12 @@\n\
--def get_wing_name_to_id_map(conn):\n\
-+def get_wing_name_to_id_map(conn, include_inactive=False):\n\
+-def region_code_lookup(conn):\n\
++def region_code_lookup(conn, include_retired=False):\n\
      return {}\n\
 +\n\
-+def build_wing_name_map(rows):\n\
++def region_codes_from_rows(rows):\n\
 +    return {r[0]: r[1] for r in rows}\n";
 
 #[test]
@@ -55,14 +56,14 @@ fn a_function_on_the_base_is_never_called_new() {
     assert!(
         !found
             .iter()
-            .any(|w| w.what.starts_with("`get_wing_name_to_id_map` next to")),
+            .any(|w| w.what.starts_with("`region_code_lookup` next to")),
         "{found:?}"
     );
     // What the branch really added is still read.
     assert!(
         found
             .iter()
-            .all(|w| w.what.starts_with("`build_wing_name_map`")),
+            .all(|w| w.what.starts_with("`region_codes_from_rows`")),
         "{found:?}"
     );
 }
@@ -71,20 +72,14 @@ fn changed() -> HashMap<String, HashSet<u64>> {
     // The rounds since the previous review touched both files.
     [
         (COMMON.to_string(), HashSet::from([4u64, 9])),
-        (
-            "tests/test_vendor_slot_wing.py".to_string(),
-            HashSet::from([12u64]),
-        ),
+        (TEST.to_string(), HashSet::from([20u64])),
     ]
     .into()
 }
 
 #[test]
 fn smallest_change_advice_after_the_first_review_never_holds_and_starts_no_round() {
-    for (n, kind, path) in [
-        (3usize, Kind::TestSize, "tests/test_vendor_slot_wing.py"),
-        (4, Kind::Parallel, COMMON),
-    ] {
+    for (n, kind, path) in [(3usize, Kind::TestSize, TEST), (4, Kind::Parallel, COMMON)] {
         let mut findings = wider_findings(&[Widening {
             kind,
             path: path.into(),
@@ -103,7 +98,7 @@ fn smallest_change_advice_after_the_first_review_never_holds_and_starts_no_round
                 changed_since_previous: Some(&c),
                 earlier_threads: &[],
                 person_spoke: false,
-                previous_review_at: "2026-11-17T17:58:00Z",
+                previous_review_at: "2030-04-02T09:00:00Z",
             },
         );
         assert!(findings.is_empty(), "round {n}");
@@ -117,7 +112,7 @@ fn smallest_change_advice_after_the_first_review_never_holds_and_starts_no_round
     // The first review: they block, so the coder takes them in round one.
     let mut findings = wider_findings(&[Widening {
         kind: Kind::TestSize,
-        path: "tests/test_vendor_slot_wing.py".into(),
+        path: TEST.into(),
         what: "x".into(),
     }]);
     let r1 = Round {
