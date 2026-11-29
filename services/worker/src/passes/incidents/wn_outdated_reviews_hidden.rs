@@ -72,6 +72,8 @@ fn carry_to(records: &[ReviewRecord], reviewed: &str, head: &str) -> String {
             only_base_merged: true,
             base_branch: "main",
             origin: &origin,
+            full_review_url: "",
+            notes: &[],
         },
         head,
     )

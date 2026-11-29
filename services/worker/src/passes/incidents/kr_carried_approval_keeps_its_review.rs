@@ -15,8 +15,8 @@
 //! still holds for the new head ("the PR's own change is unchanged since
 //! `<sha>`; the new commits only bring in `<base>`") and the commit of the
 //! full review it rests on, which its mark names; a carry of a carry rests
-//! on the same full review, never on the carry before it. While a carried
-//! approval is CoderHelm's latest word, the review it rests on is never
+//! on the same full review, never on the carry before it. While any carried
+//! approval still in sight rests on a review (`wr`), that review is never
 //! rewritten, cut to one line or hidden, nor its comments hidden or its
 //! threads resolved. With no stored full review behind the approved commit,
 //! the PR is reviewed in full instead of approved with nothing in sight.
@@ -74,6 +74,8 @@ fn carried_on_b() -> String {
             only_base_merged: true,
             base_branch: "main",
             origin: &origin,
+            full_review_url: "",
+            notes: &[],
         },
         B,
     )
@@ -102,6 +104,7 @@ fn note_thread() -> rs::Thread {
             own: true,
             review_id: 11,
             minimized: false,
+            url: String::new(),
         }],
         ..Default::default()
     }
@@ -124,8 +127,8 @@ fn the_carried_approval_names_the_review_it_rests_on() {
     assert!(
         body.contains(
             "✅ **Approved with notes** on `7e8f9a0`: the PR's own change is unchanged since \
-             `abc1234`; the new commits only bring in `main`. CoderHelm's review of `abc1234` \
-             holds for this commit"
+             `abc1234`; the new commits only bring in `main`. CoderHelm's full review of \
+             `abc1234` holds for this commit"
         ),
         "{body}"
     );
@@ -218,11 +221,16 @@ fn a_second_merge_rests_on_the_same_review() {
             only_base_merged: true,
             base_branch: "main",
             origin: &origin,
+            full_review_url: "",
+            notes: &[],
         },
         "c3d4e5f60718293a4b5c6d7e8f90123456789abc",
     );
     assert!(again.contains("unchanged since `7e8f9a0`"), "{again}");
-    assert!(again.contains("CoderHelm's review of `abc1234`"), "{again}");
+    assert!(
+        again.contains("CoderHelm's full review of `abc1234`"),
+        "{again}"
+    );
     assert_eq!(rs::carried_from(&again).as_deref(), Some(A));
     // Without the full review's record the carry has nothing behind it.
     assert_eq!(carry_origin(&stored[..1], B), None);
