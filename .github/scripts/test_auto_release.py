@@ -123,6 +123,17 @@ class Beta(unittest.TestCase):
         r = plan(tags=("v0.8.37", "v0.8.38-beta.20261105"), channel="beta", date="20261106", prs=[pr(1, "feat: x")])
         self.assertEqual(r["tag"], "v0.9.0-beta.20261106")
 
+    def test_a_beta_after_a_deploy_waits_out_the_gap(self):
+        now = datetime(2000, 1, 2, 12, 0, tzinfo=timezone.utc)
+        recent = [now - timedelta(hours=1), now - timedelta(hours=30), None]
+        why = ar.too_soon(recent, now, 4)
+        self.assertIn("under the 4-hour gap", why)
+        self.assertIn("the nightly", why)
+        self.assertIsNone(ar.too_soon([now - timedelta(hours=4)], now, 4))
+        # No gap (the nightly, a beta by hand), or no release read yet: cut it.
+        self.assertIsNone(ar.too_soon(recent, now, 0))
+        self.assertIsNone(ar.too_soon([], now, 4))
+
     def test_beta_skips(self):
         r = plan(tags=("v0.8.37", "v0.8.38-beta.20261105"), at=("v0.8.38-beta.20261105",), channel="beta")
         self.assertIn("already released as v0.8.38-beta.20261105", r["reason"])
@@ -374,6 +385,30 @@ class Wiring(unittest.TestCase):
         crons = [s["cron"] for s in on["schedule"]]
         self.assertEqual(crons, ["17 6 * * *", "17 10 * * *"])
         self.assertIn('[ "$SCHEDULE" = "17 10 * * *" ]; then mode=promote', guard)
+
+    def test_a_deploy_starts_a_beta_past_the_gap(self):
+        _, doc = self.load("auto-release.yml")
+        on = doc.get("on", doc.get(True))
+        self.assertIn("beta-after-deploy", on["workflow_dispatch"]["inputs"]["mode"]["options"])
+        self.assertGreaterEqual(float(doc["env"]["BETA_GAP_HOURS"]), 2)
+        steps = {s.get("id"): s for s in doc["jobs"]["plan"]["steps"]}
+        guard, ci, plan = steps["guard"]["run"], steps["ci"]["run"], steps["plan"]["run"]
+        self.assertIn("nightly | beta-after-deploy)", guard)
+        # Main moved on, or CI is red: no beta now, never a failure.
+        self.assertIn('[ "$mode" = nightly ] || [ "$mode" = beta-after-deploy ]', guard)
+        self.assertIn('[ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]', ci)
+        self.assertIn('[ "$MODE" = beta-after-deploy ] && gap="$BETA_GAP_HOURS"', plan)
+        self.assertIn('--min-gap-hours "$gap"', plan)
+        # The nightly stays, with no gap.
+        self.assertIn("17 6 * * *", [s["cron"] for s in on["schedule"]])
+        _, deploy = self.load("deploy.yml")
+        beta = deploy["jobs"]["beta"]
+        self.assertEqual(beta["needs"], ["gate", "deploy"])
+        self.assertTrue(beta["if"].startswith("success() && needs.gate.outputs.changed == 'true'"))
+        self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.stable_release)", beta["if"])
+        self.assertEqual(beta["permissions"], {"actions": "write"})
+        self.assertEqual(beta["steps"][-1]["run"],
+                         'gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy')
 
     def test_promotion_never_waits_on_the_schedule(self):
         _, doc = self.load("auto-release.yml")

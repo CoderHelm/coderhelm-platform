@@ -7,7 +7,9 @@
 //! cleanest equivalent, decided here and carried out by the conversation
 //! layer (`worker::passes::conversation::supersede_reviews`):
 //!
-//! - every earlier review of CoderHelm's is rewritten to [`OUTDATED_BODY`];
+//! - every earlier review of CoderHelm's is rewritten to [`OUTDATED_BODY`]
+//!   and hidden as outdated (its node id, the way its comments are hidden),
+//!   one already rewritten but still in sight too;
 //! - its earlier inline comments are hidden as outdated: only CoderHelm's
 //!   own, only in threads it opened, and only where no person's reply is
 //!   left unanswered;
@@ -39,6 +41,10 @@ pub struct Review {
     pub body: String,
     /// The commit GitHub posted it on.
     pub commit_id: String,
+    /// GraphQL node id (what hiding takes; empty when GitHub sent none).
+    pub node_id: String,
+    /// Already hidden on GitHub.
+    pub minimized: bool,
 }
 
 /// One comment in a review thread, oldest first.
@@ -95,6 +101,16 @@ pub struct Plan {
     pub minimize: Vec<String>,
     /// Threads to resolve (node ids).
     pub resolve: Vec<String>,
+    /// Earlier reviews to hide as outdated (node ids).
+    pub hide: Vec<String>,
+}
+
+/// The reviews of `earlier` still in sight: their node ids, to hide.
+fn to_hide<'a>(earlier: impl Iterator<Item = &'a Review>) -> Vec<String> {
+    earlier
+        .filter(|r| r.own && !r.minimized && !r.node_id.is_empty())
+        .map(|r| r.node_id.clone())
+        .collect()
 }
 
 /// A finding's key: its file and its first line, in lower case with the
@@ -139,6 +155,7 @@ pub fn plan(reviews: &[Review], threads: &[Thread], new_id: u64, raised: &[Strin
             .filter(|r| r.state == "CHANGES_REQUESTED")
             .map(|r| r.id)
             .collect(),
+        hide: to_hide(earlier.iter().copied()),
         ..Default::default()
     };
     for t in threads {
@@ -239,11 +256,18 @@ pub struct Tidy {
     pub resolve: Vec<(String, Settled)>,
     /// Own comments to hide as outdated (node ids).
     pub minimize: Vec<String>,
+    /// Own reviews a later review of CoderHelm's already superseded
+    /// ([`OUTDATED_BODY`]) that are still in sight: hidden as outdated
+    /// (node ids), the catch-up as CoderHelm passes the pull request.
+    pub hide: Vec<String>,
 }
 
 impl Tidy {
     pub fn is_empty(&self) -> bool {
-        self.collapse.is_empty() && self.resolve.is_empty() && self.minimize.is_empty()
+        self.collapse.is_empty()
+            && self.resolve.is_empty()
+            && self.minimize.is_empty()
+            && self.hide.is_empty()
     }
 }
 
@@ -406,6 +430,19 @@ pub fn tidy(reviews: &[Review], threads: &[Thread], pr: &PrNow) -> Tidy {
         };
         out.collapse.push((r.id, one_line(r, pr, why)));
     }
+    // A review a later one of CoderHelm's superseded says only "Outdated":
+    // hidden, never the latest, never the one a carried verdict rests on.
+    let latest = reviews
+        .iter()
+        .filter(|r| r.own && r.state != "PENDING")
+        .map(|r| r.id)
+        .max();
+    out.hide = to_hide(reviews.iter().filter(|r| {
+        r.state != "PENDING"
+            && Some(r.id) != latest
+            && r.body.trim() == OUTDATED_BODY
+            && !rests_on(r, live.as_deref())
+    }));
     for t in threads {
         if !t.own() || t.person_waiting() {
             continue;
@@ -652,6 +689,58 @@ mod tests {
         assert_eq!(plan(&done, &hidden, 4, &raised), Plan::default());
     }
 
+    fn with_node(mut r: Review) -> Review {
+        r.node_id = format!("R{}", r.id);
+        r
+    }
+
+    /// Superseded reviews are hidden as outdated, not only rewritten: one
+    /// rewritten earlier but still in sight too (the catch-up), never one
+    /// already hidden, a person's, or the review a carried verdict rests on.
+    #[test]
+    fn superseded_reviews_are_hidden_as_outdated() {
+        let mut person = with_node(own_review(2, "APPROVED"));
+        person.own = false;
+        let mut hidden = with_node(own_review(3, "APPROVED"));
+        hidden.body = OUTDATED_BODY.into();
+        hidden.minimized = true;
+        let mut rewritten = with_node(own_review(4, "APPROVED"));
+        rewritten.body = OUTDATED_BODY.into();
+        let reviews = vec![
+            with_node(own_review(1, "CHANGES_REQUESTED")),
+            person,
+            hidden,
+            rewritten,
+            with_node(own_review(5, "APPROVED")),
+        ];
+        let p = plan(&reviews, &[], 5, &[]);
+        assert_eq!(p.hide, vec!["R1", "R4"]);
+        assert_eq!(p.edit, vec![1]);
+        // A carried verdict resting on review 1's commit keeps it in sight.
+        let mut rest = reviews.clone();
+        rest[0].commit_id = OLD.into();
+        rest[4].body = format!("{CARRIES_MARK}{OLD} -->\n✅ **Approved** on `bbbbbbb`");
+        let p = plan(&rest, &[], 5, &[]);
+        assert_eq!(p.hide, vec!["R4"]);
+    }
+
+    /// Between reviews the tidy hides what a later review already rewrote
+    /// to "Outdated" and is still in sight; nothing else.
+    #[test]
+    fn the_tidy_hides_outdated_reviews_still_in_sight() {
+        let mut old = with_node(posted(1, "APPROVED", OLD, OUTDATED_BODY));
+        let latest = with_node(posted(2, "APPROVED", HEAD, "✅ **Approved**: nothing."));
+        let t = tidy(
+            &[old.clone(), latest.clone()],
+            &[],
+            &pr(HEAD, PrState::Open),
+        );
+        assert_eq!(t.hide, vec!["R1"]);
+        assert!(t.collapse.is_empty(), "{t:?}");
+        old.minimized = true;
+        assert!(tidy(&[old, latest], &[], &pr(HEAD, PrState::Open)).is_empty());
+    }
+
     /// A person's reply with no answer keeps the thread in sight: nothing
     /// in it is hidden and it is not resolved. Once CoderHelm answered, it
     /// may be.
@@ -724,6 +813,7 @@ mod tests {
             state: state.into(),
             body: body.into(),
             commit_id: commit.into(),
+            ..Default::default()
         }
     }
 

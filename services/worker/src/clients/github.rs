@@ -4995,6 +4995,37 @@ impl GitHubClient {
         Ok(out)
     }
 
+    /// Every submitted review on a PR with whether it is hidden (REST's
+    /// review list doesn't say). Raw GraphQL nodes: `databaseId`,
+    /// `isMinimized`.
+    pub async fn list_review_minimized(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let data = self
+                .graphql_read(
+                    common::conversation_io::REVIEWS_MINIMIZED_QUERY,
+                    serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number, "after": cursor }),
+                )
+                .await?;
+            let reviews = &data["repository"]["pullRequest"]["reviews"];
+            out.extend(reviews["nodes"].as_array().cloned().unwrap_or_default());
+            if !reviews["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                break;
+            }
+            cursor = reviews["pageInfo"]["endCursor"].as_str().map(String::from);
+        }
+        Ok(out)
+    }
+
     /// Dismiss a review on a PR (CoderHelm dismisses only its own stale
     /// "changes requested" reviews). A repo may restrict who can dismiss.
     pub async fn dismiss_review(

@@ -5,8 +5,17 @@ Fails (exit 1) when a workflow:
 - uses an action by tag or branch instead of a full commit SHA, or without
   the version it stands for in a comment (`uses: owner/repo@<40 hex> # v1.2.3`).
   Local actions (`./...`) and `docker://image@sha256:...` are fine;
-- runs on `pull_request_target` or `workflow_run` (both run with this
-  repository's secrets on behalf of code or events a stranger controls);
+- runs on `pull_request_target` (it runs with this repository's secrets on
+  behalf of code a stranger controls);
+- runs on `workflow_run` unless it is held to this repository's main: the
+  trigger names its workflows and `branches: [main]` exactly; every job
+  that needs no other job has an `if:` requiring the triggering run to be
+  a push (`github.event.workflow_run.event == 'push'`) of this repository
+  (`github.event.workflow_run.head_repository.full_name == github.repository`),
+  since a fork's pull request from its own branch named main matches
+  `branches: [main]` too; and no step's `with:` reads
+  `github.event.workflow_run` (no checkout of the triggering run's commit,
+  no download of its artifacts: such a run checks out main's head);
 - puts untrusted values (`github.event.*`, `github.head_ref`, `inputs.*`) straight into
   a `run:` script, where they become shell code; pass them through `env:`;
 - has no top-level or per-job `permissions:` (the token's default can write);
@@ -30,7 +39,9 @@ SHA_PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 DOCKER_PIN = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 VERSION_COMMENT = re.compile(r"#\s*\S+")
 UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(github\.event\.|github\.head_ref|inputs\.)[^}]*\}\}")
-FORBIDDEN_TRIGGERS = {"pull_request_target", "workflow_run"}
+FORBIDDEN_TRIGGERS = {"pull_request_target"}
+WR_PUSH = re.compile(r"github\.event\.workflow_run\.event\s*==\s*'push'")
+WR_REPO = re.compile(r"github\.event\.workflow_run\.head_repository\.full_name\s*==\s*github\.repository")
 STATUS_FN = re.compile(r"\b(success|failure|always|cancelled)\(\)")
 
 
@@ -74,6 +85,8 @@ def check_text(name, text):
         problems.append(f"{name}: runs on {t}, which hands this repository's secrets to code or events others control")
 
     jobs = doc.get("jobs") or {}
+    if "workflow_run" in _triggers(doc):
+        problems += _workflow_run(name, doc, jobs)
     if "permissions" not in doc:
         for job_id, job in jobs.items():
             if isinstance(job, dict) and "permissions" not in job:
@@ -87,6 +100,36 @@ def check_text(name, text):
             if isinstance(run, str):
                 for m in UNTRUSTED.finditer(run):
                     problems.append(f"{name}: job {job_id}: {m.group(0)} is used inside run:; pass it through env: instead")
+    return problems
+
+
+def _workflow_run(name, doc, jobs):
+    """A workflow_run workflow acts only on this repository's push runs on main."""
+    problems = []
+    on = doc.get("on", doc.get(True))
+    wr = (on.get("workflow_run") if isinstance(on, dict) else None) or {}
+    if not wr.get("workflows"):
+        problems.append(f"{name}: workflow_run must name the workflows it follows")
+    if wr.get("branches") != ["main"] or "branches-ignore" in wr:
+        problems.append(f"{name}: workflow_run must be limited to branches: [main]")
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if not _needs(job):
+            cond = str(job.get("if", ""))
+            if not (WR_PUSH.search(cond) and WR_REPO.search(cond)):
+                problems.append(
+                    f"{name}: job {job_id} runs on workflow_run without an if: requiring "
+                    "github.event.workflow_run.event == 'push' and "
+                    "github.event.workflow_run.head_repository.full_name == github.repository"
+                )
+        for step in job.get("steps") or []:
+            w = step.get("with") if isinstance(step, dict) else None
+            if isinstance(w, dict) and any("github.event.workflow_run" in str(v) for v in w.values()):
+                problems.append(
+                    f"{name}: job {job_id}: a step's with: reads github.event.workflow_run; under workflow_run "
+                    "check out main's head, never the triggering run's commit or artifacts"
+                )
     return problems
 
 
@@ -138,7 +181,8 @@ def main(argv):
     if problems:
         print(f"{len(problems)} problem(s) in {len(files)} workflow(s)")
         return 1
-    print(f"{len(files)} workflows: every action pinned by SHA, no untrusted triggers or inputs in scripts, no job lost to a skipped ancestor")
+    print(f"{len(files)} workflows: every action pinned by SHA, no untrusted triggers or inputs in scripts, "
+          "workflow_run held to this repository's main, no job lost to a skipped ancestor")
     return 0
 
 

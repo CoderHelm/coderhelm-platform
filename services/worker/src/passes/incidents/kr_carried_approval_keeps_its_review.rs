@@ -10,18 +10,18 @@
 //! sight. The pull request's only visible approval had no review in it, and
 //! a person pointed out there was no review left to check.
 //!
-//! Guarantee: a carried approval stands on its own. Its body is the verdict,
-//! why the earlier review still holds for the new head ("the PR's own change
-//! is unchanged since `<sha>`; the new commits only bring in `<base>`"), then
-//! that review as it was posted, from its stored record (what was checked,
-//! the criteria, the tests, the notes); a carry of a carry keeps the one
-//! review, never nests. While a carried approval is CoderHelm's latest word,
-//! the review it rests on is never rewritten, cut to one line or hidden, nor
-//! its comments hidden or its threads resolved. With no stored review of the
-//! approved commit to carry (or only an old one-line carry), the PR is
-//! reviewed in full instead of approved with nothing in sight.
+//! Guarantee: a carried approval never leaves the review it rests on out of
+//! sight. Its body is short (`wn`): the verdict, why the earlier review
+//! still holds for the new head ("the PR's own change is unchanged since
+//! `<sha>`; the new commits only bring in `<base>`") and the commit of the
+//! full review it rests on, which its mark names; a carry of a carry rests
+//! on the same full review, never on the carry before it. While a carried
+//! approval is CoderHelm's latest word, the review it rests on is never
+//! rewritten, cut to one line or hidden, nor its comments hidden or its
+//! threads resolved. With no stored full review behind the approved commit,
+//! the PR is reviewed in full instead of approved with nothing in sight.
 
-use super::super::review_pr::{carried_approval_body, carried_review, CarriedApproval};
+use super::super::review_pr::{carried_approval_body, carry_origin, CarriedApproval};
 use super::super::review_sweep::ReviewRecord;
 use common::review_supersede::{self as rs, PrState};
 use serde_json::json;
@@ -67,13 +67,13 @@ fn records() -> Vec<ReviewRecord> {
 
 /// The carried approval posted on `B`, as `carry_approval` builds it.
 fn carried_on_b() -> String {
-    let review = carried_review(&records(), A).expect("the stored review of A");
+    let origin = carry_origin(&records(), A).expect("the stored review of A");
     carried_approval_body(
         &CarriedApproval {
             approved: A,
             only_base_merged: true,
             base_branch: "main",
-            review: &review,
+            origin: &origin,
         },
         B,
     )
@@ -116,30 +116,19 @@ fn open_pr() -> rs::PrNow {
     )
 }
 
-/// The latest visible review on `B` carries the full review's content,
-/// stated against `B`, and names the commit it rests on.
+/// The latest review on `B` states the verdict against `B`, why the review
+/// of `A` holds, and names that review's commit, which stays in sight.
 #[test]
-fn the_carried_approval_carries_the_review_it_rests_on() {
+fn the_carried_approval_names_the_review_it_rests_on() {
     let body = carried_on_b();
     assert!(
         body.contains(
             "✅ **Approved with notes** on `7e8f9a0`: the PR's own change is unchanged since \
-             `abc1234`; the new commits only bring in `main`."
+             `abc1234`; the new commits only bring in `main`. CoderHelm's review of `abc1234` \
+             holds for this commit"
         ),
         "{body}"
     );
-    for section in [
-        "_Why approved: nothing blocks",
-        "## PR Overview",
-        "#### Criteria\n- Ages under 18 are refused",
-        "#### Verification\n- typecheck passed",
-        "#### Tests\n- the under-18 branch is covered",
-        "The error text is not translated",
-    ] {
-        assert!(body.contains(section), "{section} missing from {body}");
-    }
-    // Not the one line the incident posted.
-    assert!(body.lines().count() > 10, "{body}");
     assert_eq!(rs::carried_from(&body).as_deref(), Some(A));
 }
 
@@ -192,6 +181,7 @@ fn a_later_review_supersedes_both() {
         state: "APPROVED".into(),
         body: "✅ **Approved**: the new validation reads well.".into(),
         commit_id: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567".into(),
+        ..Default::default()
     });
     assert_eq!(rs::plan(&r, &[], 14, &[]).edit, vec![11, 13]);
     let merged = rs::tidy(
@@ -206,12 +196,12 @@ fn a_later_review_supersedes_both() {
     assert_eq!(cut, vec![11, 13]);
 }
 
-/// A carry of a carry (the base branch merged in again) carries the same
-/// review once, from the carried approval's own record.
+/// A carry of a carry (the base branch merged in again) rests on the same
+/// full review, through the carried approval's own record.
 #[test]
-fn a_second_merge_carries_the_same_review_once() {
+fn a_second_merge_rests_on_the_same_review() {
     let first = carried_on_b();
-    let stored = vec![ReviewRecord {
+    let mut stored = vec![ReviewRecord {
         verdict: "APPROVE".into(),
         posted_as: "APPROVE".into(),
         head_sha: B.into(),
@@ -219,26 +209,30 @@ fn a_second_merge_carries_the_same_review_once() {
         posted_body: first,
         ..Default::default()
     }];
-    let review = carried_review(&stored, B).expect("the carried approval's record");
+    stored.extend(records());
+    let origin = carry_origin(&stored, B).expect("the full review behind the carry");
+    assert_eq!(origin.sha, A);
     let again = carried_approval_body(
         &CarriedApproval {
             approved: B,
             only_base_merged: true,
             base_branch: "main",
-            review: &review,
+            origin: &origin,
         },
         "c3d4e5f60718293a4b5c6d7e8f90123456789abc",
     );
     assert!(again.contains("unchanged since `7e8f9a0`"), "{again}");
-    assert!(again.contains("The review of `abc1234` below"), "{again}");
-    assert_eq!(again.matches("#### Criteria").count(), 1, "{again}");
+    assert!(again.contains("CoderHelm's review of `abc1234`"), "{again}");
+    assert_eq!(rs::carried_from(&again).as_deref(), Some(A));
+    // Without the full review's record the carry has nothing behind it.
+    assert_eq!(carry_origin(&stored[..1], B), None);
 }
 
-/// No stored review to carry, or only a one-line carry with no review in
-/// it: nothing to carry, and the pipeline reviews the PR in full instead.
+/// No stored review to carry, or only a one-line carry whose review isn't
+/// kept: nothing to carry, and the pipeline reviews the PR in full instead.
 #[test]
 fn nothing_to_carry_means_a_real_review() {
-    assert_eq!(carried_review(&[], A), None);
+    assert_eq!(carry_origin(&[], A), None);
     let one_line = ReviewRecord {
         verdict: "APPROVE".into(),
         posted_as: "APPROVE".into(),
@@ -248,22 +242,21 @@ fn nothing_to_carry_means_a_real_review() {
             .into(),
         ..Default::default()
     };
-    assert_eq!(carried_review(&[one_line], A), None);
+    assert_eq!(carry_origin(&[one_line], A), None);
+    // A request for changes is never carried as an approval.
     let mut asked_changes = records();
     asked_changes[0].verdict = "REQUEST_CHANGES".into();
-    assert_eq!(carried_review(&asked_changes, A), None);
-    // A record older than the posted body still carries its summary and
-    // findings.
+    assert!(!carry_origin(&asked_changes, A).unwrap().approves());
+    // A record older than the posted body still rests on its review.
     let mut older = records();
     older[0].posted_body = String::new();
-    assert_eq!(
-        carried_review(&older, A).as_deref(),
-        Some("Validates the date of birth.")
-    );
+    assert_eq!(carry_origin(&older, A).map(|o| o.sha).as_deref(), Some(A));
     // The pipeline asks for the review before carrying, and reviews in full
     // without it.
     let src = include_str!("../review_pr.rs");
-    let carry = src.find("carried_review(&records, &approved)").unwrap();
+    let carry = src
+        .find("carry_origin(&records, &approved).filter(CarryOrigin::approves)")
+        .unwrap();
     let full = src[carry..]
         .find("if nothing_new && carried.is_none() {")
         .unwrap();

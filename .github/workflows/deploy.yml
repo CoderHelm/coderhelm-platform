@@ -1,11 +1,22 @@
 name: Deploy
 
-# Batched deploys: instead of a full build+deploy on every push to main (a stack
-# of back-to-back deploys when several PRs merge), a 10-min schedule coalesces all
-# merges in the window into ONE deploy. The gate job skips the run when main hasn't
-# changed since the last successful deploy, so idle windows cost nothing.
-# `workflow_dispatch` is the on-demand escape hatch (always deploys, once CI
-# passed on the commit).
+# Deploys follow merges: when CI finishes on a commit of main (workflow_run),
+# this deploys that commit if CI passed on it and it is still main's head.
+# A burst of merges deploys once, the newest head: the run for an older
+# commit sees main moved on and skips, and the newer commit's CI run starts
+# its deploy. GitHub drops scheduled runs often, so the 10-minute schedule
+# is only the fallback; it deploys main's head when that is not deployed
+# yet. `workflow_dispatch` is the on-demand escape hatch (always deploys,
+# once CI passed on the commit). The gate decides
+# (.github/scripts/deploy_gate.py) and skips when main's head is already
+# deployed, so idle windows and repeated triggers cost nothing.
+#
+# workflow_run runs this file as it is on main, on main's head, with this
+# repository's secrets. It acts only on CI's push run on main of this
+# repository (a fork's pull request from a branch named main is ignored),
+# reads nothing from the triggering run but its verdict, and checks out
+# main's head, never the triggering run's commit or artifacts
+# (.github/scripts/check_workflows.py enforces this).
 #
 # A commit of main ships only when CI passed on that very commit: its push
 # run on main, which tests the merged result (.github/scripts/main_ci.py).
@@ -14,12 +25,17 @@ name: Deploy
 # and the self-host releases (which ship only commits this workflow
 # deployed) refuse it too. The next merge to main that passes CI ships.
 #
-# The hosted deploy never waits on self-host releases, and cuts none by
-# itself: the nightly beta and its promotion to stable run on their own
-# schedule (.github/workflows/auto-release.yml). Run this by hand with
+# The hosted deploy never waits on self-host releases. After a deploy that
+# shipped something, it starts a beta of main's head (the "beta" job below;
+# auto-release.yml cuts at most one per gap, and its nightly run is the
+# fallback); promotion to stable runs on its own. Run this by hand with
 # "stable release" for an urgent fix: after the deploy, the deployed commit
 # is released to the stable channel right away.
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
@@ -32,7 +48,9 @@ on:
 
 # Serialize deploys and NEVER abort a live one (cancel-in-progress: false) — a
 # cancelled CDK deploy can leave a half-applied stack. A run that fires mid-deploy
-# queues; by the time it runs, the gate sees nothing new and skips.
+# queues; GitHub keeps one queued run per group and cancels an older queued one,
+# so a burst of triggers leaves one live deploy and one queued run, which by the
+# time it runs sees nothing new and skips.
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -44,6 +62,14 @@ env:
 jobs:
   gate:
     name: Gate (batch window)
+    # On workflow_run, only CI's push run on main of this repository counts
+    # (a fork's pull request from its own branch named main also matches
+    # `branches: [main]`). The gate decides on its verdict and commit.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     # CI on main takes about twenty minutes; the gate waits up to an hour.
     timeout-minutes: 75
@@ -53,32 +79,22 @@ jobs:
     outputs:
       changed: ${{ steps.g.outputs.changed }}
     steps:
-      - id: g
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Manual dispatch always deploys.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "manual dispatch — deploying"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CUR="${{ github.sha }}"
-          LAST=$(gh api "repos/${{ github.repository }}/actions/workflows/deploy.yml/runs?branch=main&status=success&per_page=1" \
-                   --jq '.workflow_runs[0].head_sha' 2>/dev/null || echo "")
-          echo "current=$CUR  last_deployed=$LAST"
-          # Fail-open: deploy unless we're CERTAIN main is already deployed, so a
-          # query hiccup can never silently stop deploys.
-          if [ -n "$LAST" ] && [ "$CUR" = "$LAST" ]; then
-            echo "no new commits since last successful deploy — skipping"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
+      # main's head (github.sha on every trigger), never the triggering run's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.g.outputs.changed == 'true'
         with:
           persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: g
+        name: Deploy this commit of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: python3 .github/scripts/deploy_gate.py
       # CI's push run on exactly this commit, the merged result, passed.
       # Still running: wait for it. Red, or no verdict within the hour: the
       # gate fails and nothing is built or deployed (main_ci.py).
@@ -98,7 +114,8 @@ jobs:
   build:
     name: Build Rust (workspace)
     needs: [gate]
-    if: needs.gate.outputs.changed == 'true'
+    # Skipped with the gate: a workflow_run that is not CI's push run on main.
+    if: success() && needs.gate.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -247,7 +264,33 @@ jobs:
       actions: write # the deploy's job results; start release.yml on the tag
       pull-requests: read # the notes
       issues: read # the plan job asks for it (open release-blocker issues hold a promotion)
+      checks: read # the Release run's failed jobs' annotations (a lost runner is run again once)
     with:
       commit: ${{ github.sha }}
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+  # Every other successful deploy of main starts a beta of main's head
+  # (auto-release.yml, mode beta-after-deploy), so merged work reaches the
+  # beta channel without waiting for the nightly. That run releases only a
+  # deployed head CI passed on, skips when nothing that ships changed, and
+  # cuts at most one beta per gap (BETA_GAP_HOURS there), so a burst of
+  # deploys makes one; the next deploy after the gap, or the nightly,
+  # releases what waited. Promotion to stable is unchanged. It is started,
+  # not called: this run (and the deploy lock) ends now, and the release
+  # reuses this deploy's build once this run has succeeded.
+  beta:
+    name: Start the beta
+    needs: [gate, deploy]
+    # Skipped with deploy: no beta without one. A run by hand with "stable
+    # release" releases to stable above instead.
+    if: success() && needs.gate.outputs.changed == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.stable_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start auto-release.yml
+    steps:
+      - name: Start a beta of the deployed head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy
