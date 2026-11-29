@@ -58,6 +58,7 @@ pub async fn run(state: &WorkerState, msg: &ReviewTidyMessage) -> Result<Tidy, E
             collapsed = done.collapse.len(),
             resolved = done.resolve.len(),
             hidden = done.minimize.len(),
+            reviews_hidden = done.hide.len(),
             "Tidied CoderHelm's reviews on the pull request"
         );
     }
@@ -73,8 +74,7 @@ pub async fn pull_request(
     number: u64,
     pr: Option<&Value>,
 ) -> Result<Tidy, Error> {
-    let reviews =
-        super::conversation::reviews_of(&github.list_pr_reviews(owner, repo, number).await?);
+    let reviews = super::conversation::pr_reviews(github, owner, repo, number).await?;
     // Never reviewed by CoderHelm: nothing of its own to tidy.
     if !reviews.iter().any(|r| r.own) {
         return Ok(Tidy::default());
@@ -146,6 +146,7 @@ pub fn pr_now(owner: &str, repo: &str, number: u64, pr: &Value) -> PrNow {
 /// a log line, and the next event or sweep tries it again.
 async fn apply(github: &GitHubClient, owner: &str, repo: &str, number: u64, plan: &Tidy) {
     super::conversation::collapse_own_reviews(github, owner, repo, number, &plan.collapse).await;
+    super::conversation::hide_own_reviews(github, number, &plan.hide).await;
     for (t, why) in &plan.resolve {
         if let Err(e) = github.resolve_review_thread(t).await {
             info!(pr = number, thread = %t, why = ?why, error = %e, "Skipped resolving a settled thread of CoderHelm's");

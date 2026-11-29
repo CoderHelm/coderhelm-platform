@@ -403,7 +403,7 @@ async fn sweep_repo(
                 match super::review_tidy::pull_request(&github, owner, name, number, Some(pr)).await
                 {
                     Ok(t) if !t.is_empty() => {
-                        info!(repo = %r.repo, pr = number, collapsed = t.collapse.len(), resolved = t.resolve.len(), hidden = t.minimize.len(), "review_sweep: tidied CoderHelm's reviews")
+                        info!(repo = %r.repo, pr = number, collapsed = t.collapse.len(), resolved = t.resolve.len(), hidden = t.minimize.len(), reviews_hidden = t.hide.len(), "review_sweep: tidied CoderHelm's reviews")
                     }
                     Ok(_) => {}
                     Err(e) => {
