@@ -1,11 +1,10 @@
 //! n. A review fix round on a Python repository finished every requested
 //! change, then ran the full test suite in the sandbox. The suite was read
 //! from the CI workflow, and its `uses: astral-sh/setup-uv` step was put in
-//! the setup as words: "install uv with Python 3.11 and activate a venv
-//! (astral-sh/setup-uv)". The sandbox's `/bin/sh` failed on the "(" (`eval:
-//! Syntax error: "(" unexpected`, exit 2, no counts), and the round was held
-//! as "Full test suite FAILED". The requester had named the test loop to
-//! use; it never ran.
+//! the setup as words ("set up uv for Python 3.12 (astral-sh/setup-uv)").
+//! The sandbox's `/bin/sh` stopped on the "(" with exit 2 and no counts,
+//! and the round was held as "Full test suite FAILED". The test command the
+//! requester had named never ran.
 //!
 //! Guarantee: a `uses:` step becomes real shell or is left out, never
 //! words, and the suite runs under bash after `bash -n`. A command
@@ -23,31 +22,33 @@ use crate::passes::review_fix::{self, Check};
 
 const OLD: &str = "Full test suite FAILED";
 
-const WORKFLOW: &str = "name: tests\non: [pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: sudo apt-get update -qq && sudo apt-get install -yqq libpq-dev pkg-config\n      - uses: astral-sh/setup-uv@v5\n        with:\n          python-version: \"3.11\"\n          activate-environment: true\n      - run: uv pip install -r requirements.txt\n      - name: Run tests\n        run: for t in tests/test_*.py; do PYTHONHASHSEED=0 python \"$t\" || exit 1; done\n";
+const WORKFLOW: &str = "name: checks\non: [pull_request]\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: astral-sh/setup-uv@v5\n        with:\n          python-version: \"3.12\"\n      - run: uv pip install -e .\n      - name: Unit\n        run: python -m unittest discover -s tests -t .\n";
 
-const REQUESTER: &str =
-    "for t in tests/test_*.py; do PYTHONHASHSEED=0 python \"$t\" || break; done";
+const REQUESTER: &str = "python -m unittest discover -s tests -v";
 
-/// What the sandbox printed for the derived command, in production.
-const PROD_OUTPUT: &str = "===CODERHELM_CHECKS_START===\nv20.20.2\n/codebuild/output/tmp/script.sh: 1: eval: Syntax error: \"(\" unexpected\n===CODERHELM_CHECKS_END exit=2===\n";
+/// The command CoderHelm derived from the workflow.
+const DERIVED: &str = "python -m unittest discover -s tests -t .";
+
+/// What the sandbox printed for the derived command.
+const PROD_OUTPUT: &str = "===CODERHELM_CHECKS_START===\n/tmp/run.sh: 1: eval: Syntax error: \"(\" unexpected\n===CODERHELM_CHECKS_END exit=2===\n";
 
 fn files() -> Vec<(String, String)> {
     vec![
-        (".github/workflows/tests.yml".into(), WORKFLOW.into()),
+        (".github/workflows/checks.yml".into(), WORKFLOW.into()),
         (
             "pyproject.toml".into(),
-            "[project]\nname = \"app\"\n".into(),
+            "[project]\nname = \"ledger\"\n".into(),
         ),
     ]
 }
 
-/// The discovery's answer as the model gave it: the setup-uv step in words.
+/// The discovery's answer with the setup-uv step in words.
 fn the_discovery_answer() -> suite::Suite {
     suite::parse(&serde_json::json!({
         "found": true,
-        "setup": "sudo apt-get update -qq && sudo apt-get install -yqq libpq-dev pkg-config; install uv with Python 3.11 and activate a venv (astral-sh/setup-uv); uv pip install -r requirements.txt",
-        "command": "for t in tests/test_*.py; do PYTHONHASHSEED=0 python \"$t\" || exit 1; done",
-        "source": ".github/workflows/tests.yml, 'Run tests' step (preceded by the install and compile steps)",
+        "setup": "set up uv for Python 3.12 and activate a venv (astral-sh/setup-uv); uv pip install -e .",
+        "command": DERIVED,
+        "source": ".github/workflows/checks.yml, 'Unit' step",
         "left_out": [],
         "instructions_command": "",
         "simple_command": "python -m unittest discover",
@@ -83,7 +84,7 @@ fn a_setup_uv_step_becomes_valid_bash_never_words() {
     let s = raw.sanitized(&files());
     assert!(!s.setup.contains("activate a venv"), "{}", s.setup);
     assert!(
-        s.setup.contains("uv venv -q --python 3.11 .venv"),
+        s.setup.contains("uv venv -q --python 3.12 .venv"),
         "{}",
         s.setup
     );
@@ -103,7 +104,8 @@ fn a_setup_uv_step_becomes_valid_bash_never_words() {
 #[test]
 fn the_requesters_command_runs_first_and_is_quoted() {
     let s = the_discovery_answer().sanitized(&files());
-    let review = format!("Please fix the parser. Run the tests with `{REQUESTER}` before pushing.");
+    let review =
+        format!("Please fix the invoice totals. Run the tests with `{REQUESTER}` before pushing.");
     let named = suite_shell::requester_command(&[&review, ""]).unwrap();
     assert_eq!(named, REQUESTER);
     let tries = s.candidates(Some(&named));
@@ -113,7 +115,7 @@ fn the_requesters_command_runs_first_and_is_quoted() {
     let passed = finish(Outcome::Passed {
         command: tries[0].command.clone(),
         source: tries[0].source.clone(),
-        counts: suite::counts("Ran 12 tests in 0.4s\n\nOK\n"),
+        counts: suite::counts("Ran 20 tests in 0.5s\n\nOK\n"),
         broke: vec![],
     });
     assert!(passed.hold.is_empty());
@@ -130,7 +132,7 @@ fn a_broken_derived_command_falls_back_and_never_holds_the_fix() {
     };
     assert!(why.contains("printed no counts"), "{why}");
     // Nothing else ran: the fix lands and the description says so.
-    let derived = "for t in tests/test_*.py; do PYTHONHASHSEED=0 python \"$t\" || exit 1; done";
+    let derived = DERIVED;
     let landed = finish(Outcome::Broken(vec![(derived.into(), why.clone())]));
     assert!(landed.hold.is_empty(), "{:?}", landed.hold);
     assert!(landed.findings.is_empty());
@@ -146,7 +148,7 @@ fn a_broken_derived_command_falls_back_and_never_holds_the_fix() {
     let passed = finish(Outcome::Passed {
         command: REQUESTER.into(),
         source: "the command the requester named".into(),
-        counts: suite::counts("Ran 12 tests in 0.4s\n\nOK\n"),
+        counts: suite::counts("Ran 20 tests in 0.5s\n\nOK\n"),
         broke: vec![(derived.into(), why)],
     });
     assert!(passed.hold.is_empty());
@@ -159,7 +161,7 @@ fn a_broken_derived_command_falls_back_and_never_holds_the_fix() {
 #[test]
 fn tests_that_ran_and_failed_still_hold_the_fix() {
     let out = format!(
-        "{}0===\nRan 12 tests in 0.4s\n\nFAILED (failures=2)\n{}1 secs=31===\n",
+        "{}0===\nRan 20 tests in 0.5s\n\nFAILED (failures=3)\n{}1 secs=31===\n",
         suite_shell::SETUP_MARKER,
         suite_shell::RAN_MARKER
     );
@@ -182,7 +184,7 @@ fn tests_that_ran_and_failed_still_hold_the_fix() {
         held.hold
     );
     assert!(
-        held.hold[0].contains("10 passed, 2 failed"),
+        held.hold[0].contains("17 passed, 3 failed"),
         "{:?}",
         held.hold
     );

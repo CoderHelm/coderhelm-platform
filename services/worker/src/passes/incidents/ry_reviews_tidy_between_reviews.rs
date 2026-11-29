@@ -11,9 +11,9 @@
 //! re-review with nothing new to say posts nothing.
 //!
 //! On the second, an inline thread of CoderHelm's from the day before was still
-//! open: "Blocking (failing check): Lint & Type Check and Deploy Preview
-//! are red on this head … I could not read the logs". It was about a head
-//! two pushes back; the checks on the head had passed since.
+//! open, saying two checks were red on its head and that it could not
+//! read their logs. It was about an older head; the checks on the head had
+//! passed since.
 //!
 //! Guarantee: CoderHelm's own reviews and threads are tidied on a push, on
 //! checks finishing, on a merge or a close and on the review sweep, not only
@@ -37,14 +37,14 @@ const HEAD: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f98765432";
 fn long_approval() -> String {
     [
         "## PR Overview",
-        "Adds the slot booking status to the slot cards.",
-        "| File | What |\n|---|---|\n| `apps/web/src/slots/card.tsx` | Shows the status |",
+        "Shows a back-in-stock date on the wishlist cards.",
+        "| File | What |\n|---|---|\n| `apps/storefront/src/wishlist/WishCard.tsx` | Shows the date |",
         "✅ **Approved with notes**: nothing blocks the merge; 2 notes below are for a look.",
         "_Why approved: nothing blocks (no required rule broken, no failing check)._",
         "#### Risk: low\n`██░░░░░░░░` 2/10",
-        "#### FYI: facts worth confirming\n- The booking vendor's open date field.",
+        "#### FYI: facts worth confirming\n- The stock feed's restock date can be empty.",
         "#### Verification\n- typecheck passed",
-        "#### Tests\n- e2e covers the closed branch only",
+        "#### Tests\n- e2e covers the in-stock case only",
         "#### Earlier comments\n1 settled and resolved · 0 still open",
         "---\n**Was this review right?** Rate it",
     ]
@@ -56,15 +56,15 @@ fn reviews(body: &str) -> Vec<rs::Review> {
         {"id": 11, "state": "APPROVED", "body": body, "commit_id": OLD,
          "user": {"login": "coderhelm[bot]", "type": "Bot"}},
         {"id": 12, "state": "COMMENTED", "body": "Looks fine to me.", "commit_id": OLD,
-         "user": {"login": "sam", "type": "User"}},
+         "user": {"login": "reviewer-a", "type": "User"}},
     ]))
 }
 
 fn pr(state: PrState) -> rs::PrNow {
     let mut p = super::super::review_tidy::pr_now(
         "acme",
-        "web",
-        42,
+        "shop",
+        70,
         &json!({"state": "open", "head": {"sha": HEAD}}),
     );
     p.state = state;
@@ -84,7 +84,7 @@ fn an_approval_of_an_older_commit_becomes_one_line_on_the_push() {
     let shown = body.lines().last().unwrap();
     assert_eq!(
         shown,
-        format!("✅ Approved with notes [`a1b2c3d`](https://github.com/acme/web/pull/42/commits/{OLD}) (superseded by later commits)")
+        format!("✅ Approved with notes [`a1b2c3d`](https://github.com/acme/shop/pull/70/commits/{OLD}) (superseded by later commits)")
     );
     for gone in [
         "Risk",
@@ -175,17 +175,17 @@ fn a_new_review_keeps_only_its_verdict_in_sight() {
 fn failing_check_thread(person_reply: bool) -> Vec<rs::Thread> {
     let mut comments = vec![json!({
         "id": "C1", "isMinimized": false,
-        "body": "🔴 **Blocking (failing check)**: Lint & Type Check and Deploy Preview are red on this head. I could not read the logs, so the cause is not confirmed.",
+        "body": "🔴 **Blocking (failing check)**: lint and deploy-preview are red on this head. I could not read the logs, so the cause is not confirmed.",
         "author": {"login": "coderhelm"}, "pullRequestReview": {"databaseId": 11}
     })];
     if person_reply {
         comments.push(json!({
-            "id": "P1", "isMinimized": false, "body": "Isn't this the flaky deploy?",
-            "author": {"login": "kim"}, "pullRequestReview": {"databaseId": 13}
+            "id": "P1", "isMinimized": false, "body": "Is this the preview deploy timing out again?",
+            "author": {"login": "dev-b"}, "pullRequestReview": {"databaseId": 13}
         }));
     }
     super::super::conversation::threads_of(&[json!({
-        "id": "T1", "isResolved": false, "isOutdated": false, "line": 12,
+        "id": "T1", "isResolved": false, "isOutdated": false, "line": 30,
         "path": ".github/workflows/ci.yml",
         "comments": {"nodes": comments}
     })])
@@ -199,14 +199,14 @@ fn a_failing_check_thread_settles_when_the_head_goes_green() {
     let threads = failing_check_thread(false);
     let mut now = pr(PrState::Open);
     now.checks_pass = rs::checks_pass(&json!({"check_runs": [
-        {"name": "Lint & Type Check", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
-        {"name": "Deploy Preview", "status": "in_progress", "conclusion": null, "app": {"slug": "vercel"}},
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "deploy-preview", "status": "in_progress", "conclusion": null, "app": {"slug": "vercel"}},
         {"name": "CoderHelm review", "status": "in_progress", "conclusion": null, "app": {"slug": "coderhelm"}}
     ]}));
     assert!(rs::tidy(&[], &threads, &now).is_empty());
     now.checks_pass = rs::checks_pass(&json!({"check_runs": [
-        {"name": "Lint & Type Check", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
-        {"name": "Deploy Preview", "status": "completed", "conclusion": "success", "app": {"slug": "vercel"}},
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "deploy-preview", "status": "completed", "conclusion": "success", "app": {"slug": "vercel"}},
         {"name": "CoderHelm review", "status": "in_progress", "conclusion": null, "app": {"slug": "coderhelm"}}
     ]}));
     let t = rs::tidy(&[], &threads, &now);
@@ -230,7 +230,7 @@ fn a_persons_unanswered_reply_keeps_the_thread() {
 #[test]
 fn a_finding_on_code_that_left_the_diff_settles() {
     let mut now = pr(PrState::Open);
-    now.changed_paths = Some(vec!["apps/web/src/slots/card.tsx".into()]);
+    now.changed_paths = Some(vec!["apps/storefront/src/wishlist/WishCard.tsx".into()]);
     let t = rs::tidy(&[], &failing_check_thread(false), &now);
     assert_eq!(t.resolve, vec![("T1".to_string(), Settled::FileGone)]);
 }

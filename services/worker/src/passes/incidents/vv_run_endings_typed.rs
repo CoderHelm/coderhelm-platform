@@ -52,7 +52,7 @@ const HEAD: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 /// the run finishes.
 #[test]
 fn red_ci_is_read_again_at_the_ending_and_red_on_the_base_finishes() {
-    let head = set(&["Deploy Preview"]);
+    let head = set(&["deploy-preview"]);
     let at_start = resume::red_of(HEAD, &head, "main", &set(&[]), &[], "BucketNotEmpty");
     assert!(
         !at_start.all_on_base(),
@@ -62,19 +62,19 @@ fn red_ci_is_read_again_at_the_ending_and_red_on_the_base_finishes() {
         HEAD,
         &head,
         "main",
-        &set(&["Deploy Preview", "Lint"]),
+        &set(&["deploy-preview", "lint"]),
         &[],
         "BucketNotEmpty",
     );
     assert!(at_end.all_on_base());
-    assert_eq!(at_end.base_red, vec!["Deploy Preview".to_string()]);
+    assert_eq!(at_end.base_red, vec!["deploy-preview".to_string()]);
     // An end-to-end check red on the base names a check, not a test: never
     // called the base's here.
     let e2e = resume::red_of(
         HEAD,
-        &set(&["E2E after deploy"]),
+        &set(&["e2e (after deploy)"]),
         "main",
-        &set(&["E2E after deploy"]),
+        &set(&["e2e (after deploy)"]),
         &[],
         "",
     );
@@ -117,7 +117,7 @@ fn red_ci_is_read_again_at_the_ending_and_red_on_the_base_finishes() {
 /// "doesn't know how to repair" and never "tried again".
 #[test]
 fn a_red_ci_stop_never_reads_as_an_unknown_error() {
-    let red = resume::red_of(HEAD, &set(&["Deploy Preview"]), "main", &set(&[]), &[], "");
+    let red = resume::red_of(HEAD, &set(&["deploy-preview"]), "main", &set(&[]), &[], "");
     let why = format!("{}. 2 CI fix rounds changed no code", red.reason());
     let f = common::run_fail::RunFailure {
         cause: common::run_fail::Cause::Stopped {
@@ -139,7 +139,7 @@ fn a_red_ci_stop_never_reads_as_an_unknown_error() {
     assert_eq!(kind, "red_ci");
     let err = u.values[":err"].as_s().unwrap();
     assert!(
-        err.contains("Deploy Preview") && err.contains("`a1b2c3d`"),
+        err.contains("deploy-preview") && err.contains("`a1b2c3d`"),
         "{err}"
     );
     assert!(err.contains("main is green on these checks"), "{err}");
@@ -153,7 +153,7 @@ fn a_red_ci_stop_never_reads_as_an_unknown_error() {
 /// rounds without progress: the run waits on the limit.
 #[test]
 fn rounds_the_usage_limit_refused_are_not_stalls() {
-    let items = vec!["`apps/web/src/gallery.tsx` is not written.".to_string()];
+    let items = vec!["`apps/storefront/src/gift-cards.tsx` is not written.".to_string()];
     let section = crate::passes::proof::unfinished_section(&[crate::passes::proof::Finding {
         point: "planned_work".into(),
         detail: items[0].clone(),
@@ -161,7 +161,7 @@ fn rounds_the_usage_limit_refused_are_not_stalls() {
     }]);
     let now = chrono::Utc::now();
     let mut round = finish_planned::first_round(&section, now).unwrap();
-    let limit = "Monthly cache read tokens limit reached (9.1M of 9M).".to_string();
+    let limit = "Monthly cache read tokens limit reached (10M of 10M).".to_string();
     for _ in 0..2 {
         let next = finish_planned::next(
             &items,
@@ -206,12 +206,12 @@ fn rounds_the_usage_limit_refused_are_not_stalls() {
 fn a_content_gap_with_no_step_ends_the_loop_from_the_rounds_verdict() {
     use common::content_gap::{self, Verdict};
     let failure =
-        "Error: Absent preview content: /gallery needs a Tile block whose photo has a caption";
+        "Error: Absent preview content: /gift-cards needs a Card block whose image has a caption";
     let account = "I ran the test: the page renders the caption when the CMS has one.\n\
-                   Cause: content: /gallery needs a Tile block whose photo has a caption in preview";
+                   Cause: content: /gift-cards needs a Card block whose image has a caption in preview";
     match content_gap::after_round(account, failure, false, true, &[]) {
         Verdict::AwaitsStep { gap, step } => {
-            assert!(gap.line.contains("Tile block whose photo has a caption"));
+            assert!(gap.line.contains("Card block whose image has a caption"));
             assert!(step.contains("Add the content the test reads"), "{step}");
         }
         v => panic!("{v:?}"),

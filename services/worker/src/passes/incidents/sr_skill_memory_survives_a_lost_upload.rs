@@ -18,7 +18,7 @@ use crate::passes::skill_schedule::{pack, whole};
 #[test]
 fn a_lost_upload_never_wipes_the_memory_folder() {
     let restored = BTreeMap::from([(
-        "snapshots/2026-11-23.json".to_string(),
+        "snapshots/2030-01-07.json".to_string(),
         "{\"counts\":{}}".to_string(),
     )]);
     // The script ran, but nothing came back (the upload failed).
@@ -31,7 +31,7 @@ fn a_lost_upload_never_wipes_the_memory_folder() {
 
     // The memory rides where the script looks for it.
     let bytes = pack(
-        &[("count_visits.py".into(), b"print(1)".to_vec())],
+        &[("weekly_orders.py".into(), b"print(1)".to_vec())],
         &restored,
     )
     .unwrap();
@@ -41,5 +41,5 @@ fn a_lost_upload_never_wipes_the_memory_folder() {
         .unwrap()
         .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
         .collect();
-    assert!(paths.contains(&"skill/.coderhelm-out/snapshots/2026-11-23.json".to_string()));
+    assert!(paths.contains(&"skill/.coderhelm-out/snapshots/2030-01-07.json".to_string()));
 }

@@ -47,9 +47,9 @@ fn bot(id: u64, state: &str, commit: &str, body: &str) -> Value {
 /// The PR's own change: one file, its patch at the given line.
 fn own_change(line: u32, added: &str) -> Value {
     json!({"status": "ahead", "files": [{
-        "filename": "src/schedule.py",
+        "filename": "etl/export.py",
         "status": "modified",
-        "patch": format!("@@ -{line},2 +{line},2 @@\n def window():\n-    return 1\n+    return {added}"),
+        "patch": format!("@@ -{line},2 +{line},2 @@\n def batch_size():\n-    return 1\n+    return {added}"),
     }]})
 }
 
@@ -91,7 +91,7 @@ fn superseded_reviews_are_hidden_not_only_rewritten() {
     }
     list.push(
         json!({"id": 5, "node_id": "PRR_5", "state": "APPROVED", "body": "LGTM",
-                     "commit_id": A, "user": {"login": "sam", "type": "User"}}),
+                     "commit_id": A, "user": {"login": "reviewer-a", "type": "User"}}),
     );
     list.push(bot(6, "APPROVED", A, FULL));
     let mut reviews = reviews_of(&Value::Array(list));

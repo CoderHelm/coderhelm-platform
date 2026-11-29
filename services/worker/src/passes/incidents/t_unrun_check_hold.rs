@@ -21,9 +21,8 @@ use crate::passes::proof;
 use crate::passes::ready::{self, Ci, Decision, Facts};
 
 /// The gate's reason, as the run recorded it.
-const TOOLING: &str = "Tooling failure: `cd 'e2e' && (pnpm install --ignore-workspace \
-     --frozen-lockfile || pnpm install --ignore-workspace)` failed: bash: line 1: pnpm: command \
-     not found Tried first: `cd 'e2e' && pnpm install` failed (exit 127).";
+const TOOLING: &str =
+    "Tooling failure: `pnpm install` in `e2e` failed (exit 127): bash: line 1: pnpm: command not found";
 
 /// The old reason, never to be the hold again for a tooling failure.
 const OLD: &str = "A check the change didn't pass is listed under Open items";
@@ -41,13 +40,13 @@ fn the_description_as_written() -> String {
         },
         proof::blocked_item("The failing-test rules", TOOLING),
     ]);
-    format!("## Summary\nSwitches block titles to the heading component.\n\n{gaps}")
+    format!("## Summary\nLists more books by the same author on each book page.\n\n{gaps}")
 }
 
 fn facts(body: &str, ci_green: bool) -> Facts {
     Facts {
         draft: true,
-        title: "Switch every remaining block title to the heading component".into(),
+        title: "Show more books by the author under each book".into(),
         body: body.to_string(),
         ci: Ci {
             green: ci_green,
@@ -77,7 +76,10 @@ fn a_tooling_failure_written_as_a_blocked_line_stops_holding_once_ci_is_green() 
     let after = ready::body_for(&body, &d).expect("the line goes");
     assert!(!after.contains(proof::BLOCKED_MARK), "{after}");
     assert!(!after.contains("pnpm: command not found"), "{after}");
-    assert!(after.contains("Switches block titles"), "{after}");
+    assert!(
+        after.contains("Lists more books by the same author"),
+        "{after}"
+    );
     assert!(ready::body_holds_on(&after, false).is_empty());
     // Decided again (the sweep), nothing changes.
     assert_eq!(ready::body_for(&after, &d), None);
@@ -104,7 +106,7 @@ fn a_gate_tooling_failure_is_an_item_ci_settles_never_a_hold() {
 fn a_check_the_change_really_failed_still_holds_with_ci_green() {
     let gaps = proof::gaps_section(&[proof::check_item(
         "The new-feature rules",
-        "two new blocks aren't registered in the schema index",
+        "two new document types aren't in the documents index",
     )]);
     let body = format!("## Summary\nx\n\n{gaps}");
     match ready::found(&facts(&body, true)) {
@@ -148,7 +150,7 @@ fn the_decision_reads_ci_when_only_a_tooling_line_holds() {
         "## Summary\nx\n\n{}",
         proof::gaps_section(&[proof::check_item(
             "The new-feature rules",
-            "two new blocks aren't registered in the schema index",
+            "two new document types aren't in the documents index",
         )])
     );
     assert!(!proof::ci_settles_a_hold(&real));

@@ -1,7 +1,7 @@
-//! ow. CoderHelm's own pull request fixed a wing filter that listed one
-//! wing twice. A later review of it listed findings under "Holding the
+//! ow. CoderHelm's own pull request fixed a genre picker that showed one
+//! genre twice. A later review of it listed findings under "Holding the
 //! merge" that the same review said no longer applied: the earlier thread
-//! about the dropdown, whose code the fix rounds had replaced, and two
+//! about the picker, whose code the fix rounds had replaced, and two
 //! findings the review itself had kept as notes ("on code that hasn't
 //! changed since my previous review, so these are notes and don't change
 //! the verdict"). On CoderHelm's own pull request every late note was also
@@ -23,15 +23,15 @@ use crate::passes::review_one_verdict::{self as one, Key, State};
 use crate::passes::review_policy::{self, demote, named_holding, LATE_NOTE};
 use crate::passes::review_verdict::{HoldKind, Verdict};
 
-const FILTERS: &str = "apps/web/src/utils/filterMaps.ts";
-const TEST: &str = "apps/web/src/test/components/filter-nav-wing-grid.test.tsx";
+const FILTERS: &str = "apps/storefront/lib/genre-index.ts";
+const TEST: &str = "apps/storefront/test/genre-picker.test.tsx";
 
 /// The earlier thread: its code was replaced by the fix rounds.
 fn earlier_thread_line() -> String {
     own_review::thread_line(
         FILTERS,
-        120,
-        "**Day-slot wing dropdown can now list one wing twice**\n\nTwo wing ids share a slug.",
+        57,
+        "**Genre picker can show Poetry twice**\n\nTwo genre records share one key.",
     )
 }
 
@@ -41,12 +41,12 @@ fn late() -> Vec<Finding> {
         crate::passes::minimal_change::Widening {
             kind: crate::passes::minimal_change::Kind::Parallel,
             path: FILTERS.into(),
-            what: "`dedupeWingOptionsBySlug` next to the existing `dedupeWingsBySlug`".into(),
+            what: "`uniqueGenreOptionsByKey` next to the existing `uniqueGenresByKey`".into(),
         },
         crate::passes::minimal_change::Widening {
             kind: crate::passes::minimal_change::Kind::TestSize,
             path: TEST.into(),
-            what: "240 added lines against 40 lines of changed code".into(),
+            what: "300 added lines against 25 lines of changed code".into(),
         },
     ]);
     for f in out.iter_mut() {
@@ -55,10 +55,10 @@ fn late() -> Vec<Finding> {
     out
 }
 
-/// The model's summary, as it wrote it.
-const SUMMARY: &str = "The fix keeps one option per wing slug. The earlier dropdown comment \
-     on `apps/web/src/utils/filterMaps.ts` about listing one wing twice no longer applies: \
-     the new helper replaced that code.";
+/// The model's summary.
+const SUMMARY: &str = "The fix keeps one option per genre key. The earlier comment on \
+     `apps/storefront/lib/genre-index.ts` about the genre picker that can show Poetry twice \
+     no longer applies: the new helper replaced that code.";
 
 /// The review's body from its parts, the way `review_pr` writes them.
 fn body(verdict: &Verdict, notes: usize, summary: &str, held_late: &[Finding]) -> String {
@@ -76,7 +76,7 @@ fn body(verdict: &Verdict, notes: usize, summary: &str, held_late: &[Finding]) -
 fn the_old_assembly_gave_findings_two_verdicts_and_the_check_names_them() {
     let held = late();
     let own_open = own_review::required(&[], &held);
-    let open = [(FILTERS.to_string(), 120u64, earlier_thread_line())];
+    let open = [(FILTERS.to_string(), 57u64, earlier_thread_line())];
     let open: Vec<(String, u64, String)> = open
         .iter()
         .map(|(p, l, t)| (p.clone(), *l, format!("**{t}**")))
@@ -114,7 +114,7 @@ fn every_finding_has_one_verdict() {
     let src = include_str!("../review_pr.rs");
     assert!(src.contains("let own_open: Vec<String> = if own_open.is_empty() {"));
 
-    let open = vec![(FILTERS.to_string(), 120u64, earlier_thread_line())];
+    let open = vec![(FILTERS.to_string(), 57u64, earlier_thread_line())];
     let late_keys: Vec<Key> = held.iter().map(Key::of_finding).collect();
     let settled = one::settle(one::Inputs {
         holding: named_holding(&[], &open, &[], false, &own_open, &[]),
@@ -142,16 +142,16 @@ fn resolved_and_gone_threads_never_hold() {
         id: id.into(),
         root_id: 1,
         path: path.into(),
-        line: 120,
+        line: 57,
         outdated: false,
-        body: "**Day-slot wing dropdown can now list one wing twice**".into(),
+        body: "**Genre picker can show Poetry twice**".into(),
         replies: vec![],
         resolved,
         resolved_by_person: resolved,
     };
     let threads = vec![
         thread("t1", FILTERS, true),
-        thread("t2", "apps/web/src/old.ts", false),
+        thread("t2", "apps/storefront/lib/old-genres.ts", false),
     ];
     let changed = vec![FILTERS.to_string()];
     let closed = crate::passes::review_pr::closed_threads(&threads, &[], &[], &changed);

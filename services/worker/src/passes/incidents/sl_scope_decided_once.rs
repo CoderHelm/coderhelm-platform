@@ -1,18 +1,16 @@
-//! sl. A ticket said a guest slots page showed two Multi-Booth filter
-//! chips (two rows of the schedule API share one slug). The plan fixed the
-//! chips and wrote, in its proposal, "Out: `/tours/<booth>` path pages
-//! ... Both are open product questions", with an "Open product questions"
-//! section that already answered each with "Meanwhile". Its task list
-//! then said "switch any other slugToId caller ... to slugToIds". Days
-//! later a round built the path pages (service files and their tests);
-//! the tests and scope check took the code out again as "no task of the
-//! plan" but left the tests, which that check exempts; the run's automatic
-//! revert put the path-page tests back for code that was no longer there;
-//! a person deleted them by hand. The description kept saying the path
-//! pages were out of scope while the diff changed them, and asked the team
-//! the questions the plan had answered. An audit of recent runs found many
-//! recorded plans that left product questions open, and several branches
-//! where a file went in, came out and came back.
+//! sl. A ticket said the catalog's genre picker showed Poetry twice (two
+//! genre records share one key). The plan fixed the picker and wrote, in
+//! its proposal, "Out: author page genre lists ... Both are open product
+//! questions", with an "Open product questions" section that already
+//! answered each with "Meanwhile". Its task list then said "switch any
+//! other genreKey caller". Later a round built the author page lists (a
+//! component, a helper and their tests); the tests and scope check took
+//! the code out again as "no task of the plan" but left the tests, which
+//! that check exempts; the run's automatic revert put the author page
+//! tests back for code that was no longer there; a person deleted them by
+//! hand. The description kept saying the author pages were out of scope
+//! while the diff changed them, and asked the team the questions the plan
+//! had answered.
 //!
 //! Guarantee: scope is decided once, from the ticket's acceptance criteria
 //! (`stop_judge::acceptance`) and the plan, before any code
@@ -31,16 +29,16 @@ use crate::passes::{description_facts, scope_ledger as store};
 use common::pr_facts::{Facts, FileChange};
 use common::scope_ledger::{self, Ledger};
 
-const TICKET: &str = "Steps to reproduce\nGo to /harbor/guest-slots\nScroll to the booths filter\nObserved\nTwo Multi-Booth filters show\nAcceptance Criteria\nOnly one multi-booth filter to show";
+const TICKET: &str = "How to see it\nOpen the catalog\nOpen the genre picker\nWhat happens\nPoetry is listed twice\nAcceptance Criteria\nOnly one Poetry chip to show";
 
-/// The proposal as the planner wrote it.
-const PROPOSAL: &str = "## Problem\nTwo Multi-Booth chips.\n\n## Scope\n- In: shared booth chips and `?booths=` resolution on every page using them.\n- Out:\n  - Merging the two schedule API rows.\n  - `/tours/<booth>` path pages, which resolve one booth through `findNormalizedBooth` and `selectedBooth`. Both are open product questions.\n\n## Open product questions\n- Should the schedule API merge the two Multi-Booth rows? Meanwhile the rows stay as they are.\n- Which spelling should the single chip use? Meanwhile it uses whichever row comes first.\n- Should `/tours/<booth>` path pages also cover every row sharing the slug? Meanwhile they keep current behaviour (one id).\n";
+/// The planner's proposal.
+const PROPOSAL: &str = "## Problem\nPoetry shows twice in the genre picker.\n\n## Scope\n- In: the catalog's genre chips and `?genres=` parsing wherever the picker is used.\n- Out:\n  - Merging the two genre records.\n  - Author page genre lists, which read `authorGenres` in `AuthorPage.tsx`. Both are open product questions.\n\n## Open product questions\n- Should the catalog merge the two Poetry records? Meanwhile both records stay.\n- Which label should the single chip use? Meanwhile it uses the older record's label.\n- Should author page genre lists also show each genre key once? Meanwhile they keep current behaviour (one key each).\n";
 
-const TASKS: &str = "- [ ] apps/web/src/test/utils/filterMaps.test.ts: [modify] Add slugToIds cases\n- [ ] apps/web/src/utils/filterMaps.ts: [modify] Add slugToIds and dedupeBoothsBySlug; switch any other slugToId caller in apps/web/src that builds a booth-id variable to slugToIds\n- [ ] apps/web/src/components/blocks/BoothsFilter.tsx: [modify] One chip per slug\n";
+const TASKS: &str = "- [ ] apps/storefront/test/genre-index.test.ts: [modify] Add uniqueGenresByKey cases\n- [ ] apps/storefront/lib/genre-index.ts: [modify] Add uniqueGenresByKey; switch any other genreKey caller in apps/storefront that builds a genre list to uniqueGenresByKey\n- [ ] apps/storefront/components/GenrePicker.tsx: [modify] One chip per genre key\n";
 
 /// The plan after the send-back: scope decided once.
-const DESIGN: &str = "## Out of scope\n- Merging the two schedule API rows: a data change in another repository\n- `/tours/<booth>` path pages (`selectedBooth`, `findNormalizedBooth`): decided with the default: one id, as today\n- The chip's spelling: decided with the default: whichever row comes first\n";
-const TASKS_AFTER: &str = "- [ ] apps/web/src/test/utils/filterMaps.test.ts: [modify] Add slugToIds cases\n- [ ] apps/web/src/utils/filterMaps.ts: [modify] Add slugToIds and dedupeBoothsBySlug\n- [ ] apps/web/src/components/blocks/BoothsFilter.tsx: [modify] One chip per slug\n";
+const DESIGN: &str = "## Out of scope\n- Merging the two genre records: a data change in the admin app\n- Author page genre lists: decided with the default: `authorGenres` in `AuthorPage.tsx` keeps one key each, as today\n- The chip's label: decided with the default: the older record's label\n";
+const TASKS_AFTER: &str = "- [ ] apps/storefront/test/genre-index.test.ts: [modify] Add uniqueGenresByKey cases\n- [ ] apps/storefront/lib/genre-index.ts: [modify] Add uniqueGenresByKey\n- [ ] apps/storefront/components/GenrePicker.tsx: [modify] One chip per genre key\n";
 
 fn patch(lines: &[&str]) -> String {
     lines
@@ -50,28 +48,31 @@ fn patch(lines: &[&str]) -> String {
         .join("\n")
 }
 
-/// The round that built the path pages, days later.
-fn path_page_round() -> Vec<(String, String, String)> {
+/// The round that built the author page lists, later.
+fn author_page_round() -> Vec<(String, String, String)> {
     vec![
         (
-            "apps/web/src/components/cms-blocks/tours-block.tsx".into(),
+            "apps/storefront/components/AuthorPage.tsx".into(),
             "modified".into(),
             patch(&[
-                "  // A /tours/<booth> path page filters by every booth sharing the path",
-                "  const selectedBoothsIdList = selectedBooth",
+                "  // Each genre key once on an author's page",
+                "  const genres = uniqueGenresByKey(author.genres);",
             ]),
         ),
         (
-            "apps/web/src/services/tourService.ts".into(),
-            "modified".into(),
-            patch(&["    : selectedBooth", "      ? [selectedBooth.id]"]),
-        ),
-        (
-            "apps/web/src/test/components/tours-block-dedup.test.tsx".into(),
+            "apps/storefront/lib/authors.ts".into(),
             "modified".into(),
             patch(&[
-                "  it(\"sends every booth id sharing a /tours/<booth> path slug\", () => {",
-                "    expect(args.selectedBooth?.id).toBe(\"s-b\");",
+                "export const authorGenres = (a) =>",
+                "  uniqueGenresByKey(a.genres);",
+            ]),
+        ),
+        (
+            "apps/storefront/test/author-page-genres.test.tsx".into(),
+            "modified".into(),
+            patch(&[
+                "  it(\"lists Poetry once for an author with two Poetry records\", () => {",
+                "    expect(authorGenres(author)).toHaveLength(3);",
             ]),
         ),
     ]
@@ -81,11 +82,11 @@ fn path_page_round() -> Vec<(String, String, String)> {
 fn revert_head() -> Vec<(String, String, String)> {
     vec![
         (
-            "apps/web/src/utils/filterMaps.ts".into(),
+            "apps/storefront/lib/genre-index.ts".into(),
             "modified".into(),
-            patch(&["export const slugToIds = (all, slug) => [];"]),
+            patch(&["export const uniqueGenresByKey = (all) => [];"]),
         ),
-        path_page_round().remove(2),
+        author_page_round().remove(2),
     ]
 }
 
@@ -97,7 +98,7 @@ fn ledger() -> Ledger {
 fn the_plan_decides_scope_once_and_asks_nothing() {
     let g = common::scope_ledger::plan_gaps(
         PROPOSAL,
-        "## Reuse\n- `slugToId`\n",
+        "## Reuse\n- `genreKey`\n",
         TASKS,
         &acceptance(TICKET),
     );
@@ -115,26 +116,23 @@ fn the_plan_decides_scope_once_and_asks_nothing() {
     )
     .is_empty());
     let l = ledger();
-    assert_eq!(
-        l.criteria,
-        vec!["Only one multi-booth filter to show".to_string()]
-    );
-    let path = l
+    assert_eq!(l.criteria, vec!["Only one Poetry chip to show".to_string()]);
+    let authors = l
         .outs()
-        .find(|e| e.item.contains("/tours/<booth>"))
-        .expect("path pages out");
+        .find(|e| e.item.contains("Author page genre lists"))
+        .expect("author pages out");
     assert!(
-        path.marks.contains(&"selectedBooth".to_string()),
+        authors.marks.contains(&"authorGenres".to_string()),
         "{:?}",
-        path.marks
+        authors.marks
     );
 }
 
 #[test]
 fn every_round_is_held_to_it_tests_included() {
     let l = ledger();
-    // The round that built the path pages: each file is a breach.
-    let b = scope_ledger::breaches(&l, &path_page_round());
+    // The round that built the author page lists: each file is a breach.
+    let b = scope_ledger::breaches(&l, &author_page_round());
     assert_eq!(b.len(), 3, "{b:?}");
     // The revert that put the tests back with the code gone: the tests and
     // scope check exempts tests from "inside the plan", the ledger doesn't.
@@ -155,7 +153,7 @@ fn every_round_is_held_to_it_tests_included() {
     assert!(
         lines
             .iter()
-            .any(|x| x.contains("tours-block-dedup.test.tsx")
+            .any(|x| x.contains("author-page-genres.test.tsx")
                 && x.contains("decided is out of scope")),
         "{lines:?}"
     );
@@ -165,8 +163,8 @@ fn every_round_is_held_to_it_tests_included() {
     let (keep, gone) = store::drop_covered(
         &l,
         vec![
-            "apps/web/src/services/tourService.ts: prefer the resolved id list over `selectedBooth`".into(),
-            "apps/web/src/components/blocks/BoothsFilter.tsx: one chip per slug".into(),
+            "apps/storefront/lib/authors.ts: prefer the unique key list over `authorGenres`".into(),
+            "apps/storefront/components/GenrePicker.tsx: one chip per genre key".into(),
         ],
     );
     assert_eq!((keep.len(), gone.len()), (1, 1));
@@ -175,28 +173,26 @@ fn every_round_is_held_to_it_tests_included() {
 #[test]
 fn scope_changes_only_with_a_cited_reason() {
     let mut l = ledger();
-    let sources = vec![
-        "Please also make the /tours/<booth> path pages list tours from every row sharing the slug"
-            .to_string(),
-    ];
+    let sources =
+        vec!["Please also make the author page genre lists show each genre key once".to_string()];
     let (ok, no) = l.apply_changes(
-        "Scope change: /tours/<booth> path pages: it seemed incomplete without them",
+        "Scope change: author page genre lists: it seemed incomplete without them",
         &sources,
     );
     assert!(ok.is_empty() && no.len() == 1);
-    assert_eq!(scope_ledger::breaches(&l, &path_page_round()).len(), 3);
+    assert_eq!(scope_ledger::breaches(&l, &author_page_round()).len(), 3);
     let (ok, _) = l.apply_changes(
-        "Scope change: /tours/<booth> path pages: the comment asks that path pages list tours from every row sharing the slug",
+        "Scope change: author page genre lists: the comment asks that author page genre lists show each key once",
         &sources,
     );
     assert_eq!(ok.len(), 1);
-    assert!(scope_ledger::breaches(&l, &path_page_round()).is_empty());
+    assert!(scope_ledger::breaches(&l, &author_page_round()).is_empty());
 }
 
 #[test]
 fn the_description_says_what_the_ledger_says() {
     let l = ledger();
-    let files = path_page_round();
+    let files = author_page_round();
     let mut facts = Facts {
         head: "abc1234def5678901234567890abcdef12345678".into(),
         files: files
@@ -217,22 +213,22 @@ fn the_description_says_what_the_ledger_says() {
         !facts
             .out_of_scope
             .iter()
-            .any(|x| x.contains("/tours/<booth>")),
+            .any(|x| x.contains("Author page genre lists")),
         "{:?}",
         facts.out_of_scope
     );
     assert!(facts
         .out_of_scope
         .iter()
-        .any(|x| x.starts_with("Merging the two schedule API rows")));
+        .any(|x| x.starts_with("Merging the two genre records")));
     assert!(facts
         .unverified
         .iter()
         .any(|u| u.what.contains("decided out of scope at plan time")));
-    let written = "## Changes\nOne chip per slug.\n\nRedirect helpers are untouched. Out of scope: merging the two rows, and `/tours/<booth>` pages, which still resolve one booth.\n\n## Open product questions\nThe ticket doesn't settle these. Please answer on the pull request:\n- Which spelling should the single chip use? Meanwhile it uses whichever row comes first.\n";
+    let written = "## Changes\nOne chip per genre key.\n\nPrice helpers are untouched. Out of scope: merging the two records, and author page genre lists, which still read `authorGenres`.\n\n## Open product questions\nThe ticket doesn't settle these. Please answer on the pull request:\n- Which label should the single chip use? Meanwhile it uses the older record's label.\n";
     let (text, corrections) = description_facts::hold_scope(written, &mut facts);
-    assert!(!text.contains("still resolve one booth"), "{text}");
-    assert!(text.contains("Redirect helpers are untouched."));
+    assert!(!text.contains("still read `authorGenres`"), "{text}");
+    assert!(text.contains("Price helpers are untouched."));
     assert!(!text.to_lowercase().contains("question"), "{text}");
     assert_eq!(corrections.len(), 1);
     assert!(
@@ -243,7 +239,7 @@ fn the_description_says_what_the_ledger_says() {
         "{:?}",
         facts.out_of_scope
     );
-    let shaped = description_facts::shape(written, "ABC-1: One Multi-Booth chip", facts, None);
+    let shaped = description_facts::shape(written, "ACME-12: One Poetry chip", facts, None);
     let low = shaped.body.to_lowercase();
     assert!(
         !low.contains("open product question") && !low.contains("please answer"),

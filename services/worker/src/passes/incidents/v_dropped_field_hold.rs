@@ -1,4 +1,4 @@
-//! v. A run replaced two old checkboxes on its blocks with one shared
+//! v. A run replaced two old flags on its shelf cards with one placement
 //! setting, and shipped an expand migration and a separate contract
 //! migration that removes the old fields. The new-feature rules saw the
 //! schema drop both fields, found no staging CMS connection, and listed
@@ -36,15 +36,15 @@ fn dropped(doc_type: &str, field: &str) -> Need {
     }
 }
 
-/// The Open items line as the run wrote it.
+/// The Open items line written the old way.
 fn the_line_as_written() -> String {
     let (why, grant) = (
-        "there is no staging CMS write connection for o/web".to_string(),
-        "add one in Settings, Repositories, o/web, Staging CMS".to_string(),
+        "there is no staging CMS write connection for acme/shop".to_string(),
+        "add one in Settings, Repositories, acme/shop, Staging CMS".to_string(),
     );
     let lines: Vec<String> = [
-        dropped("harborHeroText", "isTitlePrimary"),
-        dropped("toursCarousel", "isTitleSecondary"),
+        dropped("shelfCard", "isFeatured"),
+        dropped("promoBanner", "isPinned"),
     ]
     .iter()
     .map(|n| {
@@ -67,8 +67,8 @@ fn the_line_as_written() -> String {
 fn facts(body: &str) -> Facts {
     Facts {
         draft: true,
-        title: "Add a Title Size setting to the library page blocks".into(),
-        body: format!("## Summary\nOne Title Size setting for every library block.\n\n{body}"),
+        title: "Shelf cards: one placement setting instead of two flags".into(),
+        body: format!("## Summary\nEvery shelf card now reads a single placement value.\n\n{body}"),
         ci: Ci {
             green: true,
             why: String::new(),
@@ -81,22 +81,22 @@ fn facts(body: &str) -> Facts {
 #[test]
 fn the_changes_own_migration_and_dropped_fields_are_never_staging_work() {
     let needs = vec![
-        dropped("harborHeroText", "isTitlePrimary"),
-        dropped("toursCarousel", "isTitleSecondary"),
+        dropped("shelfCard", "isFeatured"),
+        dropped("promoBanner", "isPinned"),
         Need::Require {
-            doc_type: "harborHeroText".into(),
-            field: "titleLevel".into(),
+            doc_type: "shelfCard".into(),
+            field: "placement".into(),
             default: None,
         },
     ];
-    let removes: BTreeSet<String> = ["isTitlePrimary".to_string()].into();
-    let sets: BTreeSet<String> = ["titleLevel".to_string()].into();
+    let removes: BTreeSet<String> = ["isFeatured".to_string()].into();
+    let sets: BTreeSet<String> = ["placement".to_string()].into();
     // No connection: nothing is left for a person.
     assert!(content::still_needed(needs.clone(), &removes, &sets, false).is_empty());
     // With one, CoderHelm still removes a dropped field the migration doesn't.
     assert_eq!(
         content::still_needed(needs.clone(), &removes, &sets, true),
-        vec![dropped("toursCarousel", "isTitleSecondary")]
+        vec![dropped("promoBanner", "isPinned")]
     );
     // A required field nothing sets is still real work.
     assert_eq!(
@@ -112,30 +112,32 @@ fn a_line_listing_only_dropped_fields_never_holds_the_pull_request() {
     let d = ready::decide(&facts(&body));
     assert_eq!(d, Decision::Ready { open: vec![] }, "held on: {body}");
     let after = ready::body_for(&facts(&body).body, &d).expect("the line goes");
-    assert!(!after.contains("isTitlePrimary"), "{after}");
-    assert!(after.contains("One Title Size setting"), "{after}");
+    assert!(!after.contains("isFeatured"), "{after}");
+    assert!(after.contains("a single placement value"), "{after}");
 
     // A line that also names content a person must make still holds.
     let real = body.replace(
-        "remove `isTitleSecondary` from every `toursCarousel` document that still has it",
-        "give every `harborHeroText` document a value for the now required `titleLevel`",
+        "remove `isPinned` from every `promoBanner` document that still has it",
+        "give every `shelfCard` document a value for the now required `placement`",
     );
     assert!(matches!(ready::found(&facts(&real)), Decision::Held { .. }));
 }
 
 #[test]
 fn a_file_the_coder_shows_needs_no_change_ends_the_rounds() {
-    // The coder's own words in the run.
+    // The coder's account of the planned file.
     let notes = "What I checked on the branch:\n\
-        - **`query.ts` needs no change:** every projection for the blocks starts with `...`, \
-        so `titleLevel` is already fetched.";
-    let why =
-        crate::passes::plan_coverage::declined_by_coder(notes, "apps/web/src/lib/sanity/query.ts")
-            .expect("the coder said so");
+        - **`queries.ts` needs no change:** each card query spreads the whole document, \
+        so `placement` is already fetched.";
+    let why = crate::passes::plan_coverage::declined_by_coder(
+        notes,
+        "apps/storefront/src/lib/cms/queries.ts",
+    )
+    .expect("the coder said so");
     assert!(why.contains("already fetched"), "{why}");
     assert!(crate::passes::plan_coverage::declined_by_coder(
-        "Updated `query.ts` to fetch titleLevel.",
-        "apps/web/src/lib/sanity/query.ts"
+        "Updated `queries.ts` to fetch placement.",
+        "apps/storefront/src/lib/cms/queries.ts"
     )
     .is_none());
 }
@@ -144,10 +146,10 @@ fn a_file_the_coder_shows_needs_no_change_ends_the_rounds() {
 fn a_branch_holding_its_stacked_branchs_head_is_not_rebuilt() {
     use crate::passes::stack::holds_head;
     assert!(holds_head(
-        &serde_json::json!({"ahead_by": 2, "behind_by": 0})
+        &serde_json::json!({"ahead_by": 5, "behind_by": 0})
     ));
     assert!(!holds_head(
-        &serde_json::json!({"ahead_by": 2, "behind_by": 3})
+        &serde_json::json!({"ahead_by": 5, "behind_by": 1})
     ));
     assert!(!holds_head(&serde_json::json!({})));
 }

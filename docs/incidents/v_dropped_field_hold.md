@@ -1,6 +1,6 @@
 # v. `v_dropped_field_hold`
 
-**What happened:** A run replaced two old checkboxes on its blocks with one shared setting, and shipped an expand migration and a separate contract migration that removes the old fields. The new-feature rules saw the schema drop both fields, found no staging CMS connection, and listed "remove the field from every document that still has it" for both as a check the change didn't pass. The pull request was held as a draft on work its own contract migration does, for fields that are inert anyway: the CMS ignores a field its schema no longer has, and the code stopped reading it.
+**What happened:** A run replaced two old flags on a card type with one setting, and shipped an expand migration and a separate contract migration that removes the old fields. The new-feature rules saw the schema drop both fields, found no staging CMS connection, and listed "remove the field from every document that still has it" for both as a check the change didn't pass. The pull request was held as a draft on work its own contract migration does, for fields that are inert anyway: the CMS ignores a field its schema no longer has, and the code stopped reading it.
 
 **The guarantee:**
 
