@@ -16,7 +16,10 @@
 //! never overdue, and its advisories say so; only a newest build that is
 //! still affected is "No fix yet". A version file or a CI step written as
 //! a plain line offers an optional pull request that pins the newest fixed
-//! build in the file's own form (never opened by itself); a Gradle
+//! build in a form the tool reading it accepts (never opened by itself): a
+//! three-part update for setup-java's SemVer distributions and
+//! `.java-version`, a full release for Corretto, and no pin, with the
+//! reason, when no form excludes the affected builds; a Gradle
 //! toolchain can't pin a patch build, and the finding says so. A JDK
 //! declared only to build the code (a toolchain, a build target, a CI
 //! setup step) is build-time: tiered like a development dependency. A JDK
@@ -118,11 +121,11 @@ fn a_line_whose_newest_build_is_fixed_is_fixed_on_next_build_at_the_lowest_tier(
             ("app/build.gradle.kts", GRADLE),
             (".github/workflows/android.yml", CI),
         ],
-        &advisories("17.0.31.1"),
+        &advisories("17.0.32"),
     );
     assert_eq!(f.len(), 4, "two files, two advisories");
     for (x, _) in &f {
-        assert_eq!(x.next_build.as_deref(), Some("17.0.31.1"), "{}", x.id);
+        assert_eq!(x.next_build.as_deref(), Some("17.0.32"), "{}", x.id);
         assert_eq!(x.tier, Some(Tier::P3), "not P1 for its EPSS");
         assert_eq!(
             x.scope,
@@ -142,11 +145,11 @@ fn a_line_whose_newest_build_is_fixed_is_fixed_on_next_build_at_the_lowest_tier(
     assert_eq!(groups.len(), 1);
     let g = &groups[0];
     assert_eq!((g.package.as_str(), g.version.as_str()), ("java", "17"));
-    assert_eq!(g.next_build.as_deref(), Some("17.0.31.1"));
+    assert_eq!(g.next_build.as_deref(), Some("17.0.32"));
     assert_eq!(g.no_fix, 0, "no advisory reads no fix yet");
     assert!(g.advisories.iter().all(|a| a.next_build.is_some()));
     // The pin: optional, in the CI step's own form; the toolchain can't.
-    assert_eq!(g.fixed_version.as_deref(), Some("17.0.31.1"));
+    assert_eq!(g.fixed_version.as_deref(), Some("17.0.32"));
     assert!(sec::plan_units(&f, &cfg(), chrono::Utc::now()).is_empty());
     let gradle: Vec<&Finding> = f
         .iter()
@@ -163,8 +166,29 @@ fn a_line_whose_newest_build_is_fixed_is_fixed_on_next_build_at_the_lowest_tier(
     assert_eq!(b.len(), 1);
     assert_eq!(
         (b[0].manifest.as_str(), b[0].from.as_str(), b[0].to.as_str()),
-        (".github/workflows/android.yml", "17", "17.0.31.1")
+        (".github/workflows/android.yml", "17", "17.0.32")
     );
+}
+
+/// A fix that is only a four-part respin (`17.0.31.1`) has no form that
+/// setup-java's SemVer match keeps apart from the affected `17.0.31`
+/// builds: fixed on next build, with the reason no pin is written.
+#[test]
+fn a_four_part_respin_is_fixed_on_next_build_without_a_pin() {
+    let f = read(
+        &[(".github/workflows/android.yml", CI)],
+        &advisories("17.0.31.1"),
+    );
+    for (x, _) in &f {
+        assert_eq!(x.next_build.as_deref(), Some("17.0.31.1"));
+        assert!(x.fixed_version.is_none(), "{}", x.id);
+        assert!(
+            x.path.iter().any(|p| p.starts_with("No pin offered")
+                && p.contains("`17.0.31` would also match the affected 17.0.31 builds")),
+            "{:?}",
+            x.path
+        );
+    }
 }
 
 #[test]
@@ -194,7 +218,7 @@ fn a_jdk_in_a_runtime_image_stays_runtime() {
             "Dockerfile",
             "FROM eclipse-temurin:17.0.20_8-jre\nCOPY shelf.jar /srv/shelf.jar\n",
         )],
-        &advisories("17.0.31.1"),
+        &advisories("17.0.32"),
     );
     assert!(!f.is_empty());
     for (x, _) in &f {

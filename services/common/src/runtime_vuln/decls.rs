@@ -479,12 +479,36 @@ pub fn from_file(path: &str, text: &str) -> Vec<Decl> {
                 .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
             {
                 let line = line_at(text, raw.start());
-                out.push(value_decl(rt, DeclKind::Ci, path, line, v));
+                let mut d = value_decl(rt, DeclKind::Ci, path, line, v);
+                if rt == Runtime::Java && d.vendor.is_empty() {
+                    d.vendor = setup_java_distribution(text, line);
+                }
+                out.push(d);
             }
         }
     }
     out.extend(lambda_runtimes(path, text));
     out
+}
+
+/// The `distribution:` of the CI step whose `java-version` is on `line`
+/// (1-based), lowercased (`temurin`, `zulu`, `corretto`); empty when the
+/// step names none or takes it from a variable.
+fn setup_java_distribution(text: &str, line: u32) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let at = (line as usize)
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let is_step = |l: &str| l.trim_start().starts_with("- ");
+    let start = (0..=at).rev().find(|&i| is_step(lines[i])).unwrap_or(0);
+    let end = (at + 1..lines.len())
+        .find(|&i| is_step(lines[i]))
+        .unwrap_or(lines.len());
+    let r = re(r#"^\s*distribution:\s*['"]?([A-Za-z0-9_-]+)['"]?\s*(?:#.*)?$"#);
+    lines[start..end]
+        .iter()
+        .find_map(|l| r.captures(l).map(|c| c[1].to_ascii_lowercase()))
+        .unwrap_or_default()
 }
 
 /// Lambda runtimes in infrastructure code, as lines AWS manages.
