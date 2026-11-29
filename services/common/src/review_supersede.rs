@@ -56,6 +56,8 @@ pub struct ThreadComment {
     /// The review it was posted with (0 for a reply outside a review).
     pub review_id: u64,
     pub minimized: bool,
+    /// Its link on GitHub (empty when GitHub sent none).
+    pub url: String,
 }
 
 /// A review thread on the pull request.
@@ -76,6 +78,9 @@ pub struct Thread {
     /// The reviewer's answer to "does this finding still hold at the
     /// head?", when it was asked; `None` until it was.
     pub holds_at_head: Option<bool>,
+    /// The line it is on (the line it was written on once that left the
+    /// diff); `None` for a comment on the whole file.
+    pub line: Option<u64>,
 }
 
 impl Thread {
@@ -132,16 +137,16 @@ pub fn finding_key(path: &str, body: &str) -> String {
 /// The plan once review `new_id` is posted, raising the findings `raised`
 /// ([`finding_key`] of each of its inline comments).
 pub fn plan(reviews: &[Review], threads: &[Thread], new_id: u64, raised: &[String]) -> Plan {
-    // A carried approval rests on the review it carries: that one, its
-    // comments and its threads stay as they are.
-    let carried = reviews
-        .iter()
-        .find(|r| r.id == new_id)
-        .and_then(|r| carried_from(&r.body));
+    // A carried verdict rests on a full review (through any carries between):
+    // that review, its comments and its threads stay as they are. A carry
+    // judges no finding, so it hides and resolves no thread at all.
+    let new = reviews.iter().find(|r| r.id == new_id);
+    let carry = new.is_some_and(|r| carried_from(&r.body).is_some());
+    let kept = kept_for(reviews, new.into_iter());
     let earlier: Vec<&Review> = reviews
         .iter()
         .filter(|r| r.own && r.id != new_id && r.state != "PENDING")
-        .filter(|r| !rests_on(r, carried.as_deref()))
+        .filter(|r| !kept.contains(&r.id))
         .collect();
     let earlier_ids: Vec<u64> = earlier.iter().map(|r| r.id).collect();
     let mut out = Plan {
@@ -160,25 +165,32 @@ pub fn plan(reviews: &[Review], threads: &[Thread], new_id: u64, raised: &[Strin
     };
     for t in threads {
         // A person waiting on an answer keeps the whole thread in sight; a
-        // thread a person opened keeps CoderHelm's answers in it.
-        if t.person_waiting() || !t.own() {
+        // thread a person opened keeps CoderHelm's answers in it; a thread
+        // of the review a carry rests on is what the carry points at.
+        if carry || t.person_waiting() || !t.own() || opened_by(t, &kept) {
             continue;
         }
+        // Only a finding this review settled (it no longer raises it, or the
+        // thread was resolved) or replaced (it raises it again in a comment
+        // of its own) is hidden: never one only because a review is newer.
+        let again = raised.contains(&finding_key(&t.path, &t.first_body));
         for c in &t.comments {
             if c.own && !c.minimized && earlier_ids.contains(&c.review_id) {
                 out.minimize.push(c.node_id.clone());
             }
         }
-        let kept = t.comments.first().is_some_and(|c| {
-            reviews
-                .iter()
-                .any(|r| r.id == c.review_id && rests_on(r, carried.as_deref()))
-        });
-        if !kept && !t.resolved && !raised.contains(&finding_key(&t.path, &t.first_body)) {
+        if !t.resolved && !again {
             out.resolve.push(t.id.clone());
         }
     }
     out
+}
+
+/// The thread was opened by one of the reviews `ids`.
+fn opened_by(t: &Thread, ids: &[u64]) -> bool {
+    t.comments
+        .first()
+        .is_some_and(|c| c.review_id != 0 && ids.contains(&c.review_id))
 }
 
 // ── Tidy: kept tidy between reviews ──────────────────────────────────────
@@ -316,8 +328,11 @@ pub const CARRIES_MARK: &str = "<!-- coderhelm:carries ";
 pub const CARRIED_REVIEW_MARK: &str = "<!-- coderhelm:carried-review ";
 
 /// The commit a carried approval's verdict rests on, when `body` is one:
-/// its [`CARRIES_MARK`], or the one-line wording carried approvals had
-/// before they carried the review ("the same as the approved `abc1234`").
+/// the commit of the full review whose content an older carry copied in
+/// ([`CARRIED_REVIEW_MARK`]: that carry's [`CARRIES_MARK`] named the carry
+/// before it, not the review), else its [`CARRIES_MARK`], else the one-line
+/// wording carried approvals had before they carried the review ("the same
+/// as the approved `abc1234`").
 pub fn carried_from(body: &str) -> Option<String> {
     let sha_after = |marker: &str, end: char| -> Option<String> {
         let at = body.find(marker)?;
@@ -325,34 +340,163 @@ pub fn carried_from(body: &str) -> Option<String> {
         let sha = rest[..rest.find(end)?].trim();
         (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_string())
     };
-    sha_after(CARRIES_MARK, '-').or_else(|| sha_after("the same as the approved `", '`'))
+    sha_after(CARRIED_REVIEW_MARK, '-')
+        .or_else(|| sha_after(CARRIES_MARK, '-'))
+        .or_else(|| sha_after("the same as the approved `", '`'))
 }
 
-/// The commit CoderHelm's latest review on the pull request carries its
-/// verdict from, when that review is a carried approval: the review of that
-/// commit is the one the standing verdict rests on.
-pub fn live_carried_sha(reviews: &[Review]) -> Option<String> {
-    reviews
-        .iter()
-        .filter(|r| r.own && r.state != "PENDING" && !r.body.trim().is_empty())
-        .max_by_key(|r| r.id)
-        .and_then(|r| carried_from(&r.body))
+/// A carried verdict: it rests on another review and judges nothing itself.
+pub fn is_carry(r: &Review) -> bool {
+    carried_from(&r.body).is_some()
 }
 
-/// The review a carried approval rests on: CoderHelm's own, for the commit
-/// `carried` names.
-fn rests_on(r: &Review, carried: Option<&str>) -> bool {
-    carried.is_some_and(|c| is_head(c, &reviewed_sha(r)))
+/// A carry still in sight: CoderHelm's own, not hidden, not rewritten or
+/// cut to one line.
+fn visible_carry(r: &Review) -> bool {
+    r.own
+        && r.state != "PENDING"
+        && !r.minimized
+        && !r.body.trim().is_empty()
+        && !collapsed(&r.body)
+        && is_carry(r)
 }
 
-/// The ids of the reviews the latest carried approval rests on.
-pub fn kept_for_carry(reviews: &[Review]) -> Vec<u64> {
-    let live = live_carried_sha(reviews);
-    reviews
-        .iter()
-        .filter(|r| r.own && rests_on(r, live.as_deref()))
+/// The full review a carry naming `sha` rests on: CoderHelm's own review of
+/// that commit that is not itself a carry, followed through a carry of a
+/// carry (a carry names the commit of the review it rests on, which an
+/// older carry named as the carry before it). When there are
+/// several: the latest still in full (a carry is built from the newest
+/// stored review of the commit), else the latest. `None` when none is on
+/// the pull request.
+pub fn full_review_of<'a>(reviews: &'a [Review], sha: &str) -> Option<&'a Review> {
+    let mut sha = sha.to_string();
+    for _ in 0..16 {
+        let at: Vec<&Review> = reviews
+            .iter()
+            .filter(|r| r.own && r.state != "PENDING" && is_head(&sha, &reviewed_sha(r)))
+            .collect();
+        let full = |r: &&&Review| !is_carry(r) && !r.body.trim().is_empty();
+        if let Some(r) = at
+            .iter()
+            .filter(full)
+            .filter(|r| !collapsed(&r.body))
+            .max_by_key(|r| r.id)
+            .or_else(|| at.iter().filter(full).max_by_key(|r| r.id))
+        {
+            return Some(r);
+        }
+        let next = at
+            .iter()
+            .filter_map(|r| carried_from(&r.body))
+            .find(|n| !is_head(n, &sha))?;
+        sha = next;
+    }
+    None
+}
+
+/// The ids of the full reviews the carries `carries` rest on.
+fn kept_for<'a>(reviews: &[Review], carries: impl Iterator<Item = &'a Review>) -> Vec<u64> {
+    let mut out: Vec<u64> = carries
+        .filter_map(|c| carried_from(&c.body))
+        .filter_map(|sha| full_review_of(reviews, &sha))
         .map(|r| r.id)
-        .collect()
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The ids of the full reviews a carry still in sight rests on, carries of
+/// carries followed: none of them is rewritten, cut or hidden, nor its
+/// comments hidden or its threads resolved, while one points at it.
+pub fn kept_for_carry(reviews: &[Review]) -> Vec<u64> {
+    kept_for(reviews, reviews.iter().filter(|r| visible_carry(r)))
+}
+
+/// A short link to review `id` on the pull request.
+pub fn review_url(owner: &str, repo: &str, number: u64, id: u64) -> String {
+    format!("https://github.com/{owner}/{repo}/pull/{number}#pullrequestreview-{id}")
+}
+
+/// One open note or finding a carry lists: where it is and a link to its
+/// inline comment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarriedNote {
+    pub path: String,
+    pub line: Option<u64>,
+    /// The finding's first line.
+    pub finding: String,
+    /// The inline comment's link (empty when GitHub sent none).
+    pub url: String,
+}
+
+/// The open notes and findings of review `id`: its own threads still
+/// unresolved, in file and line order.
+pub fn carried_notes(threads: &[Thread], id: u64) -> Vec<CarriedNote> {
+    let mut out: Vec<CarriedNote> = threads
+        .iter()
+        .filter(|t| t.own() && !t.resolved && opened_by(t, &[id]))
+        .map(|t| CarriedNote {
+            path: t.path.clone(),
+            line: t.line,
+            finding: first_line(&t.first_body),
+            url: t
+                .comments
+                .first()
+                .map(|c| c.url.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    out
+}
+
+/// A finding's first line of text, without marks, at most 140 characters.
+fn first_line(body: &str) -> String {
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("<!--"))
+        .unwrap_or("");
+    let line = line.trim_matches('*').trim();
+    if line.chars().count() <= 140 {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(139).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// What brings the full review a carry rests on back in sight, when an
+/// earlier pass (before carries were followed) took it out: its body to
+/// restore when it was rewritten or cut, and the nodes to show again (the
+/// review, and CoderHelm's comments in its own threads).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Repair {
+    pub restore: Option<u64>,
+    pub unhide: Vec<String>,
+}
+
+/// The [`Repair`] for full review `full` on the pull request.
+pub fn repair(full: &Review, threads: &[Thread]) -> Repair {
+    let mut out = Repair {
+        restore: collapsed(&full.body).then_some(full.id),
+        ..Default::default()
+    };
+    if full.minimized && !full.node_id.is_empty() {
+        out.unhide.push(full.node_id.clone());
+    }
+    for t in threads
+        .iter()
+        .filter(|t| t.own() && opened_by(t, &[full.id]))
+    {
+        out.unhide.extend(
+            t.comments
+                .iter()
+                .filter(|c| c.own && c.minimized && !c.node_id.is_empty())
+                .map(|c| c.node_id.clone()),
+        );
+    }
+    out
 }
 
 /// The verdict a review gave, in two words and an icon.
@@ -402,15 +546,16 @@ pub fn one_line(r: &Review, pr: &PrNow, why: &str) -> String {
 pub fn tidy(reviews: &[Review], threads: &[Thread], pr: &PrNow) -> Tidy {
     let mut out = Tidy::default();
     let done = pr.state != PrState::Open;
-    // The review CoderHelm's latest carried approval rests on stays in full
-    // while the pull request is open: it is what the verdict says was checked.
-    let live = if done {
-        None
+    // The full review a carry in sight rests on stays in full while the pull
+    // request is open, its comments and threads too: it is what the verdict
+    // says was checked, and what the carry lists and links to.
+    let kept = if done {
+        Vec::new()
     } else {
-        live_carried_sha(reviews)
+        kept_for_carry(reviews)
     };
     for r in reviews.iter().filter(|r| r.own && r.state != "PENDING") {
-        if r.body.trim().is_empty() || collapsed(&r.body) || rests_on(r, live.as_deref()) {
+        if r.body.trim().is_empty() || collapsed(&r.body) || kept.contains(&r.id) {
             continue;
         }
         let why = match pr.state {
@@ -441,10 +586,10 @@ pub fn tidy(reviews: &[Review], threads: &[Thread], pr: &PrNow) -> Tidy {
         r.state != "PENDING"
             && Some(r.id) != latest
             && r.body.trim() == OUTDATED_BODY
-            && !rests_on(r, live.as_deref())
+            && !kept.contains(&r.id)
     }));
     for t in threads {
-        if !t.own() || t.person_waiting() {
+        if !t.own() || t.person_waiting() || opened_by(t, &kept) {
             continue;
         }
         let settled = if t.resolved || done {
@@ -599,6 +744,7 @@ mod tests {
             own,
             review_id,
             minimized: false,
+            url: String::new(),
         }
     }
 

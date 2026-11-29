@@ -4978,7 +4978,7 @@ impl GitHubClient {
         for _ in 0..10 {
             let data = self
                 .graphql_read(
-                    "query($owner:String!,$name:String!,$pr:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ reviewThreads(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated line path comments(first:50){ nodes{ id isMinimized body author{ login } pullRequestReview{ databaseId } } } } } } } }",
+                    "query($owner:String!,$name:String!,$pr:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ reviewThreads(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated line originalLine path comments(first:50){ nodes{ id url isMinimized body author{ login } pullRequestReview{ databaseId } } } } } } } }",
                     serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number, "after": cursor }),
                 )
                 .await?;

@@ -450,11 +450,13 @@ pub fn threads_of(nodes: &[Value]) -> Vec<common::review_supersede::Thread> {
                         own: own_login(c["author"]["login"].as_str().unwrap_or("")),
                         review_id: c["pullRequestReview"]["databaseId"].as_u64().unwrap_or(0),
                         minimized: c["isMinimized"].as_bool().unwrap_or(false),
+                        url: c["url"].as_str().unwrap_or("").to_string(),
                     })
                     .collect(),
                 outdated: t["isOutdated"].as_bool().unwrap_or(false),
                 line_gone: t["line"].is_null(),
                 holds_at_head: None,
+                line: t["line"].as_u64().or_else(|| t["originalLine"].as_u64()),
             }
         })
         .collect()
@@ -517,6 +519,37 @@ pub async fn supersede_reviews(
             .await
         {
             tracing::info!(pr = number, review_id = id, error = %e, "Skipped dismissing an earlier request for changes (the repository may limit dismissals)");
+        }
+    }
+}
+
+/// Brings back the full review a carried verdict rests on when an earlier
+/// pass took it out of sight (`common::review_supersede::repair`): its body
+/// `restore`d as it was posted, and `unhide` (the review and CoderHelm's
+/// comments in its threads) shown again. Best effort, logged.
+pub async fn bring_back_review(
+    gh: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    restore: Option<(u64, &str)>,
+    unhide: &[String],
+) {
+    if let Some((id, body)) = restore {
+        match gh.update_review_body(owner, repo, number, id, body).await {
+            Ok(()) => tracing::info!(
+                pr = number,
+                review_id = id,
+                "Brought back the full review a carried verdict rests on"
+            ),
+            Err(e) => {
+                tracing::info!(pr = number, review_id = id, error = %e, "Could not bring back the full review a carried verdict rests on")
+            }
+        }
+    }
+    for node in unhide {
+        if let Err(e) = gh.hide_own_comment(node, false).await {
+            tracing::info!(pr = number, node = %node, error = %e, "Could not show again a part of the review a carried verdict rests on");
         }
     }
 }
