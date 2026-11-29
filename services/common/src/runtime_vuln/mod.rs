@@ -26,9 +26,10 @@
 //!
 //! - [`findings`]: a repository's declarations against the advisories, as
 //!   dependency findings of the `runtime` ecosystem: a pull request that
-//!   moves a pinned build to a fixed one when one is published, else a
-//!   runbook that says to rebuild (a floating tag or line takes the fix on
-//!   rebuild) and names the advisory's JVM flag.
+//!   moves a pinned build to a fixed one when one is published; a floating
+//!   tag or line whose newest published build is fixed is "fixed on next
+//!   build" (rebuild and redeploy, an optional pin); one whose newest build
+//!   is still affected has no fix yet and names the advisory's JVM flag.
 //!
 //! - [`cpu`]: what an EC2 instance type runs on (architecture, CPU
 //!   generation, AVX-512 VBMI), so a finding states whether an advisory's

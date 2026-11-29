@@ -335,6 +335,13 @@ pub struct Finding {
     pub package: String,
     pub version: String,
     pub fixed_version: Option<String>,
+    /// A runtime declared as a line or a floating tag whose newest published
+    /// build is past the advisory's last affected build: the build the next
+    /// build or redeploy takes (`17.0.21.1`). Its fix needs no change to the
+    /// code ("Fixed on next build"); `fixed_version`, when set, is an
+    /// optional pin to that build, opened only when a person asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_build: Option<String>,
     pub advisory: Advisory,
     pub scope: Scope,
     pub relation: Relation,
@@ -1138,6 +1145,8 @@ pub struct Observation {
     pub alert_dismissed: Option<Dismissed>,
     /// A repository advisory not yet published (see `Finding::private_report`).
     pub private_report: bool,
+    /// A runtime line's next build takes the fix (see `Finding::next_build`).
+    pub next_build: Option<String>,
 }
 
 /// Applies an observation: a new finding, or the existing one updated with
@@ -1248,6 +1257,14 @@ pub fn apply(
         f.private_report = o.private_report;
     }
     f.fixed_version = pick_fixed(&f.version, &[st.fixed.clone()]).or(f.fixed_version.take());
+    // A runtime line stands where its newest build does on every read: the
+    // pin (if any) is the newest fixed build, never an older one kept.
+    if o.ecosystem == crate::runtime_vuln::ECOSYSTEM {
+        f.next_build = o.next_build.clone();
+        if f.next_build.is_some() {
+            f.fixed_version = a.fixed.first().cloned();
+        }
+    }
     match o.alert_state.as_deref() {
         Some("fixed") if f.status != Status::Dismissed => f.status = Status::Fixed,
         Some("dismissed" | "auto_dismissed") if !f.status.is_handled() => {
@@ -1357,6 +1374,12 @@ pub fn tier_of(f: &Finding, st: &FindingState) -> Tier {
     }
     let s = score(f, st);
     let runtime = f.scope == Scope::Runtime;
+    // Fixed on next build: a rebuild or redeploy takes the fix without a
+    // change to the code, so nothing is overdue on the code's side; only
+    // the exploited list keeps it above the lowest tier.
+    if f.next_build.is_some() {
+        return if a.kev && runtime { Tier::P2 } else { Tier::P3 };
+    }
     let likely = a.epss.is_some_and(|e| e >= 0.1);
     match f.verdict {
         Verdict::Reachable => {
@@ -1595,6 +1618,10 @@ pub fn card(f: &Finding, stage: Stage, finding_url: &str, now: DateTime<Utc>) ->
             };
             format!("PR #{}{ci}", p.number)
         }
+        (None, _) if f.next_build.is_some() => format!(
+            "Fixed on next build: a rebuild and redeploy takes {}",
+            f.next_build.as_deref().unwrap_or_default()
+        ),
         (None, Status::NoFix) => "No fixed version yet".to_string(),
         (None, Status::Fixing) => "A fix is being prepared".to_string(),
         _ => "Not opened yet".to_string(),
@@ -2109,6 +2136,9 @@ pub fn manual_units_as(
             (Status::Dismissed | Status::Withdrawn, _) => Some("dismissed"),
             (Status::Fixed, _) => Some("already fixed"),
             (Status::Fixing, _) => Some("a fix run is already working on it"),
+            _ if f.fixed_version.is_none() && f.next_build.is_some() => {
+                Some("fixed on next build: rebuild and redeploy (this file can't pin a build)")
+            }
             _ if f.fixed_version.is_none() => Some("no fixed version"),
             _ if f.private_report || f.ecosystem == OWN_CODE => {
                 Some("a private report is never fixed in a public PR")
@@ -2483,6 +2513,8 @@ pub fn fixable(f: &Finding, st: &FindingState, cfg: &SecurityConfig, now: DateTi
         && f.verdict != Verdict::Pending
         && !f.version.is_empty()
         && f.fixed_version.is_some()
+        // A line a rebuild fixes: its pin is optional, opened when asked.
+        && f.next_build.is_none()
         && cfg.repos.includes(&f.repo)
         && cfg.ignored(f, now).is_none()
         && f.tier.is_some_and(|t| cfg.open_prs.get(t) != Cadence::Off)
@@ -2643,7 +2675,11 @@ fn per_package_units(
 /// Whether a finding is one a bump fixes: the bump's package, on the
 /// bump's version line.
 pub fn in_bump(b: &Bump, f: &Finding) -> bool {
-    b.package.eq_ignore_ascii_case(&f.package) && same_line(&b.from, &f.version)
+    b.package.eq_ignore_ascii_case(&f.package)
+        && same_line(&b.from, &f.version)
+        // A runtime's value is written once per file (`.java-version`, a CI
+        // step): each file is its own change.
+        && (f.ecosystem != crate::runtime_vuln::ECOSYSTEM || b.manifest == f.manifest)
 }
 
 /// Adds a finding's bump to a unit's: one per package and version line, to
@@ -4758,6 +4794,7 @@ pub fn observation_from_alert(repo: &str, alert: &Value) -> Option<Observation> 
         alert_state: state,
         alert_dismissed: dismissed,
         private_report: false,
+        next_build: None,
     })
 }
 
@@ -5102,8 +5139,13 @@ pub struct Group {
     /// The version that clears every advisory in the group (the highest any
     /// of them needs), when each has one.
     pub fixed_version: Option<String>,
-    /// How many advisories have no fixed version yet.
+    /// How many advisories have no fix yet: no fixed version, and no next
+    /// build that takes one.
     pub no_fix: usize,
+    /// Every open advisory is fixed on the next build: the newest build a
+    /// rebuild or redeploy takes (`fixed_version` is then an optional pin).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_build: Option<String>,
     /// The worst member's tier and the soonest due date.
     pub tier: Option<Tier>,
     pub tier_provisional: bool,
@@ -5135,6 +5177,8 @@ pub struct GroupAdvisory {
     pub title: String,
     pub tier: Option<Tier>,
     pub fixed_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_build: Option<String>,
     pub status: Status,
 }
 
@@ -5209,7 +5253,18 @@ pub fn groups(findings: &[(Finding, FindingState)]) -> Vec<Group> {
                 .unwrap_or_default();
             let fixes: Vec<Option<&String>> =
                 live.iter().map(|f| f.fixed_version.as_ref()).collect();
-            let no_fix = fixes.iter().filter(|x| x.is_none()).count();
+            let no_fix = live
+                .iter()
+                .filter(|f| f.fixed_version.is_none() && f.next_build.is_none())
+                .count();
+            let next_build = if !live.is_empty() && live.iter().all(|f| f.next_build.is_some()) {
+                live.iter()
+                    .filter_map(|f| f.next_build.as_ref())
+                    .max_by(|a, b| crate::runtime_vuln::java_cmp(a, b))
+                    .cloned()
+            } else {
+                None
+            };
             let fixed_version = fixes
                 .iter()
                 .flatten()
@@ -5228,6 +5283,7 @@ pub fn groups(findings: &[(Finding, FindingState)]) -> Vec<Group> {
                     title: f.advisory.title.clone(),
                     tier: f.tier,
                     fixed_version: f.fixed_version.clone(),
+                    next_build: f.next_build.clone(),
                     status: f.status,
                 })
                 .collect();
@@ -5240,6 +5296,7 @@ pub fn groups(findings: &[(Finding, FindingState)]) -> Vec<Group> {
                 version: first.version.clone(),
                 fixed_version,
                 no_fix,
+                next_build,
                 tier,
                 tier_provisional: live
                     .iter()

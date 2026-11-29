@@ -78,7 +78,12 @@ impl Decl {
             name: self.package.clone(),
             version: self.written.clone(),
             manifest: self.file.clone(),
-            scope: crate::security_fixes::Scope::Runtime,
+            // A JDK that only builds the code is a build-time dependency.
+            scope: if super::findings::build_only(self) {
+                crate::security_fixes::Scope::Dev
+            } else {
+                crate::security_fixes::Scope::Runtime
+            },
             path: vec![format!(
                 "{DEP_TAG}{}",
                 serde_json::to_string(self).unwrap_or_default()

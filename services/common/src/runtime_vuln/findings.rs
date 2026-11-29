@@ -12,9 +12,15 @@
 //!   registry's tag list); for a version file or a CI pin, the upstream fix
 //!   (or the vendor's fixed build, when the advisory names the vendor's).
 //! - A line, a floating tag (`21-jre`), or a tag the registry republishes
-//!   for each build of an update (`amazoncorretto:21.0.13`) takes the fix
-//!   on its next build: no pull request; the finding says to rebuild and
-//!   redeploy, or to pin a fixed build.
+//!   for each build of an update (`amazoncorretto:21.0.13`) stands where
+//!   the line's newest published build does ([`advisories::next_build`]):
+//!   past the advisory's last affected build, it is fixed on its next build
+//!   (rebuild and redeploy; `Finding::next_build`, the lowest tier), with an
+//!   optional pull request that pins the newest fixed build where the file
+//!   can say it (a version file, a CI step); still affected, no fix yet.
+//! - A JDK declared only to build the code ([`build_only`]: a toolchain, a
+//!   build target, a CI step) is build-time, tiered like a development
+//!   dependency; a runtime image's JDK stays runtime.
 //! - Every finding names the advisory's hardware condition and its JVM flag
 //!   for the time until the fix runs. An image built only for an
 //!   architecture the advisory says is not affected stays a finding, with
@@ -25,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::advisories::{standing, LineRange, RuntimeAdvisory, Standing};
+use super::advisories::{self, standing, LineRange, RuntimeAdvisory, Standing};
 use super::decls::{Decl, DeclKind};
 use super::{java_cmp, java_numbers, Runtime};
 use crate::security_fixes::{
@@ -137,6 +143,47 @@ fn fixed_value(d: &Decl, l: &LineRange) -> Option<String> {
     (!to.is_empty()).then_some(to)
 }
 
+/// A declaration that only builds the code: a build toolchain, a build
+/// target, or a CI setup step. The JDK it names compiles and tests the
+/// code; what the shipped app runs on is declared elsewhere (a runtime
+/// image's `FROM`), so its findings are tiered as build-time.
+pub fn build_only(d: &Decl) -> bool {
+    matches!(
+        d.kind,
+        DeclKind::Toolchain | DeclKind::BuildTarget | DeclKind::Ci
+    )
+}
+
+/// A line's declaration pinned to `build`, written the way the file writes
+/// it: a version file or a CI setup step whose value is a plain version
+/// (`17`, `'17'`) of no named vendor or of OpenJDK's numbering.
+fn pin_value(d: &Decl, build: &str) -> Option<String> {
+    if !matches!(d.kind, DeclKind::VersionFile | DeclKind::Ci) {
+        return None;
+    }
+    let plain = !d.written.is_empty() && d.written.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (plain && matches!(d.vendor.as_str(), "" | "openjdk")).then(|| build.to_string())
+}
+
+/// Why a line's declaration can't take a pinned build, in words.
+fn pin_refused(d: &Decl) -> Option<String> {
+    match d.kind {
+        DeclKind::Toolchain => Some(format!(
+            "No pin offered: a build toolchain names only the feature line (`{}`) and can't pin a patch build; the JDK it provisions is the newest of the line when the build runs (pin the build in `.java-version` or the CI setup step if one has to be held)",
+            d.written
+        )),
+        DeclKind::BuildTarget => Some(format!(
+            "No pin offered: a build target (`{}`) names the bytecode level, not a JDK build; the JDK that builds it is whatever the build machine or CI step provides",
+            d.written
+        )),
+        DeclKind::Image => Some(format!(
+            "To pin instead, move `{}:{}` to a tag that names a fixed build",
+            d.package, d.written
+        )),
+        _ => None,
+    }
+}
+
 fn hardware_lines(adv: &RuntimeAdvisory) -> Vec<String> {
     let mut out = Vec::new();
     let h = &adv.hardware;
@@ -214,13 +261,48 @@ pub fn observations(
             } else {
                 l.fixed.clone()
             };
+            let mut next = None;
+            let pin_build = advisories::pin_build(advs, d.runtime, &l.line);
             let to: Option<String> = match (st, d.kind) {
                 (Standing::Floating, _) => {
-                    path.push(format!(
-                        "Fix: rebuild and redeploy so it runs {fixed_words} or later (this {} takes the newest build when it is built), or pin a fixed build",
-                        if moving_tag(d, l) { "tag is republished for each build of the update and" } else { "line" }
-                    ));
-                    None
+                    let what = if moving_tag(d, l) {
+                        "tag is republished for each build of the update and"
+                    } else {
+                        "line"
+                    };
+                    next = advisories::next_build(adv, advs, &l.line);
+                    match &next {
+                        Some(n) => {
+                            path.push(format!(
+                                "Fixed on next build: the newest {} build published is {n}, past the last affected {}. Rebuild and redeploy so it runs {n} or later (this {what} takes the newest build when it is built); nothing in the code has to change",
+                                l.line, l.last_affected
+                            ));
+                            let pin = pin_build.as_deref().and_then(|p| pin_value(d, p));
+                            path.push(match (&pin, pin_refused(d)) {
+                                (Some(p), _) => format!(
+                                    "Optional: pin `{p}` in `{}` so no build can take an older one (a pull request when asked for)",
+                                    d.file
+                                ),
+                                (None, Some(why)) => why,
+                                (None, None) if pin_build.is_none() => format!(
+                                    "No pin offered: the newest {} build is affected by another advisory; the rebuild still takes this fix",
+                                    l.line
+                                ),
+                                (None, None) => format!(
+                                    "No pin offered: `{}` isn't a plain version CoderHelm can rewrite",
+                                    d.written
+                                ),
+                            });
+                            pin
+                        }
+                        None => {
+                            path.push(format!(
+                                "No fix yet: the newest {} build published is still affected (through {}). Once {fixed_words} is published, a rebuild and redeploy takes it (this {what} takes the newest build when it is built); until then use the JVM flag below",
+                                l.line, l.last_affected
+                            ));
+                            None
+                        }
+                    }
                 }
                 (_, DeclKind::Image) => {
                     let t = fixed_tags
@@ -251,6 +333,13 @@ pub fn observations(
             if !l.vendor_fixed.is_empty() {
                 path.push(format!("Fixed builds: {}", l.vendor_fixed.join(", ")));
             }
+            let build = build_only(d);
+            if build {
+                path.push(format!(
+                    "Build time: a {} sets the JDK that compiles and tests the code, not the one the shipped app runs on, so the app's users can't reach it; tiered like a development dependency. A JDK in a runtime image is a finding of its own",
+                    d.kind.label()
+                ));
+            }
             out.push(Observation {
                 repo: repo.to_string(),
                 manifest: d.file.clone(),
@@ -280,9 +369,10 @@ pub fn observations(
                     fixed: to.into_iter().collect(),
                     ..Default::default()
                 },
-                scope: Scope::Runtime,
+                scope: if build { Scope::Dev } else { Scope::Runtime },
                 relation: Relation::Direct,
                 path,
+                next_build: next,
                 ..Default::default()
             });
         }
@@ -294,9 +384,21 @@ pub fn observations(
 /// architecture the advisory says is not affected is not reachable (the
 /// lowest tier, with the reason); everything else is not known from code.
 fn verdict_of(f: &Finding, decls: &[Decl], advs: &[RuntimeAdvisory]) -> (Verdict, String) {
-    let platform_arch = decls
+    let decl = decls
         .iter()
-        .find(|d| d.file == f.manifest && d.package == f.package && d.written == f.version)
+        .find(|d| d.file == f.manifest && d.package == f.package && d.written == f.version);
+    if let Some(d) = decl.filter(|d| build_only(d)) {
+        return (
+            Verdict::NotLoaded,
+            format!(
+                "Build time only: the {} `{}` in `{}` names the JDK that compiles and tests the code; the shipped app doesn't run on it",
+                d.kind.label(),
+                d.written,
+                d.file
+            ),
+        );
+    }
+    let platform_arch = decl
         .map(|d| d.platform.rsplit('/').next().unwrap_or("").to_string())
         .unwrap_or_default();
     let arch = match platform_arch.as_str() {
@@ -399,6 +501,12 @@ pub fn ticket_body(unit: &FixUnit, members: &[&Finding]) -> String {
                 "- In `{file}`, replace the value `{}` with `{}`. Keep the file's format; change nothing else in it.\n",
                 b.from, b.to
             ));
+            if java_numbers(&b.from).len() < 3 {
+                s.push_str(&format!(
+                    "  - `{}` names only the line, and a rebuild already takes a fixed build; this optional change pins `{}` so no build can take an older one. Keep the quotes the value has.\n",
+                    b.from, b.to
+                ));
+            }
         } else {
             s.push_str(&format!(
                 "- In `{file}`, replace `FROM {}:{}` with `FROM {}:{}`. Keep the line's flags and its `AS` stage name. Every other `FROM {}:{}` in the repository changes the same way.\n",
@@ -461,7 +569,16 @@ mod tests {
         files: &[(&str, &str)],
         tags: &BTreeMap<(String, String), String>,
     ) -> (Vec<(Finding, FindingState)>, Vec<Decl>, Read) {
-        let advs = vec![java4shell()];
+        findings_with(&[java4shell()], repo, files, tags)
+    }
+
+    fn findings_with(
+        advs: &[RuntimeAdvisory],
+        repo: &str,
+        files: &[(&str, &str)],
+        tags: &BTreeMap<(String, String), String>,
+    ) -> (Vec<(Finding, FindingState)>, Vec<Decl>, Read) {
+        let advs = advs.to_vec();
         let (decls, read_files) = scan(files);
         let (obs, read) = observations(repo, &decls, &read_files, &advs, tags);
         let now = chrono::Utc::now();
@@ -564,7 +681,7 @@ mod tests {
         let (x, _) = &f[0];
         assert!(x.fixed_version.is_none());
         assert!(
-            x.path.iter().any(|p| p.contains("rebuild and redeploy")),
+            x.path.iter().any(|p| p.contains("Rebuild and redeploy")),
             "{:?}",
             x.path
         );
@@ -641,12 +758,275 @@ mod tests {
             manifests,
             BTreeSet::from(["build.gradle.kts", "pom.xml", ".github/workflows/ci.yml"])
         );
-        assert!(f
+        assert!(f.iter().all(|(x, _)| x.status == Status::Open
+            && x.next_build.as_deref() == Some("21.0.13.1")
+            && x.scope == Scope::Dev
+            && x.tier == Some(sec::Tier::P3)));
+        // Only the CI step's plain value can be pinned.
+        let pinned: Vec<(&str, Option<&str>)> = f
             .iter()
-            .all(|(x, _)| x.fixed_version.is_none() && x.status == Status::Open));
+            .map(|(x, _)| (x.manifest.as_str(), x.fixed_version.as_deref()))
+            .filter(|(_, v)| v.is_some())
+            .collect();
+        assert_eq!(
+            pinned,
+            vec![(".github/workflows/ci.yml", Some("21.0.13.1"))]
+        );
         assert!(f
             .iter()
             .all(|(x, _)| x.advisory.ids.contains(&"CVE-2026-114938".to_string())));
+    }
+
+    fn the(f: &[(Finding, FindingState)], manifest: &str) -> Finding {
+        f.iter()
+            .find(|(x, _)| x.manifest == manifest)
+            .map(|(x, _)| x.clone())
+            .unwrap_or_else(|| panic!("no finding in {manifest}"))
+    }
+
+    /// An advisory older than [`java4shell`] on the same line, fixed by
+    /// the build that the newer one lists as affected.
+    fn older() -> RuntimeAdvisory {
+        RuntimeAdvisory {
+            id: "CVE-2026-100001".into(),
+            runtime: Runtime::Java,
+            component: "core-libs/java.net".into(),
+            cvss: Some(7.5),
+            published: "2026-07-21".into(),
+            lines: vec![LineRange {
+                line: "17".into(),
+                last_affected: "17.0.20".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// [`java4shell`] the day it was published, before any source named a
+    /// fixed build of its lines.
+    fn unfixed() -> RuntimeAdvisory {
+        let mut a = java4shell();
+        for l in a.lines.iter_mut() {
+            l.fixed.clear();
+            l.vendor_fixed.clear();
+        }
+        a
+    }
+
+    /// (d) A line whose newest build is past every advisory's last affected
+    /// build is fixed on its next build, at the lowest tier, never overdue.
+    #[test]
+    fn a_line_whose_newest_build_is_fixed_reads_fixed_on_next_build() {
+        let (mut f, _, _) =
+            findings_of("acme/shelf", &[(".java-version", "17\n")], &BTreeMap::new());
+        assert_eq!(f.len(), 1);
+        // The likelihood that ranked it P1 doesn't, once a rebuild fixes it.
+        f[0].0.advisory.epss = Some(0.73);
+        let (x, st) = &mut f[0];
+        sec::retier(x, st, &cfg());
+        let x = &f[0].0;
+        assert_eq!(x.next_build.as_deref(), Some("17.0.21.1"));
+        assert_eq!(x.scope, Scope::Runtime, "a version file may run the app");
+        assert_eq!(x.tier, Some(sec::Tier::P3));
+        let due = sec::parse_time(&x.due_at).unwrap();
+        assert!(
+            due > chrono::Utc::now() + chrono::Duration::days(60),
+            "{due}"
+        );
+        assert!(
+            x.path.iter().any(|p| p.starts_with("Fixed on next build")
+                && p.contains("17.0.21.1")
+                && p.contains("past the last affected 17.0.21.0.3")),
+            "{:?}",
+            x.path
+        );
+        assert!(!x.path.iter().any(|p| p.starts_with("No fix yet")));
+        let g = sec::groups(&f);
+        assert_eq!(g[0].next_build.as_deref(), Some("17.0.21.1"));
+        assert_eq!(g[0].no_fix, 0);
+        assert_eq!(g[0].advisories[0].next_build.as_deref(), Some("17.0.21.1"));
+        let card = format!(
+            "{:?}",
+            sec::card(
+                x,
+                sec::Stage::New,
+                "https://app/security/detail/?id=a",
+                chrono::Utc::now()
+            )
+        );
+        assert!(card.contains("Fixed on next build"), "{card}");
+    }
+
+    /// (e) Only a newest build that is still affected is "no fix yet"; an
+    /// older advisory the same newest build is past is fixed on rebuild.
+    #[test]
+    fn a_line_whose_newest_build_is_still_affected_reads_no_fix_yet() {
+        let (f, _, _) = findings_with(
+            &[older(), unfixed()],
+            "acme/shelf",
+            &[(".java-version", "17\n")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.len(), 2);
+        let by = |id: &str| f.iter().find(|(x, _)| x.advisory.primary == id).unwrap();
+        let (new, _) = by("CVE-2026-114938");
+        assert!(new.next_build.is_none());
+        assert!(new.fixed_version.is_none(), "no build to pin");
+        assert!(
+            new.path.iter().any(|p| p.starts_with("No fix yet")),
+            "{:?}",
+            new.path
+        );
+        let (old, _) = by("CVE-2026-100001");
+        assert_eq!(old.next_build.as_deref(), Some("17.0.21.0.3"));
+        assert!(
+            old.fixed_version.is_none(),
+            "the newest build is affected by the other"
+        );
+        assert!(
+            old.path
+                .iter()
+                .any(|p| p.contains("affected by another advisory")),
+            "{:?}",
+            old.path
+        );
+        let g = sec::groups(&f);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].next_build.is_none(), "one advisory has no fix yet");
+        assert_eq!(g[0].no_fix, 1);
+        // Once a fixed build is named, both are fixed on the next build and
+        // the line can be pinned past both.
+        let (h, _, _) = findings_with(
+            &[older(), java4shell()],
+            "acme/shelf",
+            &[(".java-version", "17\n")],
+            &BTreeMap::new(),
+        );
+        assert!(h
+            .iter()
+            .all(|(x, _)| x.next_build.as_deref() == Some("17.0.21.1")
+                && x.fixed_version.as_deref() == Some("17.0.21.1")));
+    }
+
+    /// (f) The optional pin, per file kind: a version file and a CI setup
+    /// step take the build as written; a Gradle toolchain can't pin a patch.
+    #[test]
+    fn a_line_offers_an_optional_pin_in_the_form_the_file_uses() {
+        let (f, _, _) = findings_of(
+            "acme/shelf",
+            &[
+                (".java-version", "17\n"),
+                (".github/workflows/build.yml", "      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: '17'\n"),
+                ("app/build.gradle.kts", "kotlin { jvmToolchain(17) }\n"),
+            ],
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            the(&f, ".java-version").fixed_version.as_deref(),
+            Some("17.0.21.1")
+        );
+        assert_eq!(
+            the(&f, ".github/workflows/build.yml")
+                .fixed_version
+                .as_deref(),
+            Some("17.0.21.1")
+        );
+        let gradle = the(&f, "app/build.gradle.kts");
+        assert!(gradle.fixed_version.is_none());
+        assert!(
+            gradle
+                .path
+                .iter()
+                .any(|p| p.contains("can't pin a patch build")),
+            "{:?}",
+            gradle.path
+        );
+        // Optional: nothing opens by itself; asked for, the pin is a PR.
+        assert!(sec::plan_units(&f, &cfg(), chrono::Utc::now()).is_empty());
+        let ids: Vec<String> = f.iter().map(|(x, _)| x.id.clone()).collect();
+        let (units, skipped) = sec::manual_units(&f, &ids, &cfg(), chrono::Utc::now());
+        assert_eq!(skipped.len(), 1, "the toolchain: {skipped:?}");
+        let bumps: Vec<(&str, &str, &str)> = units
+            .iter()
+            .flat_map(|u| u.bumps.iter())
+            .map(|b| (b.manifest.as_str(), b.from.as_str(), b.to.as_str()))
+            .collect();
+        assert!(
+            bumps.contains(&(".java-version", "17", "17.0.21.1")),
+            "{bumps:?}"
+        );
+        assert!(
+            bumps.contains(&(".github/workflows/build.yml", "17", "17.0.21.1")),
+            "{bumps:?}"
+        );
+        let members: Vec<&Finding> = f.iter().map(|(x, _)| x).collect();
+        let body = ticket_body(&units[0], &members);
+        assert!(
+            body.contains("replace the value `17` with `17.0.21.1`"),
+            "{body}"
+        );
+        assert!(body.contains("optional change pins"), "{body}");
+    }
+
+    /// (g) A JDK that only builds the code is build-time: tiered like a
+    /// development dependency whatever its EPSS; a runtime image's JDK
+    /// stays runtime.
+    #[test]
+    fn a_build_toolchain_jdk_is_build_time_and_a_runtime_image_stays_runtime() {
+        let (mut f, decls, read) = findings_of(
+            "acme/shelf",
+            &[
+                ("app/build.gradle.kts", "kotlin { jvmToolchain(17) }\n"),
+                (".github/workflows/build.yml", "      - uses: actions/setup-java@v4\n        with:\n          java-version: '17'\n"),
+                ("Dockerfile", "FROM eclipse-temurin:17.0.15_6-jre\nCOPY app.jar /app.jar\n"),
+            ],
+            &BTreeMap::new(),
+        );
+        for (x, _) in f.iter_mut() {
+            x.advisory.epss = Some(0.73);
+        }
+        apply_reads(&mut f, "acme/shelf", &read, &decls, &[java4shell()], &cfg());
+        for m in ["app/build.gradle.kts", ".github/workflows/build.yml"] {
+            let x = the(&f, m);
+            assert_eq!(x.scope, Scope::Dev, "{m}");
+            assert_eq!(x.verdict, Verdict::NotLoaded, "{m}");
+            assert_eq!(x.tier, Some(sec::Tier::P3), "{m}");
+            assert!(x.path.iter().any(|p| p.starts_with("Build time")), "{m}");
+            assert!(x
+                .evidence
+                .as_ref()
+                .unwrap()
+                .summary
+                .starts_with("Build time only"));
+        }
+        let image = the(&f, "Dockerfile");
+        assert_eq!(image.scope, Scope::Runtime);
+        assert_eq!(image.verdict, Verdict::Unknown);
+        assert_eq!(
+            image.tier,
+            Some(sec::Tier::P1),
+            "EPSS 0.73 on a runtime JDK"
+        );
+        assert!(image.next_build.is_none(), "an exact build is not a line");
+        // The inventory lists the build JDK as a development dependency.
+        let scopes: Vec<(String, Scope)> = decls
+            .iter()
+            .map(|d| (d.file.clone(), d.to_dep().scope))
+            .collect();
+        assert!(scopes.contains(&("app/build.gradle.kts".into(), Scope::Dev)));
+        assert!(scopes.contains(&("Dockerfile".into(), Scope::Runtime)));
+        // A floating runtime image is runtime too, and fixed on rebuild.
+        let (g, _, _) = findings_of(
+            "acme/shelf",
+            &[("Dockerfile", "FROM eclipse-temurin:17-jre\n")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(g[0].0.scope, Scope::Runtime);
+        assert_eq!(g[0].0.next_build.as_deref(), Some("17.0.21.1"));
+        assert!(
+            g[0].0.fixed_version.is_none(),
+            "a tag pin needs the registry's tags"
+        );
     }
 
     #[test]
