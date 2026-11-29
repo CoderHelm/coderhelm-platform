@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn a_placeholder_key_becomes_the_runs_real_key() {
         let c = GitConventions::default();
-        let t = jira("ABC-8121");
+        let t = jira("ABC-47");
         for written in [
             "ABC-0: use the shared button",
             "ABC-0000: use the shared button",
@@ -1007,18 +1007,18 @@ mod tests {
         ] {
             assert_eq!(
                 c.commit_message(&t, written),
-                "ABC-8121: use the shared button",
+                "ABC-47: use the shared button",
                 "{written}"
             );
         }
         // The real key stays as written, in either case.
         assert_eq!(
-            c.commit_message(&t, "ABC-8121: use the shared button"),
-            "ABC-8121: use the shared button"
+            c.commit_message(&t, "ABC-47: use the shared button"),
+            "ABC-47: use the shared button"
         );
         assert_eq!(
-            c.commit_message(&t, "abc-8121: use the shared button"),
-            "abc-8121: use the shared button"
+            c.commit_message(&t, "abc-47: use the shared button"),
+            "abc-47: use the shared button"
         );
         // `ABC-123` is this run's own ticket here, not an example.
         assert_eq!(
@@ -1033,12 +1033,12 @@ mod tests {
         // Prose with a dash is not a key.
         assert_eq!(
             c.commit_message(&t, "utf-8 decode the export"),
-            "ABC-8121: utf-8 decode the export"
+            "ABC-47: utf-8 decode the export"
         );
         // The body is kept.
         assert_eq!(
             c.commit_message(&t, "ABC-0: fix\n\nWhy: the old one broke."),
-            "ABC-8121: fix\n\nWhy: the old one broke."
+            "ABC-47: fix\n\nWhy: the old one broke."
         );
     }
 
@@ -1065,15 +1065,15 @@ mod tests {
             commit: Some("{ticket}: {summary}".into()),
             ..Default::default()
         };
-        let t = jira("ABC-8121");
+        let t = jira("ABC-47");
         for written in [
             "ABC-0000: Use the shared button.",
-            "ABC-8121: Use the shared button.",
+            "ABC-47: Use the shared button.",
             "Use the shared button.",
         ] {
             assert_eq!(
                 c.commit_message(&t, written),
-                "ABC-8121: use the shared button",
+                "ABC-47: use the shared button",
                 "{written}"
             );
         }
@@ -1082,17 +1082,14 @@ mod tests {
             commit: Some("{summary}".into()),
             ..Default::default()
         };
-        assert_eq!(
-            plain.commit_message(&t, "ABC-0: fix it"),
-            "ABC-8121: fix it"
-        );
+        assert_eq!(plain.commit_message(&t, "ABC-0: fix it"), "ABC-47: fix it");
     }
 
     #[test]
     fn the_agent_is_told_the_real_key() {
-        let t = jira("ABC-8121");
+        let t = jira("ABC-47");
         let hint = GitConventions::default().commit_hint(&t);
-        assert!(hint.starts_with("Commit subject: `ABC-8121: …`"), "{hint}");
+        assert!(hint.starts_with("Commit subject: `ABC-47: …`"), "{hint}");
         assert!(hint.contains("`ABC-0`"), "{hint}");
         let team = GitConventions {
             commit: Some("[{ticket}] {summary}".into()),
@@ -1100,7 +1097,7 @@ mod tests {
         };
         assert!(team
             .commit_hint(&t)
-            .starts_with("Commit subject: `[ABC-8121] …`"));
+            .starts_with("Commit subject: `[ABC-47] …`"));
     }
 
     #[test]

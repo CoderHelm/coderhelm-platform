@@ -71,11 +71,11 @@ into the same loop as the run's other open gaps:
   "head": "c0ffee1…",
   "rows": [
     {
-      "criterion": "Only one wing filter chip shows on /slots",
+      "criterion": "The cart total includes the gift card discount",
       "source": "ticket",
-      "page": "/slots",
-      "code": [{ "path": "src/utils/filters.ts", "symbols": ["dedupeWingsBySlug"] }],
-      "tests": ["e2e/slots.spec.ts › shows one chip"],
+      "page": "/cart",
+      "code": [{ "path": "src/lib/cart-total.ts", "symbols": ["applyGiftCard"] }],
+      "tests": ["tests/cart.spec.ts › applies a gift card"],
       "proof": { "state": "proven", "by": "end to end on staging and the preview", "detail": "…" }
     }
   ]

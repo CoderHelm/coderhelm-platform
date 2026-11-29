@@ -4,7 +4,7 @@ Subject: Acme CoderHelm: a scheduled skill run ended
 The scheduled run of the visit-count skill ended.
 
 How it went:
-> Finished: /classes grew from 120 to 400.
+> Finished: /bestsellers grew from 150 to 600.
 > Report: reports/2026-11-30.html
 
 Its report and every file it made are on the run's page.

@@ -15,10 +15,10 @@ def ts(s):
     return calendar.timegm(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
 
 
-# The real incident's shape, per minute (UTC): the API's usual trickle of
-# error lines, then a domain swap at 05:19 that failed it for seven minutes
-# (timeouts and 503s, then DNS failures on the deleted domain's hostname,
-# then 404s for an index the new domain didn't have yet).
+# An outage's shape, per minute (UTC), made up: the API's usual trickle of
+# error lines, then a few minutes from 04:00 when a dependency it calls was
+# replaced and every call failed (timeouts first, then lookups of the old
+# host).
 API = "/ecs/prod-ledger-api"
 WEB = "/ecs/prod-storefront"
 WORKER = "/ecs/prod-ledger-api-worker"
@@ -28,8 +28,8 @@ def lines_at(minute):
     """Error lines written in the minute starting at `minute` (epoch)."""
     t = time.strftime("%H:%M", time.gmtime(minute))
     usual = {API: 4, WEB: 3, WORKER: 1}
-    if "05:19" <= t <= "05:26":
-        return {API: 370, WEB: 60, WORKER: 1}
+    if "04:00" <= t <= "04:07":
+        return {API: 400, WEB: 50, WORKER: 1}
     return usual
 
 
@@ -68,13 +68,13 @@ class Pure(unittest.TestCase):
         self.assertEqual(b[API], 16.0)
 
     def test_analyses_are_rationed(self):
-        now = ts("2026-11-12 05:25:00")
+        now = ts("2030-01-01 04:05:00")
         self.assertTrue(h.watch_due({}, now))
         self.assertFalse(h.watch_due({"last_analysis": now - 600}, now))
-        full = {"day": "2026-11-12", "analyses": h.WATCH_MAX_ANALYSES_PER_DAY}
+        full = {"day": "2030-01-01", "analyses": h.WATCH_MAX_ANALYSES_PER_DAY}
         self.assertFalse(h.watch_due(full, now))
         # A new day starts the count again.
-        self.assertTrue(h.watch_due({"day": "2026-11-11", "analyses": 99}, now))
+        self.assertTrue(h.watch_due({"day": "2029-12-31", "analyses": 99}, now))
 
 
 class Replay(unittest.TestCase):
@@ -108,11 +108,11 @@ class Replay(unittest.TestCase):
     def test_the_incident_is_analyzed_within_minutes_and_the_worker_acts_at_once(self):
         # Watch ticks every 5 minutes, from well before the incident (so the
         # usual counts are learned) to an hour after it.
-        events = self.run_watch(ts("2026-11-12 03:00:00"), ts("2026-11-12 06:30:00"))
+        events = self.run_watch(ts("2030-01-01 01:40:00"), ts("2030-01-01 05:10:00"))
         analyses = [e for e in events if e[0] == "analyze"]
         self.assertEqual(len(analyses), 1, events)
         _, at, groups, lookback, resolve = analyses[0]
-        began = ts("2026-11-12 05:19:00")
+        began = ts("2030-01-01 04:00:00")
         delay = at - began
         # Seen at the first watch whose window covers the spike.
         self.assertLessEqual(delay, 7 * 60, f"{delay / 60:.0f} minutes")
@@ -124,15 +124,15 @@ class Replay(unittest.TestCase):
         self.assertTrue(all(e[1] >= began for e in analyses))
 
     def test_the_old_schedule_took_five_hours(self):
-        # Before: a 6-hourly analysis (it ran at 03:26 and 09:26 that day)
-        # and an hourly automatic-fix sweep (at :19).
-        began = ts("2026-11-12 05:19:00")
-        analysis = next(t for t in range(ts("2026-11-12 03:26:48"), began + 86400, 6 * 3600) if t > began)
-        sweep = next(t for t in range(ts("2026-11-12 00:19:20"), began + 86400, 3600) if t > analysis)
-        self.assertEqual(time.strftime("%H:%M", time.gmtime(sweep)), "10:19")
+        # Before: a 6-hourly analysis (at 02:30 and 08:30 here) and an
+        # hourly automatic-fix sweep (at :15).
+        began = ts("2030-01-01 04:00:00")
+        analysis = next(t for t in range(ts("2030-01-01 02:30:00"), began + 86400, 6 * 3600) if t > began)
+        sweep = next(t for t in range(ts("2030-01-01 00:15:00"), began + 86400, 3600) if t > analysis)
+        self.assertEqual(time.strftime("%H:%M", time.gmtime(sweep)), "09:15")
         self.assertGreaterEqual(sweep - began, 5 * 3600)
         # After: the watch's run plus the worker's immediate sweep.
-        events = self.run_watch(ts("2026-11-12 03:00:00"), ts("2026-11-12 06:30:00"))
+        events = self.run_watch(ts("2030-01-01 01:40:00"), ts("2030-01-01 05:10:00"))
         seen = next(e[1] for e in events if e[0] == "worker")
         self.assertLess(seen - began, (sweep - began) / 40)
 

@@ -88,16 +88,16 @@ test('calls: URL maps, wrappers of wrappers, a wrapper passed as a value, Nest p
 
 test('Terraform: module outputs, CloudFront origins, triggers, placeholder code joined through the deploy workflow', () => {
   const root = tree({
-    'infra/envs/prod/main.tf': 'module "resizer" {\n  source = "../../modules/resizer"\n  env    = "prod"\n}\nmodule "cdn" {\n  source = "../../modules/cdn"\n  origin = module.resizer.url_domain\n  alias  = "img.example-harbor.dev"\n}\n',
-    'infra/modules/resizer/main.tf': 'variable "env" {}\nresource "aws_lambda_function" "resize" {\n  function_name = "${var.env}-resizer"\n  filename      = "placeholder.zip"\n  handler       = "index.handler"\n  lifecycle {\n    ignore_changes = [filename, source_code_hash]\n  }\n}\nresource "aws_lambda_function_url" "resize" {\n  function_name      = aws_lambda_function.resize.function_name\n  authorization_type = "NONE"\n}\nresource "aws_cloudwatch_event_rule" "nightly" {\n  schedule_expression = "rate(1 day)"\n}\nresource "aws_cloudwatch_event_target" "nightly" {\n  rule = aws_cloudwatch_event_rule.nightly.name\n  arn  = aws_lambda_function.resize.arn\n}\n',
-    'infra/modules/resizer/outputs.tf': 'output "url_domain" {\n  value = aws_lambda_function_url.resize.function_url\n}\n',
+    'infra/envs/prod/main.tf': 'module "thumbs" {\n  source = "../../modules/thumbs"\n  env    = "prod"\n}\nmodule "cdn" {\n  source = "../../modules/cdn"\n  origin = module.thumbs.url_domain\n  alias  = "img.example-harbor.dev"\n}\n',
+    'infra/modules/thumbs/main.tf': 'variable "env" {}\nresource "aws_lambda_function" "thumb" {\n  function_name = "${var.env}-thumbs"\n  filename      = "placeholder.zip"\n  handler       = "index.handler"\n  lifecycle {\n    ignore_changes = [filename, source_code_hash]\n  }\n}\nresource "aws_lambda_function_url" "thumb" {\n  function_name      = aws_lambda_function.thumb.function_name\n  authorization_type = "NONE"\n}\nresource "aws_cloudwatch_event_rule" "nightly" {\n  schedule_expression = "rate(1 day)"\n}\nresource "aws_cloudwatch_event_target" "nightly" {\n  rule = aws_cloudwatch_event_rule.nightly.name\n  arn  = aws_lambda_function.thumb.arn\n}\n',
+    'infra/modules/thumbs/outputs.tf': 'output "url_domain" {\n  value = aws_lambda_function_url.thumb.function_url\n}\n',
     'infra/modules/cdn/main.tf': 'variable "origin" {}\nvariable "alias" {}\nresource "aws_cloudfront_distribution" "this" {\n  aliases = [var.alias]\n  origin {\n    domain_name = var.origin\n    origin_id   = "o"\n  }\n}\n',
-    'app/lambdas/resizer/index.mjs': 'export const handler = async () => ({ statusCode: 200 });\n',
+    'app/lambdas/thumbs/index.mjs': 'export const handler = async () => ({ statusCode: 200 });\n',
     'app/src/image.ts': "export const src = (p: string) => `https://img.example-harbor.dev/${p}`;\n",
-    'app/.github/workflows/resizer.yml': 'on:\n  push:\n    paths: ["lambdas/resizer/**"]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cd lambdas/resizer\n          zip -r f.zip .\n          aws lambda update-function-code --function-name prod-resizer --zip-file fileb://f.zip\n',
+    'app/.github/workflows/thumbs.yml': 'on:\n  push:\n    paths: ["lambdas/thumbs/**"]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cd lambdas/thumbs\n          zip -r f.zip .\n          aws lambda update-function-code --function-name prod-thumbs --zip-file fileb://f.zip\n',
   });
   const o = infra.analyse(root);
-  const unit = 'infra/modules/resizer:aws_lambda_function.resize';
+  const unit = 'infra/modules/thumbs:aws_lambda_function.thumb';
   assert.equal(o.units[unit].placeholder, true);
   const via = (v) => o.edges.filter((e) => e.via === v);
   assert.deepEqual(via('function_url').map((e) => e.b), [unit]);
@@ -106,7 +106,7 @@ test('Terraform: module outputs, CloudFront origins, triggers, placeholder code 
   assert.deepEqual([origin.a, origin.b, origin.how], ['domain:img.example-harbor.dev', unit, 'exact']);
   const deploy = via('deploy_workflow')[0];
   // the name is exact, the folder comes from a `cd` in a step with no working-directory: inferred
-  assert.deepEqual([deploy.a, deploy.b, deploy.how], ['f:app/lambdas/resizer/index.mjs', unit, 'inferred']);
+  assert.deepEqual([deploy.a, deploy.b, deploy.how], ['f:app/lambdas/thumbs/index.mjs', unit, 'inferred']);
   assert.ok(!via('iac_source').length, 'a placeholder package names no source');
   const call = via('domain_literal')[0];
   assert.deepEqual([call.a, call.unit], ['f:app/src/image.ts', unit]);
@@ -158,11 +158,11 @@ test('screens: React Navigation gates, Expo Router at its real root, Sanity, dis
     'ex/app/components/Card.tsx': "import { View } from 'react-native';\nexport default function Card() { return <View />; }\n",
     'studio/sanity.config.ts': "import { defineConfig } from 'sanity';\nimport { structureTool } from 'sanity/structure';\nexport default defineConfig({ basePath: '/studio', plugins: [structureTool()] });\n",
     'studio/schemas/post.ts': "export default { name: 'post', title: 'Post', type: 'document', fields: [] };\n",
-    'site/app/[...slug]/page.tsx': "const pages = { post: Post, venue: Venue, club: Club };\nexport default function P({ doc }) { const C = pages[doc._type]; return <C />; }\n",
+    'site/app/[...slug]/page.tsx': "const pages = { post: Post, shelf: Shelf, club: Club };\nexport default function P({ doc }) { const C = pages[doc._type]; return <C />; }\n",
     'fl/pubspec.yaml': 'name: fl\n',
     'fl/lib/router.dart': "final router = GoRouter(routes: [\n  GoRoute(path: '/', builder: (c, s) => const HomePage()),\n  GoRoute(path: '/settings', builder: (c, s) => const SettingsPage()),\n]);\n",
-    'droid/app/src/main/AndroidManifest.xml': '<manifest package="com.example.wing"><application><activity android:name=".MainActivity"><intent-filter><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>\n',
-    'droid/app/src/main/res/navigation/nav.xml': '<navigation xmlns:android="x" xmlns:app="y" android:id="@+id/nav" app:startDestination="@id/list"><fragment android:id="@+id/list" android:name="com.example.wing.ListFragment"><action android:id="@+id/open" app:destination="@id/detail"/></fragment><fragment android:id="@+id/detail" android:name="com.example.wing.DetailFragment"/></navigation>\n',
+    'droid/app/src/main/AndroidManifest.xml': '<manifest package="com.example.shop"><application><activity android:name=".MainActivity"><intent-filter><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>\n',
+    'droid/app/src/main/res/navigation/nav.xml': '<navigation xmlns:android="x" xmlns:app="y" android:id="@+id/nav" app:startDestination="@id/list"><fragment android:id="@+id/list" android:name="com.example.shop.ListFragment"><action android:id="@+id/open" app:destination="@id/detail"/></fragment><fragment android:id="@+id/detail" android:name="com.example.shop.DetailFragment"/></navigation>\n',
     'ios/App/Main.storyboard': '<document><scenes><scene><objects><viewController id="a1" customClass="InboxViewController" storyboardIdentifier="Inbox"/></objects></scene></scenes></document>\n',
     'ios/App/InboxViewController.swift': 'import UIKit\nclass InboxViewController: UIViewController {}\nclass DetailViewController: UIViewController {}\n',
   });
@@ -174,7 +174,7 @@ test('screens: React Navigation gates, Expo Router at its real root, Sanity, dis
   assert.deepEqual(ex.screens.map((s) => [s.route, s.gate]).sort(), [['/', 'signed-in'], ['/sign-in', null]]);
   const st = SANITY.detect(path.join(root, 'studio')).studios[0];
   assert.deepEqual([st.tools.map((t) => t.name), st.pageKinds.map((k) => k.name)], [['structure'], ['post']]);
-  assert.deepEqual(DISPATCH.detect(path.join(root, 'site')).dispatchers[0].screens.map((k) => k.type), ['post', 'venue', 'club']);
+  assert.deepEqual(DISPATCH.detect(path.join(root, 'site')).dispatchers[0].screens.map((k) => k.type), ['post', 'shelf', 'club']);
   assert.deepEqual(FLUTTER.detect(path.join(root, 'fl')).screens.map((s) => s.route), ['/', '/settings']);
   const droid = ANDROID.detect(path.join(root, 'droid'));
   assert.deepEqual(droid.screens.map((s) => s.name).sort(), ['MainActivity', 'detail', 'list']);
@@ -186,7 +186,7 @@ test('screens: React Navigation gates, Expo Router at its real root, Sanity, dis
   assert.deepEqual(fw('react-navigation'), ['/(Stack)/Home', '/(Stack)/Login']);
   assert.deepEqual(fw('expo-router'), ['/', '/sign-in']);
   assert.deepEqual(fw('sanity-tool'), ['/studio/structure']);
-  assert.deepEqual(fw('dispatch'), ['/(club)/*', '/(post)/*', '/(venue)/*']);
+  assert.deepEqual(fw('dispatch'), ['/(club)/*', '/(post)/*', '/(shelf)/*']);
   assert.deepEqual(found.expoRoots.get('ex'), ['ex/app/routes']);
   assert.ok(found.rnRepos.has('rn'));
   assert.ok(found.hints.every((h) => !h.url.includes('#')), 'pseudo URLs survive Floorplan\'s normalizeUrl');
@@ -253,12 +253,12 @@ test('dispatch: a switch on the type (with fall-through cases) and an if chain, 
   const root = tree({
     'pages/[...slug].tsx': "import { Router } from '../components/Router';\nexport default function P(props) { return <Router {...props} />; }\n",
     'components/Router.tsx': [
-      "import { Wing } from './Wing';",
+      "import { Shelf } from './Shelf';",
       "import { Crew, CrewList } from './Crew';",
       "export function Router({ entry }) {",
       "  switch (entry.kind) {",
-      "    case 'wing':",
-      "      return <Wing entry={entry} />;",
+      "    case 'shelf':",
+      "      return <Shelf entry={entry} />;",
       "    case 'crew':",
       "    case 'writer':",
       "      return <Crew entry={entry} />;",
@@ -271,24 +271,24 @@ test('dispatch: a switch on the type (with fall-through cases) and an if chain, 
       "}",
       "const KINDS = { CREW_LIST: 'crew-list' };",
     ].join('\n'),
-    'components/Wing.tsx': 'export function Wing() { return null; }\n',
+    'components/Shelf.tsx': 'export function Shelf() { return null; }\n',
     'components/Crew.tsx': 'export function Crew() { return null; }\nexport function CrewList() { return null; }\n',
-    'routes/$.tsx': "import { Lamp } from '../ui/Lamp';\nimport { Carrel } from '../ui/Carrel';\nexport default function Splat({ data }) {\n  if (data.template === 'lamp') return <Lamp />;\n  if (data.template === 'carrel') {\n    return <Carrel />;\n  }\n  return null;\n}\n",
+    'routes/$.tsx': "import { Lamp } from '../ui/Lamp';\nimport { Poster } from '../ui/Poster';\nexport default function Splat({ data }) {\n  if (data.template === 'lamp') return <Lamp />;\n  if (data.template === 'poster') {\n    return <Poster />;\n  }\n  return null;\n}\n",
     'ui/Lamp.tsx': 'export function Lamp() { return null; }\n',
-    'ui/Carrel.tsx': 'export function Carrel() { return null; }\n',
+    'ui/Poster.tsx': 'export function Poster() { return null; }\n',
     'src/routes/charts/[...rest]/+page.svelte': "<script>\n  import Chart from '$lib/Chart.svelte';\n  import Legend from '$lib/Legend.svelte';\n  export let data;\n  const parts = { chart: Chart, legend: Legend, key: Legend };\n</script>\n<svelte:component this={parts[data.type]} />\n",
   });
   const r = DISPATCH.detect(root);
   const sw = byType(only(r, 'pages/[...slug].tsx'));
-  assert.deepEqual(Object.keys(sw).sort(), ['crew', 'crew-list', 'wing', 'writer']);
-  assert.deepEqual([sw.wing.file, sw.wing.renderer, sw.wing.table.how], ['components/Wing.tsx', 'Wing', 'switch']);
+  assert.deepEqual(Object.keys(sw).sort(), ['crew', 'crew-list', 'shelf', 'writer']);
+  assert.deepEqual([sw.shelf.file, sw.shelf.renderer, sw.shelf.table.how], ['components/Shelf.tsx', 'Shelf', 'switch']);
   // two types one renderer draws are named by their types
   assert.deepEqual([sw.crew.name, sw.writer.name, sw.crew.renderer], ['Crew page', 'Writer page', 'Crew']);
   assert.equal(sw['crew-list'].name, 'Crew list');
   // Remix / React Router flat routes: the splat
   const ifs = only(r, 'routes/$.tsx');
   assert.equal(ifs.route, '/*');
-  assert.deepEqual(ifs.screens.map((s) => [s.type, s.file, s.table.how]), [['lamp', 'ui/Lamp.tsx', 'if'], ['carrel', 'ui/Carrel.tsx', 'if']]);
+  assert.deepEqual(ifs.screens.map((s) => [s.type, s.file, s.table.how]), [['lamp', 'ui/Lamp.tsx', 'if'], ['poster', 'ui/Poster.tsx', 'if']]);
   // SvelteKit: the route's own base stays in front of the type
   const sk = only(r, 'src/routes/charts/[...rest]/+page.svelte');
   assert.equal(sk.route, '/charts/*');
@@ -297,14 +297,14 @@ test('dispatch: a switch on the type (with fall-through cases) and an if chain, 
 
 test('dispatch: the URL each type gets, read from the resolver, a path table, a slug builder and a prefix table', () => {
   const root = tree({
-    'app/[[...slug]]/page.tsx': "import { find } from '../../lib/find';\nimport { Booth, Club, Event, Join, Pay, Story } from '../../lib/views';\nconst views = { booth: Booth, club: Club, event: Event, join: Join, pay: Pay, story: Story };\nexport default async function P({ params }) { const m = await find(params.slug); const V = views[m.type]; return <V />; }\n",
-    'lib/views.tsx': ['Booth', 'Club', 'Event', 'Join', 'Pay', 'Story'].map((n) => `export function ${n}() { return null; }`).join('\n') + '\n',
+    'app/[[...slug]]/page.tsx': "import { find } from '../../lib/find';\nimport { Shelf, Club, Event, Join, Pay, Story } from '../../lib/views';\nconst views = { shelf: Shelf, club: Club, event: Event, join: Join, pay: Pay, story: Story };\nexport default async function P({ params }) { const m = await find(params.slug); const V = views[m.type]; return <V />; }\n",
+    'lib/views.tsx': ['Shelf', 'Club', 'Event', 'Join', 'Pay', 'Story'].map((n) => `export function ${n}() { return null; }`).join('\n') + '\n',
     'lib/find.ts': [
       "import { pathFor } from './paths';",
       "import { PREFIXES } from './prefixes';",
       "const CLUBS = ['north', 'south'];",
       "export async function find(parts) {",
-      "  if (parts.length === 2 && parts[0] === 'members' && parts[1] === 'join') {",
+      "  if (parts.length === 2 && parts[0] === 'accounts' && parts[1] === 'new') {",
       "    return { type: 'join' };",
       "  }",
       "  if (parts.length === 3 && CLUBS.includes(parts[0]) && parts[1] === 'pay') {",
@@ -313,13 +313,13 @@ test('dispatch: the URL each type gets, read from the resolver, a path table, a 
       "  return lookup(parts);",
       "}",
     ].join('\n'),
-    'lib/paths.ts': "export function pathFor(doc) {\n  switch (doc.type) {\n    case 'booth':\n      return `/booths/${doc.number}`;\n    case 'event':\n      return `/events/${doc.slug}`;\n  }\n}\n",
+    'lib/paths.ts': "export function pathFor(doc) {\n  switch (doc.type) {\n    case 'shelf':\n      return `/shelves/${doc.number}`;\n    case 'event':\n      return `/events/${doc.slug}`;\n  }\n}\n",
     'lib/prefixes.ts': "export const PREFIXES = {\n  story: '/stories',\n  club: '/clubs',\n};\n",
   });
   const t = byType(only(DISPATCH.detect(root), 'app/[[...slug]]/page.tsx'));
-  assert.deepEqual([t.join.url, t.join.urlFrom.how, t.join.urlFrom.file, t.join.urlFrom.line], ['/members/join', 'resolver', 'lib/find.ts', 5]);
+  assert.deepEqual([t.join.url, t.join.urlFrom.how, t.join.urlFrom.file, t.join.urlFrom.line], ['/accounts/new', 'resolver', 'lib/find.ts', 5]);
   assert.equal(t.pay.url, '/:club/pay/:segment3');
-  assert.deepEqual([t.booth.url, t.booth.urlFrom.how], ['/booths/:number', 'path builder']);
+  assert.deepEqual([t.shelf.url, t.shelf.urlFrom.how], ['/shelves/:number', 'path builder']);
   assert.equal(t.event.url, '/events/:slug');
   assert.deepEqual([t.story.url, t.story.urlFrom.how], ['/stories/*', 'prefix']);
   assert.equal(t.club.url, '/clubs/*');
@@ -336,8 +336,8 @@ test('dispatch: the pieces on their own (route files, plain names, URL rules)', 
   assert.equal(DISPATCH.routeOf('web/app/[...slug]/layout.tsx'), null);
   assert.equal(DISPATCH.routeOf('web/app/api/[...route]/route.ts'), null);
   assert.equal(DISPATCH.plainName('LockerCheckoutRenderer'), 'Locker checkout');
-  assert.equal(DISPATCH.plainName('WingRenderer'), 'Wing page');
-  assert.equal(DISPATCH.plainName('WingsIndexRenderer'), 'Wings list');
+  assert.equal(DISPATCH.plainName('ShelfRenderer'), 'Shelf page');
+  assert.equal(DISPATCH.plainName('ShelvesIndexRenderer'), 'Shelves list');
   assert.equal(DISPATCH.plainName('PageRenderer'), 'Content page');
   assert.equal(DISPATCH.plainName('reading-course-index', { fromType: true }), 'Reading course list');
   assert.equal(DISPATCH.segPattern(["slug.startsWith('/news/')"]), '/news/*');

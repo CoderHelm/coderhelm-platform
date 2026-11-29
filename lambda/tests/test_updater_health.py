@@ -315,15 +315,13 @@ class Watch(unittest.TestCase):
     # ── The incident ──────────────────────────────────────────────────────
 
     def test_incident_a_release_whose_worker_segfaults_on_every_event(self):
-        """A release installed whose worker crashed at the start of every event
-        (a stack overflow, Runtime.ExitError signal: segmentation fault, about
-        360 ms in). The gateway still answered GET /api/me, so the update
-        finished as succeeded; every job failed for about 50 minutes until a
-        person ran rollback, then apply_update with its confirm token, after the
-        prepared rollback sat in review for 10 minutes. The model check before
-        the next update was the first thing to notice. Now the poll that
-        finishes the update probes the worker, rolls back with no review and
-        tells the admins, all in the same invocation."""
+        """A release installed whose worker crashes at the start of every event
+        (Runtime.ExitError signal: segmentation fault, shortly after start).
+        The gateway still answers GET /api/me, so without a worker probe the
+        update finishes as succeeded and every job fails until a person rolls
+        back by hand. The poll that finishes the update probes the worker,
+        rolls back with no review and tells the admins, all in the same
+        invocation."""
         self.store = u.Store(base.FakeDynamo(), "t")
         for v in ("v2.4.0", "v2.4.1"):
             self.store.put(f"MANIFEST#{v}", {"verified": True, "manifest": None, "template_sha256": base.SHA})

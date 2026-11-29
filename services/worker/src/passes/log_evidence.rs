@@ -779,7 +779,7 @@ pub fn facts_markdown(ev: &LogEvidence) -> String {
 pub const LOG_RUN_RULES: &str = r#"## Rules for a fix that starts from a log finding
 - Settle facts with the access this run has. The facts above came from the team's AWS account. Never write "unconfirmed", "could not confirm" or "inferred" about anything they answer. Call something open only when no source above can answer it, and name the source that was tried (for example `ecs:DescribeTasks`).
 - Check how the container actually starts. ECS `command` overrides the image's Docker CMD and `entryPoint` its ENTRYPOINT. Read the task definition's command above and the repository's start scripts (package.json scripts, Dockerfile, entrypoint scripts). Show that the code you change is on the path production runs, and that paths built from the working directory resolve under that start command.
-- Size limits come from measured data. Put the arithmetic in the PR description, for example "disk 20 GiB, fills in about 59 h, so about 350 MB/h; a budget that keeps N hours is X".
+- Size limits come from measured data. Put the arithmetic in the PR description, for example "disk 20 GiB, fills in about 64 h, so about 320 MB/h; a budget that keeps N hours is X".
 - Fix the symptom and name the cause. Put the probable cause of the growth under "Not in this PR" as a follow-up.
 - When a task is failing right now, say so with its id and since when, and say what relieves it (for example stopping that task). Leave that action to a person; never take it.
 - When the facts contradict a ticket detail, correct it in one line with the numbers, then move on.
@@ -1413,7 +1413,7 @@ mod tests {
                 TaskFact {
                     id: "aaa111".into(),
                     last_status: "RUNNING".into(),
-                    started_ms: Some(t("2026-10-22 12:00:00.000")),
+                    started_ms: Some(t("2026-10-22 07:00:00.000")),
                     task_definition: "td-site".into(),
                 },
                 TaskFact {
@@ -1442,9 +1442,9 @@ mod tests {
         assert_eq!(ev.disk_gib, Some(20));
         assert!(ev.disk_basis.contains("default"));
         let a = ev.tasks.iter().find(|t| t.task_id == "aaa111").unwrap();
-        // Started 10-22 12:00, first error 10-24 23:00: 59 h, 20480 MB / 59 h.
-        assert_eq!(a.hours_to_first_error, Some(59.0));
-        assert_eq!(a.fill_mb_per_hour, Some(347.0));
+        // Started 10-22 07:00, first error 10-24 23:00: 64 h, 20480 MB / 64 h.
+        assert_eq!(a.hours_to_first_error, Some(64.0));
+        assert_eq!(a.fill_mb_per_hour, Some(320.0));
         assert!(a.failing_now);
         // A task that stopped erroring two and a half hours ago isn't failing now.
         let b = ev.tasks.iter().find(|t| t.task_id == "bbb222").unwrap();

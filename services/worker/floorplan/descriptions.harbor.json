@@ -3,7 +3,7 @@
     "files": {
       "harbor-api/src/billing.js": {
         "name": "Card charges",
-        "description": "Charges a patron's card through Stripe for a slot booking."
+        "description": "Charges a guest's card through Stripe for a slot booking."
       },
       "harbor-api/src/bookings.js": {
         "name": "Slot bookings",
@@ -33,7 +33,7 @@
     "routes": {
       "POST /slots/:id/bookings": {
         "name": "Book a slot",
-        "description": "Books the slot and charges the patron's card."
+        "description": "Books the slot and charges the guest's card."
       },
       "POST /webhooks/stripe": {
         "name": "Stripe payment events",
@@ -60,7 +60,7 @@
         "description": "Lists the app's screens: sign in when signed out, the slots when signed in."
       },
       "harbor-mobile/app/lib/session.ts": {
-        "name": "Signed-in patron",
+        "name": "Signed-in guest",
         "description": "Says who is signed in, if anyone."
       },
       "harbor-mobile/app/lib/api.ts": {
@@ -69,7 +69,7 @@
       },
       "harbor-mobile/app/screens/SignIn.tsx": {
         "name": "Sign in",
-        "description": "Signs the patron in and opens the slots."
+        "description": "Signs the guest in and opens the slots."
       },
       "harbor-mobile/app/screens/Slots.tsx": {
         "name": "Slots",

@@ -34,7 +34,7 @@
           {
             "isSubtle": true,
             "spacing": "Small",
-            "text": "For alert: ALARM: Airflow Task Failures",
+            "text": "For alert: ALARM: Invoice Export Failures",
             "type": "TextBlock",
             "wrap": true
           },

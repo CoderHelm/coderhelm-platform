@@ -3040,7 +3040,7 @@ mod tests {
     #[test]
     fn first_rule_naming_the_alarm_or_its_text_wins() {
         let rules = vec![
-            rule("waf", &[], &["crawler TLS fingerprint"], "o/infra"),
+            rule("waf", &[], &["bot TLS fingerprint"], "o/infra"),
             rule("redis", &["prod-api-redis-memory"], &[], "o/infra"),
             rule("web", &["prod-web-graphql-502"], &[], "o/web"),
         ];
@@ -3050,7 +3050,7 @@ mod tests {
         assert_eq!(pick(&alarm("prod-api-db-cpu")), None);
         let mut fp = alarm("x");
         fp.kind = "chatbot_custom";
-        fp.title = "New crawler TLS fingerprint".into();
+        fp.title = "New bot TLS fingerprint".into();
         assert_eq!(pick(&fp), Some("waf"));
         // Alarm names match exactly, not by prefix.
         assert_eq!(pick(&alarm("prod-api-redis-memory-2")), None);
@@ -3065,16 +3065,16 @@ mod tests {
     #[test]
     fn an_alarm_no_rule_names_says_so_and_links_to_the_route_settings() {
         let rules = vec![rule(
-            "crawler",
+            "bots",
             &[],
-            &["crawler TLS fingerprint"],
+            &["bot TLS fingerprint"],
             "example-org/infra",
         )];
-        let a = alarm("example-crawler-signature-drift");
+        let a = alarm("example-bot-signature-drift");
         // Still posted only: no run for an alarm no rule takes.
         assert_eq!(pick_rule(&rules, &a), None);
         let line = no_rule_line(
-            Some("example-crawler-signature-drift"),
+            Some("example-bot-signature-drift"),
             "https://app.example.com",
         );
         assert_eq!(
@@ -3258,7 +3258,7 @@ mod tests {
             "source": "custom",
             "content": {
                 "textType": "client-markdown",
-                "title": "New crawler fingerprint t13d1516h2_x",
+                "title": "New bot fingerprint t13d1516h2_x",
                 "description": "4,100 requests from 12 IPs in the last hour",
                 "nextSteps": ["Add it to the block list"]
             },
@@ -3267,7 +3267,7 @@ mod tests {
         .to_string();
         let a = normalize(None, &msg);
         assert_eq!(a.kind, "chatbot_custom");
-        assert_eq!(a.title, "New crawler fingerprint t13d1516h2_x");
+        assert_eq!(a.title, "New bot fingerprint t13d1516h2_x");
         assert!(a.body.contains("- Add it to the block list"));
         assert!(a.body.contains("- requests: 4100"));
         assert_eq!(a.fingerprint, "thread:fp-t13d1516h2_x");
@@ -3293,7 +3293,7 @@ mod tests {
 
     #[test]
     fn match_terms_filter_case_insensitively() {
-        let a = normalize(Some("New crawler JA4 fingerprint"), "details");
+        let a = normalize(Some("New bot JA4 fingerprint"), "details");
         assert!(route_matches(&[], &a));
         assert!(route_matches(&["ja4".into()], &a));
         assert!(!route_matches(&["disk".into(), "cpu".into()], &a));
@@ -3484,7 +3484,7 @@ mod tests {
             "version": "1.0",
             "source": "custom",
             "content": {
-                "title": "New crawler TLS fingerprint on example-web-acl",
+                "title": "New bot TLS fingerprint on example-web-acl",
                 "description": "t13d1516h2_x passed the threshold"
             },
             "metadata": {"threadId": "fp-t13d1516h2_x"}
@@ -3496,7 +3496,7 @@ mod tests {
         let rules = vec![Rule {
             id: "r1".into(),
             alarms: vec![],
-            terms: vec!["crawler TLS fingerprint".into()],
+            terms: vec!["bot TLS fingerprint".into()],
             repo: "o/infra".into(),
             instructions: String::new(),
         }];

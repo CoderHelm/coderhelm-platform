@@ -425,8 +425,8 @@ mod tests {
             ..Default::default()
         };
         let mut open = vec![
-            f("Should the library pages say Seasonal Slots?"),
-            f("Which heading should the library pages use?"),
+            f("Should the author pages say New Releases?"),
+            f("Which heading should the author pages use?"),
             f("Add the PAYMENTS_KEY secret."),
         ];
         let person = person_items(&open);

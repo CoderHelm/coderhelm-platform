@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn the_old_folds_and_not_done_block_give_way() {
         let b = format!(
-            "<!-- coderhelm:not-done:start -->\n**Not done: this ticket still needs access CoderHelm doesn't have**\n\n- Deploy the staging Studio\n<!-- coderhelm:not-done:end -->\n\n{LEAD}\n\n<details><summary><a name=\"coderhelm-more\"></a>More</summary><!-- fold -->\n\n* one\n\n</details><!-- fold -->\n"
+            "<!-- coderhelm:not-done:start -->\n**Not done: this ticket still needs access CoderHelm doesn't have**\n\n- Deploy the staging admin app\n<!-- coderhelm:not-done:end -->\n\n{LEAD}\n\n<details><summary><a name=\"coderhelm-more\"></a>More</summary><!-- fold -->\n\n* one\n\n</details><!-- fold -->\n"
         );
         let out = layout(&b);
         assert!(!out.contains("Not done: this ticket"), "{out}");
@@ -736,7 +736,7 @@ mod tests {
         let good = layout(&body());
         assert_eq!(rubric(&good, &facts), vec![]);
         // Raw machinery in sight, and the old labels.
-        let bad = "Deploys the Studio.\n\nCoderHelm could not do it: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\"}\n\nHow: query_content on production with the confirm query. (owner: the owner of the last step)\n";
+        let bad = "Deploys the admin app.\n\nCoderHelm could not do it: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\"}\n\nHow: query_content on production with the confirm query. (owner: the owner of the last step)\n";
         let flaws = rubric(bad, &facts);
         for m in [
             "HTTP status",

@@ -12,28 +12,28 @@
     "path": "harbor-api",
     "name": "harbor-api",
     "branch": "main",
-    "head": "6d91358cdae351d7129dc57fd91f799efaf73b4a",
+    "head": "9a7f8d2c2a88406aaebf17c6898c05a26bf68ece",
     "remote": null
    },
    {
     "path": "harbor-infra",
     "name": "harbor-infra",
     "branch": "main",
-    "head": "9221f721b9ca9392f84269be040c845745814b44",
+    "head": "8e510ec53f61e25831f89900f23f41840baa88c8",
     "remote": null
    },
    {
     "path": "harbor-mobile",
     "name": "harbor-mobile",
     "branch": "main",
-    "head": "821c1d26a485296d8b2ae37979e135a5133b92a1",
+    "head": "f7170296a07a104e5a5930653d6e7330ed2f43d2",
     "remote": null
    },
    {
     "path": "harbor-web",
     "name": "harbor-web",
     "branch": "main",
-    "head": "3f655b84624f7f0b3e21f044deb8d5588cdb5fd7",
+    "head": "6cc9d454da9670784ed37582fa32e504e3bfdbfc",
     "remote": null
    }
   ],
@@ -45,7 +45,7 @@
  },
  "project": {
   "name": "Harbor",
-  "summary": "A website where patrons book a slot, and the booking service that takes the booking and the payment."
+  "summary": "A website where guests book a slot, and the booking service that takes the booking and the payment."
  },
  "nodes": [
   {
@@ -53,7 +53,7 @@
    "parent": null,
    "label": "Harbor website",
    "kind": "ui",
-   "summary": "Where patrons find a slot and book it.",
+   "summary": "Where guests find a slot and book it.",
    "details": "",
    "tags": [],
    "paths": [
@@ -78,7 +78,7 @@
    "parent": null,
    "label": "Harbor app",
    "kind": "ui",
-   "summary": "The phone app where patrons sign in, pick a slot and book it.",
+   "summary": "The phone app where guests sign in, pick a slot and book it.",
    "details": "",
    "tags": [],
    "paths": [
@@ -417,7 +417,7 @@
    "l": "javascript",
    "loc": 6,
    "name": "Card charges",
-   "d": "Charges a patron's card through Stripe for a slot booking.",
+   "d": "Charges a guest's card through Stripe for a slot booking.",
    "h": "6eec60aefa38",
    "sig": "bf9c021a1595",
    "s": [
@@ -589,7 +589,7 @@
    "r": "harbor-mobile",
    "l": "typescript",
    "loc": 3,
-   "name": "Signed-in patron",
+   "name": "Signed-in guest",
    "d": "Says who is signed in, if anyone.",
    "h": "daddb3a074bc",
    "sig": "5e6867f72fca",
@@ -630,7 +630,7 @@
    "l": "typescript",
    "loc": 4,
    "name": "Sign in",
-   "d": "Signs the patron in and opens the slots.",
+   "d": "Signs the guest in and opens the slots.",
    "h": "f726f8409ae2",
    "sig": "e3a1c6342e8b",
    "s": [
@@ -732,7 +732,7 @@
    "l": 5,
    "h": "router",
    "name": "Book a slot",
-   "d": "Books the slot and charges the patron's card."
+   "d": "Books the slot and charges the guest's card."
   },
   {
    "f": "harbor-api/src/webhooks.js",
@@ -1152,7 +1152,7 @@
   {
    "ref": "n:web",
    "title": "Start with the website",
-   "note": "Patrons pick a slot here and book it."
+   "note": "Guests pick a slot here and book it."
   },
   {
    "ref": "n:api",
@@ -1321,7 +1321,7 @@
    "app": "mobile",
    "fw": "react-navigation",
    "name": "SignIn",
-   "description": "Signs the patron in and opens the slots.",
+   "description": "Signs the guest in and opens the slots.",
    "behind": [
     {
      "id": "f:harbor-mobile/app/screens/SignIn.tsx",

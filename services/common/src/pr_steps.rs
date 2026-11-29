@@ -536,8 +536,8 @@ mod tests {
 
     fn deploy(state: State) -> Step {
         Step {
-            what: "Deploy the staging Studio".into(),
-            how: "cd apps/studio && npm run deploy:staging".into(),
+            what: "Deploy the staging admin app".into(),
+            how: "cd apps/admin && npm run deploy:staging".into(),
             when: When::AfterMerge,
             owner: "a repository admin".into(),
             state,
@@ -550,14 +550,14 @@ mod tests {
         let failed = deploy(State::Failed { cause, unblock });
         assert_eq!(
             failed.line(),
-            "After merging: Deploy the staging Studio: run `cd apps/studio && npm run deploy:staging`. CoderHelm could not: GitHub answered 403 to `POST /repos/acme/site/actions/workflows/test.yml/dispatches`: the GitHub App needs Actions: write. To let it: an organization owner accepts Actions: write for the app once for the install, or a person runs the command."
+            "After merging: Deploy the staging admin app: run `cd apps/admin && npm run deploy:staging`. CoderHelm could not: GitHub answered 403 to `POST /repos/acme/site/actions/workflows/test.yml/dispatches`: the GitHub App needs Actions: write. To let it: an organization owner accepts Actions: write for the app once for the install, or a person runs the command."
         );
         let done = deploy(State::Done {
             evidence: "the deploy workflow passed".into(),
         });
         assert_eq!(
             done.line(),
-            "Done: Deploy the staging Studio (the deploy workflow passed)."
+            "Done: Deploy the staging admin app (the deploy workflow passed)."
         );
         assert!(!done.needs_person());
         let waiting = deploy(State::Waiting {
@@ -565,7 +565,7 @@ mod tests {
         });
         assert_eq!(
             waiting.line(),
-            "Deploy the staging Studio. CoderHelm does this when this pull request merges."
+            "Deploy the staging admin app. CoderHelm does this when this pull request merges."
         );
         let approval = deploy(State::Approval {
             who: "an admin of the team".into(),
@@ -574,7 +574,7 @@ mod tests {
         assert!(approval.needs_person());
         assert_eq!(
             approval.line(),
-            "Approve \"Deploy the staging Studio\": an admin of the team approves it on the Agent permissions page, and CoderHelm then does it."
+            "Approve \"Deploy the staging admin app\": an admin of the team approves it on the Agent permissions page, and CoderHelm then does it."
         );
     }
 
@@ -587,8 +587,8 @@ mod tests {
                 unblock: unblock.clone(),
             }),
             Step {
-                what: "Deploy the production Studio".into(),
-                how: "cd apps/studio && npm run deploy".into(),
+                what: "Deploy the production admin app".into(),
+                how: "cd apps/admin && npm run deploy".into(),
                 when: When::AfterMerge,
                 owner: "a repository admin".into(),
                 state: State::Failed { cause, unblock },
@@ -648,7 +648,7 @@ mod tests {
         );
         assert!(block.starts_with(EVIDENCE_START) && block.ends_with(EVIDENCE_END));
         assert!(
-            block.contains("- Done: Deploy the staging Studio."),
+            block.contains("- Done: Deploy the staging admin app."),
             "{block}"
         );
         assert!(
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn a_command_is_told_from_words() {
-        assert!(is_command("cd apps/studio && npm run deploy"));
+        assert!(is_command("cd apps/admin && npm run deploy"));
         assert!(is_command("`./scripts/deploy.sh staging`"));
         assert!(!is_command(
             "query_content on production with the confirm query"

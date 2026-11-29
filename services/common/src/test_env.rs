@@ -1068,10 +1068,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - run: |
-          pip install 'apache-airflow[postgres]==2.10.3' -c dags/constraints-3.11.txt
-          pip install -r requirement.txt
+          pip install 'sqlalchemy[postgresql]==2.0.30' -c jobs/constraints-3.12.txt
+          pip install -r requirements-ci.txt
       - run: for t in tests/test_*.py; do python "$t" || exit 1; done
         name: Run tests
       - run: python -m pytest tests
@@ -1080,27 +1080,27 @@ jobs:
     #[test]
     fn the_test_job_is_read_from_ci() {
         let tree = vec![
-            "requirement.txt".to_string(),
-            "dags/constraints-3.11.txt".to_string(),
+            "requirements-ci.txt".to_string(),
+            "jobs/constraints-3.12.txt".to_string(),
         ];
         let e =
             from_workflows(&[(".github/workflows/tests.yml".into(), PY.into())], &tree).unwrap();
         assert_eq!(e.kind, Kind::Python);
-        assert_eq!(e.python, "3.11");
+        assert_eq!(e.python, "3.12");
         assert_eq!(e.install.len(), 2);
         assert!(e.test.iter().any(|t| t.contains("pytest")));
         assert_eq!(e.env, vec![("PYTHONHASHSEED".to_string(), "0".to_string())]);
         assert_eq!(
             e.manifests,
-            vec!["dags/constraints-3.11.txt", "requirement.txt"]
+            vec!["jobs/constraints-3.12.txt", "requirements-ci.txt"]
         );
         // A changed requirements file is a new install.
-        let a = e.fingerprint(&[("requirement.txt".into(), "aaa".into())]);
-        let b = e.fingerprint(&[("requirement.txt".into(), "bbb".into())]);
+        let a = e.fingerprint(&[("requirements-ci.txt".into(), "aaa".into())]);
+        let b = e.fingerprint(&[("requirements-ci.txt".into(), "bbb".into())]);
         assert_ne!(a, b);
         assert_eq!(
             a,
-            e.fingerprint(&[("requirement.txt".into(), "aaa".into())])
+            e.fingerprint(&[("requirements-ci.txt".into(), "aaa".into())])
         );
         assert!(e.coder_note().contains("Don't reinstall"));
         assert!(cache_key("TEAM#x", "o/r", &a).starts_with("env-cache/TEAM_x/o_r/"));
@@ -1142,8 +1142,8 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: uv pip install --quiet "apache-airflow[postgres]==2.10.3" -r requirement.txt
+          python-version: "3.12"
+      - run: uv pip install --quiet "sqlalchemy[postgresql]==2.0.30" -r requirements-ci.txt
       - name: Run tests
         env:
           PYTHONHASHSEED: "0"
@@ -1166,11 +1166,11 @@ jobs:
             e.test
         );
         assert_eq!(
-            e.file_command("tests/test_tour_stop.py").as_deref(),
-            Some("python tests/test_tour_stop.py")
+            e.file_command("tests/test_genre_lookup.py").as_deref(),
+            Some("python tests/test_genre_lookup.py")
         );
         // A file the loop doesn't run, and a path that isn't safe.
-        assert_eq!(e.file_command("dags/tour_stop.py"), None);
+        assert_eq!(e.file_command("jobs/genre_lookup.py"), None);
         assert_eq!(e.file_command("tests/test_a.py; rm -rf /"), None);
         // A runner takes the file.
         let e = from_workflows(&[("t.yml".into(), PY.into())], &[]).unwrap();

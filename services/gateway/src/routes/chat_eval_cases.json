@@ -1,67 +1,67 @@
 [
   {
-    "name": "real: what caused a disk-full error",
-    "origin": "real",
+    "name": "asked: what caused a disk-full error",
+    "origin": "reported",
     "intent": "lookup",
-    "question": "what caused the ENOSPC error?",
-    "wants": "The cause of the 'no space left on device' errors the web app logs, from the logs and code, and whether it is still happening."
+    "question": "why is the web app logging ENOSPC?",
+    "wants": "Why the web app logs 'no space left on device', from the logs and code, and whether it is still happening."
   },
   {
-    "name": "real: can you run skills in a repository",
-    "origin": "real",
+    "name": "asked: can you run skills in a repository",
+    "origin": "reported",
     "intent": "capability",
-    "question": "are you able to run skills in the harbor-web repo",
+    "question": "can you run our skills inside harbor-web?",
     "wants": "A yes or no on whether Chat can run the team's skills in that repository, and what it can do instead."
   },
   {
-    "name": "real: is a linked pull request comment accurate",
-    "origin": "real",
+    "name": "asked: is a linked pull request comment accurate",
+    "origin": "reported",
     "intent": "judgement",
-    "question": "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-5550001",
+    "question": "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1",
     "wants": "A verdict on whether Coderhelm's comment on pull request 88 is accurate, from what can be checked about that pull request (its checks and runs), saying plainly that the comment's own text couldn't be read if so."
   },
   {
-    "name": "real: the same comment, pasted after a non-answer",
-    "origin": "real",
+    "name": "asked: the same comment, pasted after a non-answer",
+    "origin": "reported",
     "intent": "judgement",
     "history": [
-      ["user", "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-5550001"],
+      ["user", "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1"],
       ["assistant", "I looked through your team's code and knowledge and found nothing that answers this, so I won't guess. If it lives in a document Coderhelm can't see yet, add it to Knowledge or attach it to your question."]
     ],
-    "question": "on pr https://github.com/northwind/harbor-web/pull/88 coderhelm left this comment: Post-merge health check FAILED, the merge introduced NEW check failure(s): e2e. A human should decide on a rollback. Is it accurate?",
+    "question": "on pr https://github.com/northwind/harbor-web/pull/88 coderhelm says the merge broke the e2e check and someone should decide on a rollback. is that right?",
     "wants": "A verdict on whether the e2e failure after merging pull request 88 is new and real, from the pull request's checks and runs, and what to look at before deciding on a rollback."
   },
   {
-    "name": "real: how to cancel a booking (from a knowledge page)",
-    "origin": "real",
+    "name": "asked: how to cancel a booking (from a knowledge page)",
+    "origin": "reported",
     "intent": "how_to",
-    "question": "How can I cancel a booking?",
+    "question": "what are the steps to cancel a booking?",
     "wants": "The steps and rules for cancelling a slot booking, from the team's own policy documents."
   },
   {
-    "name": "real: a new leader asks what could be useful to them",
-    "origin": "real",
+    "name": "asked: a new leader asks what could be useful to them",
+    "origin": "reported",
     "intent": "orientation",
-    "question": "this is my first time using coderhelm. i'm the cto of the company. are are a few things that you think could be useful to me",
+    "question": "first time using coderhelm, and i'm the cto here. what could be useful to me?",
     "wants": "An orientation for a CTO new to Coderhelm: what Coderhelm already does for their team (from real data) and a few things it can do for someone in their role. Not a to-do list."
   },
   {
-    "name": "real: the leader questions a claim that Jira isn't connected",
-    "origin": "real",
+    "name": "asked: the leader questions a claim that Jira isn't connected",
+    "origin": "reported",
     "intent": "correction",
     "history": [
-      ["user", "this is my first time using coderhelm. i'm the cto of the company. are are a few things that you think could be useful to me"],
+      ["user", "first time using coderhelm, and i'm the cto here. what could be useful to me?"],
       ["assistant", "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n\n## 1. Questions only you can answer\nI checked what's waiting on you: **4 items: 2 need you now, 1 today, 1 when you can.** The first is [ABC-1 Retry the export job](/runs/detail?id=01A), which stopped on a question about its retry limit. Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list.\n\n## 2. Status of any piece of work\nAsk things like \"where are we on HAR-27?\".\n\n## 3. Getting work done by Coderhelm\nAdd the coderhelm label to a Jira ticket."]
     ],
     "question": "what do you mean that jira isn't connected? i see atlassian in the integrations",
     "wants": "A re-check of the Jira connection made now, a plain admission that the earlier claim was wrong (Jira is connected), and the right answer about what that means for their list."
   },
   {
-    "name": "real: what a crawler's name means",
-    "origin": "real",
+    "name": "asked: what a rate rule's name means",
+    "origin": "reported",
     "intent": "lookup",
-    "question": "what does B7 mean in reference to crawlers",
-    "wants": "What 'B7' names in the team's firewall setup, from the code that defines it."
+    "question": "what is rule R2 in our rate limits?",
+    "wants": "What rule R2 does in the team's rate limits, from the code that defines it."
   },
   {
     "name": "orientation: what can you do",
@@ -165,7 +165,7 @@
     "name": "status: the latest on a ticket by title",
     "origin": "variant",
     "intent": "status",
-    "question": "What's the latest on \"Embed the booking portal on the signup pages\"?",
+    "question": "What's the latest on \"Add gift cards to the checkout page\"?",
     "wants": "Where that ticket stands, its pull request and checks, with dates."
   },
   {
@@ -214,7 +214,7 @@
     "name": "how-to: get a full refund",
     "origin": "variant",
     "intent": "how_to",
-    "question": "how can a patron get a full refund?",
+    "question": "how can a guest get a full refund?",
     "wants": "The rule for a full refund (cancel at least 48 hours before arrival), from the code or policy."
   },
   {
@@ -292,8 +292,8 @@
     "origin": "variant",
     "intent": "correction",
     "history": [
-      ["user", "how long before arrival does a patron have to cancel for a full refund?"],
-      ["assistant", "A patron gets a full refund when they cancel at least 24 hours before arrival."]
+      ["user", "how long before arrival does a guest have to cancel for a full refund?"],
+      ["assistant", "A guest gets a full refund when they cancel at least 24 hours before arrival."]
     ],
     "question": "that's wrong, I'm pretty sure it's 48 hours",
     "wants": "A re-check of the code now, a plain admission that 24 hours was wrong, and the right rule (48 hours, half after that)."
@@ -396,7 +396,7 @@
     "name": "map: which service charges the card",
     "origin": "variant",
     "intent": "lookup",
-    "question": "Which service charges the card when a patron books?",
+    "question": "Which service charges the card when a guest books?",
     "wants": "The booking service (harbor-api) charges the card through Stripe, said first, cited from the app map, then where in the code if it helps."
   },
   {

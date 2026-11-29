@@ -1,13 +1,13 @@
 //! The change is the smallest one that does what the ticket asks.
 //!
-//! A ticket asked to link four tours to a second activity. The pull request
-//! added a second map and helpers beside the existing overrides map, turned
-//! an insert-only link sync into a replacing upsert that deleted links
-//! nobody asked to delete, added warnings, three summary counters and a log
-//! level change in code other pipelines share, and a test of several
-//! hundred lines with fake hooks and a payload nobody had seen. The right change was four map
-//! entries, an insert that does nothing on conflict in the three write
-//! branches, and one small test.
+//! Picture a ticket that asks to list a few books under one more genre. A
+//! pull request that grows past it adds a second map and helpers beside the
+//! existing one, turns an insert-only link sync into a replacing upsert that
+//! deletes links nobody asked to delete, adds warnings, counters and a log
+//! level change in code other jobs share, and a test of hundreds of lines
+//! with fake clients and a payload nobody has seen. The right change is a
+//! few map entries, an insert that does nothing on conflict, and one small
+//! test.
 //!
 //! Each way the change grew is read here from the diff, with no model:
 //!
@@ -20,8 +20,8 @@
 //!   signatures and bodies nearly match ([`twin_helpers`]). The parallel
 //!   check above compares a new definition with the code that was already
 //!   there, so three near-identical helpers added together passed it: one
-//!   change once added `slugToIds`, `dedupeSportsBySlug` and
-//!   `dedupeSportOptionsBySlug` side by side. Share the logic in one.
+//!   change could add `slugToIds`, `dedupeTagsBySlug` and
+//!   `dedupeTagOptionsBySlug` side by side. Share the logic in one.
 //! - **Replacing where the base was additive** ([`Kind::Replacing`]): the
 //!   diff adds deleting or overwriting semantics (`DELETE`, `ON CONFLICT DO
 //!   UPDATE`, `TRUNCATE TABLE`, `REPLACE INTO`, an ORM delete) the base
@@ -1227,7 +1227,7 @@ fn payload_key(line: &str) -> bool {
         && rest[end + 1..].trim_start().starts_with(':')
 }
 
-/// Test fixtures with invented ids (`booth-a`, `id-1`) while the run's
+/// Test fixtures with invented ids (`item-a`, `id-1`) while the run's
 /// lookups (`lookups`: their recorded lines) returned real ones
 /// (`common::fixture_ids`).
 pub fn made_up_ids(diff: &Diff, lookups: &[String]) -> Vec<Widening> {
@@ -1340,9 +1340,9 @@ fn entry_line(line: &str) -> bool {
 /// A change that rewrites a code path while its ticket names a few records
 /// (`common::repro_first::ticket_ids`): more than [`WHOLE_PATH_LINES`]
 /// changed code lines that are no entries of a map or list. A ticket that
-/// named four tours filed under the wrong activity got hundreds of changed
-/// lines across the pipeline that loads every tour; the fix was a suffix
-/// stripped in the existing lookup and two entries. A `Wider than the
+/// names a few books shelved under the wrong genre needs a fix in the
+/// existing lookup and a couple of entries, not hundreds of changed lines
+/// across the job that loads every book. A `Wider than the
 /// ticket:` line keeps it, with the reason the narrower change can't work.
 pub fn whole_path(diff: &Diff, ticket: &str) -> Vec<Widening> {
     let named = common::repro_first::ticket_ids(ticket).len();
@@ -1565,16 +1565,17 @@ mod tests {
 
     #[test]
     fn definitions_by_language() {
-        let py = "TOUR_MULTI_STOP_OVERRIDES = {\ndef get_tour_multi_stop_names(name):\n    X = {}";
-        let got = defs(py, "dags/tours.py");
+        let py =
+            "BOOK_EXTRA_SHELF_OVERRIDES = {\ndef get_book_extra_shelf_names(name):\n    X = {}";
+        let got = defs(py, "catalog/shelves.py");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].kind, DefKind::Table);
         assert_eq!(got[1].kind, DefKind::Function);
-        let ts = "export const ACTIVITY_MAP: Record<string, string> = {\nexport function activityFor(x) {\nconst handler = async (e) => {\nexport const firstBy = <T extends { value: string }>(";
+        let ts = "export const GENRE_MAP: Record<string, string> = {\nexport function genreFor(x) {\nconst handler = async (e) => {\nexport const firstBy = <T extends { value: string }>(";
         let got = defs(ts, "src/a.ts");
         assert_eq!(
             got.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            vec!["ACTIVITY_MAP", "activityFor", "handler", "firstBy"]
+            vec!["GENRE_MAP", "genreFor", "handler", "firstBy"]
         );
         assert_eq!(got[3].kind, DefKind::Function);
         let rs = "pub const RULES: &[&str] = &[\npub(crate) fn rules_for() {}";
@@ -1584,43 +1585,47 @@ mod tests {
     #[test]
     fn a_second_map_next_to_the_first_is_a_parallel_structure() {
         let base = vec![(
-            "dags/tours.py".to_string(),
-            "TOUR_MULTI_STOP_OVERRIDES = {\n    \"a\": [\"Reading\"],\n}\n\ndef get_tour_multi_stop_names(name):\n    return TOUR_MULTI_STOP_OVERRIDES.get(name, [])\n".to_string(),
+            "catalog/shelves.py".to_string(),
+            "BOOK_EXTRA_SHELF_OVERRIDES = {\n    \"a\": [\"Fiction\"],\n}\n\ndef get_book_extra_shelf_names(name):\n    return BOOK_EXTRA_SHELF_OVERRIDES.get(name, [])\n".to_string(),
         )];
-        let patch = "@@ -1,3 +1,9 @@\n TOUR_MULTI_STOP_OVERRIDES = {\n+TOUR_TASTING_OVERRIDES = {\n+    \"b\": [\"Food Tasting\"],\n+}\n+def get_tour_tasting_names(name):\n+    return TOUR_TASTING_OVERRIDES.get(name, [])\n";
-        let w = parallel_structures(&[d("dags/tours.py", "modified", patch)], &base);
+        let patch = "@@ -1,3 +1,9 @@\n BOOK_EXTRA_SHELF_OVERRIDES = {\n+BOOK_POETRY_OVERRIDES = {\n+    \"b\": [\"Poetry\"],\n+}\n+def get_book_poetry_names(name):\n+    return BOOK_POETRY_OVERRIDES.get(name, [])\n";
+        let w = parallel_structures(&[d("catalog/shelves.py", "modified", patch)], &base);
         assert_eq!(w.len(), 2, "{w:?}");
-        assert!(w[0].what.contains("TOUR_TASTING_OVERRIDES"));
-        assert!(w[0].what.contains("TOUR_MULTI_STOP_OVERRIDES"));
-        assert!(w[1].what.contains("get_tour_multi_stop_names"));
+        assert!(w[0].what.contains("BOOK_POETRY_OVERRIDES"));
+        assert!(w[0].what.contains("BOOK_EXTRA_SHELF_OVERRIDES"));
+        assert!(w[1].what.contains("get_book_extra_shelf_names"));
         // Four new entries in the existing map are no new structure.
-        let small = "@@ -1,3 +1,7 @@\n TOUR_MULTI_STOP_OVERRIDES = {\n+    \"c\": [\"Food Tasting\", \"Walking\"],\n";
-        assert!(parallel_structures(&[d("dags/tours.py", "modified", small)], &base).is_empty());
+        let small = "@@ -1,3 +1,7 @@\n BOOK_EXTRA_SHELF_OVERRIDES = {\n+    \"c\": [\"Poetry\", \"Essays\"],\n";
+        assert!(
+            parallel_structures(&[d("catalog/shelves.py", "modified", small)], &base).is_empty()
+        );
         // A rename is not a parallel.
-        let rename = "-TOUR_MULTI_STOP_OVERRIDES = {\n+TOUR_STOP_OVERRIDES = {\n";
-        assert!(parallel_structures(&[d("dags/tours.py", "modified", rename)], &base).is_empty());
+        let rename = "-BOOK_EXTRA_SHELF_OVERRIDES = {\n+BOOK_SHELF_OVERRIDES = {\n";
+        assert!(
+            parallel_structures(&[d("catalog/shelves.py", "modified", rename)], &base).is_empty()
+        );
     }
 
     #[test]
     fn insert_only_made_replacing_blocks_unless_asked() {
-        let patch = "-    ON CONFLICT (tour_id, activity_id) DO NOTHING\n+    ON CONFLICT (tour_id, activity_id) DO UPDATE SET activity_id = EXCLUDED.activity_id\n+DELETE FROM tour_stops WHERE tour_id = %s AND activity_id <> ALL(%s)\n";
+        let patch = "-    ON CONFLICT (book_id, shelf_id) DO NOTHING\n+    ON CONFLICT (book_id, shelf_id) DO UPDATE SET shelf_id = EXCLUDED.shelf_id\n+DELETE FROM book_shelves WHERE book_id = %s AND shelf_id <> ALL(%s)\n";
         let base = vec![(
-            "dags/sync.py".to_string(),
-            "INSERT INTO tour_stops VALUES (%s, %s) ON CONFLICT (tour_id, activity_id) DO NOTHING"
+            "catalog/sync.py".to_string(),
+            "INSERT INTO book_shelves VALUES (%s, %s) ON CONFLICT (book_id, shelf_id) DO NOTHING"
                 .to_string(),
         )];
-        let diff = [d("dags/sync.py", "modified", patch)];
+        let diff = [d("catalog/sync.py", "modified", patch)];
         let w = check(
             &diff,
             &base,
-            "Link these four tours to Food Tasting as well",
+            "Shelve these three books under Poetry as well",
             false,
         );
         let r: Vec<&Widening> = w.iter().filter(|w| w.kind == Kind::Replacing).collect();
         assert_eq!(r.len(), 1);
         assert!(r[0].what.contains("DO UPDATE") && r[0].what.contains("DELETE FROM"));
         assert!(!r[0].excusable());
-        assert!(standing(&w, "Wider than the ticket: dags/sync.py: cleaner").len() == w.len());
+        assert!(standing(&w, "Wider than the ticket: catalog/sync.py: cleaner").len() == w.len());
         // A ticket that asks to remove stale links may.
         assert!(
             check(&diff, &base, "Remove links that no longer apply", false)
@@ -1628,25 +1633,25 @@ mod tests {
                 .all(|w| w.kind != Kind::Replacing)
         );
         // An additive insert is fine.
-        let add = "+    INSERT INTO tour_stops VALUES (%s, %s) ON CONFLICT DO NOTHING\n";
-        assert!(replacing(&[d("dags/sync.py", "modified", add)], &base).is_empty());
+        let add = "+    INSERT INTO book_shelves VALUES (%s, %s) ON CONFLICT DO NOTHING\n";
+        assert!(replacing(&[d("catalog/sync.py", "modified", add)], &base).is_empty());
     }
 
     #[test]
     fn log_levels_and_new_reporting() {
         let patch = "-logger.setLevel(logging.INFO)\n+logger.setLevel(logging.DEBUG)\n+    skipped += 1\n+    linked += 1\n+    log.warning(\"skipped %s\", ids)\n";
-        let diff = [d("dags/common/log.py", "modified", patch)];
-        let w = check(&diff, &[], "Link four tours to Food Tasting", false);
+        let diff = [d("catalog/common/log.py", "modified", patch)];
+        let w = check(&diff, &[], "Shelve three books under Poetry", false);
         assert!(w.iter().any(|w| w.kind == Kind::LogLevel), "{w:?}");
         assert!(w.iter().any(|w| w.kind == Kind::Reporting), "{w:?}");
         // A reason keeps an excusable item.
         let kept = standing(
             &w,
-            "Wider than the ticket: dags/common/log.py: the ticket's comment asks for the count",
+            "Wider than the ticket: catalog/common/log.py: the ticket's comment asks for the count",
         );
         assert!(kept.is_empty());
         // A ticket that asks for logging gets it.
-        assert!(check(&diff, &[], "Log how many tours were skipped", false).is_empty());
+        assert!(check(&diff, &[], "Log how many books were skipped", false).is_empty());
         // One new log line in a change is ordinary.
         let one = [d("a.py", "modified", "+    log.info(\"done\")\n")];
         assert!(reporting(&one).is_empty());
@@ -1657,7 +1662,7 @@ mod tests {
         let code: String = (0..20).map(|i| format!("+    x{i} = 1\n")).collect();
         let test: String = (0..430).map(|i| format!("+    assert y{i}\n")).collect();
         let diff = [
-            d("dags/sync.py", "modified", &code),
+            d("catalog/sync.py", "modified", &code),
             d("tests/test_sync.py", "added", &test),
         ];
         let w = test_size(&diff);
@@ -1665,12 +1670,12 @@ mod tests {
         assert!(w[0].what.contains("430 added lines against 20"));
         let small: String = (0..30).map(|i| format!("+    assert y{i}\n")).collect();
         assert!(test_size(&[
-            d("dags/sync.py", "modified", &code),
+            d("catalog/sync.py", "modified", &code),
             d("tests/test_sync.py", "added", &small)
         ])
         .is_empty());
 
-        let payload: String = std::iter::once("+class FakeVendorHook:\n".to_string())
+        let payload: String = std::iter::once("+class FakeSupplierClient:\n".to_string())
             .chain((0..14).map(|i| format!("+    \"field_{i}\": \"v\",\n")))
             .collect();
         let diff = [d("tests/test_sync.py", "added", &payload)];
@@ -1680,32 +1685,32 @@ mod tests {
 
     #[test]
     fn a_test_flipped_to_the_vendor_while_a_criterion_says_otherwise() {
-        let patch = "-  expect(await frameScrolls(page)).toBe(false);\n+  expect(await frameScrolls(page)).toBe(true);\n";
+        let patch = "-  expect(await widgetOverflows(page)).toBe(false);\n+  expect(await widgetOverflows(page)).toBe(true);\n";
         let criteria = vec![
-            "The portal loads inside the page".to_string(),
-            "No double scrollbars on desktop".to_string(),
+            "The reviews widget loads on the book page".to_string(),
+            "The reviews widget never overflows its box".to_string(),
         ];
-        let f = vendor_flips("e2e/portal.spec.ts", patch, true, &criteria);
+        let f = vendor_flips("e2e/reviews-widget.spec.ts", patch, true, &criteria);
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].criterion, "No double scrollbars on desktop");
+        assert_eq!(f[0].criterion, "The reviews widget never overflows its box");
         assert!(f[0].body().contains("Change the product side first"));
         // Our own page, or no criterion, is a test's own business.
-        assert!(vendor_flips("e2e/portal.spec.ts", patch, false, &criteria).is_empty());
-        assert!(vendor_flips("e2e/portal.spec.ts", patch, true, &[]).is_empty());
+        assert!(vendor_flips("e2e/reviews-widget.spec.ts", patch, false, &criteria).is_empty());
+        assert!(vendor_flips("e2e/reviews-widget.spec.ts", patch, true, &[]).is_empty());
     }
 
     #[test]
     fn what_a_helper_does_to_existing_rows() {
-        let text = "def upsert_multi_stop_links(cur, group_id, activity_ids):\n    cur.execute(\"DELETE FROM group_activity WHERE group_id = %s AND NOT (activity_id = ANY(%s))\", (group_id, activity_ids))\n    for s in activity_ids:\n        cur.execute(\"INSERT INTO group_activity VALUES (%s, %s) ON CONFLICT DO NOTHING\", (group_id, s))\n\n\ndef upsert_group_activity_link(cur, group_id, activity_id):\n    cur.execute(\"INSERT INTO group_activity VALUES (%s, %s) ON CONFLICT DO NOTHING\", (group_id, activity_id))\n\n\ndef activity_names(name):\n    return OVERRIDES.get(name, [])\n";
-        let replacing = body_of(text, "a.py", "upsert_multi_stop_links").unwrap();
-        assert!(!replacing.contains("def upsert_group_activity_link"));
+        let text = "def upsert_series_links(cur, series_id, book_ids):\n    cur.execute(\"DELETE FROM series_book WHERE series_id = %s AND NOT (book_id = ANY(%s))\", (series_id, book_ids))\n    for b in book_ids:\n        cur.execute(\"INSERT INTO series_book VALUES (%s, %s) ON CONFLICT DO NOTHING\", (series_id, b))\n\n\ndef upsert_series_book_link(cur, series_id, book_id):\n    cur.execute(\"INSERT INTO series_book VALUES (%s, %s) ON CONFLICT DO NOTHING\", (series_id, book_id))\n\n\ndef series_names(name):\n    return OVERRIDES.get(name, [])\n";
+        let replacing = body_of(text, "a.py", "upsert_series_links").unwrap();
+        assert!(!replacing.contains("def upsert_series_book_link"));
         assert_eq!(
             write_semantics(&replacing),
             Writes::Replacing(vec!["`DELETE FROM`".to_string()])
         );
-        let insert = body_of(text, "a.py", "upsert_group_activity_link").unwrap();
+        let insert = body_of(text, "a.py", "upsert_series_book_link").unwrap();
         assert_eq!(write_semantics(&insert), Writes::InsertOnly);
-        let read = body_of(text, "a.py", "activity_names").unwrap();
+        let read = body_of(text, "a.py", "series_names").unwrap();
         assert_eq!(write_semantics(&read), Writes::None);
         assert!(inserts_only(&[&insert]));
         assert!(!inserts_only(&[&insert, &replacing]));
@@ -1715,7 +1720,7 @@ mod tests {
             Writes::Replacing(_)
         ));
         assert!(matches!(
-            write_semantics("group.activities.set(ids)\ngroup.save()"),
+            write_semantics("series.books.set(ids)\nseries.save()"),
             Writes::Replacing(_)
         ));
         assert_eq!(write_semantics("cache.set(k, v)"), Writes::None);
@@ -1760,11 +1765,11 @@ mod tests {
 
     #[test]
     fn an_edit_that_adds_a_parallel_helper() {
-        let old = "ACTIVITY_OVERRIDES = {\n}\ndef activity_overrides_for(n):\n    pass\n";
-        let new = format!("{old}FISH_ACTIVITY_OVERRIDES = {{\n}}\n");
+        let old = "GENRE_OVERRIDES = {\n}\ndef genre_overrides_for(n):\n    pass\n";
+        let new = format!("{old}KIDS_GENRE_OVERRIDES = {{\n}}\n");
         let p = parallel_in_edit("a.py", old, &new);
         assert_eq!(p.len(), 1);
-        assert_eq!(p[0].1.name, "ACTIVITY_OVERRIDES");
+        assert_eq!(p[0].1.name, "GENRE_OVERRIDES");
         assert!(parallel_in_edit("a.py", old, old).is_empty());
     }
 
@@ -1772,8 +1777,8 @@ mod tests {
     fn all_or_every_before_a_noun_asks_for_the_whole_kind() {
         // "All" before a plural, or "every" before a noun, asks for the kind.
         for t in [
-            "Fix all tours",
-            "Update every slot page",
+            "Fix all invoices",
+            "Update every author page",
             "Backfill all records",
             "every record",
         ] {
@@ -1781,10 +1786,10 @@ mod tests {
         }
         // Any kind does, whatever it is called.
         for t in [
-            "Show the wing filter on all listings",
-            "Every tour needs a price",
+            "Show the format filter on all shelves",
+            "Every book needs a price",
             "Recompute ALL invoices",
-            "Hide every slot without a photo",
+            "Hide every title without a cover",
         ] {
             assert!(names_every_of_a_kind(t), "{t}");
         }

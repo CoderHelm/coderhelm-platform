@@ -889,12 +889,12 @@ mod tests {
             db.store_with_outcome(n).unwrap();
         }
         // The lesson stored when CoderHelm's PR was closed unmerged.
-        let lesson = "Classes missing from the site are often because their semester is not \
-                      available on web in the booking system; check that setting first.";
+        let lesson = "Books missing from the store are often because their edition is marked \
+                      out of print in the supplier's feed; check that flag first.";
         let origin = LearningOrigin {
             run_id: "run-1".into(),
             ticket_id: "T-2".into(),
-            title: "Saturday class missing".into(),
+            title: "Paperback missing".into(),
         };
         let mut n = MemoryNode::new(
             AgentId::nil(),
@@ -911,14 +911,14 @@ mod tests {
         db.flush().unwrap();
 
         // A later, similar ticket on the same repository.
-        let ticket = "Sunday class missing from the site: the Sunday class for program 555 \
-                      is not showing on the site";
+        let ticket = "Paperback missing from the store: the paperback of title 55 \
+                      is not showing in the store";
         let (context, recalled) = recall_with(&db, &words_vector(ticket), ticket, 5, now_micros());
         assert!(recalled.contains(&lesson_id), "the lesson is recalled");
         let lessons_at = context
             .find("Where similar fixes belonged before")
             .expect("lessons have their own section");
-        let lesson_at = context.find("Classes missing from the site").unwrap();
+        let lesson_at = context.find("Books missing from the store").unwrap();
         assert!(lesson_at > lessons_at, "the lesson is in that section");
         if let Some(learned_at) = context.find("Relevant learnings from past runs") {
             assert!(
@@ -927,7 +927,7 @@ mod tests {
             );
         }
         assert_eq!(
-            context.matches("Classes missing from the site").count(),
+            context.matches("Books missing from the store").count(),
             1,
             "never listed twice"
         );

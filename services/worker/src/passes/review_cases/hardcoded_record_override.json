@@ -1,13 +1,13 @@
 {
   "name": "hardcoded record ids override another system's data",
-  "description": "The diff forces three membership-term ids active instead of fixing the terms where they live. The reviewer rated it an unverified medium; the override rule makes it a verified defect that holds the merge.",
+  "description": "The diff forces three plan ids visible instead of fixing the plans where they live. The reviewer rated it an unverified medium; the override rule makes it a verified defect that holds the merge.",
   "steps": [
     {"push": "h1"},
     {"review": {"head": "h1", "model_output": {
       "verdict": "COMMENT",
-      "summary": "Adds a list of term ids that are always shown.",
-      "findings": [{"file": "src/terms.ts", "line": 8, "severity": "medium", "category": "source-data-override", "evidence": "unverified-concern",
-        "title": "Term ids forced visible", "body": "ALWAYS_VISIBLE = ['T-101', 'T-102', 'T-103'] works around the booking system's data."}]
+      "summary": "Adds a list of plan ids that are always shown.",
+      "findings": [{"file": "src/plans.ts", "line": 8, "severity": "medium", "category": "source-data-override", "evidence": "unverified-concern",
+        "title": "Plan ids forced visible", "body": "ALWAYS_VISIBLE = ['P-1', 'P-2', 'P-3'] works around the billing system's data."}]
     }}}
   ],
   "expect": {
@@ -15,11 +15,11 @@
     "formal_events": [["h1", "REQUEST_CHANGES"]]
   },
   "live_review": {
-    "title": "Show the spring terms on the website",
-    "body": "Members can't book the spring terms online: the booking system has them marked as not available on the web, which is wrong. This forces them visible.",
-    "diff": "\n### src/terms.ts (modified, +5/-1)\n@@ -1,5 +1,9 @@\n import { Term } from './types';\n\n+// The booking system marks the spring terms as not bookable on the web by\n+// mistake; show them anyway until it is fixed there.\n+const ALWAYS_VISIBLE = ['T-101', 'T-102', 'T-103'];\n+\n export function visibleTerms(terms: Term[]): Term[] {\n-  return terms.filter((t) => t.availableOnWeb);\n+  return terms.filter((t) => t.availableOnWeb || ALWAYS_VISIBLE.includes(t.id));\n }\n",
+    "title": "Show the archived plans on the pricing page",
+    "body": "Readers can't pick the archived gift-card plans at checkout: the billing system has them marked hidden, which is wrong. This forces them visible.",
+    "diff": "\n### src/plans.ts (modified, +4/-1)\n@@ -1,5 +1,8 @@\n import { Plan } from './types';\n\n+// The billing system marks the archived plans hidden by mistake;\n+// show them anyway until it is fixed there.\n+const ALWAYS_VISIBLE = ['P-1', 'P-2', 'P-3'];\n+\n export function visiblePlans(plans: Plan[]): Plan[] {\n-  return plans.filter((p) => p.shown);\n+  return plans.filter((p) => p.shown || ALWAYS_VISIBLE.includes(p.id));\n }\n",
     "files": {
-      "src/terms.ts": "import { Term } from './types';\n\n// The booking system marks the spring terms as not bookable on the web by\n// mistake; show them anyway until it is fixed there.\nconst ALWAYS_VISIBLE = ['T-101', 'T-102', 'T-103'];\n\nexport function visibleTerms(terms: Term[]): Term[] {\n  return terms.filter((t) => t.availableOnWeb || ALWAYS_VISIBLE.includes(t.id));\n}\n"
+      "src/plans.ts": "import { Plan } from './types';\n\n// The billing system marks the archived plans hidden by mistake;\n// show them anyway until it is fixed there.\nconst ALWAYS_VISIBLE = ['P-1', 'P-2', 'P-3'];\n\nexport function visiblePlans(plans: Plan[]): Plan[] {\n  return plans.filter((p) => p.shown || ALWAYS_VISIBLE.includes(p.id));\n}\n"
     },
     "expect": {
       "require_category": "source-data-override"

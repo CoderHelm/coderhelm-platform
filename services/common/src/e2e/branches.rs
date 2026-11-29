@@ -1,11 +1,11 @@
 //! A test branch that has never run is unverified code.
 //!
-//! A portal spec had two branches on the page's state: booking closed
-//! (the slot's button disabled, it must say so) and booking open (the
-//! button enabled, choosing it must fill the cart). Only the closed one
-//! ever ran; the open one was written from a guess, and the day the vendor
-//! opened booking it failed on every branch, because a signed-out
-//! visitor gets a sign-in drawer and the cart stays empty.
+//! Say a spec has two branches on an embedded widget's state: sold out
+//! (the option disabled, it must say so) and in stock (the option enabled,
+//! choosing it must change the order total). When only the sold-out one
+//! ever runs, the other is written from a guess, and the first day stock
+//! comes back it fails, because the widget asks for a delivery postcode
+//! before it takes the choice and the total never changes.
 //!
 //! - [`state_branches`] finds the branches of end-to-end code on a page's
 //!   state: `if` on an awaited `isEnabled()`, `isVisible()`, `isChecked()`,
@@ -464,28 +464,28 @@ mod tests {
     use crate::e2e::probe::ProbeState;
 
     const PAGE: &str = r#"
-export class Portal {
-  sessions(): Locator {
+export class GiftCardWidget {
+  amounts(): Locator {
     return this.frame.getByTestId(
-      /^portal-option-guest-\d+$/,
+      /^giftcard-amount-\d+$/,
     );
   }
 
   async pickFirst() {
-    const session = this.sessions().first();
-    const open = await session.isEnabled();
+    const amount = this.amounts().first();
+    const inStock = await amount.isEnabled();
 
-    if (open) {
-      await session.click();
+    if (inStock) {
+      await amount.click();
       await expect(
-        this.cartTotal(),
-        `Choosing "${slot}" did not add it to the booking total`,
+        this.orderTotal(),
+        `Choosing "${amount}" did not add it to the order total`,
       ).not.toHaveText(/\$0$/);
     } else {
       await expect(
-        session,
-        `"${slot}" is disabled but doesn't say booking is closed`,
-      ).toContainText(/not open/i);
+        amount,
+        `"${amount}" is disabled but doesn't say it is sold out`,
+      ).toContainText(/sold out/i);
     }
     if ((await more.count()) > 0) await more.first().click();
   }
@@ -494,25 +494,25 @@ export class Portal {
 
     #[test]
     fn a_branch_on_the_pages_state_has_two_arms_and_a_subject() {
-        let b = state_branches("e2e/pages/portal.ts", PAGE);
+        let b = state_branches("e2e/pages/gift-card-widget.ts", PAGE);
         assert_eq!(b.len(), 2);
-        let open = &b[0];
-        assert_eq!(open.read, "isEnabled");
+        let in_stock = &b[0];
+        assert_eq!(in_stock.read, "isEnabled");
         assert_eq!(
-            open.subject.as_deref(),
-            Some("/^portal-option-guest-\\d+$/")
+            in_stock.subject.as_deref(),
+            Some("/^giftcard-amount-\\d+$/")
         );
         assert_eq!(
-            open.arms[0].markers,
-            vec!["did not add it to the booking total"]
+            in_stock.arms[0].markers,
+            vec!["did not add it to the order total"]
         );
         assert_eq!(
-            open.arms[1].markers,
-            vec!["is disabled but doesn't say booking is closed"]
+            in_stock.arms[1].markers,
+            vec!["is disabled but doesn't say it is sold out"]
         );
-        assert!(open
-            .arm_words(&open.arms[0])
-            .contains("`isEnabled()` on `/^portal-option-guest-\\d+$/` is true"));
+        assert!(in_stock
+            .arm_words(&in_stock.arms[0])
+            .contains("`isEnabled()` on `/^giftcard-amount-\\d+$/` is true"));
         // An `if` with no `else` skips its block on the other arm.
         assert_eq!(b[1].read, "count");
         assert!(b[1].arms[1].markers.is_empty());
@@ -520,19 +520,19 @@ export class Portal {
 
     #[test]
     fn a_report_says_which_arm_ran_and_a_probe_which_can_run_now() {
-        let b = &state_branches("e2e/pages/portal.ts", PAGE)[0];
+        let b = &state_branches("e2e/pages/gift-card-widget.ts", PAGE)[0];
         let report = serde_json::json!({"suites": [{"specs": [{"tests": [{"results": [{"steps": [
-            {"title": "\"Day slot\" is disabled but doesn't say booking is closed", "steps": []}
+            {"title": "\"$25 card\" is disabled but doesn't say it is sold out", "steps": []}
         ]}]}]}]}]});
         let steps = step_titles(&report);
         assert!(!executed(&b.arms[0], &steps));
         assert!(executed(&b.arms[1], &steps));
         let probe = |enabled| ProbeRecord {
             steps: vec![crate::e2e::probe::ProbeStep {
-                click: "week-0".into(),
+                click: "denomination-0".into(),
                 clicked: true,
                 states: vec![ProbeState {
-                    testid: "portal-option-guest-0".into(),
+                    testid: "giftcard-amount-0".into(),
                     visible: true,
                     enabled,
                     ..Default::default()

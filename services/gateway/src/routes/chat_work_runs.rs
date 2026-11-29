@@ -739,7 +739,7 @@ pub(crate) mod tests {
                 "01B",
                 "running",
                 "ABC-7",
-                "Embed the booking portal on the signup pages",
+                "Add gift cards to the checkout page",
                 "acme/web",
             ),
             run(
@@ -750,7 +750,7 @@ pub(crate) mod tests {
                 "acme/web",
             ),
         ];
-        let a = ask(serde_json::json!({"query": "Embed booking portal on signup page"}));
+        let a = ask(serde_json::json!({"query": "Add gift card to checkout pages"}));
         let got = best(&items, &a, 10);
         assert_eq!(got.len(), 1);
         assert_eq!(st(got[0], "run_id"), "01B");
@@ -883,7 +883,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_run_record_says_why_it_stopped_and_links_its_page() {
-        let mut item = run("01X", "failed", "ABC-9", "Embed the portal", "acme/web");
+        let mut item = run("01X", "failed", "ABC-9", "Add gift cards", "acme/web");
         item.insert(
             "error_message".into(),
             AttributeValue::S("The build failed: a missing package".into()),

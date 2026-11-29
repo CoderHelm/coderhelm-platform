@@ -1,7 +1,7 @@
 //! Chat's answer-quality evals: questions about a made-up team's code, with
 //! pass criteria checked in code.
 //!
-//! The fixture is two small repositories of an invented library booking app
+//! The fixture is two small repositories of an invented marina booking app
 //! (`northwind/harbor-api`, `northwind/harbor-web`). Each case asks one of
 //! the questions people ask Chat ("How is harbor-api put together?",
 //! "Where are refunds handled?", "What does src/jobs/expireHolds.ts do?") and
@@ -50,8 +50,8 @@ pub const WEB: &str = "northwind/harbor-web";
 const API_FILES: &[(&str, &str)] = &[
     (
         "README.md",
-        "# Harbor API\n\nThe booking service behind the Harbor library app. Patrons book slots \
-         (booths) by the night; the API holds a slot while the patron pays, confirms the booking \
+        "# Harbor API\n\nThe booking service behind the Harbor marina app. Guests book berth slots \
+         by the night; the API holds a slot while the guest pays, confirms the booking \
          when the card payment clears, and refunds cancelled bookings.\n\n## Running it\n\n\
          `npm install`, then `npm run dev`. It needs a Postgres database (`DATABASE_URL`).\n\n\
          ## Layout\n\nRoutes live in `src/routes`, business rules in `src/services`, the \
@@ -114,7 +114,7 @@ const API_FILES: &[(&str, &str)] = &[
     (
         "src/services/bookingService.ts",
         "import { db } from \"../db/pool\";\nimport { charge } from \"../payments/cardGateway\";\n\n\
-         /** Holds a slot for 30 minutes while the patron pays. */\nexport async function \
+         /** Holds a slot for 30 minutes while the guest pays. */\nexport async function \
          holdSlot(userId: string, slotId: string, nights: number) {\n  const price = await \
          nightlyPrice(slotId);\n  return db.one(\n    \"insert into bookings (user_id, slot_id, \
          nights, amount_cents, status, hold_expires_at) values ($1, $2, $3, $4, 'held', now() + \
@@ -165,7 +165,7 @@ const API_FILES: &[(&str, &str)] = &[
     (
         "src/jobs/expireHolds.ts",
         "import { db } from \"../db/pool\";\n\n/**\n * Frees slots whose hold ran out: a booking \
-         stays 'held' for 30 minutes while the\n * patron pays (see holdSlot). Runs every five \
+         stays 'held' for 30 minutes while the\n * guest pays (see holdSlot). Runs every five \
          minutes from runner.ts.\n */\nexport async function expireHolds() {\n  const { rowCount } = \
          await db.query(\n    \"update bookings set status = 'expired' where status = 'held' and \
          hold_expires_at < now()\",\n  );\n  if (rowCount) console.log(`expired ${rowCount} \
@@ -199,7 +199,7 @@ const API_FILES: &[(&str, &str)] = &[
 const WEB_FILES: &[(&str, &str)] = &[
     (
         "README.md",
-        "# Harbor web\n\nThe patron-facing Next.js site. It calls harbor-api for slots, bookings \
+        "# Harbor web\n\nThe guest-facing Next.js site. It calls harbor-api for slots, bookings \
          and refunds.\n",
     ),
     (
@@ -263,7 +263,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "where something is handled",
-        question: "Where are refunds handled, and how much does a patron get back?",
+        question: "Where are refunds handled, and how much does a guest get back?",
         uses_any: &[SEARCH_CODE, LIST_FILES, READ_FILE],
         cites: &["src/services/refundService.ts"],
         facts: &[&["issuerefund"], &["48"], &["half", "50%", "/ 2"]],
@@ -383,7 +383,7 @@ use serde_json::Value;
 pub const TEAM: &str = "TEAM#northwind";
 pub const OTHER_TEAM: &str = "TEAM#elsewhere";
 /// The ticket the report's question is about, by its title.
-pub const TITLE: &str = "Embed the booking portal on the signup pages";
+pub const TITLE: &str = "Add gift cards to the checkout page";
 
 fn run_item(
     team: &str,
@@ -424,7 +424,7 @@ pub fn work_store() -> WorkStore {
         runs: vec![
             run_item(TEAM, "01JC0000000000000000000005", "running", "HAR-31", "Add a waitlist to full slots",
                 &[("current_pass", "implement"), ("created_at", "2026-11-14T09:00:00Z"), ("updated_at", "2026-11-14T09:20:00Z")]),
-            run_item(TEAM, "01JC0000000000000000000004", "awaiting_ci", "HAR-27", "Embed the booking portal on the signup pages",
+            run_item(TEAM, "01JC0000000000000000000004", "awaiting_ci", "HAR-27", "Add gift cards to the checkout page",
                 &[("current_pass", "ci_fix"), ("created_at", "2026-11-11T15:00:00Z"), ("updated_at", "2026-11-12T10:05:00Z"),
                   ("pr_url", "https://github.com/northwind/harbor-web/pull/88")]),
             run_item(TEAM, "01JC0000000000000000000003", "failed", "HAR-12", "Refund the deposit on early cancellations",
@@ -444,7 +444,7 @@ pub fn work_store() -> WorkStore {
                 "updated": "2026-11-14T08:00:00.000+0000"})),
         ],
         prs: vec![
-            (TEAM.into(), json!({"number": 88, "title": "HAR-27: Embed the booking portal on the signup pages", "state": "open",
+            (TEAM.into(), json!({"number": 88, "title": "HAR-27: Add gift cards to the checkout page", "state": "open",
                 "draft": false, "user": {"login": "coderhelm"}, "head": {"ref": "coderhelm/har-27", "sha": "abc"},
                 "created_at": "2026-11-11T16:00:00Z", "updated_at": "2026-11-12T10:04:00Z",
                 "html_url": "https://github.com/northwind/harbor-web/pull/88"})),
@@ -684,8 +684,7 @@ pub struct WorkCase {
 pub const WORK_CASES: &[WorkCase] = &[
     WorkCase {
         name: "the latest on a ticket by its title",
-        question:
-            "What's the latest on \u{201c}Embed the booking portal on the signup pages\u{201d}?",
+        question: "What's the latest on \u{201c}Add gift cards to the checkout page\u{201d}?",
         uses_all: &[work::TICKETS, work::PULL_REQUESTS, work::RUNS],
         cites: &["ticket", "pull_request", "run"],
         facts: &[

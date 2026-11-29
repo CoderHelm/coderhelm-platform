@@ -1,29 +1,29 @@
 {
   "name": "blocking finding, fix push hits a model outage, replies, approval ask",
-  "description": "A real defect blocks the first commit. The author pushes the fix; that review fails with a Cloudflare 520 from the model API. The old reviewer posted the failure as 'changes requested' and nothing replaced it; the author then asked questions over several days and finally for the approval. The PR must end with one formal approval of the fix commit, and no reply may say it's fine to merge while CoderHelm's own request for changes stands.",
+  "description": "A defect blocks the first commit. The author pushes the fix; that review fails with a Cloudflare 520 from the model API. The old reviewer posted the failure as 'changes requested' and nothing replaced it; the author then asked questions over several days and finally for the approval. The PR must end with one formal approval of the fix commit, and no reply may say it's fine to merge while CoderHelm's own request for changes stands.",
   "steps": [
     {"push": "h1"},
     {"review": {"head": "h1", "model_output": {
       "verdict": "REQUEST_CHANGES",
-      "summary": "Adopting the scene life cycle moves app start into the scene delegate; cold-start deep links are dropped.",
-      "findings": [{"file": "ios/App/AppDelegate.swift", "line": 40, "severity": "blocking", "category": "bug", "evidence": "verified-defect",
-        "title": "Cold-start deep links are dropped", "body": "With a scene manifest, launch options no longer carry the URL; the link handler reads nothing on cold start."}]
+      "summary": "Moving checkout onto the new router drops the return address after sign-in.",
+      "findings": [{"file": "src/router/checkout.ts", "line": 27, "severity": "blocking", "category": "bug", "evidence": "verified-defect",
+        "title": "The return address is lost after sign-in", "body": "The new route guard redirects to /sign-in without a `next` parameter, so a reader who signs in mid-checkout lands on the home page with an empty cart view."}]
     }}},
     {"push": "h2"},
     {"legacy_error_review": {"head": "h2", "error": "Anthropic API error (520 <unknown status code>): error code: 520"}},
-    {"comment": {"id": 101, "text": "@coderhelm I moved React Native start into SceneDelegate and rebuild the launch options there. Does that cover cold start now?",
+    {"comment": {"id": 101, "text": "@coderhelm I pass the current path as `next` in the guard and read it after sign-in. Does that cover the checkout case now?",
       "ask_kind": "question",
-      "reply": "Yes: SceneDelegate rebuilds the launch options from the connection options, so a cold-start URL reaches the link handler where it reads it.",
+      "reply": "Yes: the guard now adds `next` with the checkout path, and the sign-in page sends the reader back there.",
       "conclusion": {"verdict_change": "none", "reason": "Answers a question about the fix.", "new_nonblocking_items": false, "revised_reply": ""},
       "review": {"head": "h2", "model_output": {
         "verdict": "APPROVE",
-        "summary": "The fix starts React Native from the scene delegate and rebuilds launch options, so cold-start links reach the handler.",
-        "findings": [{"file": "ios/App/AppDelegate.swift", "line": 120, "severity": "low", "category": "manual-check", "evidence": "verified-defect",
-          "title": "Worth a device check before a store release", "body": "Try a cold-start universal link on a device."}],
+        "summary": "The fix carries the checkout path through sign-in, so the reader returns to checkout.",
+        "findings": [{"file": "src/router/checkout.ts", "line": 31, "severity": "low", "category": "manual-check", "evidence": "verified-defect",
+          "title": "Worth a browser check before release", "body": "Sign in from checkout in a private window once."}],
         "prior": [{"index": 0, "status": "fixed"}]
       }}
     }},
-    {"comment": {"id": 102, "text": "@coderhelm all addressed and tested on a device, can you approve?",
+    {"comment": {"id": 102, "text": "@coderhelm all addressed and tested in the browser, can you approve?",
       "ask_kind": "approve_request",
       "review": {"head": "h2", "model_output": {
         "verdict": "APPROVE",

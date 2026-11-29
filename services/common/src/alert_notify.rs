@@ -180,7 +180,7 @@ const FACTS_SHOWN_ELSEWHERE: [&str; 4] = ["Alarm", "State", "Description", "Regi
 
 /// Pure: the alert's description as one plain line. Markdown headings and
 /// blank lines are dropped, and a bare heading gives way to the sentence after
-/// it ("# Airflow Task Failure\nA task has failed…" reads as the second line).
+/// it ("# Invoice Export Failure\nA task has failed…" reads as the second line).
 fn headline(description: &str, summary: &str) -> String {
     let text = [description, summary]
         .iter()
@@ -196,7 +196,7 @@ fn headline(description: &str, summary: &str) -> String {
     crate::truncate_str(line, 200).to_string()
 }
 
-/// Pure: a CloudWatch threshold reason as "Metric: **5** (alarms above 1)".
+/// Pure: a CloudWatch threshold reason as "Metric: **4** (alarms above 1)".
 fn threshold_line(facts: &[(String, String)]) -> Option<String> {
     let get = |k: &str| facts.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str());
     let value = get("Reason")?
@@ -594,13 +594,13 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    const AIRFLOW: &str = "A task has failed to run. Please check MWAA for more information.\n\
-        - Alarm: Airflow Task Failures\n\
+    const AIRFLOW: &str = "The nightly invoice export did not finish. See the job logs.\n\
+        - Alarm: Invoice Export Failures\n\
         - State: ALARM (was INSUFFICIENT_DATA)\n\
-        - Description: # Airflow Task Failure\n\
-        - Reason: Threshold Crossed: 1 out of the last 1 datapoints [5.0 (12/10/26 16:54:00)] was greater than the threshold (1.0)\n\
-        - Metric: AmazonMWAA / TaskInstanceFailures\n\
-        - Dimensions: Task=All, Environment=prod-etl, DAG=All\n\
+        - Description: # Invoice Export Failure\n\
+        - Reason: Threshold Crossed: 1 out of the last 1 datapoints [4.0 (01/15/30 02:00:00)] was greater than the threshold (1.0)\n\
+        - Metric: Acme/Billing / ExportFailures\n\
+        - Dimensions: Job=invoice-export, Stage=prod\n\
         - Statistic: AVERAGE\n\
         - Threshold: GreaterThanThreshold 1\n";
 
@@ -609,16 +609,16 @@ mod tests {
         vec![
             ("alert_cloudwatch", alert_message(&AlertCard {
                 kind: "cloudwatch_alarm",
-                title: "ALARM: Airflow Task Failures",
+                title: "ALARM: Invoice Export Failures",
                 body: AIRFLOW,
                 outcome: "CoderHelm is working on a fix in acme/etl. A follow-up card will link the pull request.",
                 alert_url: "https://app.example.com/alerts/detail?id=1",
                 console_url: Some("https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#alarmsV2:alarm/x"),
-                context: "us-east-1 · 123456789012 · 2026-10-12 17:09 UTC",
+                context: "us-east-1 · 123456789012 · 2030-01-15 02:05 UTC",
             })),
             ("alert_resolved", alert_message(&AlertCard {
                 kind: "cloudwatch_alarm",
-                title: "OK: Airflow Task Failures",
+                title: "OK: Invoice Export Failures",
                 body: AIRFLOW,
                 outcome: "",
                 alert_url: "https://app.example.com/alerts/detail?id=2",
@@ -641,19 +641,19 @@ mod tests {
                 outcome: "Notification only: no automatic fix for this alert.",
                 alert_url: "https://app.example.com/alerts/detail?id=4",
                 console_url: Some("https://console.example.com"),
-                context: "us-east-1 · 2026-10-12 17:09 UTC",
+                context: "us-east-1 · 2030-01-15 02:05 UTC",
             })),
             ("alert_recovery", alert_message(&AlertCard {
                 kind: "recovery",
                 title: "Recovered: nightly_load",
                 body: "All tasks succeeded.",
-                outcome: "Resolves the alert posted 2026-10-12 17:09 UTC.",
+                outcome: "Resolves the alert posted 2030-01-15 02:05 UTC.",
                 alert_url: "https://app.example.com/alerts/detail?id=5",
                 console_url: None,
                 context: "us-east-1",
             })),
             ("fix_with_alert", fix_message(
-                "ALARM: Airflow Task Failures",
+                "ALARM: Invoice Export Failures",
                 "acme/etl",
                 42,
                 "Retry the extract on KeyError",
@@ -706,14 +706,11 @@ mod tests {
         let (_, cw) = golden_messages().remove(0);
         let v = ChannelKind::Slack.render(&cw).to_string();
         // The threshold line, in Slack bold, and the hidden details shown.
-        assert!(
-            v.contains("TaskInstanceFailures: *5* (alarms above 1)"),
-            "{v}"
-        );
-        assert!(v.contains("*Dimensions*\\nTask=All"), "{v}");
+        assert!(v.contains("ExportFailures: *4* (alarms above 1)"), "{v}");
+        assert!(v.contains("*Dimensions*\\nJob=invoice-export"), "{v}");
         assert_eq!(
             ChannelKind::Slack.render(&cw)["blocks"][0]["text"]["text"],
-            "🔴 Airflow Task Failures"
+            "🔴 Invoice Export Failures"
         );
     }
 
@@ -827,23 +824,23 @@ mod tests {
 
     #[test]
     fn alarm_card_is_compact_with_details_hidden() {
-        let body = "A task has failed to run. Please check MWAA for more information.\n\
-            - Alarm: Airflow Task Failures\n\
+        let body = "The nightly invoice export did not finish. See the job logs.\n\
+            - Alarm: Invoice Export Failures\n\
             - State: ALARM (was INSUFFICIENT_DATA)\n\
-            - Description: # Airflow Task Failure\n\
-            - Reason: Threshold Crossed: 1 out of the last 1 datapoints [5.0 (12/10/26 16:54:00)] was greater than the threshold (1.0)\n\
-            - Metric: AmazonMWAA / TaskInstanceFailures\n\
-            - Dimensions: Task=All, Environment=prod-etl, DAG=All\n\
+            - Description: # Invoice Export Failure\n\
+            - Reason: Threshold Crossed: 1 out of the last 1 datapoints [4.0 (01/15/30 02:00:00)] was greater than the threshold (1.0)\n\
+            - Metric: Acme/Billing / ExportFailures\n\
+            - Dimensions: Job=invoice-export, Stage=prod\n\
             - Statistic: AVERAGE\n\
             - Threshold: GreaterThanThreshold 1\n";
         let card = teams(&alert_message(&AlertCard {
             kind: "cloudwatch_alarm",
-            title: "ALARM: Airflow Task Failures",
+            title: "ALARM: Invoice Export Failures",
             body,
             outcome: "",
             alert_url: "u",
             console_url: None,
-            context: "us-east-1 · 2026-10-12 17:09 UTC",
+            context: "us-east-1 · 2030-01-15 02:05 UTC",
         }));
         let c = &card["attachments"][0]["content"];
         let texts: Vec<&str> = c["body"]
@@ -855,9 +852,9 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "us-east-1 · 2026-10-12 17:09 UTC",
-                "A task has failed to run. Please check MWAA for more information.",
-                "TaskInstanceFailures: **5** (alarms above 1)",
+                "us-east-1 · 2030-01-15 02:05 UTC",
+                "The nightly invoice export did not finish. See the job logs.",
+                "ExportFailures: **4** (alarms above 1)",
             ]
         );
         let details = c["body"].as_array().unwrap().last().unwrap();

@@ -51,27 +51,27 @@ fn corpus() -> Vec<Case> {
         },
         // The small content validation (description eval, case 2).
         Case {
-            how: "cd apps/studio && npm run deploy:staging",
+            how: "cd apps/admin && npm run deploy:staging",
             why_not: "CoderHelm's GitHub App is not allowed to start workflows in this repository. grant the app \"Actions: write\"",
             owner: "a repository admin",
-            ..case(Step, "Deploy the staging Studio", Human)
+            ..case(Step, "Deploy the staging admin app", Human)
         },
         Case {
             owner: "the reviewer",
             why_not: "how a page looks is a judgement only a person can make",
-            ..case(Step, "Look at Studio: the page document, the title field", Review)
+            ..case(Step, "Look at the admin app: the book record, the subtitle field", Review)
         },
-        case(OpenItem, "Missing from the end-to-end checklist: no step lists the 17 documents over the limit. Settle: Add a checklist step owned by CoderHelm to query and post all 17 over-limit documents. Only a person can settle this: a product decision.", Do),
+        case(OpenItem, "Missing from the end-to-end checklist: no step lists the 6 records over the limit. Settle: Add a checklist step owned by CoderHelm to query and post all 6 over-limit records. Only a person can settle this: a product decision.", Do),
         // Outside-steps fixtures.
         Case {
             owner: "a content editor",
             why_not: "CoderHelm never writes production content",
-            ..case(Step, "Replace the hero block's content on production (values: title = Classes)", Human)
+            ..case(Step, "Replace the banner block's content on production (values: title = New releases)", Human)
         },
         Case {
             owner: "a content editor",
-            why_not: "only an editor picks the classes shown",
-            ..case(Step, "Replace the carousel block's content on production (values: title = Classes)", Human)
+            why_not: "only an editor picks the books shown",
+            ..case(Step, "Replace the shelf block's content on production (values: title = New releases)", Human)
         },
         Case {
             why_not: "no connection can start the rebuild job",
@@ -95,11 +95,11 @@ fn corpus() -> Vec<Case> {
             ..case(Question, "Where should the new helper live?", Decided)
         },
         case(Question, "Use the existing `title_size` field instead of creating a new one?", Decided),
-        case(Question, "What H1 and intro copy should each of the four library pages use? (Default: '{Library} Seasonal Slot Booking' plus one sentence.)", Decided),
+        case(Question, "What heading and intro copy should each of the three author pages use? (Default: 'Books by {Author}' plus one sentence.)", Decided),
         case(Question, "Should the card link open in a new tab?", Decided),
         Case {
             options: &["refund them in full", "offer a credit"],
-            ..case(Question, "Should cancelled bookings be refunded, or given a credit on the account?", Human)
+            ..case(Question, "Should cancelled orders be refunded, or given a credit on the account?", Human)
         },
         case(Question, "Should the export drop the legacy column, which deletes data older customers still read?", Human),
         // A credential.
@@ -110,7 +110,7 @@ fn corpus() -> Vec<Case> {
         // An approval the team requires.
         Case {
             why_not: "a team admin approves it on the Agent permissions page: the team's agent permission policy needs approval",
-            ..case(Step, "Deploy the production Studio", Human)
+            ..case(Step, "Deploy the production admin app", Human)
         },
     ]
 }

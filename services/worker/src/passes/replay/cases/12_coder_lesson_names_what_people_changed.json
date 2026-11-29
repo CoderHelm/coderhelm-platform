@@ -3,19 +3,19 @@
   "about": "The two coder lessons in production said only that changes in an area 'were closed without merging, needed CI fix rounds, rewritten by people' and to 'read the surrounding code and keep the change small': nothing the coder could act on, and the second was a near copy of the first with more PR numbers. A lesson now names the files people changed with their commit subjects, why a PR was closed, and what to do next, one lesson per area.",
   "case": "learning_coder_lesson",
   "input": {
-    "area": "apps/site",
+    "area": "apps/store",
     "events": [
-      { "kind": "pr_merged_edited", "pr": 21, "at": "2026-11-02T10:00:00Z", "value": 0.45, "files": ["apps/site/src/fetch.ts", "apps/site/src/hooks/useSlots.ts"], "notes": ["Use the shared fetch hook instead of a new client"] },
-      { "kind": "pr_closed_unmerged", "pr": 24, "at": "2026-11-04T10:00:00Z", "notes": ["The banner text lives in the CMS, not in code"] },
-      { "kind": "ci_fix_rounds", "pr": 24, "at": "2026-11-04T10:00:00Z", "value": 3 }
+      { "kind": "pr_merged_edited", "pr": 7, "at": "2030-04-02T09:00:00Z", "value": 0.45, "files": ["apps/store/src/fetch.ts", "apps/store/src/hooks/useWishlist.ts"], "notes": ["Use the shared request helper instead of a new client"] },
+      { "kind": "pr_closed_unmerged", "pr": 9, "at": "2030-04-05T09:00:00Z", "notes": ["The sale banner copy comes from the settings file, not from code"] },
+      { "kind": "ci_fix_rounds", "pr": 9, "at": "2030-04-05T09:00:00Z", "value": 2 }
     ]
   },
   "expect": {
     "contains": [
-      "In `apps/site`",
-      "PR #24 was closed without merging (\"The banner text lives in the CMS, not in code\")",
-      "people changed `apps/site/src/fetch.ts`, `apps/site/src/hooks/useSlots.ts` before merging (\"Use the shared fetch hook instead of a new client\")",
-      "read `apps/site/src/fetch.ts`, `apps/site/src/hooks/useSlots.ts` first"
+      "In `apps/store`",
+      "PR #9 was closed without merging (\"The sale banner copy comes from the settings file, not from code\")",
+      "people changed `apps/store/src/fetch.ts`, `apps/store/src/hooks/useWishlist.ts` before merging (\"Use the shared request helper instead of a new client\")",
+      "read `apps/store/src/fetch.ts`, `apps/store/src/hooks/useWishlist.ts` first"
     ],
     "not_contains": ["Read the surrounding code", "100%"]
   }
