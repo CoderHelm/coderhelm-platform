@@ -36,7 +36,9 @@ OSV was checked first: it has no JDK ecosystem. It lists a JDK CVE only under di
 One finding per declaration and CVE, recorded like a dependency finding (package = the image's name or the runtime's, version = the tag or value as written, manifest = the file), so tiers, cards, fix runs and pull requests work the same way.
 
 - An exact build that is affected gets a pull request when a fixed build is known in the same form: for an image, the lowest published tag of the same variant past the last affected build (from the registry's tag list: `21.0.4_7-jre` moves to `21.0.13.1_2-jre`, never to a `-jdk` or another vendor); for a version file or CI pin, the upstream fix, or the vendor's build when the source names the vendor's.
-- A line, a floating tag or a republished tag is a finding without a pull request: rebuild and redeploy (or pin a fixed build).
+- A line, a floating tag or a republished tag stands where the line's newest published build does. The newest build is the highest the advisories show was released: a fixed build a source names, or a build an advisory lists as its last affected one. When that build is past the advisory's last affected build, the finding is "Fixed on next build": rebuild and redeploy, no change to the code, at the lowest tier (P2 when on CISA's exploited list and runtime), never overdue. Only a newest build that is still affected is "No fix yet".
+- A line fixed on its next build offers an optional pull request that pins the newest fixed build when no advisory says that build is affected, in the file's own form: `.java-version` `17` and `setup-java` `java-version: '17'` become `17.0.21.1`. It opens only when a person asks for it. A Gradle toolchain or a Maven release names only the feature line and can't pin a patch build, and the finding says so. A floating image tag says to move to a tag that names a fixed build.
+- A JDK declared only to build the code (a build toolchain, a build target, a CI setup step) is build-time: the shipped app doesn't run on it, so its findings are tiered like a development dependency (P3, "not loaded at runtime"), with the reason. A JDK in a runtime image (a Dockerfile `FROM` that runs the service) and a version file stay runtime.
 - An exact build with no fixed build published yet for its vendor is a finding without a pull request, until one is.
 - Every finding names the advisory's hardware condition and its JVM flag for the time until the fix runs.
 - An image built only for an architecture the advisory says is not affected stays a finding, at the lowest tier, with the reason.
@@ -60,9 +62,9 @@ A heap overflow in the `java.util.Base64` decoder's AVX-512 VBMI intrinsic (Open
 | What the team runs | What CoderHelm says |
 |---|---|
 | `FROM eclipse-temurin:21.0.4_7-jre` | P1, pull request to the lowest fixed `_N-jre` tag once the registry has one |
-| `FROM eclipse-temurin:21-jre` | P1, rebuild and redeploy to take 21.0.13.1 |
+| `FROM eclipse-temurin:21-jre` | P3, fixed on next build: rebuild and redeploy to take 21.0.13.1 |
 | `.java-version` `17.0.15` | P1, pull request to `17.0.21.1` |
-| Gradle toolchain 21, `maven.compiler.release` 21, `setup-java` `21` | P1 each, rebuild (the line takes the fix) |
+| Gradle toolchain 21, `maven.compiler.release` 21, `setup-java` `21` | P3 each, build-time and fixed on next build; `setup-java` offers an optional pin to `21.0.13.1` |
 | `FROM --platform=linux/arm64 eclipse-temurin:21-jre` | P3, ARM64 is not affected |
 | Lambda `runtime = "java21"` | AWS-managed row |
 | `java-21-amazon-corretto-headless` 21.0.13.0.11 on `m7i` | P1 (P0 when internet-facing), `dnf upgrade --advisory ALAS2023-2026-3479` |

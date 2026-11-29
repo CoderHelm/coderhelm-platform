@@ -473,6 +473,44 @@ pub fn standing<'a>(
     (Standing::NotAffected, Some(l))
 }
 
+/// The newest build of a line the advisories show is published: a fixed
+/// build a source names, or a build an advisory lists as the last affected
+/// (it had to be released to be listed). Upstream numbering: a vendor's
+/// build counts through the upstream fix it carries (`fixed`). None when
+/// no advisory covers the line.
+pub fn newest_build(advs: &[RuntimeAdvisory], runtime: Runtime, line: &str) -> Option<String> {
+    advs.iter()
+        .filter(|a| a.runtime == runtime)
+        .filter_map(|a| a.line(line))
+        .flat_map(|l| [l.last_affected.as_str(), l.fixed.as_str()])
+        .filter(|v| !v.is_empty() && java_line(v) == line)
+        .max_by(|a, b| java_cmp(a, b))
+        .map(str::to_string)
+}
+
+/// What a line (`17`, a toolchain, a floating tag) takes on its next build
+/// for one advisory: the newest published build of the line, when it is
+/// past the advisory's last affected build. None when the newest build is
+/// still affected (or not known): no fix yet.
+pub fn next_build(adv: &RuntimeAdvisory, advs: &[RuntimeAdvisory], line: &str) -> Option<String> {
+    let l = adv.line(line)?;
+    if l.last_affected.is_empty() {
+        return None;
+    }
+    newest_build(advs, adv.runtime, line).filter(|n| java_cmp(n, &l.last_affected).is_gt())
+}
+
+/// The build a line can be pinned to: the newest published build of the
+/// line, when no advisory says it is affected. None when the newest build
+/// is still affected by one of them.
+pub fn pin_build(advs: &[RuntimeAdvisory], runtime: Runtime, line: &str) -> Option<String> {
+    let n = newest_build(advs, runtime, line)?;
+    advs.iter()
+        .filter(|a| a.runtime == runtime)
+        .all(|a| standing(a, &n, true).0 != Standing::Affected)
+        .then_some(n)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
