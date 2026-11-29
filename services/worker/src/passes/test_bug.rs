@@ -301,36 +301,21 @@ pub async fn unit_before_after(
     branch: &str,
     unit_files: &[String],
 ) -> Result<(Option<i32>, Option<i32>), String> {
-    let base_cmd = super::detect_ci_test(r.github, r.owner, r.repo, base_branch)
+    // Each new test through its own package's test script, in its folder,
+    // after that package's install (`check_plan`): never a root command
+    // with a script the root manifest lacks.
+    let repo = super::check_plan::Repo::load(r.github, r.owner, r.repo, branch, unit_files)
         .await
-        .ok_or("the repository's CI runs no unit test command Coderhelm can read")?;
-    let cmd = super::build_scoped_test_cmd(&base_cmd, unit_files)
-        .ok_or("the unit test command can't be scoped to the new tests")?;
-    let tree: Vec<String> = r
-        .github
-        .get_tree(r.owner, r.repo, branch)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    let install: Vec<Step> = unit_files
-        .first()
-        .and_then(|f| test_package::package_of(&tree, f, &|_| None))
-        .and_then(|p| test_package::check_steps(&p))
-        .map(|s| s.into_iter().filter(|s| s.kind == "install").collect())
-        .unwrap_or_default();
-    let mut steps = install.clone();
-    steps.push(Step {
-        kind: "unit",
-        cmd: cmd.clone(),
-    });
+        .ok_or("the branch's files couldn't be read")?;
+    let plan = repo.plan(unit_files);
+    let steps = super::check_plan::unit_steps(&plan)?;
     let head = r
         .github
         .get_ref(r.owner, r.repo, branch)
         .await
         .map_err(|e| e.to_string())?;
-    let (after, _) = r.run_at(&head, &steps, None).await?;
+    let (codes, out) = r.run_at(&head, &steps, None).await?;
+    let after = super::check_plan::unit_result(&plan, &steps, &codes, &out, unit_files)?;
     let base_sha = r
         .github
         .get_ref(r.owner, r.repo, base_branch)
@@ -373,11 +358,9 @@ pub async fn unit_before_after(
     if let Err(e) = r.github.delete_branch(r.owner, r.repo, &temp).await {
         warn!(error = %e, branch = %temp, "Could not delete the unit-test check branch");
     }
-    let (before, _) = result?;
-    Ok((
-        before.last().copied().flatten(),
-        after.last().copied().flatten(),
-    ))
+    let (codes, out) = result?;
+    let before = super::check_plan::unit_result(&plan, &steps, &codes, &out, unit_files)?;
+    Ok((before, after))
 }
 
 /// After the fix passes: each wait or timeout tweak in test code is taken
