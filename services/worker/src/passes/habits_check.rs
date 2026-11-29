@@ -1365,7 +1365,6 @@ pub fn install_failure(output: &str, codes: &[Option<i32>], installs: usize) -> 
 impl Bench for SandboxBench<'_> {
     async fn run(&self, files: &[String]) -> Result<Runs, String> {
         let r = &self.runner;
-        let ci_cmd = super::detect_ci_test(r.github, r.owner, r.repo, self.base_branch).await;
         let tree_full = r
             .github
             .get_tree(r.owner, r.repo, self.branch)
@@ -1396,6 +1395,22 @@ impl Bench for SandboxBench<'_> {
                 texts.insert(p, t);
             }
         }
+        // The unit-test line CI runs in these files' own package, never
+        // the first one any workflow has (`check_plan`).
+        let ci_cmd = super::check_plan::ci_test_for(
+            &super::check_plan::Repo {
+                tree: tree.clone(),
+                workflows: super::check_plan::read_workflows(
+                    r.github,
+                    r.owner,
+                    r.repo,
+                    self.branch,
+                )
+                .await,
+                texts: texts.clone(),
+            },
+            &unit,
+        );
         let read = |p: &str| texts.get(p).cloned();
         let resolved = env.as_ref().map(|(e, _)| {
             let mut e = e.clone();

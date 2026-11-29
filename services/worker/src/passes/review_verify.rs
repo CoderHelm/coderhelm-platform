@@ -36,7 +36,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Kind::Install => "install",
             Kind::Check => "check",
@@ -70,7 +70,7 @@ pub struct Plan {
 
 /// Manifests that make a folder a package, the first found in a folder
 /// deciding its language.
-const MANIFESTS: &[&str] = &[
+pub(crate) const MANIFESTS: &[&str] = &[
     "package.json",
     "Cargo.toml",
     "go.mod",
@@ -85,7 +85,7 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir == "." {
         name.to_string()
     } else {
@@ -93,7 +93,7 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-fn shown_dir(dir: &str) -> String {
+pub(crate) fn shown_dir(dir: &str) -> String {
     if dir.is_empty() {
         ".".into()
     } else {
@@ -112,7 +112,7 @@ fn q(s: &str) -> Option<String> {
     ok.then(|| format!("'{s}'"))
 }
 
-fn in_dir(dir: &str, cmd: &str) -> Option<String> {
+pub(crate) fn in_dir(dir: &str, cmd: &str) -> Option<String> {
     Some(format!("cd {} && {cmd}", q(&shown_dir(dir))?))
 }
 
@@ -215,7 +215,7 @@ fn ci_typecheck(
     })
 }
 
-fn scripts_of(manifest: Option<&str>) -> Vec<String> {
+pub(crate) fn scripts_of(manifest: Option<&str>) -> Vec<String> {
     manifest
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
         .and_then(|v| {
@@ -226,7 +226,7 @@ fn scripts_of(manifest: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn run_word(m: test_package::Manager) -> &'static str {
+pub(crate) fn run_word(m: test_package::Manager) -> &'static str {
     match m {
         test_package::Manager::Npm => "npm run",
         test_package::Manager::Pnpm => "pnpm run",
@@ -518,7 +518,7 @@ const NOT_STARTED: &[&str] = &[
 
 /// Why a failing check or test never ran, from its exit code and output;
 /// `None` when it ran and failed.
-fn not_started(code: i32, output: &str) -> Option<String> {
+pub(crate) fn not_started(code: i32, output: &str) -> Option<String> {
     let low = output.to_ascii_lowercase();
     let line = |words: &[&str]| -> String {
         output
@@ -611,6 +611,51 @@ fn notes(md: &mut String, left_out: &[String]) {
     }
 }
 
+/// How one step came out, read from its exit code and what it printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepRead {
+    /// It ran and passed.
+    Passed,
+    /// It ran and failed (this exit code): the change's.
+    Failed(i32),
+    /// It couldn't run, or failed for a reason the change has nothing to
+    /// do with: CoderHelm's own problem, and why.
+    Own(String),
+    /// It didn't run because its install failed; said with the install.
+    Skipped,
+}
+
+/// One step's result. `code` is its exit code (`None`: no result, `-1`:
+/// skipped for its failed install), `deps` the dependency files whose
+/// change can make an install fail, `changed` every file the change
+/// changes. An install fails because of the change only when the change
+/// touches one of its dependency files; a check or test that couldn't
+/// start (`not_started`) is CoderHelm's.
+pub fn read_step(
+    kind: Kind,
+    deps: &[String],
+    code: Option<i32>,
+    text: &str,
+    changed: &[String],
+) -> StepRead {
+    match code {
+        Some(0) => StepRead::Passed,
+        None => StepRead::Own("the sandbox gave no result for it".into()),
+        Some(-1) => StepRead::Skipped,
+        Some(c) => match kind {
+            Kind::Install if !deps.iter().any(|d| changed.contains(d)) => StepRead::Own(format!(
+                "the install failed (exit {c}) and the change touches none of its dependency \
+                 files"
+            )),
+            Kind::Install => StepRead::Failed(c),
+            _ => match not_started(c, text) {
+                Some(why) => StepRead::Own(why),
+                None => StepRead::Failed(c),
+            },
+        },
+    }
+}
+
 /// Reads the run's output step by step. `changed` is every file the pull
 /// request changes: an install fails because of the change only when the
 /// change touches its dependency files.
@@ -620,24 +665,11 @@ pub fn judge(plan: &Plan, changed: &[String], output: &str) -> Verification {
     let mut failed: Vec<(&Step, i32, String)> = Vec::new();
     let mut own: Vec<(&Step, String)> = Vec::new();
     for (step, (code, text)) in plan.steps.iter().zip(&results) {
-        match code {
-            Some(0) => passed.push(step),
-            None => own.push((step, "the sandbox gave no result for it".into())),
-            Some(-1) => {}
-            Some(c) => match step.kind {
-                Kind::Install if !step.deps.iter().any(|d| changed.contains(d)) => own.push((
-                    step,
-                    format!(
-                        "the install failed (exit {c}) and the change touches none of its \
-                         dependency files"
-                    ),
-                )),
-                Kind::Install => failed.push((step, *c, text.clone())),
-                _ => match not_started(*c, text) {
-                    Some(why) => own.push((step, why)),
-                    None => failed.push((step, *c, text.clone())),
-                },
-            },
+        match read_step(step.kind, &step.deps, *code, text, changed) {
+            StepRead::Passed => passed.push(step),
+            StepRead::Own(why) => own.push((step, why)),
+            StepRead::Skipped => {}
+            StepRead::Failed(c) => failed.push((step, c, text.clone())),
         }
     }
     // A step skipped for its install is the install's: said with it.

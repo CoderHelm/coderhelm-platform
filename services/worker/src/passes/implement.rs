@@ -24,44 +24,30 @@ const MAX_COMMANDS_PER_PASS: usize = 8;
 /// How long one `bash` command may run in the sandbox before it is stopped.
 const COMMAND_SECS: u64 = 480;
 
-/// The steps run_checks runs, each on its own: the derived type-check/build
-/// command (with the install), the repo's own CI format and lint commands and
-/// any other derived check (`extra`), and the repo's unit tests scoped to the
-/// test files THIS change touched. run_checks used to run only
-/// typecheck+build, so a broken test the agent wrote passed the sandbox gate
-/// and shipped a red PR; scoped + --passWithNoTests keeps it fast and avoids
-/// false-REDs from unrelated/service-dependent suites. Lint and format run
-/// because CI gates on them; as their own steps, a failure is reported
+/// The steps run_checks runs, each on its own: each changed package's
+/// install, type-check or build and changed unit tests, in its folder with
+/// the scripts its manifest has (`check_plan`, the planner the review uses
+/// too), then the repo's own CI format and lint commands and Terraform's
+/// checks (`extra`). A command already planned runs once. Lint and format
+/// run because CI gates on them; as their own steps, a failure is reported
 /// without hiding the type-check or test result.
 fn check_steps(
-    checks_cmd: &str,
+    plan: &super::review_verify::Plan,
     extra: &[super::checks::Step],
-    test_cmd: Option<&str>,
-    changed: &[String],
 ) -> Vec<super::checks::Step> {
-    use super::checks::{kinds_of, Step};
-    let mut steps = vec![Step {
-        kinds: kinds_of(checks_cmd),
-        cmd: checks_cmd.to_string(),
-        scope: None,
-    }];
-    steps.extend(extra.iter().cloned());
-    if let Some(tests) = test_cmd.and_then(|tc| super::build_scoped_test_cmd(tc, changed)) {
-        steps.push(Step {
-            kinds: vec![CheckKind::Tests],
-            cmd: tests,
-            scope: Some("only the test files this change touched; CI runs the full suite".into()),
-        });
+    let mut steps = super::check_plan::steps(plan);
+    for e in extra {
+        if !steps.iter().any(|s| s.cmd == e.cmd) {
+            steps.push(e.clone());
+        }
     }
     steps
 }
 
-/// The steps run_checks adds to the derived check command: CI's own format
-/// and lint commands, and for a repository with Terraform, a format check
-/// when CI's isn't among them and a validate of its root modules when the
-/// derived command (another stack's) doesn't validate them.
+/// The steps run_checks adds to the planned ones: CI's own format and lint
+/// commands, and for a repository with Terraform, a format check when CI's
+/// isn't among them and a validate of its root modules.
 fn extra_steps(
-    checks_cmd: Option<&str>,
     ci: &[super::checks::CiCommand],
     tf: Option<&super::terraform::TfRepo>,
 ) -> Vec<super::checks::Step> {
@@ -76,29 +62,13 @@ fn extra_steps(
                 scope: Some("Terraform formatting".into()),
             });
         }
-        if !checks_cmd.is_some_and(|c| c.contains("terraform validate")) {
-            steps.push(Step {
-                kinds: vec![CheckKind::Typecheck],
-                cmd: tf.validate_cmd(),
-                scope: Some("each Terraform root module, without its backend".into()),
-            });
-        }
+        steps.push(Step {
+            kinds: vec![CheckKind::Typecheck],
+            cmd: tf.validate_cmd(),
+            scope: Some("each Terraform root module, without its backend".into()),
+        });
     }
     steps
-}
-
-/// Whether the build, type-check and test steps passed: the verdict the
-/// finish path holds the agent to. A lint or format step's result is
-/// reported but not part of it. With no per-step result (the run stopped
-/// early), the run's own exit code decides.
-fn gate_passed(steps: &[super::checks::Step], codes: &[Option<i32>], run_passed: bool) -> bool {
-    if codes.iter().all(Option::is_none) {
-        return run_passed;
-    }
-    steps
-        .iter()
-        .zip(codes)
-        .all(|(s, c)| s.advisory() || matches!(c, Some(0)))
 }
 
 /// What run_checks tells the agent: the verdict, each command that ran with
@@ -111,7 +81,7 @@ fn checks_report(
     output: &str,
 ) -> String {
     let verdict = if passed {
-        "PASSED ✅ — every check below passed"
+        "PASSED ✅ — no check below failed because of the change"
     } else {
         "FAILED ❌ — fix the errors below (build, types, lint OR a failing test), then run_checks again"
     };
@@ -411,12 +381,6 @@ pub async fn run(
     // reads them all.
     let ci =
         super::checks::detect_ci(github, &msg.repo_owner, &msg.repo_name, &msg.base_branch).await;
-    let checks_cmd = if sandbox.is_some() {
-        super::detect_check_commands(github, &msg.repo_owner, &msg.repo_name, &msg.base_branch)
-            .await
-    } else {
-        None
-    };
     let terraform = if sandbox.is_some() {
         super::terraform::detect(
             github,
@@ -429,20 +393,30 @@ pub async fn run(
     } else {
         None
     };
-    // The repo's own unit-test command (faithful CI replica). run_checks scopes
-    // it to the changed test files each call. Root cause of shipped red PRs:
-    // run_checks ran only typecheck+build, so a broken test the agent
-    // wrote sailed through the sandbox gate and only failed once CI ran vitest.
-    let test_cmd = if sandbox.is_some() {
-        super::detect_ci_test(github, &msg.repo_owner, &msg.repo_name, &msg.base_branch).await
+    // What run_checks can check: each package the change touches is planned
+    // when the checks run (`check_plan`), in its own folder. Here only
+    // whether the repository has a package (or Terraform) at all, and the
+    // root package's install for the commands the coder runs from the root.
+    let base_tree = if sandbox.is_some() {
+        github
+            .get_tree(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+            .await
+            .map(|t| super::check_plan::Repo {
+                tree: t.into_iter().map(|e| e.path).collect(),
+                ..Default::default()
+            })
+            .ok()
     } else {
         None
     };
+    let checks_on = sandbox.is_some()
+        && (base_tree.as_ref().is_some_and(|r| r.has_packages()) || terraform.is_some());
+    let setup_install = base_tree.as_ref().and_then(|r| r.root_install());
     // The repo's own CI format and lint commands (and Terraform's checks):
     // run_checks runs each as its own step so the sandbox runs what CI gates
     // on, without a lint failure hiding the type-check or test result.
     let ci_steps = if sandbox.is_some() {
-        extra_steps(checks_cmd.as_deref(), &ci, terraform.as_ref())
+        extra_steps(&ci, terraform.as_ref())
     } else {
         Vec::new()
     };
@@ -580,7 +554,7 @@ pub async fn run(
     }
 
     // Offer the sandbox verifier only when it can actually run for this repo.
-    if sandbox.is_some() && checks_cmd.is_some() {
+    if checks_on {
         tools.push(run_checks_tool());
     }
     // Offer regeneration whenever there is a sandbox: the repository's
@@ -902,9 +876,10 @@ pub async fn run(
             state,
             graphs,
             sandbox,
-            checks_cmd,
-            test_cmd,
+            checks_on,
+            setup_install,
             ci_steps,
+            own_told: std::sync::Mutex::new(Vec::new()),
             check_results: std::sync::Mutex::new(Vec::new()),
             sandbox_record: std::sync::Mutex::new(Default::default()),
             owed: std::sync::Mutex::new(Vec::new()),
@@ -1349,7 +1324,7 @@ pub async fn run(
     // them in a step with a full window before the run finishes. A round
     // is never done on edits nothing checked.
     sandbox.refused_for_time |= checks_owed(
-        executor.write_executor.sandbox.is_some() && executor.write_executor.checks_cmd.is_some(),
+        executor.write_executor.checks_on,
         executor
             .write_executor
             .unchecked
@@ -2149,11 +2124,16 @@ struct WriteToolExecutor<'a> {
     graphs: super::code_graph::RepoGraphs,
     /// Execution sandbox (None when unconfigured). Runs the repo's real checks.
     sandbox: Option<crate::clients::sandbox::SandboxClient<'a>>,
-    /// Derived check command (None when the stack wasn't recognized).
-    checks_cmd: Option<String>,
-    /// The repo's unit-test command (faithful CI replica); run_checks scopes it
-    /// to the changed test files. None when not testable / no sandbox.
-    test_cmd: Option<String>,
+    /// run_checks can run: there is a sandbox and the repository has a
+    /// package or Terraform to check. Each run plans its checks from the
+    /// packages the branch changes (`check_plan`).
+    checks_on: bool,
+    /// The root package's install, run before a command the coder runs
+    /// from the root (`setup_for`).
+    setup_install: Option<String>,
+    /// CoderHelm's own problems the coder was already told of: each is told
+    /// once (`check_plan::own_note`).
+    own_told: std::sync::Mutex<Vec<String>>,
     /// The repo's CI format and lint commands and Terraform's checks;
     /// run_checks runs each as its own step. Empty when there are none / no
     /// sandbox.
@@ -3152,7 +3132,9 @@ impl<'a> WriteToolExecutor<'a> {
     fn check_now_note(&self) -> Option<String> {
         use std::sync::atomic::Ordering;
         let sandbox = self.sandbox.as_ref()?;
-        self.checks_cmd.as_ref()?;
+        if !self.checks_on {
+            return None;
+        }
         if !self.unchecked.load(Ordering::SeqCst) || self.time_told.load(Ordering::SeqCst) {
             return None;
         }
@@ -3497,7 +3479,7 @@ impl<'a> WriteToolExecutor<'a> {
         } else {
             parts.iter().map(String::as_str).collect()
         };
-        let mut setup = setup_for(self.checks_cmd.as_deref(), parts);
+        let mut setup = setup_for(self.setup_install.as_deref(), parts);
         if let Some(gate) = &self.policy {
             for part in &asked {
                 match gate
@@ -3612,8 +3594,7 @@ impl<'a> WriteToolExecutor<'a> {
         &self,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         use std::sync::atomic::Ordering;
-        let (Some(sandbox), Some(cmd), Some(run_id)) =
-            (&self.sandbox, &self.checks_cmd, &self.run_id)
+        let (Some(sandbox), true, Some(run_id)) = (&self.sandbox, self.checks_on, &self.run_id)
         else {
             note(LogOutcome::soft_fail("not run: no sandbox for this run"));
             return Ok(json!(
@@ -3662,17 +3643,45 @@ impl<'a> WriteToolExecutor<'a> {
             ));
         }
 
-        let changed: Vec<String> = self
-            .files_modified
-            .lock()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
-        // The owning packages' own scripts run the touched tests
-        // (`push_checks::merge_steps`), not the first workflow's test line.
+        // Every file the branch changes, this step's writes and the earlier
+        // rounds': each one's package is checked in its own folder with the
+        // scripts its manifest has (`check_plan`), never a root command.
+        let changed: Vec<String> = {
+            let mut c: Vec<String> = self
+                .files_modified
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect();
+            if let Ok(files) = self
+                .github
+                .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
+                .await
+            {
+                for f in files {
+                    if !c.contains(&f) {
+                        c.push(f);
+                    }
+                }
+            }
+            c.sort();
+            c
+        };
+        let plan = super::check_plan::read(
+            self.github,
+            &self.owner,
+            &self.repo,
+            &self.branch,
+            &changed,
+            false,
+        )
+        .await
+        .unwrap_or_default();
+        // The owning packages' own scripts run the touched tests and, when
+        // code changed, their unit suite (`push_checks::merge_steps`).
         let steps = super::push_checks::merge_steps(
-            check_steps(cmd, &self.ci_steps, self.test_cmd.as_deref(), &changed),
+            check_steps(&plan, &self.ci_steps),
             super::push_checks::package_steps(
                 self.github,
                 &self.owner,
@@ -3682,6 +3691,16 @@ impl<'a> WriteToolExecutor<'a> {
             )
             .await,
         );
+        if steps.is_empty() {
+            note(LogOutcome::soft_fail(
+                "not run: nothing the branch changes is in a package to check",
+            ));
+            return Ok(json!(
+                "Nothing to check yet: no file this branch changes is in a package CoderHelm \
+                 can check (a folder with its own manifest). Write your changes, then call \
+                 run_checks."
+            ));
+        }
         let (steps, skipped) = match self.permitted_steps(steps).await {
             Ok(v) => v,
             Err(stop) => return Err(stop),
@@ -3724,29 +3743,34 @@ impl<'a> WriteToolExecutor<'a> {
                 crate::clients::sandbox::NoResults::clear(run_id);
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
-                let codes = super::checks::step_results(&o.output, steps.len());
-                let lines: Vec<String> = steps
-                    .iter()
-                    .zip(&codes)
-                    .map(|(s, c)| super::checks::result_line(s, *c))
-                    .collect();
-                *self.sandbox_record.lock().unwrap() =
-                    super::proof::SandboxRecord::from_steps(&steps, &codes);
+                // Each step read the way the review reads it: a step that
+                // couldn't start is CoderHelm's own problem, never a red
+                // check a fix round is spent on.
+                let judged = super::check_plan::judge(&plan, &steps, &changed, &o.output);
+                let codes = judged.codes.clone();
+                let lines = judged.lines(&steps);
+                let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
+                record.failure = judged.unchecked_reason();
+                *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
                 // Lint is reported, not part of it: a lint-config quirk in the
                 // sandbox must not force a remediation pass.
-                self.last_checks_passed.store(
-                    gate_passed(&steps, &codes, o.passed),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                let passed = !judged.failed;
+                self.last_checks_passed
+                    .store(passed, std::sync::atomic::Ordering::SeqCst);
                 *self.check_results.lock().unwrap() = lines.clone();
                 let mut report = checks_report(
                     &lines,
-                    o.passed,
+                    passed,
                     o.exit_code,
                     !steps.iter().any(|s| s.kinds.contains(&CheckKind::Tests)),
                     &o.output,
                 );
+                if let Some(own) =
+                    super::check_plan::own_note(&judged.own, &mut self.own_told.lock().unwrap())
+                {
+                    report = format!("{own}\n\n{report}");
+                }
                 if let Some(blocked) = blocked_check_note(o.passed, &o.output) {
                     report = format!("{blocked}\n\n{report}");
                 }
@@ -3763,7 +3787,7 @@ impl<'a> WriteToolExecutor<'a> {
                         );
                     }
                 }
-                note(checks_outcome(o.passed, &codes));
+                note(checks_outcome(passed, &codes));
                 Ok(json!(report))
             }
             Ok(o) => {
@@ -5257,11 +5281,11 @@ mod deadline_tests {
 
 #[cfg(test)]
 mod run_checks_tests {
-    use super::{check_steps, checks_report, extra_steps, gate_passed, CheckKind};
+    use super::{check_steps, checks_report, extra_steps, CheckKind};
+    use crate::passes::check_plan::{judge, Repo};
     use crate::passes::checks::{pr_commands, Step, Workflow};
+    use crate::passes::review_verify::Plan;
     use crate::passes::terraform::TfRepo;
-
-    const TYPECHECK: &str = "pnpm install --frozen-lockfile && pnpm --filter web check-types";
 
     fn lint_step() -> Vec<Step> {
         vec![Step {
@@ -5271,44 +5295,86 @@ mod run_checks_tests {
         }]
     }
 
+    fn web() -> (Repo, Vec<String>) {
+        let files = [
+            (
+                "web/package.json",
+                r#"{"scripts":{"typecheck":"tsc","test":"vitest run"}}"#,
+            ),
+            ("web/package-lock.json", ""),
+            ("web/src/a.ts", ""),
+            ("web/src/a.test.ts", ""),
+        ];
+        let repo = Repo {
+            tree: files.iter().map(|(p, _)| p.to_string()).collect(),
+            texts: files
+                .iter()
+                .filter(|(_, t)| !t.is_empty())
+                .map(|(p, t)| (p.to_string(), t.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        (
+            repo,
+            vec!["web/src/a.test.ts".into(), "web/src/a.ts".into()],
+        )
+    }
+
     #[test]
     fn runs_what_ci_gates_on_each_as_its_own_step() {
-        let steps = check_steps(
-            TYPECHECK,
-            &lint_step(),
-            Some("pnpm test:run"),
-            &["src/a.ts".into(), "src/a.test.ts".into()],
-        );
+        let (repo, changed) = web();
+        let plan = repo.plan(&changed);
+        let steps = check_steps(&plan, &lint_step());
         let kinds: Vec<_> = steps.iter().map(|s| s.kinds.clone()).collect();
         assert_eq!(
             kinds,
             vec![
+                vec![],
                 vec![CheckKind::Typecheck],
-                vec![CheckKind::Lint],
-                vec![CheckKind::Tests]
+                vec![CheckKind::Tests],
+                vec![CheckKind::Lint]
             ]
         );
-        assert_eq!(steps[2].cmd, "pnpm test:run -- --passWithNoTests a.test.ts");
+        assert_eq!(steps[1].cmd, "cd 'web' && npm run typecheck");
+        assert!(steps[2].cmd.contains("web") && steps[2].cmd.contains("a.test.ts"));
         assert!(steps[2]
             .scope
             .as_deref()
             .unwrap()
             .contains("only the test files"));
-        // No lint in CI and no test file touched: the type-check alone.
-        assert_eq!(
-            check_steps(TYPECHECK, &[], Some("pnpm test"), &["src/a.ts".into()]).len(),
-            1
-        );
+        // No package changed: only CI's own lint line.
+        assert_eq!(check_steps(&Plan::default(), &lint_step()).len(), 1);
     }
 
     #[test]
     fn a_lint_failure_is_reported_but_never_masks_the_gate() {
-        let steps = check_steps(TYPECHECK, &lint_step(), None, &[]);
-        assert!(gate_passed(&steps, &[Some(0), Some(1)], false));
-        assert!(!gate_passed(&steps, &[Some(2), Some(0)], false));
-        // No per-step result (the run stopped early): the run's exit decides.
-        assert!(!gate_passed(&steps, &[None, None], false));
-        assert!(gate_passed(&steps, &[None, None], true));
+        let (repo, changed) = web();
+        let plan = repo.plan(&changed);
+        let steps = check_steps(&plan, &lint_step());
+        let out = |codes: &[i32]| {
+            let mut o = String::new();
+            for (n, c) in codes.iter().enumerate() {
+                if *c != 0 {
+                    o.push_str(&format!(
+                        "--- {} failed (exit {c}), last output ---\nerror\n",
+                        steps[n].label()
+                    ));
+                }
+            }
+            o.push_str("=== CoderHelm check summary ===\n");
+            for (n, c) in codes.iter().enumerate() {
+                o.push_str(&format!("CODERHELM_STEP {} {c}\n", n + 1));
+            }
+            o
+        };
+        assert!(!judge(&plan, &steps, &changed, &out(&[0, 0, 0, 1])).failed);
+        assert!(judge(&plan, &steps, &changed, &out(&[0, 2, 0, 0])).failed);
+        // No per-step result (the run stopped early): CoderHelm's, not red;
+        // the steps after the install are said with it.
+        let j = judge(&plan, &steps, &changed, "");
+        assert!(!j.failed);
+        assert_eq!(j.own.len(), 2);
+        assert!(j.codes.iter().all(Option::is_none));
     }
 
     #[test]
@@ -5329,12 +5395,7 @@ mod run_checks_tests {
         };
         let ci = pr_commands(&[lint, plan], "main");
         let validate = tf.validate_cmd();
-        let steps = check_steps(
-            &validate,
-            &extra_steps(Some(&validate), &ci, Some(&tf)),
-            None,
-            &[],
-        );
+        let steps = check_steps(&Plan::default(), &extra_steps(&ci, Some(&tf)));
         let got: Vec<(Vec<CheckKind>, &str)> = steps
             .iter()
             .map(|s| (s.kinds.clone(), s.cmd.as_str()))
@@ -5343,23 +5404,20 @@ mod run_checks_tests {
         assert_eq!(
             got,
             vec![
-                (vec![CheckKind::Typecheck], validate.as_str()),
                 (vec![CheckKind::Format], "terraform fmt -recursive -check"),
+                (vec![CheckKind::Typecheck], validate.as_str()),
             ]
         );
         assert!(steps.iter().all(|s| !s.cmd.contains("terraform plan")));
         // A format failure is reported; the validate holds the gate.
-        assert!(gate_passed(&steps, &[Some(0), Some(3)], false));
-        assert!(!gate_passed(&steps, &[Some(1), Some(0)], false));
+        assert!(steps[0].advisory() && !steps[1].advisory());
 
-        // A Go service with a Terraform folder and no CI format check: the
-        // sandbox adds both Terraform steps to the Go build.
-        let go = "go build ./... && go vet ./...";
-        let steps = extra_steps(Some(go), &[], Some(&tf));
+        // No CI format check: the sandbox adds both Terraform steps.
+        let steps = extra_steps(&[], Some(&tf));
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].cmd, "terraform fmt -recursive -check");
         assert_eq!(steps[1].cmd, validate);
-        assert!(extra_steps(Some(go), &[], None).is_empty());
+        assert!(extra_steps(&[], None).is_empty());
     }
 
     #[test]

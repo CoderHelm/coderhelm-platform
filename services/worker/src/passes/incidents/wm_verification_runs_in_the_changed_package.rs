@@ -238,6 +238,6 @@ fn the_review_reads_the_verdict_from_the_judged_run() {
     let src = include_str!("../review_pr.rs");
     assert!(src.contains("verify_failed = v.blocks();"));
     let agent = include_str!("../review_agent.rs");
-    assert!(agent.contains("rv::plan(&tree, changed_files, &workflows, &read)"));
+    assert!(agent.contains("check_plan::read(github, owner, repo, head_sha, changed_files, false)"));
     assert!(!agent.contains("super::detect_ci_test(github, owner, repo, head_sha)"));
 }

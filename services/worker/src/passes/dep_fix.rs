@@ -284,7 +284,7 @@ struct Probe<'a> {
     github: &'a GitHubClient,
     run_id: &'a str,
     sandbox: crate::clients::sandbox::SandboxClient<'a>,
-    steps: Vec<Step>,
+    checks: ProbeChecks,
     locks: Vec<(String, String)>,
     node: Option<String>,
     deadline: Option<Instant>,
@@ -327,7 +327,7 @@ impl Probe<'_> {
         };
         let specs = df::specs(bumps);
         let checks = if checks_on {
-            checks::script(&self.steps)
+            checks::script(&self.checks.steps)
         } else {
             "true".to_string()
         };
@@ -365,7 +365,8 @@ impl Probe<'_> {
         // applied, whatever the checks say.
         let applied =
             marks.is_some_and(|(a, l)| a == 0 && l == 0) && df::apply_skipped(&o.output).is_empty();
-        let codes = checks::step_results(&o.output, self.steps.len());
+        let codes = checks::step_results(&o.output, self.checks.steps.len());
+        let mut own = Vec::new();
         let checks: Vec<(String, bool)> = if applied && checks_on {
             if codes.iter().all(Option::is_none) {
                 // The checks never reported (cut short): no verdict.
@@ -377,11 +378,9 @@ impl Probe<'_> {
                     ..Default::default()
                 };
             }
-            self.steps
-                .iter()
-                .zip(&codes)
-                .map(|(s, c)| (s.label(), matches!(c, Some(0))))
-                .collect()
+            let (checks, o) = self.checks.read(&o.output);
+            own = o;
+            checks
         } else {
             vec![]
         };
@@ -390,11 +389,20 @@ impl Probe<'_> {
             .into_iter()
             .filter(|(p, _)| df::commit_path(p))
             .collect();
+        let tail = common::tail_str(&o.output, 3000).to_string();
         let mut result = ProbeResult {
             ran,
             applied,
             checks,
-            tail: common::tail_str(&o.output, 3000).to_string(),
+            // CoderHelm's own problems are said first, never as a check.
+            tail: if own.is_empty() {
+                tail
+            } else {
+                format!(
+                    "CoderHelm's own problem, not a bump's: {}\n{tail}",
+                    own.join("; ")
+                )
+            },
         };
         // The lockfile the bumps wrote, against the run's families and the
         // parents it raised: a family at two versions fails the set like
@@ -732,29 +740,88 @@ pub struct Work<'a> {
     pub file_cache: &'a crate::passes::FileCache,
 }
 
-/// The steps a probe runs: the repository's install and type-check/build,
-/// its CI's lint and format commands, and its unit tests (all of them: a
-/// dependency touches every caller).
-pub(crate) async fn probe_steps(github: &GitHubClient, msg: &TicketMessage) -> Vec<Step> {
+/// The checks a probe runs and what they are judged against: each changed
+/// package's install, type-check or build and its whole unit suite (a
+/// dependency touches every caller), each in its own folder with the
+/// scripts its manifest has (`check_plan`), then CI's lint and format
+/// commands.
+pub(crate) struct ProbeChecks {
+    pub plan: super::review_verify::Plan,
+    pub steps: Vec<Step>,
+    /// The files the plan was made for: an install fails because of the
+    /// change only when the change touches its dependency files.
+    pub changed: Vec<String>,
+}
+
+impl ProbeChecks {
+    /// Each check by name and whether it passed, from a run of
+    /// `checks::script(&self.steps)`, with CoderHelm's own problems (a
+    /// missing script or runner, an install the change has nothing to do
+    /// with) left out of the checks and said apart: they are never a check
+    /// a bump failed.
+    pub fn read(&self, output: &str) -> (Vec<(String, bool)>, Vec<String>) {
+        use super::review_verify::StepRead;
+        let j = super::check_plan::judge(&self.plan, &self.steps, &self.changed, output);
+        let checks = self
+            .steps
+            .iter()
+            .zip(&j.reads)
+            .filter_map(|(s, r)| match r {
+                StepRead::Passed => Some((s.label(), true)),
+                StepRead::Failed(_) => Some((s.label(), false)),
+                _ => None,
+            })
+            .collect();
+        (checks, j.own)
+    }
+}
+
+/// [`ProbeChecks`] for `changed` (the manifests and lockfiles a run
+/// changes), from the repository at `git_ref` and CI's commands `ci`.
+pub(crate) fn probe_checks(
+    repo: &super::check_plan::Repo,
+    ci: &[checks::CiCommand],
+    changed: Vec<String>,
+) -> ProbeChecks {
+    let plan = repo.plan_with_suites(&changed);
+    let mut steps = super::check_plan::steps(&plan);
+    steps.extend(checks::mirrored_steps(ci));
+    ProbeChecks {
+        plan,
+        steps,
+        changed,
+    }
+}
+
+/// The files a dependency run changes: each bump's lockfile or manifest,
+/// and the manifest beside a lockfile.
+pub(crate) fn bump_files(plan: &df::DepPlan, tree: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for b in &plan.bumps {
+        let dir = b.manifest.rsplit_once('/').map_or("", |(d, _)| d);
+        let beside = super::review_verify::join(dir, "package.json");
+        for p in [b.manifest.clone(), beside] {
+            if tree.contains(&p) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// [`probe_checks`] read from GitHub at `git_ref`.
+pub(crate) async fn probe_steps(
+    github: &GitHubClient,
+    msg: &TicketMessage,
+    git_ref: &str,
+    changed: Vec<String>,
+) -> ProbeChecks {
     let (o, n, base) = (&msg.repo_owner, &msg.repo_name, &msg.base_branch);
     let ci = checks::detect_ci(github, o, n, base).await;
-    let mut steps = vec![];
-    if let Some(cmd) = super::detect_check_commands(github, o, n, base).await {
-        steps.push(Step {
-            kinds: checks::kinds_of(&cmd),
-            cmd,
-            scope: None,
-        });
-    }
-    steps.extend(checks::mirrored_steps(&ci));
-    if let Some(test) = super::detect_ci_test(github, o, n, base).await {
-        steps.push(Step {
-            kinds: vec![checks::CheckKind::Tests],
-            cmd: test,
-            scope: Some("the repository's unit tests".into()),
-        });
-    }
-    steps
+    let repo = super::check_plan::Repo::load(github, o, n, git_ref, &changed)
+        .await
+        .unwrap_or_default();
+    probe_checks(&repo, &ci, changed)
 }
 
 /// Drives the run until it is done or this step's time is up.
@@ -803,7 +870,13 @@ pub async fn drive(
         github: w.github,
         run_id: w.run_id,
         sandbox,
-        steps: probe_steps(w.github, msg).await,
+        checks: probe_steps(
+            w.github,
+            msg,
+            &msg.base_branch,
+            bump_files(&run.plan, &tree),
+        )
+        .await,
         locks: tools
             .iter()
             .map(|t| (t.lockfile.clone(), t.command.clone()))
@@ -819,7 +892,7 @@ pub async fn drive(
         w.provider.scope.ctx(common::agent_policy::Agent::Coder),
         w.deadline,
     );
-    let sample = df::probe_command(&[], &probe.locks, &checks::script(&probe.steps));
+    let sample = df::probe_command(&[], &probe.locks, &checks::script(&probe.checks.steps));
     if !matches!(
         gate.check_command(&sample, "Verify security bumps in the sandbox")
             .await,

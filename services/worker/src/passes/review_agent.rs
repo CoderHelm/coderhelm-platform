@@ -2540,7 +2540,8 @@ pub fn to_postable(
 
 /// Verify the PR in the CodeBuild sandbox ("receipts"): each changed
 /// package's own checks and changed unit tests, in its folder, with the
-/// scripts its manifest has (`review_verify::plan`). `None` when the sandbox
+/// scripts its manifest has (`check_plan::read`, the planner every coder
+/// path uses too). `None` when the sandbox
 /// isn't configured or nothing could be planned. Only a check or test that
 /// ran and failed blocks (`Verification::blocks`); a run that couldn't run
 /// says so as CoderHelm's own problem and never holds the merge.
@@ -2553,52 +2554,12 @@ pub async fn verify_in_sandbox(
     head_sha: &str,
     changed_files: &[String],
 ) -> Option<super::review_verify::Verification> {
-    use super::review_verify::{self as rv, Kind, Step};
+    use super::review_verify as rv;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return None;
     }
     // Everything is read at the PR head, so the PR's own code is tested.
-    let tree: Vec<String> = github
-        .get_tree(owner, repo, head_sha)
-        .await
-        .ok()?
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    let mut workflows: Vec<(String, String)> = Vec::new();
-    if let Ok(entries) = github
-        .list_directory(owner, repo, ".github/workflows", head_sha)
-        .await
-    {
-        for e in entries
-            .iter()
-            .filter(|e| e.name.ends_with(".yml") || e.name.ends_with(".yaml"))
-        {
-            if let Ok(t) = github.read_file(owner, repo, &e.path, head_sha).await {
-                workflows.push((e.path.clone(), t));
-            }
-        }
-    }
-    let mut texts: std::collections::HashMap<String, String> = Default::default();
-    for p in common::test_env::script_files(None, &tree, changed_files) {
-        if let Ok(t) = github.read_file(owner, repo, &p, head_sha).await {
-            texts.insert(p, t);
-        }
-    }
-    let read = |p: &str| texts.get(p).cloned();
-    let mut plan = rv::plan(&tree, changed_files, &workflows, &read);
-    if !plan.steps.iter().any(|s| s.kind != Kind::Install) {
-        // Infrastructure with no package manifest: validate its modules.
-        if let Some(tf) = super::terraform::detect(github, owner, repo, head_sha, &[]).await {
-            plan.steps.push(Step {
-                kind: Kind::Check,
-                dir: ".".into(),
-                cmd: tf.validate_cmd(),
-                needs: None,
-                deps: Vec::new(),
-            });
-        }
-    }
+    let plan = super::check_plan::read(github, owner, repo, head_sha, changed_files, false).await?;
     if plan.steps.is_empty() {
         return None;
     }

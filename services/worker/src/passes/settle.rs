@@ -545,6 +545,14 @@ impl Record {
         };
     }
 
+    /// A check run read by `check_plan::judge`: a step that couldn't run
+    /// for CoderHelm's own problem is recorded as not run and why, never
+    /// as a failing check a fix round is started for.
+    pub fn record_judged(&mut self, steps: &[Step], j: &super::check_plan::Judged, output: &str) {
+        self.record_checks(steps, &j.codes, output);
+        self.checks = j.lines(steps);
+    }
+
     /// An audit run's results, recorded.
     pub fn record_audits(&mut self, read: &[dep_audit::Audited]) {
         self.audits = read.iter().map(dep_audit::Audited::line).collect();
@@ -1310,7 +1318,14 @@ async fn build(
     let node = super::detect_node_version(w.github, owner, name, w.branch).await;
     if plan.checks && !rec.checked && rec.no_result.is_empty() {
         let sb = sandbox(w).with_egress(egress.clone());
-        let mut steps = super::dep_fix::probe_steps(w.github, w.msg).await;
+        // The change's own packages, each in its folder (`check_plan`).
+        let changed = w
+            .github
+            .compare_changed_files(owner, name, &w.msg.base_branch, w.branch)
+            .await
+            .unwrap_or_default();
+        let probe = super::dep_fix::probe_steps(w.github, w.msg, w.branch, changed).await;
+        let mut steps = probe.steps.clone();
         if !audits.is_empty() {
             steps = with_min_set(steps, &min_set(w, audits).await);
         }
@@ -1345,7 +1360,13 @@ async fn build(
                         if codes.iter().all(Option::is_none) {
                             rec.no_result = "the build ended before a step reported".into();
                         } else {
-                            rec.record_checks(&steps, &codes, &o.output);
+                            let j = super::check_plan::judge(
+                                &probe.plan,
+                                &steps,
+                                &probe.changed,
+                                &o.output,
+                            );
+                            rec.record_judged(&steps, &j, &o.output);
                         }
                     }
                     Ok(o) => {
