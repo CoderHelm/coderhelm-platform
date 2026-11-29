@@ -115,32 +115,157 @@ pub fn fixed_tag(current: &str, tags: &[String], l: &LineRange) -> Option<String
     best.map(|(_, t)| t)
 }
 
-/// The fixed value for a version file or CI pin, written the way the file
-/// writes it, when one is known for its vendor.
-fn fixed_value(d: &Decl, l: &LineRange) -> Option<String> {
-    let numbers_at = d.written.find(|c: char| c.is_ascii_digit())?;
-    let rest = &d.written[numbers_at..];
-    let numeric_len = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(rest.len());
+/// The fixed value for an exact version file or CI pin, written the way
+/// the file writes it. A plain version (`17.0.15`) takes the form the tool
+/// reading it accepts ([`value_form`]); a vendor's identifier takes the
+/// vendor's fixed build when a source names it. `Err(None)`: no fixed
+/// build is named for the vendor yet; `Err(Some(why))`: one is, but this
+/// file can't be written to it.
+fn fixed_value(
+    d: &Decl,
+    l: &LineRange,
+    target: &str,
+    advs: &[RuntimeAdvisory],
+) -> Result<String, Option<String>> {
+    if plain(d) {
+        if target.is_empty() {
+            return Err(None);
+        }
+        return value_form(d, target, &l.line, advs).map_err(Some);
+    }
+    let Some(numbers_at) = d.written.find(|c: char| c.is_ascii_digit()) else {
+        return Err(None);
+    };
     let prefix = &d.written[..numbers_at];
     let to = match d.vendor.as_str() {
-        "" | "openjdk" => {
-            // A plain version (`17.0.15`): the upstream fix, nothing after it.
-            if !prefix.is_empty() || numeric_len != rest.len() {
-                return None;
-            }
-            l.fixed.clone()
-        }
         "corretto" => l
             .vendor_fixed
             .iter()
             .find_map(|v| v.strip_prefix("corretto "))
-            .map(|v| format!("{prefix}{v}"))?,
+            .map(|v| format!("{prefix}{v}"))
+            .ok_or(None)?,
         // A vendor whose fixed build no source names yet.
-        _ => return None,
+        _ => return Err(None),
     };
-    (!to.is_empty()).then_some(to)
+    if to.is_empty() {
+        Err(None)
+    } else {
+        Ok(to)
+    }
+}
+
+/// A value written as a plain version (`17`, `'17'`, `17.0.15`).
+fn plain(d: &Decl) -> bool {
+    !d.written.is_empty() && d.written.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The `actions/setup-java` distributions whose `java-version` is matched as
+/// SemVer against three-part updates, so `17.0.22` takes the newest build
+/// of that update (read in the action's installers: each turns the
+/// distribution's release into `major.minor.patch+build` and matches the
+/// request as a SemVer range). Corretto takes only a major version or a
+/// full Corretto release; the others (Oracle, GraalVM, JetBrains, Dragonwell,
+/// Kona, a local file) resolve versions their own way.
+const SEMVER_DISTRIBUTIONS: &[&str] = &[
+    "temurin",
+    "zulu",
+    "microsoft",
+    "liberica",
+    "semeru",
+    "sapmachine",
+];
+
+/// The first three numbers of a build (`17.0.22` for `17.0.22.1`).
+fn update_of(build: &str) -> Option<String> {
+    let n = java_numbers(build);
+    (n.len() >= 3).then(|| {
+        n[..3]
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+}
+
+/// Whether every build of `update` is past every advisory: its lowest build
+/// (`17.0.22` itself) is affected by none.
+fn update_clear(update: &str, advs: &[RuntimeAdvisory]) -> bool {
+    advs.iter()
+        .filter(|a| a.runtime == Runtime::Java)
+        .all(|a| standing(a, update, true).0 != Standing::Affected)
+}
+
+/// A plain-version value set so it runs `build` (or a later build of the
+/// line), in the form the tool reading the file accepts; why not otherwise.
+///
+/// - A CI step (`actions/setup-java`): for a SemVer distribution, the
+///   three-part update when every build of it is fixed (a four-part update
+///   such as `17.0.21.1` has no SemVer form: `17.0.21` also matches the
+///   affected `17.0.21` builds, a cached one included, and the respin's
+///   build number isn't in the advisories); for Corretto, a full Corretto
+///   release a source names; for a step that names no distribution, or
+///   another one, nothing.
+/// - `.java-version`: jenv and setup-java's `java-version-file` both read a
+///   three-part version, so the same rule as a SemVer distribution.
+/// - `.tool-versions` and `.sdkmanrc` name a vendor's build (`temurin-17.0.22+7`,
+///   `17.0.22-tem`), whose build number the advisories don't give.
+fn value_form(
+    d: &Decl,
+    build: &str,
+    line: &str,
+    advs: &[RuntimeAdvisory],
+) -> Result<String, String> {
+    if !plain(d) {
+        return Err(format!(
+            "`{}` isn't a plain version CoderHelm can rewrite",
+            d.written
+        ));
+    }
+    let three_part = |reader: &str| -> Result<String, String> {
+        let update = update_of(build).unwrap_or_default();
+        if !update.is_empty() && update_clear(&update, advs) {
+            return Ok(update);
+        }
+        Err(format!(
+            "{reader} a three-part version, and `{update}` would also match the affected {update} builds; the fixed build {build} is a four-part update with no form that excludes them"
+        ))
+    };
+    match d.kind {
+        DeclKind::Ci => match d.vendor.as_str() {
+            "corretto" => advs
+                .iter()
+                .filter(|a| a.runtime == Runtime::Java)
+                .filter_map(|a| a.line(line))
+                .flat_map(|l| l.vendor_fixed.iter())
+                .filter_map(|v| v.strip_prefix("corretto "))
+                .filter(|v| java_numbers(v).len() == 5 && update_clear(v, advs))
+                .max_by(|a, b| java_cmp(a, b))
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    "setup-java's Corretto takes a major version or a full Corretto release (`17.0.21.1.2`), and no source names a fixed Corretto build of this line".to_string()
+                }),
+            v if SEMVER_DISTRIBUTIONS.contains(&v) => {
+                three_part(&format!("setup-java matches `{v}` versions as SemVer:"))
+            }
+            "" => Err(
+                "the setup-java step names no `distribution`, so the form its versions take isn't known".to_string(),
+            ),
+            v => Err(format!(
+                "setup-java's `{v}` distribution resolves versions its own way, so no pinned form is written for it"
+            )),
+        },
+        DeclKind::VersionFile => match d.file.rsplit('/').next().unwrap_or(&d.file) {
+            ".java-version" => three_part("jenv and setup-java's `java-version-file` read `.java-version` as"),
+            ".tool-versions" => Err(
+                "asdf names a vendor's build in `.tool-versions` (`temurin-17.0.22+7`), and the advisories don't give the vendor's build number".to_string(),
+            ),
+            ".sdkmanrc" => Err(
+                "SDKMAN names a vendor's build in `.sdkmanrc` (`17.0.22-tem`), and the advisories don't give the vendor's build number".to_string(),
+            ),
+            _ => Err("the tool that reads this file isn't known".to_string()),
+        },
+        _ => Err("this kind of declaration can't pin a build".to_string()),
+    }
 }
 
 /// A declaration that only builds the code: a build toolchain, a build
@@ -152,17 +277,6 @@ pub fn build_only(d: &Decl) -> bool {
         d.kind,
         DeclKind::Toolchain | DeclKind::BuildTarget | DeclKind::Ci
     )
-}
-
-/// A line's declaration pinned to `build`, written the way the file writes
-/// it: a version file or a CI setup step whose value is a plain version
-/// (`17`, `'17'`) of no named vendor or of OpenJDK's numbering.
-fn pin_value(d: &Decl, build: &str) -> Option<String> {
-    if !matches!(d.kind, DeclKind::VersionFile | DeclKind::Ci) {
-        return None;
-    }
-    let plain = !d.written.is_empty() && d.written.chars().all(|c| c.is_ascii_digit() || c == '.');
-    (plain && matches!(d.vendor.as_str(), "" | "openjdk")).then(|| build.to_string())
 }
 
 /// Why a line's declaration can't take a pinned build, in words.
@@ -277,23 +391,23 @@ pub fn observations(
                                 "Fixed on next build: the newest {} build published is {n}, past the last affected {}. Rebuild and redeploy so it runs {n} or later (this {what} takes the newest build when it is built); nothing in the code has to change",
                                 l.line, l.last_affected
                             ));
-                            let pin = pin_build.as_deref().and_then(|p| pin_value(d, p));
-                            path.push(match (&pin, pin_refused(d)) {
-                                (Some(p), _) => format!(
+                            let pin = match (pin_refused(d), &pin_build) {
+                                (Some(why), _) => Err(why),
+                                (None, None) => Err(format!(
+                                    "No pin offered: the newest {} build is affected by another advisory; the rebuild still takes this fix",
+                                    l.line
+                                )),
+                                (None, Some(b)) => value_form(d, b, &l.line, advs)
+                                    .map_err(|why| format!("No pin offered: {why}; the rebuild still takes the fix")),
+                            };
+                            path.push(match &pin {
+                                Ok(p) => format!(
                                     "Optional: pin `{p}` in `{}` so no build can take an older one (a pull request when asked for)",
                                     d.file
                                 ),
-                                (None, Some(why)) => why,
-                                (None, None) if pin_build.is_none() => format!(
-                                    "No pin offered: the newest {} build is affected by another advisory; the rebuild still takes this fix",
-                                    l.line
-                                ),
-                                (None, None) => format!(
-                                    "No pin offered: `{}` isn't a plain version CoderHelm can rewrite",
-                                    d.written
-                                ),
+                                Err(why) => why.clone(),
                             });
-                            pin
+                            pin.ok()
                         }
                         None => {
                             path.push(format!(
@@ -318,15 +432,26 @@ pub fn observations(
                     t
                 }
                 _ => {
-                    let t = fixed_value(d, l);
-                    match &t {
-                        Some(t) => path.push(format!("Fix: set it to `{t}`")),
-                        None => path.push(format!(
-                            "Fix: move to {}'s build of {fixed_words} once it is published; until then use the JVM flag below",
-                            if d.vendor.is_empty() { "the distribution" } else { d.vendor.as_str() }
-                        )),
+                    let target = pin_build.clone().unwrap_or_else(|| l.fixed.clone());
+                    match fixed_value(d, l, &target, advs) {
+                        Ok(t) => {
+                            path.push(format!("Fix: set it to `{t}`"));
+                            Some(t)
+                        }
+                        Err(Some(why)) => {
+                            path.push(format!(
+                                "Fix: move to {fixed_words} or later by hand; CoderHelm doesn't write the value because {why}; until then use the JVM flag below"
+                            ));
+                            None
+                        }
+                        Err(None) => {
+                            path.push(format!(
+                                "Fix: move to {}'s build of {fixed_words} once it is published; until then use the JVM flag below",
+                                if d.vendor.is_empty() { "the distribution" } else { d.vendor.as_str() }
+                            ));
+                            None
+                        }
                     }
-                    t
                 }
             };
             path.extend(hardware_lines(adv));
@@ -718,12 +843,27 @@ mod tests {
         );
         assert_eq!(f.len(), 1);
         let (x, _) = &f[0];
-        assert_eq!(x.fixed_version.as_deref(), Some("17.0.21.1"));
+        // The fix is a four-part update (17.0.21.1): no three-part value
+        // excludes the affected 17.0.21 builds, so none is written.
+        assert!(x.fixed_version.is_none());
+        assert!(
+            x.path.iter().any(|p| p.contains("four-part update")),
+            "{:?}",
+            x.path
+        );
+        // A fix in a new update is written in the three-part form.
+        let (f, _, _) = findings_with(
+            &[update_fixed()],
+            "acme/svc",
+            &[(".java-version", "17.0.15\n")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(f[0].0.fixed_version.as_deref(), Some("17.0.22"));
         let units = sec::plan_units(&f, &cfg(), chrono::Utc::now());
         let members: Vec<&Finding> = f.iter().map(|(x, _)| x).collect();
         let body = sec::ticket_body(&units[0], &members, &cfg());
         assert!(
-            body.contains("In `.java-version`, replace the value `17.0.15` with `17.0.21.1`"),
+            body.contains("In `.java-version`, replace the value `17.0.15` with `17.0.22`"),
             "{body}"
         );
         // A vendor whose fixed build no source names: a finding, no PR.
@@ -762,16 +902,13 @@ mod tests {
             && x.next_build.as_deref() == Some("21.0.13.1")
             && x.scope == Scope::Dev
             && x.tier == Some(sec::Tier::P3)));
-        // Only the CI step's plain value can be pinned.
-        let pinned: Vec<(&str, Option<&str>)> = f
+        // Nothing is pinned: the toolchain and the build target can't, and
+        // the CI step names no distribution, so its form isn't known.
+        assert!(f.iter().all(|(x, _)| x.fixed_version.is_none()));
+        assert!(the(&f, ".github/workflows/ci.yml")
+            .path
             .iter()
-            .map(|(x, _)| (x.manifest.as_str(), x.fixed_version.as_deref()))
-            .filter(|(_, v)| v.is_some())
-            .collect();
-        assert_eq!(
-            pinned,
-            vec![(".github/workflows/ci.yml", Some("21.0.13.1"))]
-        );
+            .any(|p| p.contains("names no `distribution`")));
         assert!(f
             .iter()
             .all(|(x, _)| x.advisory.ids.contains(&"CVE-2026-114938".to_string())));
@@ -897,72 +1034,154 @@ mod tests {
         // Once a fixed build is named, both are fixed on the next build and
         // the line can be pinned past both.
         let (h, _, _) = findings_with(
-            &[older(), java4shell()],
+            &[older(), update_fixed()],
             "acme/shelf",
             &[(".java-version", "17\n")],
             &BTreeMap::new(),
         );
         assert!(h
             .iter()
-            .all(|(x, _)| x.next_build.as_deref() == Some("17.0.21.1")
-                && x.fixed_version.as_deref() == Some("17.0.21.1")));
+            .all(|(x, _)| x.next_build.as_deref() == Some("17.0.22")
+                && x.fixed_version.as_deref() == Some("17.0.22")));
     }
 
-    /// (f) The optional pin, per file kind: a version file and a CI setup
-    /// step take the build as written; a Gradle toolchain can't pin a patch.
+    /// [`java4shell`] had its 17 line been fixed in a new update (`17.0.22`)
+    /// rather than a four-part respin (`17.0.21.1`).
+    fn update_fixed() -> RuntimeAdvisory {
+        let mut a = java4shell();
+        for l in a.lines.iter_mut().filter(|l| l.line == "17") {
+            l.fixed = "17.0.22".into();
+        }
+        a
+    }
+
+    fn setup_java(distribution: &str) -> String {
+        let with = if distribution.is_empty() {
+            String::new()
+        } else {
+            format!("          distribution: {distribution}\n")
+        };
+        format!("    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-java@v4\n        with:\n{with}          java-version: '17'\n      - run: ./gradlew build\n")
+    }
+
+    /// (f) The optional pin, in the form the tool reading the file accepts:
+    /// setup-java matches its SemVer distributions' three-part updates,
+    /// Corretto takes a full Corretto release, jenv and setup-java read
+    /// `.java-version` as three parts; asdf and SDKMAN name a vendor's build
+    /// the advisories don't give, a step without a distribution has no known
+    /// form, and a Gradle toolchain can't pin a patch build.
     #[test]
     fn a_line_offers_an_optional_pin_in_the_form_the_file_uses() {
-        let (f, _, _) = findings_of(
-            "acme/shelf",
-            &[
-                (".java-version", "17\n"),
-                (".github/workflows/build.yml", "      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: '17'\n"),
-                ("app/build.gradle.kts", "kotlin { jvmToolchain(17) }\n"),
-            ],
-            &BTreeMap::new(),
-        );
+        let files: Vec<(String, String)> = vec![
+            (".java-version".into(), "17\n".into()),
+            (".tool-versions".into(), "java 17\n".into()),
+            (".sdkmanrc".into(), "java=17\n".into()),
+            (
+                ".github/workflows/temurin.yml".into(),
+                setup_java("temurin"),
+            ),
+            (".github/workflows/zulu.yml".into(), setup_java("'zulu'")),
+            (
+                ".github/workflows/corretto.yml".into(),
+                setup_java("corretto"),
+            ),
+            (".github/workflows/oracle.yml".into(), setup_java("oracle")),
+            (".github/workflows/none.yml".into(), setup_java("")),
+            (
+                "app/build.gradle.kts".into(),
+                "kotlin { jvmToolchain(17) }\n".into(),
+            ),
+        ];
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let pins = |f: &[(Finding, FindingState)]| -> BTreeMap<String, Option<String>> {
+            f.iter()
+                .map(|(x, _)| (x.manifest.clone(), x.fixed_version.clone()))
+                .collect()
+        };
+        let why = |f: &[(Finding, FindingState)], m: &str, words: &str| {
+            let x = the(f, m);
+            assert!(x.fixed_version.is_none(), "{m}");
+            assert!(
+                x.path
+                    .iter()
+                    .any(|p| p.starts_with("No pin offered") && p.contains(words)),
+                "{m}: {:?}",
+                x.path
+            );
+        };
+        // Fixed in a new update: every reader that takes three parts gets it.
+        let (f, _, _) = findings_with(&[update_fixed()], "acme/shelf", &files, &BTreeMap::new());
+        let s = |v: &str| Some(v.to_string());
         assert_eq!(
-            the(&f, ".java-version").fixed_version.as_deref(),
-            Some("17.0.21.1")
+            pins(&f),
+            BTreeMap::from([
+                (".java-version".to_string(), s("17.0.22")),
+                (".tool-versions".to_string(), None),
+                (".sdkmanrc".to_string(), None),
+                (".github/workflows/temurin.yml".to_string(), s("17.0.22")),
+                (".github/workflows/zulu.yml".to_string(), s("17.0.22")),
+                (
+                    ".github/workflows/corretto.yml".to_string(),
+                    s("17.0.21.1.2")
+                ),
+                (".github/workflows/oracle.yml".to_string(), None),
+                (".github/workflows/none.yml".to_string(), None),
+                ("app/build.gradle.kts".to_string(), None),
+            ])
         );
+        why(&f, ".tool-versions", "asdf names a vendor's build");
+        why(&f, ".sdkmanrc", "SDKMAN names a vendor's build");
+        why(
+            &f,
+            ".github/workflows/oracle.yml",
+            "`oracle` distribution resolves versions its own way",
+        );
+        why(&f, ".github/workflows/none.yml", "names no `distribution`");
+        assert!(the(&f, "app/build.gradle.kts")
+            .path
+            .iter()
+            .any(|p| p.contains("can't pin a patch build")));
+        // Fixed only in a four-part respin: no three-part value excludes the
+        // affected builds, so only Corretto's full release is written.
+        let (g, _, _) = findings_with(&[java4shell()], "acme/shelf", &files, &BTreeMap::new());
         assert_eq!(
-            the(&f, ".github/workflows/build.yml")
+            the(&g, ".github/workflows/corretto.yml")
                 .fixed_version
                 .as_deref(),
-            Some("17.0.21.1")
+            Some("17.0.21.1.2")
         );
-        let gradle = the(&f, "app/build.gradle.kts");
-        assert!(gradle.fixed_version.is_none());
-        assert!(
-            gradle
-                .path
-                .iter()
-                .any(|p| p.contains("can't pin a patch build")),
-            "{:?}",
-            gradle.path
+        why(&g, ".java-version", "four-part update");
+        why(
+            &g,
+            ".github/workflows/temurin.yml",
+            "`17.0.21` would also match the affected 17.0.21 builds",
         );
-        // Optional: nothing opens by itself; asked for, the pin is a PR.
+        // Optional: nothing opens by itself; asked for, each pin is a change.
         assert!(sec::plan_units(&f, &cfg(), chrono::Utc::now()).is_empty());
         let ids: Vec<String> = f.iter().map(|(x, _)| x.id.clone()).collect();
         let (units, skipped) = sec::manual_units(&f, &ids, &cfg(), chrono::Utc::now());
-        assert_eq!(skipped.len(), 1, "the toolchain: {skipped:?}");
-        let bumps: Vec<(&str, &str, &str)> = units
+        assert_eq!(skipped.len(), 5, "{skipped:?}");
+        let bumps: BTreeSet<(&str, &str, &str)> = units
             .iter()
             .flat_map(|u| u.bumps.iter())
             .map(|b| (b.manifest.as_str(), b.from.as_str(), b.to.as_str()))
             .collect();
-        assert!(
-            bumps.contains(&(".java-version", "17", "17.0.21.1")),
-            "{bumps:?}"
-        );
-        assert!(
-            bumps.contains(&(".github/workflows/build.yml", "17", "17.0.21.1")),
-            "{bumps:?}"
+        assert_eq!(
+            bumps,
+            BTreeSet::from([
+                (".java-version", "17", "17.0.22"),
+                (".github/workflows/temurin.yml", "17", "17.0.22"),
+                (".github/workflows/zulu.yml", "17", "17.0.22"),
+                (".github/workflows/corretto.yml", "17", "17.0.21.1.2"),
+            ])
         );
         let members: Vec<&Finding> = f.iter().map(|(x, _)| x).collect();
         let body = ticket_body(&units[0], &members);
         assert!(
-            body.contains("replace the value `17` with `17.0.21.1`"),
+            body.contains("replace the value `17` with `17.0.22`"),
             "{body}"
         );
         assert!(body.contains("optional change pins"), "{body}");
