@@ -19,9 +19,9 @@ use super::fixture::fn_src;
 use crate::passes::own_review_ledger::{self, Ledger, Settled};
 use crate::passes::round_agree;
 
-const P1: &str = "A parallel structure next to an existing one (`dags/utils/booking_common.py`)";
-const P2: &str = "A parallel structure next to an existing one (`dags/pipeline.py`)";
-const P3: &str = "A parallel structure next to an existing one (`dags/utils/activity_map.py`)";
+const P1: &str = "A parallel structure next to an existing one (`etl/invoices/totals.py`)";
+const P2: &str = "A parallel structure next to an existing one (`etl/run_nightly.py`)";
+const P3: &str = "A parallel structure next to an existing one (`etl/invoices/tax_map.py`)";
 
 #[test]
 fn a_style_finding_that_moves_is_one_item_and_then_a_note() {
@@ -30,7 +30,7 @@ fn a_style_finding_that_moves_is_one_item_and_then_a_note() {
     l.observe(&[P1.to_string()], "");
     for (i, now) in [P2, P3].iter().enumerate() {
         l.start_round(&[l.findings[0].item.clone()]);
-        l.end_round(vec![], "Folded the helper into the existing mapping.");
+        l.end_round(vec![], "Folded the helper into the existing tax map.");
         l.observe(&[now.to_string()], "");
         assert_eq!(l.findings.len(), 1, "round {i}: the same item");
     }
@@ -40,8 +40,8 @@ fn a_style_finding_that_moves_is_one_item_and_then_a_note() {
     assert!(l.settled_item(P3).is_some());
     // A finding about behaviour still needs the same file.
     assert!(!own_review_ledger::same_finding(
-        "Live impact on tours is not measured (`dags/pipeline.py:1046`)",
-        "Live impact on tours is not measured (`dags/other.py:10`)"
+        "Live impact on invoices is not measured (`etl/run_nightly.py:310`)",
+        "Live impact on invoices is not measured (`etl/other.py:20`)"
     ));
     // The review demotes the noted style finding: never a block.
     let src = include_str!("../review_pr.rs");
@@ -52,15 +52,15 @@ fn a_style_finding_that_moves_is_one_item_and_then_a_note() {
 #[test]
 fn a_later_round_never_undoes_a_review_fix_without_saying_why() {
     let fix = vec![(
-        "abcdef1000".to_string(),
+        "feedbeef00".to_string(),
         vec![(
-            "src/drawer-client.tsx".to_string(),
-            "@@\n-document.addEventListener('visibilitychange', onHide);\n-return () => document.removeEventListener('visibilitychange', onHide);\n-sendDrawerLeft(state);\n+window.addEventListener('visibilitychange', onHide, true);\n+return () => window.removeEventListener('visibilitychange', onHide, true);\n+queueDrawerLeft(state);\n".to_string(),
+            "src/cart/mini-cart-client.tsx".to_string(),
+            "@@\n-document.addEventListener('visibilitychange', onHide);\n-return () => document.removeEventListener('visibilitychange', onHide);\n-sendCartClosed(state);\n+window.addEventListener('visibilitychange', onHide, true);\n+return () => window.removeEventListener('visibilitychange', onHide, true);\n+queueCartClosed(state);\n".to_string(),
         )],
     )];
     let later = vec![(
-        "src/drawer-client.tsx".to_string(),
-        "@@\n-window.addEventListener('visibilitychange', onHide, true);\n-return () => window.removeEventListener('visibilitychange', onHide, true);\n-queueDrawerLeft(state);\n+document.addEventListener('visibilitychange', onHide);\n+return () => document.removeEventListener('visibilitychange', onHide);\n+sendDrawerLeft(state);\n".to_string(),
+        "src/cart/mini-cart-client.tsx".to_string(),
+        "@@\n-window.addEventListener('visibilitychange', onHide, true);\n-return () => window.removeEventListener('visibilitychange', onHide, true);\n-queueCartClosed(state);\n+document.addEventListener('visibilitychange', onHide);\n+return () => document.removeEventListener('visibilitychange', onHide);\n+sendCartClosed(state);\n".to_string(),
     )];
     let u = round_agree::undoes(&fix, &later);
     assert_eq!(u.len(), 1);

@@ -1,9 +1,9 @@
-//! o. A requester left a five-point change request on a pull request
+//! o. A requester left a numbered change request on a pull request
 //! CoderHelm opened, and asked for no comments on the pull request. The
-//! feedback round did all five, then the sandbox test step broke on
+//! feedback round did every point, then the sandbox test step broke on
 //! CoderHelm's own setup, so the round was held: "Review fix held — not
 //! landed; its WIP branch is kept". The run completed with nothing on its
-//! record about the held round. The next day the owner commented a bare
+//! record about the held round. Later the owner commented a bare
 //! `@coderhelm` on the pull request to get that work landed. The gateway
 //! read a bare mention as the re-review command, the reviewer posted a
 //! fresh verdict, and nothing landed.
@@ -28,8 +28,8 @@ use common::run_round::{self, Incomplete, Kind, Round};
 /// What happened instead: a review of the head.
 const OLD: &str = "Review";
 
-const FIVE: &str = "1. Break ties by id\n2. Keep updated_at advancing\n3. Warn once per run\n\
-                    4. Count skipped rows\n5. Test the tie";
+const ASKED: &str = "1. Round invoice totals to cents\n2. Keep the export order stable\n\
+                     3. Name the currency in the header\n4. Test the rounding";
 
 fn wip() -> String {
     run_round::wip_branch(BRANCH)
@@ -41,7 +41,7 @@ fn held_record() -> Incomplete {
         Kind::Feedback,
         0,
         "ccc3333",
-        FIVE,
+        ASKED,
         false,
         chrono::Utc::now(),
     );
@@ -49,7 +49,7 @@ fn held_record() -> Incomplete {
     Incomplete::held(
         &r,
         "Full test suite FAILED (exit 2) in CoderHelm's own setup",
-        "2030-03-12T21:34:45Z",
+        "2030-04-02T09:00:00Z",
     )
 }
 
@@ -93,42 +93,38 @@ fn a_bare_mention_resumes_the_held_round_never_a_review() {
     assert_eq!(route, MentionRoute::ResumeWork);
     let end = ending_for(route, Some(&work), false);
     assert!(end.says(
-        "on the run and the ticket: Picking up the held changes from 2030-03-12 21:34 UTC: \
+        "on the run and the ticket: Picking up the held changes from 2030-04-02 09:00 UTC: \
          re-running the checks with the current setup, then landing them."
     ));
     end.never_says(OLD);
 
-    // The resumed round is asked the five points first, then the mention.
+    // The resumed round is asked the numbered points first, then the mention.
     let body = work.round_body("@coderhelm");
-    assert!(body.contains(FIVE));
+    assert!(body.contains(ASKED));
     assert!(body.contains("don't redo or revert them"));
 }
 
 #[test]
 fn a_round_held_before_the_record_kept_it_is_found_on_its_wip_branch() {
     let mut gh = FakeGitHub::new();
-    gh.commit(
-        "feedback",
-        &wip(),
-        &[("apps/web/src/lib/cards.ts", "export const tie = 'id';\n")],
-    );
+    gh.commit("feedback", &wip(), &[("etl/totals.py", "ROUND_TO = 2\n")]);
     // GitHub's compare of the pull request's branch with the WIP.
     let mut compare = gh.compare(&wip());
     compare["ahead_by"] = 2.into();
     compare["merge_base_commit"] = serde_json::json!({"sha": "ccc3333"});
     compare["commits"] = serde_json::json!([
-        {"commit": {"committer": {"date": "2030-03-12T21:34:40Z"}}}
+        {"commit": {"committer": {"date": "2030-04-02T08:59:00Z"}}}
     ]);
     let mut work = Outstanding::from_wip_compare(&wip(), &compare).unwrap();
     assert!(work.held);
     assert_eq!(work.base_sha, "ccc3333");
     // What it was asked: the person's last review before it stopped.
     let reviews = serde_json::json!([
-        {"user": {"login": "lead", "type": "User"}, "body": FIVE, "submitted_at": "2030-03-12T21:26:30Z"},
-        {"user": {"login": "coderhelm[bot]", "type": "Bot"}, "body": "APPROVE", "submitted_at": "2030-03-13T00:20:14Z"}
+        {"user": {"login": "dev-b", "type": "User"}, "body": ASKED, "submitted_at": "2030-04-02T08:30:00Z"},
+        {"user": {"login": "coderhelm[bot]", "type": "Bot"}, "body": "APPROVE", "submitted_at": "2030-04-02T11:00:00Z"}
     ]);
     work.requests = held_work::requests_from_reviews(&reviews, &work.since);
-    assert_eq!(work.requests, FIVE);
+    assert_eq!(work.requests, ASKED);
     assert_eq!(
         held_work::mention_route(true, false, true),
         MentionRoute::ResumeWork

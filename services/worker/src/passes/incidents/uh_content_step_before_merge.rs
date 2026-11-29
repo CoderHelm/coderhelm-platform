@@ -1,7 +1,8 @@
-//! uh. A feature put structured data on library pages from addresses in the
-//! CMS. Staging had none, so the change carried a migration to fill them,
-//! and its own end-to-end test failed by name until the migration ran
-//! ("... is incomplete in this dataset; run apps/studio/migrations/...").
+//! uh. A feature put product structured data on book pages from the ISBN
+//! and price fields of the content admin. Staging books had no ISBNs, so
+//! the change carried a backfill, and its own end-to-end test failed by
+//! name until the backfill ran (the error named the dataset as incomplete
+//! and said which migration to run).
 //! The plan made running that migration CoderHelm's step and told the
 //! person "Needed from you: nothing", but the repository had no staging
 //! CMS write connection, which CoderHelm only found after the pull request
@@ -26,9 +27,9 @@ use super::fixture::fn_src;
 use crate::passes::{feature::checklist, outside_work, resume, review_rules};
 use common::content_gap::{self, Verdict};
 
-/// The failing check's error, as the report gave it (names made generic).
-const CAUSE: &str = "Error: libraryPage /library-a metadata.address is incomplete in this dataset; run apps/studio/migrations/fill-library-addresses";
-const FIXTURES: &str = "Error: Slot date \"e2e-callout-expired\" is missing from the Slot Indexes: run the add-callout-e2e-fixtures migration on the staging dataset.";
+/// The failing check's error.
+const CAUSE: &str = "Error: book /books/example-title has no isbn and is incomplete in this dataset; run apps/admin/migrations/backfill-isbn";
+const FIXTURES: &str = "Error: coupon \"e2e-spring-sale\" is missing from the coupon list: run the seed-e2e-coupons migration on the staging dataset.";
 
 fn decision(migration: &str, how: &str) -> crate::passes::fix_location::FixDecision {
     serde_json::from_value(serde_json::json!({
@@ -42,7 +43,7 @@ fn decision(migration: &str, how: &str) -> crate::passes::fix_location::FixDecis
                 {"step": "Dry run, then run the migration on staging", "by": "coderhelm",
                  "owner": "CoderHelm", "kind": "migration", "target": "staging", "how": how,
                  "migration": migration,
-                 "result": "not done: o/web has no staging CMS write connection; grant: add one in Settings, repository, Staging CMS (a staging-only write token)"},
+                 "result": "not done: acme/shop has no staging CMS write connection; grant: add one in Settings, repository, Staging CMS (a staging-only write token)"},
                 {"step": "Tag the production release after approval", "by": "coderhelm",
                  "owner": "CoderHelm", "kind": "deploy", "target": "production"}
             ]
@@ -54,8 +55,8 @@ fn decision(migration: &str, how: &str) -> crate::passes::fix_location::FixDecis
 #[test]
 fn a_test_waiting_on_the_changes_own_blocked_migration_ends_the_loop() {
     let d = decision(
-        "apps/studio/migrations/fill-library-addresses/index.ts",
-        "cd apps/studio && npx sanity migration run fill-library-addresses --dataset staging",
+        "apps/admin/migrations/backfill-isbn/index.ts",
+        "cd apps/admin && pnpm content migrate backfill-isbn --env staging",
     );
     let steps = resume::content_steps(&d);
     // The change's own `this_pr` task is not an outside step.
@@ -63,8 +64,8 @@ fn a_test_waiting_on_the_changes_own_blocked_migration_ends_the_loop() {
     assert!(steps[0].blocked && steps[0].writes_content && !steps[0].done);
     match content_gap::classify(CAUSE, true, &steps) {
         Verdict::AwaitsStep { gap, step } => {
-            assert!(step.contains("fill-library-addresses"), "{step}");
-            let sec = content_gap::section(&gap, &step, "Deploy Staging");
+            assert!(step.contains("backfill-isbn"), "{step}");
+            let sec = content_gap::section(&gap, &step, "stage-deploy");
             assert!(sec.contains("Before merge"));
             assert!(sec.contains("spent no CI fix round"));
             assert!(sec.contains("ready for review"));
@@ -74,8 +75,8 @@ fn a_test_waiting_on_the_changes_own_blocked_migration_ends_the_loop() {
     }
     // The second run's shape: fixtures a migration adds.
     let d = decision(
-        "apps/studio/migrations/add-callout-e2e-fixtures/index.ts",
-        "cd apps/studio && npx sanity migration run add-callout-e2e-fixtures --dataset staging",
+        "apps/admin/migrations/seed-e2e-coupons/index.ts",
+        "cd apps/admin && pnpm content migrate seed-e2e-coupons --env staging",
     );
     assert!(matches!(
         content_gap::classify(FIXTURES, true, &resume::content_steps(&d)),
@@ -92,7 +93,7 @@ fn a_test_waiting_on_the_changes_own_blocked_migration_ends_the_loop() {
 
 #[test]
 fn a_build_that_fails_on_missing_content_is_made_tolerant_never_retried() {
-    let d = decision("apps/studio/migrations/fill-library-addresses/index.ts", "");
+    let d = decision("apps/admin/migrations/backfill-isbn/index.ts", "");
     // No failing test: the build or deploy failed on the content.
     match content_gap::classify(CAUSE, false, &resume::content_steps(&d)) {
         Verdict::TolerateFirst(g) => {
@@ -126,7 +127,7 @@ fn the_ci_loop_reads_the_gap_before_it_claims_a_fix_round() {
 
 #[test]
 fn the_plan_makes_a_staging_content_step_with_no_connection_a_persons() {
-    let d = decision("apps/studio/migrations/fill-library-addresses/index.ts", "");
+    let d = decision("apps/admin/migrations/backfill-isbn/index.ts", "");
     let c = d.outside_change.unwrap();
     let a = outside_work::Abilities::default();
     assert!(!a.staging_write);
@@ -149,9 +150,9 @@ fn the_plan_makes_a_staging_content_step_with_no_connection_a_persons() {
 
 #[test]
 fn code_that_throws_on_missing_content_is_flagged_by_the_checklist_and_the_review() {
-    let patch = "@@ -0,0 +1,6 @@\n+export async function libraryJsonLd(slug: string) {\n+  const library = await client.fetch(queryLibrary, { slug });\n+  if (!library?.metadata?.address) {\n+    throw new Error(`library ${slug} address is missing; run the migration`);\n+  }\n+}\n";
+    let patch = "@@ -0,0 +1,6 @@\n+export async function bookJsonLd(slug: string) {\n+  const book = await client.fetch(queryBook, { slug });\n+  if (!book?.isbn) {\n+    throw new Error(`book ${slug} has no isbn; run the backfill`);\n+  }\n+}\n";
     let files = vec![(
-        "apps/web/src/lib/library-jsonld.ts".to_string(),
+        "apps/storefront/src/lib/book-structured-data.ts".to_string(),
         "added".to_string(),
         patch.to_string(),
     )];
@@ -166,7 +167,7 @@ fn code_that_throws_on_missing_content_is_flagged_by_the_checklist_and_the_revie
     };
     assert_eq!(checklist::failing(&checklist::static_items(&f)).len(), 1);
     // The same check in an end-to-end spec is its own rule (fail by name).
-    assert!(content_gap::content_throws("e2e/tests/site/seo.spec.ts", patch).is_empty());
+    assert!(content_gap::content_throws("e2e/specs/product-page.spec.ts", patch).is_empty());
     let review = include_str!("../review_pr.rs");
     assert!(review.contains("diff_check_findings(&files"));
     let rules = include_str!("../review_rules.rs");

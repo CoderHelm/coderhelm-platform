@@ -48,10 +48,10 @@ fn body(src: &'static str, sig: &str) -> &'static str {
 
 fn e2e() -> Job {
     Job {
-        name: "E2E after staging deploy".into(),
+        name: "e2e (stage)".into(),
         status: "completed".into(),
         conclusion: "failure".into(),
-        url: "https://github.com/acme/acme-web/actions/runs/9/job/2".into(),
+        url: "https://github.com/acme/shop/actions/runs/9/job/2".into(),
         suite_id: 9,
         head_sha: MERGE.into(),
         ..Default::default()
@@ -99,7 +99,7 @@ fn a_job_that_fails_on_main_without_the_merge_is_named_not_blamed() {
         said.starts_with("🟡 **Post-merge health check: nothing failed because of this merge**")
     );
     assert!(said.contains(
-        "Failed, but not blamed on this merge: [**E2E after staging deploy**](https://github.com/acme/acme-web/actions/runs/9/job/2) (it failed on 3 of the 10 runs before this one on `main`)."
+        "Failed, but not blamed on this merge: [**e2e (stage)**](https://github.com/acme/shop/actions/runs/9/job/2) (it failed on 3 of the 10 runs before this one on `main`)."
     ));
     assert!(!said.contains("FAILED") && !said.contains("NEW"));
     assert!(!said.contains("rolled back"));
@@ -150,7 +150,7 @@ fn an_unreadable_record_is_red_without_a_revert() {
     assert!(matches!(s.verdict, Verdict::Failed(ref f) if f.len() == 1));
     assert!(s.confirmed.is_empty());
     let said = render_with(MERGE, &s.verdict, &[], &s.notes);
-    assert!(said.contains("No revert for [**E2E after staging deploy**]"));
+    assert!(said.contains("No revert for [**e2e (stage)**]"));
     assert!(said.contains("could not read its recent runs"));
 }
 

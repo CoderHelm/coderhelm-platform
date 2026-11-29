@@ -30,30 +30,30 @@ use crate::passes::review_policy::{hold_late_blockers, Round, UpFront, LATE_NOTE
 use crate::passes::review_rules::wider_findings;
 use std::collections::{HashMap, HashSet};
 
-const FILTERS: &str = "apps/web/src/utils/filterMaps.ts";
-const TEST: &str = "apps/web/src/test/components/filter-nav-wing-grid.test.tsx";
+const FILTERS: &str = "apps/storefront/lib/genre-index.ts";
+const TEST: &str = "apps/storefront/test/genre-picker.test.tsx";
 
 fn the_two() -> Vec<Finding> {
     wider_findings(&[
         Widening {
             kind: Kind::Parallel,
             path: FILTERS.into(),
-            what: "`dedupeWingOptionsBySlug` next to the existing `dedupeWingsBySlug`".into(),
+            what: "`uniqueGenreOptionsByKey` next to the existing `uniqueGenresByKey`".into(),
         },
         Widening {
             kind: Kind::TestSize,
             path: TEST.into(),
-            what: "240 added lines against 40 lines of changed code".into(),
+            what: "300 added lines against 25 lines of changed code".into(),
         },
     ])
 }
 
-/// Round 4 changed only `FilterNav.tsx`; the two findings sit in files the
+/// Round 4 changed only `GenrePicker.tsx`; the two findings sit in files the
 /// rounds since the previous review never touched.
 fn changed_since_previous() -> HashMap<String, HashSet<u64>> {
     [(
-        "apps/web/src/components/blocks/FilterNav.tsx".to_string(),
-        HashSet::from([88, 89, 90]),
+        "apps/storefront/components/GenrePicker.tsx".to_string(),
+        HashSet::from([31, 32]),
     )]
     .into()
 }
@@ -80,7 +80,7 @@ fn a_check_newer_than_the_previous_review_is_not_a_miss_and_never_blocks() {
             changed_since_previous: Some(&changed),
             earlier_threads: &[],
             person_spoke: false,
-            previous_review_at: "2026-11-16T23:21:58Z",
+            previous_review_at: "2025-06-01T09:00:00Z",
         },
     );
     assert!(findings.is_empty());
@@ -112,7 +112,7 @@ fn a_finding_the_previous_review_missed_is_a_recorded_note_and_this_rounds_work(
             changed_since_previous: Some(&changed),
             earlier_threads: &[],
             person_spoke: false,
-            previous_review_at: "2026-11-18T10:00:00Z",
+            previous_review_at: "2030-04-03T09:00:00Z",
         },
     );
     assert_eq!(late.missed.len(), 2);
@@ -211,16 +211,16 @@ fn a_review_cut_by_its_steps_goes_on_in_a_second_pass() {
     assert_eq!(review_agent::opened_files(&messages), vec![FILTERS]);
     let first: review_agent::ReviewOutput = serde_json::from_value(serde_json::json!({
         "summary": "First pass.",
-        "findings": [{"file": FILTERS, "line": 3, "title": "Dropdown lists one wing twice", "body": "b"}]
+        "findings": [{"file": FILTERS, "line": 3, "title": "Picker shows Poetry twice", "body": "b"}]
     }))
     .unwrap();
     let prompt = review_agent::continue_prompt("PR: x", &first, &[FILTERS.to_string()]);
     assert!(prompt.contains("ran out of tool"));
-    assert!(prompt.contains("Dropdown lists one wing twice"));
+    assert!(prompt.contains("Picker shows Poetry twice"));
     let second: review_agent::ReviewOutput = serde_json::from_value(serde_json::json!({
         "summary": "Second pass.",
         "findings": [
-            {"file": FILTERS, "line": 3, "title": "Dropdown lists one wing twice", "body": "b"},
+            {"file": FILTERS, "line": 3, "title": "Picker shows Poetry twice", "body": "b"},
             {"file": TEST, "line": 9, "title": "Test asserts the old order", "body": "b"}
         ]
     }))

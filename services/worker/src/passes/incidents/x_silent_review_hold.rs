@@ -65,7 +65,7 @@ fn sandbox_hold() -> FeatureHold {
 fn held_facts() -> Facts {
     Facts {
         draft: true,
-        title: "Add a size setting to the page blocks".into(),
+        title: "Show the gift card balance on the order page".into(),
         feature: Some(sandbox_hold()),
         ci: Ci {
             green: true,
@@ -257,8 +257,8 @@ fn no_review_job_ends_silently() {
     assert!(run.contains("review_failed("));
 }
 
-/// The sandbox log of the run, as CodeBuild printed it.
-const SANDBOX_LOG: &str = "===CODERHELM_CHECKS_START===\nv24.22.2\n\
+/// A sandbox log where the package manager is missing.
+const SANDBOX_LOG: &str = "===CODERHELM_CHECKS_START===\n\
 --- install failed (exit 127) ---\nbash: line 1: pnpm: command not found\n\n\
 --- typecheck failed (exit 127) ---\nbash: line 2: pnpm: command not found\n\n\
 --- lint failed (exit 127) ---\nbash: line 3: pnpm: command not found\n\n\

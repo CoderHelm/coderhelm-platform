@@ -38,7 +38,7 @@ use crate::passes::ready::{self, Ci, Decision, Facts};
 use crate::passes::test_fix::{self, Hold};
 
 /// What the ready decision said on every recheck, twice.
-const OLD_WAIT: &str = "skipped on this commit: `Deploy to Staging`, `E2E after staging deploy`";
+const OLD_WAIT: &str = "skipped on this commit: `staging-deploy`, `e2e (staging)`";
 
 /// The repository's staging workflow, as its conditions read.
 const STAGING: &str = r#"
@@ -48,12 +48,12 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
 jobs:
   deploy:
-    name: Deploy to Staging
-    if: github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'deploy-staging')
+    name: staging-deploy
+    if: github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'staging:deploy')
     runs-on: ubuntu-latest
     steps: []
   e2e:
-    name: E2E after staging deploy
+    name: e2e (staging)
     needs: deploy
     runs-on: ubuntu-latest
     steps: []
@@ -67,7 +67,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 jobs:
   e2e:
-    name: E2E on preview
+    name: e2e (preview)
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
 "#;
@@ -80,20 +80,20 @@ fn head_checks() -> Vec<check_gate::Check> {
         run_id: Some(run),
     };
     vec![
-        c("Test", "success", 1),
-        c("Deploy Web App", "skipped", 2),
-        c("E2E on preview", "skipped", 2),
-        c("Deploy to Staging", "skipped", 3),
-        c("E2E after staging deploy", "skipped", 3),
+        c("unit", "success", 1),
+        c("storefront deploy", "skipped", 2),
+        c("e2e (preview)", "skipped", 2),
+        c("staging-deploy", "skipped", 3),
+        c("e2e (staging)", "skipped", 3),
     ]
 }
 
 fn gates() -> Vec<(String, Option<workflow_gate::WorkflowGate>)> {
     let (preview, staging) = (workflow_gate::read(PREVIEW), workflow_gate::read(STAGING));
     vec![
-        ("E2E on preview".into(), Some(preview)),
-        ("Deploy to Staging".into(), Some(staging.clone())),
-        ("E2E after staging deploy".into(), Some(staging)),
+        ("e2e (preview)".into(), Some(preview)),
+        ("staging-deploy".into(), Some(staging.clone())),
+        ("e2e (staging)".into(), Some(staging)),
     ]
 }
 
@@ -101,7 +101,7 @@ fn facts(test_fix: Hold, draft: bool, body: &str) -> Facts {
     Facts {
         draft,
         body: body.into(),
-        title: "fix(e2e): settle the library menu before the click".into(),
+        title: "fix(e2e): wait for the cart drawer before the checkout click".into(),
         test_fix: Some(test_fix),
         ci: Ci {
             green: true,
@@ -116,14 +116,10 @@ fn facts(test_fix: Hold, draft: bool, body: &str) -> Facts {
 #[test]
 fn the_draft_is_marked_ready_so_the_checks_that_skip_drafts_run() {
     let standing = check_gate::standing(&head_checks(), &[]);
-    // `Deploy Web App` deploys for people, not for tests: not gated.
+    // `storefront deploy` deploys for people, not for tests: not gated.
     assert_eq!(
         standing.skipped,
-        vec![
-            "E2E on preview",
-            "Deploy to Staging",
-            "E2E after staging deploy"
-        ]
+        vec!["e2e (preview)", "staging-deploy", "e2e (staging)"]
     );
     // The old decision: a wait that could never end.
     assert!(standing
@@ -131,16 +127,16 @@ fn the_draft_is_marked_ready_so_the_checks_that_skip_drafts_run() {
         .contains(&OLD_WAIT[..OLD_WAIT.find(": ").unwrap()]));
     // The staging label is on the pull request: only the draft keeps all
     // three off, and the preview tests and staging both start on ready.
-    let on_pr = vec!["needs-review".to_string(), "deploy-staging".into()];
+    let on_pr = vec!["review:wanted".to_string(), "staging:deploy".into()];
     let skipped = workflow_gate::sort(&gates(), &on_pr);
     assert!(skipped.all_draft_gated());
     let hold = test_fix::decide(&[], &standing, &skipped, true, Some(true));
     assert_eq!(
         hold,
         Hold::RunsWhenReady(vec![
-            "E2E on preview".into(),
-            "Deploy to Staging".into(),
-            "E2E after staging deploy".into()
+            "e2e (preview)".into(),
+            "staging-deploy".into(),
+            "e2e (staging)".into()
         ])
     );
     let d = ready::decide(&facts(hold, true, ""));
@@ -149,7 +145,7 @@ fn the_draft_is_marked_ready_so_the_checks_that_skip_drafts_run() {
     };
     assert!(reasons.is_empty());
     assert!(why.contains("run only on a pull request that isn't a draft"));
-    let body = ready::body_for("Fixes the menu test.", &d).unwrap();
+    let body = ready::body_for("Fixes the cart drawer test.", &d).unwrap();
     assert!(body.contains(ready::PROVING_MARK));
     assert!(body.contains("it is still being proven"));
     assert!(body.contains("Don't merge it yet"));
@@ -167,11 +163,11 @@ fn the_draft_is_marked_ready_so_the_checks_that_skip_drafts_run() {
     assert!(!clean.contains(ready::PROVING_MARK));
     // They fail: a hold with the reason, on the ready pull request.
     let failed = Standing {
-        failed: vec!["E2E after staging deploy".into()],
+        failed: vec!["e2e (staging)".into()],
         ..Default::default()
     };
     let red = test_fix::decide(&[], &failed, &Skipped::default(), false, Some(true));
-    assert!(matches!(&red, Hold::Failed(w) if w.contains("E2E after staging deploy")));
+    assert!(matches!(&red, Hold::Failed(w) if w.contains("e2e (staging)")));
     let d = ready::found(&facts(red.clone(), false, &body));
     assert!(
         matches!(&d, Decision::Proving { reasons, .. } if reasons[0].what.contains("isn't proven"))
@@ -182,7 +178,7 @@ fn the_draft_is_marked_ready_so_the_checks_that_skip_drafts_run() {
         if open.iter().any(|o| o.contains("isn't proven")))
     );
     let held = ready::body_for(&body, &d).unwrap();
-    assert!(held.contains("it isn't proven") && held.contains("E2E after staging deploy"));
+    assert!(held.contains("it isn't proven") && held.contains("e2e (staging)"));
 }
 
 #[test]
@@ -191,18 +187,15 @@ fn a_check_skipped_for_a_label_coderhelm_may_not_add_is_one_action_never_a_wait(
     // No staging label: marking it ready alone wouldn't run the staging
     // checks. The preview tests still start on ready, so it is marked ready
     // first.
-    let skipped = workflow_gate::sort(&gates(), &["needs-e2e".into()]);
-    assert_eq!(skipped.draft_gated, vec!["E2E on preview"]);
+    let skipped = workflow_gate::sort(&gates(), &["e2e:wanted".into()]);
+    assert_eq!(skipped.draft_gated, vec!["e2e (preview)"]);
     let hold = test_fix::decide(&[], &standing, &skipped, true, Some(true));
-    assert_eq!(hold, Hold::RunsWhenReady(vec!["E2E on preview".into()]));
+    assert_eq!(hold, Hold::RunsWhenReady(vec!["e2e (preview)".into()]));
     // Once ready the staging checks are still skipped: a hold with one
     // plain action, on the ready pull request.
-    let after = workflow_gate::sort(&gates()[1..], &["needs-e2e".into()]);
+    let after = workflow_gate::sort(&gates()[1..], &["e2e:wanted".into()]);
     let staging_only = Standing {
-        skipped: vec![
-            "Deploy to Staging".into(),
-            "E2E after staging deploy".into(),
-        ],
+        skipped: vec!["staging-deploy".into(), "e2e (staging)".into()],
         ..Default::default()
     };
     let hold = test_fix::decide(&[], &staging_only, &after, false, Some(true));
@@ -211,13 +204,13 @@ fn a_check_skipped_for_a_label_coderhelm_may_not_add_is_one_action_never_a_wait(
     };
     assert_eq!(
         todo,
-        "Add the `deploy-staging` label to run `Deploy to Staging`, `E2E after staging \
-         deploy`, or mark it ready yourself if they aren't needed."
+        "Add the `staging:deploy` label to run `staging-deploy`, `e2e (staging)`, or mark it \
+         ready yourself if they aren't needed."
     );
     let proving_body = format!("{}\nx", ready::PROVING_MARK);
     let d = ready::decide(&facts(hold.clone(), false, &proving_body));
     assert!(
-        matches!(&d, Decision::Proving { reasons, .. } if reasons.len() == 1 && reasons[0].todo.contains("deploy-staging"))
+        matches!(&d, Decision::Proving { reasons, .. } if reasons.len() == 1 && reasons[0].todo.contains("staging:deploy"))
     );
     // On a draft with nothing that starts on ready: held, never a wait.
     let d = ready::decide(&facts(hold, true, ""));
@@ -229,7 +222,7 @@ fn a_check_skipped_for_a_label_coderhelm_may_not_add_is_one_action_never_a_wait(
     let may = fn_src(src, "pub(crate) async fn may_add_label(");
     assert!(may.contains("is_deploy_label(label)"));
     assert!(common::e2e::workflow_gate::is_deploy_label(
-        "deploy-staging"
+        "staging:deploy"
     ));
 }
 
@@ -238,10 +231,10 @@ fn an_end_to_end_proof_that_skips_drafts_is_run_on_a_ready_pull_request() {
     let f = Facts {
         draft: true,
         title: format!(
-            "{} settle the library menu",
+            "{} wait for the cart drawer",
             crate::passes::e2e::FIX_TICKET_PREFIX
         ),
-        runs_when_ready: vec!["E2E after staging deploy".into()],
+        runs_when_ready: vec!["e2e (staging)".into()],
         ..Default::default()
     };
     assert!(matches!(ready::decide(&f), Decision::Proving { reasons, .. } if reasons.is_empty()));
@@ -262,7 +255,7 @@ fn a_wait_that_does_not_change_for_two_hours_is_a_hold() {
             .with_timezone(&chrono::Utc)
     };
     let mut prior = DraftHold::new(Kind::Waiting, vec![Reason::new(why, "")], 42, "").unwrap();
-    prior.since = "2030-03-10T06:35:47Z".into();
+    prior.since = "2030-03-10T06:00:00Z".into();
     prior.head = "abc1234".into();
     let mut f = facts(
         Hold::Wait("the repeat run of the affected test hasn't passed yet".into()),
@@ -270,9 +263,9 @@ fn a_wait_that_does_not_change_for_two_hours_is_a_hold() {
         "",
     );
     f.prior = Some(prior.clone());
-    f.now = Some(t("2030-03-10T07:35:00Z"));
+    f.now = Some(t("2030-03-10T07:00:00Z"));
     assert!(matches!(ready::decide(&f), Decision::Wait { .. }));
-    f.now = Some(t("2030-03-10T08:36:00Z"));
+    f.now = Some(t("2030-03-10T08:01:00Z"));
     // Stalled: CoderHelm acts again on that head (incident bv), and once its
     // attempts are spent the wait is its note on a ready pull request.
     assert!(matches!(

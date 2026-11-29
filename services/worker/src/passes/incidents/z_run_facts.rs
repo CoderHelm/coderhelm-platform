@@ -20,7 +20,7 @@ use crate::passes::run_files::{self, MAX_FILES};
 
 const A: &str = "apps/web/src/blocks/card.tsx";
 const B: &str = "apps/web/src/blocks/card.test.tsx";
-const C: &str = "apps/studio/schemaTypes/blocks/card.ts";
+const C: &str = "apps/admin/schemas/card.ts";
 
 fn plan() -> String {
     [

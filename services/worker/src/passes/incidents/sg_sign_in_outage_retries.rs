@@ -51,7 +51,7 @@ fn confluence() -> Source {
         kind: Some(Kind::Confluence),
         name: "Engineering wiki".into(),
         status: Status::Ready,
-        last_success_at: "2030-03-23T08:18:54+00:00".into(),
+        last_success_at: "2030-04-01T09:00:00+00:00".into(),
         ..Default::default()
     }
 }
@@ -114,16 +114,16 @@ fn stops_in_a_row_are_retrying_said_once_and_cleared_by_a_sync_that_works() {
         rate_limited: false,
     })
     .for_source(Kind::Confluence);
-    // 09:33 UTC, then every half hour: 30 stops in a row.
-    for i in 0..30 {
-        let run = stopped(&s, "schedule", 1_900_488_834 + i * 1_800, passing.clone());
+    // 10:00 UTC, then every half hour: 20 stops in a row.
+    for i in 0..20 {
+        let run = stopped(&s, "schedule", 1_901_268_000 + i * 1_800, passing.clone());
         assert_eq!(run.result, "retrying");
-        note_stop(&mut s, passing.clone(), 1_900_488_834 + i * 1_800);
+        note_stop(&mut s, passing.clone(), 1_901_268_000 + i * 1_800);
     }
     assert_eq!(s.status, Status::Ready, "nothing for a person to fix");
     assert!(s.error.is_none());
-    assert_eq!(s.stops, 30);
-    assert_eq!(s.stopped_since, "2030-03-23T09:33:54+00:00");
+    assert_eq!(s.stops, 20);
+    assert_eq!(s.stopped_since, "2030-04-01T10:00:00+00:00");
     assert_eq!(stop_result(s.retrying.as_ref().unwrap()), "retrying");
     note_finished(&mut s);
     assert_eq!((s.stops, s.retrying.is_none()), (0, true));
