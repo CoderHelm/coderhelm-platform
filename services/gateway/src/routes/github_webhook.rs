@@ -4042,7 +4042,10 @@ pub(crate) async fn load_review_config(
 /// repo has release notes on, queue the same release-notes job CoderHelm runs
 /// after cutting its own tag. Tags CoderHelm cuts itself are skipped here (the
 /// tag cut already queued them; the worker's per-tag record would no-op anyway).
-/// The worker checks the tag is on the repo's release branch before writing.
+/// The worker checks the tag is on the repo's release branch before writing,
+/// and reads who publishes the tag's GitHub Release before touching it: a
+/// repository whose own workflow publishes it (a tag pushed by that CI, say)
+/// gets the notes added to its release, never a release of CoderHelm's.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tag_push(
     state: &AppState,
@@ -4053,16 +4056,9 @@ async fn handle_tag_push(
     name: &str,
     tag: &str,
 ) -> Result<StatusCode, StatusCode> {
-    let created = payload["created"].as_bool().unwrap_or(false);
-    let deleted = payload["deleted"].as_bool().unwrap_or(false);
-    if !created || deleted || tag.is_empty() {
+    let Some(notes) = tag_push_notes(payload, installation_id, team_id, owner, name, tag) else {
         return Ok(StatusCode::OK);
-    }
-    let sender = payload["sender"]["login"].as_str().unwrap_or("");
-    let pusher = payload["pusher"]["name"].as_str().unwrap_or("");
-    if is_coderhelm_actor(sender) || is_coderhelm_actor(pusher) {
-        return Ok(StatusCode::OK);
-    }
+    };
     let sk = format!("REVIEW_CONFIG#REPO#{owner}/{name}");
     let enabled = state
         .dynamo
@@ -4087,23 +4083,89 @@ async fn handle_tag_push(
     if !enabled {
         return Ok(StatusCode::OK);
     }
+    let sender = payload["sender"]["login"].as_str().unwrap_or("");
     info!(
         owner,
         name, tag, sender, "Release notes: tag pushed outside CoderHelm: release notes job"
     );
-    let message = WorkerMessage::ReleaseNotes(ReleaseNotesMessage {
+    let message = WorkerMessage::ReleaseNotes(notes);
+    send_to_queue(state, &state.config.ticket_queue_url, &message).await
+}
+
+/// The release-notes job a new tag pushed outside CoderHelm asks for. None
+/// for a deleted tag, one that isn't new, or one CoderHelm cut itself.
+fn tag_push_notes(
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+    owner: &str,
+    name: &str,
+    tag: &str,
+) -> Option<ReleaseNotesMessage> {
+    let created = payload["created"].as_bool().unwrap_or(false);
+    let deleted = payload["deleted"].as_bool().unwrap_or(false);
+    if !created || deleted || tag.is_empty() {
+        return None;
+    }
+    let sender = payload["sender"]["login"].as_str().unwrap_or("");
+    let pusher = payload["pusher"]["name"].as_str().unwrap_or("");
+    if is_coderhelm_actor(sender) || is_coderhelm_actor(pusher) {
+        return None;
+    }
+    Some(ReleaseNotesMessage {
         team_id: team_id.to_string(),
         installation_id,
         repo_owner: owner.to_string(),
         repo_name: name.to_string(),
         tag: tag.to_string(),
-        // The tag resolves as a ref everywhere the worker needs a commit.
+        // The tag resolves as a ref everywhere the worker needs a commit
+        // (its workflow files are read at it).
         sha: tag.to_string(),
         resend: String::new(),
         check_branch: true,
         ..Default::default()
-    });
-    send_to_queue(state, &state.config.ticket_queue_url, &message).await
+    })
+}
+
+#[cfg(test)]
+mod tag_push_notes_tests {
+    use super::*;
+
+    #[test]
+    fn a_tag_pushed_by_the_repos_ci_queues_the_notes_job_and_nothing_else() {
+        let push = serde_json::json!({
+            "ref": "refs/tags/v1.2.3-beta.1",
+            "created": true,
+            "deleted": false,
+            "sender": {"login": "github-actions[bot]"},
+            "pusher": {"name": "github-actions[bot]"},
+        });
+        let m = tag_push_notes(&push, 7, "T", "acme", "app", "v1.2.3-beta.1").unwrap();
+        // The gateway only queues the job: no release is made here, and the
+        // worker reads the tag at the tag itself.
+        assert_eq!(
+            (m.tag.as_str(), m.sha.as_str()),
+            ("v1.2.3-beta.1", "v1.2.3-beta.1")
+        );
+        assert!(m.check_branch && m.resend.is_empty() && m.attempt == 0);
+        let src = include_str!("github_webhook.rs");
+        let gateway = &src[src.find("async fn handle_tag_push(").unwrap()
+            ..src.find("mod tag_push_notes_tests").unwrap()];
+        assert!(
+            !gateway.contains("/releases"),
+            "the gateway never touches releases"
+        );
+
+        let mut cut = push.clone();
+        cut["sender"]["login"] = "coderhelm[bot]".into();
+        assert!(tag_push_notes(&cut, 7, "T", "acme", "app", "v1").is_none());
+        let mut gone = push.clone();
+        gone["deleted"] = true.into();
+        assert!(tag_push_notes(&gone, 7, "T", "acme", "app", "v1").is_none());
+        let mut moved = push;
+        moved["created"] = false.into();
+        assert!(tag_push_notes(&moved, 7, "T", "acme", "app", "v1").is_none());
+    }
 }
 
 /// The CoderHelm app's own GitHub identity (`coderhelm[bot]`, any case).
