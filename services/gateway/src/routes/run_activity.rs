@@ -118,11 +118,7 @@ pub fn norm(at: &str) -> Option<String> {
 /// The first line, clipped.
 fn line(s: &str) -> String {
     let first = s.trim().lines().next().unwrap_or("").trim();
-    if first.chars().count() <= MAX_TEXT {
-        return first.to_string();
-    }
-    let cut: String = first.chars().take(MAX_TEXT - 1).collect();
-    format!("{}…", cut.trim_end())
+    common::rendered::clip(first, MAX_TEXT)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

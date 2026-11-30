@@ -5,6 +5,12 @@
 //! status a review shows (its comments, its check, its session) is held to
 //! [`empty_slot`] in tests, and a reply a model rewrote that fails it falls
 //! back to the text CoderHelm wrote (`reply_compose::finish`).
+//!
+//! A status a person reads is also held to [`person_text`]: it never hands
+//! them work CoderHelm does itself ("mark it ready yourself", "press
+//! Resume"), never shows an internal key or a template plural, and never
+//! runs clauses together. Text cut to fit is cut at a word ([`clip`]), and
+//! an API error's JSON body never reaches the reader ([`without_json`]).
 
 use std::sync::LazyLock;
 
@@ -91,9 +97,213 @@ pub fn empty_slot(text: &str) -> Option<String> {
     None
 }
 
+/// Work handed to a person that CoderHelm does itself, or that names no
+/// one action: "mark it ready yourself", "press Resume", "follow the
+/// runbook". Each pattern is matched on the prose, case-insensitively.
+const HANDOFFS: &[(&str, &str)] = &[
+    ("yourself", "asks a person to do it themselves"),
+    ("press resume", "CoderHelm resumes its own work"),
+    ("then press retry", "a retry CoderHelm can start itself"),
+    (
+        "mark it ready once",
+        "CoderHelm marks its own pull requests ready",
+    ),
+    ("re-review", "CoderHelm reviews a new head by itself"),
+    ("follow the runbook", "names no one action"),
+    ("update link", "a link the reader has to find"),
+    ("set the repo and re-run", "names no place to do it"),
+];
+
+/// A raw internal name a reader can't use: a bracketed snake_case key
+/// ("[cursor_readers] ...").
+static BRACKET_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[a-z]+(?:_[a-z0-9]+)+\]").expect("regex"));
+
+/// Several "for: x: y: z" clauses run together in one line.
+static RUN_ON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^:\n]{1,80}: [^:\n]{1,200}: [^:\n]{1,200}: ").expect("regex"));
+
+/// What in `text` a person shouldn't be shown, or `None`: an empty slot
+/// ([`empty_slot`]), a hand-off of work CoderHelm does itself, a template
+/// plural ("file(s)"), a bracketed internal key, or clauses run together
+/// with colons. Code spans are taken out first, so a command or a name in
+/// backticks never trips it.
+pub fn person_text(text: &str) -> Option<String> {
+    if let Some(gap) = empty_slot(text) {
+        return Some(gap);
+    }
+    for line in prose(text) {
+        let body = line.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let low = body.to_lowercase();
+        for (p, why) in HANDOFFS {
+            if low.contains(p) {
+                return Some(format!("a hand-off (\"{p}\": {why}): {body}"));
+            }
+        }
+        if body.contains("(s)") {
+            return Some(format!("a template plural: {body}"));
+        }
+        if let Some(m) = BRACKET_KEY.find(body) {
+            return Some(format!("an internal key ({}): {body}", m.as_str()));
+        }
+        if RUN_ON.is_match(body) {
+            return Some(format!("clauses run together with colons: {body}"));
+        }
+    }
+    None
+}
+
+/// `text` cut to at most `max` characters at a word boundary, ending in
+/// "…" when anything was cut: never "chec..." for a word cut in half.
+/// A single word longer than `max` is cut at `max - 1` characters.
+pub fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let room = max.saturating_sub(1);
+    let at = text.char_indices().nth(room).map_or(text.len(), |(i, _)| i);
+    at_word(text, at)
+}
+
+/// [`clip`] for a field bounded in bytes: at most `max` bytes, "…"
+/// included, cut at a word boundary on a char boundary.
+pub fn clip_bytes(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let at = crate::truncate_str(text, max.saturating_sub('…'.len_utf8())).len();
+    at_word(text, at)
+}
+
+/// `text[..at]` taken back to the last whole word, plus "…".
+fn at_word(text: &str, at: usize) -> String {
+    let head = &text[..at];
+    let inside_a_word = text[at..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace());
+    let cut = if inside_a_word {
+        match head.rfind(char::is_whitespace) {
+            Some(i) if i > 0 => &head[..i],
+            _ => head,
+        }
+    } else {
+        head
+    };
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || ",;:-(".contains(c));
+    format!("{cut}…")
+}
+
+/// `text` with any raw JSON object or array taken out: an API error such as
+/// `Validation Failed: {"message":"...","errors":[...]}` reads as
+/// "Validation Failed". Text without JSON is returned as it was.
+pub fn without_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut span = String::new();
+    for c in text.chars() {
+        if depth == 0 && c != '{' && c != '[' {
+            out.push(c);
+            continue;
+        }
+        if c == '{' || c == '[' {
+            depth += 1;
+        } else if c == '}' || c == ']' {
+            depth = depth.saturating_sub(1);
+        }
+        span.push(c);
+        if depth == 0 {
+            // A bracket that holds no `"key":` is prose ("[draft]"): kept.
+            if !span.contains("\":") {
+                out.push_str(&span);
+            }
+            span.clear();
+        }
+    }
+    if !span.contains("\":") {
+        out.push_str(&span);
+    }
+    let out = out
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" .", ".")
+        .replace(" ,", ",")
+        .replace(":.", ".")
+        .replace(",.", ".");
+    out.trim()
+        .trim_end_matches(|c: char| c == ':' || c == ',' || c == ';' || c.is_whitespace())
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handoff_or_a_raw_key_is_caught() {
+        for bad in [
+            "Fix them on this branch, or mark it ready yourself if they're fine.",
+            "Mark it ready once that is dealt with, push a fix or comment on it.",
+            "The work is saved, and Resume continues from there. Press Resume.",
+            "Turn ApplyMaintenance on (the account's Update link), or follow the runbook.",
+            "If the work belongs in a different repo, set the repo and re-run.",
+            "CoderHelm made 1 fix attempt(s) without getting it green.",
+            "Plan check: 1 left open: [cursor_readers] The plan changes a column.",
+            "Reminder: still waiting after 24 hours for: Review it: The checks failed: lint",
+        ] {
+            assert!(person_text(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "CoderHelm marks it ready once CI is green and its review approves.",
+            "A repository admin grants the app Actions: write in GitHub's app settings.",
+            "Run `npm run deploy -- --yourself` from the repo root.",
+            "Still waiting after 24 hours. Review pull request #12: the lint check failed.",
+            "Draft items are listed under [draft] in the description.",
+        ] {
+            assert_eq!(person_text(ok), None, "{ok}");
+        }
+    }
+
+    #[test]
+    fn clipping_never_cuts_a_word() {
+        let title = "Show the gift wrap option on every order in the checkout summary";
+        let c = clip(title, 50);
+        assert!(c.chars().count() <= 50, "{c}");
+        assert!(c.ends_with('…'), "{c}");
+        let kept = c.trim_end_matches('…');
+        assert!(title.starts_with(kept), "{c}");
+        assert!(
+            title[kept.len()..].starts_with(' '),
+            "cut inside a word: {c}"
+        );
+        assert_eq!(clip("Short title", 50), "Short title");
+        assert_eq!(clip("abcdefghij", 5), "abcd…");
+        // A cut right at a space keeps the whole last word.
+        assert_eq!(clip("one two three", 8), "one two…");
+        let b = clip_bytes("café crème brûlée au chocolat", 16);
+        assert!(b.len() <= 16, "{b}");
+        assert_eq!(b, "café crème…");
+    }
+
+    #[test]
+    fn json_in_an_error_is_taken_out() {
+        let raw = "GitHub refused the pull request: Validation Failed: {\"message\":\"Validation Failed\",\"errors\":[{\"field\":\"title\"}],\"status\":\"422\"}.";
+        assert_eq!(
+            without_json(raw),
+            "GitHub refused the pull request: Validation Failed."
+        );
+        assert_eq!(
+            without_json("Checks [draft] pending"),
+            "Checks [draft] pending"
+        );
+        assert_eq!(without_json("plain words"), "plain words");
+    }
 
     #[test]
     fn the_incident_text_is_caught() {

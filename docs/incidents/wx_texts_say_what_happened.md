@@ -1,0 +1,5 @@
+# wx. `wx_texts_say_what_happened`
+
+**What happened:** A sweep of what CoderHelm had shown people on one install found the same kinds of words again and again. A pull request CoderHelm meant to mark ready itself said "or mark it ready yourself". One that GitHub kept refusing to take out of draft told a person to mark it ready on GitHub while CoderHelm was already trying again on its own, and the run's waiting line said it waited on a person. A wait on a pull request pasted GitHub's raw error body, JSON and all, and ended with "Mark it ready once that is dealt with". Reminders ran four clauses together with colons. A plan check note showed the planner's internal key in brackets. Notes said "1 lookups answered" and "3 file(s)". Pull request titles, review headings and file notes were cut in the middle of a word.
+
+**The guarantee:** A status a person reads says what happened and what CoderHelm does next, and hands a person only what only a person can do; tests hold those texts to one check (`common::rendered::person_text`). Text cut to fit is cut at a word and ends in "…". An API error's JSON never reaches a reader. Every progress note writes its plurals out.

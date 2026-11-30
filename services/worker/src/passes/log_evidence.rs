@@ -1169,8 +1169,8 @@ pub async fn save(state: &crate::WorkerState, team_id: &str, run_id: &str, ev: &
 pub fn summary_note(ev: &LogEvidence) -> String {
     let ok = ev.tried.iter().filter(|t| t.ok).count();
     let mut s = format!(
-        "Evidence from the logs and AWS: {} lookups answered, {} couldn't",
-        ok,
+        "Evidence from the logs and AWS: {ok} {} answered, {} couldn't",
+        if ok == 1 { "lookup" } else { "lookups" },
         ev.tried.len() - ok
     );
     if ev.total_errors > 0 {

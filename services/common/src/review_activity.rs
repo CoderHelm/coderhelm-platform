@@ -73,8 +73,7 @@ pub fn clean(text: &str, max: usize) -> String {
     if scrubbed.len() <= max {
         return scrubbed;
     }
-    let cut = crate::truncate_str(&scrubbed, max.saturating_sub('…'.len_utf8()));
-    format!("{}…", cut.trim_end())
+    crate::rendered::clip_bytes(&scrubbed, max)
 }
 
 fn str_of<'a>(input: &'a Value, key: &str) -> &'a str {
