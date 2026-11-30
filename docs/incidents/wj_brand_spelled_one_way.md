@@ -1,0 +1,5 @@
+# wj. `wj_brand_spelled_one_way`
+
+**What happened:** A team turned on the rule that everyone signs in with the company's identity provider. The page explaining what happens if the provider is down said there was no way around it inside the product, spelling the product's name with a small h, and named the platform repository the same way. The dashboard spelled it CoderHelm everywhere else, and had to correct the gateway's words on that page before showing them. The same spelling was in Chat's prompts, emails, error messages and these docs, and nothing checked it.
+
+**The guarantee:** Every string, comment and page people or a model read writes CoderHelm. CI fails on any other spelling: identifiers keep their names, and values already stored or matched elsewhere (an audit record's actor, a step name in a team's workflow, User-Agent values, the Jira app's name as Atlassian lists it) are kept by an allowlist or a marked line that says why. A setup step written under the earlier spelling is still recognised as CoderHelm's.

@@ -1,11 +1,11 @@
 //! Chat's "Tickets, pull requests and runs" source: the team's own work as
-//! Coderhelm keeps it and as the team's Jira and GitHub hold it. Every tool
+//! CoderHelm keeps it and as the team's Jira and GitHub hold it. Every tool
 //! only reads:
 //!
 //! - [`TICKETS`]: tickets by key, title words or text through the team's
 //!   Jira app (status, assignee, latest comments, linked pull requests), and
 //!   from the runs' records when Jira can't be reached.
-//! - [`PULL_REQUESTS`]: pull requests and Coderhelm's branches in the team's
+//! - [`PULL_REQUESTS`]: pull requests and CoderHelm's branches in the team's
 //!   repositories, through the GitHub installation (`chat_work_prs`).
 //! - [`RUNS`]: runs, current and past (`chat_work_runs`).
 //! - [`FINDINGS`]: security findings (dependency advisories and CVEs),
@@ -29,7 +29,7 @@ use crate::permissions::{resolve_access, Access, Holder};
 pub const SOURCE_KEY: &str = "work";
 pub const SOURCE_LABEL: &str = "Tickets, pull requests and runs";
 pub const SOURCE_ABOUT: &str =
-    "Tickets, pull requests, Coderhelm's runs, security and infrastructure findings, reviews and alerts";
+    "Tickets, pull requests, CoderHelm's runs, security and infrastructure findings, reviews and alerts";
 
 pub const TICKETS: &str = "work_tickets";
 pub const PULL_REQUESTS: &str = "work_pull_requests";
@@ -59,7 +59,7 @@ pub struct Found {
     pub passage: String,
     /// The record's page in the dashboard.
     pub href: Option<String>,
-    /// The record outside Coderhelm (the pull request, the Jira issue).
+    /// The record outside CoderHelm (the pull request, the Jira issue).
     pub url: Option<String>,
 }
 
@@ -222,14 +222,14 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
     {
         out.push(json!({
             "name": NEEDS_ME,
-            "description": "Everything waiting on the person asking, in one call: questions Coderhelm's runs stopped on (with their options), runs waiting on an outside change, tool calls held for their approval, Jira tickets assigned to them or where someone asked them something they haven't answered, pull requests asking for their review, their own pull requests with changes asked for, failing checks or ready to merge, and comments mentioning them. It finds who they are itself (email, GitHub login, Jira account), reads only their team, and returns the items grouped by urgency with links, plus every source it couldn't read. Call it first, once, for any question about what is waiting on them, in any words: \"what needs my answer\", \"what needs me\", \"what's on my plate\", \"what should I work on\", \"anything waiting on me\", \"my reviews\", \"my tickets\", \"am I blocking anyone\". No input.",
+            "description": "Everything waiting on the person asking, in one call: questions CoderHelm's runs stopped on (with their options), runs waiting on an outside change, tool calls held for their approval, Jira tickets assigned to them or where someone asked them something they haven't answered, pull requests asking for their review, their own pull requests with changes asked for, failing checks or ready to merge, and comments mentioning them. It finds who they are itself (email, GitHub login, Jira account), reads only their team, and returns the items grouped by urgency with links, plus every source it couldn't read. Call it first, once, for any question about what is waiting on them, in any words: \"what needs my answer\", \"what needs me\", \"what's on my plate\", \"what should I work on\", \"anything waiting on me\", \"my reviews\", \"my tickets\", \"am I blocking anyone\". No input.",
             "input_schema": {"type": "object", "properties": {}}
         }));
     }
     if may(readable, "tickets") {
         out.push(json!({
             "name": TICKETS,
-            "description": "Find the team's tickets (Jira) by key, title words or text. Returns each ticket's status, assignee, priority, when it last changed, its latest comments and the pull requests linked to it, with a link. Use it first for any question about a ticket: \"what's the latest on <title>\", a ticket key like ABC-123, \"where are we on\", \"who is working on\". When Jira can't be reached it answers from Coderhelm's runs on the ticket.",
+            "description": "Find the team's tickets (Jira) by key, title words or text. Returns each ticket's status, assignee, priority, when it last changed, its latest comments and the pull requests linked to it, with a link. Use it first for any question about a ticket: \"what's the latest on <title>\", a ticket key like ABC-123, \"where are we on\", \"who is working on\". When Jira can't be reached it answers from CoderHelm's runs on the ticket.",
             "input_schema": {"type": "object", "properties": {
                 "key": {"type": "string", "description": "A ticket key, like ABC-123"},
                 "query": {"type": "string", "description": "Words of the title or text; a quoted title as written"}
@@ -239,7 +239,7 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
     if may(readable, "pull_requests") && can_github {
         out.push(json!({
             "name": PULL_REQUESTS,
-            "description": "Find the team's pull requests and Coderhelm's branches on GitHub by ticket key, title words, author or number. Returns state (open, merged, closed, draft), checks, each reviewer's verdict, last activity, branch and a link. Use it for \"is it merged\", \"what's the PR for\", \"what's blocking\", a PR number, and after finding a ticket.",
+            "description": "Find the team's pull requests and CoderHelm's branches on GitHub by ticket key, title words, author or number. Returns state (open, merged, closed, draft), checks, each reviewer's verdict, last activity, branch and a link. Use it for \"is it merged\", \"what's the PR for\", \"what's blocking\", a PR number, and after finding a ticket.",
             "input_schema": {"type": "object", "properties": {
                 "ticket": {"type": "string", "description": "A ticket key the pull request names"},
                 "query": {"type": "string", "description": "Words of the title"},
@@ -253,7 +253,7 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
     if may(readable, "runs") {
         out.push(json!({
             "name": RUNS,
-            "description": "Find Coderhelm's runs, current and past, newest first: what each worked on (title, ticket, repository), where it stands (status, current step), its pull requests, when it started and last changed, why it stopped, what it waits on, its latest notes, and its page. Use status \"active\" for \"what's running now\". Find by ticket key, pull request number, repository, title words, status or the last few days, or read one run by its id.",
+            "description": "Find CoderHelm's runs, current and past, newest first: what each worked on (title, ticket, repository), where it stands (status, current step), its pull requests, when it started and last changed, why it stopped, what it waits on, its latest notes, and its page. Use status \"active\" for \"what's running now\". Find by ticket key, pull request number, repository, title words, status or the last few days, or read one run by its id.",
             "input_schema": {"type": "object", "properties": {
                 "ticket": {"type": "string", "description": "A ticket key or id"},
                 "query": {"type": "string", "description": "Words of the title"},
@@ -289,7 +289,7 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
     if !record_kinds.is_empty() {
         out.push(json!({
             "name": RECORDS,
-            "description": "Find other records Coderhelm keeps, newest first: reviews (Coderhelm's pull request reviews and their verdicts), alerts (alerts that came in and what was done), log_findings (problems found in the logs and their fixes), plans (plans and their tickets), resources (the team's AWS resources: name, kind, account, region, versions, whether the internet reaches it, what AWS has pending for it, and where it is defined: repository, file, Terraform address, CloudFormation stack or CDK construct). Search by words, a repository or a pull request number. Use resources for \"what runs where\", \"which stack or file defines X\", \"what updates are pending\".",
+            "description": "Find other records CoderHelm keeps, newest first: reviews (CoderHelm's pull request reviews and their verdicts), alerts (alerts that came in and what was done), log_findings (problems found in the logs and their fixes), plans (plans and their tickets), resources (the team's AWS resources: name, kind, account, region, versions, whether the internet reaches it, what AWS has pending for it, and where it is defined: repository, file, Terraform address, CloudFormation stack or CDK construct). Search by words, a repository or a pull request number. Use resources for \"what runs where\", \"which stack or file defines X\", \"what updates are pending\".",
             "input_schema": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": record_kinds},
                 "query": {"type": "string"},
@@ -338,7 +338,7 @@ pub fn hint_note(h: &super::chat_hints::Hints, offered: &[&str]) -> String {
     let has = |t: &str| offered.contains(&t);
     if h.needs_me && has(NEEDS_ME) {
         return format!(
-            "\nThis question asks what is waiting on the person asking. Call {NEEDS_ME} first, once: it reads Coderhelm's runs, the held approvals, Jira and GitHub for them and says which of those it couldn't read. Answer in the shape its result gives. Look further only to explain one of its items.\n"
+            "\nThis question asks what is waiting on the person asking. Call {NEEDS_ME} first, once: it reads CoderHelm's runs, the held approvals, Jira and GitHub for them and says which of those it couldn't read. Answer in the shape its result gives. Look further only to explain one of its items.\n"
         );
     }
     let mut steps: Vec<String> = Vec::new();
@@ -439,7 +439,7 @@ pub fn must_look(
     if h.needs_me && offered.contains(&NEEDS_ME) {
         return Some(super::chat_agent::MustLook {
             tools: vec![NEEDS_ME.to_string()],
-            what: "everything waiting on the person: Coderhelm's runs, approvals, Jira and GitHub"
+            what: "everything waiting on the person: CoderHelm's runs, approvals, Jira and GitHub"
                 .into(),
             always: true,
             if_called: Vec::new(),
@@ -451,7 +451,7 @@ pub fn must_look(
             .filter(|t| offered.contains(t))
             .map(|t| t.to_string())
             .collect(),
-        what: "the team's tickets, pull requests and Coderhelm's runs".into(),
+        what: "the team's tickets, pull requests and CoderHelm's runs".into(),
         always: false,
         if_called: Vec::new(),
     })
@@ -595,7 +595,7 @@ pub async fn call(
                 return refused();
             }
             let Some(token) = &ctx.github_token else {
-                return fail("Coderhelm can't reach GitHub for this team right now.");
+                return fail("CoderHelm can't reach GitHub for this team right now.");
             };
             let ask = match super::chat_work_prs::PrAsk::from_input(input, &ctx.repos) {
                 Ok(a) => a,
@@ -755,7 +755,7 @@ async fn tickets(
 ) -> (String, String, bool) {
     use super::chat_work_runs as runs;
     use super::chat_work_tickets as t;
-    // Jira's keys and Coderhelm's own (a security bundle's `SEC-...`).
+    // Jira's keys and CoderHelm's own (a security bundle's `SEC-...`).
     let key = input["key"]
         .as_str()
         .map(|k| k.trim().to_ascii_uppercase())
@@ -796,7 +796,7 @@ async fn tickets(
         );
     };
     let http = common::mcp_remote::http::GuardedHttps;
-    // Only Jira's keys go to Jira; Coderhelm's own are answered from the runs.
+    // Only Jira's keys go to Jira; CoderHelm's own are answered from the runs.
     let mut keys: Vec<String> = key.iter().filter(|k| t::valid_key(k)).cloned().collect();
     let mut issues: Vec<Value> = Vec::new();
     let mut jira_error: Option<String> = None;
@@ -826,8 +826,8 @@ async fn tickets(
     // Tickets the runs know that Jira didn't return (another tracker, or
     // Jira out of reach).
     let why = match &jira_error {
-        Some(e) => format!("Jira couldn't be read ({e}), so this is what Coderhelm's runs know."),
-        None => "Jira didn't return this ticket, so this is what Coderhelm's runs know.".into(),
+        Some(e) => format!("Jira couldn't be read ({e}), so this is what CoderHelm's runs know."),
+        None => "Jira didn't return this ticket, so this is what CoderHelm's runs know.".into(),
     };
     for r in t::from_runs(&found_runs, &site, &why) {
         let k = r.title.split(' ').next().unwrap_or("").to_string();
@@ -843,7 +843,7 @@ async fn tickets(
         String::new()
     } else {
         format!(
-            "\n(Coderhelm has {} run(s) on these: look them up with {RUNS} for what each did and why it stopped.)",
+            "\n(CoderHelm has {} run(s) on these: look them up with {RUNS} for what each did and why it stopped.)",
             found_runs.len()
         )
     };
@@ -941,13 +941,11 @@ mod tests {
     #[test]
     fn the_hints_put_the_right_tool_first_and_say_where_to_look() {
         let h = super::super::chat_hints::read(
-            "What's the latest on \u{201c}Embed the booking portal on the signup pages\u{201d}?",
+            "What's the latest on \u{201c}Add gift cards to the checkout page\u{201d}?",
         );
         let note = hint_note(&h, &TOOLS);
         assert!(
-            note.contains(
-                "work_tickets with query \"Embed the booking portal on the signup pages\""
-            ),
+            note.contains("work_tickets with query \"Add gift cards to the checkout page\""),
             "{note}"
         );
         assert!(note.contains("work_runs with query"));
@@ -1003,8 +1001,8 @@ mod tests {
     #[test]
     fn labels_read_plainly() {
         assert_eq!(
-            label(TICKETS, &json!({"query": "Embed the portal"})),
-            "Looked up tickets for \u{201c}Embed the portal\u{201d}"
+            label(TICKETS, &json!({"query": "Add gift cards"})),
+            "Looked up tickets for \u{201c}Add gift cards\u{201d}"
         );
         assert_eq!(
             label(RUNS, &json!({"status": "active"})),
@@ -1016,8 +1014,8 @@ mod tests {
         );
         assert_eq!(label(NEEDS_ME, &json!({})), "Checked what's waiting on you");
         assert_eq!(
-            words_of("Embed the Portal, on sign-up pages!"),
-            ["embed", "portal", "sign-up", "pages"]
+            words_of("Show the Wishlist, on check-out pages!"),
+            ["show", "wishlist", "check-out", "pages"]
         );
     }
 }

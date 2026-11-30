@@ -119,7 +119,7 @@ fn the_planner_reads_the_connected_tracker_and_its_tool() {
     assert_eq!(caps.tools, vec![ft::TOOL.to_string()]);
     assert!(caps
         .does
-        .contains("Jira is connected through the Coderhelm app on https://example.atlassian.net"));
+        .contains("Jira is connected through the CoderHelm app on https://example.atlassian.net"));
     assert!(caps.does.contains("followup_tickets"));
     let section = common::host_steps::section(&[common::host_steps::Reader::Plan], &[caps]);
     assert!(
@@ -273,7 +273,7 @@ fn asking_to_connect_a_connected_jira_never_reaches_a_person() {
     // A permission Jira named is still a person's, by its name.
     let perm = json!({
         "verdict": "ask",
-        "question": "The Coderhelm app on the Jira site lacks the Create Issues permission in ABC. Can a Jira admin grant it to the atlassian-addons-project-access role?",
+        "question": "The CoderHelm app on the Jira site lacks the Create Issues permission in ABC. Can a Jira admin grant it to the atlassian-addons-project-access role?",
         "person_only": "access",
         "tried": ["Filed through the Jira app: it answered missing_permission CREATE_ISSUES"],
         "options": ["Grant Create Issues", "Leave the drafts on the ticket"],

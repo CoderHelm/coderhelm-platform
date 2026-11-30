@@ -50,7 +50,7 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             "skill_run_result",
             json!({
                 "skill": "visit-count",
-                "outcome": "Finished: /classes grew from 120 to 400.\nReport: reports/2026-11-30.html",
+                "outcome": "Finished: /bestsellers grew from 150 to 600.\nReport: reports/2026-11-30.html",
                 "run_link": format!("{APP}/runs/detail?id=r1"),
             }),
             Some("Acme"),

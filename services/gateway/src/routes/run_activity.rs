@@ -684,7 +684,7 @@ pub fn from_reviews(items: &[Item], pr: u64) -> Vec<Entry> {
             Actor::Coderhelm,
             None,
             "review",
-            format!("Coderhelm's review of #{pr} {text}"),
+            format!("CoderHelm's review of #{pr} {text}"),
             Some(format!("/reviewer/detail?sk={}", urlencode(s(it, "sk")))),
             tone,
         );

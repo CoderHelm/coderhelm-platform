@@ -4,7 +4,7 @@
 //!
 //! Each item carries its own setting: on or off, which repositories (none
 //! listed means every one), which passes (see [`PASSES`]: the planner, the
-//! coder, the reviewer's judgment, and every place Coderhelm writes prose)
+//! coder, the reviewer's judgment, and every place CoderHelm writes prose)
 //! and, optionally, path globs the work must touch (checked against
 //! the files a run plans to change or a pull request changed). The setting is
 //! kept on the item's `SKILL#` record and survives syncs. Agents (briefs a
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 /// The passes an item can be given to, with how the dashboard names them.
 /// `pr`, `review_comments`, `replies` and `release_notes` are where
-/// Coderhelm writes prose people read: a writing guide belongs there.
+/// CoderHelm writes prose people read: a writing guide belongs there.
 pub const PASSES: [&str; 7] = [
     "planner",
     "coder",
@@ -186,7 +186,7 @@ impl AlwaysApply {
 }
 
 /// The review steps a team agent can be run in, in order: the plan before
-/// code is written, the pull request's code, and the prose Coderhelm writes
+/// code is written, the pull request's code, and the prose CoderHelm writes
 /// (a pull request description).
 pub const REVIEW_STEPS: [&str; 3] = ["plan", "code", "prose"];
 

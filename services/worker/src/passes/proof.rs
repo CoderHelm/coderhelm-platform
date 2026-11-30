@@ -3168,7 +3168,7 @@ mod planned_work_tests {
         }
     }
 
-    /// The production run: the generator check committed the studio's
+    /// A run where the generator check committed the studio's
     /// typegen output, and the judge still called the generated file's task
     /// not done. A generated file its generator settled is never planned
     /// work; other planned work still is.

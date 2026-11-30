@@ -257,7 +257,7 @@ pub fn parse_auth_server(doc: &Value, expected_issuer: &str) -> Result<AuthServe
     let methods = strings(&doc["code_challenge_methods_supported"]);
     if !methods.iter().any(|m| m == "S256") {
         return Err(
-            "The sign-in server doesn't support PKCE (S256), so Coderhelm won't connect to it."
+            "The sign-in server doesn't support PKCE (S256), so CoderHelm won't connect to it."
                 .into(),
         );
     }
@@ -275,7 +275,7 @@ pub fn parse_auth_server(doc: &Value, expected_issuer: &str) -> Result<AuthServe
     })
 }
 
-/// How Coderhelm signs in to a server, worked out from its metadata.
+/// How CoderHelm signs in to a server, worked out from its metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthPlan {
     /// The token audience (RFC 8707 `resource`), exactly as the server's

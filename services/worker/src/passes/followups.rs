@@ -1107,7 +1107,7 @@ async fn file_one(
                 .await;
             match sent {
                 Err(_) => Filed::NotFiled(format!(
-                    "the Coderhelm app on {} didn't answer",
+                    "the CoderHelm app on {} didn't answer",
                     if site.is_empty() {
                         "the Jira site"
                     } else {
@@ -1248,7 +1248,7 @@ pub fn jira_filed(status: u16, v: &Value, site: &str, project: &str) -> Filed {
     };
     let linked = if v["followup"].as_u64() != Some(1) {
         Linked::No(
-            "the site's Coderhelm app is older than the version that links follow-ups".into(),
+            "the site's CoderHelm app is older than the version that links follow-ups".into(),
         )
     } else if v["linked"]["ok"].as_bool() == Some(true) {
         Linked::Yes
@@ -1473,10 +1473,10 @@ mod tests {
         FixDecision {
             fix_location: FixLocation::Unknown,
             intent: TicketIntent::Question,
-            cause: "The named components are unused; the real gaps are elsewhere.".into(),
+            cause: "The listed price widgets are dead code; the open gaps sit in the invoice export.".into(),
             outside_change: Some(OutsideChange {
                 system: "Jira".into(),
-                change: "File the 8 additive follow-up tickets listed in proposal.md".into(),
+                change: "File the 5 additive follow-up tickets listed in proposal.md".into(),
                 steps: vec![
                     NoteStep {
                         step: "Post the audit table on the ticket".into(),
@@ -1485,7 +1485,7 @@ mod tests {
                         ..Default::default()
                     },
                     NoteStep {
-                        step: "File the 8 follow-up tickets".into(),
+                        step: "File the 5 follow-up tickets".into(),
                         by: "person".into(),
                         owner: "the ticket's reporter".into(),
                         why_person: "CoderHelm has no Jira connection (Connected apps: not set up), so it cannot create tickets".into(),
@@ -1503,7 +1503,7 @@ mod tests {
                 ..Default::default()
             }],
             next_step: Some(NextStep {
-                action: "File the 8 follow-up tickets from proposal.md in the Jira ABC project, or connect Jira so CoderHelm can".into(),
+                action: "File the 5 follow-up tickets from proposal.md in the Jira ABC project, or connect Jira so CoderHelm can".into(),
                 why_person: "no Jira connection".into(),
                 ..Default::default()
             }),
@@ -1522,7 +1522,7 @@ mod tests {
             true,
         )];
         assert!(drop_connect_asks(&mut d, &reach) >= 2);
-        mark_filed(&mut d, "Filed 8 of 8 follow-up tickets: ABC-1, ABC-2", true);
+        mark_filed(&mut d, "Filed 5 of 5 follow-up tickets: ABC-1, ABC-2", true);
         assert!(
             d.outside_change.is_none(),
             "the outside change was the filing"
@@ -1539,7 +1539,7 @@ mod tests {
     #[test]
     fn a_partial_filing_keeps_the_step_open_for_coderhelm_not_a_person() {
         let mut d = audit_plan();
-        mark_filed(&mut d, "Filed 3 of 8", false);
+        mark_filed(&mut d, "Filed 2 of 5", false);
         let c = d.outside_change.as_ref().unwrap();
         let s = &c.steps[1];
         assert_eq!(
@@ -1556,7 +1556,7 @@ mod tests {
             "https://example.atlassian.net",
             true,
         )];
-        let proposal = "## Follow-up tickets to file\n1. Add alt validation to `imageWithAlt`.\n2. Fall back to the coach name.\n";
+        let proposal = "## Follow-up tickets to file\n1. Require a currency on `invoiceTotal`.\n2. Show the author when the cover is missing.\n";
         let (dropped, due) = prepare_plan(&mut d, &reach, proposal);
         assert!(dropped >= 2);
         assert_eq!(due.map(|x| x.drafts.len()), Some(2));
@@ -1576,15 +1576,15 @@ mod tests {
         FixDecision {
             fix_location: FixLocation::Unknown,
             intent: TicketIntent::Question,
-            cause: "The named components are unused; the real gaps are the optional alt on the shared schema.".into(),
+            cause: "The listed price widgets are dead code; the open gap is the optional currency on the invoice record.".into(),
             end_to_end: vec![super::super::fix_location::EndToEndStep {
-                step: "Fill alt text on the 3 production records".into(),
+                step: "Set the currency on the 2 invoices that lack one".into(),
                 by: "person".into(),
-                owner: "Content editor".into(),
+                owner: "Billing clerk".into(),
                 ..Default::default()
             }],
             next_step: Some(NextStep {
-                action: "A content editor sets the alt text on the 3 records that have none".into(),
+                action: "A billing clerk sets the currency on the 2 invoices that have none".into(),
                 why_person: "no write connection to the content store".into(),
                 outcomes: vec![
                     super::super::fix_location::Outcome {
@@ -1593,7 +1593,7 @@ mod tests {
                     },
                     super::super::fix_location::Outcome {
                         if_: "left".into(),
-                        means: "the warning shows on 3".into(),
+                        means: "the warning shows on 2".into(),
                     },
                 ],
             }),
@@ -1604,7 +1604,7 @@ mod tests {
     #[test]
     fn findings_are_a_deliverable_and_a_person_s_step_is_a_recommendation() {
         let d = findings_plan();
-        let tasks = "NO_CODE_CHANGE: the decision for each component is in design.md.";
+        let tasks = "NO_CODE_CHANGE: the decision for each widget is in design.md.";
         assert!(
             !nothing_left(&d, tasks, &[]),
             "the old check saw a person's step"
@@ -1621,7 +1621,7 @@ mod tests {
         assert!(!delivers_findings(&bug, tasks, &[], false));
         // A plan with its own open question asks it.
         let asks = FixDecision {
-            questions: vec!["Which dataset is the source of truth?".into()],
+            questions: vec!["Which ledger is the source of truth?".into()],
             ..findings_plan()
         };
         assert!(!delivers_findings(&asks, tasks, &[], true));
@@ -1630,7 +1630,7 @@ mod tests {
             r.contains("For a person, when they choose (this ticket is done without it)"),
             "{r}"
         );
-        assert!(r.contains("A content editor sets the alt text"), "{r}");
+        assert!(r.contains("A billing clerk sets the currency"), "{r}");
         assert!(r.contains("**The audit (proposal.md)**"), "{r}");
         for never in [
             "The one step I need from you",
@@ -1644,7 +1644,7 @@ mod tests {
     #[test]
     fn a_findings_plan_is_taken_up_again_not_planned_again() {
         let p = super::super::plan::PlanResult {
-            proposal: "## Follow-up tickets to file\n1. Add alt validation.\n".into(),
+            proposal: "## Follow-up tickets to file\n1. Require a currency.\n".into(),
             tasks: "NO_CODE_CHANGE: the audit is in proposal.md".into(),
             fix: Some(findings_plan()),
             ..Default::default()
@@ -1667,11 +1667,14 @@ mod tests {
     #[test]
     fn what_was_filed_before_is_read_from_records_comments_and_the_app() {
         let mut item = HashMap::new();
-        item.insert("key".to_string(), attr_s("ABC-93"));
-        item.insert("summary".to_string(), attr_s("Require alt on imageWithAlt"));
-        item.insert(MARKS_ATTR.to_string(), attr_s("imagewithalt,mediaasset"));
+        item.insert("key".to_string(), attr_s("ABC-3"));
+        item.insert(
+            "summary".to_string(),
+            attr_s("Require a currency on invoiceTotal"),
+        );
+        item.insert(MARKS_ATTR.to_string(), attr_s("invoicetotal,pricetag"));
         let e = existing_of_record(&item).unwrap();
-        assert_eq!(e.marks, vec!["imagewithalt", "mediaasset"]);
+        assert_eq!(e.marks, vec!["invoicetotal", "pricetag"]);
         item.insert("covers".to_string(), attr_s("1"));
         let covered = existing_of_record(&item).unwrap();
         assert!(
@@ -1682,19 +1685,19 @@ mod tests {
             "id": "1",
             "body": "x",
             "meta": {"slot": "run", "parts": [
-                {"slot": "followups", "body": "Filed 1 follow-up ticket from this ticket's findings:\nABC-98: Remove unused prototypes (https://x/browse/ABC-98)"}
+                {"slot": "followups", "body": "Filed 1 follow-up ticket from this ticket's findings:\nABC-8: Delete the dead price widgets (https://x/browse/ABC-8)"}
             ]}
         }]);
         let said = said_followups_of(&doc);
         assert_eq!(said.len(), 1);
-        assert_eq!(said[0].summary, "Remove unused prototypes");
+        assert_eq!(said[0].summary, "Delete the dead price widgets");
         let listed = jira_listed(
-            &json!({"followup": 1, "issues": [{"key": "ABC-96", "summary": "Fix alt on the unused components", "description": "In `Hero.tsx` and ContactCard."}, {"key": "nope"}]}),
+            &json!({"followup": 1, "issues": [{"key": "ABC-6", "summary": "Round the totals in the dead widgets", "description": "In `PriceTag.tsx` and WishlistBadge."}, {"key": "nope"}]}),
             "https://x.atlassian.net",
         );
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].url, "https://x.atlassian.net/browse/ABC-96");
-        assert!(listed[0].marks.contains(&"contactcard".to_string()));
+        assert_eq!(listed[0].url, "https://x.atlassian.net/browse/ABC-6");
+        assert!(listed[0].marks.contains(&"wishlistbadge".to_string()));
         // An app older than the list path answers something else: no list.
         assert!(jira_listed(&json!({"error": "projectKey and summary required"}), "").is_empty());
     }

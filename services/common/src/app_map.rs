@@ -1391,7 +1391,7 @@ pub fn recent_from_runs(idx: &MapIndex, runs: &[WorkItem]) -> Option<Value> {
             w.ticket.clone()
         };
         for id in ids {
-            items.push(json!({ "id": id, "task": task, "change": "changed", "note": format!("Changed by Coderhelm's run for {what}") }));
+            items.push(json!({ "id": id, "task": task, "change": "changed", "note": format!("Changed by CoderHelm's run for {what}") }));
         }
     }
     (!items.is_empty()).then(|| {
@@ -1425,8 +1425,8 @@ pub fn issues_from_findings(idx: &MapIndex, found: &[HealthItem]) -> Vec<Value> 
                 "id": format!("coderhelm:{}:{}", h.kind, h.id),
                 "kind": format!("coderhelm-{}", h.kind),
                 "severity": severity_level(&h.severity),
-                "title": format!("Coderhelm {}: {}", label(&h.kind), h.title),
-                "detail": format!("Found by Coderhelm. See it in Coderhelm: {}", h.link),
+                "title": format!("CoderHelm {}: {}", label(&h.kind), h.title),
+                "detail": format!("Found by CoderHelm. See it in CoderHelm: {}", h.link),
                 "items": items,
                 "notes": {},
                 "locations": placed.iter().filter(|(_, l)| *l > 0).map(|(p, l)| json!({"file": p, "line": l})).collect::<Vec<_>>(),
@@ -1568,7 +1568,7 @@ pub fn with_overlays(
 pub fn for_viewer(mut graph: Value, now: &str) -> Value {
     graph["meta"]["root"] = Value::Null;
     graph["meta"]["agent"] = json!("none");
-    graph["meta"]["exported"] = json!({ "at": now, "by": "Coderhelm" });
+    graph["meta"]["exported"] = json!({ "at": now, "by": "Coderhelm" }); // brand-spelling: allow: saved in exported maps
     graph
 }
 
@@ -3164,7 +3164,7 @@ mod tests {
                 repo: "harbor/harbor-api".into(),
                 ticket: "WING-42".into(),
                 title: "Stop double bookings".into(),
-                why: "Two patrons could book one slot.".into(),
+                why: "Two guests could book one slot.".into(),
                 pr_url: "https://github.example/harbor/harbor-api/pull/7".into(),
                 files: vec!["src/bookings.js".into(), "README.md".into()],
                 ..Default::default()
@@ -3187,7 +3187,7 @@ mod tests {
             .contains("pull/7"));
         assert_eq!(
             r["items"],
-            json!([{"id": "f:harbor-api/src/bookings.js", "task": 0, "change": "changed", "note": "Changed by Coderhelm's run for WING-42"}])
+            json!([{"id": "f:harbor-api/src/bookings.js", "task": 0, "change": "changed", "note": "Changed by CoderHelm's run for WING-42"}])
         );
         // No run on the map: no recent work at all.
         assert!(with_overlays(harbor(), Some(&runs[1..]), None)
@@ -3290,7 +3290,7 @@ mod tests {
                 ("harbor-web".to_string(), 1)
             ])
         );
-        assert_eq!(view["meta"]["exported"]["by"], "Coderhelm");
+        assert_eq!(view["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
         assert!(view["meta"]["root"].is_null());
         for (r, f) in [
             (Some(&runs[..]), Some(&found[..])),
@@ -3473,7 +3473,7 @@ mod tests {
         let g = for_viewer(harbor(), "2026-11-21T00:00:00Z");
         assert!(g["meta"]["root"].is_null());
         assert_eq!(g["meta"]["agent"], "none");
-        assert_eq!(g["meta"]["exported"]["by"], "Coderhelm");
+        assert_eq!(g["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
     }
 
     #[test]
@@ -3683,7 +3683,7 @@ mod tests {
         g["flows"] = json!([{
             "id": "book-a-slot", "title": "Book a slot", "description": "",
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The patron opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
+                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
                 {"ref": "r:0", "note": "The page asks to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
                 {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
             ],
@@ -3912,7 +3912,7 @@ mod tests {
             "id": "book-a-slot", "title": "Book a slot", "description": "", "custom": true,
             "coderhelm": {"linked": [true, true, false]},
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The patron opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
+                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
                 {"ref": "r:0", "note": "The page asks to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
                 {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
             ],
@@ -3988,8 +3988,8 @@ mod tests {
             .collect();
         assert_eq!(parts, vec!["web", "api", "stripe"]);
         assert_eq!(mini["parts"], json!(["api", "stripe", "web"]));
-        assert_eq!(mini["graph"]["meta"]["exported"]["by"], "Coderhelm");
-        // The overview and a search touch no part: no mini map.
+        assert_eq!(mini["graph"]["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
+                                                                          // The overview and a search touch no part: no mini map.
         let mut b = Lookups::new(harbor());
         b.lookup("map_overview", &json!({}));
         b.lookup("map_find", &json!({"query": "slot"}));
@@ -4123,15 +4123,15 @@ mod tests {
     fn cards_split_from_one_repository_say_which_folder() {
         let mut g = harbor_cards(json!([
             {"id": "web", "parent": null, "level": "system", "label": "Website", "kind": "ui", "paths": ["site/web"]},
-            {"id": "studio", "parent": null, "level": "system", "label": "Content studio", "kind": "ui", "paths": ["site/studio"]},
+            {"id": "admin", "parent": null, "level": "system", "label": "Store admin", "kind": "ui", "paths": ["site/admin"]},
             {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["harbor-api"]},
             {"id": "api-src", "parent": "api", "level": "part", "label": "Bookings", "kind": "service", "paths": ["harbor-api/src"]},
         ]));
         name_by_repo(&mut g);
         assert_eq!(card(&g, "web")["label"], "site / web");
         assert_eq!(card(&g, "web")["role"], "Website");
-        assert_eq!(card(&g, "studio")["label"], "site / studio");
-        assert_eq!(card(&g, "studio")["role"], "Content studio");
+        assert_eq!(card(&g, "admin")["label"], "site / admin");
+        assert_eq!(card(&g, "admin")["role"], "Store admin");
         assert_eq!(card(&g, "api")["label"], "harbor-api");
         // A part inside a card keeps its own name.
         assert_eq!(card(&g, "api-src")["label"], "Bookings");
@@ -4144,47 +4144,47 @@ mod tests {
         let mut g = harbor_cards(json!([
             {"id": "web", "parent": null, "level": "system", "label": "Website", "kind": "ui",
              "paths": ["site/apps/web/**", "site/packages/**", "site/e2e/**", "site/.github/**", "site/scripts/**"]},
-            {"id": "studio", "parent": null, "level": "system", "label": "Content studio", "kind": "ui", "paths": ["site/apps/studio/**"]},
-            {"id": "fns", "parent": null, "level": "system", "label": "Image helpers", "kind": "worker", "paths": ["site/lambdas/**"]},
+            {"id": "admin", "parent": null, "level": "system", "label": "Store admin", "kind": "ui", "paths": ["site/apps/admin/**"]},
+            {"id": "fns", "parent": null, "level": "system", "label": "Invoice workers", "kind": "worker", "paths": ["site/workers/**"]},
             {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["harbor-api/**"]},
         ]));
         g["files"] = json!([
             {"p": "site/apps/web/app/page.tsx", "n": "web", "r": "site"},
-            {"p": "site/apps/web/app/slots/page.tsx", "n": "web", "r": "site"},
+            {"p": "site/apps/web/app/books/page.tsx", "n": "web", "r": "site"},
             {"p": "site/packages/ui/button.tsx", "n": "web", "r": "site"},
-            {"p": "site/apps/studio/schemas/slot.ts", "n": "studio", "r": "site"},
-            {"p": "site/lambdas/resize/index.ts", "n": "fns", "r": "site"},
+            {"p": "site/apps/admin/kinds/book.ts", "n": "admin", "r": "site"},
+            {"p": "site/workers/invoice/index.ts", "n": "fns", "r": "site"},
         ]);
         g
     }
 
     /// The monorepo with its screens as the detectors leave them: route
     /// screens and screens a catch-all route dispatches to in the web app,
-    /// the studio's document kinds and tools, all under the bare folder.
+    /// the admin app's record kinds and tools, all under the bare folder.
     fn site_with_screens() -> Value {
         let mut g = site_monorepo();
         let files = g["files"].as_array_mut().unwrap();
         for (p, n) in [
             ("site/apps/web/app/[...slug]/page.tsx", "web"),
-            ("site/apps/web/components/blocks/SlotList.tsx", "web"),
-            ("site/apps/web/components/blocks/Hero.tsx", "web"),
-            ("site/apps/studio/schemas/offer.ts", "studio"),
-            ("site/apps/studio/tools/import.tsx", "studio"),
+            ("site/apps/web/components/blocks/BookList.tsx", "web"),
+            ("site/apps/web/components/blocks/PromoBanner.tsx", "web"),
+            ("site/apps/admin/kinds/coupon.ts", "admin"),
+            ("site/apps/admin/tools/restock.tsx", "admin"),
             ("site/tools/seed.ts", "web"),
         ] {
             files.push(json!({"p": p, "n": n, "r": "site"}));
         }
         let route = |id: &str, url: &str, file: &str| json!({"id": id, "url": url, "name": id, "file": file, "kind": "route", "nav": {"app": "site", "evidence": [{"file": file, "line": 1}]}});
         let dispatched = |id: &str, file: &str| json!({"id": id, "url": "/:slug", "name": id, "file": file, "kind": "dispatch", "nav": {"app": "site", "dispatcher": "site/apps/web/app/[...slug]/page.tsx", "renderer": id, "evidence": [{"file": file, "line": 3}]}});
-        let studio = |id: &str, kind: &str, file: &str| json!({"id": id, "url": format!("/studio/{id}"), "name": id, "file": file, "kind": kind, "nav": {"app": "site", "evidence": [{"file": file, "line": 2}]}});
+        let admin = |id: &str, kind: &str, file: &str| json!({"id": id, "url": format!("/admin/{id}"), "name": id, "file": file, "kind": kind, "nav": {"app": "site", "evidence": [{"file": file, "line": 2}]}});
         g["screens"] = json!([
             route("screen:home", "/", "site/apps/web/app/page.tsx"),
-            route("screen:slots", "/slots", "site/apps/web/app/slots/page.tsx"),
-            dispatched("screen:slot-list", "site/apps/web/components/blocks/SlotList.tsx"),
-            dispatched("screen:hero", "site/apps/web/components/blocks/Hero.tsx"),
-            studio("screen:doc-slot", "page-kind", "site/apps/studio/schemas/slot.ts"),
-            studio("screen:doc-offer", "page-kind", "site/apps/studio/schemas/offer.ts"),
-            studio("screen:tool-import", "tool", "site/apps/studio/tools/import.tsx"),
+            route("screen:books", "/books", "site/apps/web/app/books/page.tsx"),
+            dispatched("screen:book-list", "site/apps/web/components/blocks/BookList.tsx"),
+            dispatched("screen:promo", "site/apps/web/components/blocks/PromoBanner.tsx"),
+            admin("screen:doc-book", "page-kind", "site/apps/admin/kinds/book.ts"),
+            admin("screen:doc-coupon", "page-kind", "site/apps/admin/kinds/coupon.ts"),
+            admin("screen:tool-restock", "tool", "site/apps/admin/tools/restock.tsx"),
             // in no card's paths: under the card its part is in
             route("screen:seed", "/seed", "site/tools/seed.ts"),
             // a file the map doesn't hold, in no card: the repository's main card
@@ -4212,12 +4212,12 @@ mod tests {
             under,
             vec![
                 ("screen:home", "web", "site / web"),
-                ("screen:slots", "web", "site / web"),
-                ("screen:slot-list", "web", "site / web"),
-                ("screen:hero", "web", "site / web"),
-                ("screen:doc-slot", "studio", "site / studio"),
-                ("screen:doc-offer", "studio", "site / studio"),
-                ("screen:tool-import", "studio", "site / studio"),
+                ("screen:books", "web", "site / web"),
+                ("screen:book-list", "web", "site / web"),
+                ("screen:promo", "web", "site / web"),
+                ("screen:doc-book", "admin", "site / admin"),
+                ("screen:doc-coupon", "admin", "site / admin"),
+                ("screen:tool-restock", "admin", "site / admin"),
                 ("screen:seed", "web", "site / web"),
                 ("screen:lost", "web", "site / web"),
                 ("screen:fp", "web", "site / web"),
@@ -4225,7 +4225,7 @@ mod tests {
         );
         // the viewer groups by nav.app: a card's id, the folder kept as repo
         let s = arr(&g, "screens")
-            .find(|s| s["id"] == "screen:hero")
+            .find(|s| s["id"] == "screen:promo")
             .unwrap();
         assert_eq!(
             (&s["nav"]["app"], &s["nav"]["repo"]),
@@ -4233,7 +4233,7 @@ mod tests {
         );
         // No bare repository bucket, and the counts add up.
         let counts = screen_counts(&g);
-        assert_eq!(counts, json!({"site / web": 7, "site / studio": 3}));
+        assert_eq!(counts, json!({"site / web": 7, "site / admin": 3}));
         let total: u64 = counts
             .as_object()
             .unwrap()
@@ -4254,14 +4254,14 @@ mod tests {
         let (o, _) = l.lookup("map_overview", &json!({}));
         assert_eq!(
             o["screen_count"],
-            json!({"site / web": 7, "site / studio": 3})
+            json!({"site / web": 7, "site / admin": 3})
         );
         assert!(
-            arr(&o, "screens").all(|s| s["app"] == "web" || s["app"] == "studio"),
+            arr(&o, "screens").all(|s| s["app"] == "web" || s["app"] == "admin"),
             "{o}"
         );
-        let (sc, _) = l.lookup("map_screen", &json!({"screen": "screen:doc-offer"}));
-        assert_eq!(sc["screen"]["app_name"], "site / studio", "{sc}");
+        let (sc, _) = l.lookup("map_screen", &json!({"screen": "screen:doc-coupon"}));
+        assert_eq!(sc["screen"]["app_name"], "site / admin", "{sc}");
         // the index the Knowledge page reads is counted on the page's copy
         let (_, index) = derived(&g, "now");
         let idx: MapIndex =
@@ -4269,7 +4269,7 @@ mod tests {
         assert_eq!(
             idx.coverage.screens,
             BTreeMap::from([
-                ("site / studio".to_string(), 3),
+                ("site / admin".to_string(), 3),
                 ("site / web".to_string(), 7)
             ])
         );
@@ -4279,7 +4279,7 @@ mod tests {
     fn split_repository_cards_are_named_by_one_clean_folder() {
         let mut g = site_monorepo();
         name_by_repo(&mut g);
-        let titles: Vec<(&str, &str)> = ["web", "studio", "fns", "api"]
+        let titles: Vec<(&str, &str)> = ["web", "admin", "fns", "api"]
             .iter()
             .map(|id| (*id, card(&g, id)["label"].as_str().unwrap()))
             .collect();
@@ -4287,8 +4287,8 @@ mod tests {
             titles,
             vec![
                 ("web", "site / web"),
-                ("studio", "site / studio"),
-                ("fns", "site / lambdas"),
+                ("admin", "site / admin"),
+                ("fns", "site / workers"),
                 ("api", "harbor-api"),
             ]
         );
@@ -4339,18 +4339,18 @@ mod tests {
     #[test]
     fn journeys_read_split_cards_by_their_clean_names() {
         let mut g = site_monorepo();
-        g["flows"] = json!([{"id": "book", "title": "Book a slot", "description": "", "steps": [
-            {"ref": "n:web", "note": "The slot page"},
-            {"ref": "n:api", "note": "Takes the booking"},
-            {"ref": "n:fns", "note": "Resizes the photo"},
+        g["flows"] = json!([{"id": "book", "title": "Buy a book", "description": "", "steps": [
+            {"ref": "n:web", "note": "The book page"},
+            {"ref": "n:api", "note": "Takes the order"},
+            {"ref": "n:fns", "note": "Renders the invoice"},
         ]}]);
         let mut l = Lookups::new(g);
         let (v, _) = l.lookup("map_flow", &json!({"journey": "book"}));
         let through: Vec<&str> = arr(&v, "steps")
             .map(|s| s["label"].as_str().unwrap())
             .collect();
-        // What the page's journey line reads: "3 steps: site / web, then harbor-api, then site / lambdas".
-        assert_eq!(through, vec!["site / web", "harbor-api", "site / lambdas"]);
+        // What the page's journey line reads: "3 steps: site / web, then harbor-api, then site / workers".
+        assert_eq!(through, vec!["site / web", "harbor-api", "site / workers"]);
     }
 
     #[test]

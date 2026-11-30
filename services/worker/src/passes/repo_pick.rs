@@ -45,30 +45,30 @@ pub fn pin_state(pin: &str, repos: &[TeamRepo]) -> PinState {
 
 pub fn not_enabled_message(repo: &str) -> String {
     format!(
-        "This ticket is for {repo}, which isn't turned on for Coderhelm runs. \
+        "This ticket is for {repo}, which isn't turned on for CoderHelm runs. \
          Turn it on in Repositories and re-run."
     )
 }
 
 pub fn not_connected_message(repo: &str) -> String {
     format!(
-        "This ticket is for {repo}, which isn't connected to Coderhelm. \
+        "This ticket is for {repo}, which isn't connected to CoderHelm. \
          Connect it in Repositories and re-run."
     )
 }
 
-/// Note appended when the plan finds nothing to change in a repo Coderhelm
+/// Note appended when the plan finds nothing to change in a repo CoderHelm
 /// picked itself, so the reader can tell a wrong-repo pick from a done ticket.
 pub fn no_changes_repo_note(repo: &str, why: &str) -> String {
     let why = why.trim();
     if why.is_empty() {
         format!(
-            "Coderhelm picked {repo} for this ticket and looked there. \
+            "CoderHelm picked {repo} for this ticket and looked there. \
              If the work belongs in a different repo, set the repo and re-run."
         )
     } else {
         format!(
-            "Coderhelm picked {repo} for this ticket and looked there. Why that repo: {why} \
+            "CoderHelm picked {repo} for this ticket and looked there. Why that repo: {why} \
              If the work belongs in a different repo, set the repo and re-run."
         )
     }
@@ -419,7 +419,7 @@ mod tests {
         );
         assert_eq!(
             not_enabled_message("Acme/handbook-docs"),
-            "This ticket is for Acme/handbook-docs, which isn't turned on for Coderhelm runs. \
+            "This ticket is for Acme/handbook-docs, which isn't turned on for CoderHelm runs. \
              Turn it on in Repositories and re-run."
         );
     }

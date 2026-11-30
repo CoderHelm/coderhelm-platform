@@ -161,12 +161,12 @@ class Rounds(unittest.TestCase):
 
     def test_a_stuck_run_with_an_open_pr_is_not_failed(self):
         run = {
-            "pr_number": 41,
+            "pr_number": 4,
             "current_pass": "implement",
             "round": {
                 "kind": "review_fix",
                 "number": 3,
-                "feedback": "Add the tabs",
+                "feedback": "Add the button",
                 "wip_branch": "coderhelm-wip/feature/x",
                 "base_sha": "abc",
             },
@@ -175,7 +175,7 @@ class Rounds(unittest.TestCase):
         rec = sweep.incomplete_record(run, "implement", "2026-10-26T15:00:00+00:00")
         self.assertEqual(rec["kind"], "review_fix")
         self.assertEqual(rec["number"], 3)
-        self.assertEqual(rec["feedback"], "Add the tabs")
+        self.assertEqual(rec["feedback"], "Add the button")
         self.assertEqual(rec["wip_branch"], "coderhelm-wip/feature/x")
         self.assertEqual(rec["base_sha"], "abc")
         line = sweep.status_line(rec["reason"])
@@ -266,7 +266,7 @@ class WaitingOnAPerson(unittest.TestCase):
             "updated_at": "2026-11-02T10:00:00+00:00",
             "pr_number": 7,
             "pr_url": "https://github.com/o/r/pull/7",
-            "error_message": "The new-feature rules blocked the pull request: new items aren't registered",
+            "error_message": "A check blocked the pull request: a required file is missing",
             "questions": '{"questions":[],"asked_at":""}',
         }
         self.assertFalse(sweep.asks_something(run))
@@ -276,7 +276,7 @@ class WaitingOnAPerson(unittest.TestCase):
         self.assertEqual(len(updates), 1)
         wait = sweep.json.loads(updates[0]["ExpressionAttributeValues"][":w"])
         self.assertEqual(wait["action"], "Review pull request #7")
-        self.assertIn("new items aren't registered", wait["detail"])
+        self.assertIn("a required file is missing", wait["detail"])
         self.assertEqual(wait["url"], "https://github.com/o/r/pull/7")
         self.assertEqual(updates[0]["ConditionExpression"], "#s = :ni")
         self.assertEqual(sent, [{"type": "run_waiting", "team_id": "T", "run_id": "R", "why": "named"}])
@@ -342,21 +342,20 @@ class WaitingOnAPerson(unittest.TestCase):
         return out, updates, sent
 
     def test_a_stated_default_is_taken_from_what_the_scan_reads(self):
-        # A run asked which page to embed, said what it would build if no one
-        # answered in a day, and kept the default and deadline on its record.
-        # The sweep's scan didn't read those fields, so the default was never
-        # taken and the run sat waiting, reminded, for days.
+        # A run asks a question, says what it will do if no one answers in a
+        # day, and keeps the default and deadline on its record. The sweep's
+        # scan must read those fields, or the default is never taken.
         run = {
             "team_id": "T",
             "run_id": "R",
             "status": "needs_input",
-            "created_at": "2026-11-14T15:30:06+00:00",
-            "updated_at": "2026-11-14T15:38:59+00:00",
-            "questions": '{"questions":[{"id":"q1","question":"Which booking page?"}],'
-            '"asked_at":"2026-11-14T15:38:59+00:00"}',
-            "ask_default": "Build with the live program page",
-            "ask_deadline": "2026-11-15T15:38:57.195130843+00:00",
-            "ask_question": "Which booking page?",
+            "created_at": "2025-03-10T10:00:00+00:00",
+            "updated_at": "2025-03-10T10:05:00+00:00",
+            "questions": '{"questions":[{"id":"q1","question":"Which settings page?"}],'
+            '"asked_at":"2025-03-10T10:05:00+00:00"}',
+            "ask_default": "Build on the current settings page",
+            "ask_deadline": "2025-03-11T10:05:00+00:00",
+            "ask_question": "Which settings page?",
         }
         out, updates, sent = self._sweep_projected([run])
         self.assertEqual(out["waiting_defaulted"], 1)
@@ -368,29 +367,28 @@ class WaitingOnAPerson(unittest.TestCase):
         self.assertNotIn("deadline", [m["why"] for m in sent])
 
     def test_a_question_is_reminded_once_however_often_its_record_changes(self):
-        # A run asked before waits were recorded (questions, no waiting_on).
-        # Each reminder's note moved updated_at, the wait counted from
-        # updated_at, so the next day it was due again: 15 reminders in 15
-        # days, one every 24 hours and ten minutes.
+        # A run that asked before waits were recorded (questions, no
+        # waiting_on). Each reminder's note moves updated_at; a wait counted
+        # from updated_at would fall due again every day.
         run = {
             "team_id": "T",
             "run_id": "R",
             "status": "needs_input",
-            "created_at": "2026-11-02T21:03:11+00:00",
+            "created_at": "2025-03-03T09:00:00+00:00",
             "questions": '{"questions":[{"id":"q1","question":"Which branch?"}],'
-            '"asked_at":"2026-11-02T21:12:00+00:00"}',
+            '"asked_at":"2025-03-03T09:05:00+00:00"}',
         }
-        first = sweep.datetime(2026, 11, 6, 16, 41, 19, tzinfo=sweep.timezone.utc)
-        self.assertTrue(sweep.reminder_due(dict(run, updated_at="2026-11-02T21:12:01+00:00"), first))
+        first = sweep.datetime(2025, 3, 7, 9, 0, 1, tzinfo=sweep.timezone.utc)
+        self.assertTrue(sweep.reminder_due(dict(run, updated_at="2025-03-03T09:05:01+00:00"), first))
         # The reminder is sent; its note moves updated_at a second later.
         after = dict(
             run,
-            wait_reminded_at="2026-11-06T16:41:18+00:00",
-            updated_at="2026-11-06T16:41:19+00:00",
+            wait_reminded_at="2025-03-07T09:00:00+00:00",
+            updated_at="2025-03-07T09:00:01+00:00",
         )
         for days in (1, 2, 14):
             self.assertFalse(sweep.reminder_due(after, first + sweep.timedelta(days=days, minutes=10)))
-        self.assertEqual(sweep.wait_since(after).isoformat(), "2026-11-02T21:12:00+00:00")
+        self.assertEqual(sweep.wait_since(after).isoformat(), "2025-03-03T09:05:00+00:00")
         out, updates, sent = self._sweep_projected([after])
         self.assertEqual(out["waiting_reminded"], 0)
         self.assertEqual(sent, [])
@@ -404,21 +402,21 @@ class WaitingOnAPerson(unittest.TestCase):
     # progress notes (an open pull request already existed) or in their
     # outside-change report (unsure where the fix belongs).
     NOTES = [
-        {"message": "Plan generated", "timestamp": "2026-10-26T14:25:12+00:00"},
+        {"message": "Plan generated", "timestamp": "2025-03-03T09:00:00+00:00"},
         {
             "message": "An open pull request for ABC-1 already exists in o/r: #9. I didn't open another.",
-            "timestamp": "2026-10-26T14:27:59+00:00",
+            "timestamp": "2025-03-03T09:05:00+00:00",
         },
         {
             "message": "This run was waiting with nothing asked; it now waits for: Read why",
-            "timestamp": "2026-11-06T16:41:19+00:00",
+            "timestamp": "2025-03-07T09:00:00+00:00",
         },
-        {"message": "Reminder: still waiting after 24 hours for: Read why", "timestamp": "2026-11-07T16:51:18+00:00"},
+        {"message": "Reminder: still waiting after 24 hours for: Read why", "timestamp": "2025-03-08T09:00:00+00:00"},
     ]
     REPORT = (
         "**Not sure yet where the fix belongs**\n\n"
-        "**What I found:** The question's style sets no font.\n\n"
-        "**What I checked**\n- [code] read styles.ts"
+        "**What I found:** The setting has no default value.\n\n"
+        "**What I checked**\n- [code] read settings.ts"
     )
 
     def test_the_reason_is_read_from_the_last_stop_note(self):
@@ -430,7 +428,7 @@ class WaitingOnAPerson(unittest.TestCase):
         run = {"progress_notes": self.NOTES, "outside_change_report": self.REPORT}
         self.assertEqual(
             sweep.named_wait(run, "now")["detail"],
-            "Not sure yet where the fix belongs: The question's style sets no font.",
+            "Not sure yet where the fix belongs: The setting has no default value.",
         )
         self.assertEqual(sweep.named_wait(dict(run, error_message="stopped"), "now")["detail"], "stopped")
         # A routine step note says where it stopped, never that it is a reason.

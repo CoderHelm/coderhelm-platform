@@ -287,7 +287,7 @@ mod tests {
         let guide = trigger
             .find("is_guide_branch(")
             .expect("guide pull requests are skipped");
-        assert!(guide < trigger.find("let carries_label").unwrap());
+        assert!(guide < trigger.find("pr_event_asks_review(").unwrap());
         assert!(guide < trigger.find("send_review_job(").unwrap());
         let noted = fn_src(hook, "async fn note_reverted(");
         assert!(

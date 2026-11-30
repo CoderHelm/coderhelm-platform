@@ -1,4 +1,4 @@
-//! Which AWS account, role and region Coderhelm uses for a team, and whether
+//! Which AWS account, role and region CoderHelm uses for a team, and whether
 //! each works: the role is taken on, AWS is asked who we are, and (when
 //! asked) each kind of read is tried once. Nothing is changed.
 

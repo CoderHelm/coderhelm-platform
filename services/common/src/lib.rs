@@ -75,6 +75,9 @@ pub mod dlq;
 /// One DNS TXT lookup through the system resolver (the email check's DMARC).
 pub mod dns_txt;
 pub mod file_claims;
+/// GitHub Actions filter patterns (`tags`, `branches`, `paths`), read as
+/// GitHub's cheat sheet reads them.
+pub mod filter_pattern;
 /// Hybrid self-hosting: CoderHelm addresses, the event relay, the token
 /// broker and the signatures between an install and the hosted side.
 pub mod hybrid;
@@ -252,7 +255,7 @@ pub mod pr_dependency;
 pub mod pr_facts;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
-/// What happened to a PR Coderhelm opened, read from GitHub.
+/// What happened to a PR CoderHelm opened, read from GitHub.
 pub mod pr_outcome;
 /// The last read of a description before it is saved, verified.
 pub mod pr_reader;
@@ -302,7 +305,7 @@ pub mod handback;
 /// Work CoderHelm started on its own pull request and hasn't landed, and
 /// what a person's mention there does about it.
 pub mod held_work;
-/// Instructions written for a person's machine, read on Coderhelm: one rule
+/// Instructions written for a person's machine, read on CoderHelm: one rule
 /// and one capability catalogue for every reader.
 pub mod host_steps;
 pub mod jira_text;

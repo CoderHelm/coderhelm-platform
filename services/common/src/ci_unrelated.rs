@@ -363,26 +363,26 @@ mod tests {
     use super::*;
     use crate::ci_repro::Leg;
 
-    const ROUND: &str = "I made no code change. The failing e2e test (`Day passes › wing filter shows only that wing's slots and clears`) failed because staging data changed while it ran, not because of this PR.\n\n**What I found:**\n- Base branch fails the same way.\n\nEvidence:\n- Confirmed: on the base branch's build the full-week page still shows slot 900154.\n- Confirmed: the slot went inactive just before the run.\n- Unconfirmed [check:tests]: I couldn't re-run the failing Playwright test.";
+    const ROUND: &str = "I made no code change. The failing e2e test (`Bestsellers › genre menu lists only that genre's titles and resets`) failed because staging data changed while it ran, not because of this PR.\n\n**What I found:**\n- Base branch fails the same way.\n\nEvidence:\n- Confirmed: on the base branch's build the bestsellers page still lists title 4417.\n- Confirmed: the title went out of print just before the run.\n- Unconfirmed [check:tests]: I couldn't re-run the failing Playwright test.";
 
     #[test]
     fn a_round_with_confirmed_evidence_is_classified() {
         let s = classify(
             ROUND,
             &[],
-            "c6da43eae6ee",
-            &["Deploy Preview".into()],
+            "9be41c07d2a3",
+            &["preview".into()],
             &[],
-            &["apps/web/src/components/block.tsx".into()],
+            &["apps/shop/src/components/GenreMenu.tsx".into()],
         )
         .expect("classified");
         assert_eq!(
             s.tests,
-            vec!["Day passes › wing filter shows only that wing's slots and clears".to_string()]
+            vec!["Bestsellers › genre menu lists only that genre's titles and resets".to_string()]
         );
         assert_eq!(s.proof.len(), 2, "{:?}", s.proof);
         assert!(s.proof[0].starts_with("on the base branch's build"));
-        assert!(s.on("c6da43e"));
+        assert!(s.on("9be41c0"));
     }
 
     #[test]
@@ -396,8 +396,8 @@ mod tests {
 
     #[test]
     fn a_test_the_change_edits_is_the_changes() {
-        let tests = vec!["e2e/tests/browse/wings.spec.ts › Day passes › filter".to_string()];
-        let changed = vec!["e2e/tests/browse/wings.spec.ts".to_string()];
+        let tests = vec!["e2e/tests/shop/genres.spec.ts › Bestsellers › menu".to_string()];
+        let changed = vec!["e2e/tests/shop/genres.spec.ts".to_string()];
         assert!(classify(ROUND, &[], "abc1234", &[], &tests, &changed).is_none());
         // Unless a comparison shows it fails on the base too.
         let red = |ran| Leg {
@@ -443,15 +443,7 @@ mod tests {
     fn the_standing_reads_the_same_everywhere() {
         assert!(not_ours("red_on_base") && not_ours(CI_END));
         assert!(!not_ours("no_change") && !not_ours(""));
-        let mut s = classify(
-            ROUND,
-            &[],
-            "c6da43eae6ee",
-            &["Deploy Preview".into()],
-            &[],
-            &[],
-        )
-        .unwrap();
+        let mut s = classify(ROUND, &[], "9be41c07d2a3", &["preview".into()], &[], &[]).unwrap();
         s.rerun = Rerun::Started;
         s.fix = "flaky-test fix started for it".into();
         let sec = section(&s);
@@ -459,8 +451,8 @@ mod tests {
             sec.starts_with("## CI failure outside this change"),
             "{sec}"
         );
-        assert!(sec.contains("`Deploy Preview` fails on `Day passes › wing filter"));
-        assert!(sec.contains("ran again once on c6da43e and failed the same way"));
+        assert!(sec.contains("`preview` fails on `Bestsellers › genre menu"));
+        assert!(sec.contains("ran again once on 9be41c0 and failed the same way"));
         assert!(sec.contains("Fix for the test: flaky-test fix started"));
         assert!(!sec.contains("fix attempt"));
         assert_eq!(from_json(&to_json(&s)), Some(s.clone()));
@@ -470,19 +462,19 @@ mod tests {
 
     #[test]
     fn a_named_test_finds_its_record() {
-        let t = "Day passes › wing filter shows only that wing's slots and clears";
-        assert!(same_test(t, t, "browse/wings.spec.ts"));
+        let t = "Bestsellers › genre menu lists only that genre's titles and resets";
+        assert!(same_test(t, t, "shop/genres.spec.ts"));
         assert!(same_test(
-            &format!("browse/wings.spec.ts › {t}"),
+            &format!("shop/genres.spec.ts › {t}"),
             t,
-            "browse/wings.spec.ts"
+            "shop/genres.spec.ts"
         ));
         assert!(!same_test(
-            &format!("browse/slots.spec.ts › {t}"),
+            &format!("shop/authors.spec.ts › {t}"),
             t,
-            "browse/wings.spec.ts"
+            "shop/genres.spec.ts"
         ));
-        assert!(!same_test("Day passes › other", t, ""));
+        assert!(!same_test("Bestsellers › other", t, ""));
         assert!(!same_test("", t, ""));
     }
 

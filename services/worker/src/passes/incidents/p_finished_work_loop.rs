@@ -325,7 +325,7 @@ fn every_pass_continuation_and_round_goes_through_the_guard() {
     let up = fn_of(
         src,
         "\npub(crate) async fn update_pass(",
-        "\n/// Why Coderhelm stopped",
+        "\n/// Why CoderHelm stopped",
     );
     assert!(up.contains("run_guard::on_pass("));
     let cont = fn_of(

@@ -25,7 +25,7 @@
   },
   "email": {
     "from": "noreply@coderhelm.com",
-    "fromName": "Coderhelm",
+    "fromName": "CoderHelm",
     "supportInbox": "support@coderhelm.com",
     "identity": "coderhelm.com",
     "sesRegion": "us-east-1",

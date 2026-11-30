@@ -153,7 +153,7 @@ test('journeys kept from the last map are re-checked and drawn on it', () => {
   const step = (key, note) => { const x = c.list.find((y) => y.key === key); assert.ok(x, key); return { key, kind: x.kind, view: x.view, note, evidence: x.evidence, linked: true }; };
   const request = c.list.find((x) => x.kind === 'request');
   const store = { schema: flows.SCHEMA, asked: {}, flows: [{ id: 'book-a-slot', title: 'Book a slot', entry: 'screen:web:/slots/:id', origin: 'model', steps: [
-    step('screen:web:/slots/:id', 'The patron opens a slot.'),
+    step('screen:web:/slots/:id', 'The guest opens a slot.'),
     step(request.key, 'The page asks the API to book it.'),
     step('n:stripe', 'Stripe charges the card.'),
   ] }] };
@@ -187,11 +187,11 @@ test('the pages a catch-all route dispatches to by type are screens, and a journ
   assert.deepEqual(shape(read('fixtures/library-graph.json')), shape(graph));
   const dispatched = graph.screens.filter((s) => s.fw === 'dispatch');
   assert.deepEqual(dispatched.map((s) => [s.name, s.url, s.nav.renderer]).sort(), [
-    ['Booth list', '/(booth-index)/*', 'BoothListRenderer'],
-    ['Booth page', '/booths/:segment2', 'BoothRenderer'],
     ['Member checkout', '/members/checkout', 'MemberCheckoutRenderer'],
     ['Member signup', '/members/join', 'MemberSignupRenderer'],
     ['Notice page', '/(notice)/*', 'NoticeRenderer'],
+    ['Shelf list', '/(shelf-index)/*', 'ShelfListRenderer'],
+    ['Shelf page', '/shelves/:segment2', 'ShelfRenderer'],
   ]);
   // the catch-all route itself stays a screen
   assert.ok(graph.screens.some((s) => s.url === '/*' && s.fw === 'next-app'));
@@ -213,9 +213,9 @@ test('the pages a catch-all route dispatches to by type are screens, and a journ
   const step = (key, note) => { const x = at(key); return { key, kind: x.kind, view: x.view, note, evidence: x.evidence, linked: true }; };
   const member = c.list.find((x) => x.kind === 'request' && x.key.includes('/api/members'));
   const store = { schema: flows.SCHEMA, asked: {}, flows: [{ id: 'join-the-library', title: 'Join the library', entry: 'screen:site:/members/join', origin: 'model', steps: [
-    step('screen:site:/members/join', 'The patron fills in the sign-up form.'),
+    step('screen:site:/members/join', 'The guest fills in the sign-up form.'),
     step(member.key, 'The form saves the new member.'),
-    step('screen:site:/members/checkout', 'The patron pays for the season.'),
+    step('screen:site:/members/checkout', 'The guest pays for the year.'),
   ] }] };
   const second = workdir({}, 'refresh', { flows: 'visible' }, 'library');
   fs.writeFileSync(path.join(second, 'state.tgz'), output(first, 'state.b64'));

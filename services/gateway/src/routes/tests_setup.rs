@@ -207,14 +207,14 @@ fn rate_limit_message(status: u16, h: &RateHeaders, body: &Value, now: i64) -> O
             Some(t) => {
                 let minutes = ((t.timestamp() - now) + 59) / 60;
                 format!(
-                "GitHub's hourly limit for Coderhelm is used up. It resets at {} UTC, in about {} {}; try again then.",
+                "GitHub's hourly limit for CoderHelm is used up. It resets at {} UTC, in about {} {}; try again then.",
                 t.format("%H:%M"),
                 minutes,
                 if minutes == 1 { "minute" } else { "minutes" }
             )
             }
             None => {
-                "GitHub's hourly limit for Coderhelm is used up. Try again in a few minutes.".into()
+                "GitHub's hourly limit for CoderHelm is used up. Try again in a few minutes.".into()
             }
         },
     )
@@ -225,8 +225,8 @@ fn rate_limit_message(status: u16, h: &RateHeaders, body: &Value, now: i64) -> O
 fn repo_refusal(status: u16, body: &Value) -> String {
     let said = body["message"].as_str().unwrap_or("").trim();
     match status {
-        404 => "Coderhelm's GitHub app can't see this repository.".into(),
-        401 => "GitHub didn't accept Coderhelm's sign in. Try again.".into(),
+        404 => "CoderHelm's GitHub app can't see this repository.".into(),
+        401 => "GitHub didn't accept CoderHelm's sign in. Try again.".into(),
         403 if !said.is_empty() => format!("GitHub refused to read this repository: {said}"),
         _ if !said.is_empty() => format!("GitHub answered {status}: {said}"),
         _ => format!("GitHub answered {status} when reading this repository. Try again."),
@@ -553,7 +553,7 @@ async fn repo_view(
     let runner = check.runner;
     let quarantine = match (runner, facts) {
         (Some(r), _) if !r.can_skip_quarantined() => {
-            json!({ "state": "unsupported", "detail": "Skipping quarantined tests in CI works with Playwright. Coderhelm still treats a run where only quarantined tests failed as passing." })
+            json!({ "state": "unsupported", "detail": "Skipping quarantined tests in CI works with Playwright. CoderHelm still treats a run where only quarantined tests failed as passing." })
         }
         (_, Some(f)) if f.quarantine => {
             json!({ "state": "done", "detail": "In the workflow on the default branch." })
@@ -563,7 +563,7 @@ async fn repo_view(
     };
     let reporter = match check.reporter_ok {
         Some(true) => {
-            json!({ "state": "done", "file": check.reporter_file, "detail": "Writes a report Coderhelm reads." })
+            json!({ "state": "done", "file": check.reporter_file, "detail": "Writes a report CoderHelm reads." })
         }
         Some(false) => {
             json!({ "state": "missing", "file": check.reporter_file, "detail": "No reporter that writes a results file." })
@@ -757,7 +757,7 @@ async fn prepare(
         .ok_or_else(|| {
             fail(
                 StatusCode::CONFLICT,
-                "Install Coderhelm's GitHub app first.",
+                "Install CoderHelm's GitHub app first.",
             )
         })?;
     let gh = gh_for(state, installation_id)
@@ -949,7 +949,7 @@ mod unit {
         let m = rate_limit_message(403, &spent, &body, now).unwrap();
         assert_eq!(
             m,
-            "GitHub's hourly limit for Coderhelm is used up. It resets at 14:11 UTC, in about 25 minutes; try again then."
+            "GitHub's hourly limit for CoderHelm is used up. It resets at 14:11 UTC, in about 25 minutes; try again then."
         );
         // A secondary limit: retry-after, no headers spent.
         let secondary = RateHeaders {
@@ -982,7 +982,7 @@ mod unit {
         );
         assert_eq!(
             repo_refusal(404, &json!({"message": "Not Found"})),
-            "Coderhelm's GitHub app can't see this repository."
+            "CoderHelm's GitHub app can't see this repository."
         );
         assert_eq!(
             repo_refusal(502, &Value::Null),

@@ -1018,12 +1018,12 @@ mod e2e_rule_tests {
         let f = wider_findings(&[
             Widening {
                 kind: Kind::Replacing,
-                path: "dags/sync.py".into(),
+                path: "catalog/sync.py".into(),
                 what: "`DELETE FROM`".into(),
             },
             Widening {
                 kind: Kind::Parallel,
-                path: "dags/tours.py".into(),
+                path: "catalog/shelves.py".into(),
                 what: "`A_MAP` next to the existing `B_MAP`".into(),
             },
         ]);
@@ -1035,13 +1035,13 @@ mod e2e_rule_tests {
         assert!(f[1].required.is_none());
         assert_eq!(f[1].severity, "blocking");
         let v = vendor_flip_findings(&[VendorFlip {
-            path: "e2e/portal.spec.ts".into(),
+            path: "e2e/reviews-widget.spec.ts".into(),
             removed: "expect(x).toBe(false)".into(),
             added: "expect(x).toBe(true)".into(),
-            criterion: "No double scrollbars on desktop".into(),
+            criterion: "The reviews widget never overflows its box".into(),
         }]);
         assert_eq!(mandatory(&v[0]), Some(REQUIRED_WHY));
-        assert!(v[0].body.contains("No double scrollbars"));
+        assert!(v[0].body.contains("never overflows its box"));
     }
 
     #[test]

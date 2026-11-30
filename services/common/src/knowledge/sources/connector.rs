@@ -382,7 +382,7 @@ pub fn check(resp: HttpResponse, provider: &str) -> Result<HttpResponse, Connect
             "{provider} didn't accept the saved sign-in."
         ))),
         403 | 429 if resp.status == 429 || quota_403(&resp) => Err(ConnectorError::rate_limited(
-            format!("{provider} is limiting how fast Coderhelm reads ({}).", resp.status),
+            format!("{provider} is limiting how fast CoderHelm reads ({}).", resp.status),
             super::pace::retry_after_of(&resp),
         )),
         // Google exports a document up to 10 MB: final, and not about access.

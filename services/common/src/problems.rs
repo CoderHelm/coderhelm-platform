@@ -36,7 +36,7 @@ pub enum Check {
     AdvisoryPoll,
     /// FIRST's exploit scores, read daily (Security, Sources).
     Epss,
-    /// Coderhelm taking on a connected AWS account's role (Integrations, AWS).
+    /// CoderHelm taking on a connected AWS account's role (Integrations, AWS).
     AwsRole,
 }
 
@@ -82,7 +82,7 @@ pub enum Kind {
     AdvisoryPollFailed,
     /// FIRST's scores couldn't be read.
     EpssReadFailed,
-    /// Coderhelm couldn't take on the account's role.
+    /// CoderHelm couldn't take on the account's role.
     AwsRoleRefused,
 }
 

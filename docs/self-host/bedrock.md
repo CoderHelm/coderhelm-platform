@@ -4,11 +4,11 @@ description: Let Amazon Bedrock use your install's knowledge: search it live thr
 order: 8.5
 ---
 
-A self-hosted install can give Amazon Bedrock its teams' knowledge two ways. Both are set up on **Knowledge**, **Use in Bedrock** by people who manage knowledge bases. The guide [Connect Coderhelm knowledge to Amazon Bedrock](https://docs.coderhelm.com/bedrock/) covers both in full; this page is what differs on your own install.
+A self-hosted install can give Amazon Bedrock its teams' knowledge two ways. Both are set up on **Knowledge**, **Use in Bedrock** by people who manage knowledge bases. The guide [Connect CoderHelm knowledge to Amazon Bedrock](https://docs.coderhelm.com/bedrock/) covers both in full; this page is what differs on your own install.
 
 ## Search live with AgentCore Gateway
 
-Nothing to deploy. Your MCP server is `https://<your Coderhelm address>/mcp`, and its OAuth discovery address is `https://<your Coderhelm address>/.well-known/oauth-authorization-server`.
+Nothing to deploy. Your MCP server is `https://<your CoderHelm address>/mcp`, and its OAuth discovery address is `https://<your CoderHelm address>/.well-known/oauth-authorization-server`.
 
 1. Make a knowledge key on **Use in Bedrock**. It reads only the knowledge bases you tick, and only while you can still read them in Chat.
 2. Save it in AgentCore Identity as an API key (sent as `Authorization: Bearer <key>`) or as OAuth client credentials (client ID `chkbc_...`, the key as the secret).
@@ -26,7 +26,7 @@ The install copies each chosen knowledge base's documents into an S3 folder in i
 
 On **Knowledge**, **Use in Bedrock**, **Copy into a Bedrock knowledge base**: tick the knowledge bases, confirm the warning, and choose **Set up in AWS**. The AWS console opens the export stack with every parameter filled in. An AWS admin signed in to the install's account ticks the IAM acknowledgement and chooses **Create stack**. The page follows it: **Waiting for the stack**, **Creating the bucket**, **Knowledge base ready**, **First sync started**. Nothing is copied by hand.
 
-How the page learns what the stack made: the stack reports each step to the install itself, at `https://<your Coderhelm address>/api/knowledge/bedrock-setup/report`, with a one-time token the button made. The install's own role gains no permission for it.
+How the page learns what the stack made: the stack reports each step to the install itself, at `https://<your CoderHelm address>/api/knowledge/bedrock-setup/report`, with a one-time token the button made. The install's own role gains no permission for it.
 
 - The token is a `NoEcho` parameter. The install keeps only its SHA-256.
 - It works for one setup of one team, for two hours. It stops working once the setup is ready or failed, when a newer setup replaces it, or when you choose **Cancel** on the page.

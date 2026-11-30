@@ -188,7 +188,7 @@ pub fn clean_readers(raw: &[String]) -> Result<Vec<String>, String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Backend {
-    /// Uploaded and synced files, embedded and ranked by Coderhelm.
+    /// Uploaded and synced files, embedded and ranked by CoderHelm.
     #[default]
     Local,
     /// Searched live where it lives; nothing is copied.
@@ -209,7 +209,7 @@ pub struct Remote {
     pub target: String,
     /// The region it lives in, read from the ARN (never the install's).
     pub region: String,
-    /// How Coderhelm reaches it.
+    /// How CoderHelm reaches it.
     pub access: Access,
     /// Bedrock's hybrid search (vectors and keywords) is used: true unless
     /// the knowledge base's vector store refused it when it was connected.
@@ -276,7 +276,7 @@ pub enum Access {
     Install,
     /// The team's connected `CoderHelmLogReader` role in `account`, taken
     /// on with the team's private ID for a 15 minute session
-    /// (`live::aws::assume`). The private ID is read from Coderhelm's own
+    /// (`live::aws::assume`). The private ID is read from CoderHelm's own
     /// record of the account, never stored here.
     Account { account: String },
     /// A server on the team's Connected apps (`mcp_remote`): its shared

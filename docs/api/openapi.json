@@ -193,7 +193,7 @@
           "command": {
             "description": "The generator that failed.",
             "examples": [
-              "pnpm run typegen"
+              "npm run gen:types"
             ],
             "type": "string"
           },
@@ -208,8 +208,8 @@
             "description": "The public variable names it needs that aren't set. Set them in the\ndashboard under Settings, Repositories, the repository's Codegen\nenvironment (public values only, never secrets), then retry the run.",
             "examples": [
               [
-                "SANITY_STUDIO_PROJECT_ID",
-                "SANITY_STUDIO_DATASET"
+                "CATALOG_API_URL",
+                "CATALOG_REGION"
               ]
             ],
             "items": {
@@ -1440,7 +1440,7 @@
         "type": "object"
       },
       "KnowledgeWebhookBody": {
-        "description": "POST /webhooks/knowledge/:token — a provider says something changed.\nSanity posts to each source's own address (the token is also its\nsigning secret); Notion posts to `/webhooks/knowledge/notion` for the\nwhole install. A verified event only starts a sync; content is always\nread back with the source's own connection.\nA provider's change event (the fields Coderhelm reads; the rest is\nignored). Sanity sends the changed document's projection; Notion sends\nan event naming its workspace.",
+        "description": "POST /webhooks/knowledge/:token — a provider says something changed.\nSanity posts to each source's own address (the token is also its\nsigning secret); Notion posts to `/webhooks/knowledge/notion` for the\nwhole install. A verified event only starts a sync; content is always\nread back with the source's own connection.\nA provider's change event (the fields CoderHelm reads; the rest is\nignored). Sanity sends the changed document's projection; Notion sends\nan event naming its workspace.",
         "examples": [
           {
             "_id": "post-returns",
@@ -2860,7 +2860,7 @@
           "message": {
             "description": "Its subject line.",
             "examples": [
-              "WEB-42: Add the gallery tabs"
+              "WEB-42: Add the wishlist button"
             ],
             "type": "string"
           },
@@ -3933,7 +3933,7 @@
             "description": "The files those commits changed.",
             "examples": [
               [
-                "src/blocks/gallery/tabs.tsx"
+                "src/components/wishlist/button.tsx"
               ]
             ],
             "items": {
@@ -3984,7 +3984,7 @@
           "wip_branch": {
             "description": "The branch the round's work so far is saved on. A round that didn't\nfinish never pushes to the pull request; Resume continues from here.",
             "examples": [
-              "coderhelm-wip/web-42-gallery"
+              "coderhelm-wip/web-42-wishlist"
             ],
             "type": "string"
           }
@@ -5085,7 +5085,7 @@
           "reason": {
             "description": "Why it does the run's work, in one sentence.",
             "examples": [
-              "It selects the card by its name, which is the ticket's fix."
+              "It finds the order by its number, which is the ticket's fix."
             ],
             "type": "string"
           },
@@ -5110,7 +5110,7 @@
           "title": {
             "description": "Its title.",
             "examples": [
-              "Fix the cards list spec"
+              "Fix the order history spec"
             ],
             "type": "string"
           },
@@ -6031,7 +6031,7 @@
           "title": {
             "description": "Its title.",
             "examples": [
-              "Add the card block"
+              "Add the author page"
             ],
             "type": "string"
           },
@@ -6055,14 +6055,14 @@
           "command": {
             "description": "The exact command.",
             "examples": [
-              "cd 'e2e' && pnpm exec tsc --noEmit -p tsconfig.json"
+              "cd 'checkout-tests' && npx tsc --noEmit"
             ],
             "type": "string"
           },
           "error": {
             "description": "The error it printed.",
             "examples": [
-              "sh: 1: tsc: not found"
+              "tsc: command not found"
             ],
             "type": "string"
           },
@@ -6070,7 +6070,7 @@
             "description": "What the run tried first (installing the package's dependencies with\nits own manager, then the command again), with how each ended.",
             "examples": [
               [
-                "`cd 'e2e' && (pnpm install --ignore-workspace --frozen-lockfile || pnpm install --ignore-workspace)` failed (exit 1)"
+                "`cd 'checkout-tests' && npm ci` failed (exit 1)"
               ]
             ],
             "items": {
@@ -6115,7 +6115,7 @@
           "path": {
             "description": "The file's path in the repository.",
             "examples": [
-              "src/utils/filters.ts"
+              "src/lib/cart-total.ts"
             ],
             "type": "string"
           },
@@ -6123,7 +6123,7 @@
             "description": "Functions, types and constants it adds or changes.",
             "examples": [
               [
-                "dedupeBySlug"
+                "applyGiftCard"
               ]
             ],
             "items": {
@@ -6180,14 +6180,14 @@
           "criterion": {
             "description": "The criterion, as written.",
             "examples": [
-              "Only one wing filter chip shows on /slots"
+              "The cart total includes the gift card discount"
             ],
             "type": "string"
           },
           "page": {
             "description": "The site path it is about, when it names one.",
             "examples": [
-              "/slots"
+              "/cart"
             ],
             "type": "string"
           },
@@ -6206,7 +6206,7 @@
             "description": "The tests that cover it (`file` or `file › title`).",
             "examples": [
               [
-                "e2e/slots.spec.ts › shows one chip"
+                "tests/cart.spec.ts › applies a gift card"
               ]
             ],
             "items": {
@@ -6240,7 +6240,7 @@
             "description": "The group: `jira`, `github`, `coderhelm`, `alert`, `plan`,\n`dashboard` or `chat`. Treat a value you don't know as `coderhelm`."
           },
           "label": {
-            "description": "What started it, to show as is: `Jira`, `GitHub issue`, `Alert`,\n`Plan`, `Started by Coderhelm · flaky test`, `Dashboard · log finding`.",
+            "description": "What started it, to show as is: `Jira`, `GitHub issue`, `Alert`,\n`Plan`, `Started by CoderHelm · flaky test`, `Dashboard · log finding`.",
             "examples": [
               "Jira"
             ],

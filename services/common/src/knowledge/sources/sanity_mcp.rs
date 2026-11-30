@@ -2,7 +2,7 @@
 //! read through Sanity's official remote MCP server (`https://mcp.sanity.io`)
 //! with a team member's OAuth sign-in instead of an API token.
 //!
-//! The server registers Coderhelm dynamically, so this works in every
+//! The server registers CoderHelm dynamically, so this works in every
 //! install, self-hosted ones included, with nothing to set up. Its token is
 //! for the MCP server only: it is never sent to `api.sanity.io`.
 //!
@@ -814,7 +814,7 @@ pub struct SanityMcp {
 
 /// What the picker says when the sign-in works but Sanity lists no project
 /// and none could be found another way.
-pub const EMPTY_LIST: &str = "Sanity listed no projects for this sign-in. Sanity's list shows only projects the signed-in account is a member of by name, so a project reached through an organization role or an API token doesn't show. Type the project id in the search box (it's on sanity.io/manage, or `projectId` in your Studio's sanity.config) and Coderhelm opens it if this sign-in can read it.";
+pub const EMPTY_LIST: &str = "Sanity listed no projects for this sign-in. Sanity's list shows only projects the signed-in account is a member of by name, so a project reached through an organization role or an API token doesn't show. Type the project id in the search box (it's on sanity.io/manage, or `projectId` in your Studio's sanity.config) and CoderHelm opens it if this sign-in can read it.";
 
 /// Most projects checked (by listing their datasets) for one picker view.
 const MAX_CHECKED: usize = 8;
@@ -950,7 +950,7 @@ impl SanityMcp {
     ) -> Result<crate::mcp_remote::client::RemoteTool, ConnectorError> {
         if !READ_TOOLS.contains(&name) {
             return Err(ConnectorError::Config(format!(
-                "Coderhelm only reads from Sanity; it doesn't call {name}."
+                "CoderHelm only reads from Sanity; it doesn't call {name}."
             )));
         }
         mcp::tool(self.tools.as_ref(), PROVIDER, &[name]).await
@@ -2688,7 +2688,7 @@ mod tests {
                 let id = s(p, "id");
                 if fx.limited.lock().unwrap().contains(&id) {
                     return Err(ConnectorError::rate_limited(
-                        "Sanity is limiting how fast Coderhelm reads. The server asked Coderhelm to slow down (429).",
+                        "Sanity is limiting how fast CoderHelm reads. The server asked CoderHelm to slow down (429).",
                         Some(2),
                     ));
                 }
@@ -3053,7 +3053,7 @@ mod tests {
     /// over the limit), and fine print too long for one answer, in a field
     /// only the deployed schema names.
     fn huge_policy() -> Value {
-        let filler = "Members agree to the facility rules described in this section, including guest passes and locker use. ".repeat(3);
+        let filler = "Customers agree to the store terms described in this section, including gift card balances and return windows. ".repeat(3);
         let body: Vec<Value> = (0..400)
             .map(|i| {
                 if i == 399 {
@@ -3080,7 +3080,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         json!({"_id": "policy-1", "_type": "policy", "_rev": "r1", "_updatedAt": "2026-10-01T00:00:00Z",
-            "title": "Membership policy", "body": body, "sections": sections, "fineprint": fineprint})
+            "title": "Returns policy", "body": body, "sections": sections, "fineprint": fineprint})
     }
 
     /// The value at a GROQ path the piece reader writes
@@ -3222,7 +3222,7 @@ mod tests {
         let src = source(&["dataset:abc123:production"]);
         let item = Listed {
             external_id: stable_id("abc123", "production", "policy-1"),
-            title: "Membership policy".into(),
+            title: "Returns policy".into(),
             ..Default::default()
         };
         let d = c.fetch(&src, &item).await.expect("read in pieces");
@@ -3243,11 +3243,11 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} missing from the passages");
         }
-        assert_eq!(d.title, "Membership policy");
+        assert_eq!(d.title, "Returns policy");
         assert_eq!(d.updated_at, "2026-10-01T00:00:00Z");
         // Put back together exactly: the same text a whole read would give.
         let map = type_map(&json!({}), "policy");
-        let whole: String = doc_sections(&doc, "Membership policy", &map)
+        let whole: String = doc_sections(&doc, "Returns policy", &map)
             .iter()
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>()

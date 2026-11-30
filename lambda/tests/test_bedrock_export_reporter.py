@@ -118,7 +118,7 @@ class Reporter(unittest.TestCase):
         self.assertIn("999988887777", a["Reason"])
 
     def test_a_refusal_fails_the_stack_in_coderhelms_words(self):
-        f, calls = load(refuse="This setup link has expired. Start again in Coderhelm.")
+        f, calls = load(refuse="This setup link has expired. Start again in CoderHelm.")
         f.handler(event(), None)
         a = answer(calls)
         self.assertEqual(a["Status"], "FAILED")
@@ -129,7 +129,7 @@ class Reporter(unittest.TestCase):
         f.handler(event(), None)
         a = answer(calls)
         self.assertEqual(a["Status"], "FAILED")
-        self.assertIn("couldn't reach Coderhelm at " + URL, a["Reason"])
+        self.assertIn("couldn't reach CoderHelm at " + URL, a["Reason"])
 
     def test_without_the_token_it_reports_nothing(self):
         f, calls = load()

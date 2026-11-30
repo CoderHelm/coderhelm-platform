@@ -1088,7 +1088,7 @@ pub struct Reach {
 /// under the package's `package.json`) drives that app: it reaches the
 /// files of that package. A suite of its own (at the root, or in a package
 /// that holds only the suite) drives whatever serves pages: it reaches a
-/// package with a page file ([`is_page_file`]). A CMS studio, a script
+/// package with a page file ([`is_page_file`]). A back-office app, a script
 /// package or a library with no page of its own is not something the
 /// suite loads, so a spec there proves nothing about the change.
 pub fn e2e_reach(visible: &[String], suite: &Suite, tree: &[String]) -> Reach {
@@ -1951,8 +1951,8 @@ jobs:
         );
     }
 
-    /// A CMS studio's schema is "visible" by its path, but the suite drives
-    /// the web app: it can't open the studio, so no spec is required there.
+    /// A back-office app's schema is "visible" by its path, but the suite drives
+    /// the web app: it can't open the stockroom, so no spec is required there.
     #[test]
     fn the_suite_reaches_only_the_packages_it_loads() {
         let tree = s(&[
@@ -1962,13 +1962,13 @@ jobs:
             "apps/web/package.json",
             "apps/web/src/app/events/page.tsx",
             "apps/web/src/components/EventCard.tsx",
-            "apps/studio/package.json",
-            "apps/studio/schemas/faqBlock.ts",
+            "apps/stockroom/package.json",
+            "apps/stockroom/schemas/couponBlock.ts",
         ]);
         let suite = e2e_suite(&tree).unwrap();
         let r = e2e_reach(
             &s(&[
-                "apps/studio/schemas/faqBlock.ts",
+                "apps/stockroom/schemas/couponBlock.ts",
                 "apps/web/src/components/EventCard.tsx",
             ]),
             &suite,
@@ -1977,10 +1977,10 @@ jobs:
         assert_eq!(r.reached.len(), 1, "{r:?}");
         assert_eq!(r.reached[0].0, "apps/web/src/components/EventCard.tsx");
         assert!(r.reached[0].1.contains("apps/web/src/app/events/page.tsx"));
-        assert_eq!(r.unreached[0].0, "apps/studio/schemas/faqBlock.ts");
+        assert_eq!(r.unreached[0].0, "apps/stockroom/schemas/couponBlock.ts");
         assert!(r.unreached[0].1.contains("serves no page"));
         let (need, unreached) = e2e_need_reached(
-            &s(&["apps/studio/schemas/faqBlock.ts"]),
+            &s(&["apps/stockroom/schemas/couponBlock.ts"]),
             Some(&suite),
             &tree,
         );

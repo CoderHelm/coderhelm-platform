@@ -1,14 +1,12 @@
 //! A red check is reproduced before anything is decided about it.
 //!
-//! A pull request's end-to-end test failed on a vendor's portal that had
-//! just opened registration: the test was red on every branch. The fix
-//! rounds first wrote that a different test was "broken on main", then the
-//! supervisor reverted seven of the pull request's own files to an older
-//! head, which failed the same way. The failure comment on the pull request
-//! named the test, its error and had a screenshot of what the page showed;
-//! the run still wrote that it "couldn't confirm" the cause. Four other
-//! runs reverted their own work the same way, one of them for a cloud
-//! account's load balancer limit in the preview deploy.
+//! Say a pull request's end-to-end test fails on a third-party page that
+//! changed under it: the test is red on every branch. A fix round may
+//! write that some other test is "broken on main", or revert the pull
+//! request's own files to an older head that fails the same way, while
+//! the failure comment on the pull request already names the test, its
+//! error and a screenshot of the page, and the run still says it
+//! "couldn't confirm" the cause.
 //!
 //! The rules, each enforced in code:
 //!
@@ -944,7 +942,7 @@ mod tests {
 
     #[test]
     fn blame_needs_a_record_and_a_count_is_evidence() {
-        let text = "The fix is in.\n- `seasonal slot pricing` is broken on main since #12. Nothing else changed.";
+        let text = "The fix is in.\n- `gift card balance` is broken on main since #12. Nothing else changed.";
         let (held, changed) = hold_blame(text, &[], "abc1234");
         assert!(changed);
         assert!(!held.contains("broken on main"), "{held}");
@@ -1001,12 +999,12 @@ mod tests {
     fn the_comparison_command_and_targets() {
         let c = leg_cmd(
             "e2e",
-            "tests/browse/slot.spec.ts",
-            "adds it (AM)",
+            "tests/shop/wishlist.spec.ts",
+            "saves it (draft)",
             "https://staging.example.com",
         )
         .unwrap();
-        assert!(c.contains("--grep 'adds it \\(AM\\)'"), "{c}");
+        assert!(c.contains("--grep 'saves it \\(draft\\)'"), "{c}");
         assert!(c.contains("E2E_BASE_URL='https://staging.example.com'"));
         assert_eq!(leg_cmd("e2e", "a.spec.ts", "x", "http://10.0.0.1"), None);
         let texts = vec![(
@@ -1045,9 +1043,9 @@ mod tests {
         let r = from_history(
             "abc1234def",
             "Deploy Preview",
-            "Drop-ins › filter",
+            "Wishlist › sort",
             "main",
-            ("fff9999aaa", true, "2026-11-23T17:30:00Z"),
+            ("fff9999aaa", true, "2030-05-06T09:00:00Z"),
         );
         assert!(matches!(r.verdict(), Verdict::NotThisChange(_)), "{r:?}");
         assert!(r.line().contains("the test's own runs on the base branch"));

@@ -1,11 +1,12 @@
 //! The reviewer settles "no probe observed" itself, from what it can read
 //! or run, instead of blocking on it.
 //!
-//! A pull request's end-to-end spec drove a vendor portal by its test ids.
-//! The preview's end-to-end run exercised those ids against the live portal
-//! and passed, and the review still blocked on "selectors no probe
-//! observed": the probe gate (`common::e2e::probe::unprobed`) only read
-//! probe records committed in the repository. The rules:
+//! Say a pull request's end-to-end spec drives a third-party widget by its
+//! test ids, and the preview's end-to-end run exercises those ids against
+//! the live widget and passes. The review must not still block on
+//! "selectors no probe observed" because the probe gate
+//! (`common::e2e::probe::unprobed`) reads only probe records committed in
+//! the repository. The rules:
 //!
 //! - A passing end-to-end run on the head whose published report shows a
 //!   test id is a record of that id ([`from_report`]): the same
@@ -161,10 +162,10 @@ mod tests {
 
     #[test]
     fn the_page_a_spec_drives_is_read_from_its_code() {
-        let code = "const P = 'https://portal.example-vendor.io/org/1/portal/2';\nawait page.goto(`https://portal.example-vendor.io/${id}`)";
+        let code = "const P = 'https://reviews.example-vendor.io/store/1/widget/2';\nawait page.goto(`https://reviews.example-vendor.io/${id}`)";
         assert_eq!(
-            page_url(code, "portal.example-vendor.io").as_deref(),
-            Some("https://portal.example-vendor.io/org/1/portal/2")
+            page_url(code, "reviews.example-vendor.io").as_deref(),
+            Some("https://reviews.example-vendor.io/store/1/widget/2")
         );
         assert_eq!(page_url(code, "other.io"), None);
     }

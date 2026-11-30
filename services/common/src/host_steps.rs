@@ -1,18 +1,18 @@
-//! Instructions written for a person's machine, read on Coderhelm.
+//! Instructions written for a person's machine, read on CoderHelm.
 //!
 //! Teams write skills, commands, agent briefs, AGENTS.md, CLAUDE.md,
 //! CONTRIBUTING and README setup notes, ticket text and comments for someone
-//! sitting at a laptop with a terminal. Every place Coderhelm reads such text
+//! sitting at a laptop with a terminal. Every place CoderHelm reads such text
 //! decides each step the same way, from one rule ([`PURPOSE`]) and one list
-//! of what Coderhelm can do ([`catalogue`]):
+//! of what CoderHelm can do ([`catalogue`]):
 //!
 //! 1. **Not needed here**: the step only exists because the text assumed a
 //!    person's own computer (sign in, check a login, install a tool, pick or
 //!    create an output folder, change directory). It is left out silently:
-//!    no equivalent check, no gap. If Coderhelm can't reach something, the
+//!    no equivalent check, no gap. If CoderHelm can't reach something, the
 //!    real step that uses it fails and says so.
-//! 2. **Runs as written**: Coderhelm has exactly that.
-//! 3. **Runs with Coderhelm's equivalent**: a capability below does it (a
+//! 2. **Runs as written**: CoderHelm has exactly that.
+//! 3. **Runs with CoderHelm's equivalent**: a capability below does it (a
 //!    script runs in the sandbox, files go to the work's outputs, GitHub is
 //!    read through the team's installation).
 //! 4. **Missing**: nothing does it; the step names the one action (a
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 /// verdicts are checked again.
 pub const VERSION: u32 = 1;
 
-/// One thing Coderhelm can do that a person's machine would otherwise do.
+/// One thing CoderHelm can do that a person's machine would otherwise do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capability {
     /// Stable id: see the `ID_*` constants.
@@ -105,7 +105,7 @@ fn off(mut c: Capability, enable: &str, link: &str) -> Capability {
     c
 }
 
-/// Everything Coderhelm can do in place of a person's machine, each with its
+/// Everything CoderHelm can do in place of a person's machine, each with its
 /// limits and, when the team doesn't have it, the one action that adds it.
 /// Sorted by id, so equal setups give equal fingerprints.
 pub fn catalogue(s: &Setup) -> Vec<Capability> {
@@ -273,7 +273,7 @@ pub fn catalogue(s: &Setup) -> Vec<Capability> {
 }
 
 /// The team's ticket tracker, as a run on one of its tickets has it: Jira
-/// through the Coderhelm app (`jira_site`, `jira_files`: the app's
+/// through the CoderHelm app (`jira_site`, `jira_files`: the app's
 /// create-ticket trigger is registered), else GitHub issues in the
 /// repository. A run's planner gets it beside the catalogue, so a step on
 /// the tracker (filing the follow-up tickets an audit drafts) is never
@@ -290,7 +290,7 @@ pub fn tracker(jira: Option<(&str, bool)>, github_issues: bool) -> Capability {
             };
             let does = if files {
                 format!(
-                    "Jira is connected through the Coderhelm app on {on}: CoderHelm reads \
+                    "Jira is connected through the CoderHelm app on {on}: CoderHelm reads \
                      tickets, comments on them, and files follow-up tickets ({tool}) in the \
                      source ticket's project, linked to it and labelled coderhelm. Write the \
                      drafts in `followup_tickets`; CoderHelm files them and posts the new keys \
@@ -298,7 +298,7 @@ pub fn tracker(jira: Option<(&str, bool)>, github_issues: bool) -> Capability {
                 )
             } else {
                 format!(
-                    "Jira is connected through the Coderhelm app on {on}: CoderHelm reads \
+                    "Jira is connected through the CoderHelm app on {on}: CoderHelm reads \
                      tickets and comments on them. Write follow-up drafts in \
                      `followup_tickets`: CoderHelm files them where it can and otherwise posts \
                      them on the ticket."
@@ -369,22 +369,22 @@ pub fn fingerprint(caps: &[Capability]) -> String {
 
 /// The rule every reader applies to each step it reads. Judged on the
 /// step's purpose, never on a list of command names.
-pub const PURPOSE: &str = "Decide every step by its purpose on Coderhelm, before its tools.
+pub const PURPOSE: &str = "Decide every step by its purpose on CoderHelm, before its tools.
 
 1. Not needed here. The step only exists because the text assumed a person's own computer and \
 terminal: signing in or checking a login (for example a CLI's auth status), telling the person \
 to log in, checking that a tool is installed, installing tools or packages to run it, choosing \
 or asking where to save files, creating or clearing an output folder, changing directory, \
-activating an environment, opening a file in an editor or a browser just to look. Coderhelm \
+activating an environment, opening a file in an editor or a browser just to look. CoderHelm \
 already acts through the team's GitHub App installation and its connections, keeps files with \
 the work's outputs, and starts in the right place. Leave such a step out silently: don't \
-translate it into a check of your own, don't report it as a gap. If Coderhelm can't reach \
+translate it into a check of your own, don't report it as a gap. If CoderHelm can't reach \
 something, the real step that uses it fails and says so.
 2. Real work is never left out: fetching data, computing, running the team's own script, \
 writing a file or a report, reading results back, telling the person what came out. Map each \
-to the best Coderhelm has:
-   - runs as written when Coderhelm has exactly that;
-   - runs with Coderhelm's equivalent from the capabilities: a script or program does its work \
+to the best CoderHelm has:
+   - runs as written when CoderHelm has exactly that;
+   - runs with CoderHelm's equivalent from the capabilities: a script or program does its work \
 in the sandbox (run_skill_script for a script kept with a skill or in the repository, with a \
 read-only GitHub token when it reads GitHub); files the text saves to a local folder are kept \
 with save_output and read back with read_output, and the person gets their links; GitHub \
@@ -394,7 +394,7 @@ sources and apps;
 available (a setting, a connection, a permission).
 When unsure whether a step is setup or work, it is work.";
 
-/// Everywhere Coderhelm reads instructions written for a person's machine.
+/// Everywhere CoderHelm reads instructions written for a person's machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reader {
     /// Team skills and commands, and their bundled files (the skill check
@@ -410,9 +410,9 @@ pub enum Reader {
     SetupDocs,
     /// The plan's steps.
     Plan,
-    /// Ticket text and comments that tell Coderhelm to run something.
+    /// Ticket text and comments that tell CoderHelm to run something.
     TicketText,
-    /// The steps outside the code Coderhelm writes down, some for people.
+    /// The steps outside the code CoderHelm writes down, some for people.
     OutsideSteps,
     /// The reviewer reading the repository's and team's guidance.
     Review,
@@ -467,17 +467,17 @@ impl Reader {
             }
             Reader::Plan => {
                 "This applies to the plan's steps: never plan a step that is only laptop setup, \
-                 and never hand a person a step Coderhelm can do with the capabilities below."
+                 and never hand a person a step CoderHelm can do with the capabilities below."
             }
             Reader::TicketText => {
                 "This applies to the ticket and its comments: when they tell you to run \
-                 something, do the real work with Coderhelm's equivalent; skip their laptop \
+                 something, do the real work with CoderHelm's equivalent; skip their laptop \
                  setup."
             }
             Reader::OutsideSteps => {
                 "This applies to the steps you write for after the pull request: never write a \
                  laptop chore (log in, install a tool, open a terminal) as a step, and never \
-                 give a person a step a capability below lets Coderhelm do."
+                 give a person a step a capability below lets CoderHelm do."
             }
             Reader::Review => {
                 "This applies to the guidance you review against: hold the code to its real \
@@ -510,7 +510,7 @@ pub fn section(readers: &[Reader], caps: &[Capability]) -> String {
     }
     let applies: Vec<&str> = readers.iter().map(|r| r.line()).collect();
     format!(
-        "\n\n## Instructions written for a person's machine\n{}\n\n{PURPOSE}\n\nWhat Coderhelm can do \
+        "\n\n## Instructions written for a person's machine\n{}\n\n{PURPOSE}\n\nWhat CoderHelm can do \
          instead of a person's machine:\n{}\n\n{}",
         applies.join("\n"),
         lines.join("\n"),
@@ -538,13 +538,13 @@ impl Verdict {
         }
     }
 
-    /// Whether the step runs on Coderhelm (or needs nothing there).
+    /// Whether the step runs on CoderHelm (or needs nothing there).
     pub fn runs(self) -> bool {
         !matches!(self, Verdict::Missing)
     }
 }
 
-/// The step status of a step that is not needed on Coderhelm.
+/// The step status of a step that is not needed on CoderHelm.
 pub const NOT_NEEDED: &str = "not_needed";
 
 /// What a requirement of a step asks for, as far as the guard cares.

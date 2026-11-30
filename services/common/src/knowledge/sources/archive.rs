@@ -136,7 +136,7 @@ impl<'a> Archive<'a> {
 fn open(bytes: &[u8]) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>, ConnectorError> {
     zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| {
         ConnectorError::Config(
-            "The upload isn't a zip archive Coderhelm can read. Export again and upload the .zip as it was downloaded.".into(),
+            "The upload isn't a zip archive CoderHelm can read. Export again and upload the .zip as it was downloaded.".into(),
         )
     })
 }

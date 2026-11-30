@@ -631,7 +631,7 @@ fn clean_content(raw: &str) -> Result<String, (StatusCode, String)> {
     if c.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Write what Coderhelm should remember.".into(),
+            "Write what CoderHelm should remember.".into(),
         ));
     }
     if c.chars().count() > MAX_MEMORY_CHARS {
@@ -721,7 +721,7 @@ pub struct CreateBody {
 }
 
 /// POST /api/memories  { repo, content, topic?, pinned? } — a person teaches
-/// Coderhelm something about this repo.
+/// CoderHelm something about this repo.
 pub async fn create_memory(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -730,7 +730,7 @@ pub async fn create_memory(
     if claims.require_role(3).is_err() {
         return Err((
             StatusCode::FORBIDDEN,
-            "Only admins can change what Coderhelm remembers.".into(),
+            "Only admins can change what CoderHelm remembers.".into(),
         ));
     }
     let (owner, name) = parse_repo(&body.repo)?;
@@ -792,7 +792,7 @@ pub async fn update_memory(
     if claims.require_role(3).is_err() {
         return Err((
             StatusCode::FORBIDDEN,
-            "Only admins can change what Coderhelm remembers.".into(),
+            "Only admins can change what CoderHelm remembers.".into(),
         ));
     }
     let (owner, name) = parse_repo(&body.repo)?;
@@ -864,7 +864,7 @@ pub async fn preview_recall(
     if text.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Describe a ticket to see what Coderhelm would remember.".into(),
+            "Describe a ticket to see what CoderHelm would remember.".into(),
         ));
     }
     let text = common::truncate_str(text, 4_000).to_string();
@@ -1273,7 +1273,7 @@ fn build_profiles(f: &Facts) -> Vec<Profile> {
         Profile {
             id: "feedback",
             name: "Feedback agent",
-            role: "Answers review comments on Coderhelm's pull requests and fixes the CI it broke.",
+            role: "Answers review comments on CoderHelm's pull requests and fixes the CI it broke.",
             uses_repo_memory: true,
             memory_uses: agent_use(f, "feedback").memories,
             memory_reads: agent_use(f, "feedback").reads,

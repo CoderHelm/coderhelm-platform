@@ -10,9 +10,9 @@
 //!   on from where the last sweep stopped (`cursor`), so a large backlog is
 //!   covered over a few hours instead of all at once;
 //! - each one gets the decision from `common::stale_prs::decide`; a pull
-//!   request about to be marked or closed is checked against Coderhelm's
+//!   request about to be marked or closed is checked against CoderHelm's
 //!   own work first (a run working on it, a draft hold that waits for
-//!   Coderhelm, auto-merge waiting for CI): those are never touched;
+//!   CoderHelm, auto-merge waiting for CI): those are never touched;
 //! - writes go one at a time with a pause between them (GitHub's guidance
 //!   for its secondary limits), at most [`MAX_MARKS`] marks and the team's
 //!   `max_closes_per_run` closes per sweep. GitHub's rate limit, or the
@@ -22,7 +22,7 @@
 //!   what closes when, what would be marked) is saved for the dashboard
 //!   (`STALE_PR_PREVIEW#`). A dry run saves only the plan.
 //!
-//! Closing Coderhelm's own pull request ends its run as closed, with the
+//! Closing CoderHelm's own pull request ends its run as closed, with the
 //! reason on the run page, instead of leaving it waiting on a review that
 //! will never come.
 
@@ -60,14 +60,14 @@ const MAX_PLAN: usize = 200;
 pub trait Env: Send + Sync {
     async fn open_pulls(&self) -> Result<Vec<Value>, Error>;
     async fn timeline(&self, pr: u64) -> Result<Vec<Value>, Error>;
-    /// Why Coderhelm's own work holds this pull request, if it does.
+    /// Why CoderHelm's own work holds this pull request, if it does.
     async fn held(&self, pr: &Value) -> Option<String>;
     async fn add_label(&self, pr: u64, label: &str) -> Result<(), Error>;
     async fn remove_label(&self, pr: u64, label: &str) -> Result<(), Error>;
     async fn comment(&self, pr: u64, body: &str) -> Result<(), Error>;
     async fn close(&self, pr: u64) -> Result<(), Error>;
     async fn delete_branch(&self, branch: &str) -> Result<(), Error>;
-    /// Ends the Coderhelm run behind the pull request, if any; its id.
+    /// Ends the CoderHelm run behind the pull request, if any; its id.
     async fn end_run(&self, pr: u64, reason: &str) -> Option<String>;
     async fn log(&self, entry: LogEntry);
     /// Once per (pull request, label time): whether to log a person taking
@@ -144,7 +144,7 @@ pub fn candidate(cfg: &StaleConfig, pr: &Value, now: DateTime<Utc>) -> bool {
     marked || old
 }
 
-/// The newest `unlabeled` of the stale label by a person, after Coderhelm's
+/// The newest `unlabeled` of the stale label by a person, after CoderHelm's
 /// own `labeled`: a person un-staled it by taking the label off.
 fn removed_by_person(timeline: &[Value], label: &str) -> Option<(DateTime<Utc>, String)> {
     let ours = timeline
@@ -290,7 +290,7 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
         }
         let quiet = inp.now - last.at >= Duration::days(cfg.stale_days as i64);
 
-        // A person took Coderhelm's label off: logged once.
+        // A person took CoderHelm's label off: logged once.
         if !label_on && inp.act {
             if let Some((at, who)) = removed_by_person(&timeline, &cfg.label) {
                 let key = format!("{number}#{}", at.timestamp());
@@ -540,8 +540,8 @@ impl Env for Live<'_> {
     }
 }
 
-/// Why Coderhelm's own work holds the pull request: its newest run is still
-/// working on it, its draft hold waits for Coderhelm to check again, or its
+/// Why CoderHelm's own work holds the pull request: its newest run is still
+/// working on it, its draft hold waits for CoderHelm to check again, or its
 /// auto-merge waits for CI. Any lookup that fails holds it (never close what
 /// can't be checked).
 pub(crate) async fn held_by_coderhelm(
@@ -590,7 +590,7 @@ pub(crate) async fn held_by_coderhelm(
         .await
     {
         Ok(o) => o.item().cloned()?,
-        Err(_) => return Some("its Coderhelm run couldn't be read".to_string()),
+        Err(_) => return Some("its CoderHelm run couldn't be read".to_string()),
     };
     hold_of_run(run_id, &item, Utc::now())
 }
@@ -603,7 +603,7 @@ pub fn hold_of_run(
 ) -> Option<String> {
     let holder = super::pr_holder::Holder::from_item(run_id, item);
     if let Some(why) = super::pr_holder::busy(&holder, now, "") {
-        return Some(format!("a Coderhelm run is working on it ({why})"));
+        return Some(format!("a CoderHelm run is working on it ({why})"));
     }
     if let Some(h) = common::draft_hold::DraftHold::of_item(item) {
         if h.kind == common::draft_hold::Kind::Waiting {
@@ -612,7 +612,7 @@ pub fn hold_of_run(
                 .first()
                 .map(|r| r.what.clone())
                 .unwrap_or_default();
-            return Some(format!("Coderhelm checks it again on its own ({what})"));
+            return Some(format!("CoderHelm checks it again on its own ({what})"));
         }
     }
     None
@@ -678,7 +678,7 @@ async fn end_run(
         )
         .expression_attribute_values(":t", attr_s(&now))
         .expression_attribute_values(":by", attr_s("coderhelm"))
-        .expression_attribute_values(":name", attr_s("Coderhelm"))
+        .expression_attribute_values(":name", attr_s("Coderhelm")) // brand-spelling: allow: stored value
         .expression_attribute_values(":from", attr_s(&status))
         .expression_attribute_values(":why", attr_s(reason))
         .send()
@@ -726,7 +726,7 @@ async fn write_log(state: &WorkerState, team_id: &str, repo: &str, e: &LogEntry)
         .item("author", attr_s(&e.author))
         .item("why", attr_s(common::truncate_str(&e.why, 500)))
         .item("run_id", attr_s(&e.run_id))
-        .item("by", attr_s("Coderhelm"))
+        .item("by", attr_s("Coderhelm")) // brand-spelling: allow: stored value
         .item("at", attr_s(&now.to_rfc3339()))
         .item(
             "ttl",
@@ -1143,7 +1143,7 @@ mod tests {
 
     /// #1 quiet 40 days: marked. #2 new: left. #3 marked 8 days ago and
     /// quiet: closed (its run ended). #4 marked, then a person commented:
-    /// un-staled. #5 quiet but a Coderhelm run works on it: left.
+    /// un-staled. #5 quiet but a CoderHelm run works on it: left.
     fn repo() -> Fake {
         let mut f = Fake {
             pulls: vec![
@@ -1164,7 +1164,7 @@ mod tests {
                 json!({"event": "commented", "actor": {"login": "bo", "type": "User"}, "created_at": "2026-11-05T00:00:00Z"}),
             ],
         );
-        f.held.insert(5, "a Coderhelm run is working on it".into());
+        f.held.insert(5, "a CoderHelm run is working on it".into());
         f
     }
 
@@ -1220,7 +1220,7 @@ mod tests {
     async fn kept_open_and_held_pull_requests_are_never_closed() {
         let mut f = repo();
         f.held
-            .insert(3, "Coderhelm checks it again on its own".into());
+            .insert(3, "CoderHelm checks it again on its own".into());
         let mut inp = inputs(true);
         inp.kept_open.insert(1, "ana".into());
         let out = run_repo(&f, &inp).await.unwrap();
@@ -1229,7 +1229,7 @@ mod tests {
             !w.iter().any(|s| s == "close #3" || s == "label #1 stale"),
             "{w:?}"
         );
-        // Coderhelm's own label comes off the held one.
+        // CoderHelm's own label comes off the held one.
         assert!(w.contains(&"unlabel #3 stale".to_string()));
         assert_eq!(out.closed, 0);
     }

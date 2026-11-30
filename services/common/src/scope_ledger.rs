@@ -1,14 +1,14 @@
 //! Scope is decided once, written down, and held.
 //!
-//! A pull request for one duplicated filter chip planned the fix and wrote
-//! "Out: the path pages, an open product question" in its proposal. Its
-//! task list then said "switch any other caller", a later round built the
-//! path pages, the scope check took the code out again (tests are exempt
-//! from that check, so the path-page tests stayed), an automatic revert put
-//! the tests back, and a person finally deleted them by hand. Its
-//! description kept saying the path pages were out of scope while the diff
-//! changed them, and asked the team the question the plan had already
-//! answered with a default.
+//! Say a pull request for one repeated list entry plans the fix and writes
+//! "Out: the export pages, an open product question" in its proposal. Its
+//! task list then says "switch any other caller", a later round builds the
+//! export pages, the scope check takes the code out again (tests are exempt
+//! from that check, so the export-page tests stay), an automatic revert
+//! puts the tests back, and a person deletes them by hand. Its description
+//! keeps saying the export pages are out of scope while the diff changes
+//! them, and asks the team the question the plan had already answered with
+//! a default.
 //!
 //! The rules here:
 //!
@@ -740,7 +740,7 @@ impl Ledger {
     /// needed. A reviewer once answered on a pull request that the path
     /// pages should cover both rows; the run replied "Understood" and
     /// reverted the path-page work as out of scope. A comment that keeps an
-    /// item out ("leave the path pages for a later ticket") moves nothing.
+    /// item out ("leave the export pages for a later ticket") moves nothing.
     /// Returns a line for each item moved in. Run at seed and on each
     /// round's comments.
     pub fn take_people(&mut self, said: &[(String, String)]) -> Vec<String> {
@@ -1382,34 +1382,34 @@ pub fn fit(text: &str, budget: usize) -> (String, bool) {
 mod tests {
     use super::*;
 
-    const PROPOSAL: &str = "## Problem\nTwo chips.\n\n## Scope\n- In: shared wing chips and `?wings=` resolution.\n- Out:\n  - Merging the two vendor rows.\n  - `/tours/<wing>` path pages, which resolve one wing through `findNormalizedWing` and `selectedWing`. Both are open product questions.\n\n## Open product questions\n- Which spelling should the single chip use? Meanwhile it uses whichever row comes first.\n- Should `/tours/<wing>` path pages also cover every row sharing the slug? Meanwhile they keep current behaviour (one id).\n";
-    const TASKS: &str = "- [ ] apps/web/src/utils/filterMaps.ts: [modify] Add slugToIds; switch any other slugToId caller in apps/web/src to slugToIds\n- [ ] apps/web/src/components/blocks/WingsFilter.tsx: [modify] dedupe by slug\n";
+    const PROPOSAL: &str = "## Problem\nTwo addresses.\n\n## Scope\n- In: repeated billing addresses and `?accounts=` lookup.\n- Out:\n  - Merging the two supplier records.\n  - `/invoices/<account>` export pages, which resolve one account through `findPrimaryAccount` and `selectedAccount`. Both are open product questions.\n\n## Open product questions\n- Which label should the single address use? Meanwhile it uses whichever record comes first.\n- Should `/invoices/<account>` export pages also cover every record sharing the postcode? Meanwhile they keep current behaviour (one id).\n";
+    const TASKS: &str = "- [ ] apps/shop/src/lib/addressBook.ts: [modify] Add postcodeToIds; switch any other postcodeToId caller in apps/shop/src to postcodeToIds\n- [ ] apps/shop/src/components/AddressList.tsx: [modify] dedupe by postcode\n";
 
     #[test]
     fn marks_are_names_paths_and_routes() {
-        let m = marks_of("`/tours/<wing>` pages via `findNormalizedWing` and `selectedWing` in apps/web/src/services/tourService.ts; `x`, `the` and https://a.b/c are not");
-        assert!(m.contains(&"/tours/<wing>".to_string()), "{m:?}");
-        assert!(m.contains(&"findNormalizedWing".to_string()));
-        assert!(m.contains(&"selectedWing".to_string()));
-        assert!(m.contains(&"apps/web/src/services/tourService.ts".to_string()));
+        let m = marks_of("`/invoices/<account>` pages via `findPrimaryAccount` and `selectedAccount` in apps/shop/src/services/invoiceExport.ts; `x`, `the` and https://a.b/c are not");
+        assert!(m.contains(&"/invoices/<account>".to_string()), "{m:?}");
+        assert!(m.contains(&"findPrimaryAccount".to_string()));
+        assert!(m.contains(&"selectedAccount".to_string()));
+        assert!(m.contains(&"apps/shop/src/services/invoiceExport.ts".to_string()));
         assert!(!m.iter().any(|x| x.contains("https")), "{m:?}");
     }
 
     #[test]
     fn a_plan_line_splits_into_item_and_why() {
         let e = parse_line(
-            "- Merging the two vendor rows: a data change in another repository",
+            "- Merging the two supplier records: a data change in another repository",
             BY_PLAN,
         )
         .unwrap();
-        assert_eq!(e.item, "Merging the two vendor rows");
+        assert_eq!(e.item, "Merging the two supplier records");
         assert_eq!(e.why, "a data change in another repository");
         let e = parse_line(
-            "`/tours/<wing>` pages, which resolve one wing through `selectedWing`",
+            "`/invoices/<account>` pages, which resolve one account through `selectedAccount`",
             BY_PLAN,
         )
         .unwrap();
-        assert_eq!(e.item, "`/tours/<wing>` pages");
+        assert_eq!(e.item, "`/invoices/<account>` pages");
         assert!(e.why.starts_with("it resolve"));
         assert!(parse_line("None", BY_PLAN).is_none());
         assert!(parse_line("- none: the change stays inside this file", BY_PLAN).is_none());
@@ -1417,9 +1417,10 @@ mod tests {
 
     #[test]
     fn a_question_becomes_its_default() {
-        let e = default_of("Should `/tours/<wing>` path pages also cover every row sharing the slug? Meanwhile they keep current behaviour (one id).");
+        let e = default_of("Should `/invoices/<account>` export pages also cover every record sharing the postcode? Meanwhile they keep current behaviour (one id).");
         assert!(
-            e.item.starts_with("`/tours/<wing>` path pages also cover"),
+            e.item
+                .starts_with("`/invoices/<account>` export pages also cover"),
             "{}",
             e.item
         );
@@ -1429,7 +1430,7 @@ mod tests {
         );
         assert_eq!(e.by, BY_DEFAULT);
         assert!(!e.item.contains('?'));
-        let bare = default_of("Should members see the block?");
+        let bare = default_of("Should guests see the banner?");
         assert_eq!(
             bare.why,
             "decided with the default: today's behaviour stays"
@@ -1438,33 +1439,36 @@ mod tests {
 
     #[test]
     fn the_plan_decides_once_and_questions_become_defaults() {
-        let l = Ledger::from_plan(PROPOSAL, "## Reuse\n- `slugToIds`\n", TASKS);
+        let l = Ledger::from_plan(PROPOSAL, "## Reuse\n- `postcodeToIds`\n", TASKS);
         let items: Vec<&str> = l.entries.iter().map(|e| e.item.as_str()).collect();
-        assert!(items.contains(&"Merging the two vendor rows"), "{items:?}");
         assert!(
-            items
-                .iter()
-                .any(|i| i.starts_with("`/tours/<wing>` path pages")),
+            items.contains(&"Merging the two supplier records"),
             "{items:?}"
         );
         assert!(
             items
                 .iter()
-                .any(|i| i.starts_with("Spelling should the single chip use")),
+                .any(|i| i.starts_with("`/invoices/<account>` export pages")),
             "{items:?}"
         );
-        // The tasks name slugToIds: it is no mark of anything left out.
+        assert!(
+            items
+                .iter()
+                .any(|i| i.starts_with("Label should the single address use")),
+            "{items:?}"
+        );
+        // The tasks name postcodeToIds: it is no mark of anything left out.
         assert!(l
             .entries
             .iter()
-            .all(|e| !e.marks.iter().any(|m| m == "slugToIds")));
+            .all(|e| !e.marks.iter().any(|m| m == "postcodeToIds")));
         let path = l
             .entries
             .iter()
-            .find(|e| e.item.starts_with("`/tours"))
+            .find(|e| e.item.starts_with("`/invoices"))
             .unwrap();
         assert!(
-            path.marks.contains(&"selectedWing".to_string()),
+            path.marks.contains(&"selectedAccount".to_string()),
             "{:?}",
             path.marks
         );
@@ -1487,16 +1491,17 @@ mod tests {
             g.iter().any(|x| x.contains("reaches past its files")),
             "{g:?}"
         );
-        let good_design = "## Out of scope\n- Merging the two vendor rows: a data fix in another repository\n- `/tours/<wing>` path pages (`selectedWing`): decided with the default: one id, as today\n";
-        let good_tasks = "- [ ] apps/web/src/utils/filterMaps.ts: [modify] Add slugToIds\n";
+        let good_design = "## Out of scope\n- Merging the two supplier records: a data fix in another repository\n- `/invoices/<account>` export pages (`selectedAccount`): decided with the default: one id, as today\n";
+        let good_tasks = "- [ ] apps/shop/src/lib/addressBook.ts: [modify] Add postcodeToIds\n";
         assert!(plan_gaps("## Problem\nx\n", good_design, good_tasks, &[]).is_empty());
-        let contradicting = "- [ ] apps/web/src/components/sanity-blocks/tours-block.tsx: [modify] use every id for `selectedWing`\n";
+        let contradicting = "- [ ] apps/shop/src/components/invoice-table.tsx: [modify] use every id for `selectedAccount`\n";
         let g = plan_gaps("", good_design, contradicting, &[]);
         assert!(
-            g.iter().any(|x| x.contains("A task names `selectedWing`")),
+            g.iter()
+                .any(|x| x.contains("A task names `selectedAccount`")),
             "{g:?}"
         );
-        let no_reason = "## Out of scope\n- Merging the two vendor rows\n";
+        let no_reason = "## Out of scope\n- Merging the two supplier records\n";
         assert!(plan_gaps("", no_reason, good_tasks, &[])
             .iter()
             .any(|x| x.contains("gives no reason")));
@@ -1514,71 +1519,75 @@ mod tests {
 
     #[test]
     fn scope_comes_from_the_criteria() {
-        let criteria =
-            vec!["Only one guest-wing filter shows on the seasonal slots page".to_string()];
-        let design = "## Out of scope\n- The duplicate guest-wing filter on seasonal slots: another ticket\n- `/tours/<wing>` path pages (`selectedWing`): decided with the default: one id, as today\n";
+        let criteria = vec!["Only one billing address shows on the invoice page".to_string()];
+        let design = "## Out of scope\n- The repeated billing address on the invoice page: another ticket\n- `/invoices/<account>` export pages (`selectedAccount`): decided with the default: one id, as today\n";
         let g = plan_gaps("", design, "- [ ] a.ts: x\n", &criteria);
         assert!(
             g.iter()
                 .any(|x| x.contains("acceptance criterion asks for it")),
             "{g:?}"
         );
-        assert!(!g.iter().any(|x| x.contains("path pages")), "{g:?}");
+        assert!(!g.iter().any(|x| x.contains("export pages")), "{g:?}");
         let l = Ledger::from_ticket_and_plan(&criteria, "", design, "");
         assert_eq!(l.criteria, criteria);
         assert_eq!(l.outs().count(), 1);
-        assert!(l.outs().next().unwrap().item.contains("/tours/<wing>"));
+        assert!(l
+            .outs()
+            .next()
+            .unwrap()
+            .item
+            .contains("/invoices/<account>"));
     }
 
     #[test]
     fn a_breach_is_found_in_code_and_in_tests() {
-        let design = "## Out of scope\n- `/tours/<wing>` path pages (`selectedWing`, `findNormalizedWing`): decided with the default: one id, as today\n";
+        let design = "## Out of scope\n- `/invoices/<account>` export pages (`selectedAccount`, `findPrimaryAccount`): decided with the default: one id, as today\n";
         let l = Ledger::from_plan("", design, TASKS);
         let in_scope = [file(
-            "apps/web/src/utils/filterMaps.ts",
-            &["export const slugToIds = () => [];"],
+            "apps/shop/src/lib/addressBook.ts",
+            &["export const postcodeToIds = () => [];"],
         )];
         assert!(breaches(&l, &in_scope).is_empty());
         let test_only = [file(
-            "apps/web/src/test/components/tours-block-dedup.test.tsx",
+            "apps/shop/src/test/invoice-export-dedupe.test.tsx",
             &[
-                "  it(\"sends every wing id sharing a /tours/<wing> path slug\", () => {",
-                "    expect(args.selectedWing?.id).toBe(\"s-b\");",
+                "  it(\"sends every account id sharing a /invoices/<account> postcode\", () => {",
+                "    expect(args.selectedAccount?.id).toBe(\"acct-b\");",
             ],
         )];
         let b = breaches(&l, &test_only);
         assert_eq!(b.len(), 1, "{b:?}");
         assert!(b[0].instruction().contains("Scope change:"));
         assert!(l
-            .covers("Planned: `selectedWing` sends every id on /tours/<wing> pages")
+            .covers("Planned: `selectedAccount` sends every id on /invoices/<account> pages")
             .is_some());
         assert!(l
-            .covers("Planned: one chip per slug in `WingsFilter`")
+            .covers("Planned: one row per postcode in `AddressList`")
             .is_none());
         let mut moved = l.clone();
         assert!(moved.move_in(
-            "/tours/<wing> path pages",
-            "criterion: path pages list every tour"
+            "/invoices/<account> export pages",
+            "criterion: export pages list every invoice"
         ));
         assert!(breaches(&moved, &test_only).is_empty());
     }
 
     #[test]
     fn a_scope_change_needs_a_criterion_or_a_comment() {
-        let design = "## Out of scope\n- `/tours/<wing>` path pages (`selectedWing`): decided with the default: one id, as today\n";
+        let design = "## Out of scope\n- `/invoices/<account>` export pages (`selectedAccount`): decided with the default: one id, as today\n";
         let mut l = Ledger::from_plan("", design, "");
         let sources = vec![
-            "The tours page for one wing lists the tours of every row sharing the wing's slug"
+            "The invoices page for one account lists the invoices of every record sharing the account's postcode"
                 .to_string(),
         ];
         let (ok, no) = l.apply_changes(
-            "Scope change: `/tours/<wing>` path pages: the reviewer might want it",
+            "Scope change: `/invoices/<account>` export pages: the reviewer might want it",
             &sources,
         );
         assert!(ok.is_empty() && no.len() == 1, "{ok:?} {no:?}");
         assert!(l.entries[0].is_out());
         let (ok, _) = l.apply_changes(
-            "- Scope change: /tours/<wing> path pages: the ticket's criterion says the tours page lists every row sharing the wing's slug",
+            "- Scope change: /invoices/<account> export pages: the ticket's criterion says the invoices page lists every record sharing the account's postcode",
             &sources,
         );
         assert_eq!(ok.len(), 1);
@@ -1588,20 +1597,23 @@ mod tests {
 
     #[test]
     fn questions_in_a_description_become_defaults() {
-        let body = "Changes here.\n\n## Open product questions\nThe ticket doesn't settle these. Please answer on the pull request:\n- Which spelling should the chip use? Meanwhile it uses the first row.\n\n## Risk\nLow.\n- Open product question: Does the filter remember the library? For now it does not.";
+        let body = "Changes here.\n\n## Open product questions\nThe ticket doesn't settle these. Please answer on the pull request:\n- Which label should the address use? Meanwhile it uses the first record.\n\n## Risk\nLow.\n- Open product question: Does the list remember the last account? For now it does not.";
         let (text, e) = questions_to_defaults(body);
         assert!(!text.to_lowercase().contains("question"), "{text}");
         assert!(text.contains("## Risk"));
         assert_eq!(e.len(), 2, "{e:?}");
-        assert_eq!(e[0].why, "decided with the default: it uses the first row");
+        assert_eq!(
+            e[0].why,
+            "decided with the default: it uses the first record"
+        );
     }
 
     #[test]
     fn history_goes_and_the_ci_lines_stay() {
-        let body = "Summary.\n\n## Earlier attempts\n- Tried a map first, reverted it.\n\n## Deferred\n- Reverted 1 file to the green head <!-- coderhelm:revert to=abc paths=a.ts -->\n- Waiting on the vendor\n\n## Risk\nLow.";
+        let body = "Summary.\n\n## Earlier attempts\n- Tried a map first, reverted it.\n\n## Deferred\n- Reverted 1 file to the green head <!-- coderhelm:revert to=abc paths=a.ts -->\n- Waiting on the supplier\n\n## Risk\nLow.";
         let (text, gone) = drop_history(body);
         assert!(!text.contains("Tried a map"));
-        assert!(!text.contains("Waiting on the vendor"));
+        assert!(!text.contains("Waiting on the supplier"));
         assert!(text.contains("coderhelm:revert"));
         assert!(text.contains("## Risk"));
         assert_eq!(gone.len(), 2);
@@ -1610,21 +1622,21 @@ mod tests {
     #[test]
     fn a_written_claim_the_diff_refutes_goes() {
         let b = vec![Breach {
-            item: "`/tours/<wing>` path pages".into(),
+            item: "`/invoices/<account>` export pages".into(),
             why: "one id".into(),
-            path: "apps/web/src/services/tourService.ts".into(),
-            mark: "/tours/<wing>".into(),
+            path: "apps/shop/src/services/invoiceExport.ts".into(),
+            mark: "/invoices/<account>".into(),
             reverted: false,
         }];
         let changed = vec![
-            "apps/web/src/services/tourService.ts".to_string(),
-            "apps/web/src/test/components/tours-block-dedup.test.tsx".to_string(),
+            "apps/shop/src/services/invoiceExport.ts".to_string(),
+            "apps/shop/src/test/invoice-export-dedupe.test.tsx".to_string(),
         ];
-        let text = "Redirect helpers are untouched. Out of scope: merging the rows, and `/tours/<wing>` pages, which still resolve one wing.\nRestored `tours-block-dedup.test.tsx` to the base.\nAdds `slugToIds`.";
+        let text = "Tax helpers are untouched. Out of scope: merging the records, and `/invoices/<account>` pages, which still resolve one account.\nRestored `invoice-export-dedupe.test.tsx` to the base.\nAdds `postcodeToIds`.";
         let (out, r) = contradictions(text, &b, &changed);
         assert_eq!(r.len(), 2, "{r:?}");
-        assert!(out.contains("Redirect helpers are untouched."));
-        assert!(out.contains("Adds `slugToIds`."));
+        assert!(out.contains("Tax helpers are untouched."));
+        assert!(out.contains("Adds `postcodeToIds`."));
         assert!(!out.contains("still resolve"));
         assert!(!out.contains("Restored"));
         // Nothing breached and nothing put back: the text stands.
@@ -1654,8 +1666,11 @@ mod tests {
 
     #[test]
     fn written_outs_are_read_from_sections_and_sentences() {
-        let w = written_outs("Out of scope: merging the two rows, and `/tours/<wing>` pages, which still resolve one wing.\n\n### Out of scope\n- The mobile app: another repository\n");
-        assert!(w.iter().any(|e| e.item.contains("/tours/<wing>")), "{w:?}");
+        let w = written_outs("Out of scope: merging the two records, and `/invoices/<account>` pages, which still resolve one account.\n\n### Out of scope\n- The mobile app: another repository\n");
+        assert!(
+            w.iter().any(|e| e.item.contains("/invoices/<account>")),
+            "{w:?}"
+        );
         assert!(w.iter().any(|e| e.item == "The mobile app"), "{w:?}");
     }
 }

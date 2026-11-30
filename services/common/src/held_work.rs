@@ -290,16 +290,16 @@ mod tests {
             "ahead_by": 3,
             "behind_by": 0,
             "merge_base_commit": {"sha": "3cb5799"},
-            "files": [{"filename": "dags/utils/schedule_common.py"}],
+            "files": [{"filename": "jobs/utils/invoice_common.py"}],
             "commits": [
-                {"commit": {"committer": {"date": "2026-10-29T21:31:20Z"}}},
-                {"commit": {"committer": {"date": "2026-10-29T21:34:40Z"}}}
+                {"commit": {"committer": {"date": "2030-03-04T09:00:00Z"}}},
+                {"commit": {"committer": {"date": "2030-03-04T09:30:00Z"}}}
             ]
         });
         let o = Outstanding::from_wip_compare("coderhelm-wip/coderhelm/fix-1", &compare).unwrap();
         assert!(o.held);
         assert_eq!(o.base_sha, "3cb5799");
-        assert_eq!(o.when().as_deref(), Some("2026-10-29 21:34 UTC"));
+        assert_eq!(o.when().as_deref(), Some("2030-03-04 09:30 UTC"));
         // Nothing the pull request lacks: nothing outstanding.
         let even =
             serde_json::json!({"ahead_by": 0, "files": [], "merge_base_commit": {"sha": "x"}});

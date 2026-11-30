@@ -1,12 +1,12 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Lets a self-hosted Coderhelm install copy the knowledge bases you choose into
+  Lets a self-hosted CoderHelm install copy the knowledge bases you choose into
   an Amazon Bedrock knowledge base in this account. Creates the bucket only the
   install's own worker and gateway write (encrypted, private, TLS only) and, by
   default, a Bedrock knowledge base that reads it: S3 Vectors storage, Amazon
   Titan Text Embeddings V2, an S3 data source and a schedule that syncs it every
   15 minutes. Or adds the data source to a knowledge base you already have. When
-  launched from Coderhelm, it tells the install what it made, so nothing is
+  launched from CoderHelm, it tells the install what it made, so nothing is
   copied by hand. Deploy it in the install's account and region.
 
 Parameters:
@@ -21,7 +21,7 @@ Parameters:
   Prefix:
     Type: String
     Default: "coderhelm/"
-    Description: The folder Coderhelm writes to inside the bucket. Ends with a slash.
+    Description: The folder CoderHelm writes to inside the bucket. Ends with a slash.
     AllowedPattern: "^([A-Za-z0-9._-]+/)+$"
 
   CreateKnowledgeBase:
@@ -61,7 +61,7 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Filled in by Coderhelm's Set up in AWS button: the install's AWS account.
+      Filled in by CoderHelm's Set up in AWS button: the install's AWS account.
       The stack stops at once in any other account.
     AllowedPattern: "^(|[0-9]{12})$"
 
@@ -69,9 +69,9 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Filled in by Coderhelm's Set up in AWS button: where the stack reports
+      Filled in by CoderHelm's Set up in AWS button: where the stack reports
       its progress and what it made. Empty: it reports nothing, and you enter
-      the outputs in Coderhelm yourself.
+      the outputs in CoderHelm yourself.
     AllowedPattern: "^(|https://[A-Za-z0-9.:/_-]{1,300})$"
 
   SetupToken:
@@ -79,7 +79,7 @@ Parameters:
     Default: ""
     NoEcho: true
     Description: >
-      Filled in by Coderhelm's Set up in AWS button: a one-time token that
+      Filled in by CoderHelm's Set up in AWS button: a one-time token that
       works for one setup of one team, for two hours.
     AllowedPattern: "^(|chbs_[A-Za-z0-9_-]{40,64})$"
 
@@ -125,7 +125,7 @@ Resources:
       LifecycleConfiguration:
         Rules:
           # A removed or replaced document's old copy goes after a week, so a
-          # delete in Coderhelm is gone from the bucket too.
+          # delete in CoderHelm is gone from the bucket too.
           - Id: ExpireOldCopies
             Status: Enabled
             NoncurrentVersionExpiration:
@@ -218,7 +218,7 @@ Resources:
     Type: AWS::IAM::Role
     Condition: CreatesKnowledgeBase
     Properties:
-      Description: Lets the Coderhelm knowledge base read the folder, embed it and keep its vectors.
+      Description: Lets the CoderHelm knowledge base read the folder, embed it and keep its vectors.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -272,7 +272,7 @@ Resources:
     Condition: CreatesKnowledgeBase
     Properties:
       Name: !Sub "${InstallPrefix}-coderhelm"
-      Description: Coderhelm knowledge bases, copied by the install. Everyone with Bedrock access to it reads all of it.
+      Description: CoderHelm knowledge bases, copied by the install. Everyone with Bedrock access to it reads all of it.
       RoleArn: !GetAtt KnowledgeBaseRole.Arn
       KnowledgeBaseConfiguration:
         Type: VECTOR
@@ -320,7 +320,7 @@ Resources:
     Properties:
       KnowledgeBaseId: !If [CreatesKnowledgeBase, !GetAtt KnowledgeBase.KnowledgeBaseId, !Ref KnowledgeBaseId]
       Name: !Sub "${InstallPrefix}-coderhelm"
-      Description: Coderhelm knowledge bases, copied by the install. Synced every 15 minutes.
+      Description: CoderHelm knowledge bases, copied by the install. Synced every 15 minutes.
       # A document removed from the folder is removed from the vector store.
       DataDeletionPolicy: DELETE
       DataSourceConfiguration:
@@ -338,7 +338,7 @@ Resources:
     Type: AWS::IAM::Role
     Condition: SyncsDataSource
     Properties:
-      Description: Starts syncs of the Coderhelm data source, on a schedule.
+      Description: Starts syncs of the CoderHelm data source, on a schedule.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -364,7 +364,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Condition: SyncsDataSource
     Properties:
-      Description: Syncs the Coderhelm data source so changes in the folder reach Bedrock.
+      Description: Syncs the CoderHelm data source so changes in the folder reach Bedrock.
       ScheduleExpression: rate(15 minutes)
       FlexibleTimeWindow:
         Mode: "OFF"
@@ -372,14 +372,14 @@ Resources:
         Arn: "arn:aws:scheduler:::aws-sdk:bedrockagent:startIngestionJob"
         RoleArn: !GetAtt SyncRole.Arn
         Input: !Sub
-          - '{"KnowledgeBaseId":"${Kb}","DataSourceId":"${DataSourceId}","Description":"Coderhelm: scheduled sync"}'
+          - '{"KnowledgeBaseId":"${Kb}","DataSourceId":"${DataSourceId}","Description":"CoderHelm: scheduled sync"}'
           - Kb: !If [CreatesKnowledgeBase, !GetAtt KnowledgeBase.KnowledgeBaseId, !Ref KnowledgeBaseId]
             DataSourceId: !If [CreatesDataSource, !GetAtt ExportDataSource.DataSourceId, !Ref ExistingDataSourceId]
         RetryPolicy:
           MaximumRetryAttempts: 0
 
-  # ── Telling Coderhelm ────────────────────────────────────────────────
-  # Launched from Coderhelm's Set up in AWS button, the stack reports each
+  # ── Telling CoderHelm ────────────────────────────────────────────────
+  # Launched from CoderHelm's Set up in AWS button, the stack reports each
   # step to the install with the one-time SetupToken, and what it made at
   # the end, so nobody copies an output by hand. The install accepts a
   # report only with a live token of the team that asked, from a stack in
@@ -389,7 +389,7 @@ Resources:
   ReporterRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: Reports the Coderhelm export stack's progress to the install.
+      Description: Reports the CoderHelm export stack's progress to the install.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -421,7 +421,7 @@ Resources:
   Reporter:
     Type: AWS::Lambda::Function
     Properties:
-      Description: Reports the Coderhelm export stack's progress to the install, with the one-time token.
+      Description: Reports the CoderHelm export stack's progress to the install, with the one-time token.
       Runtime: python3.12
       Handler: index.handler
       Timeout: 60
@@ -456,9 +456,9 @@ Resources:
                       m = json.loads(e.read()).get("error", "")
                   except Exception:
                       m = ""
-                  return "Coderhelm refused the report: " + (m or str(e.code))
+                  return "CoderHelm refused the report: " + (m or str(e.code))
               except Exception as e:
-                  return "The stack couldn't reach Coderhelm at " + p["Url"] + " (" + str(e) + ")."
+                  return "The stack couldn't reach CoderHelm at " + p["Url"] + " (" + str(e) + ")."
           def handler(ev, ctx):
               p, kind = ev["ResourceProperties"], ev["RequestType"]
               try:
@@ -466,7 +466,7 @@ Resources:
                   if kind == "Create":
                       acct = ev["StackId"].split(":")[4]
                       if p.get("Account") and p["Account"] != acct:
-                          return respond(ev, False, "Create this stack in AWS account " + p["Account"] + ", the Coderhelm install's own, not " + acct + ".")
+                          return respond(ev, False, "Create this stack in AWS account " + p["Account"] + ", the CoderHelm install's own, not " + acct + ".")
                       err = report(p, ev, p["Step"], outputs=p.get("Outputs", {})) if live else ""
                       return respond(ev, not err, err)
                   if kind == "Delete" and live and p["Step"] == "started":
@@ -496,7 +496,7 @@ Resources:
       Url: !Ref CoderHelmUrl
       Token: !Ref SetupToken
 
-  # Last: everything is made; what Coderhelm needs to start copying.
+  # Last: everything is made; what CoderHelm needs to start copying.
   ReportReady:
     Type: Custom::CoderhelmReport
     DependsOn: [ReportBucket]
@@ -524,7 +524,7 @@ Resources:
 
 Outputs:
   BucketName:
-    Description: The bucket Coderhelm copies into.
+    Description: The bucket CoderHelm copies into.
     Value: !Ref ExportBucket
   Prefix:
     Description: The folder inside the bucket.

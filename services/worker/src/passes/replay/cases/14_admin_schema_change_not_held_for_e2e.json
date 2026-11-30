@@ -1,0 +1,33 @@
+{
+  "name": "an admin app schema change the end-to-end suite can't load is advice, not a block",
+  "about": "The end-to-end spec check called an admin app's schema file a change a person sees and held the pull request for a spec, round after round, against people's rebuttals. The suite drives the web app; the admin app's package serves no page it loads, so a spec there proves nothing about the change. Read from the tree: the finding is a note that says why.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/admin/package.json",
+      "apps/admin/admin.config.ts",
+      "apps/admin/schemas/shippingNote.ts"
+    ],
+    "ticket": "Add an optional gift message hint to the shipping note in the admin app.",
+    "files": [
+      {
+        "path": "apps/admin/schemas/shippingNote.ts",
+        "status": "modified",
+        "patch": "@@ -8,6 +8,11 @@ export default defineType({\n     defineField({name: 'label', type: 'string'}),\n     defineField({name: 'body', type: 'text'}),\n+    defineField({\n+      name: 'giftHint',\n+      type: 'string',\n+      description: 'Shown under the label',\n+    }),\n   ],\n })\n"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

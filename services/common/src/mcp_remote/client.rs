@@ -93,7 +93,7 @@ pub enum CallError {
     Unreachable(String),
     /// The server answered, but not with a usable reply.
     Protocol(String),
-    /// The server is overloaded or asks Coderhelm to slow down (`429`,
+    /// The server is overloaded or asks CoderHelm to slow down (`429`,
     /// `502` to `504`, or a JSON-RPC error that says so). Passing: the
     /// caller waits and asks again, `retry_after` seconds when the server
     /// says how long.
@@ -133,7 +133,7 @@ impl From<HttpError> for CallError {
 /// this, so a wrong header can't park a sync for days.
 pub const MAX_RETRY_AFTER_SECS: u64 = 15 * 60;
 
-/// How long the server asks Coderhelm to wait: `Retry-After` in seconds or
+/// How long the server asks CoderHelm to wait: `Retry-After` in seconds or
 /// as an HTTP date, else a `retryAfter` (seconds) or `retryAfterMs` in the
 /// JSON-RPC error's data.
 pub fn retry_after_secs(r: &HttpResponse) -> Option<u64> {
@@ -178,7 +178,7 @@ fn busy_status(r: &HttpResponse) -> Option<CallError> {
     };
     Some(CallError::Busy {
         why: if rate_limited {
-            "The server asked Coderhelm to slow down (429).".into()
+            "The server asked CoderHelm to slow down (429).".into()
         } else {
             format!("The server is overloaded right now ({}).", r.status)
         },
@@ -505,7 +505,7 @@ impl Conn<'_> {
         }
         if !(200..300).contains(&r.status) {
             return Err(CallError::Protocol(format!(
-                "The server answered {} when Coderhelm said hello. Check that this is the MCP endpoint (often ending in /mcp).",
+                "The server answered {} when CoderHelm said hello. Check that this is the MCP endpoint (often ending in /mcp).",
                 r.status
             )));
         }
@@ -520,7 +520,7 @@ impl Conn<'_> {
             .to_string();
         if !LEGACY_ACCEPTED.contains(&version.as_str()) {
             return Err(CallError::Protocol(format!(
-                "The server speaks MCP version {version}, which Coderhelm doesn't support yet."
+                "The server speaks MCP version {version}, which CoderHelm doesn't support yet."
             )));
         }
         let session = r.header("mcp-session-id").map(str::to_string);
@@ -681,12 +681,12 @@ impl Conn<'_> {
             None | Some("complete") => {}
             Some("input_required") => {
                 return Err(CallError::Protocol(
-                    "The tool asked for input Coderhelm can't give (a question or an extra sign-in step).".into(),
+                    "The tool asked for input CoderHelm can't give (a question or an extra sign-in step).".into(),
                 ))
             }
             Some(other) => {
                 return Err(CallError::Protocol(format!(
-                    "The server sent a reply of a type Coderhelm doesn't know ({other})."
+                    "The server sent a reply of a type CoderHelm doesn't know ({other})."
                 )))
             }
         }

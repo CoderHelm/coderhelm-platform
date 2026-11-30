@@ -1,4 +1,4 @@
-//! A team skill's real work, run on Coderhelm: its bundled script in the
+//! A team skill's real work, run on CoderHelm: its bundled script in the
 //! code sandbox, and the files it makes kept as the run's outputs.
 //!
 //! - `run_skill_script` packs the files kept next to a skill (read from the

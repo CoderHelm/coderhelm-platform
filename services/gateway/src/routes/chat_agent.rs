@@ -157,7 +157,7 @@ pub fn answer_from(what: &str, tools: &[String]) -> String {
 /// The note sent back when an answer cites nothing it read this turn.
 pub fn cite_something(defs: &[Value]) -> String {
     let setup = if defs.iter().any(|d| d["name"] == super::chat_setup::SETUP) {
-        " If the question is about Coderhelm itself (what it does, what is connected, what you can do), call coderhelm_setup and cite it."
+        " If the question is about CoderHelm itself (what it does, what is connected, what you can do), call coderhelm_setup and cite it."
     } else {
         ""
     };

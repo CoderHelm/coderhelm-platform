@@ -4276,7 +4276,7 @@ async fn ensure_pr_open(
     }
 
     if closed && !merged && !branch.is_empty() {
-        // Coderhelm closed it (churn force-reset). Another PR may have taken
+        // CoderHelm closed it (churn force-reset). Another PR may have taken
         // over the branch (the pre-v0.1.0 churn closed old PRs and minted new
         // ones on the same branch).
         let successor = github

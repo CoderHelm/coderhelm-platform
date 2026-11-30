@@ -147,7 +147,7 @@ class NetworkPreflight(unittest.TestCase):
         self.assertEqual(u.access_with_needed(behind, self.store.get("ACCESS_NEEDED"), {})["state"], "pending")
 
     def test_a_need_with_no_refused_call_still_says_what_is_missing_and_who_applies_it(self):
-        # The incident: every call was one the preflight couldn't check, so the
+        # Every call was one the preflight couldn't check, so the
         # card read "the deploy role may not make  yet" and named nothing.
         need = {"for": "v1.1.0", "needs": "v1.1.0", "version": "v0.8.90", "calls": [],
                 "template_url": "https://coderhelm-public.s3.amazonaws.com/launch/v1.1.0/access.json"}

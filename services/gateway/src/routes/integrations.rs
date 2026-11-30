@@ -1,5 +1,5 @@
-//! The Integrations page: every outside system Coderhelm connects to, on one
-//! page, each with its status, what Coderhelm does with it, when it was last
+//! The Integrations page: every outside system CoderHelm connects to, on one
+//! page, each with its status, what CoderHelm does with it, when it was last
 //! checked and the one thing to do next.
 //!
 //! Members see it read-only; admins act on it through each integration's own
@@ -137,7 +137,7 @@ pub fn own_app_state(own_app: &Value, key: &CardState) -> CardState {
     let reason = own_app["status_reason"].as_str().unwrap_or("").to_string();
     let coderhelm = own_app["source"] == "coderhelm";
     match own_app["status"].as_str().unwrap_or("") {
-        "connected" if coderhelm => cs("connected", "Signed in with Coderhelm's app.", "manage"),
+        "connected" if coderhelm => cs("connected", "Signed in with CoderHelm's app.", "manage"),
         "connected" => cs("connected", "Signed in with your own app.", "manage"),
         "needs_reconnect" => cs(
             "needs_reconnect",
@@ -252,7 +252,7 @@ pub fn aws_state(a: &AwsAccount) -> CardState {
         return cs(
             "error",
             format!(
-                "Coderhelm couldn't take on the role: {}",
+                "CoderHelm couldn't take on the role: {}",
                 a.abilities.check_error
             ),
             "check_again",
@@ -393,7 +393,7 @@ pub const ATLASSIAN_PARTS: [(&str, &str, &str); 3] = [
     (
         "jira",
         "Jira",
-        "Coderhelm's Jira app (Forge): tickets start work, and their status and comments follow the pull request.",
+        "CoderHelm's Jira app (Forge): tickets start work, and their status and comments follow the pull request.",
     ),
     (
         "confluence",
@@ -692,7 +692,7 @@ pub fn catalog_product(id: &str, name: &str, w: &CatalogWays) -> ProductState {
     }
     if let Some(o) = w.own_app {
         let how = if o["source"] == "coderhelm" {
-            format!("Coderhelm's {name} app")
+            format!("CoderHelm's {name} app")
         } else {
             format!("your own {name} app")
         };
@@ -853,7 +853,7 @@ pub(crate) async fn check_and_save(
         )
         .await;
     } else {
-        let why = format!("Coderhelm couldn't take on the role: {}", c.error);
+        let why = format!("CoderHelm couldn't take on the role: {}", c.error);
         common::problems::record_on(
             &state.dynamo,
             table,
@@ -1286,7 +1286,7 @@ pub async fn list(
                     "name": r.name,
                     "kind": "remote",
                     "note": format!(
-                        "A sign-in through {}'s own server was started and never finished. Coderhelm doesn't use it.",
+                        "A sign-in through {}'s own server was started and never finished. CoderHelm doesn't use it.",
                         r.name
                     ),
                 })],
@@ -1688,7 +1688,7 @@ mod tests {
         let ours =
             |status: &str| json!({ "status": status, "status_reason": "", "source": "coderhelm" });
         let st = own_app_state(&ours("connected"), &key_off);
-        assert_eq!(st.reason, "Signed in with Coderhelm's app.");
+        assert_eq!(st.reason, "Signed in with CoderHelm's app.");
         let st = own_app_state(&ours("needs_reconnect"), &key_off);
         assert_eq!((st.status, st.action), ("needs_reconnect", "reconnect"));
         assert!(!st.reason.contains("own app"));
@@ -2284,7 +2284,7 @@ mod tests {
         assert!(p.card.reason.starts_with("Runs and reviews still work."));
     }
 
-    /// Figma: a sign-in through Coderhelm's app (`MCPSERVER#app-figma`), an
+    /// Figma: a sign-in through CoderHelm's app (`MCPSERVER#app-figma`), an
     /// older record for Figma's own server (`MCPSERVER#figma`) and the old
     /// switch (`PLUGIN#figma`). One card.
     #[test]
@@ -2297,7 +2297,7 @@ mod tests {
         let stale = remote("figma", "Figma", Status::NotConnected);
         let old_switch = plugin_state(Some(false), false, None, "", false);
 
-        // Signed in with Coderhelm's app; the other records change nothing.
+        // Signed in with CoderHelm's app; the other records change nothing.
         let app = ours("connected");
         let p = product(CatalogWays {
             own_app: Some(&app),
@@ -2307,9 +2307,9 @@ mod tests {
         });
         assert_eq!(
             p.card,
-            cs("connected", "Signed in with Coderhelm's app.", "manage")
+            cs("connected", "Signed in with CoderHelm's app.", "manage")
         );
-        assert_eq!(p.how, "Coderhelm's Figma app");
+        assert_eq!(p.how, "CoderHelm's Figma app");
         assert_eq!(p.connected_by, "ada@example.com");
         assert_eq!(p.uses.len(), 1, "Figma has one use");
 

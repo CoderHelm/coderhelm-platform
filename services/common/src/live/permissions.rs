@@ -200,11 +200,11 @@ impl PermissionCheck {
             return Some(Problem {
                 code: "role",
                 message: if self.error.is_empty() {
-                    format!("Coderhelm couldn't take on the role in account {a}.")
+                    format!("CoderHelm couldn't take on the role in account {a}.")
                 } else {
                     self.error.clone()
                 },
-                fix: format!("Check that the CoderHelmLogReader role still exists in account {a} and trusts this Coderhelm install with your External ID."),
+                fix: format!("Check that the CoderHelmLogReader role still exists in account {a} and trusts this CoderHelm install with your External ID."),
             });
         }
         if self.missing.is_empty() {
@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn a_role_that_cannot_be_taken_on_is_an_error() {
         let mut c = PermissionCheck::new(&target(), "t");
-        c.error = "Coderhelm couldn't use the role in your AWS account (AccessDenied).".into();
+        c.error = "CoderHelm couldn't use the role in your AWS account (AccessDenied).".into();
         assert_eq!(c.status(), "error");
         assert_eq!(c.problem(false).unwrap().code, "role");
     }

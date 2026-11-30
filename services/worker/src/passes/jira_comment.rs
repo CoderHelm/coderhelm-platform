@@ -3,7 +3,7 @@
 //!
 //! Every comment used to start work: a new run on a ticket without an open
 //! PR, feedback (often a code change) on one with. A comment that only says
-//! "fixed this in the booking system" or "moved to QA" started the same run
+//! "fixed this in the supplier's system" or "moved to QA" started the same run
 //! again. The model now reads the comment first (structured output, metered
 //! as feedback) as one of [`Intent`]:
 //!
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn an_informational_comment_never_starts_a_run() {
-        // "Fixed it in the booking system" on a ticket without an open PR.
+        // "Fixed it in the supplier's system" on a ticket without an open PR.
         for status in [
             "completed",
             "needs_outside_change",
@@ -526,7 +526,7 @@ mod tests {
             "team_id": "TEAM#1", "installation_id": 7, "ticket_id": "ABC-1",
             "title": "Class missing", "run_id": "01A", "run_status": "completed",
             "pr_number": 0, "repo_owner": "acme", "repo_name": "pipelines",
-            "author": "a person", "comment": "Fixed in the booking system.",
+            "author": "a person", "comment": "Fixed in the supplier's system.",
             "context_hash": "h1",
             "action": {"type": "ticket", "team_id": "TEAM#1", "installation_id": 7,
                 "source": "jira", "ticket_id": "ABC-1", "title": "Class missing",
@@ -538,7 +538,7 @@ mod tests {
             panic!("not a jira comment")
         };
         assert_eq!(action_kind(c.action.as_deref()), ActionKind::Run);
-        assert!(prompt(&c).contains("Fixed in the booking system."));
+        assert!(prompt(&c).contains("Fixed in the supplier's system."));
     }
 }
 

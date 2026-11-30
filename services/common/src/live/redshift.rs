@@ -481,14 +481,14 @@ pub async fn verify_read_only_user(
     let access = rows.into_iter().next().ok_or_else(|| {
         StepError::new(
             "read_only",
-            "The warehouse didn't say who Coderhelm is signed in as.",
+            "The warehouse didn't say who CoderHelm is signed in as.",
             "Nothing was sent.",
         )
     })?;
     match access_problem(&access, database) {
         Some(mut e) => {
             e.message = format!(
-                "{} Coderhelm won't use this warehouse until that's fixed.",
+                "{} CoderHelm won't use this warehouse until that's fixed.",
                 e.message
             );
             Err(e)

@@ -1,13 +1,12 @@
 //! The reviewer reads a red check test by test, from the failing test's own
 //! error, before it says anything about whose failure it is.
 //!
-//! A vendor portal's end-to-end check was red on a pull request and on the
-//! base branch. The reviewer was told only "this check fails on the base
-//! branch too" by the check's name, and wrote that an unrelated
-//! phone-pricing test was "broken on main". The test that failed was the
-//! slot-selection test in the spec the pull request changed, and it failed
-//! because the vendor had opened next season's booking: an outside
-//! change, this branch's to fix.
+//! Say an end-to-end check is red on a pull request and on the base
+//! branch, and the reviewer is told only "this check fails on the base
+//! branch too" by the check's name. It can then call an unrelated test
+//! "broken on main" when the test that failed is one in the spec the pull
+//! request changed, failing because of an outside change this branch has
+//! to handle.
 //!
 //! The rules:
 //!
@@ -528,7 +527,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const HEAD: &str = "\n--- Playwright e2e (all tests) ---\nfailure: e2e/tests/browse/portal.spec.ts:120: 1) [chromium] › browse/portal.spec.ts:120:7 › Portal › choosing a slot adds it to the cart while booking is open ──\n\n    Error: Choosing a slot did not add it to the booking total\n    expect(locator).not.toHaveText(expected) failed\n";
+    const HEAD: &str = "\n--- Playwright e2e (all tests) ---\nfailure: e2e/tests/shop/wishlist.spec.ts:31: 1) [chromium] › shop/wishlist.spec.ts:31:5 › Wishlist › moving a book to the cart keeps its price ──\n\n    Error: Moving a book did not carry its price to the cart\n    expect(locator).not.toHaveText(expected) failed\n";
 
     #[test]
     fn annotations_give_each_failing_test_with_its_own_error() {
@@ -536,10 +535,10 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(
             t[0].name,
-            "Portal › choosing a slot adds it to the cart while booking is open"
+            "Wishlist › moving a book to the cart keeps its price"
         );
-        assert_eq!(t[0].spec, "e2e/tests/browse/portal.spec.ts");
-        assert!(t[0].error.starts_with("Error: Choosing a slot"));
+        assert_eq!(t[0].spec, "e2e/tests/shop/wishlist.spec.ts");
+        assert!(t[0].error.starts_with("Error: Moving a book"));
         assert_eq!(t[0].check, "Playwright e2e (all tests)");
     }
 
@@ -551,7 +550,7 @@ mod tests {
         ]});
         let base_notes = "\n--- Playwright e2e (all tests) ---\nfailure: e2e/tests/browse/pricing.spec.ts:40: 1) [chromium] › browse/pricing.spec.ts:40:3 › Pricing › phone pricing shows both rates\n    Error: timeout\n";
         let cmp = CiCompare::read("h1", "b1", HEAD, base_notes, &base_runs)
-            .touching(vec!["e2e/tests/browse/portal.spec.ts".into()]);
+            .touching(vec!["e2e/tests/shop/wishlist.spec.ts".into()]);
         // The check's name is not the base's; the lint check still is.
         assert_eq!(cmp.base_failing(), vec!["Lint".to_string()]);
         assert!(cmp.caused_here(&cmp.head_failing[0]));
@@ -564,7 +563,9 @@ mod tests {
         let mut c = "Playwright e2e fails on main too, so it's pre-existing.".to_string();
         assert_eq!(hold_text(&mut c, &cmp), 1);
         // A revert of the change the failing test passes without is backed.
-        let mut r = "Revert the cart step: choosing a slot adds it to the cart while booking is open fails only here.".to_string();
+        let mut r =
+            "Revert the cart step: moving a book to the cart keeps its price fails only here."
+                .to_string();
         assert_eq!(hold_text(&mut r, &cmp), 0);
         // Code words alone are no blame.
         let mut code = "This guards a pre-existing hole in the parser.".to_string();

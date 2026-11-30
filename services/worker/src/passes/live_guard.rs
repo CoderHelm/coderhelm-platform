@@ -636,19 +636,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const PORTAL: &str = "const URL = 'https://portal.vendor.test/p/1';\nexport class P {\n  cart() { return this.f.getByTestId('cart-subtotal'); }\n}\n";
+    const WIDGET: &str = "const URL = 'https://pay.vendor.test/w/1';\nexport class P {\n  cart() { return this.f.getByTestId('cart-subtotal'); }\n}\n";
 
     #[test]
     fn an_outside_selector_waits_for_a_probe_or_its_failure() {
         let g = LiveGuard::new(vec![], vec!["acme.test".into()], vec![]);
-        let e = g.check_e2e("e2e/pages/portal.ts", PORTAL).unwrap_err();
+        let e = g.check_e2e("e2e/pages/pay.ts", WIDGET).unwrap_err();
         assert!(e.contains("`cart-subtotal`"));
         assert!(e.contains("probe_page"));
         // Not end-to-end code: no gate.
-        assert!(g.check_e2e("apps/web/src/a.tsx", PORTAL).is_ok());
+        assert!(g.check_e2e("apps/web/src/a.tsx", WIDGET).is_ok());
         // A probe that saw it lets the write through.
         let r = ProbeRecord {
-            origin: "portal.vendor.test".into(),
+            origin: "pay.vendor.test".into(),
             testids: vec!["cart-subtotal".into()],
             ..Default::default()
         };
@@ -658,22 +658,22 @@ mod tests {
             serde_json::to_string(&r).unwrap()
         );
         assert_eq!(
-            g.saw_probe(&json!({"url": "https://portal.vendor.test/p/1"}), &answer),
+            g.saw_probe(&json!({"url": "https://pay.vendor.test/w/1"}), &answer),
             Some(r)
         );
-        assert!(g.check_e2e("e2e/pages/portal.ts", PORTAL).is_ok());
+        assert!(g.check_e2e("e2e/pages/pay.ts", WIDGET).is_ok());
     }
 
     #[test]
     fn a_probe_that_cannot_run_is_no_dead_end_and_is_said() {
         let g = LiveGuard::new(vec![], vec![], vec![]);
         g.saw_probe(
-            &json!({"url": "https://portal.vendor.test/p/1"}),
-            "https://portal.vendor.test/p/1: the sandbox couldn't run the probe (timeout)",
+            &json!({"url": "https://pay.vendor.test/w/1"}),
+            "https://pay.vendor.test/w/1: the sandbox couldn't run the probe (timeout)",
         );
-        assert!(g.check_e2e("e2e/pages/portal.ts", PORTAL).is_ok());
+        assert!(g.check_e2e("e2e/pages/pay.ts", WIDGET).is_ok());
         assert!(g.evidence_lines().contains(
-            "Unprobed: e2e/pages/portal.ts: portal.vendor.test: cart-subtotal: the probe couldn't run"
+            "Unprobed: e2e/pages/pay.ts: pay.vendor.test: cart-subtotal: the probe couldn't run"
         ));
     }
 

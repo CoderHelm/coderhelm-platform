@@ -2162,8 +2162,8 @@ mod tests {
     #[test]
     fn the_same_question_worded_twice_is_asked_once() {
         let qs = vec![
-            "What H1 and intro copy should each of the four pages use? (Default: the page title and one line.)".to_string(),
-            "Final H1 and intro copy per library? Proposed default: the page title. I am building the default now.".to_string(),
+            "What heading and intro copy should each of the three author pages use? (Default: the page title and one line.)".to_string(),
+            "Final heading and intro copy per author page? Proposed default: the page title. I am building the default now.".to_string(),
             "Which analytics event should the button send?".to_string(),
         ];
         let merged = merge_questions(&qs);
@@ -2196,7 +2196,7 @@ mod tests {
         // Someone wrote since: it may be asked again, acknowledging them.
         let mut v2 = view.clone();
         v2.heard
-            .push(heard("200", "sam", "Not sure, ask Kim.", T0 + 10));
+            .push(heard("200", "sam", "Not sure, ask Priya.", T0 + 10));
         assert!(matches!(
             decide(&v2, &again, &gh(), T0 + 3_600_000),
             Decision::Reply { .. }
@@ -2289,7 +2289,7 @@ mod tests {
     #[test]
     fn an_answer_in_the_thread_marks_the_question_answered() {
         let q =
-            "What H1 and intro copy should each of the four pages use? (Default: the page title.)";
+            "What heading and intro copy should each of the three author pages use? (Default: the page title.)";
         let mut asked = said("100", "questions", "x", T0);
         asked.meta.asks = vec![q.to_string()];
         asked.body = format!("I need your call on 2 things:\n\n1. {q}\n2. Which analytics event should the button send?");
@@ -2299,14 +2299,14 @@ mod tests {
         };
         let (id, body, meta) = answered_edit(
             &view,
-            "Final H1 and intro copy per library?",
-            "Kim",
-            "Skip the H1 and intro copy. Just use the title Spring Menu",
+            "Final heading and intro copy per author page?",
+            "Priya",
+            "No intro copy needed; the author's name works as the heading",
         )
         .unwrap();
         assert_eq!(id, "100");
-        assert!(body.contains("1. What H1 and intro copy"), "{body}");
-        assert!(body.contains("(Answered by Kim: \"Skip the H1 and intro copy. Just use the title Spring Menu\"; done that way.)"), "{body}");
+        assert!(body.contains("1. What heading and intro copy"), "{body}");
+        assert!(body.contains("(Answered by Priya: \"No intro copy needed; the author's name works as the heading\"; done that way.)"), "{body}");
         assert!(
             body.contains("2. Which analytics event should the button send?\n")
                 || body.ends_with("2. Which analytics event should the button send?"),
@@ -2317,7 +2317,7 @@ mod tests {
         let mut v2 = view.clone();
         v2.said[0].meta = meta;
         v2.said[0].body = body;
-        assert!(answered_edit(&v2, q, "Kim", "same").is_none());
+        assert!(answered_edit(&v2, q, "Priya", "same").is_none());
     }
 
     #[test]

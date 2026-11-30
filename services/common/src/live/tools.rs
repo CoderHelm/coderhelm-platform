@@ -1074,7 +1074,7 @@ max_rows: 20
         t.read = "SELECT ip FROM members WHERE number = :order_number".into();
         assert!(validate(&t, &db_source()).is_err());
         // exact-name hiding doesn't catch unrelated columns
-        t.read = "SELECT membership FROM members WHERE number = :order_number".into();
+        t.read = "SELECT shipping_zone FROM members WHERE number = :order_number".into();
         assert!(validate(&t, &db_source()).is_ok());
     }
 

@@ -30,12 +30,12 @@ def fmt(ts):
 
 
 def web_events():
-    """44,534 ENOSPC lines in the web group only, over two streams and many hashes."""
-    out, left, i = [], 44534, 0
+    """40,000 ENOSPC lines in the web group only, over two streams and many hashes."""
+    out, left, i = [], 40000, 0
     while left:
         n = min(left, 5000)
         stream = f"web/web/{'a1' if i % 2 else 'b2'}"
-        msg = f"Failed to update prerender cache for {i:08x}deadbeef {ENOSPC}"
+        msg = f"Failed to write receipt {i:08x}deadbeef {ENOSPC}"
         out.append((WEB, stream, NOW - 20 * 3600 + i * 600, msg, n))
         left -= n
         i += 1
@@ -145,13 +145,13 @@ class Patch:
 
 
 def analysis_reply(evidence_ids_for):
-    """What the analysis model returns: the incident's wrong-service title,
+    """What the analysis model returns: a title that names the wrong service,
     citing the worker's evidence for an error that never happened there."""
     return json.dumps([
         {
-            "title": "Prerender cache writes failing with ENOSPC (disk full) in orbit-api",
+            "title": "Receipt writes failing with ENOSPC (disk full) in orbit-api",
             "severity": "critical",
-            "summary": "The orbit-api worker cannot write its prerender cache: the disk is full.",
+            "summary": "The orbit-api worker cannot write its receipts: the disk is full.",
             "suggested_action": "Free disk space on the orbit-api worker tasks.",
             "evidence_ids": evidence_ids_for(CRASH),
             "error_pattern": ENOSPC,
@@ -209,7 +209,7 @@ def rewrite_named(prompt):
         out.append({
             "id": it["id"],
             "supported": not wrong,
-            "title": f"Prerender cache writes failing with ENOSPC in {ev['log_group']}" if wrong else it["title"],
+            "title": f"Receipt writes failing with ENOSPC in {ev['log_group']}" if wrong else it["title"],
             "summary": f"{ev['matching_lines']} lines in {ev['log_group']} report ENOSPC." if wrong else it["summary"],
         })
     return json.dumps(out)
@@ -238,8 +238,8 @@ class TheIncident(unittest.TestCase):
     def test_counts_and_times_are_the_events(self):
         (item,) = [i for i in self.table.puts if "ENOSPC" in i["error_pattern"]]
         events = web_events()
-        self.assertEqual(item["seen_count"], 44534)
-        self.assertEqual(item["error_count"], 44534)
+        self.assertEqual(item["seen_count"], 40000)
+        self.assertEqual(item["error_count"], 40000)
         self.assertEqual(item["count_basis"], "events")
         first = A.parse_ts(fmt(min(e[2] for e in events)))
         last = A.parse_ts(fmt(max(e[2] for e in events)))
@@ -374,8 +374,8 @@ class CountsAndTimes(unittest.TestCase):
     def test_an_old_item_counted_in_runs_starts_over_from_events(self):
         # Before this change seen_count was runs and created_at the run time.
         prev = {"seen_count": 4, "created_at": "2026-10-23T06:00:00+00:00", "last_seen_at": "2026-10-25T06:00:00+00:00"}
-        seen, first, last = A.merge_seen(prev, self.stats(44534, "2026-10-25 01:00:00", "2026-10-25 05:00:00"), 3)
-        self.assertEqual(seen, 44534)
+        seen, first, last = A.merge_seen(prev, self.stats(40000, "2026-10-25 01:00:00", "2026-10-25 05:00:00"), 3)
+        self.assertEqual(seen, 40000)
         self.assertEqual(first, self.T("2026-10-23T06:00:00+00:00"))
         self.assertEqual(last, self.T("2026-10-25 05:00:00"))
 
@@ -414,7 +414,7 @@ class CountsAndTimes(unittest.TestCase):
 class TitleGuard(unittest.TestCase):
     def cand(self, title, summary, group=WEB):
         return {"id": "c1", "title": title, "summary": summary, "log_group": group, "literal": ENOSPC,
-                "stats": {"count": 44534, "first": A.parse_ts("2026-10-25 01:00:00"),
+                "stats": {"count": 40000, "first": A.parse_ts("2026-10-25 01:00:00"),
                           "last": A.parse_ts("2026-10-25 05:00:00"), "samples": [{"message": ENOSPC}]}}
 
     def test_prefilter_lets_through_only_text_that_names_its_own_group_alone(self):
@@ -424,27 +424,27 @@ class TitleGuard(unittest.TestCase):
             self.cand("ENOSPC in prod-orbit-web", "Also hits prod-orbit-api-worker."), GROUPS))
 
     def test_the_model_rewrites_unsupported_text_from_the_evidence(self):
-        c = self.cand("Prerender cache failing in orbit-api", "The orbit-api worker disk is full.")
+        c = self.cand("Receipt failing in orbit-api", "The orbit-api worker disk is full.")
         n = A.guard_texts([c], GROUPS, rewrite_named)
         self.assertEqual(n, 1)
         self.assertIn(WEB, c["title"])
         self.assertNotIn("orbit-api", c["summary"])
 
     def test_supported_text_is_kept(self):
-        c = self.cand("Prerender cache writes failing", "The web app's disk is full.")
+        c = self.cand("Receipt writes failing", "The web app's disk is full.")
         reply = json.dumps([{"id": "c1", "supported": True, "title": "x", "summary": "y"}])
         self.assertEqual(A.guard_texts([c], GROUPS, lambda _p: reply), 0)
-        self.assertEqual(c["title"], "Prerender cache writes failing")
+        self.assertEqual(c["title"], "Receipt writes failing")
 
     def test_no_verdict_means_the_evidence_words(self):
-        c = self.cand("Prerender cache failing in orbit-api", "The orbit-api worker disk is full.")
+        c = self.cand("Receipt failing in orbit-api", "The orbit-api worker disk is full.")
         A.guard_texts([c], GROUPS, lambda _p: None)
         self.assertEqual(c["title"], f"{ENOSPC} in prod-orbit-web")
-        self.assertIn("44534 log lines", c["summary"])
+        self.assertIn("40000 log lines", c["summary"])
         self.assertIn(WEB, c["summary"])
 
     def test_a_rewrite_that_still_names_another_group_is_replaced(self):
-        c = self.cand("Prerender cache failing in orbit-api", "x")
+        c = self.cand("Receipt failing in orbit-api", "x")
         reply = json.dumps([{"id": "c1", "supported": False,
                              "title": "Disk full on prod-orbit-api-worker", "summary": "y"}])
         A.guard_texts([c], GROUPS, lambda _p: reply)
@@ -496,7 +496,7 @@ class RepairExisting(unittest.TestCase):
     def incident_item(self, **kw):
         return {"pk": "TEAM#t", "sk": "REC#r1", "status": "pending", "source_account_id": ACCOUNT,
                 "source_log_group": WORKER, "error_pattern": ENOSPC, "seen_count": 1,
-                "title": "Prerender cache writes failing with ENOSPC (disk full) in orbit-api",
+                "title": "Receipt writes failing with ENOSPC (disk full) in orbit-api",
                 "summary": "The orbit-api worker disk is full.",
                 "created_at": A.iso(A.parse_ts(NOW - 600)), "last_seen_at": A.iso(A.parse_ts(NOW - 600)), **kw}
 
@@ -514,8 +514,8 @@ class RepairExisting(unittest.TestCase):
         tally, rows, table = self.repair([self.incident_item()], apply=False)
         self.assertEqual(tally, {"recredit": 1})
         (row,) = rows
-        self.assertEqual((row["claimed"], row["to"], row["lines"]), (WORKER, WEB, 44534))
-        self.assertEqual(row["lines_by_group"], {WEB: 44534})
+        self.assertEqual((row["claimed"], row["to"], row["lines"]), (WORKER, WEB, 40000))
+        self.assertEqual(row["lines_by_group"], {WEB: 40000})
         self.assertNotIn("orbit-api", row["new_title"])
         self.assertEqual((table.puts, table.updates), ([], []))
 
@@ -523,7 +523,7 @@ class RepairExisting(unittest.TestCase):
         _, _, table = self.repair([self.incident_item()], apply=True)
         (u,) = table.updates
         v = u["ExpressionAttributeValues"]
-        self.assertEqual((v[":g"], v[":was"], v[":seen"], v[":c"]), (WEB, WORKER, 44534, 44534))
+        self.assertEqual((v[":g"], v[":was"], v[":seen"], v[":c"]), (WEB, WORKER, 40000, 40000))
         self.assertEqual(A.parse_ts(v[":f"]), A.parse_ts(fmt(min(e[2] for e in web_events()))))
         self.assertNotEqual(v[":h"], h.error_hash_for(ACCOUNT, {"source_log_group": WORKER, "error_pattern": ENOSPC}))
         self.assertIn("source_log_group = :g", u["UpdateExpression"])

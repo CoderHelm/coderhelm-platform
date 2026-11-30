@@ -75,7 +75,7 @@ pub struct RunTrigger {
     #[schema(example = "jira")]
     pub kind: TriggerKind,
     /// What started it, to show as is: `Jira`, `GitHub issue`, `Alert`,
-    /// `Plan`, `Started by Coderhelm · flaky test`, `Dashboard · log finding`.
+    /// `Plan`, `Started by CoderHelm · flaky test`, `Dashboard · log finding`.
     #[schema(example = "Jira")]
     pub label: String,
     /// The thing that started it, when it has a name people know: a ticket
@@ -393,25 +393,25 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
                 .as_deref()
                 .map(|p| format!("/plugins/plugin?id={}", q(p)));
             if kind == TriggerKind::Coderhelm {
-                t("Started by Coderhelm · plugin", plugin, url, None)
+                t("Started by CoderHelm · plugin", plugin, url, None)
             } else {
                 t("Dashboard · plugin", plugin, url, by)
             }
         }
         _ if ticket.starts_with(E2E_FIX) => t(
-            "Started by Coderhelm · flaky test",
+            "Started by CoderHelm · flaky test",
             None,
             Some(format!("/tests/test?id={}", q(&ticket[E2E_FIX.len()..]))),
             None,
         ),
         _ if ticket.starts_with(E2E_RM) => t(
-            "Started by Coderhelm · test removal",
+            "Started by CoderHelm · test removal",
             None,
             Some(format!("/tests/test?id={}", q(&ticket[E2E_RM.len()..]))),
             None,
         ),
         _ if ticket.starts_with(E2E_GEN) => t(
-            "Started by Coderhelm · new test",
+            "Started by CoderHelm · new test",
             None,
             Some("/tests".to_string()),
             None,
@@ -426,7 +426,7 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
             let name = rec
                 .and_then(|r| some(s(r, "title")))
                 .or_else(|| some(s(item, "title")));
-            t("Started by Coderhelm · security fix", name, Some(url), None)
+            t("Started by CoderHelm · security fix", name, Some(url), None)
         }
         _ if common::log_findings::is_log_ticket(ticket) => {
             let rec = lookups.record(&log_ticket_sk(ticket));
@@ -437,12 +437,12 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
                 .unwrap_or_else(|| "/logs".to_string());
             let group = rec.and_then(|r| some(s(r, "log_group")));
             if kind == TriggerKind::Coderhelm {
-                t("Started by Coderhelm · log finding", group, Some(url), None)
+                t("Started by CoderHelm · log finding", group, Some(url), None)
             } else {
                 t("Dashboard · log finding", group, Some(url), by)
             }
         }
-        TriggerKind::Coderhelm => t("Started by Coderhelm · scheduled", None, None, None),
+        TriggerKind::Coderhelm => t("Started by CoderHelm · scheduled", None, None, None),
         TriggerKind::Alert => {
             let rec = lookups.record(&alert_ticket_sk(ticket));
             let url = rec
@@ -601,7 +601,7 @@ mod tests {
         ]);
         let tr = trigger(&item, &Lookups::default());
         assert_eq!(tr.kind, TriggerKind::Coderhelm);
-        assert_eq!(tr.label, "Started by Coderhelm · test removal");
+        assert_eq!(tr.label, "Started by CoderHelm · test removal");
         assert_eq!(tr.r#ref, None);
         assert_eq!(
             tr.ref_url.as_deref(),
@@ -620,7 +620,7 @@ mod tests {
         ]);
         let tr = trigger(&item, &Lookups::default());
         assert_eq!(tr.kind, TriggerKind::Coderhelm);
-        assert_eq!(tr.label, "Started by Coderhelm · flaky test");
+        assert_eq!(tr.label, "Started by CoderHelm · flaky test");
         assert_eq!(tr.r#ref, None);
         assert_eq!(
             tr.ref_url.as_deref(),
@@ -635,7 +635,7 @@ mod tests {
     fn new_test_is_coderhelm() {
         let item = run(&[("ticket_source", "alert"), ("ticket_id", "E2E-GEN-01ABC")]);
         let tr = trigger(&item, &Lookups::default());
-        assert_eq!(tr.label, "Started by Coderhelm · new test");
+        assert_eq!(tr.label, "Started by CoderHelm · new test");
         assert_eq!(tr.ref_url.as_deref(), Some("/tests"));
     }
 
@@ -654,7 +654,7 @@ mod tests {
         );
         let tr = trigger(&auto, &l);
         assert_eq!(tr.kind, TriggerKind::Coderhelm);
-        assert_eq!(tr.label, "Started by Coderhelm · log finding");
+        assert_eq!(tr.label, "Started by CoderHelm · log finding");
         assert_eq!(tr.r#ref.as_deref(), Some("/aws/lambda/api"));
         assert_eq!(tr.ref_url.as_deref(), Some("/logs?finding=rec-9"));
 
@@ -724,7 +724,7 @@ mod tests {
             ]),
         );
         let tr = trigger(&item, &l);
-        assert_eq!(tr.label, "Started by Coderhelm · security fix");
+        assert_eq!(tr.label, "Started by CoderHelm · security fix");
         assert_eq!(tr.ref_url.as_deref(), Some("/security/detail?id=abc123"));
         assert_eq!(tr.by, None);
         assert_eq!(
@@ -777,7 +777,7 @@ mod tests {
         ]);
         let tr = trigger(&release, &Lookups::default());
         assert_eq!(tr.kind, TriggerKind::Coderhelm);
-        assert_eq!(tr.label, "Started by Coderhelm · plugin");
+        assert_eq!(tr.label, "Started by CoderHelm · plugin");
         assert_eq!(tr.by, None);
     }
 

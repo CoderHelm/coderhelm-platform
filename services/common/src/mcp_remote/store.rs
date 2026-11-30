@@ -134,7 +134,7 @@ impl Owner {
     }
 }
 
-/// How a server signs in with OAuth, from its metadata, plus Coderhelm's
+/// How a server signs in with OAuth, from its metadata, plus CoderHelm's
 /// client on its authorization server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OAuthSettings {

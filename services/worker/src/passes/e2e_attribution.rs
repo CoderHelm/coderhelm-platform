@@ -1,4 +1,4 @@
-//! Whether an end-to-end failure on Coderhelm's own pull request comes from
+//! Whether an end-to-end failure on CoderHelm's own pull request comes from
 //! the change (see `common::e2e::attribution` for the rules), and what
 //! happens when it doesn't.
 //!
@@ -542,7 +542,7 @@ async fn note_blocked(state: &WorkerState, team_id: &str, run_id: &str, line: &s
         .await;
 }
 
-/// Handles failures on Coderhelm's own pull request. Returns the tests left
+/// Handles failures on CoderHelm's own pull request. Returns the tests left
 /// for the fix loop: the related ones and those nothing settled. Unrelated
 /// ones are said once, fixed in a separate pull request and block CI.
 pub async fn handle_own_pr(
@@ -748,7 +748,7 @@ mod tests {
     /// not blocked; and a failed fix never blocks.
     #[test]
     fn a_stale_or_dead_unrelated_verdict_never_blocks_the_pull_request() {
-        let spec = "e2e/tests/site/library-subnav-more-menu.spec.ts";
+        let spec = "e2e/tests/shop/author-menu-more.spec.ts";
         let saved = Record {
             pr: 101,
             runs: vec![100],

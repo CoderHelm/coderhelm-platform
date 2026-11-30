@@ -10,7 +10,7 @@
 //! | Confluence | Atlassian sign-in (OAuth) | the Confluence email and API token saved on Integrations |
 //! | Sanity | a member's Sanity sign-in (the remote MCP server) | the Sanity token and project id saved on Integrations |
 //! | Google Drive | Google sign-in (OAuth) | |
-//! | GitHub | the Coderhelm GitHub App | |
+//! | GitHub | the CoderHelm GitHub App | |
 //! | Website | none needed | |
 //! | Amazon S3 | the team's `CoderHelmLogReader` role in the bucket's account | |
 //! | Archive upload | none needed (the upload is in the team's own folder) | |
@@ -92,11 +92,11 @@ impl Env {
         let a = self
             .aws
             .as_ref()
-            .ok_or_else(|| ConnectorError::Config("This Coderhelm can't reach AWS here.".into()))?;
+            .ok_or_else(|| ConnectorError::Config("This CoderHelm can't reach AWS here.".into()))?;
         let accounts = self.aws_accounts().await;
         let acct = accounts.iter().find(|x| x.account == w.account).ok_or_else(|| {
             ConnectorError::Reconnect(format!(
-                "AWS account {} isn't connected to Coderhelm. Connect it on Settings, Integrations, AWS.",
+                "AWS account {} isn't connected to CoderHelm. Connect it on Settings, Integrations, AWS.",
                 w.account
             ))
         })?;
@@ -438,7 +438,7 @@ pub async fn open_as<'a>(
         Kind::Github => {
             let t = env.github_token.clone().ok_or_else(|| {
                 ConnectorError::Reconnect(
-                    "The Coderhelm GitHub App isn't installed for this team.".into(),
+                    "The CoderHelm GitHub App isn't installed for this team.".into(),
                 )
             })?;
             (
@@ -480,7 +480,7 @@ pub async fn open_as<'a>(
         }
         Kind::Archive => {
             let a = env.aws.as_ref().ok_or_else(|| {
-                ConnectorError::Config("This Coderhelm can't read uploads here.".into())
+                ConnectorError::Config("This CoderHelm can't read uploads here.".into())
             })?;
             let key = opts["key"].as_str().unwrap_or("").to_string();
             if key.is_empty() || !crate::knowledge::owns_key(&env.team, &key) {
@@ -792,9 +792,9 @@ pub struct ConnStatus {
 /// and the team has no saved token: the way it can still connect.
 pub fn no_app_hint(kind: Kind) -> &'static str {
     match kind {
-        Kind::Notion => "Notion sign-in isn't set up on this Coderhelm, so connect Notion with a token from a Notion connection instead.",
-        Kind::Confluence => "Atlassian sign-in isn't set up on this Coderhelm, so connect Confluence with an Atlassian API token instead.",
-        Kind::GoogleDrive => "Google Drive sign-in isn't set up on this Coderhelm yet. Ask whoever runs Coderhelm to set up Google Drive sign-in.",
+        Kind::Notion => "Notion sign-in isn't set up on this CoderHelm, so connect Notion with a token from a Notion connection instead.",
+        Kind::Confluence => "Atlassian sign-in isn't set up on this CoderHelm, so connect Confluence with an Atlassian API token instead.",
+        Kind::GoogleDrive => "Google Drive sign-in isn't set up on this CoderHelm yet. Ask whoever runs CoderHelm to set up Google Drive sign-in.",
         _ => "",
     }
 }
@@ -832,7 +832,7 @@ pub async fn status(env: &Env, kind: Kind, app_configured: bool, member: &str) -
             };
             if !st.connected {
                 st.hint =
-                    "Install the Coderhelm GitHub App first (Settings, then Integrations).".into();
+                    "Install the CoderHelm GitHub App first (Settings, then Integrations).".into();
             }
         }
         Kind::Sanity => {
@@ -1117,7 +1117,7 @@ mod tests {
         assert!(no_app_hint(Kind::Notion).contains("token"));
         assert!(no_app_hint(Kind::Confluence).contains("API token"));
         assert!(no_app_hint(Kind::GoogleDrive)
-            .ends_with("Ask whoever runs Coderhelm to set up Google Drive sign-in."));
+            .ends_with("Ask whoever runs CoderHelm to set up Google Drive sign-in."));
         for k in [Kind::Notion, Kind::Confluence, Kind::GoogleDrive] {
             // The page and its link are named by the page, not here.
             assert!(!no_app_hint(k).contains("Integrations page"));

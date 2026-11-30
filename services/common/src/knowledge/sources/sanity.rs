@@ -15,7 +15,7 @@
 //!
 //! A document's `_rev` is its marker, so an unchanged document is never read
 //! twice. Drafts are never synced. Sanity sends a webhook on every change
-//! when one is registered (Coderhelm registers it when the token may; see
+//! when one is registered (CoderHelm registers it when the token may; see
 //! [`register_webhook`]).
 
 use serde_json::{json, Value};
@@ -411,8 +411,8 @@ pub async fn register_webhook(
     };
     let body = json!({
         "type": "document",
-        "name": "Coderhelm knowledge sync",
-        "description": "Keeps a Coderhelm knowledge base up to date.",
+        "name": "CoderHelm knowledge sync",
+        "description": "Keeps a CoderHelm knowledge base up to date.",
         "url": url,
         "httpMethod": "POST",
         "apiVersion": "v2021-03-25",
@@ -432,7 +432,7 @@ pub async fn register_webhook(
     Ok(v["id"].as_str().unwrap_or("").to_string())
 }
 
-/// Removes a webhook Coderhelm registered (when the source is removed).
+/// Removes a webhook CoderHelm registered (when the source is removed).
 pub async fn delete_webhook(http: &dyn Http, project_id: &str, auth: &str, hook_id: &str) {
     if !valid_project(project_id) || !valid_name(hook_id) {
         return;

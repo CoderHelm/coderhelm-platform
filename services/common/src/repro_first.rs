@@ -1,15 +1,15 @@
 //! A bug is reproduced on the base before any code is planned, and the fix
 //! goes in the mechanism the reproduction lands in.
 //!
-//! A ticket named four tours filed under the wrong activity. The
-//! tours' names carried a suffix ("City Walk-Half Day"), and the
-//! existing overrides table matched names exactly, so its entries for those
-//! tours never matched. The run's own notes said as much, then planned a
-//! keyword matcher beside the table, rewrote how every tour of that source
-//! got its activity, moved other records to a different lookup and asked
-//! the team a question one page load answered. The right change stripped the suffix in
-//! the lookup and added two entries, with a test built from the exact names
-//! stored on staging that failed on the base.
+//! Say a ticket names a few books filed under the wrong genre. Their
+//! titles carry an edition suffix ("Sea Stories (2nd ed.)"), and the
+//! existing overrides table matches titles exactly, so its entries for
+//! those books never match. A plan that adds a keyword matcher beside the
+//! table, rewrites how every book of that source gets its genre and asks
+//! the team a question one page load answers is the wrong change; the
+//! right one strips the suffix in the lookup and adds the missing entries,
+//! with a test built from the exact titles stored on staging that fails on
+//! the base.
 //!
 //! The rules here, pure text, read by the plan check:
 //!
@@ -545,11 +545,11 @@ pub fn question_gaps(questions: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const TICKET: &str = "Observed\nWhen filtering for Food Tasting, City Walk-Half Day (a0000002-0000-4000-8000-000000000002) shows.\nExpected\nCity Walk- Full Day (a0000003-0000-4000-8000-000000000003)";
+    const TICKET: &str = "Observed\nWhen browsing Poetry, Sea Stories (2nd ed.) (c0000004-0000-4000-8000-000000000004) is listed.\nExpected\nSea Stories (1st ed.) (c0000005-0000-4000-8000-000000000005)";
 
     fn design(reproduce: &str) -> String {
         format!(
-            "## Reuse\n- `TOUR_OVERRIDES`\n\n## Reproduce\n{reproduce}\n\n## Smallest change\nx\n"
+            "## Reuse\n- `GENRE_OVERRIDES`\n\n## Reproduce\n{reproduce}\n\n## Smallest change\nx\n"
         )
     }
 
@@ -563,11 +563,11 @@ mod tests {
     }
 
     const CMD: &str =
-        "python -c \"from dags.common import get_override as g; print(g('City Walk-Half Day'))\"";
+        "python -c \"from jobs.catalog import genre_for as g; print(g('Sea Stories (2nd ed.)'))\"";
 
     fn good() -> String {
         design(&format!(
-            "Inputs: a0000002-0000-4000-8000-000000000002, a0000003-0000-4000-8000-000000000003; staging lookup L2: `City Walk-Half Day`, `City Walk-Full Day`, `City Walk- Full Day`\nRan on base: `{CMD}`\nOutput:\n```\nNone\n```\nWrong line: dags/common.py:99 `return TOUR_OVERRIDES.get(normalized)` matches the whole name, suffix included."
+            "Inputs: c0000004-0000-4000-8000-000000000004, c0000005-0000-4000-8000-000000000005; staging lookup L2: `Sea Stories (2nd ed.)`, `Sea Stories (1st ed.)`, `Sea Stories`\nRan on base: `{CMD}`\nOutput:\n```\nNone\n```\nWrong line: jobs/catalog.py:41 `return GENRE_OVERRIDES.get(normalized)` matches the whole title, suffix included."
         ))
     }
 
@@ -577,13 +577,13 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                "a0000002-0000-4000-8000-000000000002",
-                "a0000003-0000-4000-8000-000000000003"
+                "c0000004-0000-4000-8000-000000000004",
+                "c0000005-0000-4000-8000-000000000005"
             ]
         );
         let ids =
-            ticket_ids("Group id 1001 and #1002, the `River Cruise` and \"City Walk\", not 2026.");
-        assert_eq!(ids, vec!["1001", "1002", "River Cruise", "City Walk"]);
+            ticket_ids("Shelf id 1001 and #1002, the `Night Garden` and \"Paper Moon\", not 2030.");
+        assert_eq!(ids, vec!["1001", "1002", "Night Garden", "Paper Moon"]);
     }
 
     #[test]
@@ -608,9 +608,9 @@ mod tests {
         let g = reproduce_gaps(&good(), TICKET, &a2, true, true);
         assert!(g.iter().any(|l| l.contains("is not what")), "{g:?}");
         // A ticket id left out of the inputs.
-        let d = good().replace("a0000003-0000-4000-8000-000000000003; ", "");
+        let d = good().replace("c0000005-0000-4000-8000-000000000005; ", "");
         let g = reproduce_gaps(&d, TICKET, &a, true, true);
-        assert!(g.iter().any(|l| l.contains("a0000003")), "{g:?}");
+        assert!(g.iter().any(|l| l.contains("c0000005")), "{g:?}");
         // Inputs from nowhere when data could be looked up.
         let d = good().replace("staging lookup L2: ", "");
         let g = reproduce_gaps(&d, TICKET, &a, true, true);
@@ -620,14 +620,14 @@ mod tests {
         );
         assert!(reproduce_gaps(&d, TICKET, &a, true, false).is_empty());
         // No wrong line.
-        let d = good().replace("dags/common.py:99", "the lookup");
+        let d = good().replace("jobs/catalog.py:41", "the lookup");
         let g = reproduce_gaps(&d, TICKET, &a, true, true);
         assert!(g.iter().any(|l| l.contains("Wrong line:")), "{g:?}");
     }
 
     #[test]
     fn unverified_is_kept_only_after_trying() {
-        let d = design("Inputs: a0000002-0000-4000-8000-000000000002 a0000003-0000-4000-8000-000000000003 from staging rows\nUnverified: the module imports Airflow, which the sandbox can't install\nWrong line: dags/common.py:99 `TOUR_OVERRIDES.get`");
+        let d = design("Inputs: c0000004-0000-4000-8000-000000000004 c0000005-0000-4000-8000-000000000005 from staging rows\nUnverified: the module imports the warehouse client, which the sandbox can't install\nWrong line: jobs/catalog.py:41 `GENRE_OVERRIDES.get`");
         let g = reproduce_gaps(&d, TICKET, &[], true, true);
         assert!(g.iter().any(|l| l.contains("never tried")), "{g:?}");
         let failed = Attempt {
@@ -647,38 +647,39 @@ mod tests {
         // A new keyword step beside the override table.
         let g = reuse_gaps(
             &d,
-            "Add `resolve_tour_stop_id`: override first, then a keyword match on the name.",
+            "Add `resolve_genre_id`: override first, then a keyword match on the title.",
             "a keyword step is added after the override",
         );
         assert_eq!(g.len(), 2, "{g:?}");
-        assert!(g[0].contains("`TOUR_OVERRIDES`"));
+        assert!(g[0].contains("`GENRE_OVERRIDES`"));
         assert!(g[1].contains("keyword"));
         // The lookup itself, fixed.
         let g = reuse_gaps(
             &d,
-            "Strip the trailing `-Half Day`/`-Full Day` before `TOUR_OVERRIDES.get`; add 2 entries.",
+            "Strip the trailing ` (2nd ed.)`/` (1st ed.)` before `GENRE_OVERRIDES.get`; add 3 entries.",
             "strip the suffix in the lookup",
         );
         assert!(g.is_empty(), "{g:?}");
         // A stated reason keeps a new path.
         let g = reuse_gaps(
             &d,
-            "`TOUR_OVERRIDES` can't hold this: the source gives no name.",
+            "`GENRE_OVERRIDES` can't hold this: the source gives no title.",
             "a keyword match",
         );
         assert!(g.is_empty(), "{g:?}");
         assert_eq!(
-            wrong_names("dags/a.py:9 `return MAP.get(k)` in `get_activity`"),
-            vec!["get_activity"]
+            wrong_names("jobs/a.py:9 `return MAP.get(k)` in `get_genre`"),
+            vec!["get_genre"]
         );
     }
 
     #[test]
     fn a_question_a_lookup_answers_is_looked_up_first() {
         let q = vec![
-            "- Inactive City Walk tours: decided with the default: they show under the filter as today".to_string(),
+            "- Out-of-print editions: decided with the default: they show under the genre as today"
+                .to_string(),
             "- Brand colours: decided with the default: unchanged".to_string(),
-            "- Is the activity active in staging? Looked up: L7 shows active=false".to_string(),
+            "- Is the genre active in staging? Looked up: L7 shows active=false".to_string(),
         ];
         let g = question_gaps(&q);
         assert_eq!(g.len(), 1, "{g:?}");

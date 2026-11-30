@@ -145,7 +145,7 @@ class ReaderUpdateTests(unittest.TestCase):
             self.assertEqual(p[empty], "", empty)
 
     def test_the_databases_an_admin_made_a_read_only_user_for_are_named(self):
-        # The incident: a data source in the install's own account, whose role
+        # A data source in the install's own account, whose role
         # nobody is asked to update, was refused rds-data:BeginTransaction on
         # every check, because this stack named no database.
         cfn = FakeCfn()

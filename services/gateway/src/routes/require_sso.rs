@@ -1413,9 +1413,9 @@ pub fn since_now() -> u64 {
 pub fn recovery_words(self_hosted: bool, provider: SsoProvider) -> String {
     let p = provider.name();
     if self_hosted {
-        format!("If {p} is down or misconfigured, nobody can sign in until it's fixed. There is no way around it inside Coderhelm: to turn the rule off, someone with this install's AWS credentials runs scripts/sso-recovery.py from the Coderhelm platform repository, which writes the audit log and emails every owner.")
+        format!("If {p} is down or misconfigured, nobody can sign in until it's fixed. There is no way around it inside CoderHelm: to turn the rule off, someone with this install's AWS credentials runs scripts/sso-recovery.py from the CoderHelm platform repository, which writes the audit log and emails every owner.")
     } else {
-        format!("If {p} is down or misconfigured, nobody can sign in until it's fixed. There is no way around it inside Coderhelm: an owner contacts Coderhelm support from outside the product, support verifies them out of band, and turns only this rule off. That is written to your audit log and every owner is emailed. Support never gets a session in your team.")
+        format!("If {p} is down or misconfigured, nobody can sign in until it's fixed. There is no way around it inside CoderHelm: an owner contacts CoderHelm support from outside the product, support verifies them out of band, and turns only this rule off. That is written to your audit log and every owner is emailed. Support never gets a session in your team.")
     }
 }
 

@@ -4,7 +4,7 @@
 //! The planner decides this as structured output (a ```fix_location.json
 //! block next to the openspec files) from what it looked up: the rule the code
 //! is meant to follow, and what the data or settings show. When the code works
-//! as designed and the outcome comes from a source system (a booking system's
+//! as designed and the outcome comes from a source system (a supplier's
 //! setting, a CMS entry, a feature flag in another tool), the fix is a change
 //! there. Overriding that system's data in code (a hardcoded list of record
 //! ids) hides the real cause and goes stale, so the run reports the change to
@@ -245,7 +245,7 @@ pub struct Producer {
 /// The change a person makes outside the code.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutsideChange {
-    /// The system the change is made in ("the booking system").
+    /// The system the change is made in ("the supplier's system").
     #[serde(default)]
     pub system: String,
     /// Exactly what to change.
@@ -1760,47 +1760,46 @@ pub fn not_in_pr_steps(d: Option<&FixDecision>, repo: &str) -> Vec<(String, Stri
 
 #[cfg(test)]
 pub mod fixture {
-    //! A ticket where the code is right and the data decides: an item is
-    //! missing from the site because its term is not published on the web
-    //! in the source booking system, and the sync job correctly marks it
-    //! inactive.
+    //! A ticket where the code is right and the data decides: a book is
+    //! missing from the store because the supplier's feed marks its edition
+    //! out of print, and the import job correctly hides it.
 
     /// The planner's reply on that ticket, as the model writes it.
-    pub const PLANNER_REPLY: &str = r#"I looked up the program and its term.
+    pub const PLANNER_REPLY: &str = r#"I looked up the title and its edition.
 
 ```proposal.md
-The Saturday class (booking system program 12345) is missing from the site.
+The illustrated edition of Owl Songs (catalog title 31) is missing from the store.
 ```
 
 ```design.md
-No code change: the sync job marks programs inactive when their term is not available on the web.
+No code change: the import job hides titles whose edition is out of print.
 ```
 
 ```tasks.md
-NO_CODE_CHANGE: the term's "available on web" setting is off in the booking system.
+NO_CODE_CHANGE: the edition's "in print" flag is off in the supplier's system.
 ```
 
 ```spec.md
-Given the term is available on web, when the sync runs, then the class shows on the site.
+Given the edition is in print, when the import runs, then the book shows in the store.
 ```
 
 ```fix_location.json
 {
   "fix_location": "outside_code",
-  "cause": "The class's term is set to not be available on the web in the booking system, so the sync job marks the class inactive, as it is designed to.",
+  "cause": "The title's edition is marked out of print in the supplier's system, so the import job hides the book, as it is designed to.",
   "evidence": {
     "looked_up": [
-      "programs where external id = 12345: one row, term id 678, active = false",
-      "terms where id = 678: available_on_web = false"
+      "titles where catalog id = 31: one row, edition id 9, hidden = true",
+      "editions where id = 9: in_print = false"
     ],
-    "code_rule": "The sync job marks a program inactive when its term is not available on the web (dags/sync_programs.py, is_program_active).",
-    "data_shows": "Term 678 has available_on_web = false in the booking system, so program 12345 is correctly inactive."
+    "code_rule": "The import job marks a title hidden when its edition is out of print (jobs/import_titles.py, is_listed).",
+    "data_shows": "Edition 9 has in_print = false in the supplier's system, so title 31 is correctly hidden."
   },
   "outside_change": {
-    "system": "the booking system",
-    "change": "Set term 678 (the term of program 12345) to available on web.",
-    "where": "the term's settings page in the booking system's admin, by someone who manages the schedule",
-    "verify": "After the next sync runs, program 12345 is active and the Saturday class shows on the site."
+    "system": "the supplier's system",
+    "change": "Mark edition 9 (the edition of title 31) as in print.",
+    "where": "the edition's page in the supplier's portal, by someone who manages the catalog",
+    "verify": "After the next import runs, title 31 is listed and the illustrated edition shows in the store."
   }
 }
 ```"#;
@@ -1959,10 +1958,10 @@ mod tests {
         assert_eq!(d.fix_location, FixLocation::OutsideCode);
         assert_eq!(route(Some(&d)), Route::OutsideOnly);
         assert_eq!(d.evidence.looked_up.len(), 2);
-        assert!(d.evidence.code_rule.contains("inactive"));
+        assert!(d.evidence.code_rule.contains("hidden"));
         let c = d.outside_change.as_ref().unwrap();
-        assert_eq!(c.system, "the booking system");
-        assert!(c.verify.contains("next sync"));
+        assert_eq!(c.system, "the supplier's system");
+        assert!(c.verify.contains("next import"));
     }
 
     #[test]
@@ -1970,13 +1969,13 @@ mod tests {
         let d = parse(fixture::PLANNER_REPLY).unwrap();
         let report = outside_report(&d, true);
         assert!(report.starts_with("**Needs a change outside the code**"));
-        assert!(report.contains("**Cause:** The class's term is set to not be available"));
-        assert!(report.contains("- terms where id = 678: available_on_web = false"));
-        assert!(report.contains("**What the code is meant to do:** The sync job marks"));
-        assert!(report.contains("**What the data shows:** Term 678"));
-        assert!(report.contains("- **Where:** the booking system (the term's settings page"));
-        assert!(report.contains("- **What to change:** Set term 678"));
-        assert!(report.contains("- **How to confirm:** After the next sync runs"));
+        assert!(report.contains("**Cause:** The title's edition is marked out of print"));
+        assert!(report.contains("- editions where id = 9: in_print = false"));
+        assert!(report.contains("**What the code is meant to do:** The import job marks"));
+        assert!(report.contains("**What the data shows:** Edition 9"));
+        assert!(report.contains("- **Where:** the supplier's system (the edition's page"));
+        assert!(report.contains("- **What to change:** Mark edition 9"));
+        assert!(report.contains("- **How to confirm:** After the next import runs"));
         assert!(report.contains("no pull request was opened"));
         // The Jira comment carries its own title.
         assert!(!outside_report(&d, false).contains("**Needs a change outside the code**"));
@@ -2047,8 +2046,8 @@ mod tests {
         assert!(!out.contains("Not checked"));
         // A setting change adds no content: no note.
         let setting = OutsideChange {
-            system: "the booking system".into(),
-            change: "Set the library's opening time to 6am".into(),
+            system: "the supplier's system".into(),
+            change: "Set the same-day dispatch cut-off to 2pm".into(),
             ..Default::default()
         };
         assert!(!setting.adds_content());
@@ -2065,8 +2064,8 @@ mod tests {
         assert_eq!(route(Some(&d)), Route::CodeAndOutside);
         let s = also_outside_section(Some(&d));
         assert!(s.contains("## Also needed outside the code"));
-        assert!(s.contains("Set term 678"));
-        assert!(s.contains("After the next sync runs"));
+        assert!(s.contains("Mark edition 9"));
+        assert!(s.contains("After the next import runs"));
         assert_eq!(also_outside_section(None), "");
     }
 
@@ -2110,9 +2109,9 @@ mod tests {
         let d = parse(fixture::PLANNER_REPLY).unwrap();
         let jira = jira_text(&outside_report(&d, false));
         assert!(!jira.contains("**"));
-        assert!(jira.contains("\n\n• terms where id = 678: available_on_web = false\n\n"));
-        assert!(jira.starts_with("Cause: The class's term"));
-        assert!(jira.contains("• How to confirm: After the next sync runs"));
+        assert!(jira.contains("\n\n• editions where id = 9: in_print = false\n\n"));
+        assert!(jira.starts_with("Cause: The title's edition"));
+        assert!(jira.contains("• How to confirm: After the next import runs"));
     }
 
     #[test]
@@ -2170,8 +2169,10 @@ mod tests {
         both.fix_location = FixLocation::Both;
         let steps = not_in_pr_steps(Some(&both), "acme/web");
         assert_eq!(steps.len(), 1);
-        assert!(steps[0].0.starts_with("the booking system: Set term 678"));
-        assert!(steps[0].1.contains("someone who manages the schedule"));
+        assert!(steps[0]
+            .0
+            .starts_with("the supplier's system: Mark edition 9"));
+        assert!(steps[0].1.contains("someone who manages the catalog"));
     }
 
     #[test]
@@ -2287,7 +2288,7 @@ mod gaps_tests {
         // A source record needs no file.
         let src = decision(
             "outside_code",
-            serde_json::json!({"kind": "source", "where": "booking system, record 42"}),
+            serde_json::json!({"kind": "source", "where": "supplier's system, record 42"}),
             "3 records",
         );
         assert!(gaps(Some(&src), true, 4, &[]).is_empty());
@@ -2342,7 +2343,7 @@ mod our_bug_tests {
                     "producer": {"kind": kind, "where": where_},
                     "scope": "12 records"
                 },
-                "outside_change": {"system": "the booking system", "change": "edit the record", "where": "", "verify": ""},
+                "outside_change": {"system": "the supplier's system", "change": "edit the record", "where": "", "verify": ""},
                 "history_check": ""
             })
         );
@@ -2387,7 +2388,7 @@ mod our_bug_tests {
             Some(&decision(
                 "outside_code",
                 "source",
-                "booking system, record 42 has the old address"
+                "supplier's system, record 42 has the old address"
             )),
             true,
             3,
@@ -2705,12 +2706,15 @@ mod missing_block_tests {
         // A plan that says it changes no code keeps its own line as the cause.
         let d = fallback(
             TicketIntent::Bug,
-            "NO_CODE_CHANGE: the library's hours are unset in the CMS",
+            "NO_CODE_CHANGE: the shop's shipping rates are unset in the settings",
             "x",
         )
         .unwrap();
         assert_eq!(d.fix_location, FixLocation::Unknown);
-        assert_eq!(d.cause, "the library's hours are unset in the CMS");
+        assert_eq!(
+            d.cause,
+            "the shop's shipping rates are unset in the settings"
+        );
         // A decision settled for new work never reads as a fault question.
         let d = fallback(TicketIntent::Feature, FEATURE_TASKS, "x").unwrap();
         assert_eq!(ask_title(&d), "Questions before I build this");
@@ -2849,7 +2853,7 @@ mod missing_block_tests {
         assert!(
             qs[0]
                 .question
-                .starts_with("I think the fix is this change in the booking system"),
+                .starts_with("I think the fix is this change in the supplier's system"),
             "{}",
             qs[0].question
         );

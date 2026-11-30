@@ -539,19 +539,19 @@ pub async fn test_connection(
     }
 }
 
-/// Why AWS refused to let Coderhelm take on a role, in plain words.
+/// Why AWS refused to let CoderHelm take on a role, in plain words.
 pub fn assume_role_words(aws_text: &str) -> String {
     let t = aws_text.to_ascii_lowercase();
     if t.contains("accessdenied") || t.contains("not authorized") {
-        "AWS refused to let Coderhelm take on the role. Check that the role's trust policy names Coderhelm and that its external ID matches the one shown here.".into()
+        "AWS refused to let CoderHelm take on the role. Check that the role's trust policy names CoderHelm and that its external ID matches the one shown here.".into()
     } else if t.contains("expired") || t.contains("invalidclienttokenid") || t.contains("signature")
     {
-        "AWS didn't accept Coderhelm's own credentials for the request. Try again in a minute."
+        "AWS didn't accept CoderHelm's own credentials for the request. Try again in a minute."
             .into()
     } else if t.contains("timeout") || t.contains("dispatch") || t.contains("connect") {
         "AWS didn't answer in time. Try again in a minute.".into()
     } else {
-        "AWS refused to let Coderhelm take on the role. Check the role's trust policy and external ID.".into()
+        "AWS refused to let CoderHelm take on the role. Check the role's trust policy and external ID.".into()
     }
 }
 

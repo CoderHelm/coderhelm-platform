@@ -208,7 +208,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("- Site 2 (jira): an unknown version (latest 6.11.0).", md)
         self.assertIn("threaded replies", md)
         self.assertNotIn("example", md)
-        self.assertTrue(warning.startswith("2 installation(s) still run an older Coderhelm app (latest 6.11.0). They lack: "))
+        self.assertTrue(warning.startswith("2 installation(s) still run an older CoderHelm app (latest 6.11.0). They lack: "))
         self.assertIn("Connected apps, Coderhelm, View app details, Update.", warning)
         self.assertNotIn("Manage apps", warning + md)
         self.assertEqual(fr.behind_report([], "6.11.0", features), ("", ""))

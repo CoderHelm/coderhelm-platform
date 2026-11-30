@@ -31,7 +31,7 @@ pub struct Reach {
     pub does: String,
 }
 
-/// Jira, connected through the Coderhelm app on `site` (empty when the
+/// Jira, connected through the CoderHelm app on `site` (empty when the
 /// site isn't known). `files` says whether the app can file tickets.
 pub fn jira(site: &str, files: bool) -> Reach {
     let on = if site.trim().is_empty() {
@@ -41,13 +41,13 @@ pub fn jira(site: &str, files: bool) -> Reach {
     };
     let does = if files {
         format!(
-            "Jira is connected through the Coderhelm app on {on}: CoderHelm reads tickets, \
+            "Jira is connected through the CoderHelm app on {on}: CoderHelm reads tickets, \
              comments on them and files new tickets (file_followup_tickets), linked to the \
              ticket they came from."
         )
     } else {
         format!(
-            "Jira is connected through the Coderhelm app on {on}: CoderHelm reads tickets and \
+            "Jira is connected through the CoderHelm app on {on}: CoderHelm reads tickets and \
              comments on them."
         )
     };
@@ -177,7 +177,7 @@ mod tests {
     fn a_named_permission_and_other_systems_pass() {
         let r = [jira("", true)];
         for q in [
-            "The Coderhelm app on the Jira site lacks the Create Issues permission in ABC; a Jira admin grants it in the project's permissions",
+            "The CoderHelm app on the Jira site lacks the Create Issues permission in ABC; a Jira admin grants it in the project's permissions",
             "Connect the production database in Data sources",
             "Which of the two layouts should the page use?",
             "The Jira ticket names two accounts for the payment provider, and the code can only connect one of them: which?",

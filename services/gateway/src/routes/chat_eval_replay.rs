@@ -1,6 +1,6 @@
 //! Chat's replay evals: does Chat understand what a person asks, and answer
-//! that? The cases (`chat_eval_cases.json`) are real conversations, made
-//! anonymous and moved onto the made-up library team of `chat_eval`, and
+//! that? The cases (`chat_eval_cases.json`) are questions of the kinds people
+//! ask, written for the made-up booking team of `chat_eval` (`reported`), and
 //! variants that cover every kind of question: an orientation, what Chat can
 //! do, what needs me, a status, a how-to, a lookup, a judgement, a
 //! correction of Chat itself, and small talk. Some carry the thread before
@@ -78,21 +78,20 @@ const INFRA_FILES: &[(&str, &str)] = &[
          modules in `modules/`.\n",
     ),
     (
-        "envs/prod/waf.tf",
-        "# Crawler B7: the team's name for one bot that crawls the slot listing pages. It looks\n\
-         # like ordinary Chrome on Windows, sends no cookie, comes through residential proxies and\n\
-         # changes its Chrome version often, so fingerprint rules miss it. It is matched by the\n\
-         # shape of its requests: a listing page filtered for 4 or more libraries, with no cookie\n\
-         # and no Referer. Counted only for now; switch to block once the counts agree.\n\
-         module \"waf\" {\n  source = \"../../modules/waf\"\n  signature_b7 = {\n    \
-         action = \"count\"\n    paths = [\"/slots\", \"/carrels\"]\n    min_libraries = 4\n  }\n}\n",
+        "envs/prod/rate_limits.tf",
+        "# Rule R2: the second of the API's rate rules. Partner shops poll the price endpoint to\n\
+         # keep their own listings current; R2 caps each partner key at 300 requests a minute on\n\
+         # the price and stock paths, so one busy partner can't slow checkout for everyone else.\n\
+         # Counted only for now; switch to block once a week of counts shows no partner over it.\n\
+         module \"rate_limits\" {\n  source = \"../../modules/rate_limits\"\n  rule_r2 = {\n    \
+         action = \"count\"\n    paths = [\"/api/prices\", \"/api/stock\"]\n    per_minute = 300\n  }\n}\n",
     ),
     (
         "envs/prod/alarms.tf",
-        "# harbor-web tasks ran out of local disk once: the Next.js fetch cache under\n\
-         # .next/cache/fetch-cache grows with every fetch and nothing clears it, so a task that\n\
-         # stays up long enough fills its disk and every write fails with ENOSPC. The disk size\n\
-         # was left at Fargate's default on purpose. This alarm is the safety net.\n\
+        "# harbor-web tasks ran out of local disk once: receipts rendered to PDF are written under\n\
+         # /tmp/receipts before upload and nothing removes them, so a task that stays up long\n\
+         # enough fills its disk and every write fails with ENOSPC. The disk size was left at\n\
+         # the default on purpose. This alarm is the safety net.\n\
          resource \"aws_cloudwatch_metric_alarm\" \"web_enospc\" {\n  alarm_name = \
          \"prod-harbor-web-enospc\"\n  threshold  = 1\n  period     = 300\n}\n",
     ),
@@ -141,14 +140,15 @@ pub const KNOWLEDGE: &[(&str, &str, &str)] = &[
          booking.",
     ),
     (
-        "Event bookings.pdf",
+        "Group bookings.pdf",
         "Page 1",
-        "Party and event bookings: cancel more than 5 days before the event and only the deposit \
-         is kept; 5 days or less before, the deposit and the full balance are kept.",
+        "Group bookings (six or more slots on one order): cancel more than 5 days before arrival \
+         and only the deposit is kept; 5 days or less before, the deposit and the full balance \
+         are kept.",
     ),
 ];
 
-const KB_NAME: &str = "Member handbook";
+const KB_NAME: &str = "Guest handbook";
 pub const KNOWLEDGE_TOOL: &str = "search_knowledge";
 pub const LOGS_TOOL: &str = "logs_search";
 pub const SKILL_TOOL: &str = "read_skill";
@@ -194,14 +194,14 @@ fn add_passages(reg: &mut Registry, found: &[(&str, &str, &str)]) -> Vec<String>
 }
 
 const LOG_LINES: &str = "Searched harbor-web's log group over the last 14 days.\n\
-26,599 matching lines, all from task 7f3a91c0 (started 2026-11-15 17:54 UTC), the first at 2026-11-18 04:44 UTC and the latest a minute ago.\n\
-2026-11-18T04:44:10Z [7f3a91c0] Failed to update prerender cache: ENOSPC: no space left on device, open '/app/.next/cache/fetch-cache/3f9a...'\n\
-2026-11-18T09:12:51Z [7f3a91c0] ENOSPC: no space left on device, write\n\
+20,000 matching lines, all from task 0a1b2c3d (started 2030-01-07 08:00 UTC), the first at 2030-01-09 02:00 UTC and the latest a minute ago.\n\
+2030-01-09T02:00:00Z [0a1b2c3d] Failed to write receipt: ENOSPC: no space left on device, open '/tmp/receipts/r-0001.pdf'\n\
+2030-01-09T06:00:00Z [0a1b2c3d] ENOSPC: no space left on device, write\n\
 Other tasks in the window ran a few hours to a day before they were replaced; none logged ENOSPC.";
 
 const SKILLS: &str = "The team's skills: skill:harbor-frontend (how the web app is laid out and its conventions), \
 skill:code-standards (review rules), skill:e2e-test (runs the Playwright end-to-end suite from a terminal: \
-`npx playwright test`), skill:sanity-deploy (deploys the CMS from a terminal).";
+`npx playwright test`), skill:docs-deploy (publishes the help pages from a terminal).";
 
 /// The team's setup, as `coderhelm_setup` would find it: GitHub and Jira
 /// connected, the runs of the work store counted.
@@ -408,7 +408,7 @@ impl Toolbox for ReplayBox<'_> {
                         "Searched the logs in harbor-web",
                         LOG_LINES,
                     );
-                    done(text, "Searched the logs", "26,599 lines", "data_sources")
+                    done(text, "Searched the logs", "20,000 lines", "data_sources")
                 } else {
                     done(
                         "No results found.".into(),
@@ -426,7 +426,7 @@ impl Toolbox for ReplayBox<'_> {
                 let (text, summary) = super::chat_setup::render(&team_setup(self.store), reg);
                 done(
                     text,
-                    "Checked Coderhelm's setup for the team",
+                    "Checked CoderHelm's setup for the team",
                     &summary,
                     "work",
                 )
@@ -558,7 +558,7 @@ pub async fn replay_with(
 
 // ── The judge ───────────────────────────────────────────────────────────────
 
-pub const JUDGE_SYSTEM: &str = "You grade one answer written by a software team's Chat assistant (Coderhelm's Chat). You see the thread before the question, the question, what the person actually wanted (written by the eval's author), everything Chat read while answering (its sources this turn), and the answer the person saw. Grade five things, each true or false:\n\
+pub const JUDGE_SYSTEM: &str = "You grade one answer written by a software team's Chat assistant (CoderHelm's Chat). You see the thread before the question, the question, what the person actually wanted (written by the eval's author), everything Chat read while answering (its sources this turn), and the answer the person saw. Grade five things, each true or false:\n\
 1. understood: the answer shows Chat understood what the person actually wanted, not a different or template question.\n\
 2. answered_first: the first sentence or two answer that question directly; anything else comes after.\n\
 3. claims_checked: every claim about connections, setup, counts, state, people or facts in the answer is supported by what Chat read this turn (its sources); nothing is asserted that the sources don't support or that contradicts them; a failed check is described as that check, never as a broader claim like \"X isn't connected\". An answer that says plainly what it couldn't check is fine. A greeting with no claims is true.\n\
@@ -671,7 +671,7 @@ mod tests {
             }
         }
         assert!(all.len() >= 40, "{}", all.len());
-        assert!(all.iter().filter(|c| c.origin == "real").count() >= 8);
+        assert!(all.iter().filter(|c| c.origin == "reported").count() >= 8);
         let mut wrong = Vec::new();
         for c in &all {
             let read = super::super::chat_understand::read(&c.question, &history_of(c));
@@ -743,7 +743,7 @@ mod tests {
     /// without its shape, the answer must look the setup up, and it does.
     #[tokio::test]
     async fn offline_the_newcomer_gets_an_orientation_not_the_to_do_list() {
-        let c = case("real: a new leader asks what could be useful to them");
+        let c = case("asked: a new leader asks what could be useful to them");
         let (host, repos) = replay_fixture();
         let store = work_store();
         let steps: Vec<Step> = vec![
@@ -765,11 +765,11 @@ mod tests {
             }),
             Box::new(|b| {
                 let r = super::super::chat_agent::testing::last_result(b);
-                let team = super::super::chat_agent::testing::id_for(&r, "Coderhelm for this team")
+                let team = super::super::chat_agent::testing::id_for(&r, "CoderHelm for this team")
                     .unwrap();
                 let what =
-                    super::super::chat_agent::testing::id_for(&r, "What Coderhelm does").unwrap();
-                say(&format!("Coderhelm already works for your team: 3 runs in the last 30 days across harbor-web and harbor-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
+                    super::super::chat_agent::testing::id_for(&r, "What CoderHelm does").unwrap();
+                say(&format!("CoderHelm already works for your team: 3 runs in the last 30 days across harbor-web and harbor-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -779,7 +779,7 @@ mod tests {
         assert!(
             out.fin
                 .text
-                .starts_with("Coderhelm already works for your team"),
+                .starts_with("CoderHelm already works for your team"),
             "{}",
             out.fin.text
         );
@@ -787,7 +787,7 @@ mod tests {
             .fin
             .citations
             .iter()
-            .any(|s| s.title == "Coderhelm for this team"));
+            .any(|s| s.title == "CoderHelm for this team"));
         let bodies = model.bodies.lock().unwrap();
         // The first turn offered the setup first and said how the question reads.
         assert_eq!(bodies[0]["tools"][0]["name"], SETUP);
@@ -803,11 +803,11 @@ mod tests {
     /// earlier answer's words.
     #[tokio::test]
     async fn offline_a_correction_checks_again_before_it_answers() {
-        let c = case("real: the leader questions a claim that Jira isn't connected");
+        let c = case("asked: the leader questions a claim that Jira isn't connected");
         let (host, repos) = replay_fixture();
         let store = work_store();
         let steps: Vec<Step> = vec![
-            Box::new(|_| say("Jira isn't connected to Coderhelm, as I said.")),
+            Box::new(|_| say("Jira isn't connected to CoderHelm, as I said.")),
             Box::new(|_| calls("s", SETUP, json!({}))),
             Box::new(|_| {
                 say("You're right, and I was wrong: Jira is connected through the Jira app, and Chat can look your tickets up [S1].")
@@ -825,7 +825,7 @@ mod tests {
             "{first}"
         );
         assert!(
-            first.contains("Jira isn't connected to Coderhelm, so your Jira tickets"),
+            first.contains("Jira isn't connected to CoderHelm, so your Jira tickets"),
             "{first}"
         );
     }
@@ -919,8 +919,8 @@ mod tests {
         // A made-up mobile app beside harbor's website: its sign-in screen,
         // the session endpoint and Okta behind it.
         map["files"].as_array_mut().unwrap().extend([
-            json!({"p": "harbor-mobile/src/screens/SignIn.tsx", "n": "web", "r": "harbor-mobile", "name": "Sign-in screen", "d": "Asks for the patron's email and password."}),
-            json!({"p": "harbor-api/src/sessions.js", "n": "api", "r": "harbor-api", "name": "Sessions", "d": "Signs a patron in."}),
+            json!({"p": "harbor-mobile/src/screens/SignIn.tsx", "n": "web", "r": "harbor-mobile", "name": "Sign-in screen", "d": "Asks for the guest's email and password."}),
+            json!({"p": "harbor-api/src/sessions.js", "n": "api", "r": "harbor-api", "name": "Sessions", "d": "Signs a guest in."}),
         ]);
         map["routes"].as_array_mut().unwrap().push(json!({"f": "harbor-api/src/sessions.js", "m": "POST", "p": "/sessions", "l": 4, "name": "Sign in", "d": "Checks the password with Okta."}));
         map["nodes"].as_array_mut().unwrap().push(json!({"id": "okta", "parent": null, "label": "Okta", "kind": "external", "summary": "Sign-in."}));
@@ -928,10 +928,10 @@ mod tests {
             "id": "mobile-sign-in", "title": "Mobile sign-in", "description": "", "custom": true,
             "coderhelm": {"entry": "screen:mobile:/(Auth)/SignIn", "linked": [true, true, true, true]},
             "steps": [
-                {"ref": "f:harbor-mobile/src/screens/SignIn.tsx", "note": "The patron types their email and password.", "evidence": [{"file": "harbor-mobile/src/navigation/Auth.tsx", "line": 12}]},
+                {"ref": "f:harbor-mobile/src/screens/SignIn.tsx", "note": "The guest types their email and password.", "evidence": [{"file": "harbor-mobile/src/navigation/Auth.tsx", "line": 12}]},
                 {"ref": "r:1", "note": "The app posts them to the sessions endpoint.", "evidence": [{"file": "harbor-mobile/src/api.ts", "line": 30}, {"file": "harbor-api/src/sessions.js", "line": 4}]},
                 {"ref": "n:okta", "note": "Okta checks the password.", "evidence": [{"file": "harbor-api/src/sessions.js", "line": 1}]},
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The patron lands on their slots.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
+                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest lands on their slots.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
             ],
         }]);
         let (host, repos) = replay_fixture();
@@ -957,7 +957,7 @@ mod tests {
                         && r.contains("harbor-api/src/sessions.js:4"),
                     "{r}"
                 );
-                say("Signing in on the mobile app:\n1. The patron types their email and password on the sign-in screen (harbor-mobile/src/navigation/Auth.tsx:12) [S1].\n2. The app posts them to the sessions endpoint (harbor-api/src/sessions.js:4) [S1].\n3. Okta checks the password [S1].\n4. The patron lands on their slots [S1].")
+                say("Signing in on the mobile app:\n1. The guest types their email and password on the sign-in screen (harbor-mobile/src/navigation/Auth.tsx:12) [S1].\n2. The app posts them to the sessions endpoint (harbor-api/src/sessions.js:4) [S1].\n3. Okta checks the password [S1].\n4. The guest lands on their slots [S1].")
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -1087,7 +1087,7 @@ mod tests {
                     json!({"repo": "northwind/harbor-web"}),
                 )
             }),
-            Box::new(|_| say("harbor-web is the patron-facing site [S1].")),
+            Box::new(|_| say("harbor-web is the guest-facing site [S1].")),
             Box::new(|b| {
                 let sent = b["messages"].to_string();
                 assert!(sent.contains("the app map"), "{sent}");
@@ -1172,7 +1172,7 @@ mod tests {
         add_passages(&mut reg, &search_knowledge("How can I cancel a booking?"));
         let b = judge_body(
             "m",
-            &case("real: how to cancel a booking (from a knowledge page)"),
+            &case("asked: how to cancel a booking (from a knowledge page)"),
             "a",
             &reg,
         );

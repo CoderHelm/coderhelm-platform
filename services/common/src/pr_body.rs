@@ -391,8 +391,8 @@ fn part(s: &str) -> String {
         .to_string()
 }
 
-/// A stable id from words: `Deploy the staging Studio` is
-/// `deploy-the-staging-studio`.
+/// A stable id from words: `Deploy the staging admin app` is
+/// `deploy-the-staging-admin-app`.
 pub fn slug(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -1703,9 +1703,9 @@ mod tests {
 
     fn deploy() -> Needed {
         gated(
-            "Deploy Studio to staging so editors see the warning",
-            "cd apps/studio && npm run deploy:staging",
-            "@studio-owner",
+            "Deploy the admin app to staging so editors see the warning",
+            "cd apps/admin && npm run deploy:staging",
+            "@admin-owner",
             "the repo has no deploy workflow CoderHelm can start",
         )
     }
@@ -1715,12 +1715,12 @@ mod tests {
         let out = item_markdown(&deploy(), false);
         assert_eq!(
             out,
-            "- [ ] <!-- ch:deploy-staging --> **@studio-owner**, after merge: Give CoderHelm the deploy credentials for this environment or run the command below once. Why a person: the repo has no deploy workflow CoderHelm can start.\n\n  ```sh\n  cd apps/studio && npm run deploy:staging\n  ```"
+            "- [ ] <!-- ch:deploy-staging --> **@admin-owner**, after merge: Give CoderHelm the deploy credentials for this environment or run the command below once. Why a person: the repo has no deploy workflow CoderHelm can start.\n\n  ```sh\n  cd apps/admin && npm run deploy:staging\n  ```"
         );
         // A role has no article and no parenthetical; a short command stays
         // in the line.
         let role = gated(
-            "Deploy Studio to staging so editors see the warning",
+            "Deploy the admin app to staging so editors see the warning",
             "npm run seed",
             "a repository admin",
             "the repo has no deploy workflow CoderHelm can start",
@@ -1736,7 +1736,7 @@ mod tests {
         use crate::person_gate::{decide, Ask, Kind, Outcome as G};
         let a = Ask {
             kind: Kind::Question,
-            text: "Should the migration email customers whose bookings move?".into(),
+            text: "Should the migration email customers whose wishlists move?".into(),
             options: vec!["email them once".into(), "send nothing".into()],
             ..Default::default()
         };
@@ -1751,16 +1751,16 @@ mod tests {
             },
             false,
         );
-        assert!(out.contains("before merge: Yes or no: Should the migration email customers whose bookings move? If nobody answers: email them once, as built."), "{out}");
+        assert!(out.contains("before merge: Yes or no: Should the migration email customers whose wishlists move? If nobody answers: email them once, as built."), "{out}");
         assert!(words(&out) <= ITEM_WORDS, "{} {out}", words(&out));
     }
 
     #[test]
     fn a_long_reason_gives_way_to_the_thirty_word_limit() {
         let i = gated(
-            "Deploy Studio to staging so editors see the warning",
-            "cd apps/studio && npm run deploy:staging",
-            "@studio-owner",
+            "Deploy the admin app to staging so editors see the warning",
+            "cd apps/admin && npm run deploy:staging",
+            "@admin-owner",
             "the repository has no deploy workflow that CoderHelm can start, and its app is not allowed to dispatch one, and nobody has granted it, and the team prefers a person to run deploys",
         );
         let out = item_markdown(&i, false);
@@ -1790,14 +1790,14 @@ mod tests {
             url: "https://tracker.example.com/browse/KEY-123".into(),
         };
         let p = summary_paragraph(
-            "Adds a Studio warning when a summary is too long. Editors can still publish.",
+            "Adds an admin warning when a summary is too long. Editors can still publish.",
             Some(&t),
             "Posted the 17 over-limit documents on KEY-123.",
         );
-        assert_eq!(p, "Adds a Studio warning when a summary is too long ([KEY-123](https://tracker.example.com/browse/KEY-123)). Editors can still publish.<!-- ch:summary-end --> Posted the 17 over-limit documents on KEY-123.");
+        assert_eq!(p, "Adds an admin warning when a summary is too long ([KEY-123](https://tracker.example.com/browse/KEY-123)). Editors can still publish.<!-- ch:summary-end --> Posted the 17 over-limit documents on KEY-123.");
         assert_eq!(
             summary_core(&p, "KEY-123"),
-            "Adds a Studio warning when a summary is too long. Editors can still publish."
+            "Adds an admin warning when a summary is too long. Editors can still publish."
         );
         let long = "word ".repeat(90);
         let p = summary_paragraph(&long, Some(&t), "");
@@ -1833,7 +1833,7 @@ mod tests {
 
     #[test]
     fn the_checklist_catches_the_old_shapes() {
-        let bad = "**Check:** `cd apps/studio && npm run deploy:staging`; 6 recorded checks passed on d78bb24.\n**Risk:** Low.\n**Needed from you:**\n1. Deploy it (a person on the team)\n   **Review:** decide whether this is right.\n   **Look at first:**\n- `Deploy to Production` did not run on `d78bb24`.\n\n<details><summary>More</summary>\n*em*\n</details>\n";
+        let bad = "**Check:** `cd apps/admin && npm run deploy:staging`; 6 recorded checks passed on d78bb24.\n**Risk:** Low.\n**Needed from you:**\n1. Deploy it (a person on the team)\n   **Review:** decide whether this is right.\n   **Look at first:**\n- `Deploy to Production` did not run on `d78bb24`.\n\n<details><summary>More</summary>\n*em*\n</details>\n";
         let found = defects(bad, "d78bb24");
         for want in [
             "does not open with the Problem",

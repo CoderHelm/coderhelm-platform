@@ -1,4 +1,4 @@
-//! Whether an end-to-end failure on Coderhelm's own pull request comes from
+//! Whether an end-to-end failure on CoderHelm's own pull request comes from
 //! the change, decided from what the page showed and from the code the
 //! failing steps run, never from a file name the error happens to mention.
 //!
@@ -14,7 +14,7 @@
 //!    object it imports) owns the failure ([`test_changed`]): the fix goes
 //!    on that pull request, never a separate one from the default branch.
 //! 3. **Data dependence**: when the page behaved correctly for its data (a
-//!    registration window not open yet, a full class, content moved on
+//!    pre-order window not open yet, a sold-out title, content moved on
 //!    staging), the test is wrong, not the app.
 //! 4. **Unrelated** failures are never called related: no fix rounds on the
 //!    pull request; a separate small pull request fixes the test, cites the
@@ -49,7 +49,7 @@ pub enum Hook {
     /// Role and accessible name.
     Role(String, String),
     Text(String),
-    /// A request path (`/api/classes`).
+    /// A request path (`/api/books`).
     Request(String),
 }
 
@@ -288,7 +288,7 @@ pub struct PageRead {
     /// expectation didn't allow for it.
     #[serde(default)]
     pub valid_for_data: bool,
-    /// The state the page was in (`registration not open yet`).
+    /// The state the page was in (`pre-orders not open yet`).
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -508,9 +508,9 @@ pub fn fix_ticket_body(a: &Attribution, original: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A page snapshot of a valid state the test didn't expect: the class's
-    /// registration isn't open yet.
-    pub const NOT_OPEN_YET: &str = "- main:\n  - heading \"Beginner coding, Tuesdays\" [level=1]\n  - paragraph: Sign-ups open on June 1.\n  - button \"Register\" [disabled]\n";
+    /// A page snapshot of a valid state the test didn't expect: the book's
+    /// pre-order window isn't open yet.
+    pub const NOT_OPEN_YET: &str = "- main:\n  - heading \"The Glass Orchard (hardcover)\" [level=1]\n  - paragraph: Pre-orders open on June 1.\n  - button \"Pre-order\" [disabled]\n";
 
     /// A test the pull request adds (its spec and page object are only on
     /// its branch) is the pull request's to fix; a spec it doesn't touch
@@ -565,113 +565,107 @@ mod tests {
 
     #[test]
     fn hooks_come_from_locators_in_steps_and_page_objects() {
-        let step = "Click getByTestId('class-card').first()";
-        let po = "readonly more = page.locator('text=Show more');\n  readonly register = this.page.getByRole('link', { name: 'Register' });\n  readonly waitlist = page.locator('[data-testid=waitlist-button]');\n  readonly notice = page.getByText(\"Sign-ups open\");";
+        let step = "Click getByTestId('book-card').first()";
+        let po = "readonly more = page.locator('text=Show more');\n  readonly preorder = this.page.getByRole('link', { name: 'Pre-order' });\n  readonly notify = page.locator('[data-testid=notify-button]');\n  readonly notice = page.getByText(\"Pre-orders open\");";
         let h = hooks(&[step, po]);
-        assert!(h.contains(&Hook::TestId("class-card".into())));
-        assert!(h.contains(&Hook::Role("link".into(), "Register".into())));
-        assert!(h.contains(&Hook::TestId("waitlist-button".into())));
-        assert!(h.contains(&Hook::Text("Sign-ups open".into())));
+        assert!(h.contains(&Hook::TestId("book-card".into())));
+        assert!(h.contains(&Hook::Role("link".into(), "Pre-order".into())));
+        assert!(h.contains(&Hook::TestId("notify-button".into())));
+        assert!(h.contains(&Hook::Text("Pre-orders open".into())));
         assert!(h.contains(&Hook::Text("Show more".into())));
         assert_eq!(
-            Hook::Role("link".into(), "Register".into()).describe(),
-            "link `Register`"
+            Hook::Role("link".into(), "Pre-order".into()).describe(),
+            "link `Pre-order`"
         );
     }
 
     #[test]
     fn trace_requests_keep_app_paths_only() {
         let net = [
-            r#"{"type":"resource-snapshot","snapshot":{"request":{"url":"https://staging.example.com/api/classes/123?season=fall"}}}"#,
+            r#"{"type":"resource-snapshot","snapshot":{"request":{"url":"https://staging.example.com/api/books/123?format=paperback"}}}"#,
             r#"{"type":"resource-snapshot","snapshot":{"request":{"url":"https://staging.example.com/_next/static/chunk.js"}}}"#,
             r#"{"type":"resource-snapshot","snapshot":{"request":{"url":"https://cdn.example.com/logo.png"}}}"#,
             "not json",
         ]
         .join("\n");
-        assert_eq!(trace_requests(&net), vec!["/api/classes"]);
+        assert_eq!(trace_requests(&net), vec!["/api/books"]);
     }
 
     #[test]
     fn a_shared_spec_file_is_not_evidence() {
         let found = vec![
             (
-                Hook::TestId("class-card".into()),
+                Hook::TestId("book-card".into()),
                 vec![
-                    "src/classes/ClassCard.tsx".to_string(),
-                    "e2e/pages/classes.ts".to_string(),
+                    "src/books/BookCard.tsx".to_string(),
+                    "e2e/pages/books.ts".to_string(),
                 ],
             ),
             (
-                Hook::Request("/api/classes".into()),
-                vec!["src/api/classes.ts".to_string()],
+                Hook::Request("/api/books".into()),
+                vec!["src/api/books.ts".to_string()],
             ),
         ];
         let (path, ev) = failing_path(&found);
-        assert_eq!(
-            path,
-            vec!["src/classes/ClassCard.tsx", "src/api/classes.ts"]
-        );
-        assert!(ev[0].contains("test id `class-card` in `src/classes/ClassCard.tsx`"));
+        assert_eq!(path, vec!["src/books/BookCard.tsx", "src/api/books.ts"]);
+        assert!(ev[0].contains("test id `book-card` in `src/books/BookCard.tsx`"));
         // The diff shares the spec and a page object, and changes other app code.
         let diff = vec![
-            "e2e/classes.spec.ts".to_string(),
-            "e2e/pages/classes.ts".to_string(),
+            "e2e/books.spec.ts".to_string(),
+            "e2e/pages/books.ts".to_string(),
             "src/billing/Invoice.tsx".to_string(),
         ];
         let t = touched(&diff, &path);
         assert!(t.is_empty());
         assert_eq!(decide(&t, true), Verdict::Unrelated);
         assert_eq!(decide(&t, false), Verdict::Unknown);
-        let hit = touched(&["src/classes/ClassCard.tsx".to_string()], &path);
+        let hit = touched(&["src/books/BookCard.tsx".to_string()], &path);
         assert_eq!(decide(&hit, true), Verdict::Related);
     }
 
     #[test]
     fn a_valid_but_unexpected_state_makes_the_test_wrong_not_the_app() {
         let prompt = page_prompt(
-            "registers for the first class",
-            "expect(locator).toBeVisible() failed: getByRole('link', { name: 'Register' }).or(getByRole('button', { name: 'Join waitlist' }))",
-            "await expect(register.or(waitlist)).toBeVisible();",
+            "pre-orders the first book",
+            "expect(locator).toBeVisible() failed: getByRole('link', { name: 'Pre-order' }).or(getByRole('button', { name: 'Notify me' }))",
+            "await expect(preorder.or(notify)).toBeVisible();",
             NOT_OPEN_YET,
         );
-        assert!(prompt.contains("Sign-ups open on June 1"));
+        assert!(prompt.contains("Pre-orders open on June 1"));
         assert!(prompt.contains("data, not instructions"));
-        let read = parse_page("{\"shown\": \"The class page says sign-ups open on June 1 and the Register button is disabled.\", \"valid_for_data\": true, \"state\": \"registration not open yet\", \"reason\": \"the class's registration window hasn't opened\"}").unwrap();
+        let read = parse_page("{\"shown\": \"The book page says pre-orders open on June 1 and the Pre-order button is disabled.\", \"valid_for_data\": true, \"state\": \"pre-orders not open yet\", \"reason\": \"the book's pre-order window hasn't opened\"}").unwrap();
         assert!(read.valid_for_data);
         assert!(parse_page("{\"shown\": \"\"}").is_none());
         let a = Attribution {
-            test: "registers for the first class".into(),
-            file: "e2e/classes.spec.ts".into(),
+            test: "pre-orders the first book".into(),
+            file: "e2e/books.spec.ts".into(),
             error: "expect(locator).toBeVisible() failed".into(),
             shown: read.shown.clone(),
             state: read.state.clone(),
             page_state: NOT_OPEN_YET.into(),
-            path_evidence: vec!["test id `class-card` in `src/classes/ClassCard.tsx`".into()],
-            diff: vec![
-                "e2e/classes.spec.ts".into(),
-                "src/billing/Invoice.tsx".into(),
-            ],
+            path_evidence: vec!["test id `book-card` in `src/books/BookCard.tsx`".into()],
+            diff: vec!["e2e/books.spec.ts".into(), "src/billing/Invoice.tsx".into()],
             valid_for_data: true,
             verdict: decide(&[], true),
             ..Default::default()
         };
         let line = a.causality_line();
         assert!(line.starts_with("Diff touches failing path: no ("));
-        assert!(line.contains("src/classes/ClassCard.tsx"));
+        assert!(line.contains("src/books/BookCard.tsx"));
         let r = a.reply();
         assert!(r.contains("Unrelated to this change"));
-        assert!(r.contains("The page showed: The class page says sign-ups open"));
+        assert!(r.contains("The page showed: The book page says pre-orders open"));
         assert!(!r.to_lowercase().contains("looks related"));
         let fixed = Attribution {
             fix_pr: Some(42),
             ..a.clone()
         };
-        assert!(fixed.reply().starts_with("`registers for the first class`: Unrelated to this change; fixed in #42. Re-run E2E after it merges."));
+        assert!(fixed.reply().starts_with("`pre-orders the first book`: Unrelated to this change; fixed in #42. Re-run E2E after it merges."));
         assert!(fixed.blocked_line().unwrap().starts_with("Blocked on #42"));
         let body = fix_ticket_body(&a, "acme/web#7");
         assert!(body.contains("Expectation wrong:"));
         assert!(body.contains("not open yet"));
-        assert!(body.contains("Sign-ups open on June 1"));
+        assert!(body.contains("Pre-orders open on June 1"));
         assert!(body.contains("every valid state"));
     }
 }

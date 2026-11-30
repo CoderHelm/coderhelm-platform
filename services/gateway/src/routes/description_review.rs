@@ -183,17 +183,14 @@ pub(crate) async fn handle(
     let owner = repo["owner"]["login"].as_str().unwrap_or("");
     let name = repo["name"].as_str().unwrap_or("");
 
-    // The same PRs a push re-reviews: the reviewer on, the label on the PR,
-    // and not a draft.
+    // The same PRs a push re-reviews: the reviewer on, the label on the PR
+    // (or the repo reviews every pull request), and not a draft.
     let cfg = load_review_config(state, team_id, owner, name).await?;
     if !cfg.enabled || cfg.killed {
         return Ok(StatusCode::OK);
     }
-    let carries_label = pr["labels"].as_array().is_some_and(|ls| {
-        ls.iter()
-            .any(|l| l["name"].as_str() == Some(cfg.label.as_str()))
-    });
-    if !carries_label || pr["draft"].as_bool().unwrap_or(false) {
+    let asked = super::github_webhook::pr_event_asks_review(&cfg, "synchronize", payload);
+    if !asked || pr["draft"].as_bool().unwrap_or(false) {
         return Ok(StatusCode::OK);
     }
 

@@ -1,5 +1,5 @@
 //! GitHub: docs folders and Markdown files in the team's repositories,
-//! read through the Coderhelm GitHub App the team already installed (no new
+//! read through the CoderHelm GitHub App the team already installed (no new
 //! sign-in).
 //!
 //! The picker shows the repositories the app can see, then their folders

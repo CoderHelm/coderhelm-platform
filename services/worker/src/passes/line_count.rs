@@ -1,6 +1,6 @@
 //! `count_lines`: lines of code per language for a repository or one of its
 //! folders, the way `cloc` reports them. Read-only and with no shell: it
-//! counts the repository snapshot Coderhelm already downloads (one tarball
+//! counts the repository snapshot CoderHelm already downloads (one tarball
 //! request), so a team's skill or agent that asks for `cloc` gets the same
 //! numbers without a terminal.
 //!
