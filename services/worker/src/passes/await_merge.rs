@@ -1398,9 +1398,10 @@ async fn evaluate(
                 .collect()
         })
         .unwrap_or_default();
-    // People's PRs opted into review get the status comment; CoderHelm's own
-    // PRs always do.
+    // People's PRs opted into review (the label, or a repo that reviews
+    // every pull request) get the status comment; CoderHelm's own PRs always do.
     let watched = msg.self_authored
+        || cfg.review_every_pr
         || present_labels
             .iter()
             .any(|n| n.eq_ignore_ascii_case(&cfg.review_label));

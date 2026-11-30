@@ -23,6 +23,69 @@ pub fn sk(repo: &str) -> String {
 }
 
 pub const DEFAULT_LABEL: &str = "ch-review";
+
+/// What starts a review of a person's pull request in this repo (`trigger`).
+/// The label always works as a manual ask, whichever is set; CoderHelm's own
+/// pull requests follow the label its PR maker adds, so they are never
+/// reviewed twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Trigger {
+    /// Only pull requests carrying the review label (the default, so a repo
+    /// set up before this setting existed reviews exactly what it did).
+    #[default]
+    Label,
+    /// Every pull request people (and their bots) open: opened, reopened,
+    /// marked ready for review, or pushed to.
+    EveryPr,
+}
+
+impl Trigger {
+    /// The stored value; anything unknown is [`Trigger::Label`].
+    pub fn parse(v: &str) -> Self {
+        match v.trim() {
+            "every_pr" => Trigger::EveryPr,
+            _ => Trigger::Label,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trigger::Label => "label",
+            Trigger::EveryPr => "every_pr",
+        }
+    }
+
+    /// The repo's setting as stored in its config item.
+    pub fn of(item: &Item) -> Self {
+        Trigger::parse(&item_str(item, "trigger", ""))
+    }
+}
+
+/// Pure: whether a `pull_request` event asks for a review of a pull request.
+///
+/// - `labeled`: only the review label being added (a manual ask, in either
+///   mode); `label_added` says whether the added label is the review label.
+/// - `opened` / `reopened` / `ready_for_review` / `synchronize`: the pull
+///   request carries the review label, or the repo reviews every pull request
+///   and this one is not CoderHelm's own.
+///
+/// Drafts, the same-head claim, the budget and the stale-commit checks come
+/// after this, the same for every trigger.
+pub fn asks_review(
+    trigger: Trigger,
+    action: &str,
+    label_added: bool,
+    carries_label: bool,
+    own_pr: bool,
+) -> bool {
+    match action {
+        "labeled" => label_added,
+        "synchronize" | "opened" | "reopened" | "ready_for_review" => {
+            carries_label || (trigger == Trigger::EveryPr && !own_pr)
+        }
+        _ => false,
+    }
+}
 /// Longest review instructions a save accepts.
 pub const MAX_INSTRUCTIONS: usize = 20_000;
 
@@ -80,6 +143,7 @@ pub fn view(item: &Item) -> Value {
     json!({
         "enabled": item_bool(item, "enabled", false),
         "label": item_str(item, "label", DEFAULT_LABEL),
+        "trigger": Trigger::of(item).as_str(),
         "killed": item_bool(item, "killed", false),
         "instructions": item_str(item, "instructions", ""),
         "auto_merge": item_bool(item, "auto_merge", false),
@@ -226,6 +290,10 @@ pub fn build(
     put("sk", s(&sk(repo)));
     put("enabled", flag("enabled", false));
     put("label", s(&label));
+    put(
+        "trigger",
+        s(Trigger::parse(body["trigger"].as_str().unwrap_or("")).as_str()),
+    );
     put("killed", flag("killed", false));
     put("instructions", s(instructions));
     put("auto_merge", flag("auto_merge", false));
@@ -311,7 +379,7 @@ mod tests {
     #[test]
     fn a_saved_form_reads_back_the_same() {
         let body = json!({
-            "enabled": true, "label": "review-me", "instructions": "Look at SQL.",
+            "enabled": true, "label": "review-me", "trigger": "every_pr", "instructions": "Look at SQL.",
             "auto_merge": true, "merge_method": "rebase", "require_human_approval": false,
             "tag_mode": "date", "tag_prefix": "rel-", "tag_batch_minutes": 30,
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
@@ -322,6 +390,7 @@ mod tests {
         for k in [
             "enabled",
             "label",
+            "trigger",
             "instructions",
             "auto_merge",
             "merge_method",
@@ -353,6 +422,7 @@ mod tests {
         .unwrap();
         let v = view(&item);
         assert_eq!(v["label"], DEFAULT_LABEL);
+        assert_eq!(v["trigger"], "label");
         assert_eq!(v["merge_method"], "squash");
         assert_eq!(v["tag_batch_minutes"], 360);
         assert_eq!(v["reminder_cooldown_hours"], 1);
@@ -391,5 +461,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleared["release_notes_email_webhook_secret"], s(""));
+    }
+
+    #[test]
+    fn the_trigger_defaults_to_the_label_and_reads_back() {
+        // A config saved before the setting existed reviews by label.
+        assert_eq!(view(&Item::new())["trigger"], "label");
+        assert_eq!(Trigger::of(&Item::new()), Trigger::Label);
+        for (sent, kept) in [
+            ("every_pr", "every_pr"),
+            ("label", "label"),
+            ("always", "label"),
+            ("", "label"),
+        ] {
+            let item = build("T", "o/r", &json!({ "trigger": sent }), None, "now").unwrap();
+            assert_eq!(view(&item)["trigger"], kept, "{sent}");
+            assert_eq!(Trigger::of(&item).as_str(), kept);
+        }
+        let item = build("T", "o/r", &json!({}), None, "now").unwrap();
+        assert_eq!(view(&item)["trigger"], "label");
+    }
+
+    #[test]
+    fn every_pr_reviews_peoples_pull_requests_without_the_label() {
+        use Trigger::*;
+        for action in ["opened", "reopened", "ready_for_review", "synchronize"] {
+            // By label: only a labelled pull request.
+            assert!(!asks_review(Label, action, false, false, false), "{action}");
+            assert!(asks_review(Label, action, false, true, false), "{action}");
+            // Every pull request: a person's or a bot's, labelled or not.
+            assert!(
+                asks_review(EveryPr, action, false, false, false),
+                "{action}"
+            );
+            assert!(asks_review(EveryPr, action, false, true, false), "{action}");
+            // CoderHelm's own follows its label, in either mode.
+            assert!(
+                !asks_review(EveryPr, action, false, false, true),
+                "{action}"
+            );
+            assert!(asks_review(EveryPr, action, false, true, true), "{action}");
+        }
+        // The label stays a manual ask; another label added asks nothing.
+        for t in [Label, EveryPr] {
+            assert!(asks_review(t, "labeled", true, true, false));
+            assert!(!asks_review(t, "labeled", false, false, false));
+            for other in ["edited", "closed", "unlabeled", "converted_to_draft"] {
+                assert!(!asks_review(t, other, false, true, false), "{other}");
+            }
+        }
     }
 }
