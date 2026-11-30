@@ -466,7 +466,7 @@ impl TestRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub kind: String,
     pub text: String,
@@ -474,7 +474,7 @@ pub struct Evidence {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recommendation {
     pub id: String,
     pub repo: String,
@@ -497,6 +497,52 @@ pub struct Recommendation {
     /// Titles of the tests the generated PR added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_tests: Vec<String>,
+    /// The rules that built it ([`super::suggest::RULES`]); 0 on one built
+    /// before suggestions were about pages and journeys.
+    #[serde(default)]
+    pub rules: u32,
+    /// `page` or `journey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The page's route, for a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The strongest reason it is worth a test: `errors`, `risky`, `busy`,
+    /// `changes` or `bug_fix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Every reason it has, strongest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// Higher is riskier; the list is ordered by it.
+    #[serde(default)]
+    pub score: u32,
+    /// The pull requests that changed it, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<PrRef>,
+    /// What it rests on (`pr:12`, `err:...`): a dismissed suggestion comes
+    /// back only when something new joins these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<String>,
+    /// The fingerprints it had when it was dismissed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
+    /// Dismissed before, and back because new evidence arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
+}
+
+/// A pull request a suggestion rests on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrRef {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub at: String,
+    /// A bug fix that added no test.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix: bool,
 }
 
 /// A team's E2E settings.
