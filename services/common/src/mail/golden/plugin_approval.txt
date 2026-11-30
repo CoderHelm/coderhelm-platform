@@ -1,6 +1,8 @@
 From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
 Subject: Acme CoderHelm: a plugin draft is waiting for your approval
 
+A plugin draft is waiting for your approval
+
 A draft from the Release notes plugin is waiting for your approval before it publishes.
 
 Plugin: Release notes
@@ -16,6 +18,5 @@ Approve or reject: https://helm.example.org/plugins/approve/?t=SIGNED
 
 Review it in CoderHelm: https://helm.example.org/plugins/draft/?id=d1
 
-
-
-Sent through CoderHelm's mail service for the self-hosted CoderHelm install at helm.example.org. Links in this email go only to that install. Questions about it go to the install's admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
