@@ -987,8 +987,29 @@ pub fn okta_linked(member: &Item, issuer: Option<&str>) -> bool {
     issuer.is_some_and(|iss| !s(member, "okta_sub").is_empty() && s(member, "okta_issuer") == iss)
 }
 
+/// The best words a page has for a member: their name, else their email,
+/// else their GitHub login (a member who joined with GitHub alone has
+/// neither of the first two), else how they sign in. Never empty.
+pub fn member_label(member: &Item) -> String {
+    let login = s(member, "github_login");
+    [s(member, "name"), s(member, "email")]
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!login.is_empty()).then(|| format!("@{login}")))
+        .unwrap_or_else(|| {
+            if member.contains_key("github_id") {
+                "A member who signs in with GitHub".to_string()
+            } else {
+                "A member without an email".to_string()
+            }
+        })
+}
+
 /// The active members not linked to `live`, for the page and the warning
-/// when the rule is turned on.
+/// when the rule is turned on. Each carries `label`, never empty, for a
+/// member whose record has no name or email.
 pub fn unlinked(members: &[Item], live: Option<&Live>) -> Vec<Value> {
     members
         .iter()
@@ -999,6 +1020,9 @@ pub fn unlinked(members: &[Item], live: Option<&Live>) -> Vec<Value> {
                 "user_id": s(i, "sk").trim_start_matches("USER#"),
                 "email": s(i, "email"),
                 "name": s(i, "name"),
+                "github_login": s(i, "github_login"),
+                "avatar_url": s(i, "avatar_url"),
+                "label": member_label(i),
                 "role": s(i, "role"),
             })
         })
@@ -1972,6 +1996,37 @@ mod tests {
             ["a@example.com", "c@example.com"]
         );
         assert_eq!(unlinked(&members, None).len(), 3);
+    }
+
+    #[test]
+    fn every_unlinked_member_has_words_to_show() {
+        let named = item(&[
+            ("sk", "USER#1"),
+            ("name", "Ann Example"),
+            ("email", "a@example.org"),
+        ]);
+        let email_only = item(&[("sk", "USER#2"), ("name", " "), ("email", "b@example.org")]);
+        let github_only = item(&[("sk", "USER#3"), ("github_login", "octo-example")]);
+        let mut github_no_login = item(&[("sk", "USER#4")]);
+        github_no_login.insert("github_id".into(), AttributeValue::N("42".into()));
+        let bare = item(&[("sk", "USER#5")]);
+        let labels: Vec<String> = unlinked(
+            &[named, email_only, github_only, github_no_login, bare],
+            None,
+        )
+        .iter()
+        .map(|v| v["label"].as_str().unwrap().to_string())
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "Ann Example",
+                "b@example.org",
+                "@octo-example",
+                "A member who signs in with GitHub",
+                "A member without an email",
+            ]
+        );
     }
 
     #[test]
