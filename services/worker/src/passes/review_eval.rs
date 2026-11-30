@@ -1663,6 +1663,7 @@ async fn review_eval_live_ticket_comments() {
             comment: case.comment.clone(),
             context_hash: String::new(),
             action: None,
+            ..Default::default()
         };
         let v = crate::agent::anthropic::converse_json(
             &client,

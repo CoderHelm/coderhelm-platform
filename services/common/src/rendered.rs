@@ -112,6 +112,41 @@ const HANDOFFS: &[(&str, &str)] = &[
     ("follow the runbook", "names no one action"),
     ("update link", "a link the reader has to find"),
     ("set the repo and re-run", "names no place to do it"),
+    (
+        "and re-run",
+        "the run starts by itself once the change is made",
+    ),
+    ("put it right", "names no one action"),
+    (
+        "press update again",
+        "the updater tries again by itself, or names an AWS admin's one action",
+    ),
+    (
+        "delete the failed stack, then",
+        "one action for an AWS admin, never a chore list",
+    ),
+    ("add pr label", "CoderHelm adds labels itself"),
+    (
+        "no tool that edits",
+        "the description is CoderHelm's to rebuild",
+    ),
+    (
+        "paste in the replacement",
+        "the description is CoderHelm's to rebuild",
+    ),
+];
+
+/// Words written for the coding model, never for a person: CoderHelm's own
+/// tool arguments and the model's evidence lines. A refusal the coder reads
+/// ("Put it back with `restore_file` (omit `from_ref`)") is said to a person
+/// as what is wrong, never as the instruction (`habits_check::fixing_note`).
+const MODEL_FACING: &[(&str, &str)] = &[
+    ("(omit code)", "a tool's argument"),
+    ("in your evidence", "an instruction to the coding model"),
+    (
+        "put it back with code",
+        "a tool call the coding model makes",
+    ),
 ];
 
 /// A raw internal name a reader can't use: a bracketed snake_case key
@@ -141,6 +176,11 @@ pub fn person_text(text: &str) -> Option<String> {
         for (p, why) in HANDOFFS {
             if low.contains(p) {
                 return Some(format!("a hand-off (\"{p}\": {why}): {body}"));
+            }
+        }
+        for (p, why) in MODEL_FACING {
+            if low.contains(p) {
+                return Some(format!("words for the model (\"{p}\": {why}): {body}"));
             }
         }
         if body.contains("(s)") {
@@ -265,6 +305,38 @@ mod tests {
             "Run `npm run deploy -- --yourself` from the repo root.",
             "Still waiting after 24 hours. Review pull request #12: the lint check failed.",
             "Draft items are listed under [draft] in the description.",
+        ] {
+            assert_eq!(person_text(ok), None, "{ok}");
+        }
+    }
+
+    /// The texts the second sweep found, each held here so it can't come
+    /// back: a wait that ends in "then press Retry" or names no action, a
+    /// note that quotes the coding model's instructions, a hand-off of
+    /// labels or of the description, and the updater's "press Update
+    /// again".
+    #[test]
+    fn the_second_sweeps_texts_are_caught() {
+        for bad in [
+            "Look at what stopped the run, put it right, then press Retry",
+            "Give CoderHelm the access the run needs, then press Retry",
+            "If the work belongs in a different repo, set the repo and re-run.",
+            "This ticket is for acme/bookstore-docs. Turn it on in Repositories and re-run.",
+            "Tests and scope check found 1 item, fixing: `package.json` was changed and is no task of the plan. Put it back with `restore_file` (omit `from_ref`), or say why in your Evidence.",
+            "I have no tool that edits the PR description, so someone needs to paste in the replacement sections below.",
+            "1. Add PR labels e2e:checkout and CI:E2E, sending the existing labels too.",
+            "Give the app Actions: write (GitHub, Settings), or run the command yourself.",
+            "AWS is still working on the install's stack; press Update again once it has finished.",
+            "Open the stack's Events tab for the cause, delete the failed stack, then press Update again.",
+        ] {
+            assert!(person_text(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "Write the product decision in a comment on the ticket; the run continues by itself when the comment arrives",
+            "Decide whether the run goes on: press Retry on the run in CoderHelm to start it again, or leave it stopped",
+            "Tests and scope check found 1 item; CoderHelm is fixing it now. `package.json` was changed and is no task of the plan.",
+            "Nothing to do: CoderHelm starts it again by itself at 14:30 UTC.",
+            "An AWS admin in account 111122223333 deletes the stack CoderHelmLogReaderUpdate in CloudFormation and creates it again with this page's one-click update.",
         ] {
             assert_eq!(person_text(ok), None, "{ok}");
         }
