@@ -210,30 +210,29 @@ pub fn dependency_case() -> Case {
 /// The body of a three-file feature's pull request as it was written: the
 /// outside steps under two headings, a raw error twice, found facts and a
 /// query already run listed as items with owners.
-pub const FEATURE_BEFORE: &str = "<!-- coderhelm:not-done:start -->\n**Not done: this ticket still needs access CoderHelm doesn't have**\n\n- Deploy the staging Studio after merge How: cd apps/studio && npm run deploy:staging. CoderHelm could not do it: not done: starting `Test Suite` (.github/workflows/test.yml, started with workflow_dispatch) failed: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}.\n<!-- coderhelm:not-done:end -->\n\nSource ticket: WEB-88\n\n## Summary\n\nAdds a non-blocking length warning to the page title field in the Studio.\n\n## Background\n\nNew work: the ticket asks for a warning when a page title is longer than 60 characters. The PR holds the code; the outside part is the Studio deploys, which CoderHelm runs so editors see the warning.\n\n## Changes\n\n* `apps/studio/schemas/page.ts`: the warning rule.\n* `apps/studio/schemas/page.test.ts`: its unit test.\n\n<!-- coderhelm:not-in-pr -->\n## Not in this PR\n* Names: CMS project id `p1x2y3z4`, dataset `production`, dataset `staging` (owner: found by CoderHelm)\n* Looked up `count(*[_type == \"page\" && length(title) > 60])` at https://p1x2y3z4.api.example-cms.io/v2021-10-21/data/query/production: [{\"n\":392}] (owner: found by CoderHelm)\n* Already there: `page-home` (key `k9`), \"Home\"; left by Editor content, not left by any PR. Its content is replaced, not added to. (owner: found by CoderHelm)\n* 1. Deploy the staging Studio after merge How: cd apps/studio && npm run deploy:staging. CoderHelm could not do it: not done: starting `Test Suite` (.github/workflows/test.yml, started with workflow_dispatch) failed: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}. (owner: CoderHelm)\n* 2. Deploy the production Studio (with approval) How: cd apps/studio && npm run deploy:production. CoderHelm does this after the pull request opens. (owner: CoderHelm)\n* 3. Confirm the count of long titles How: query_content on production with the confirm query. CoderHelm does this after the pull request opens. (owner: CoderHelm)\n* How to confirm: query `count(*[_type == \"page\" && length(title) > 60])`, expect exactly one item, n = 392; look at Studio: the page document, the title field; `none, because the website doesn't change. The unit test page.test.ts must pass` must run and pass, not skip. CoderHelm ran the query: [{\"n\":392}] (owner: the owner of the last step)\n<!-- /coderhelm:not-in-pr -->\n\n## Risk\n\n**Low**, the rule only warns.\n\n## Verification\n\n1. Run `npm test --workspace apps/studio`.\n";
+pub const FEATURE_BEFORE: &str = "<!-- coderhelm:not-done:start -->\n**Not done: this ticket still needs access CoderHelm doesn't have**\n\n- Deploy the staging Admin after merge How: cd apps/admin && npm run deploy:staging. CoderHelm could not do it: not done: starting `Test Suite` (.github/workflows/test.yml, started with workflow_dispatch) failed: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}.\n<!-- coderhelm:not-done:end -->\n\nSource ticket: WEB-88\n\n## Summary\n\nAdds a non-blocking length warning to the page title field in the Admin.\n\n## Background\n\nNew work: the ticket asks for a warning when a page title is longer than 60 characters. The PR holds the code; the outside part is the Admin deploys, which CoderHelm runs so editors see the warning.\n\n## Changes\n\n* `apps/admin/schemas/page.ts`: the warning rule.\n* `apps/admin/schemas/page.test.ts`: its unit test.\n\n<!-- coderhelm:not-in-pr -->\n## Not in this PR\n* Names: content project id `p1x2y3z4`, database `production`, database `staging` (owner: found by CoderHelm)\n* Looked up `SELECT count(*) FROM pages WHERE length(title) > 60` at https://content.example.com/v1/query/production: [{\"n\":400}] (owner: found by CoderHelm)\n* Already there: `page-home` (key `k9`), \"Home\"; left by Editor content, not left by any PR. Its content is replaced, not added to. (owner: found by CoderHelm)\n* 1. Deploy the staging Admin after merge How: cd apps/admin && npm run deploy:staging. CoderHelm could not do it: not done: starting `Test Suite` (.github/workflows/test.yml, started with workflow_dispatch) failed: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}. (owner: CoderHelm)\n* 2. Deploy the production Admin (with approval) How: cd apps/admin && npm run deploy:production. CoderHelm does this after the pull request opens. (owner: CoderHelm)\n* 3. Confirm the count of long titles How: query_content on production with the confirm query. CoderHelm does this after the pull request opens. (owner: CoderHelm)\n* How to confirm: query `SELECT count(*) FROM pages WHERE length(title) > 60`, expect exactly one item, n = 400; look at Admin: the page document, the title field; `none, because the website doesn't change. The unit test page.test.ts must pass` must run and pass, not skip. CoderHelm ran the query: [{\"n\":400}] (owner: the owner of the last step)\n<!-- /coderhelm:not-in-pr -->\n\n## Risk\n\n**Low**, the rule only warns.\n\n## Verification\n\n1. Run `npm test --workspace apps/admin`.\n";
 
 const RAW_403: &str = "not done: starting `Test Suite` (.github/workflows/test.yml, started with workflow_dispatch) failed: HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/site/actions/workflows/test.yml/dispatches): {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"403\"}";
 
 /// The outside change the run had recorded for that pull request.
 pub fn feature_outside() -> OutsideChange {
     OutsideChange {
-        system: "the CMS Studio".into(),
-        change: "Deploy the Studio so editors see the warning".into(),
+        system: "the admin app".into(),
+        change: "Deploy the Admin so editors see the warning".into(),
         names: vec![
             Labelled {
-                label: "CMS project id".into(),
+                label: "content project id".into(),
                 value: "p1x2y3z4".into(),
             },
             Labelled {
-                label: "dataset".into(),
+                label: "database".into(),
                 value: "production".into(),
             },
         ],
         lookup: Some(ContentLookup {
-            endpoint: "https://p1x2y3z4.api.example-cms.io/v2021-10-21/data/query/production"
-                .into(),
-            query: "count(*[_type == \"page\" && length(title) > 60])".into(),
-            result: "[{\"n\":392}]".into(),
+            endpoint: "https://content.example.com/v1/query/production".into(),
+            query: "SELECT count(*) FROM pages WHERE length(title) > 60".into(),
+            result: "[{\"n\":400}]".into(),
             error: String::new(),
         }),
         existing_items: vec![ExistingItem {
@@ -245,18 +244,18 @@ pub fn feature_outside() -> OutsideChange {
         }],
         steps: vec![
             NoteStep {
-                step: "Deploy the staging Studio after merge".into(),
+                step: "Deploy the staging Admin after merge".into(),
                 by: "coderhelm".into(),
-                how: "cd apps/studio && npm run deploy:staging".into(),
+                how: "cd apps/admin && npm run deploy:staging".into(),
                 kind: "deploy".into(),
                 target: "staging".into(),
                 result: RAW_403.into(),
                 ..Default::default()
             },
             NoteStep {
-                step: "Deploy the production Studio after merge".into(),
+                step: "Deploy the production Admin after merge".into(),
                 by: "coderhelm".into(),
-                how: "cd apps/studio && npm run deploy:production".into(),
+                how: "cd apps/admin && npm run deploy:production".into(),
                 kind: "deploy".into(),
                 target: "production".into(),
                 ..Default::default()
@@ -271,12 +270,12 @@ pub fn feature_outside() -> OutsideChange {
             },
         ],
         confirm: Some(Confirm {
-            query: "count(*[_type == \"page\" && length(title) > 60])".into(),
-            expect: "exactly one item, n = 392".into(),
-            page: "Studio: the page document, the title field".into(),
+            query: "SELECT count(*) FROM pages WHERE length(title) > 60".into(),
+            expect: "exactly one item, n = 400".into(),
+            page: "Admin: the page document, the title field".into(),
             e2e: "none, because the website doesn't change. The unit test page.test.ts must pass"
                 .into(),
-            result: "[{\"n\":392}] (on the `production` dataset)".into(),
+            result: "[{\"n\":400}] (on the `production` database)".into(),
         }),
         ..Default::default()
     }
@@ -302,17 +301,17 @@ pub fn feature_body(c: &OutsideChange) -> String {
 pub fn feature_facts(c: &OutsideChange, body: &str) -> Facts {
     let files = vec![
         (
-            "apps/studio/schemas/page.ts".to_string(),
+            "apps/admin/schemas/page.ts".to_string(),
             "modified".to_string(),
             "@@ -1 +1,4 @@\n+warn\n".to_string(),
         ),
         (
-            "apps/studio/schemas/page.test.ts".to_string(),
+            "apps/admin/schemas/page.test.ts".to_string(),
             "added".to_string(),
             "@@ -0,0 +1,9 @@\n+test\n".to_string(),
         ),
         (
-            "apps/studio/package.json".to_string(),
+            "apps/admin/package.json".to_string(),
             "modified".to_string(),
             "@@ -1 +1 @@\n+x\n".to_string(),
         ),
@@ -340,7 +339,7 @@ pub fn feature_facts(c: &OutsideChange, body: &str) -> Facts {
 }
 
 /// The reply the reader pass got for the feature's description.
-pub const FEATURE_REPLY: &str = r#"{"summary": "Adds a non-blocking length warning to the page title field in the Studio.", "check": "npm test --workspace apps/studio", "drop": ["Background"]}"#;
+pub const FEATURE_REPLY: &str = r#"{"summary": "Adds a non-blocking length warning to the page title field in the Admin.", "check": "npm test --workspace apps/admin", "drop": ["Background"]}"#;
 
 pub fn feature_case() -> Case {
     let c = feature_outside();
@@ -367,7 +366,7 @@ pub fn feature_case() -> Case {
             // The ticket restated.
             "New work: the ticket asks",
             // A look given to a person as a chore of its own.
-            "2. Look at Studio",
+            "2. Look at Admin",
             "how a page looks is a judgement only a person can make",
             // How to let CoderHelm is for its settings, not the team's PR.
             "To let it:",
@@ -375,21 +374,21 @@ pub fn feature_case() -> Case {
             "(a repository admin)",
         ],
         in_sight: vec![
-            "### Needed from you\n- [ ] <!-- ch:deploy-the-staging-studio --> **Repository admin**, after merge: Grant CoderHelm's GitHub App permission to start the deploy workflow or run the command below once. Why a person: a permission only a person grants.",
-            "  ```sh\n  cd apps/studio && npm run deploy:staging\n  ```",
+            "### Needed from you\n- [ ] <!-- ch:deploy-the-staging-admin --> **Repository admin**, after merge: Grant CoderHelm's GitHub App permission to start the deploy workflow or run the command below once. Why a person: a permission only a person grants.",
+            "  ```sh\n  cd apps/admin && npm run deploy:staging\n  ```",
             // A look belongs to the merge decision, never a separate chore.
-            "See it: Studio: the page document, the title field.",
+            "See it: Admin: the page document, the title field.",
             "| Test Suite (CI) | Passed |",
         ],
         collapsed: vec![
             // Waiting on a named event, with who approves and where.
-            "Deploy the production Studio. CoderHelm does this once \"Deploy the staging Studio after merge\" is done and a team admin has approved it on the Agent permissions page.",
+            "Deploy the production Admin. CoderHelm does this once \"Deploy the staging Admin after merge\" is done and a team admin has approved it on the Agent permissions page.",
             // What CoderHelm could check, it checked and reports.
-            "- Checked: the content query returns exactly one item, n = 392, it does.",
+            "- Checked: the content query returns exactly one item, n = 400, it does.",
             "- Checked: the tests the change names",
             // Raw evidence, below.
-            "Confirm query `count(*[_type == \"page\" && length(title) > 60])` returned [{\"n\":392}]",
-            "Names: CMS project id `p1x2y3z4`",
+            "Confirm query `SELECT count(*) FROM pages WHERE length(title) > 60` returned [{\"n\":400}]",
+            "Names: content project id `p1x2y3z4`",
         ],
     }
 }
@@ -600,29 +599,29 @@ fn ci(name: &str, outcome: Outcome) -> CheckFact {
 }
 
 /// The written walkthrough of the UI change: what the model wrote.
-pub const UI_WRITTEN: &str = "## Implementation notes\n\n- `listing-block-validation.ts`: a `Rule.custom` that returns a warning (not an error) above 200 characters, so publishing is never blocked.\n- `listing-block.ts` and `schemaTypes/index.ts`: register the rule on the Default variant only; other Listing variants have their own layouts.\n- Rejected: `Rule.max(200)`, which is an error and would block 17 published documents from being re-saved.\n";
+pub const UI_WRITTEN: &str = "## Implementation notes\n\n- `book-blurb-check.ts`: a `Rule.custom` that returns a warning (not an error) above 200 characters, so publishing is never blocked.\n- `book.ts` and `models/index.ts`: register the rule on the Hardcover format only; other book formats have their own layouts.\n- Rejected: `Rule.max(200)`, which is an error and would block 5 published documents from being re-saved.\n";
 
 /// Example A of the layout: a small UI validation change with one thing a
 /// person must do after merge.
 pub fn ui_facts() -> Facts {
     Facts {
         head: "d78bb24e1f0a9c3b5d7e2f4a6c8b0d1e3f5a7c9b".into(),
-        summary: "Adds a Studio warning when a Listing (Default) summary is longer than 200 characters, so editors fix long summaries before they break the listing layout. Editors can still publish.".into(),
+        summary: "Adds an Admin warning when a Book (Hardcover) blurb is longer than 200 characters, so editors fix long blurbs before they break the book card layout. Editors can still publish.".into(),
         why: Some(Why {
             reference: "KEY-123".into(),
-            title: "Listing summary character limit".into(),
+            title: "Book blurb character limit".into(),
             url: "https://tracker.example.com/browse/KEY-123".into(),
         }),
         files: vec![
-            file("apps/studio/schemaTypes/blocks/listing-block-validation.ts", "added", 21),
-            file("apps/studio/schemaTypes/blocks/listing-block.ts", "modified", 4),
-            file("apps/studio/schemaTypes/index.ts", "modified", 2),
+            file("apps/admin/models/book-blurb-check.ts", "added", 21),
+            file("apps/admin/models/book.ts", "modified", 4),
+            file("apps/admin/models/index.ts", "modified", 2),
         ],
         files_complete: true,
         checks: vec![
             ci("Lint and typecheck", Outcome::Passed),
             ci("Unit tests", Outcome::Passed),
-            ci("Studio build", Outcome::Passed),
+            ci("Admin build", Outcome::Passed),
             // A deploy workflow's job, skipped on a pull request: never listed.
             ci("Deploy to Production", Outcome::DidNotRun),
         ],
@@ -631,26 +630,26 @@ pub fn ui_facts() -> Facts {
             level: "Low".into(),
             why: "warning-level validation only; no schema, data, or publish-flow change".into(),
             look_first: Some((
-                "apps/studio/schemaTypes/blocks/listing-block-validation.ts".into(),
+                "apps/admin/models/book-blurb-check.ts".into(),
                 "the rule, +21 lines".into(),
             )),
-            rollback: "revert this PR and redeploy Studio; nothing to undo in data".into(),
+            rollback: "revert this PR and redeploy Admin; nothing to undo in data".into(),
         }),
         steps: vec![
             // The gate decides what reaches a person: a deploy CoderHelm
             // holds no credentials for is the one missing thing, once.
             Step {
                 what: "Deploy staging".into(),
-                how: "cd apps/studio && npm run deploy:staging".into(),
+                how: "cd apps/admin && npm run deploy:staging".into(),
                 when: When::AfterMerge,
-                owner: "@studio-owner".into(),
+                owner: "@admin-owner".into(),
                 state: StepState::Person {
                     why: "the repo has no deploy workflow CoderHelm can start".into(),
                     unblock: String::new(),
                 },
             },
             Step {
-                what: "Post the 17 documents already over the limit on KEY-123".into(),
+                what: "Post the 5 documents already over the limit on KEY-123".into(),
                 how: String::new(),
                 when: When::Any,
                 owner: "CoderHelm".into(),
@@ -659,7 +658,7 @@ pub fn ui_facts() -> Facts {
                 },
             },
             Step {
-                what: "Look at document `/slots/summer-carrels`, Listing, Summary field".into(),
+                what: "Look at document `/books/owl-songs`, Book, Blurb field".into(),
                 how: String::new(),
                 when: When::Any,
                 owner: "the reviewer".into(),
@@ -670,18 +669,18 @@ pub fn ui_facts() -> Facts {
             },
         ],
         checked: vec![Checked {
-            what: "Studio in local dev, manual".into(),
+            what: "Admin in local dev, manual".into(),
             result: "warning shows at 201 characters; Publish stays enabled".into(),
             when: String::new(),
         }],
-        how_to_check: "`npm test -- listing-block-validation`".into(),
-        review_question: "Approach: is a non-blocking warning what KEY-123 asks for, or should over-limit summaries block publishing?".into(),
-        preview_url: "https://preview.example.com/studio".into(),
+        how_to_check: "`npm test -- book-blurb-check`".into(),
+        review_question: "Approach: is a non-blocking warning what KEY-123 asks for, or should over-limit blurbs block publishing?".into(),
+        preview_url: "https://preview.example.com/admin".into(),
         screens: Some(Screens::Images {
             before: "https://github.com/user-attachments/assets/before-example".into(),
-            before_alt: "Summary field with a 236-character summary and no warning".into(),
+            before_alt: "Blurb field with a 212-character summary and no warning".into(),
             after: "https://github.com/user-attachments/assets/after-example".into(),
-            after_alt: "Same field showing the warning 'Over 200 characters (236)'".into(),
+            after_alt: "Same field showing the warning 'Over 200 characters (212)'".into(),
             caption: String::new(),
         }),
         run_url: "https://app.example.com/runs/detail?id=run-4812".into(),
@@ -834,7 +833,7 @@ pub const DEPENDENCY_48_WRITTEN: &str = "## Changes\n\n### next 14.2.15 to 15.1.
 /// a lead of bold labels, a numbered list that swallowed the lines after
 /// it, workflows that never run on a pull request listed as not run, and
 /// seven folds.
-pub const OLD_LAYOUT_BEFORE: &str = "<!-- coderhelm:lead -->\nAdds a Studio warning when a Listing (Default) summary is longer than 200 characters.\n\n**Check:** `cd apps/studio && npm run deploy:staging`; 6 recorded checks passed on `d78bb24`.\n**Risk:** **Low**.\n**Needed from you:**\n1. After merging: Deploy the staging Studio: run `cd apps/studio && npm run deploy:staging`. CoderHelm could not: CoderHelm's GitHub App is not allowed to start workflows in this repository. To let it: add `workflow_dispatch` to the deploy workflow. (a person on the team)\n2. Look at Studio: /slots/summer-carrels, listing Summary field. (the reviewer)\n3. Missing from the end-to-end checklist: the documents already over the limit. Add a checklist step owned by CoderHelm to query and post them. (a person)\n   **Review:** decide whether this does what KEY-123 asks. Feedback wanted: is a warning enough.\n   **Look at first:**\n- `Deploy to Production` did not run on `d78bb24`. What it checks is not verified.\n- `Deploy Preview` did not run on `d78bb24`. What it checks is not verified.\n- and 6 more: [the full list is on the run page](https://app.example.com/runs/detail?id=run-4812).\n<!-- /coderhelm:lead -->\n\nSource ticket: KEY-123\n\n<details><summary><a name=\"coderhelm-description\"></a>Description</summary><!-- fold -->\n\nAdds the warning rule.\n\n</details><!-- fold -->\n\n<details><summary><a name=\"coderhelm-more\"></a>More</summary><!-- fold -->\n\n## Implementation notes\n\n- `listing-block-validation.ts`: a `Rule.custom` that returns a warning (not an error) above 200 characters, so publishing is never blocked.\n\n</details><!-- fold -->";
+pub const OLD_LAYOUT_BEFORE: &str = "<!-- coderhelm:lead -->\nAdds an Admin warning when a Book (Hardcover) blurb is longer than 200 characters.\n\n**Check:** `cd apps/admin && npm run deploy:staging`; 6 recorded checks passed on `d78bb24`.\n**Risk:** **Low**.\n**Needed from you:**\n1. After merging: Deploy the staging Admin: run `cd apps/admin && npm run deploy:staging`. CoderHelm could not: CoderHelm's GitHub App is not allowed to start workflows in this repository. To let it: add `workflow_dispatch` to the deploy workflow. (a person on the team)\n2. Look at Admin: /books/owl-songs, Book, Blurb field. (the reviewer)\n3. Missing from the end-to-end checklist: the documents already over the limit. Add a checklist step owned by CoderHelm to query and post them. (a person)\n   **Review:** decide whether this does what KEY-123 asks. Feedback wanted: is a warning enough.\n   **Look at first:**\n- `Deploy to Production` did not run on `d78bb24`. What it checks is not verified.\n- `Deploy Preview` did not run on `d78bb24`. What it checks is not verified.\n- and 6 more: [the full list is on the run page](https://app.example.com/runs/detail?id=run-4812).\n<!-- /coderhelm:lead -->\n\nSource ticket: KEY-123\n\n<details><summary><a name=\"coderhelm-description\"></a>Description</summary><!-- fold -->\n\nAdds the warning rule.\n\n</details><!-- fold -->\n\n<details><summary><a name=\"coderhelm-more\"></a>More</summary><!-- fold -->\n\n## Implementation notes\n\n- `book-blurb-check.ts`: a `Rule.custom` that returns a warning (not an error) above 200 characters, so publishing is never blocked.\n\n</details><!-- fold -->";
 
 /// Where the golden files are.
 fn golden_path(name: &str) -> std::path::PathBuf {
@@ -849,7 +848,7 @@ pub fn golden_cases() -> Vec<(&'static str, &'static str, String, Facts)> {
     vec![
         (
             "ui_change",
-            "feat(studio): warn when Listing summary exceeds 200 characters",
+            "feat(admin): warn when Book blurb exceeds 200 characters",
             UI_WRITTEN.to_string(),
             ui_facts(),
         ),
@@ -861,15 +860,15 @@ pub fn golden_cases() -> Vec<(&'static str, &'static str, String, Facts)> {
         ),
         (
             "before_rewritten",
-            "KEY-123: Warn when the Listing summary exceeds 200 characters",
+            "KEY-123: Warn when the Book blurb exceeds 200 characters",
             OLD_LAYOUT_BEFORE.to_string(),
             Facts {
                 steps: vec![
                     Step {
-                        what: "Deploy the staging Studio".into(),
-                        how: "cd apps/studio && npm run deploy:staging".into(),
+                        what: "Deploy the staging Admin".into(),
+                        how: "cd apps/admin && npm run deploy:staging".into(),
                         when: When::AfterMerge,
-                        owner: "Studio owner".into(),
+                        owner: "Admin owner".into(),
                         state: StepState::Failed {
                             cause: "the repo has no deploy workflow CoderHelm can start".into(),
                             unblock: "add `workflow_dispatch` to the deploy workflow".into(),
@@ -1154,7 +1153,7 @@ mod tests {
         let note = super::super::outside_work::note_markdown(&c);
         assert!(
             note.starts_with(
-                "**Needed from you:**\n1. After merging: Deploy the staging Studio: run"
+                "**Needed from you:**\n1. After merging: Deploy the staging Admin: run"
             ),
             "{note}"
         );
@@ -1174,7 +1173,7 @@ mod tests {
         }
         assert!(
             note.contains(
-                "- Checked: the content query returns exactly one item, n = 392, it does."
+                "- Checked: the content query returns exactly one item, n = 400, it does."
             ),
             "{note}"
         );

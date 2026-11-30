@@ -172,7 +172,7 @@ class Base(unittest.TestCase):
 
 
 class TheIncident(Base):
-    """v0.8.54 on a live install: the change set changed Boundary and
+    """An install of v0.8.54: the change set changed Boundary and
     DeployBoundary; an AWS admin executed it in the console; it ran as the
     deploy role (the stack's RoleARN), was denied, and so was its rollback."""
 
@@ -544,10 +544,10 @@ class AccessForWhatIsUsed(Base):
             return r
         self.cfn.describe_stacks = describe
 
-    def made_on_nov_9(self, version="v0.9.0", status="CREATE_COMPLETE"):
+    def made_earlier(self, version="v0.9.0", status="CREATE_COMPLETE"):
         from datetime import datetime, timezone
         self.cfn.access_stack = {"StackId": "arn:aws:cloudformation:us-east-1:1:stack/coderhelm-prod-access/x", "StackName": "coderhelm-prod-access",
-                                 "StackStatus": status, "CreationTime": datetime(2026, 11, 9, 18, 45, tzinfo=timezone.utc),
+                                 "StackStatus": status, "CreationTime": datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
                                  "Outputs": [{"OutputKey": "Version", "OutputValue": version}, {"OutputKey": "Written", "OutputValue": "Boundary"}]}
         self.cfn.access_template = {"Metadata": {"CoderHelm": {"version": version, "kind": "access"}}, "Resources": {}}
 
@@ -602,12 +602,12 @@ class AccessForWhatIsUsed(Base):
 
     def test_an_existing_access_stack_is_updated_never_deleted(self):
         self.switches(InspectorFindings="on")
-        self.made_on_nov_9()
+        self.made_earlier()
         v = u.access_compute(self.env)
         self.assertEqual(v["apply"], "update")
         self.assertIsNone(v["link"], "no quick-create while the stack exists")
         self.assertEqual(v["template_url"], "https://coderhelm-public.s3.amazonaws.com/launch/v1.0.0/access.json")
-        self.assertEqual(v["current"], {"version": "v0.9.0", "at": "2026-11-09T18:45:00+00:00", "from": "stack"})
+        self.assertEqual(v["current"], {"version": "v0.9.0", "at": "2026-01-01T00:00:00+00:00", "from": "stack"})
         self.assertIn("#/stacks/stackinfo?stackId=", v["existing"]["link"])
 
     def test_without_a_stack_it_says_when_the_limit_was_last_written_and_links_a_create(self):
@@ -618,7 +618,7 @@ class AccessForWhatIsUsed(Base):
 
     def test_a_stack_of_that_name_a_release_didnt_make_is_blocked_not_updated(self):
         self.switches(InspectorFindings="on")
-        self.made_on_nov_9()
+        self.made_earlier()
         self.cfn.access_template = {"Description": "something else", "Resources": {}}
         v = u.access_compute(self.env)
         self.assertEqual((v["apply"], v["link"]), ("blocked", None))
@@ -627,7 +627,7 @@ class AccessForWhatIsUsed(Base):
         """The update CloudFormation sends the writer when an admin updates the
         stack with the newer access.json: it writes, and the next read is applied."""
         self.switches(InspectorFindings="on")
-        self.made_on_nov_9()
+        self.made_earlier()
         self.assertEqual(u.access_compute(self.env)["state"], "pending")
         new = resolved(self.access_json()["Resources"]["Access"]["Properties"])
         old = dict(new, Version="v0.9.0")
@@ -657,7 +657,7 @@ class AccessForWhatIsUsed(Base):
         self.assertEqual(sent[0][2], {"Written": "DeployBoundary,Boundary"})
         self.assertEqual(sent[0][3], "access", "the same physical id: updated in place, never replaced")
         # The stack's Version output now names the newer release, and the read is applied.
-        self.made_on_nov_9(version="v1.0.0", status="UPDATE_COMPLETE")
+        self.made_earlier(version="v1.0.0", status="UPDATE_COMPLETE")
         u._clients["iam"] = iam
         v = u.access_compute(self.env)
         self.assertEqual(v["state"], "applied")

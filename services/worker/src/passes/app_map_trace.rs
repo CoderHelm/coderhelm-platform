@@ -3032,30 +3032,30 @@ mod tests {
             .collect();
         let rows_v = [
             json!({"key": "screen:web:/*", "kind": "screen"}),
-            json!({"key": "screen:web:/members/join", "kind": "screen"}),
-            json!({"key": "screen:web:/booths/:segment2", "kind": "screen"}),
+            json!({"key": "screen:web:/account/new", "kind": "screen"}),
+            json!({"key": "screen:web:/authors/:segment2", "kind": "screen"}),
             json!({"key": "screen:web:/(notice)/*", "kind": "screen"}),
             json!({"key": "screen:web:/(story)/*", "kind": "screen"}),
         ];
         let rows: Vec<(&String, &Value)> = ids.iter().zip(rows_v.iter()).collect();
         assert_eq!(
-            screen_for_path(&rows, "/members/join").map(String::as_str),
+            screen_for_path(&rows, "/account/new").map(String::as_str),
             Some("S2")
         );
         assert_eq!(
-            screen_for_path(&rows, "/booths/${id}").map(String::as_str),
+            screen_for_path(&rows, "/authors/${id}").map(String::as_str),
             Some("S3")
         );
         assert_eq!(
-            screen_for_path(&rows, "/members/join?from=home").map(String::as_str),
+            screen_for_path(&rows, "/account/new?from=home").map(String::as_str),
             Some("S2")
         );
         // the catch-all and its two dispatched pages fit equally: none
-        assert_eq!(screen_for_path(&rows, "/news/high-tide"), None);
+        assert_eq!(screen_for_path(&rows, "/news/spring-list"), None);
         // with only the route itself it is the route
         let one: Vec<(&String, &Value)> = rows[..1].to_vec();
         assert_eq!(
-            screen_for_path(&one, "/news/high-tide").map(String::as_str),
+            screen_for_path(&one, "/news/spring-list").map(String::as_str),
             Some("S1")
         );
         assert_eq!(route_score("/(notice)/*", &[]), None);
@@ -3066,8 +3066,8 @@ mod tests {
     #[test]
     fn a_step_inside_a_renderer_lands_on_its_screen() {
         let table = json!({
-            "S1": {"key": "screen:web:/members/join", "kind": "screen", "span": [19, 23], "evidence": [{"file": "web/lib/renderers.tsx", "line": 19}]},
-            "S2": {"key": "screen:web:/members/checkout", "kind": "screen", "span": [24, 28], "evidence": [{"file": "web/lib/renderers.tsx", "line": 24}]},
+            "S1": {"key": "screen:web:/account/new", "kind": "screen", "span": [19, 23], "evidence": [{"file": "web/lib/renderers.tsx", "line": 19}]},
+            "S2": {"key": "screen:web:/account/pay", "kind": "screen", "span": [24, 28], "evidence": [{"file": "web/lib/renderers.tsx", "line": 24}]},
         });
         let at = |line: i64| {
             node_for(

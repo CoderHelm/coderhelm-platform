@@ -2,7 +2,7 @@
 //! no Athena, no Glue table, no query results location.
 //!
 //! An AWS WAF alarm run once ended asking a person to run an Athena query
-//! for "which attribute of the crawler's requests changed", while the log
+//! for "which attribute of the bot's requests changed", while the log
 //! objects that hold the answer sat in a bucket the team's role may read
 //! (`s3:ListBucket` and `s3:GetObject` on `aws-waf-logs-*`, the role stack's
 //! `WafLogs` group). WAF writes them as gzip files of JSON lines, one file
@@ -715,7 +715,7 @@ pub(crate) mod tests {
             lines.push(record(
                 t0 + i,
                 "Default_Action",
-                &["ExampleCrawlerCount"],
+                &["ExampleBotCount"],
                 new_ja4,
                 ua,
                 "en-US,en;q=0.9",
@@ -725,7 +725,7 @@ pub(crate) mod tests {
         for i in 0..2 {
             lines.push(record(
                 t0 + i,
-                "ExampleCrawlerBlock",
+                "ExampleBotBlock",
                 &[],
                 old_ja4,
                 ua,
@@ -736,7 +736,7 @@ pub(crate) mod tests {
         lines.push(record(
             t0,
             "Default_Action",
-            &["ExampleCrawlerCount"],
+            &["ExampleBotCount"],
             new_ja4,
             ua,
             "en-US,en;q=0.9",
@@ -757,7 +757,7 @@ pub(crate) mod tests {
         let read = tally_object(
             &body,
             &mut t,
-            "ExampleCrawlerCount",
+            "ExampleBotCount",
             t0 - 1,
             t0 + 1000,
             u64::MAX,
@@ -765,9 +765,9 @@ pub(crate) mod tests {
         assert!(read > 0);
         assert_eq!(t.records, 10);
         assert_eq!(t.matched, 7);
-        let text = t.lines("ExampleCrawlerCount").join("\n");
+        let text = t.lines("ExampleBotCount").join("\n");
         assert!(
-            text.contains("7 of 10 log records named the rule ExampleCrawlerCount"),
+            text.contains("7 of 10 log records named the rule ExampleBotCount"),
             "{text}"
         );
         assert!(
@@ -791,7 +791,7 @@ pub(crate) mod tests {
         tally_object(
             &body,
             &mut b,
-            "ExampleCrawlerBlock",
+            "ExampleBotBlock",
             t0 - 1,
             t0 + 1000,
             u64::MAX,
@@ -802,21 +802,14 @@ pub(crate) mod tests {
         tally_object(
             &body,
             &mut late,
-            "ExampleCrawlerCount",
+            "ExampleBotCount",
             t0 + 10_000,
             t0 + 20_000,
             u64::MAX,
         );
         assert_eq!((late.records, late.matched), (0, 0));
         let mut capped = Tally::default();
-        tally_object(
-            &body,
-            &mut capped,
-            "ExampleCrawlerCount",
-            t0 - 1,
-            t0 + 1000,
-            10,
-        );
+        tally_object(&body, &mut capped, "ExampleBotCount", t0 - 1, t0 + 1000, 10);
         assert_eq!(capped.records, 0);
     }
 
@@ -838,7 +831,7 @@ pub(crate) mod tests {
             "t13d1516h2_8daaf6152771"
         );
         assert_eq!(ja4_prefix("odd"), "odd");
-        let none = Tally::default().lines("ExampleCrawlerCount").join("\n");
+        let none = Tally::default().lines("ExampleBotCount").join("\n");
         assert!(
             none.contains("0 of 0") && none.contains("metric name"),
             "{none}"

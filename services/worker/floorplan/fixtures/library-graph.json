@@ -12,7 +12,7 @@
     "path": "library-web",
     "name": "library-web",
     "branch": "main",
-    "head": "e290a049fd8ce21898c7eddda42835179589f699",
+    "head": "672ac8fa62034d8820b55ff992f308a2f052b05e",
     "remote": null
    }
   ],
@@ -24,7 +24,7 @@
  },
  "project": {
   "name": "Library",
-  "summary": "A website where patrons find a booth and join the library."
+  "summary": "A website where readers find a shelf of books and join the library."
  },
  "nodes": [
   {
@@ -32,7 +32,7 @@
    "parent": null,
    "label": "Library website",
    "kind": "ui",
-   "summary": "Where patrons find a booth, sign up and pay for the season.",
+   "summary": "Where readers find a shelf, sign up and pay for the year.",
    "details": "",
    "tags": [],
    "paths": [
@@ -63,7 +63,7 @@
    "name": "Slug detail page",
    "d": "",
    "auto": true,
-   "h": "81f43d45c201",
+   "h": "8d57d4c4929f",
    "sig": "f36e73540e3b",
    "s": [
     [
@@ -139,27 +139,6 @@
    ]
   },
   {
-   "p": "library-web/components/BoothCard.tsx",
-   "n": "site",
-   "r": "library-web",
-   "l": "typescript",
-   "loc": 3,
-   "name": "Booth card",
-   "d": "",
-   "auto": true,
-   "h": "fab4e7e6c14c",
-   "sig": "18962798925e",
-   "s": [
-    [
-     "BoothCard",
-     "function",
-     1,
-     0,
-     ""
-    ]
-   ]
-  },
-  {
    "p": "library-web/components/CheckoutForm.tsx",
    "n": "site",
    "r": "library-web",
@@ -168,13 +147,34 @@
    "name": "Checkout form",
    "d": "",
    "auto": true,
-   "h": "d575577d1a9c",
+   "h": "e90c6adfcd9d",
    "sig": "e61e9694e024",
    "s": [
     [
      "CheckoutForm",
      "function",
      3,
+     0,
+     ""
+    ]
+   ]
+  },
+  {
+   "p": "library-web/components/ShelfCard.tsx",
+   "n": "site",
+   "r": "library-web",
+   "l": "typescript",
+   "loc": 3,
+   "name": "Shelf card",
+   "d": "",
+   "auto": true,
+   "h": "2eeea5965a27",
+   "sig": "95b5087bf28d",
+   "s": [
+    [
+     "ShelfCard",
+     "function",
+     1,
      0,
      ""
     ]
@@ -210,22 +210,22 @@
    "name": "Renderers",
    "d": "",
    "auto": true,
-   "h": "098ac72562c8",
-   "sig": "f90cd22fdd70",
+   "h": "6642cc14c0fe",
+   "sig": "b311fd3acd8b",
    "s": [
     [
-     "BoothRenderer",
+     "ShelfRenderer",
      "function",
      9,
      0,
-     "One booth, by its number."
+     "One shelf, by its number."
     ],
     [
-     "BoothListRenderer",
+     "ShelfListRenderer",
      "function",
      14,
      0,
-     "Every booth."
+     "Every shelf."
     ],
     [
      "MemberSignupRenderer",
@@ -239,14 +239,14 @@
      "function",
      24,
      0,
-     "Where a new member pays for the first season."
+     "Where a new member pays for the first year."
     ],
     [
      "NoticeRenderer",
      "function",
      29,
      0,
-     "A notice to patrons."
+     "A notice to guests."
     ]
    ]
   },
@@ -259,7 +259,7 @@
    "name": "Resolve",
    "d": "",
    "auto": true,
-   "h": "7dc9600736df",
+   "h": "b9543a5b56f2",
    "sig": "36101eeb2b1e",
    "s": [
     [
@@ -288,7 +288,7 @@
      "function",
      11,
      0,
-     "What an address is: a few fixed paths, a booth by its number, and the rest from the content store."
+     "What an address is: a few fixed paths, a shelf by its number, and the rest from the content store."
     ]
    ]
   }
@@ -332,8 +332,8 @@
    "k": "import",
    "w": 1,
    "names": [
-    "BoothRenderer",
-    "BoothListRenderer",
+    "ShelfRenderer",
+    "ShelfListRenderer",
     "MemberSignupRenderer",
     "MemberCheckoutRenderer",
     "NoticeRenderer"
@@ -368,11 +368,11 @@
   },
   {
    "a": "f:library-web/lib/renderers.tsx",
-   "b": "f:library-web/components/BoothCard.tsx",
+   "b": "f:library-web/components/ShelfCard.tsx",
    "k": "import",
    "w": 1,
    "names": [
-    "BoothCard"
+    "ShelfCard"
    ]
   },
   {
@@ -549,7 +549,7 @@
      "kind": "part"
     },
     {
-     "id": "f:library-web/components/BoothCard.tsx",
+     "id": "f:library-web/components/ShelfCard.tsx",
      "note": "Part of Renderers",
      "kind": "part"
     },
@@ -564,54 +564,6 @@
      "kind": "server"
     }
    ]
-  },
-  {
-   "id": "screen:site:/(booth-index)/*",
-   "url": "/(booth-index)/*",
-   "file": "library-web/lib/renderers.tsx",
-   "app": "site",
-   "fw": "dispatch",
-   "name": "Booth list",
-   "description": "",
-   "behind": [
-    {
-     "id": "s:library-web/lib/renderers.tsx#1",
-     "note": "The screen itself",
-     "kind": "screen"
-    },
-    {
-     "id": "f:library-web/app/[...slug]/page.tsx",
-     "note": "The route that picks this page by its type",
-     "kind": "part"
-    }
-   ],
-   "kind": "screen",
-   "source": "coderhelm",
-   "nav": {
-    "app": "library-web",
-    "navigator": "/*",
-    "group": "dispatched",
-    "gate": null,
-    "route": null,
-    "type": "booth-index",
-    "renderer": "BoothListRenderer",
-    "dispatcher": "library-web/app/[...slug]/page.tsx",
-    "urlFrom": "route",
-    "evidence": [
-     {
-      "file": "library-web/lib/renderers.tsx",
-      "line": 14,
-      "how": "code",
-      "confidence": 0.95
-     },
-     {
-      "file": "library-web/app/[...slug]/page.tsx",
-      "line": 9,
-      "how": "code",
-      "confidence": 0.9
-     }
-    ]
-   }
   },
   {
    "id": "screen:site:/(notice)/*",
@@ -662,23 +614,18 @@
    }
   },
   {
-   "id": "screen:site:/booths/:segment2",
-   "url": "/booths/:segment2",
+   "id": "screen:site:/(shelf-index)/*",
+   "url": "/(shelf-index)/*",
    "file": "library-web/lib/renderers.tsx",
    "app": "site",
    "fw": "dispatch",
-   "name": "Booth page",
+   "name": "Shelf list",
    "description": "",
    "behind": [
     {
-     "id": "s:library-web/lib/renderers.tsx#0",
+     "id": "s:library-web/lib/renderers.tsx#1",
      "note": "The screen itself",
      "kind": "screen"
-    },
-    {
-     "id": "f:library-web/components/BoothCard.tsx",
-     "note": "A component on this screen",
-     "kind": "part"
     },
     {
      "id": "f:library-web/app/[...slug]/page.tsx",
@@ -693,29 +640,23 @@
     "navigator": "/*",
     "group": "dispatched",
     "gate": null,
-    "route": "/booths/:segment2",
-    "type": "booth",
-    "renderer": "BoothRenderer",
+    "route": null,
+    "type": "shelf-index",
+    "renderer": "ShelfListRenderer",
     "dispatcher": "library-web/app/[...slug]/page.tsx",
-    "urlFrom": "resolver",
+    "urlFrom": "route",
     "evidence": [
      {
       "file": "library-web/lib/renderers.tsx",
-      "line": 9,
+      "line": 14,
       "how": "code",
       "confidence": 0.95
      },
      {
       "file": "library-web/app/[...slug]/page.tsx",
-      "line": 8,
+      "line": 9,
       "how": "code",
       "confidence": 0.9
-     },
-     {
-      "file": "library-web/lib/resolve.ts",
-      "line": 19,
-      "how": "code",
-      "confidence": 0.85
      }
     ]
    }
@@ -852,6 +793,65 @@
      {
       "file": "library-web/lib/resolve.ts",
       "line": 13,
+      "how": "code",
+      "confidence": 0.85
+     }
+    ]
+   }
+  },
+  {
+   "id": "screen:site:/shelves/:segment2",
+   "url": "/shelves/:segment2",
+   "file": "library-web/lib/renderers.tsx",
+   "app": "site",
+   "fw": "dispatch",
+   "name": "Shelf page",
+   "description": "",
+   "behind": [
+    {
+     "id": "s:library-web/lib/renderers.tsx#0",
+     "note": "The screen itself",
+     "kind": "screen"
+    },
+    {
+     "id": "f:library-web/components/ShelfCard.tsx",
+     "note": "A component on this screen",
+     "kind": "part"
+    },
+    {
+     "id": "f:library-web/app/[...slug]/page.tsx",
+     "note": "The route that picks this page by its type",
+     "kind": "part"
+    }
+   ],
+   "kind": "screen",
+   "source": "coderhelm",
+   "nav": {
+    "app": "library-web",
+    "navigator": "/*",
+    "group": "dispatched",
+    "gate": null,
+    "route": "/shelves/:segment2",
+    "type": "shelf",
+    "renderer": "ShelfRenderer",
+    "dispatcher": "library-web/app/[...slug]/page.tsx",
+    "urlFrom": "resolver",
+    "evidence": [
+     {
+      "file": "library-web/lib/renderers.tsx",
+      "line": 9,
+      "how": "code",
+      "confidence": 0.95
+     },
+     {
+      "file": "library-web/app/[...slug]/page.tsx",
+      "line": 8,
+      "how": "code",
+      "confidence": 0.9
+     },
+     {
+      "file": "library-web/lib/resolve.ts",
+      "line": 19,
       "how": "code",
       "confidence": 0.85
      }

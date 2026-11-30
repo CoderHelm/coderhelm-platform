@@ -1,5 +1,5 @@
 {
-  "description": "A repository with Require tests on. The PR adds sha256Hex, which builds the x-amz-content-sha256 header CloudFront validates on signed uploads, in a package with no test runner. The reviewer checked it by hand and posted the missing test as 'a suggestion only', and the review approved. A required rule broken blocks whatever the model called it; no runner is not an exemption, so the finding asks for the runner and the test. A re-review of the same commit keeps the block, an answer explaining the missing runner doesn't settle it, and only the push that adds the runner and the test approves.",
+  "description": "A repository with Require tests on. The PR adds sha256Hex, which builds the checksum header the storage proxy checks on cover uploads, in a package with no test runner. The reviewer checked it by hand and posted the missing test as 'a suggestion only', and the review approved. A required rule broken blocks whatever the model called it; no runner is not an exemption, so the finding asks for the runner and the test. A re-review of the same commit keeps the block, an answer explaining the missing runner doesn't settle it, and only the push that adds the runner and the test approves.",
   "steps": [
     {
       "require_tests": true
@@ -8,7 +8,7 @@
       "push": {
         "head": "c1a2b3c",
         "changed": {
-          "apps/cms/plugins/uploads/upload-handler.ts": [
+          "apps/admin/covers/cover-upload.ts": [
             1,
             2,
             3,
@@ -32,14 +32,14 @@
           "summary": "Adds the content hash header.",
           "findings": [
             {
-              "file": "apps/cms/plugins/uploads/upload-handler.ts",
+              "file": "apps/admin/covers/cover-upload.ts",
               "line": 2,
               "severity": "medium",
               "category": "tests",
               "evidence": "verified-defect",
               "optional": true,
               "title": "sha256Hex check isn't kept as a test",
-              "body": "Verification step 2 compared sha256Hex with Node's createHash by hand. apps/cms has no test runner (no vitest in its package.json), so nothing keeps that check. When the package gets tests, a small case hashing a sample body that includes non-ASCII characters, compared with createHash('sha256').update(body, 'utf8').digest('hex'), would lock in the exact header CloudFront needs. This is a suggestion only."
+              "body": "Verification step 2 compared sha256Hex with Node's createHash by hand. apps/admin has no test runner (no vitest in its package.json), so nothing keeps that check. When the package gets tests, a small case hashing a sample body that includes non-ASCII characters, compared with createHash('sha256').update(body, 'utf8').digest('hex'), would lock in the exact header the storage proxy needs. This is a suggestion only."
             }
           ]
         }
@@ -75,16 +75,16 @@
       "push": {
         "head": "d4e5f6a",
         "changed": {
-          "apps/cms/package.json": [
+          "apps/admin/package.json": [
             12,
             20
           ],
-          "apps/cms/vitest.config.ts": [
+          "apps/admin/vitest.config.ts": [
             1,
             2,
             3
           ],
-          "apps/cms/plugins/uploads/upload-handler.test.ts": [
+          "apps/admin/covers/cover-upload.test.ts": [
             1,
             2,
             3,

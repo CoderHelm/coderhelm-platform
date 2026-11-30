@@ -1852,10 +1852,10 @@ mod tests {
                     status: "completed".into(),
                     repo: "acme/pipelines".into(),
                     pr_number: 12,
-                    lesson: "When a class is missing from the site, check whether its term is \
-                             available on the web in the booking system first."
+                    lesson: "When a book is missing from the store, check whether its edition is \
+                             marked out of print in the supplier's system first."
                         .into(),
-                    lesson_where: "the booking system".into(),
+                    lesson_where: "the supplier's system".into(),
                     context_hash: hash.into(),
                     ..Default::default()
                 },
@@ -1881,10 +1881,10 @@ mod tests {
                 } => {
                     assert_eq!(route, Route::OutsideOnly);
                     assert!(decision.cause.contains("#11"));
-                    assert!(decision.cause.contains("booking system"));
+                    assert!(decision.cause.contains("supplier's system"));
                     assert_eq!(
                         decision.outside_change.as_ref().map(|c| c.system.as_str()),
-                        Some("the booking system")
+                        Some("the supplier's system")
                     );
                 }
                 Guard::Proceed => panic!("a second PR would be opened"),
@@ -1905,7 +1905,7 @@ mod tests {
         assert_eq!(
             h.guard(
                 Some(&override_plan(
-                    "The ticket now asks for a new report column; the earlier fix was in the booking system."
+                    "The ticket now asks for a new report column; the earlier fix was in the supplier's system."
                 )),
                 "h2"
             ),
@@ -1936,7 +1936,7 @@ mod tests {
             runs: vec![],
             notes: vec![Note {
                 author: "a person".into(),
-                text: "Fixed this in the booking system, the term is on the web now.".into(),
+                text: "Fixed this in the supplier's system, the edition is in print now.".into(),
                 intent: Intent::FixElsewhereInfo,
                 at: "2026-01-01T00:00:00Z".into(),
             }],
@@ -1950,7 +1950,9 @@ mod tests {
                 route, decision, ..
             } => {
                 assert_eq!(route, Route::Ask);
-                assert!(decision.cause.contains("Fixed this in the booking system"));
+                assert!(decision
+                    .cause
+                    .contains("Fixed this in the supplier's system"));
             }
             Guard::Proceed => panic!("note ignored"),
         }
@@ -1981,7 +1983,7 @@ mod tests {
         let mut with_comment = h.clone();
         with_comment.runs[0].pr_comments = vec![(
             "a-person".into(),
-            "The fix is a setting in the booking system.".into(),
+            "The fix is a setting in the supplier's system.".into(),
         )];
         assert!(with_comment
             .planner_note()

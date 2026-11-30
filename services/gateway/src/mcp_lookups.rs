@@ -2138,7 +2138,7 @@ mod tests {
         assert_eq!(t.read, read);
         // Another team's part or screen isn't in this team's map, and a team
         // with no map gets a plain answer.
-        let theirs = read_of(MAP_PART, &json!({ "id": "library-wings" })).unwrap();
+        let theirs = read_of(MAP_PART, &json!({ "id": "bookshop-shelves" })).unwrap();
         assert!(map_read(Some(harbor("harbor")), &mut Registry::default(), &theirs).is_err());
         let err = map_read(None, &mut Registry::default(), &read).unwrap_err();
         assert!(err.contains("no app map yet"), "{err}");
@@ -2217,27 +2217,27 @@ mod tests {
             "schema": common::app_map::GRAPH_SCHEMA, "project": {"name": "Site"},
             "nodes": [
                 {"id": "web", "parent": null, "level": "system", "label": "Website", "kind": "ui", "paths": ["site/apps/web/**", "site/packages/**"]},
-                {"id": "studio", "parent": null, "level": "system", "label": "Content studio", "kind": "ui", "paths": ["site/apps/studio/**"]},
+                {"id": "admin", "parent": null, "level": "system", "label": "Store admin", "kind": "ui", "paths": ["site/apps/admin/**"]},
             ],
             "files": [
                 {"p": "site/apps/web/app/page.tsx", "n": "web", "r": "site"},
                 {"p": "site/apps/web/blocks/Hero.tsx", "n": "web", "r": "site"},
-                {"p": "site/apps/studio/schemas/slot.ts", "n": "studio", "r": "site"},
+                {"p": "site/apps/admin/forms/book.ts", "n": "admin", "r": "site"},
             ],
             "screens": [
                 {"id": "screen:home", "url": "/", "name": "Home", "file": "site/apps/web/app/page.tsx", "nav": {"app": "site"}},
                 {"id": "screen:hero", "url": "/:slug", "name": "Hero", "file": "site/apps/web/blocks/Hero.tsx", "nav": {"app": "site", "dispatcher": "site/apps/web/app/page.tsx"}},
-                {"id": "screen:doc", "url": "/studio/slot", "name": "Slot", "file": "site/apps/studio/schemas/slot.ts", "kind": "page-kind", "nav": {"app": "site"}},
+                {"id": "screen:doc", "url": "/admin/book", "name": "Book", "file": "site/apps/admin/forms/book.ts", "kind": "page-kind", "nav": {"app": "site"}},
             ],
             "links": [],
         });
-        common::app_map::stamp_repos(&mut g, &common::app_map::folders(&["harbor/site".into()]));
+        common::app_map::stamp_repos(&mut g, &common::app_map::folders(&["acme/site".into()]));
         let read = read_of(MAP_OVERVIEW, &json!({})).unwrap();
         let (text, _) = map_read(Some(g), &mut Registry::default(), &read).unwrap();
         let o: Value = serde_json::from_str(text.split_once("] ").unwrap().1).unwrap();
         assert_eq!(
             o["screen_count"],
-            json!({"site / web": 2, "site / studio": 1})
+            json!({"site / web": 2, "site / admin": 1})
         );
         let apps: Vec<(&str, &str)> = o["screens"]
             .as_array()
@@ -2250,7 +2250,7 @@ mod tests {
             vec![
                 ("screen:home", "site / web"),
                 ("screen:hero", "site / web"),
-                ("screen:doc", "site / studio")
+                ("screen:doc", "site / admin")
             ]
         );
     }
@@ -2263,7 +2263,7 @@ mod tests {
         g["flows"] = json!([{
             "id": "book-a-slot", "title": "Book a slot", "custom": true, "coderhelm": {"linked": [true, true, true]},
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The patron opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
+                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
                 {"ref": "r:0", "note": "The page asks the booking service to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
                 {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
             ],
@@ -2621,9 +2621,9 @@ mod tests {
             "id": "join-the-library", "title": "Join the library", "custom": true,
             "coderhelm": {"entry": "screen:site:/members/join", "linked": [true, true, true]},
             "steps": [
-                {"ref": "s:library-web/lib/renderers.tsx#2", "screen": "screen:site:/members/join", "note": "The patron fills in the sign-up form.", "evidence": [{"file": "library-web/lib/renderers.tsx", "line": 19}]},
+                {"ref": "s:library-web/lib/renderers.tsx#2", "screen": "screen:site:/members/join", "note": "The guest fills in the sign-up form.", "evidence": [{"file": "library-web/lib/renderers.tsx", "line": 19}]},
                 {"ref": "r:1", "note": "The form saves the new member.", "evidence": [{"file": "library-web/components/SignupForm.tsx", "line": 7}, {"file": "library-web/app/api/members/route.ts", "line": 1}]},
-                {"ref": "s:library-web/lib/renderers.tsx#3", "screen": "screen:site:/members/checkout", "note": "The patron pays for the season.", "evidence": [{"file": "library-web/lib/renderers.tsx", "line": 24}]},
+                {"ref": "s:library-web/lib/renderers.tsx#3", "screen": "screen:site:/members/checkout", "note": "The guest pays for the year.", "evidence": [{"file": "library-web/lib/renderers.tsx", "line": 24}]},
             ],
         }]);
         g
@@ -2652,8 +2652,8 @@ mod tests {
         for n in [
             "Member signup",
             "Member checkout",
-            "Booth page",
-            "Booth list",
+            "Shelf page",
+            "Shelf list",
             "Notice page",
         ] {
             assert!(listed.contains(&n), "{n} in {listed:?}");
@@ -2676,8 +2676,8 @@ mod tests {
             "MemberCheckoutRenderer"
         );
         // by the type the route dispatches on, too
-        let f = library_tool(MAP_FIND, json!({ "query": "booth-index" }));
-        assert_eq!(f["screens"][0]["name"], "Booth list");
+        let f = library_tool(MAP_FIND, json!({ "query": "shelf-index" }));
+        assert_eq!(f["screens"][0]["name"], "Shelf list");
 
         for q in [
             "/members/join",
@@ -2729,7 +2729,7 @@ mod tests {
         };
         let file = library_tool(MAP_FILE, json!({ "path": "library-web/lib/renderers.tsx" }));
         let on_file = names(&file);
-        for n in ["Member signup", "Member checkout", "Booth page"] {
+        for n in ["Member signup", "Member checkout", "Shelf page"] {
             assert!(on_file.iter().any(|x| x == n), "{n} in {on_file:?}");
         }
         let imp = library_tool(

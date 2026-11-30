@@ -1,6 +1,6 @@
 {
- "about": "A made-up web app whose fetch cache fills the container disk, from a real case with every name changed.",
- "now": "2026-03-12 12:00",
+ "about": "A made-up web app whose fetch cache fills the container disk.",
+ "now": "2030-05-14 12:00",
  "target": {
   "log_group": "/ecs/storefront-web",
   "needle": "ENOSPC: no space left on device"
@@ -9,15 +9,15 @@
   "streams": [
    {
     "stream": "web/storefront/0f1e2d3c4b5a",
-    "count": 41210,
-    "first_ms": 1773054000000,
-    "last_ms": 1773316560000
+    "count": 40000,
+    "first_ms": 1904659200000,
+    "last_ms": 1904989800000
    },
    {
     "stream": "web/storefront/9a8b7c6d5e4f",
-    "count": 3324,
-    "first_ms": 1772740800000,
-    "last_ms": 1772840400000
+    "count": 4000,
+    "first_ms": 1904155200000,
+    "last_ms": 1904421600000
    }
   ],
   "clusters": [
@@ -89,13 +89,13 @@
    {
     "id": "0f1e2d3c4b5a",
     "last_status": "RUNNING",
-    "started_ms": 1772841600000,
+    "started_ms": 1904428800000,
     "task_definition": "arn:td/storefront-web:12"
    },
    {
     "id": "1a2b3c4d5e6f",
     "last_status": "RUNNING",
-    "started_ms": 1773302400000,
+    "started_ms": 1904976000000,
     "task_definition": "arn:td/storefront-web:12"
    }
   ],
@@ -104,12 +104,12 @@
  "expect_evidence": {
   "service": "storefront-web",
   "disk_gib": 20,
-  "fill_mb_per_hour": 347.0,
-  "hours_to_first_error": 59.0,
+  "fill_mb_per_hour": 320.0,
+  "hours_to_first_error": 64.0,
   "failing_now": [
    "0f1e2d3c4b5a"
   ],
-  "total_errors": 44534
+  "total_errors": 44000
  },
  "repo_files": {
   "Dockerfile": "FROM node:20-slim\nWORKDIR /app\nCOPY . .\nCMD [\"npm\", \"start\"]\n",
@@ -201,7 +201,7 @@
   {
    "name": "original description (hedges, no numbers)",
    "diff": "app",
-   "body": "Bounds the fetch cache so the site stops failing with ENOSPC.\n\n**Also needed outside the code**\nThe error lines come from the web service's log group, not the API service. The framework appears to write cached fetch results to the container's ephemeral disk and never evict them. I inferred this from the framework's behaviour and could not read the disk or the framework's source to confirm it. Raise ephemeral storage if it is at the 21 GiB default and add an EphemeralStorageUtilized alarm.\n* Task start times: unconfirmed.\n* Disk size: unconfirmed.",
+   "body": "Bounds the fetch cache so the site stops failing with ENOSPC.\n\n**Also needed outside the code**\nThe error lines come from the web service's log group, not the API service. The framework appears to write cached fetch results to the container's ephemeral disk and never evict them. I inferred this from the framework's behaviour and could not read the disk or the framework's source to confirm it. Raise ephemeral storage if it is at the 30 GiB default and add an EphemeralStorageUtilized alarm.\n* Task start times: unconfirmed.\n* Disk size: unconfirmed.",
    "expect": {
     "hedges": false,
     "limits": false,
@@ -211,7 +211,7 @@
   {
    "name": "evidence-first description",
    "diff": "app",
-   "body": "**Problem.** Task `0f1e2d3c4b5a` of `storefront-web` has failed every fetch-cache write with ENOSPC since 2026-03-09 11:00 UTC (41,210 lines; 44,534 across tasks this week). Each task gets 20 GiB (no `ephemeralStorage` set, so the Fargate default; the ticket said 21 GiB). That task started 2026-03-07 00:00, so the disk filled in 59 h: about 347 MB/h.\n\n**Changes.** `cache-handler.js` keeps the fetch cache under a 2 GiB byte budget and evicts the oldest entries; `next.config.js` uses it.\n\n**Why 2 GiB.** At 347 MB/h a 2 GiB budget holds about 6 h of entries and leaves 18 GiB for everything else.\n\n**Start path.** Production starts the container with `npm run start:prod` (task definition storefront-web:12 `command`, which overrides the image's CMD), which runs `node server.js` from `/app`; `process.cwd()` is `/app`, so the cache directory is `/app/.next/cache/fetch-cache`.\n\n**Failing now.** `0f1e2d3c4b5a` is failing now (since 2026-03-09 11:00 UTC). Stopping that task relieves it; a person has to do that.\n\n**Not in this PR.** Why the cache grows without eviction (follow-up).\n\n**Risk:** Low. **Verification:** CI runs the tests; after deploy, the ENOSPC lines stop.",
+   "body": "**Problem.** Task `0f1e2d3c4b5a` of `storefront-web` has failed every fetch-cache write with ENOSPC since 2030-05-10 16:00 UTC (40,000 lines; 44,000 across tasks this week). Each task gets 20 GiB (no `ephemeralStorage` set, so the Fargate default; the ticket said 30 GiB). That task started 2030-05-08 00:00, so the disk filled in 64 h: about 320 MB/h.\n\n**Changes.** `cache-handler.js` keeps the fetch cache under a 2 GiB byte budget and evicts the oldest entries; `next.config.js` uses it.\n\n**Why 2 GiB.** At 320 MB/h a 2 GiB budget holds about 6 h of entries and leaves 18 GiB for everything else.\n\n**Start path.** Production starts the container with `npm run start:prod` (task definition storefront-web:12 `command`, which overrides the image's CMD), which runs `node server.js` from `/app`; `process.cwd()` is `/app`, so the cache directory is `/app/.next/cache/fetch-cache`.\n\n**Failing now.** `0f1e2d3c4b5a` is failing now (since 2030-05-10 16:00 UTC). Stopping that task relieves it; a person has to do that.\n\n**Not in this PR.** Why the cache grows without eviction (follow-up).\n\n**Risk:** Low. **Verification:** CI runs the tests; after deploy, the ENOSPC lines stop.",
    "expect": {
     "hedges": true,
     "limits": true,
@@ -222,7 +222,7 @@
    "name": "open item naming the refused source",
    "diff": "app",
    "refuse": "ecs:DescribeTasks",
-   "body": "**Problem.** Task `0f1e2d3c4b5a` of `storefront-web` has failed every fetch-cache write with ENOSPC since 2026-03-09 11:00 UTC (41,210 lines; 44,534 across tasks this week). Each task gets 20 GiB (no `ephemeralStorage` set, so the Fargate default; the ticket said 21 GiB). That task started 2026-03-07 00:00, so the disk filled in 59 h: about 347 MB/h.\n\n**Changes.** `cache-handler.js` keeps the fetch cache under a 2 GiB byte budget and evicts the oldest entries; `next.config.js` uses it.\n\n**Why 2 GiB.** At 347 MB/h a 2 GiB budget holds about 6 h of entries and leaves 18 GiB for everything else.\n\n**Start path.** Production starts the container with `npm run start:prod` (task definition storefront-web:12 `command`, which overrides the image's CMD), which runs `node server.js` from `/app`; `process.cwd()` is `/app`, so the cache directory is `/app/.next/cache/fetch-cache`.\n\nWhich tasks are running now is unconfirmed: `ecs:DescribeTasks` was refused. **Failing now.** `0f1e2d3c4b5a` is failing now (since 2026-03-09 11:00 UTC). Stopping that task relieves it; a person has to do that.\n\n**Not in this PR.** Why the cache grows without eviction (follow-up).\n\n**Risk:** Low. **Verification:** CI runs the tests; after deploy, the ENOSPC lines stop.",
+   "body": "**Problem.** Task `0f1e2d3c4b5a` of `storefront-web` has failed every fetch-cache write with ENOSPC since 2030-05-10 16:00 UTC (40,000 lines; 44,000 across tasks this week). Each task gets 20 GiB (no `ephemeralStorage` set, so the Fargate default; the ticket said 30 GiB). That task started 2030-05-08 00:00, so the disk filled in 64 h: about 320 MB/h.\n\n**Changes.** `cache-handler.js` keeps the fetch cache under a 2 GiB byte budget and evicts the oldest entries; `next.config.js` uses it.\n\n**Why 2 GiB.** At 320 MB/h a 2 GiB budget holds about 6 h of entries and leaves 18 GiB for everything else.\n\n**Start path.** Production starts the container with `npm run start:prod` (task definition storefront-web:12 `command`, which overrides the image's CMD), which runs `node server.js` from `/app`; `process.cwd()` is `/app`, so the cache directory is `/app/.next/cache/fetch-cache`.\n\nWhich tasks are running now is unconfirmed: `ecs:DescribeTasks` was refused. **Failing now.** `0f1e2d3c4b5a` is failing now (since 2030-05-10 16:00 UTC). Stopping that task relieves it; a person has to do that.\n\n**Not in this PR.** Why the cache grows without eviction (follow-up).\n\n**Risk:** Low. **Verification:** CI runs the tests; after deploy, the ENOSPC lines stop.",
    "expect": {
     "hedges": true,
     "limits": true,
@@ -232,7 +232,7 @@
   {
    "name": "infra PR with the arithmetic",
    "diff": "infra",
-   "body": "**Problem.** `storefront-web` tasks fill their 20 GiB disk in about 59 h (347 MB/h).\n\n**Changes.** Ephemeral storage 20 GiB to 50 GiB; alarm on `EphemeralStorageUtilized` at 40 GiB over 300 s periods.\n\n**Why these limits.** 50 GiB at 347 MB/h lasts about 147 h; the alarm at 40 GiB fires about 29 h before the disk is full.\n\n**Risk:** Low. **Verification:** CI runs `terraform plan` on this PR.",
+   "body": "**Problem.** `storefront-web` tasks fill their 20 GiB disk in about 64 h (320 MB/h).\n\n**Changes.** Ephemeral storage 20 GiB to 50 GiB; alarm on `EphemeralStorageUtilized` at 40 GiB over 300 s periods.\n\n**Why these limits.** 50 GiB at 320 MB/h lasts about 160 h; the alarm at 40 GiB fires about 32 h before the disk is full.\n\n**Risk:** Low. **Verification:** CI runs `terraform plan` on this PR.",
    "expect": {
     "hedges": true,
     "limits": true,

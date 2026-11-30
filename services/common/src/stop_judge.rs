@@ -1334,7 +1334,7 @@ mod tests {
     fn waf_access_ask(hours: u32) -> Value {
         json!({"verdict":"ask","assumption":"","person_only":"access",
             "question":"Grant the team's read-only role WAF and Athena access so the run can read \
-                        the crawler's new JA4 and user agent?",
+                        the bot's new JA4 and user agent?",
             "tried":["wafv2:ListWebACLs and GetSampledRequests were denied for CoderHelm's role",
                      "no connected source reads the aws-waf-logs bucket"],
             "options":["Grant access","Paste the JA4 and user agent here"],

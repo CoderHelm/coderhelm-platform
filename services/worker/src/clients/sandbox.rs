@@ -1998,7 +1998,7 @@ mod tests {
         assert!(get.contains(&ttl) && put.contains(&ttl), "{get}");
     }
 
-    /// The production layout: the generator runs in `apps/studio` and writes
+    /// A common layout: the generator runs in `apps/studio` and writes
     /// `../web/src/lib/sanity/sanity.types.ts`; the build lists both changed
     /// files from the repository root. Both come back, and a file over a cap
     /// is named, never dropped silently.

@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_newcomer_asking_what_helps_them_wants_an_orientation() {
-        let q = "this is my first time using coderhelm. i'm the cto of the company. are are a few things that you think could be useful to me";
+        let q = "first time using coderhelm, and i'm the cto here. what could be useful to me?";
         let reading = read(q, None, Signals::default());
         assert_eq!(reading.intent, Intent::Orientation);
         assert_eq!(reading.role.as_deref(), Some("cto"));
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(r("should we roll back the last deploy?"), Intent::Judgement);
         assert_eq!(r("what caused the enospc error?"), Intent::Lookup);
         assert_eq!(
-            r("what does B7 mean in reference to crawlers"),
+            r("what does R2 mean in our rate-limit rules"),
             Intent::Lookup
         );
         let st = Signals {

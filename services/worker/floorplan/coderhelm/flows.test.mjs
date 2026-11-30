@@ -230,9 +230,9 @@ test('helpers read the code the way the closers need', () => {
   assert.deepEqual(F.eventSites("this.events.emit('a.b', x)\n@OnEvent(EMAIL_SEEN)").listens.map((e) => e.name), ['EMAIL_SEEN']);
   assert.deepEqual(F.outgoingHooks('await handleWebhookTrigger({});\nasync function sendWebhook() {}').map((h) => h.token), ['handleWebhookTrigger']);
   assert.deepEqual(F.routeHops('const r = await fetch(`${apiBase}/payments/sessions/${type}`)').map((h) => h.raw), ['${apiBase}/payments/sessions/${type}']);
-  const routes = [{ f: 'a.ts', m: 'POST', p: '/harbor/*' }, { f: 'b.ts', m: 'POST', p: '/harbor/patrons/createPatron' }, { f: 'c.ts', m: 'GET', p: '/slots/:id' }];
-  assert.equal(F.matchRoute(routes, '/harbor/patrons/createPatron', 'POST'), 1);
-  assert.equal(F.matchRoute(routes, '/harbor/patrons/getPatron', 'POST'), 0);
+  const routes = [{ f: 'a.ts', m: 'POST', p: '/harbor/*' }, { f: 'b.ts', m: 'POST', p: '/harbor/guests/createGuest' }, { f: 'c.ts', m: 'GET', p: '/slots/:id' }];
+  assert.equal(F.matchRoute(routes, '/harbor/guests/createGuest', 'POST'), 1);
+  assert.equal(F.matchRoute(routes, '/harbor/guests/getGuest', 'POST'), 0);
   assert.equal(F.matchRoute(routes, '/slots/:p', 'GET'), 2);
   assert.equal(F.matchRoute(routes, '/nowhere', 'GET'), null);
   assert.equal(F.findToken(['a', 'b', 'x token', 'c'], 1, 'token'), 3);
@@ -253,7 +253,7 @@ function stored(c, todo) {
     flows: [{
       id: 'sign-in', title: 'Sign in', entry: 'screen:web:/login', hash: entry.hash, origin: 'model',
       steps: [
-        step('screen:web:/login', 'The patron opens the sign-in drawer.'),
+        step('screen:web:/login', 'The guest opens the sign-in drawer.'),
         step('part:harbor-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
         step('req:POST /api/session', 'The site starts a session.'),
         step('req:POST /auth/login', 'The session route asks the API to sign them in.'),
@@ -336,7 +336,7 @@ function traced(first, c) {
   store.flows = [{
     id: 'sign-in', title: 'Sign in', entry: 'screen:web:/login', hash: entry.hash, origin: 'trace',
     steps: [
-      step('screen:web:/login', 'The patron opens the sign-in drawer.'),
+      step('screen:web:/login', 'The guest opens the sign-in drawer.'),
       step('part:harbor-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
       step('req:POST /api/session', 'The site starts a session.'),
       step('req:POST /auth/login', 'The session route asks the API to sign them in.'),

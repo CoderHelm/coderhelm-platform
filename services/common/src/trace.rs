@@ -299,7 +299,7 @@ fn criterion_stems(c: &Criterion, m: Option<&MapLine>) -> Vec<String> {
 }
 
 /// What the map line names as the code for its criterion
-/// (`| code: a/b.ts, slugToIds`).
+/// (`| code: a/b.ts, lineTotals`).
 fn named_code(m: Option<&MapLine>) -> Vec<String> {
     m.map(|m| {
         m.code
@@ -691,35 +691,35 @@ mod tests {
     fn files() -> Vec<(String, String, String)> {
         vec![
             file(
-                "apps/web/src/utils/filterMaps.ts",
-                "@@ -1,3 +1,9 @@ export function slugToId(\n+export function slugToIds(slug: string, rows: Row[]) {\n+  // every booth row sharing the slug\n+}\n",
+                "apps/shop/src/lib/cartTotals.ts",
+                "@@ -1,3 +1,9 @@ export function lineTotal(\n+export function lineTotals(lines: Line[], rates: Rate[]) {\n+  // one total per currency\n+}\n",
             ),
             file(
-                "apps/web/src/components/BoothsFilter.tsx",
-                "@@ -10 +10,2 @@\n+  const chips = dedupeBoothsBySlug(booths);\n+export const dedupeBoothsBySlug = (s) => s;\n",
+                "apps/shop/src/components/CartSummary.tsx",
+                "@@ -10 +10,2 @@\n+  const rows = dedupeTotalsByCurrency(lines);\n+export const dedupeTotalsByCurrency = (s) => s;\n",
             ),
             file(
-                "apps/web/src/lib/analytics.ts",
+                "apps/shop/src/lib/analytics.ts",
                 "@@ -1 +1 @@\n+export function trackPageView(page: string) {}\n",
             ),
             file(
-                "e2e/slots.spec.ts",
-                "@@ -0,0 +1,5 @@\n+test('shows one guest-booth filter chip', async ({ page }) => {\n+  await page.goto('/club/slots');\n+});\n",
+                "e2e/cart.spec.ts",
+                "@@ -0,0 +1,5 @@\n+test('shows one total line', async ({ page }) => {\n+  await page.goto('/shop/cart');\n+});\n",
             ),
         ]
     }
 
     fn map() -> Vec<MapLine> {
         e2e_proof::parse_map(
-            "## Criteria map\n- Only one guest-booth filter chip shows | page: /club/slots | e2e: e2e/slots.spec.ts › shows one guest-booth filter chip | asserts: one Guest-Booth chip | code: filterMaps.ts, dedupeBoothsBySlug\n- Page views are tracked on the slots page | page: /club/slots | e2e: none: an analytics call | asserts: a page view event\n",
+            "## Criteria map\n- Only one total line shows | page: /shop/cart | e2e: e2e/cart.spec.ts › shows one total line | asserts: one Total line | code: cartTotals.ts, dedupeTotalsByCurrency\n- Page views are tracked on the checkout page | page: /shop/cart | e2e: none: an analytics call | asserts: a page view event\n",
         )
     }
 
     fn proven(criterion: &str, head: &str) -> e2e_proof::Proof {
         e2e_proof::Proof {
             criterion: criterion.into(),
-            page: "/club/slots".into(),
-            test: "e2e/slots.spec.ts › shows one guest-booth filter chip".into(),
+            page: "/shop/cart".into(),
+            test: "e2e/cart.spec.ts › shows one total line".into(),
             record: Record {
                 head: head.into(),
                 base: Leg {
@@ -741,18 +741,12 @@ mod tests {
     #[test]
     fn each_criterion_links_its_code_tests_and_proof() {
         let criteria = vec![
-            crit(
-                "Only one guest-booth filter chip shows",
-                Some("/club/slots"),
-            ),
-            crit("Page views are tracked on the slots page", None),
+            crit("Only one total line shows", Some("/shop/cart")),
+            crit("Page views are tracked on the checkout page", None),
         ];
         let m = map();
         let f = files();
-        let proofs = vec![proven(
-            "Only one guest-booth filter chip shows",
-            "abc1234def",
-        )];
+        let proofs = vec![proven("Only one total line shows", "abc1234def")];
         let t = build(&Inputs {
             head: "abc1234def",
             criteria: &criteria,
@@ -762,33 +756,33 @@ mod tests {
             proofs: &proofs,
             test_runs: &[],
         });
-        let chip = &t.rows[0];
-        let paths: Vec<&str> = chip.code.iter().map(|l| l.path.as_str()).collect();
+        let total = &t.rows[0];
+        let paths: Vec<&str> = total.code.iter().map(|l| l.path.as_str()).collect();
         assert_eq!(
             paths,
             vec![
-                "apps/web/src/utils/filterMaps.ts",
-                "apps/web/src/components/BoothsFilter.tsx"
+                "apps/shop/src/lib/cartTotals.ts",
+                "apps/shop/src/components/CartSummary.tsx"
             ]
         );
-        assert_eq!(chip.code[0].symbols, vec!["slugToId", "slugToIds"]);
-        assert_eq!(
-            chip.tests,
-            vec!["e2e/slots.spec.ts › shows one guest-booth filter chip"]
-        );
-        assert_eq!(chip.proof.state, State::Proven);
+        assert_eq!(total.code[0].symbols, vec!["lineTotal", "lineTotals"]);
+        assert_eq!(total.tests, vec!["e2e/cart.spec.ts › shows one total line"]);
+        assert_eq!(total.proof.state, State::Proven);
         // The second criterion: its code by its words, no test, an open gap.
         let views = &t.rows[1];
-        assert_eq!(views.code[0].path, "apps/web/src/lib/analytics.ts");
+        assert_eq!(views.code[0].path, "apps/shop/src/lib/analytics.ts");
         assert!(views.tests.is_empty());
         assert_eq!(views.proof.state, State::Missing);
         let g = gaps(&t);
         assert_eq!(g.len(), 1, "{g:?}");
-        assert_eq!(g[0].criterion, "Page views are tracked on the slots page");
+        assert_eq!(
+            g[0].criterion,
+            "Page views are tracked on the checkout page"
+        );
         assert!(g[0].what.contains("no test"));
         let tbl = table(&t);
         assert!(tbl.contains("| Criterion | Code | Tests | Proof |"));
-        assert!(tbl.contains("`filterMaps.ts` (`slugToId`)"));
+        assert!(tbl.contains("`cartTotals.ts` (`lineTotal`)"));
         assert!(tbl.contains("proven both ways"));
         assert!(tbl.contains("| none | no test |"));
         assert_eq!(Trace::from_json(&t.to_json()), Some(t));
@@ -796,12 +790,12 @@ mod tests {
 
     #[test]
     fn a_proof_of_another_head_does_not_count_and_tests_runs_do() {
-        let criteria = vec![crit("Only one guest-booth filter chip shows", None)];
+        let criteria = vec![crit("Only one total line shows", None)];
         let m = map();
         let f = files();
-        let old = vec![proven("Only one guest-booth filter chip shows", "0000000")];
+        let old = vec![proven("Only one total line shows", "0000000")];
         let runs = vec![TestRun {
-            path: "e2e/slots.spec.ts".into(),
+            path: "e2e/cart.spec.ts".into(),
             state: State::NotTheTicket,
             detail: String::new(),
         }];
@@ -822,7 +816,7 @@ mod tests {
         assert!(!g[0].by_two_way);
         // A criterion nothing in the diff serves, with several criteria.
         let criteria = vec![
-            crit("Only one guest-booth filter chip shows", None),
+            crit("Only one total line shows", None),
             crit("Refunds are emailed within a day", None),
         ];
         let t = build(&Inputs {

@@ -130,8 +130,8 @@ pub fn structural(
         // Proof is asked for only where the plan's claims rest on that
         // environment's data: a plan whose cause and data say nothing about
         // `production` owes no production-only proof just because a source
-        // is connected (a schedule data fix was once sent back for proof
-        // in production and staging it never made a claim about).
+        // is connected (a data fix should not be sent back for proof in
+        // production and staging it never made a claim about).
         if !rests_on_env(d, env) {
             continue;
         }
@@ -482,8 +482,8 @@ mod tests {
         assert!(structural(&files(proven), &TicketHistory::default(), true).is_empty());
     }
 
-    /// A schedule data fix with a connected source: its claims are about
-    /// one class's stored time, in no particular environment. Listing
+    /// A data fix with a connected source: its claims are about one gift
+    /// card's stored expiry, in no particular environment. Listing
     /// production and staging as unchecked owes no environment-only proof.
     #[test]
     fn an_environment_the_claims_dont_rest_on_needs_no_proof() {
@@ -493,9 +493,10 @@ mod tests {
             proven: false,
         };
         let d = FixDecision {
-            cause: "The Saturday class is stored with a 9am start; the ticket says 8am.".into(),
+            cause: "The spring gift card is stored as expiring in May; the ticket says June."
+                .into(),
             evidence: FixEvidence {
-                data_shows: "class_schedule row 42 has start_time 09:00".into(),
+                data_shows: "gift_cards row 7 has expires_on 2030-05-31".into(),
                 environments: vec![unproven("production"), unproven("staging")],
                 ..Default::default()
             },
@@ -509,7 +510,7 @@ mod tests {
         // The same plan claiming what production holds owes production's
         // proof (and only production's).
         let d = FixDecision {
-            cause: "The Saturday class is stored with a 9am start in production.".into(),
+            cause: "The spring gift card is stored as expiring in May in production.".into(),
             evidence: FixEvidence {
                 environments: vec![unproven("production"), unproven("staging")],
                 ..Default::default()
@@ -527,8 +528,8 @@ mod tests {
         assert!(rests_on_env(&named("the live site shows it"), "prod"));
         assert!(rests_on_env(&named("on stage it differs"), "staging"));
         assert!(rests_on_env(&named("cluster east-2 has it"), "east-2"));
-        assert!(!rests_on_env(&named("product page shows 9am"), "prod"));
-        assert!(!rests_on_env(&named("the class time is wrong"), "staging"));
+        assert!(!rests_on_env(&named("product page shows May"), "prod"));
+        assert!(!rests_on_env(&named("the expiry date is wrong"), "staging"));
     }
 
     #[test]

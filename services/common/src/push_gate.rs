@@ -817,7 +817,7 @@ mod tests {
         let manifests = vec![
             (String::new(), root.to_string()),
             ("apps/web".to_string(), web.to_string()),
-            ("lambdas/resizer".to_string(), lambda.to_string()),
+            ("lambdas/covers".to_string(), lambda.to_string()),
         ];
         let touched = vec![
             "apps/web/src/utils/filters.ts".to_string(),
@@ -849,13 +849,13 @@ mod tests {
         // The lambda's suite never runs for a web change; an npm repository
         // passes the files after `--`.
         let steps = package_steps(
-            &["lambdas/resizer/src/a.test.js".to_string()],
+            &["lambdas/covers/src/a.test.js".to_string()],
             &manifests,
             &[],
         );
         assert_eq!(
             steps[0].cmd,
-            "cd lambdas/resizer && CI=true npm run test -- src/a.test.js"
+            "cd lambdas/covers && CI=true npm run test -- src/a.test.js"
         );
         assert_eq!(steps[0].kind, "tests");
         // Only test files touched: just those run.

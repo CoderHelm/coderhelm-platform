@@ -307,15 +307,15 @@ class Lifecycle(unittest.TestCase):
         # Resolved after one burst, back 4 days later, acknowledged, then
         # quiet: it resolves 8 days after its last line, not 3.
         item = {"rec_id": "e1", "sk": "REC#e1", "status": "pending", "source_log_group": WEB,
-                "acknowledged_at": "2030-03-05T06:44:39.346874173+00:00",
-                "daily_lines": [{"day": "2030-03-02", "lines": 6296}],
-                "last_resolved_at": "2030-02-26T03:48:40.472966+00:00",
-                "reopened_at": "2030-03-02T03:48:51.255562+00:00",
-                "last_seen_at": "2030-03-02T03:38:10.248+00:00"}
+                "acknowledged_at": "2030-03-05T06:00:00+00:00",
+                "daily_lines": [{"day": "2030-03-02", "lines": 6000}],
+                "last_resolved_at": "2030-02-26T03:00:00+00:00",
+                "reopened_at": "2030-03-02T03:00:00+00:00",
+                "last_seen_at": "2030-03-02T03:30:00+00:00"}
         self.assertEqual(L.quiet_days_for(item), 8)
         at = lambda t: datetime.fromisoformat(t)
         self.assertEqual(L.stale([item], set(), at("2030-03-10T03:00:00+00:00")), [])
-        self.assertEqual(L.stale([item], set(), at("2030-03-10T03:39:00+00:00")), [item])
+        self.assertEqual(L.stale([item], set(), at("2030-03-10T03:31:00+00:00")), [item])
 
     def test_a_failed_query_holds_only_the_groups_it_covered(self):
         old = iso_ago(days=20)
@@ -357,11 +357,11 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(len(long), L.HISTORY_DAYS)
 
 
-DNS = "getaddrinfo ENOTFOUND search.ledger.internal"
+DNS = "getaddrinfo ENOTFOUND search.example.internal"
 
 
 def dns_line(i):
-    return f"2026-11-02T05:{i % 60:02d}:11.123Z\treq-{i}\tERROR\tSearch failed: Error: {DNS}"
+    return f"2030-01-02T05:{i % 60:02d}:00.000Z\treq-{i}\tERROR\tSearch failed: Error: {DNS}"
 
 
 class Activity(unittest.TestCase):
@@ -372,7 +372,7 @@ class Activity(unittest.TestCase):
         return {"rec_id": "d1", "sk": "REC#d1", "status": "pending", "severity": "critical",
                 "source_log_group": API, "source_account_id": ACCOUNT, "error_pattern": DNS,
                 "last_seen_at": last, "first_seen_at": last,
-                "daily_lines": [{"day": "2026-11-02", "lines": 735}], **kw}
+                "daily_lines": [{"day": "2030-01-02", "lines": 700}], **kw}
 
     def traffic(self, hours=24, per_hour=4200):
         """The service's ordinary lines, every hour of the window."""
@@ -508,7 +508,7 @@ class Activity(unittest.TestCase):
         the service logged as usual."""
         item = self.finding(last_ago_hours, **kw)
         at = lambda hours: datetime.fromtimestamp(NOW - int(hours * 3600), tz=timezone.utc).isoformat()
-        checks = [{"at": at(last_ago_hours + 1), "lines": 735, "scanned": 100800, "minutes": 1440}]
+        checks = [{"at": at(last_ago_hours + 1), "lines": 700, "scanned": 100800, "minutes": 1440}]
         hours = last_ago_hours - 5
         while hours > 0:
             checks.append({"at": at(hours), "lines": 0, "scanned": 25200, "minutes": 360})

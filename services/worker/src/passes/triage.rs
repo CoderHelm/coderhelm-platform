@@ -504,11 +504,11 @@ pub(crate) fn extract_ticket_search_terms(title: &str, body: &str) -> Vec<String
         r"[A-Za-z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|css|scss|less|json|rs|py|go|rb|java|kt|ya?ml|toml|graphql|prisma|sql)\b",
         // kebab-case (tracking-tighter, letter-spacing)
         r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b",
-        // camelCase (letterSpacing, mapClassRow)
+        // camelCase (letterSpacing, mapCartRow)
         r"\b[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)+\b",
-        // PascalCase (ClassRow, GroupCard)
+        // PascalCase (CartRow, PriceCard)
         r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b",
-        // snake_case (school_break_camp)
+        // snake_case (gift_card_balance)
         r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b",
     ];
     // Hyphenated English that is not a code identifier — harmless to search but
@@ -759,7 +759,7 @@ pub async fn select_repo(
         )
     };
 
-    // The team's own instructions often say where work goes ("booking
+    // The team's own instructions often say where work goes ("order
     // changes go in the API"); the picker reads them like a person would.
     let global_instructions = super::load_content(state, &msg.team_id, "INSTRUCTIONS#GLOBAL").await;
     let mut repo_instructions: Vec<(String, String)> = Vec::new();
@@ -959,14 +959,14 @@ mod tests {
             ""
         );
         let s = team_instructions_section(
-            "Booking changes go in acme/api.",
+            "Order changes go in acme/api.",
             &[
-                ("acme/api".into(), "Owns bookings.".into()),
+                ("acme/api".into(), "Owns orders.".into()),
                 ("acme/web".into(), " ".into()),
             ],
         );
-        assert!(s.contains("Booking changes go in acme/api."), "{s}");
-        assert!(s.contains("For acme/api:\nOwns bookings."), "{s}");
+        assert!(s.contains("Order changes go in acme/api."), "{s}");
+        assert!(s.contains("For acme/api:\nOwns orders."), "{s}");
         assert!(!s.contains("acme/web"), "{s}");
     }
 
@@ -1049,10 +1049,10 @@ mod intent_tests {
     fn a_setting_asked_for_as_a_complaint_is_new_work() {
         // The live case: a complaint, then what to add, with a Story type
         // or with none at all.
-        let title = "Editors can't choose a block's title size: add a Title Size setting \
-                     (Section / Page) to the library page blocks";
-        let body = "Part 4 of 4.\n\nAcceptance criteria:\n- Editors can choose Section or Page \
-                    for each block's title\n- The site renders the chosen size";
+        let title = "Editors can't choose a block's title size: add a Heading Size setting \
+                     (Small / Large) to the author page blocks";
+        let body = "Part 4 of 4.\n\nAcceptance criteria:\n- Editors can choose Small or Large \
+                    for each block's heading\n- The site renders the chosen size";
         assert!(asks_for_new_work(title, body));
         for t in [None, Some("Story"), Some("Task")] {
             assert_eq!(
@@ -1068,7 +1068,7 @@ mod intent_tests {
         for (title, body) in [
             ("Allow admins to set a default timezone", ""),
             ("Support a dark mode option in settings", ""),
-            ("Create a new page for library events", ""),
+            ("Create a new page for author events", ""),
             ("Add an export button to the reports view", ""),
             ("Users have no way to filter orders by date: add a date filter", ""),
             (
@@ -1090,7 +1090,7 @@ mod intent_tests {
             ("Add a null check so checkout stops crashing", "", None),
             ("Login button doesn't work on Safari", "", None),
             ("Price field shows the wrong currency", "", None),
-            ("Library hours are missing on the library page", "", None),
+            ("Shipping rates are missing on the cart page", "", None),
             (
                 "The new settings page throws an error on save",
                 "## Acceptance criteria\n- Saving works without an error",
