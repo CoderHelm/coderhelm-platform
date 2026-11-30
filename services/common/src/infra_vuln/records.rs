@@ -113,12 +113,71 @@ pub struct ApplyState {
     /// The IAM action the team's role lacks, when AWS refused for that.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub missing_permission: String,
+    /// When AWS last refused the request (empty once it accepted).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub refused_at: String,
 }
 
 impl ApplyState {
     pub fn sent(&self) -> bool {
         !self.applied_at.is_empty()
     }
+}
+
+/// Where an approved action stands, from what happened and never from the
+/// approval alone ([`Record::apply_stage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyStage {
+    /// Approved and not sent yet: its turn has not come (the
+    /// non-production copy first, the account not connected), said in the
+    /// note.
+    Waiting,
+    /// Approved, and AWS refused the role the permission to apply it. The
+    /// approval stays; CoderHelm sends it again by itself once the role
+    /// may ([`retry_blocked`]).
+    BlockedOnAccess,
+    /// Approved, and AWS refused it for another reason (in the note).
+    Refused,
+    /// AWS accepted the request; the next read of the account confirms it.
+    Sent,
+    /// AWS accepted it and a later read of the account no longer lists the
+    /// action as pending: applied, confirmed.
+    Applied,
+}
+
+/// How long a refusal for a missing permission stands before CoderHelm
+/// asks AWS again on its own, when no permission check says the role may
+/// now: a permission check can lag the stack that granted it.
+pub const BLOCKED_RETRY_HOURS: i64 = 24;
+
+/// Whether an approved action AWS refused for a missing permission is sent
+/// again now: once the role's latest permission check, made after the
+/// refusal, says it may (`may` and `checked_at`), or once a refusal is
+/// [`BLOCKED_RETRY_HOURS`] old. Anything not blocked on access is not this
+/// function's to answer (`true`). Pure.
+pub fn retry_blocked(
+    a: &ApplyState,
+    may: Option<bool>,
+    checked_at: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    if a.missing_permission.is_empty() {
+        return true;
+    }
+    let at = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    };
+    let Some(refused) = at(&a.refused_at) else {
+        // Refused before the time was kept: ask again now.
+        return true;
+    };
+    if may == Some(true) && at(checked_at).is_some_and(|c| c >= refused) {
+        return true;
+    }
+    now - refused >= Duration::hours(BLOCKED_RETRY_HOURS)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +291,26 @@ impl Record {
     }
 
     /// What the page shows.
+    /// Where the approved action stands, or `None` before anyone approved
+    /// it. Applied only once AWS accepted it and a read of the account
+    /// closed the finding; a refusal is never shown as sent. Pure.
+    pub fn apply_stage(&self) -> Option<ApplyStage> {
+        let a = self.apply.as_ref()?;
+        Some(if a.sent() {
+            if self.status == Status::Fixed {
+                ApplyStage::Applied
+            } else {
+                ApplyStage::Sent
+            }
+        } else if !a.missing_permission.is_empty() {
+            ApplyStage::BlockedOnAccess
+        } else if !a.refused_at.is_empty() {
+            ApplyStage::Refused
+        } else {
+            ApplyStage::Waiting
+        })
+    }
+
     pub fn view(&self) -> Value {
         let mut v = serde_json::to_value(&self.finding).unwrap_or(Value::Null);
         if let Some(o) = v.as_object_mut() {
@@ -243,6 +322,9 @@ impl Record {
             o.insert("fixed_at".into(), json!(self.fixed_at));
             o.insert("removed_at".into(), json!(self.removed_at));
             o.insert("apply".into(), json!(self.apply));
+            if let Some(stage) = self.apply_stage() {
+                o["apply"]["stage"] = json!(stage);
+            }
             // A closed finding offers nothing to do: no pull request to
             // open, no runbook to follow, nothing to approve.
             o.insert("actionable".into(), json!(self.status.is_open()));
