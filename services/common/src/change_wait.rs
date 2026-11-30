@@ -252,6 +252,36 @@ pub fn settle(pr: Option<(&str, bool)>, dep_run_status: Option<&str>) -> Settled
     }
 }
 
+/// What a run that stopped because its dependency closed does when the
+/// dependency's pull request moves again: reopened, it waits for the merge
+/// again; merged, it goes on as any merge does. `None` while it stays
+/// closed (or can't be read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterClose {
+    Reopened,
+    Merged,
+}
+
+/// [`AfterClose`] for the dependency's pull request as GitHub gives it.
+pub fn after_close(pr: Option<(&str, bool)>) -> Option<AfterClose> {
+    match pr {
+        Some((_, true)) => Some(AfterClose::Merged),
+        Some(("open", false)) => Some(AfterClose::Reopened),
+        _ => None,
+    }
+}
+
+/// What the stopped run asks of a person: reopen the change (the run then
+/// waits for it again by itself) or change the ticket (a new run starts by
+/// itself).
+pub fn closed_action(dep: &Dependency) -> String {
+    format!(
+        "Reopen {} on GitHub, or change this ticket; the run goes back to waiting for its merge \
+         by itself once it is reopened, and a change to the ticket starts a new run by itself",
+        dep.label()
+    )
+}
+
 /// The reason a run stops when its dependency closed without merging.
 pub fn closed_reason(dep: &Dependency) -> String {
     format!(
@@ -263,6 +293,28 @@ pub fn closed_reason(dep: &Dependency) -> String {
 /// The line the run page shows while the dependency's run is stuck.
 pub fn stuck_line(dep: &Dependency, why: &str) -> String {
     format!("Still waiting for {}: {why}.", dep.label())
+}
+
+#[cfg(test)]
+mod after_close_tests {
+    use super::*;
+
+    #[test]
+    fn a_reopened_or_merged_change_takes_the_run_back() {
+        assert_eq!(
+            after_close(Some(("open", false))),
+            Some(AfterClose::Reopened)
+        );
+        assert_eq!(
+            after_close(Some(("closed", true))),
+            Some(AfterClose::Merged)
+        );
+        assert_eq!(after_close(Some(("closed", false))), None);
+        assert_eq!(after_close(None), None);
+        let a = closed_action(&Dependency::default());
+        assert!(!a.contains("press Retry"), "{a}");
+        assert_eq!(crate::rendered::person_text(&a), None, "{a}");
+    }
 }
 
 #[cfg(test)]

@@ -865,7 +865,7 @@ pub fn person_action(why: HumanOnly) -> String {
         HumanOnly::UsageLimit => "Raise or clear the team's usage limit in Settings; the run \
              continues by itself once the new limit is saved and allows it"
             .to_string(),
-        HumanOnly::Approval => "Answer the approval the team's agent policy asks for".to_string(),
+        HumanOnly::Approval => crate::run_wake::APPROVAL_ACTION.to_string(),
         HumanOnly::PersonAction => "Decide whether the run goes on: press Retry on the run in \
              CoderHelm to start it again, or leave it stopped"
             .to_string(),

@@ -1479,6 +1479,7 @@ pub(crate) mod run_files;
 pub mod run_guard;
 pub(crate) mod run_lists;
 pub mod run_map;
+pub mod run_wake;
 pub(crate) mod scope_ledger;
 mod security;
 pub mod security_fixes;
@@ -10407,6 +10408,18 @@ async fn mark_run_needs_input(
     // question or blocker when it names one, else what this stop asks for
     // (a question about the ticket, a decision, access, a pull request
     // someone else holds).
+    // An alert run has no ticket thread: its wait says what to do first,
+    // then Retry on the run page (`run_wake::for_alert`).
+    let alerted;
+    let wait = if matches!(msg.source, TicketSource::Alert) {
+        alerted = WaitingOn {
+            action: common::run_wake::for_alert(&wait.action),
+            ..wait.clone()
+        };
+        &alerted
+    } else {
+        wait
+    };
     let hand_back = supervisor::HandBack::of_judged(judged).unwrap_or_else(|| {
         supervisor::HandBack::new(asked_for, &wait.line())
             .unwrap_or(supervisor::HandBack::of(asked_for))
@@ -11157,6 +11170,7 @@ async fn end_with(
         only_from: None,
         extra,
         add: usage_adds(&delta),
+        alert: matches!(msg.source, TicketSource::Alert),
     };
     // The ending is decided once (`common::run_fail::update`): only an
     // error the self-heal sweep resumes is parked as `failed` with its
