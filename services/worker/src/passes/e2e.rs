@@ -25,20 +25,21 @@
 //! - **For coverage:** areas and untested routes, and recommendations for the
 //!   tests a team is missing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 
-use common::e2e::coverage::{parse_test_map, uncovered_routes, TestMap, TEST_MAP_PATHS};
+use common::e2e::coverage::{parse_test_map, TestMap, TEST_MAP_PATHS};
 use common::e2e::detect::{apply_run, is_bad_run};
 use common::e2e::messages::{TestAction, TestIngest};
 use common::e2e::model::{
-    Cause, Evidence, Execution, HistoryEntry, IngestOutcome, Outcome, ParsedTest, Recommendation,
-    Run, Settings, State, StateEvent, TestRecord, CAUSES,
+    Cause, Execution, HistoryEntry, IngestOutcome, Outcome, ParsedTest, Run, Settings, State,
+    StateEvent, TestRecord, CAUSES,
 };
 use common::e2e::owners::{owners_of, CODEOWNERS_PATHS};
 use common::e2e::parse::{parse_any, Links};
 use common::e2e::quarantine;
 use common::e2e::store::{raw_report_key, run_detail_key, Failure, Store};
+use common::e2e::suggest;
 use common::e2e::triage::{
     is_test_file, line, related_changes, verdict, weakens_tests, Line, Verdict,
 };
@@ -662,7 +663,9 @@ pub async fn ingest(state: &WorkerState, msg: TestIngest) -> Result<(), Err> {
             )
             .await;
         }
-        recommend_from_pr(state, &gh, &msg, pr, &changed, map.as_ref()).await;
+        if record_change(&st, &gh, &msg, pr, &changed, pull.as_ref()).await {
+            rebuild_coverage(state, &gh, &msg, map.as_ref(), false).await;
+        }
         follow_generated(state, &gh, &msg, &run, &tests).await;
     }
     if msg.head_branch == msg.default_branch {
@@ -2214,6 +2217,14 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
             st.put_recommendation(&a.team_id, &rec).await?;
         }
         "remove" => super::quarantine_work::start_removal(state, &st, &msg, &a).await?,
+        // Tests worth adding built again under the current rules (asked by
+        // the read API when the stored ones are older).
+        "coverage" => {
+            let map = read_first(&gh, owner, name, TEST_MAP_PATHS, &default_branch)
+                .await
+                .and_then(|t| parse_test_map(&t));
+            rebuild_coverage(state, &gh, &msg, map.as_ref(), true).await;
+        }
         other => warn!(action = other, "Unknown E2E action"),
     }
     Ok(())
@@ -2535,25 +2546,6 @@ async fn base_check_branch(
     Ok(base_branch)
 }
 
-// ── coverage and recommendations ─────────────────────────────────────────
-
-fn rec_id(repo: &str, key: &str) -> String {
-    common::content_hash(&format!("{repo}|{key}"))[..16].to_string()
-}
-
-async fn recommend(st: &Store<'_>, team: &str, rec: Recommendation) {
-    // Never brought back once it exists, so dismissed stays dismissed.
-    if st
-        .recommendation(team, &rec.id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        let _ = st.put_recommendation(team, &rec).await;
-    }
-}
-
 /// Whether the run's branch is in CoderHelm's default shape: its pull
 /// request is CoderHelm's without reading it.
 fn own_branch(msg: &TestIngest) -> bool {
@@ -2568,115 +2560,73 @@ fn is_own_pr(msg: &TestIngest, pull: Option<&serde_json::Value>) -> bool {
         || pull.is_some_and(|p| super::is_own_login(p["user"]["login"].as_str().unwrap_or("")))
 }
 
-async fn recommend_from_pr(
-    state: &WorkerState,
+// ── coverage and tests worth adding ──────────────────────────────────────
+
+/// Keeps a pull request's changed app files for coverage
+/// ([`suggest::Change`]). Files that never run in the app are left out, so a
+/// pull request that only touches configs, docs or styles is not kept at
+/// all. Whether it is new: the same files again keep what is there.
+async fn record_change(
+    st: &Store<'_>,
     gh: &GitHubClient,
     msg: &TestIngest,
     pr: u64,
     changed: &[String],
-    map: Option<&TestMap>,
-) {
-    let st = store(state);
+    pull: Option<&Value>,
+) -> bool {
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    let pr_url = format!("https://github.com/{repo}/pull/{pr}");
-    let now = chrono::Utc::now().to_rfc3339();
-    if let Some(m) = map {
-        let uncovered = m.uncovered(changed);
-        let app: Vec<&str> = uncovered.into_iter().filter(|f| !is_test_file(f)).collect();
-        if !app.is_empty() {
-            let mut dirs: Vec<String> = app
-                .iter()
-                .map(|f| {
-                    f.rsplit_once('/')
-                        .map(|(d, _)| d.to_string())
-                        .unwrap_or_default()
-                })
-                .collect();
-            dirs.sort();
-            dirs.dedup();
-            recommend(
-                &st,
-                &msg.team_id,
-                Recommendation {
-                    id: rec_id(&repo, &format!("pr:{pr}")),
-                    repo: repo.clone(),
-                    area: None,
-                    title: format!(
-                        "Cover {} with an E2E test",
-                        dirs.first().cloned().unwrap_or_default()
-                    ),
-                    why: format!("PR #{pr} changes code that no E2E test covers."),
-                    evidence: app
-                        .iter()
-                        .take(5)
-                        .map(|f| Evidence {
-                            kind: "changed_code".into(),
-                            text: f.to_string(),
-                            url: Some(pr_url.clone()),
-                        })
-                        .collect(),
-                    status: "open".into(),
-                    pr_url: None,
-                    created_at: now.clone(),
-                    phase: None,
-                    phase_at: None,
-                    new_tests: vec![],
-                },
-            )
-            .await;
-        }
-    }
-    // A bug fix CoderHelm made, with no test that would catch it coming back.
-    // CoderHelm's PR is known by its author: a team's branch pattern can be
-    // anything. Its own E2E branches keep the default shape.
+    // CoderHelm's own test branches add tests, not app changes.
     let e2e_branch = format!("{}e2e-", common::git_conventions::DEFAULT_BRANCH_PREFIX);
-    if !msg.head_branch.starts_with(&e2e_branch) && !changed.iter().any(|f| is_test_file(f)) {
-        if let Some(p) = gh
-            .get_pull_request(&msg.repo_owner, &msg.repo_name, pr)
-            .await
-            .ok()
-            .filter(|p| super::is_own_login(p["user"]["login"].as_str().unwrap_or("")))
-        {
-            let title = p["title"].as_str().unwrap_or("");
-            let lower = title.to_lowercase();
-            let is_fix =
-                lower.contains(": fix") || lower.starts_with("fix") || lower.contains("bug");
-            if is_fix {
-                recommend(
-                    &st,
-                    &msg.team_id,
-                    Recommendation {
-                        id: rec_id(&repo, &format!("bug:{pr}")),
-                        repo: repo.clone(),
-                        area: None,
-                        title: format!("Add a test for the fix in #{pr}"),
-                        why:
-                            "A bug was fixed without a test, so nothing would catch it coming back."
-                                .into(),
-                        evidence: vec![Evidence {
-                            kind: "bug_ticket".into(),
-                            text: common::truncate_str(title, 200).to_string(),
-                            url: Some(pr_url.clone()),
-                        }],
-                        status: "open".into(),
-                        pr_url: None,
-                        created_at: now.clone(),
-                        phase: None,
-                        phase_at: None,
-                        new_tests: vec![],
-                    },
-                )
-                .await;
-            }
-        }
+    if msg.head_branch.starts_with(&e2e_branch) {
+        return false;
     }
+    let mut files: Vec<String> = changed
+        .iter()
+        .filter(|f| suggest::is_runtime(f))
+        .cloned()
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return false;
+    }
+    let before = st.change(&msg.team_id, &repo, pr).await.ok().flatten();
+    if before
+        .as_ref()
+        .is_some_and(|b| b.files == files && !b.title.is_empty())
+    {
+        return false;
+    }
+    let title = match pull {
+        Some(p) => p["title"].as_str().map(str::to_string),
+        None => match before.as_ref().filter(|b| !b.title.is_empty()) {
+            Some(b) => Some(b.title.clone()),
+            None => gh
+                .get_pull_request(&msg.repo_owner, &msg.repo_name, pr)
+                .await
+                .ok()
+                .and_then(|p| p["title"].as_str().map(str::to_string)),
+        },
+    }
+    .unwrap_or_default();
+    let c = suggest::Change {
+        pr,
+        fix: suggest::is_fix_title(&title),
+        title,
+        url: format!("https://github.com/{repo}/pull/{pr}"),
+        at: before
+            .map(|b| b.at)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        files,
+        tested: changed.iter().any(|f| is_test_file(f)),
+    };
+    st.put_change(&msg.team_id, &repo, &c).await.is_ok()
 }
 
 /// Requests per route over the last week, from the team's logs source when
 /// one is connected and allowed for this repo. Recorded like any lookup.
-async fn route_traffic(state: &WorkerState, team: &str, repo: &str) -> HashMap<String, u64> {
+async fn route_traffic(state: &WorkerState, team: &str, repo: &str) -> BTreeMap<String, u64> {
     use common::live::store::{self as live_store, Activity, Kind};
-    let mut out = HashMap::new();
+    let mut out = BTreeMap::new();
     let Ok(sources) =
         live_store::list_sources(&state.dynamo, &state.config.settings_table_name, team).await
     else {
@@ -2748,48 +2698,167 @@ async fn route_traffic(state: &WorkerState, team: &str, repo: &str) -> HashMap<S
     out
 }
 
-/// Requests that a route with `[param]` segments serves.
-fn hits_for(route: &str, traffic: &HashMap<String, u64>) -> u64 {
-    let segs: Vec<&str> = route.trim_matches('/').split('/').collect();
-    traffic
-        .iter()
-        .filter(|(p, _)| {
-            let ps: Vec<&str> = p.trim_matches('/').split('/').collect();
-            ps.len() == segs.len()
-                && ps
-                    .iter()
-                    .zip(&segs)
-                    .all(|(a, b)| b.starts_with('[') || a == b)
+/// A repo's pages and journeys: route files from its tree, the app map's
+/// screens and journeys, and each page's traffic. Read once a day (or when
+/// the rules change), kept in the bucket between.
+async fn coverage_pages(
+    state: &WorkerState,
+    gh: &GitHubClient,
+    msg: &TestIngest,
+    fresh: bool,
+) -> Vec<suggest::Page> {
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let key = common::e2e::store::coverage_pages_key(&msg.team_id, &repo);
+    if !fresh {
+        let kept = state
+            .s3
+            .get_object()
+            .bucket(&state.config.bucket_name)
+            .key(&key)
+            .send()
+            .await
+            .ok();
+        if let Some(obj) = kept {
+            if let Ok(bytes) = obj.body.collect().await {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes.into_bytes()) {
+                    if v["rules"].as_u64() == Some(suggest::RULES as u64) {
+                        if let Ok(p) = serde_json::from_value(v["pages"].clone()) {
+                            return p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tree: Vec<String> = gh
+        .get_tree(&msg.repo_owner, &msg.repo_name, &msg.default_branch)
+        .await
+        .map(|t| {
+            t.into_iter()
+                .filter(|e| e.entry_type == "blob")
+                .map(|e| e.path)
+                .collect()
         })
-        .map(|(_, h)| *h)
-        .sum()
+        .unwrap_or_default();
+    let graph = common::app_map::load_graph(&state.s3, &state.config.bucket_name, &msg.team_id)
+        .await
+        .map(|g| suggest::pages_from_graph(&g, &repo))
+        .unwrap_or_default();
+    let mut pages = suggest::merge_pages(suggest::pages_from_tree(&tree), graph);
+    let traffic = route_traffic(state, &msg.team_id, &repo).await;
+    for p in &mut pages {
+        if let Some(r) = p.route.as_deref() {
+            p.requests_7d = suggest::hits_for(r, &traffic);
+        }
+    }
+    let body = json!({
+        "rules": suggest::RULES,
+        "at": chrono::Utc::now().to_rfc3339(),
+        "pages": pages,
+    });
+    let _ = state
+        .s3
+        .put_object()
+        .bucket(&state.config.bucket_name)
+        .key(&key)
+        .content_type("application/json")
+        .body(serde_json::to_vec(&body).unwrap_or_default().into())
+        .send()
+        .await;
+    pages
 }
 
-async fn refresh_coverage(
+/// Production errors (open log findings) and alerts of the last week that
+/// name this repo: text to find a page in.
+async fn production_incidents(
+    state: &WorkerState,
+    team: &str,
+    repo: &str,
+) -> Vec<suggest::Incident> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let mut out = Vec::new();
+    if !state.config.aws_insights_table_name.is_empty() {
+        if let Ok(found) = common::log_findings::list_findings(
+            &state.dynamo,
+            &state.config.aws_insights_table_name,
+            team,
+            200,
+        )
+        .await
+        {
+            for f in found {
+                if !f.fix_repo.eq_ignore_ascii_case(repo)
+                    || matches!(f.status.as_str(), "dismissed" | "resolved")
+                {
+                    continue;
+                }
+                out.push(suggest::Incident {
+                    kind: "error".into(),
+                    id: f.rec_id.clone(),
+                    text: format!(
+                        "{} {} {} {}",
+                        f.title, f.summary, f.suspected_location, f.error_pattern
+                    ),
+                    title: f.title.clone(),
+                    url: Some(format!("/logs?finding={}", urlencoding::encode(&f.rec_id))),
+                });
+            }
+        }
+    }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+    let alerts = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.to_string()))
+        .expression_attribute_values(":s", AttributeValue::S("ALERT_EVENT#".into()))
+        .scan_index_forward(false)
+        .limit(200)
+        .send()
+        .await;
+    if let Ok(page) = alerts {
+        for it in page.items() {
+            let s = |k: &str| {
+                it.get(k)
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if !s("repo").eq_ignore_ascii_case(repo) || s("received_at") < cutoff {
+                continue;
+            }
+            out.push(suggest::Incident {
+                kind: "alert".into(),
+                id: s("id"),
+                text: format!("{} {}", s("title"), s("body")),
+                title: s("title"),
+                url: Some(format!(
+                    "/alerts/detail?id={}",
+                    urlencoding::encode(&s("id"))
+                )),
+            });
+        }
+    }
+    out
+}
+
+/// Builds the repo's tests worth adding again and stores them with the
+/// coverage summary they agree with. `fresh` reads the pages again (once a
+/// day, and whenever the rules change); otherwise the kept pages are used.
+pub(crate) async fn rebuild_coverage(
     state: &WorkerState,
     gh: &GitHubClient,
     msg: &TestIngest,
     map: Option<&TestMap>,
+    fresh: bool,
 ) {
     let st = store(state);
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    // Once a day is plenty.
-    if let Ok(Some(c)) = st.coverage(&msg.team_id, &repo).await {
-        let fresh = c["updated_at"]
-            .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| {
-                chrono::Utc::now().signed_duration_since(t) < chrono::Duration::hours(20)
-            });
-        if fresh {
-            return;
-        }
-    }
-    let tests = st
-        .summaries(&msg.team_id, Some(&repo))
-        .await
-        .unwrap_or_default();
+    let team = &msg.team_id;
+    let tests = st.summaries(team, Some(&repo)).await.unwrap_or_default();
     let mut areas = Vec::new();
+    let mut covered_areas = std::collections::BTreeSet::new();
     if let Some(m) = map {
         for a in &m.areas {
             let covering: Vec<&Value> = tests
@@ -2805,6 +2874,9 @@ async fn refresh_coverage(
                 .iter()
                 .map(|t| t["runs_30d"].as_u64().unwrap_or(0))
                 .sum();
+            if runs > 0 {
+                covered_areas.insert(a.name.clone());
+            }
             areas.push(json!({
                 "area": a.name,
                 "repo": repo,
@@ -2816,114 +2888,109 @@ async fn refresh_coverage(
             }));
         }
     }
-    let tree: Vec<String> = gh
-        .get_tree(&msg.repo_owner, &msg.repo_name, &msg.default_branch)
+    let pages = coverage_pages(state, gh, msg, fresh).await;
+    let existing = st
+        .recommendations(team, Some(&repo))
         .await
-        .map(|t| {
-            t.into_iter()
-                .filter(|e| e.entry_type == "blob")
-                .map(|e| e.path)
-                .collect()
-        })
         .unwrap_or_default();
-    let routes = uncovered_routes(map.unwrap_or(&TestMap::default()), &tree);
-    let traffic = route_traffic(state, &msg.team_id, &repo).await;
-    let mut ranked: Vec<(String, String, u64)> = routes
+    // The pull requests older suggestions were built from, kept as changes
+    // so the rebuild keeps their history.
+    for mut c in suggest::legacy_changes(&existing).into_iter().take(60) {
+        if st.change(team, &repo, c.pr).await.ok().flatten().is_some() {
+            continue;
+        }
+        c.files.retain(|f| suggest::is_runtime(f));
+        if c.files.is_empty() {
+            continue;
+        }
+        if c.title.is_empty() {
+            if let Ok(p) = gh
+                .get_pull_request(&msg.repo_owner, &msg.repo_name, c.pr)
+                .await
+            {
+                c.title = p["title"].as_str().unwrap_or("").to_string();
+                c.fix = c.fix || suggest::is_fix_title(&c.title);
+            }
+        }
+        let _ = st.put_change(team, &repo, &c).await;
+    }
+    let changes = st.changes(team, &repo).await.unwrap_or_default();
+    let incidents = production_incidents(state, team, &repo).await;
+    let test_names: Vec<String> = tests
         .iter()
-        .map(|r| {
-            (
-                r.route.clone(),
-                r.file.clone(),
-                hits_for(&r.route, &traffic),
+        .map(|t| {
+            format!(
+                "{} {}",
+                t["file"].as_str().unwrap_or(""),
+                t["title"].as_str().unwrap_or("")
             )
+            .to_ascii_lowercase()
         })
         .collect();
-    ranked.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     let now = chrono::Utc::now().to_rfc3339();
+    let built = suggest::build(
+        &repo,
+        &pages,
+        &changes,
+        &incidents,
+        &suggest::Tests {
+            map,
+            covered_areas,
+            tests: test_names,
+        },
+        &now,
+    );
+    let sync = suggest::sync(&existing, &built.suggestions);
+    for r in &sync.put {
+        let _ = st.put_recommendation(team, r).await;
+    }
+    for id in &sync.delete {
+        let _ = st.delete_recommendation(team, id).await;
+    }
+    info!(
+        repo = %repo,
+        suggestions = built.summary.suggestions,
+        written = sync.put.len(),
+        dropped = sync.delete.len(),
+        "Tests worth adding built again"
+    );
     let _ = st
         .put_coverage(
-            &msg.team_id,
+            team,
             &repo,
             &json!({
                 "areas": areas,
                 "test_map": map.is_some(),
-                "uncovered_routes": ranked.iter().take(100).map(|(r, f, h)| json!({ "route": r, "file": f, "requests_7d": h })).collect::<Vec<_>>(),
+                "summary": built.summary,
+                "rules": suggest::RULES,
                 "updated_at": now,
             }),
         )
         .await;
+}
 
-    for a in areas.iter().filter(|a| a["covered"] == json!(false)) {
-        let name = a["area"].as_str().unwrap_or("");
-        recommend(
-            &st,
-            &msg.team_id,
-            Recommendation {
-                id: rec_id(&repo, &format!("area:{name}")),
-                repo: repo.clone(),
-                area: Some(name.to_string()),
-                title: format!("Add an E2E test for {name}"),
-                why: "This area is in the test map, but no test for it ran in the last 30 days."
-                    .into(),
-                evidence: vec![Evidence {
-                    kind: "route".into(),
-                    text: a["description"].as_str().unwrap_or(name).to_string(),
-                    url: None,
-                }],
-                status: "open".into(),
-                pr_url: None,
-                created_at: now.clone(),
-                phase: None,
-                phase_at: None,
-                new_tests: vec![],
-            },
-        )
-        .await;
-    }
-    // Without a test map, coverage of routes is unknown; recommend only the
-    // routes the logs show people actually use.
-    let busy: Vec<&(String, String, u64)> = ranked
-        .iter()
-        .filter(|(_, _, h)| map.is_some() || *h > 0)
-        .take(5)
-        .collect();
-    for (route, file, hits) in busy {
-        let mut evidence = vec![Evidence {
-            kind: "route".into(),
-            text: format!("{route} ({file})"),
-            url: None,
-        }];
-        if *hits > 0 {
-            evidence.push(Evidence {
-                kind: "traffic".into(),
-                text: format!("{hits} requests in the last 7 days"),
-                url: None,
+/// The default branch's runs read the pages again once a day; a change in
+/// the rules reads them at once.
+async fn refresh_coverage(
+    state: &WorkerState,
+    gh: &GitHubClient,
+    msg: &TestIngest,
+    map: Option<&TestMap>,
+) {
+    let st = store(state);
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    if let Ok(Some(c)) = st.coverage(&msg.team_id, &repo).await {
+        let fresh = c["updated_at"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|t| {
+                chrono::Utc::now().signed_duration_since(t) < chrono::Duration::hours(20)
             });
+        if fresh && c["rules"].as_u64() == Some(suggest::RULES as u64) {
+            return;
         }
-        recommend(
-            &st,
-            &msg.team_id,
-            Recommendation {
-                id: rec_id(&repo, &format!("route:{route}")),
-                repo: repo.clone(),
-                area: None,
-                title: format!("Add an E2E test for {route}"),
-                why: if *hits > 0 {
-                    "People use this page, and no E2E test covers it.".into()
-                } else {
-                    "No E2E test area covers this page.".into()
-                },
-                evidence,
-                status: "open".into(),
-                pr_url: None,
-                created_at: now.clone(),
-                phase: None,
-                phase_at: None,
-                new_tests: vec![],
-            },
-        )
-        .await;
     }
+    rebuild_coverage(state, gh, msg, map, true).await;
 }
 
 #[cfg(test)]
@@ -3009,11 +3076,12 @@ mod tests {
 
     #[test]
     fn routes_with_params_collect_their_traffic() {
-        let traffic = HashMap::from([
+        let traffic = BTreeMap::from([
             ("/account/42".to_string(), 10u64),
             ("/account/7".to_string(), 5),
             ("/account".to_string(), 99),
         ]);
+        use suggest::hits_for;
         assert_eq!(hits_for("/account/[id]", &traffic), 15);
         assert_eq!(hits_for("/account", &traffic), 99);
         assert_eq!(hits_for("/missing", &traffic), 0);
