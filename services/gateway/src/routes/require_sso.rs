@@ -972,14 +972,25 @@ pub async fn readiness(
                 .is_some_and(|(tid, _)| tid == m.tid),
             _ => false,
         };
+    // Microsoft sign-in needs the deployment's own Microsoft app: without it
+    // nobody can sign in through the tenant, so it is never "on" for the rule,
+    // whatever the stored setup says (the page says it isn't available).
+    let app_ready =
+        provider != SsoProvider::Microsoft || super::oidc_signin::microsoft_client(state).is_some();
     Ok(Readiness {
         provider,
         set_up: live.is_some(),
-        enabled: live.is_some_and(Live::enabled),
+        enabled: provider_on(live, app_ready),
         domains_verified,
         session_from_provider: from_provider,
         is_owner: claims.role == "owner" && claims.support_view.is_none(),
     })
+}
+
+/// Whether the provider is on for Require single sign-on: its setup is
+/// turned on and the deployment can sign anyone in through it.
+pub fn provider_on(live: Option<&Live>, app_ready: bool) -> bool {
+    app_ready && live.is_some_and(Live::enabled)
 }
 
 /// Whether a member's Okta link is to the live setup's issuer.
@@ -987,8 +998,29 @@ pub fn okta_linked(member: &Item, issuer: Option<&str>) -> bool {
     issuer.is_some_and(|iss| !s(member, "okta_sub").is_empty() && s(member, "okta_issuer") == iss)
 }
 
+/// The best words a page has for a member: their name, else their email,
+/// else their GitHub login (a member who joined with GitHub alone has
+/// neither of the first two), else how they sign in. Never empty.
+pub fn member_label(member: &Item) -> String {
+    let login = s(member, "github_login");
+    [s(member, "name"), s(member, "email")]
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!login.is_empty()).then(|| format!("@{login}")))
+        .unwrap_or_else(|| {
+            if member.contains_key("github_id") {
+                "A member who signs in with GitHub".to_string()
+            } else {
+                "A member without an email".to_string()
+            }
+        })
+}
+
 /// The active members not linked to `live`, for the page and the warning
-/// when the rule is turned on.
+/// when the rule is turned on. Each carries `label`, never empty, for a
+/// member whose record has no name or email.
 pub fn unlinked(members: &[Item], live: Option<&Live>) -> Vec<Value> {
     members
         .iter()
@@ -999,6 +1031,9 @@ pub fn unlinked(members: &[Item], live: Option<&Live>) -> Vec<Value> {
                 "user_id": s(i, "sk").trim_start_matches("USER#"),
                 "email": s(i, "email"),
                 "name": s(i, "name"),
+                "github_login": s(i, "github_login"),
+                "avatar_url": s(i, "avatar_url"),
+                "label": member_label(i),
                 "role": s(i, "role"),
             })
         })
@@ -1972,6 +2007,50 @@ mod tests {
             ["a@example.com", "c@example.com"]
         );
         assert_eq!(unlinked(&members, None).len(), 3);
+    }
+
+    #[test]
+    fn a_tenant_is_never_on_without_the_deployments_microsoft_app() {
+        let ms = Live::Microsoft(super::super::entra_sso::EntraSetup {
+            team_id: "T".into(),
+            tid: "tid".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(provider_on(Some(&ms), true));
+        assert!(!provider_on(Some(&ms), false));
+        assert!(!provider_on(None, true));
+    }
+
+    #[test]
+    fn every_unlinked_member_has_words_to_show() {
+        let named = item(&[
+            ("sk", "USER#1"),
+            ("name", "Ann Example"),
+            ("email", "a@example.org"),
+        ]);
+        let email_only = item(&[("sk", "USER#2"), ("name", " "), ("email", "b@example.org")]);
+        let github_only = item(&[("sk", "USER#3"), ("github_login", "octo-example")]);
+        let mut github_no_login = item(&[("sk", "USER#4")]);
+        github_no_login.insert("github_id".into(), AttributeValue::N("42".into()));
+        let bare = item(&[("sk", "USER#5")]);
+        let labels: Vec<String> = unlinked(
+            &[named, email_only, github_only, github_no_login, bare],
+            None,
+        )
+        .iter()
+        .map(|v| v["label"].as_str().unwrap().to_string())
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "Ann Example",
+                "b@example.org",
+                "@octo-example",
+                "A member who signs in with GitHub",
+                "A member without an email",
+            ]
+        );
     }
 
     #[test]
