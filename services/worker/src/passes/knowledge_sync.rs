@@ -13,6 +13,12 @@
 //! per-source limit, or what its base has left of its own; embeddings count
 //! against the team's monthly token limit.
 //!
+//! No stop waits for a person: a sync that stopped for a passing reason
+//! queues its own retry after its backoff (the sweep is the backstop for a
+//! longer wait), one the token limit stopped is looked at again by the
+//! sweep until there is room, and any other stop is tried again on its
+//! schedule. The sweep never skips a stopped source.
+//!
 //! A sign-in source whose member left the team stops with one sentence and
 //! "Sign in again" (their sign-in is never used after they leave). When a
 //! sign-in source stops for want of a new sign-in, the team's owner and
@@ -26,7 +32,8 @@ use tracing::{info, warn};
 use common::knowledge::search::Titan;
 use common::knowledge::sources::store::{base_sources, registry, AwsSyncStore, SyncStore};
 use common::knowledge::sources::{
-    alert, connect, limits, parse_registry_sk, signin_error, sync, Kind, Source, SyncMessage,
+    alert, auto_retry_in, connect, limits, parse_registry_sk, signin_error, sync, trigger, Kind,
+    Source, SyncMessage,
 };
 use common::mcp_remote::store::Owner;
 
@@ -63,6 +70,11 @@ pub async fn sync(state: &WorkerState, msg: &SyncMessage) -> Value {
     let Some(kind) = src.kind else {
         return json!({ "ok": false, "error": "source has no kind" });
     };
+    // A retry queued by an earlier stop: only while it is still due (not
+    // paused, not synced meanwhile).
+    if msg.trigger == trigger::AUTO_RETRY && !src.due(chrono::Utc::now().timestamp() + 30) {
+        return json!({ "ok": true, "ran": false, "skipped": "not due" });
+    }
     let github_token = if kind == Kind::Github {
         match super::plan_chat::github_for(state, &msg.team_id).await {
             Some(gh) => gh.installation_token().await.ok(),
@@ -128,6 +140,7 @@ pub async fn sync(state: &WorkerState, msg: &SyncMessage) -> Value {
             )
             .await;
             after_sync(state, &st, msg).await;
+            retry_later(state, &st, msg).await;
             return json!({ "ok": false, "error": e.to_string() });
         }
     };
@@ -165,6 +178,8 @@ pub async fn sync(state: &WorkerState, msg: &SyncMessage) -> Value {
     let out = sync::run(&ctx, &msg.kb_id, &msg.source_id).await;
     if out.more {
         continue_later(state, msg, out.wait_secs).await;
+    } else if out.ran && out.error.is_some() {
+        retry_later(state, &st, msg).await;
     }
     if src.signin.is_some() {
         after_sync(state, &st, msg).await;
@@ -220,10 +235,34 @@ async fn item_limit(
     limits::effective(team_limit, others)
 }
 
+/// A sync that stopped for a passing reason: queues its retry after its
+/// backoff ([`auto_retry_in`]). A longer wait, or a lost message, is the
+/// sweep's: the source is due at the same time.
+async fn retry_later(state: &WorkerState, st: &AwsSyncStore, msg: &SyncMessage) {
+    let Ok(Some(src)) = st.source(&msg.team_id, &msg.kb_id, &msg.source_id).await else {
+        return;
+    };
+    let Some(wait) = auto_retry_in(&src, chrono::Utc::now().timestamp()) else {
+        return;
+    };
+    let retry = SyncMessage {
+        trigger: trigger::AUTO_RETRY.into(),
+        ..msg.clone()
+    };
+    info!(team_id = %msg.team_id, source = %msg.source_id, wait, stops = src.stops, "Knowledge sync retries by itself");
+    queue(state, &retry, wait).await;
+}
+
 /// Queues the next run of a sync that handed over (after `wait_secs` when
 /// the provider asked us to slow down). The source is also due at that
 /// time, so the sweep starts it if this message is lost.
 async fn continue_later(state: &WorkerState, msg: &SyncMessage, wait_secs: i64) {
+    queue(state, msg, wait_secs).await;
+}
+
+/// Puts a sync of the source on the queue, `wait_secs` from now (the
+/// queue's own limit is 15 minutes).
+async fn queue(state: &WorkerState, msg: &SyncMessage, wait_secs: i64) {
     let body = json!({
         "type": "knowledge_sync",
         "team_id": msg.team_id,
@@ -424,7 +463,7 @@ pub async fn sweep(state: &WorkerState) -> usize {
     let now = chrono::Utc::now().timestamp();
     let mut queued = 0;
     for row in rows {
-        if row.paused || row.next > now || queued >= MAX_PER_SWEEP {
+        if !row.due(now) || queued >= MAX_PER_SWEEP {
             continue;
         }
         let Some((team_id, kb_id, source_id)) = parse_registry_sk(&row.sk) else {

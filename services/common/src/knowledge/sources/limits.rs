@@ -10,7 +10,17 @@
 //! the price table ([`crate::usage::embedding_cost_usd`]). A large first sync
 //! shows its estimate before it starts ([`super::LARGE_SYNC_ITEMS`]), and
 //! every sync's embeddings count against the team's monthly token limit
-//! ([`token_room`]): when the limit is reached the sync stops and says so.
+//! ([`token_room`]).
+//!
+//! Model calls alone can fill that limit (they are most of what it counts,
+//! and they never count embeddings), and embedding costs a small fraction
+//! of a model call per token. So knowledge syncs keep a share of the limit
+//! for themselves ([`EMBEDDING_SHARE_PERCENT`]): while the month's
+//! embeddings are under that share a sync goes on even when model calls
+//! used the rest, and past it a sync goes on only while the limit as a
+//! whole has room. A runaway sync still stops; a busy month of model calls
+//! no longer starves the knowledge base. When a sync does stop it says so,
+//! and goes on by itself when there is room again.
 
 use std::collections::HashMap;
 
@@ -28,6 +38,10 @@ pub const SETTINGS_SK: &str = "KNOWLEDGE#SETTINGS";
 /// (two passages of about 400 tokens). Only for the worst case shown next
 /// to the limit; a first sync's estimate samples the items themselves.
 pub const TOKENS_PER_ITEM: u64 = 800;
+
+/// The part of the team's monthly token limit kept for knowledge syncs'
+/// embeddings, whatever model calls used (percent).
+pub const EMBEDDING_SHARE_PERCENT: u64 = 10;
 
 /// The analytics counter Titan embeddings are added to (see
 /// [`crate::usage::own_add_expression`]).
@@ -135,8 +149,17 @@ pub fn estimate(items: u64, sample: &[u64], token_left: Option<u64>, at: &str) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenRoom {
     pub limit: u64,
+    /// Model calls' new tokens and embeddings this month.
     pub used: u64,
+    /// Embedding tokens a knowledge sync may still use: what the limit has
+    /// left, or what is left of the share kept for embeddings, whichever is
+    /// more.
     pub left: u64,
+    /// The share of the limit kept for embeddings
+    /// ([`EMBEDDING_SHARE_PERCENT`]).
+    pub share: u64,
+    /// Embedding tokens this month.
+    pub embedded: u64,
 }
 
 /// The team's room under its monthly limit on new tokens, given the month's
@@ -160,10 +183,16 @@ pub fn room_of(
         .map(|f| f.max(0.0) as u64)
         .unwrap_or(0);
     let used = limit.kind.used(&totals).saturating_add(embedded);
+    let share = (u128::from(limit.max) * u128::from(EMBEDDING_SHARE_PERCENT) / 100) as u64;
     Some(TokenRoom {
         limit: limit.max,
         used,
-        left: limit.max.saturating_sub(used),
+        left: limit
+            .max
+            .saturating_sub(used)
+            .max(share.saturating_sub(embedded)),
+        share,
+        embedded,
     })
 }
 
@@ -305,6 +334,28 @@ mod tests {
         ]);
         let r = room_of(&limits, Some(&month)).unwrap();
         assert_eq!((r.limit, r.used, r.left), (1_000_000, 400_000, 600_000));
+        assert_eq!((r.share, r.embedded), (100_000, 250_000));
+        // Model calls filled the limit: embeddings still have their share.
+        let busy = |calls: &str, embedded: &str| {
+            let m: HashMap<String, AttributeValue> = HashMap::from([
+                (
+                    "total_tokens_in".to_string(),
+                    AttributeValue::N(calls.into()),
+                ),
+                (
+                    EMBEDDING_TOKENS_ATTR.to_string(),
+                    AttributeValue::N(embedded.into()),
+                ),
+            ]);
+            room_of(&limits, Some(&m)).unwrap()
+        };
+        let r = busy("990000", "40000");
+        assert_eq!((r.used, r.left), (1_030_000, 60_000));
+        // The share used up as well: no room until the month starts again
+        // or the limit is raised.
+        assert_eq!(busy("990000", "100000").left, 0);
+        // Few model calls: embeddings may use what the limit has left.
+        assert_eq!(busy("100000", "150000").left, 750_000);
         // No limit: nothing to count against.
         let none = crate::token_limits::TokenLimits::from_item(None);
         assert_eq!(room_of(&none, Some(&month)), None);
