@@ -418,8 +418,8 @@ fn the_watch_costs_nothing_while_nothing_changed_and_picks_the_round_back_up() {
         None
     );
     assert!(!round::ended_by_limit(&run_round::out_of_time(
-        Kind::ReviewFix,
-        3
+        &run_round::Round::start(Kind::ReviewFix, 1, "", "", true, chrono::Utc::now()),
+        ""
     )));
     // The round is parked with what it kept and a resume is sent.
     let resume = include_str!("../resume.rs");

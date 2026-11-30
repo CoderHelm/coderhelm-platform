@@ -204,8 +204,8 @@ fn a_check_skipped_for_a_label_coderhelm_may_not_add_is_one_action_never_a_wait(
     };
     assert_eq!(
         todo,
-        "Add the `staging:deploy` label to run `staging-deploy`, `e2e (staging)`, or mark it \
-         ready yourself if they aren't needed."
+        "Add the `staging:deploy` label to run `staging-deploy`, `e2e (staging)` (CoderHelm \
+         never adds a deploy, staging or production label by itself)."
     );
     let proving_body = format!("{}\nx", ready::PROVING_MARK);
     let d = ready::decide(&facts(hold.clone(), false, &proving_body));

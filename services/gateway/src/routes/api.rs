@@ -1263,21 +1263,25 @@ pub struct RoundIncomplete {
     #[schema(example = 3)]
     pub number: u32,
     /// Why it stopped, in plain words.
-    #[schema(example = "the review fix round ran out of its time budget 3 times in a row")]
+    #[schema(
+        example = "the review fix round stopped at a dead end: its last 2 steps saved no new work (6 steps in all)"
+    )]
     pub reason: String,
     /// The run's status as a person reads it.
     #[schema(
-        example = "Pull request open; the last fix round didn't finish: the review fix round ran out of its time budget 3 times in a row."
+        example = "Pull request open; the last fix round didn't finish: the review fix round stopped at a dead end: its last 2 steps saved no new work (6 steps in all)."
     )]
     pub summary: String,
-    /// The checkpoint commits the round saved on `wip_branch` before it
-    /// stopped, oldest first (never on the pull request).
+    /// The commits the round left: on the pull request when its finished
+    /// work landed (`wip_branch` empty), else its checkpoints on
+    /// `wip_branch`, oldest first.
     pub pushed: Vec<PushedCommit>,
     /// The files those commits changed.
     #[schema(example = json!(["src/components/wishlist/button.tsx"]))]
     pub files: Vec<String>,
-    /// The branch the round's work so far is saved on. A round that didn't
-    /// finish never pushes to the pull request; Resume continues from here.
+    /// The branch holding work the landing checks refused, with why in
+    /// `reason`; empty when the round's finished work is on the pull
+    /// request.
     #[schema(example = "coderhelm-wip/web-42-wishlist")]
     pub wip_branch: String,
     /// When it stopped (RFC 3339).
