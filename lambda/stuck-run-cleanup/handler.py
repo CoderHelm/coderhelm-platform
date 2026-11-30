@@ -169,6 +169,32 @@ def _cut(text):
     return text if len(text) <= REASON_CHARS else text[: REASON_CHARS - 1].rstrip() + "…"
 
 
+def without_json(text):
+    """`text` with any raw JSON object or array taken out, as
+    common::rendered::without_json does: an API error's body never reaches
+    the reader. A bracket holding no `"key":` is prose and is kept."""
+    out, span, depth = [], [], 0
+    for c in str(text or ""):
+        if depth == 0 and c not in "{[":
+            out.append(c)
+            continue
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth = max(0, depth - 1)
+        span.append(c)
+        if depth == 0:
+            chunk = "".join(span)
+            if '":' not in chunk:
+                out.append(chunk)
+            span = []
+    chunk = "".join(span)
+    if '":' not in chunk:
+        out.append(chunk)
+    joined = " ".join("".join(out).split()).replace(" .", ".").replace(" ,", ",")
+    return joined.replace(":.", ".").replace(",.", ".").strip().rstrip(":,; ")
+
+
 def outside_change_reason(report):
     """The headline and finding of a run's outside-change report (markdown:
     a bold headline, then "**What I found:** ..."), as one line."""
@@ -225,9 +251,11 @@ def named_wait(run, now_iso):
             number = 0
         action = f"Review pull request #{number}" if number > 0 else "Review the pull request"
         if reason:
+            # An API error's JSON body is no reading for a person, and the
+            # pull request's draft state is CoderHelm's to change.
             detail = (
-                f"Open on the pull request: {reason.rstrip('.')}. Mark it ready once that is dealt "
-                "with, push a fix or comment on it, and CoderHelm picks it up from there."
+                f"Open on the pull request: {without_json(reason).rstrip('.')}. Push a fix or "
+                "comment on it, and CoderHelm picks it up from there."
             )
         else:
             detail = (

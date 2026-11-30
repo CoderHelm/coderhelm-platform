@@ -291,7 +291,7 @@ fn bare_heading(l: &str) -> bool {
 
 /// Writes out "step(s)": "1 step(s)" is "1 step", any other count (or none)
 /// "steps".
-fn fix_plurals(line: &str) -> String {
+pub fn fix_plurals(line: &str) -> String {
     let mut out = String::new();
     let mut rest = line;
     while let Some(i) = rest.find("(s)") {

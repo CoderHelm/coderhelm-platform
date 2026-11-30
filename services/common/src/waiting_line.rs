@@ -59,9 +59,12 @@ fn waiting(i: &Inputs) -> Option<String> {
                 "Waiting on: {what} on {n} (CoderHelm checks again by itself and marks it ready)."
             ),
             Kind::Held => format!("Waiting on: a person, {n} stays a draft because {what}."),
-            Kind::Failed => {
-                format!("Waiting on: a person to mark {n} ready (CoderHelm couldn't: {what}).")
-            }
+            // GitHub refusing is CoderHelm's to try again, never a person's
+            // wait (`DraftHold::needs_person`).
+            Kind::Failed => format!(
+                "Waiting on: GitHub to take {n} out of draft (CoderHelm couldn't yet: {what}; it \
+                 tries again within the hour)."
+            ),
         });
     }
     let s = i.standing?;

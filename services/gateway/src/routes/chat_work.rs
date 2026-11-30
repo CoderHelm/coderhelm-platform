@@ -65,12 +65,7 @@ pub struct Found {
 
 /// At most `max` characters, on one line when short.
 pub fn clip(text: &str, max: usize) -> String {
-    let t = text.trim();
-    if t.chars().count() <= max {
-        return t.to_string();
-    }
-    let cut: String = t.chars().take(max).collect();
-    format!("{}…", cut.trim_end())
+    common::rendered::clip(text, max + 1)
 }
 
 /// Words of a title search: lower case, no punctuation, no little words.

@@ -139,7 +139,7 @@ fn a_hold_that_remains_is_named_everywhere_and_waits_on_a_person_only_for_a_huma
     assert!(body.starts_with(ready::STATUS_START), "{body}");
     assert!(body.contains("**This pull request stays a draft.**"));
     assert!(body.contains("`pnpm lint`: 2 errors"));
-    assert!(body.contains("mark it ready yourself"));
+    assert!(body.contains("CoderHelm marks it ready once CI is green"));
     end.said(body);
     // The run says it, and waits on a person instead of reading completed.
     let hold = DraftHold::new(
@@ -227,8 +227,7 @@ fn a_refused_mark_ready_is_tried_again_and_the_last_refusal_is_recorded() {
         Kind::Failed,
         vec![Reason::new(
             "GitHub didn't mark it ready (GitHub's rate limit) on each of 8 tries",
-            "Mark it ready for review on GitHub yourself; CoderHelm also tries again within the \
-             hour.",
+            "CoderHelm tries again within the hour.",
         )],
         1234,
         "",

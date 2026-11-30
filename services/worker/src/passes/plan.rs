@@ -1685,11 +1685,22 @@ Then the ```fix_location.json block described above."#,
                 .iter()
                 .map(super::plan_judge::PlanFinding::line)
                 .collect();
+            // The note is a person's: each gap on its own line, without the
+            // planner's internal key.
+            let shown: Vec<String> = left.iter().map(|f| format!("- {}", f.shown())).collect();
             super::add_progress_note(
                 state,
                 &msg.team_id,
                 run_id,
-                &format!("Plan check: {} left open: {}", lines.len(), lines.join(" ")),
+                &format!(
+                    "Plan check: {} left open:\n{}",
+                    if shown.len() == 1 {
+                        "1 point".to_string()
+                    } else {
+                        format!("{} points", shown.len())
+                    },
+                    shown.join("\n")
+                ),
             )
             .await;
             if let Some(d) = files.fix.as_mut() {
