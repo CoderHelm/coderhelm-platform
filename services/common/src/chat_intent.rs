@@ -397,14 +397,40 @@ const CAUSE: &[&str] = &[
     "diagnose",
     "look into",
     "figure out",
-    "explain",
-    "fix",
+];
+
+/// Words that put trouble in the code itself, not in a running system: how
+/// errors are handled, a failing test, what a function does with an error.
+const IN_THE_CODE: &[&str] = &[
+    "code",
+    "handling",
+    "handled",
+    "handler",
+    "handlers",
+    "test",
+    "tests",
+    "unit test",
+    "function",
+    "method",
+    "class",
+    "module",
+    "file",
+    "implementation",
+    "implemented",
+    "pull request",
+    "pr",
+    "build",
+    "ci",
+    "lint",
+    "compile",
 ];
 
 /// A pasted alert, or trouble in a running system with a cause asked for.
+/// Trouble in the code itself (a failing test, how errors are handled) is a
+/// code question, not a diagnosis.
 pub fn is_diagnosis(question: &str) -> bool {
     let q = plain(question);
-    has(&q, ALERT) || (has(&q, TROUBLE) && has(&q, CAUSE))
+    has(&q, ALERT) || (has(&q, TROUBLE) && has(&q, CAUSE) && !has(&q, IN_THE_CODE))
 }
 
 /// The person says Chat got something wrong, or asks what it meant.
@@ -883,11 +909,15 @@ mod tests {
             assert!(!reading.about_code, "{q}");
             assert!(reading.note().contains("the live evidence"), "{q}");
         }
-        // Trouble words with no cause asked for, or a list of past alerts,
-        // are not a diagnosis.
+        // Trouble words with no cause asked for, a list of past alerts, or
+        // trouble in the code itself are not a diagnosis.
         for q in [
             "What alerts came in this week and what was done about them?",
             "Can you read the error logs?",
+            "Explain the error handling in acme-books-api",
+            "How do I fix the failing test in acme-web?",
+            "Why does the retry code swallow the exception?",
+            "why did the build fail on my pull request?",
             "is it safe to bump express in acme-books-api to fix CVE-2026-5678?",
             "Is CVE-2026-1234 fixed in acme-web?",
         ] {

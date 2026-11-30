@@ -110,18 +110,38 @@ pub struct Limits {
     /// told it is still being checked and the answer is kept as pending, to
     /// be replaced in place when it finishes ([`Background`]).
     pub foreground: std::time::Duration,
-    /// The whole answer's time, at most. Under the streaming function's own
-    /// limit, so the finished answer is always kept.
+    /// No lookup starts after this, and one running is stopped here: the
+    /// next turn answers from what was read.
     pub ceiling: std::time::Duration,
+    /// The whole answer's time, at most, the answering turn included: every
+    /// model call gets only what is left of it. Under the streaming
+    /// function's own limit with room to keep the answer, so the finished
+    /// answer is always kept.
+    pub hard_stop: std::time::Duration,
 }
+
+/// The streaming function's own limit (infra: the streaming stack).
+pub const FUNCTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub const LIMITS: Limits = Limits {
     turns: 60,
     tool_calls: 120,
     retries: 1,
     foreground: std::time::Duration::from_secs(90),
-    ceiling: std::time::Duration::from_secs(270),
+    ceiling: std::time::Duration::from_secs(230),
+    hard_stop: std::time::Duration::from_secs(265),
 };
+
+/// Times one answer is sent back to run checks it listed as not done.
+pub const FINISH_TRIES: usize = 2;
+
+/// What the answer says when the model's time ran out before it answered
+/// and nothing had been said yet.
+pub const OUT_OF_TIME: &str = "I couldn't finish this answer in the time one answer has. Ask again with a narrower question (one service, one time window) and I'll pick it up from there.";
+
+/// A lookup stopped because the answer's time for lookups ran out.
+pub const LOOKUP_OUT_OF_TIME: &str =
+    "Not run to the end: this answer's time for lookups ran out. Answer from what you read.";
 
 /// A diagnosis: one more send-back covers a result left cut off.
 pub const DIAGNOSIS_LIMITS: Limits = Limits {
@@ -149,7 +169,7 @@ pub trait Background: Send + Sync {
 pub const STILL_CHECKING: &str = "Still checking: the lookups that decide this are running. This answer updates here when they finish.";
 
 /// The note sent back when an answer stops short of checks it can still run.
-pub const FINISH_THE_CHECKS: &str = "<check>Your answer lists checks you didn't run. There is no lookup limit: run those checks now with your tools (together in one turn when they are independent), then answer from what they show, with citations. Name a check as not done only when it ran and failed, with the reason it gave.</check>";
+pub const FINISH_THE_CHECKS: &str = "<check>Your answer lists checks you didn't run. Lookups aren't counted against you: run those checks now with your tools (together in one turn when they are independent), then answer from what they show, with citations. Name a check as not done only when it ran and failed, with the reason it gave.</check>";
 
 /// One question for the loop.
 pub struct Ask<'a> {
@@ -362,7 +382,11 @@ pub async fn run(
         firm,
     } = ask;
     let mut firmed = 0;
-    let started = std::time::Instant::now();
+    let mut finished_tries = 0;
+    let started = tokio::time::Instant::now();
+    // Lookups stop at the ceiling; model calls at the hard stop.
+    let lookups_until = started + limits.ceiling;
+    let answer_until = started + limits.hard_stop.max(limits.ceiling).min(FUNCTION_LIMIT);
     let mut handed_back = false;
     let mut used: Vec<Value> = Vec::new();
     let mut calls: Vec<String> = Vec::new();
@@ -414,7 +438,27 @@ pub async fn run(
         if has_tools {
             body["tools"] = json!(tools.defs());
         }
-        let t = model.turn(body, sink).await?;
+        // The turn gets only what is left of the answer's time: past it the
+        // answer is what was said so far.
+        let t = match tokio::time::timeout_at(answer_until, model.turn(body, sink)).await {
+            Ok(t) => t?,
+            Err(_) => {
+                info!("Chat: the answer's time ran out during a model turn");
+                let text = if last_text.trim().is_empty() {
+                    OUT_OF_TIME.to_string()
+                } else {
+                    last_text.clone()
+                };
+                sink.send("text_reset", json!({})).await;
+                sink.send("text_delta", json!({ "text": text })).await;
+                return Ok(Answered {
+                    fin: finalize_reply(&text, reg, true),
+                    used,
+                    rechecked: retries > 0,
+                    calls,
+                });
+            }
+        };
         let text = text_of(&t.content);
         if !text.trim().is_empty() {
             last_text = text.clone();
@@ -431,7 +475,12 @@ pub async fn run(
         if t.stop != "tool_use" || tool_uses.is_empty() || must_answer {
             // An answer that stops short of checks it can still run goes
             // back to run them: no count ends an answer early.
-            if has_tools && !must_answer && super::chat_hints::says_unfinished(&text) {
+            if has_tools
+                && !must_answer
+                && finished_tries < FINISH_TRIES
+                && super::chat_hints::says_unfinished(&text)
+            {
+                finished_tries += 1;
                 info!("Chat: the answer stopped short, it runs the checks it listed");
                 messages.push(
                     json!({ "role": "user", "content": [{"type": "text", "text": FINISH_THE_CHECKS}] }),
@@ -462,12 +511,16 @@ pub async fn run(
                 let in_code = checked_in_code(&text, must_look.as_ref(), &calls, tools.defs());
                 let note = match in_code.or(left_cut) {
                     Some(note) => Some(note),
-                    None => model
-                        .ask(check_body(model.check_id(), question, &text, tools.defs()))
-                        .await
-                        .and_then(|r| read_check(&r))
-                        .map(|what| nudge(&what))
-                        .or_else(|| (!cited).then(|| cite_something(tools.defs()))),
+                    None => tokio::time::timeout_at(
+                        answer_until,
+                        model.ask(check_body(model.check_id(), question, &text, tools.defs())),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| read_check(&r))
+                    .map(|what| nudge(&what))
+                    .or_else(|| (!cited).then(|| cite_something(tools.defs()))),
                 };
                 if let Some(note) = note {
                     retries += 1;
@@ -513,15 +566,34 @@ pub async fn run(
                     String::new(),
                 )
             } else {
-                match tools.call(reg, sink, name, input).await {
-                    Called::Done {
+                // A lookup gets only what is left of the time for lookups,
+                // so the answering turn always has its own.
+                let out_of_time = || {
+                    (
+                        LOOKUP_OUT_OF_TIME.to_string(),
+                        name.replace('_', " "),
+                        "Out of time".to_string(),
+                        true,
+                        String::new(),
+                    )
+                };
+                let called = if tokio::time::Instant::now() >= lookups_until {
+                    None
+                } else {
+                    tokio::time::timeout_at(lookups_until, tools.call(reg, sink, name, input))
+                        .await
+                        .ok()
+                };
+                match called {
+                    None => out_of_time(),
+                    Some(Called::Done {
                         text,
                         label,
                         summary,
                         is_error,
                         kind,
-                    } => (text, label, summary, is_error, kind),
-                    Called::Stop(note) => {
+                    }) => (text, label, summary, is_error, kind),
+                    Some(Called::Stop(note)) => {
                         sink.send("text_delta", json!({ "text": note })).await;
                         return Ok(Answered {
                             fin: finalize_reply(&note, reg, true),
@@ -1129,7 +1201,7 @@ mod tests {
                 Box::new(|b| {
                     assert!(b["messages"]
                         .to_string()
-                        .contains("There is no lookup limit"));
+                        .contains("Lookups aren't counted against you"));
                     calls("l", LOGS, json!({"what": "03:05-03:25"}))
                 }),
                 Box::new(|_| {
@@ -1306,16 +1378,166 @@ mod tests {
         assert!(out.fin.text.starts_with("The suggest path is slow all day"));
     }
 
+    /// Lookups that never come back in time: one search of the logs runs
+    /// longer than the whole answer may.
+    struct SlowBox {
+        defs: Vec<Value>,
+    }
+
+    #[async_trait::async_trait]
+    impl Toolbox for SlowBox {
+        fn defs(&self) -> &[Value] {
+            &self.defs
+        }
+        async fn call(
+            &mut self,
+            _reg: &mut Registry,
+            _sink: &dyn Sink,
+            _name: &str,
+            _input: &Value,
+        ) -> Called {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Called::Done {
+                text: "too late".into(),
+                label: "logs".into(),
+                summary: "Read".into(),
+                is_error: false,
+                kind: "data_sources".into(),
+            }
+        }
+    }
+
+    /// Short limits for the time tests: lookups stop at 150 ms, the answer
+    /// at 1.5 s.
+    fn short_limits() -> Limits {
+        Limits {
+            foreground: std::time::Duration::from_secs(60),
+            ceiling: std::time::Duration::from_millis(150),
+            hard_stop: std::time::Duration::from_millis(1_500),
+            ..LIMITS
+        }
+    }
+
+    /// A turn whose lookup would run past the answer's time: the lookup is
+    /// stopped when the time for lookups runs out, the next turn is told to
+    /// answer, and the answer comes in well before the hard stop.
+    #[tokio::test]
+    async fn a_lookup_that_would_overrun_is_stopped_and_the_answer_comes_in_time() {
+        let mut tb = SlowBox {
+            defs: vec![
+                json!({"name": LOGS, "description": LOGS, "input_schema": {"type": "object"}}),
+            ],
+        };
+        let model = Scripted::new(
+            vec![
+                Box::new(|_| calls("l", LOGS, json!({"what": "03:05-03:25"}))),
+                Box::new(|b| {
+                    let r = last_result(b);
+                    assert!(r.contains("time for lookups ran out"), "{r}");
+                    assert!(b["messages"].to_string().contains(ANSWER_NOW));
+                    say("The search p95 couldn't be read in time; the logs search didn't finish.")
+                }),
+            ],
+            vec![],
+        );
+        let sink = Recorder::default();
+        let mut reg = Registry::default();
+        let started = std::time::Instant::now();
+        // The answer cites nothing (nothing came back), so it stands as written.
+        let a = Ask {
+            limits: short_limits(),
+            uncited_ok: true,
+            ..ask("why did the search alarm fire?")
+        };
+        let out = run(&model, &mut tb, &sink, &mut reg, a).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(1_500));
+        assert_eq!(out.used[0]["summary"], "Out of time");
+        assert!(out.fin.text.contains("didn't finish"), "{}", out.fin.text);
+    }
+
+    /// A model that never finishes its turn.
+    struct StuckModel;
+
+    #[async_trait::async_trait]
+    impl Model for StuckModel {
+        async fn turn(&self, _body: Value, _sink: &dyn Sink) -> Result<Turn, ModelDown> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(Turn {
+                content: vec![],
+                stop: "end_turn".into(),
+            })
+        }
+        async fn ask(&self, _body: Value) -> Option<String> {
+            None
+        }
+        fn id(&self) -> &str {
+            "test-model"
+        }
+        fn check_id(&self) -> &str {
+            "test-model"
+        }
+    }
+
+    /// A model turn that would run past the hard stop is cut there: the
+    /// answer says it couldn't finish, in time to be kept.
+    #[tokio::test]
+    async fn a_model_turn_that_would_overrun_ends_at_the_hard_stop() {
+        let mut tb = SlowBox { defs: vec![] };
+        let sink = Recorder::default();
+        let mut reg = Registry::default();
+        let started = std::time::Instant::now();
+        let a = Ask {
+            limits: short_limits(),
+            ..ask("why did the search alarm fire?")
+        };
+        let out = run(&StuckModel, &mut tb, &sink, &mut reg, a).await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= std::time::Duration::from_millis(1_400), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_eq!(out.fin.text, OUT_OF_TIME);
+    }
+
+    /// An answer that keeps saying it didn't check something is sent back
+    /// a bounded number of times, then kept as written.
+    #[tokio::test]
+    async fn an_answer_that_keeps_saying_it_stopped_short_is_sent_back_only_so_often() {
+        let mut tb = DiagBox::new();
+        let short = "The p95 is high at 03:15 [S1]. I didn't get to check the logs.";
+        let model = Scripted::new(
+            vec![
+                Box::new(|_| calls("m", METRICS, json!({"what": "p95"}))),
+                Box::new(move |_| say(short)),
+                Box::new(move |_| say(short)),
+                Box::new(move |_| say(short)),
+            ],
+            vec![r#"{"hands_back": false}"#],
+        );
+        let sink = Recorder::default();
+        let mut reg = Registry::default();
+        let a = Ask {
+            limits: Limits {
+                retries: 0,
+                ..LIMITS
+            },
+            ..ask("why did the search alarm fire?")
+        };
+        let out = run(&model, &mut tb, &sink, &mut reg, a).await.unwrap();
+        assert_eq!(model.bodies.lock().unwrap().len(), 2 + FINISH_TRIES);
+        assert!(out.fin.text.starts_with("The p95 is high"));
+    }
+
     #[test]
     fn no_count_ends_an_answer_and_a_diagnosis_has_room_to_finish() {
         use common::chat_intent::Intent;
         // The ceiling is far past what a diagnosis takes, and the same for
         // every kind of question; a diagnosis gets one more send-back.
-        // Under the streaming function's five minutes, so the answer is kept.
+        // The answering turn has its own time after the lookups stop, and
+        // the answer is kept with room to spare.
         const {
             assert!(LIMITS.turns >= 50 && LIMITS.tool_calls >= 100);
             assert!(LIMITS.ceiling.as_secs() > LIMITS.foreground.as_secs());
-            assert!(LIMITS.ceiling.as_secs() < 300);
+            assert!(LIMITS.hard_stop.as_secs() >= LIMITS.ceiling.as_secs() + 30);
+            assert!(LIMITS.hard_stop.as_secs() + 30 <= FUNCTION_LIMIT.as_secs());
         }
         assert_eq!(limits_for(Intent::Diagnosis).retries, 2);
         assert_eq!(limits_for(Intent::Lookup).turns, LIMITS.turns);

@@ -124,8 +124,14 @@ pub fn says_unfinished(answer: &str) -> bool {
         "have not checked yet",
         "not checked yet",
     ];
+    says_any(answer, PHRASES)
+}
+
+/// The answer, lowercased with curly apostrophes made straight, holds one
+/// of `phrases`.
+fn says_any(answer: &str, phrases: &[&str]) -> bool {
     let a = answer.to_lowercase().replace('\u{2019}', "'");
-    PHRASES.iter().any(|p| a.contains(p))
+    phrases.iter().any(|p| a.contains(p))
 }
 
 /// A diagnosis that hedges instead of concluding ("probably one or two
@@ -149,8 +155,7 @@ pub fn says_hedged(answer: &str) -> bool {
         "it's possible that",
         "it is possible that",
     ];
-    let a = answer.to_lowercase().replace('\u{2019}', "'");
-    PHRASES.iter().any(|p| a.contains(p))
+    says_any(answer, PHRASES)
 }
 
 /// The note sent back when a diagnosis hedges.
