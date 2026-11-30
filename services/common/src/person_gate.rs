@@ -511,13 +511,29 @@ fn asks_testing(a: &Ask) -> bool {
 }
 
 /// Whether the item's action is adding labels to a pull request.
-fn adds_labels(a: &Ask) -> bool {
+/// CoderHelm adds labels itself through the issues API, whatever workflow a
+/// label starts (a preview deploy, an end-to-end run): a label that starts
+/// a deploy needs no deploy permission. Only a label that releases to
+/// production stays the team's call.
+pub fn adds_labels(a: &Ask) -> bool {
     let t = one_line(&a.text).to_lowercase();
     let t = t
         .trim_start_matches("after merging: ")
         .trim_start_matches("before merging: ");
-    (t.starts_with("add pr label") || t.starts_with("add labels") || t.starts_with("add the label"))
-        && !t.contains("deploy")
+    [
+        "add pr label",
+        "add labels",
+        "add label",
+        "add the label",
+        "add the pr label",
+        "apply the label",
+        "apply labels",
+        "label the pr",
+        "label the pull request",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
+        && !t.contains("production")
 }
 
 /// Whether the item's action is a deploy: its words start with one, or the

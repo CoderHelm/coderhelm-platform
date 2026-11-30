@@ -269,7 +269,9 @@ impl PermissionCheck {
                 } else {
                     format!("The update stack {stack} failed in AWS ({status}: {reason}).")
                 },
-                fix: "Open the stack's Events tab for the cause, delete the failed stack, then press Update again.".into(),
+                // CoderHelm's role in the account only reads: it can't delete
+                // or create a stack there, so one AWS admin action is named.
+                fix: stack_failed_fix(status, &stack, a, &self.region),
             }),
             UpdateStack::Found { status, .. } if status.ends_with("_IN_PROGRESS") => Some(Problem {
                 code: "stack_in_progress",
@@ -408,6 +410,39 @@ impl PermissionCheck {
 
 fn failed(status: &str) -> bool {
     status.contains("FAILED") || status.contains("ROLLBACK")
+}
+
+/// The one thing an AWS admin does for an update stack left failed in
+/// account `account`: a stack that never finished creating
+/// (`ROLLBACK_COMPLETE`, `CREATE_FAILED`) is deleted and created again; one
+/// whose update rolled back still works and is updated again. CoderHelm's
+/// read-only role there can't do either, and this page checks again by
+/// itself once the stack is done.
+pub fn stack_failed_fix(status: &str, stack: &str, account: &str, region: &str) -> String {
+    let at = if region.is_empty() {
+        format!("account {account}")
+    } else {
+        format!("account {account} ({region})")
+    };
+    if status == "UPDATE_ROLLBACK_FAILED" {
+        format!(
+            "An AWS admin in {at} continues the rollback of the stack {stack} (CloudFormation, \
+             Stack actions, Continue update rollback). This page checks again by itself once the \
+             stack is back."
+        )
+    } else if status.starts_with("UPDATE_") {
+        format!(
+            "An AWS admin in {at} runs this page's one-click update again on the stack {stack}; its \
+             Events tab names what failed the last time. This page checks again by itself once \
+             the stack reaches UPDATE_COMPLETE."
+        )
+    } else {
+        format!(
+            "An AWS admin in {at} deletes the stack {stack} in CloudFormation (its Events tab names \
+             what failed) and creates it again with this page's one-click update. This page checks \
+             again by itself once the stack reaches CREATE_COMPLETE."
+        )
+    }
 }
 
 /// Pure: the simulator's answers folded into a check.
@@ -972,6 +1007,25 @@ mod tests {
         let p = c.problem(true).unwrap();
         assert_eq!(p.code, "stack_failed");
         assert!(p.message.contains("cannot be found"));
+        // One action for an AWS admin, never "press Update again".
+        assert!(
+            p.fix.starts_with("An AWS admin in account 111122223333"),
+            "{}",
+            p.fix
+        );
+        assert!(p.fix.contains("deletes the stack"), "{}", p.fix);
+        assert!(!p.fix.to_lowercase().contains("press update"), "{}", p.fix);
+        assert_eq!(crate::rendered::person_text(&p.fix), None, "{}", p.fix);
+        for status in ["UPDATE_ROLLBACK_COMPLETE", "UPDATE_ROLLBACK_FAILED"] {
+            let f = stack_failed_fix(
+                status,
+                "CoderHelmLogReaderUpdate",
+                "111122223333",
+                "us-east-1",
+            );
+            assert!(!f.contains("deletes"), "{f}");
+            assert_eq!(crate::rendered::person_text(&f), None, "{f}");
+        }
         c.update_stack = UpdateStack::NotFound;
         assert!(c.problem(false).is_none());
         let p = c.problem(true).unwrap();

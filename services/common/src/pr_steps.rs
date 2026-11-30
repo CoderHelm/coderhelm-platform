@@ -171,6 +171,32 @@ pub fn is_command(how: &str) -> bool {
         .contains(&first)
 }
 
+/// `unblock` as the one way to let CoderHelm: an alternative that hands the
+/// step back to the reader ("..., or run the command yourself", "or a
+/// person runs the command") is taken out. The step's line already says
+/// what to run; the unblock is what lets CoderHelm run it.
+pub fn one_way(unblock: &str) -> String {
+    let t = one_line(unblock);
+    let low = t.to_lowercase();
+    let cut = [
+        ", or run the command yourself",
+        " or run the command yourself",
+        ", or run it yourself",
+        " or run it yourself",
+        ", or a person runs the command",
+        " or a person runs the command",
+        ", or do it yourself",
+        " or do it yourself",
+    ]
+    .iter()
+    .filter_map(|p| low.find(p))
+    .min();
+    match cut {
+        Some(i) => t[..i].trim_end_matches([',', ';', ' ']).to_string(),
+        None => t,
+    }
+}
+
 /// `text` without the names of CoderHelm's own tools.
 pub fn plain(text: &str) -> String {
     let mut t = one_line(text);
@@ -197,7 +223,8 @@ pub fn plain_error(raw: &str) -> (String, String) {
         return match crate::github_grants::Denial::from_error("POST", raw, "actions", "write") {
             Some(d) => (
                 d.line(),
-                "an organization owner accepts Actions: write for the app once for the install, or a person runs the command".into(),
+                "an organization owner accepts Actions: write for the app once for the install"
+                    .into(),
             ),
             None => (
                 crate::github_grants::install_item(
@@ -374,7 +401,10 @@ impl Step {
                     sentence_part(cause)
                 );
                 if !unblock.trim().is_empty() {
-                    t.push_str(&format!(" To let it: {}.", sentence_part(unblock)));
+                    t.push_str(&format!(
+                        " To let it: {}.",
+                        sentence_part(&one_way(unblock))
+                    ));
                 }
                 t
             }
@@ -389,7 +419,10 @@ impl Step {
                 // "none: ..." is a reason there is no way, not a way.
                 if !unblock.trim().is_empty() && !unblock.trim().to_lowercase().starts_with("none")
                 {
-                    t.push_str(&format!(" To let it: {}.", sentence_part(&plain(unblock))));
+                    t.push_str(&format!(
+                        " To let it: {}.",
+                        sentence_part(&plain(&one_way(unblock)))
+                    ));
                 }
                 t
             }
@@ -550,7 +583,7 @@ mod tests {
         let failed = deploy(State::Failed { cause, unblock });
         assert_eq!(
             failed.line(),
-            "After merging: Deploy the staging admin app: run `cd apps/admin && npm run deploy:staging`. CoderHelm could not: GitHub answered 403 to `POST /repos/acme/site/actions/workflows/test.yml/dispatches`: the GitHub App needs Actions: write. To let it: an organization owner accepts Actions: write for the app once for the install, or a person runs the command."
+            "After merging: Deploy the staging admin app: run `cd apps/admin && npm run deploy:staging`. CoderHelm could not: GitHub answered 403 to `POST /repos/acme/site/actions/workflows/test.yml/dispatches`: the GitHub App needs Actions: write. To let it: an organization owner accepts Actions: write for the app once for the install."
         );
         let done = deploy(State::Done {
             evidence: "the deploy workflow passed".into(),

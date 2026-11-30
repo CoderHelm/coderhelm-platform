@@ -545,6 +545,27 @@ def busy_why(e):
     return f"{type(e).__name__}: {str(e)[:250]}"
 
 
+STACK_BUSY = "AWS is still working on the install's stack"
+
+
+def stack_busy_why(st):
+    """What a stack that can't take a change yet says, for the update's wait
+    and its failure record: still working, or finishing an earlier rollback
+    (which CoderHelm finishes by itself)."""
+    if st == STUCK:
+        return f"{STACK_BUSY} ({st}): CoderHelm is finishing an earlier update's rollback by itself"
+    return f"{STACK_BUSY} ({st})"
+
+
+def busy_text(raw):
+    """True when `raw` (an error's text) says AWS turned calls away for being
+    busy, or its stack was still working: never the release, and never a
+    person's job to press again."""
+    low = (raw or "").lower()
+    return ("rate exceeded" in low or "throttl" in low or "too many requests" in low
+            or STACK_BUSY.lower() in low or throttled(Exception(raw or "")))
+
+
 def retry_time(at):
     if isinstance(at, str):
         try:
@@ -2563,11 +2584,15 @@ def native_propose(store, env, version, mode, extra=None, cfn=None, opener=None)
             raise ValueError(f"{version} is not a version this install ran before, so it can't be rolled back to")
     stack = cfn.describe_stacks(StackName=env["NATIVE_STACK"])["Stacks"][0]
     st = stack.get("StackStatus") or ""
+    if (st == STUCK or st.endswith("_IN_PROGRESS")) and mode == "update":
+        # Not a refusal: a wait like AWS throttling, tried again by itself
+        # (busy_request) until the stack is free.
+        raise AwsBusy(stack_busy_why(st))
     if st == STUCK:
         raise ValueError("the install's stack is still stuck after an earlier update's rollback stopped; CoderHelm finishes "
-                         "that rollback by itself (Settings, System says how far it is), then press Update again")
+                         "that rollback by itself first (Settings, System says how far it is)")
     if st.endswith("_IN_PROGRESS"):
-        raise ValueError(f"AWS is still working on the install's stack ({st}); press Update again once it has finished")
+        raise ValueError(f"AWS is still working on the install's stack ({st}); this change can start once it has finished")
     overrides = {}
     if mode == "domain" and extra:
         attach = extra.get("DOMAIN_ACTION") != "remove"
@@ -5867,15 +5892,23 @@ def _cause(raw, access=None, phase=None, retry_at=None):
     if m or "accessdenied" in low or "access denied" in low:
         return ("CoderHelm's update role isn't allowed to do something this release needs",
                 _NEXT_RELEASE + " If that one fails the same way, send the technical details to CoderHelm support.")
-    if "rate exceeded" in low or "throttl" in low or "too many requests" in low or throttled(Exception(text)):
+    if STACK_BUSY.lower() in low:
+        # The stack was still busy for the whole wait: tried again by itself.
+        what = f"AWS was still working on the install's stack for {int(BUSY_LIMIT.total_seconds() // 60)} minutes while CoderHelm waited"
+        if retry_at:
+            return (what, f"Nothing to do: CoderHelm starts it again by itself {retry_time(retry_at)}.")
+        return (what, "It wasn't the release or the install: run the same change again once the stack has finished.")
+    if busy_text(text):
         # Never the release, and never a person's job to press again.
         if phase == PREPARE:
             what = f"AWS was busy and kept turning calls away for {int(BUSY_LIMIT.total_seconds() // 60)} minutes while CoderHelm retried"
-            if retry_at:
-                return (what, f"Nothing to do: CoderHelm starts it again by itself {retry_time(retry_at)}.")
-            return (what, "It wasn't the release or the install: try it again once AWS is less busy, in a few minutes.")
-        return ("AWS was busy and turned some calls away",
-                "It wasn't the release or the install: try it again once AWS is less busy, in a few minutes.")
+        else:
+            what = "AWS was busy and turned some calls away"
+        if retry_at:
+            return (what, f"Nothing to do: CoderHelm starts it again by itself {retry_time(retry_at)}.")
+        # Only a rollback or a switch a person started ends here (an update
+        # always gets its own retry: native_finish, busy_request).
+        return (what, "It wasn't the release or the install: try it again once AWS is less busy, in a few minutes.")
     if "limitexceeded" in low or "limit exceeded" in low or "quota" in low:
         return ("your AWS account reached one of its limits",
                 "Raise the limit the technical details name (AWS console, Service Quotas) or remove what you don't use, then press Update again.")
@@ -5935,6 +5968,14 @@ def native_finish(store, env, now, hid, status, reason, phase=None):
     if status != "succeeded":
         entry = store.get(hid, {}) or {}
         phase = phase or (ROLLED_BACK if status == "rolled_back" else STOPPED)
+        if phase in (PREPARE, ROLLED_BACK) and not entry.get("retry_at") and busy_text(str(reason or "")):
+            # AWS turned calls away and the stack is back as it was: the
+            # update starts again by itself, never a person's press.
+            at = busy_retry_at(entry, now)
+            if at:
+                entry["retry_at"] = at.isoformat()
+                store.put(hid, entry)
+                busy_retry_later(store, now, entry, at, hid)
         access = entry.get("access")
         denied = deploy_role_denied(reason) if phase != PREPARE else ""
         if denied or PREFLIGHT_MARK.lower() in str(reason or "").lower():

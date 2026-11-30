@@ -731,7 +731,9 @@ pub enum Next {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsYou {
     pub why: HumanOnly,
-    /// One action ("Restore the branch `main` in acme/site, then press Retry").
+    /// One action, ending in how the run goes on by itself ("Restore the
+    /// branch `main` in acme/site, then say so in a comment on the ticket;
+    /// the run continues by itself when the comment arrives": `run_wake`).
     pub action: String,
     /// Why, in plain words.
     pub detail: String,
@@ -757,7 +759,9 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
                 Next::NeedsYou(NeedsYou {
                     kind: c.kind,
                     why: HumanOnly::Unrepaired,
-                    action: "Press Retry once the service is answering again".into(),
+                    action: crate::run_wake::by_comment(
+                        "Check that the service the error below names answers again",
+                    ),
                     detail: format!(
                         "{} CoderHelm tried again {repeats} times with longer waits each time and \
                          it still didn't answer.",
@@ -809,7 +813,7 @@ pub fn unknown_stop(c: &Classified, retries: usize) -> NeedsYou {
     NeedsYou {
         kind: c.kind,
         why: HumanOnly::Unrepaired,
-        action: "Look at what stopped the run, put it right, then press Retry".into(),
+        action: unrepaired_action(),
         detail: format!(
             "CoderHelm met an error it doesn't know how to repair, {tried}: {}",
             c.plain
@@ -830,27 +834,51 @@ pub fn usage_limit(reason: &str) -> NeedsYou {
     needs_person(&c)
 }
 
+/// The action for an error CoderHelm couldn't get past by itself: the one
+/// thing the error names, put right by a person, and how the run goes on.
+fn unrepaired_action() -> String {
+    crate::run_wake::by_comment(
+        "Put right what the error below names (CoderHelm can't change it from the run)",
+    )
+}
+
+/// What a person does for a wait on `why`, and how the run goes on: by
+/// itself, when what it waits for arrives (`run_wake`). Only an approval and
+/// a person's own stop of the run are decisions the run waits for where
+/// they are made.
+pub fn person_action(why: HumanOnly) -> String {
+    use crate::run_wake::by_comment;
+    match why {
+        HumanOnly::Credential => by_comment("Add the credential the error below names"),
+        HumanOnly::MissingAccess => "Give the CoderHelm GitHub app the access the error below \
+             names (on GitHub: Settings, Installed GitHub Apps, CoderHelm, Repository access); the run \
+             continues by itself once GitHub reports the access, or when a comment on the \
+             ticket says it is given"
+            .to_string(),
+        HumanOnly::ProductDecision => "Write the product decision in a comment on the ticket; \
+             the run continues by itself when the comment arrives"
+            .to_string(),
+        HumanOnly::AmbiguousTicket => "Say in a comment on the ticket which reading is meant; \
+             the run continues by itself when the comment arrives"
+            .to_string(),
+        HumanOnly::HeldByAnother => by_comment("Finish or hand over the other work on this ticket"),
+        HumanOnly::UsageLimit => "Raise or clear the team's usage limit in Settings; the run \
+             continues by itself once the new limit is saved and allows it"
+            .to_string(),
+        HumanOnly::Approval => "Answer the approval the team's agent policy asks for".to_string(),
+        HumanOnly::PersonAction => "Decide whether the run goes on: press Retry on the run in \
+             CoderHelm to start it again, or leave it stopped"
+            .to_string(),
+        HumanOnly::Unrepaired => unrepaired_action(),
+    }
+}
+
 fn needs_person(c: &Classified) -> NeedsYou {
     let why = c.person.unwrap_or(HumanOnly::Unrepaired);
-    let action = match why {
-        HumanOnly::Credential => "Add the credential the run needs, then press Retry",
-        HumanOnly::MissingAccess => "Give CoderHelm the access the run needs, then press Retry",
-        HumanOnly::ProductDecision => "Make the product decision on the ticket, then press Retry",
-        HumanOnly::AmbiguousTicket => "Say on the ticket which reading is meant, then press Retry",
-        HumanOnly::HeldByAnother => {
-            "Finish or hand over the other work on this ticket, then press Retry"
-        }
-        HumanOnly::UsageLimit => {
-            "Raise or clear the team's usage limit in Settings, then press Retry"
-        }
-        HumanOnly::Approval => "Answer the approval the team's agent policy asks for",
-        HumanOnly::PersonAction => "Look at the run's last action, then press Retry",
-        HumanOnly::Unrepaired => "Look at what stopped the run, put it right, then press Retry",
-    };
     NeedsYou {
         kind: c.kind,
         why,
-        action: action.into(),
+        action: person_action(why),
         detail: c.plain.clone(),
     }
 }
@@ -862,28 +890,28 @@ fn unrepaired(c: &Classified, repair: &Repair, tried: usize) -> NeedsYou {
             repo,
             base,
             head,
-        } if head.is_empty() && !base.is_empty() => format!(
-            "Restore the branch `{base}` in {owner}/{repo} or set the repository's default branch, \
-             then press Retry"
+        } if head.is_empty() && !base.is_empty() => crate::run_wake::by_comment(&format!(
+            "Restore the branch `{base}` in {owner}/{repo}, or set the repository's default \
+             branch on GitHub"
+        )),
+        Repair::MissingRef { owner, repo, .. } if !owner.is_empty() => crate::run_wake::by_comment(
+            &format!("Restore the branch the error below names in {owner}/{repo} on GitHub"),
         ),
         Repair::MissingRef { .. } => {
-            "Check the run's branches on GitHub, then press Retry".to_string()
+            crate::run_wake::by_comment("Restore the branch the error below names on GitHub")
         }
-        Repair::BranchBehind { .. } => {
-            "Resolve the conflicts with the base branch on the pull request, then press Retry"
-                .to_string()
-        }
-        Repair::ClosedOwnPr { .. } => {
-            "Reopen the pull request, or press Retry to start a new one".to_string()
-        }
-        Repair::MissingLabel { name, .. } => {
-            format!("Create the label `{name}` in the repository, then press Retry")
-        }
-        Repair::ExpiredToken => {
-            "Check the CoderHelm GitHub app's installation (reinstall it if it was removed), then \
-             press Retry"
-                .to_string()
-        }
+        Repair::BranchBehind { .. } => crate::run_wake::by_comment(
+            "Resolve the conflicts with the base branch on the pull request",
+        ),
+        Repair::ClosedOwnPr { .. } => "Decide whether the work goes on: reopen the pull request \
+             on GitHub to go on with it, or press Retry on the run in CoderHelm to start a new one"
+            .to_string(),
+        Repair::MissingLabel { name, .. } => crate::run_wake::by_comment(&format!(
+            "Create the label `{name}` in the repository (GitHub, Issues, Labels)"
+        )),
+        Repair::ExpiredToken => "Install the CoderHelm GitHub app again on GitHub if it was \
+             removed or suspended; the run continues by itself once GitHub reports the install"
+            .to_string(),
     };
     NeedsYou {
         kind: c.kind,

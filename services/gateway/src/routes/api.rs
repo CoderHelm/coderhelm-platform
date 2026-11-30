@@ -975,7 +975,7 @@ pub struct RunWaitingOn {
     pub action: String,
     /// Why, or what is still open. May be empty.
     #[schema(
-        example = "Open on the pull request: the link check couldn't reach /pricing. Mark it ready once that is dealt with, push a fix or comment on it, and CoderHelm picks it up from there."
+        example = "Open on the pull request: the link check couldn't reach /pricing. Push a fix or comment on it, and CoderHelm picks it up from there."
     )]
     pub detail: String,
     /// Where to do it (the pull request, the ticket), when known.
@@ -2863,6 +2863,29 @@ pub(crate) async fn retry_message(
     claims: &Claims,
     item: &std::collections::HashMap<String, AttributeValue>,
 ) -> Result<TicketMessage, StatusCode> {
+    retry_message_as(
+        state,
+        &claims.team_id,
+        claims
+            .github_login
+            .clone()
+            .unwrap_or_else(|| claims.email.clone()),
+        common::requester::Requester::member(claims.github_login.as_deref(), &claims.email),
+        item,
+    )
+    .await
+}
+
+/// [`retry_message`] for `team_id`, started for `sender` (who `requester`
+/// names): a person's Retry, or CoderHelm itself when what a waiting run
+/// waited for arrived (`run_wake`).
+pub(crate) async fn retry_message_as(
+    state: &AppState,
+    team_id: &str,
+    sender: String,
+    requester: Option<common::requester::Requester>,
+    item: &std::collections::HashMap<String, AttributeValue>,
+) -> Result<TicketMessage, StatusCode> {
     let repo = item
         .get("repo")
         .and_then(|v| v.as_s().ok())
@@ -2880,7 +2903,7 @@ pub(crate) async fn retry_message(
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
     if installation_id == 0 {
-        installation_id = get_team_installation_id(state, &claims.team_id).await?;
+        installation_id = get_team_installation_id(state, team_id).await?;
     }
     let issue_number = item
         .get("issue_number")
@@ -2925,7 +2948,7 @@ pub(crate) async fn retry_message(
     };
 
     Ok(TicketMessage {
-        team_id: claims.team_id.clone(),
+        team_id: team_id.to_string(),
         installation_id,
         source,
         ticket_id: ticket_id.to_string(),
@@ -2939,14 +2962,8 @@ pub(crate) async fn retry_message(
         repo_owner: retry_owner,
         repo_name: retry_name,
         issue_number,
-        sender: claims
-            .github_login
-            .clone()
-            .unwrap_or_else(|| claims.email.clone()),
-        requester: common::requester::Requester::member(
-            claims.github_login.as_deref(),
-            &claims.email,
-        ),
+        sender,
+        requester,
         image_attachments: item
             .get("image_attachments")
             .and_then(|v| v.as_s().ok())
@@ -4881,6 +4898,19 @@ pub async fn update_repo(
             })?;
     }
 
+    // A run that waited for this repository to be turned on goes on by
+    // itself (`run_wake`).
+    if enabled {
+        super::run_wake::wake_team(
+            &state,
+            &claims.team_id,
+            common::run_wake::Wake::Access,
+            std::slice::from_ref(&repo),
+            &format!("{repo} was turned on for runs"),
+        )
+        .await;
+    }
+
     // When enabling a repo, trigger onboarding to generate voice, instructions, etc.
     if enabled {
         let installation_id = get_team_installation_id(&state, &claims.team_id).await?;
@@ -5968,6 +5998,7 @@ pub async fn update_budget(
         })?;
         // Knowledge sources the limit stopped look for room now.
         super::knowledge_sources::resume_budget_stopped(&state, &claims.team_id).await;
+        wake_after_limit(&state, &claims.team_id).await;
         return Ok(StatusCode::OK);
     }
 
@@ -5991,8 +6022,27 @@ pub async fn update_budget(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     super::knowledge_sources::resume_budget_stopped(&state, &claims.team_id).await;
+    wake_after_limit(&state, &claims.team_id).await;
 
     Ok(StatusCode::OK)
+}
+
+/// The limits were saved: when they now allow runs, the runs that waited
+/// for the limit go on by themselves (`run_wake`).
+async fn wake_after_limit(state: &AppState, team_id: &str) {
+    if super::github_webhook::check_run_budget(state, team_id)
+        .await
+        .is_none()
+    {
+        super::run_wake::wake_team(
+            state,
+            team_id,
+            common::run_wake::Wake::Limit,
+            &[],
+            "the team's usage limit allowed runs again",
+        )
+        .await;
+    }
 }
 
 /// GET /api/usage — token usage for the current month + configured limits.

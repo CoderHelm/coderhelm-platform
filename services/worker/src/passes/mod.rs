@@ -4618,6 +4618,7 @@ false,
             outside_plan: Vec::new(),
             refused: Vec::new(),
             owed: Vec::new(),
+            description_rebuild: false,
             // The first attempt's lookups weren't kept; the proof check's
             // fix round can make them again.
             evidence: proof::RunEvidence {
@@ -8424,6 +8425,7 @@ async fn run_repo_pipeline(
             outside_plan: Vec::new(),
             refused: Vec::new(),
             owed: Vec::new(),
+            description_rebuild: false,
             evidence: proof::RunEvidence {
                 ci_gates: checks::kinds_from(&ci_commands),
                 ci_commands,
@@ -10369,7 +10371,7 @@ fn wait_on_ticket(
         questions,
         None,
         WaitingOn::fixed(
-            "Add the missing detail to the ticket, then press Retry",
+            "Add the missing detail to the ticket, or write it in a comment there; the run continues by itself when the ticket changes or the comment arrives",
             what,
             &ticket,
         ),
@@ -10475,7 +10477,11 @@ pub(crate) async fn mark_run_stopped_by_guard(
             .expression_attribute_names("#s", "status")
             .needs_input(
                 run_id,
-                &WaitingOn::fixed("Give CoderHelm what it needs, then press Retry", reason, ""),
+                &WaitingOn::fixed(
+                    "Give CoderHelm what the reason below names, then say so in a comment on the ticket; the run continues by itself when the comment arrives",
+                    reason,
+                    "",
+                ),
                 &hand_back,
             )
             .expression_attribute_values(":em", attr_s(reason))
@@ -10539,7 +10545,7 @@ async fn stop_run_repo_not_enabled(
         }
     }
     let wait = WaitingOn::fixed(
-        "Turn the repository on for runs in CoderHelm, then press Retry",
+        "Turn the repository on for runs in CoderHelm's Repositories page; the run continues by itself once it is on",
         message,
         "",
     );

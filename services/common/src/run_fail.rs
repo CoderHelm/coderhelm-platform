@@ -173,7 +173,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         let wait = crate::run_wait::WaitingOn::action(&needs.action, &needs.detail, "")
             .unwrap_or_else(|| {
                 crate::run_wait::WaitingOn::fixed(
-                    "Look at what stopped the run, then press Retry",
+                    "Put right what the error below names, then say so in a comment on the ticket; the run continues by itself when the comment arrives",
                     &needs.detail,
                     "",
                 )
