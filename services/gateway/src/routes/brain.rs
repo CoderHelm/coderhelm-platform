@@ -52,8 +52,8 @@ use super::chat_agent::{self, Called, Sink, Toolbox};
 use super::chat_code;
 use super::plan_chat_tools::{ChatScope, Used, WorkerTools};
 use super::plans::{
-    compact_tool_result_for_model, invoke_mcp_tool, is_empty_tool_result, load_enabled_plugins,
-    load_mcp_tool_cache, summarize_tool_result,
+    invoke_mcp_tool, is_empty_tool_result, load_enabled_plugins, load_mcp_tool_cache,
+    summarize_tool_result,
 };
 use crate::models::Claims;
 use crate::AppState;
@@ -295,6 +295,13 @@ pub fn kind_of_tool(name: &str) -> &'static str {
     }
 }
 
+/// A tool that reads a live system (metrics, logs, a connected monitoring
+/// app or data source): a diagnosis's evidence.
+pub fn is_live_tool(name: &str) -> bool {
+    name != super::chat_policy::SIGN_IN_TOOL
+        && matches!(kind_of_tool(name), "data_sources" | "connections")
+}
+
 const KNOWLEDGE_TOOL: &str = "search_knowledge";
 const MEMORY_TOOL: &str = "search_memories";
 
@@ -361,6 +368,296 @@ pub struct Message {
     /// and, when it fits, the mini map of them (`graph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<Value>,
+    /// An answer still being checked in the background: replaced in place
+    /// by the finished one (`Keeper`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
+/// Where a thread's records are kept.
+#[async_trait::async_trait]
+pub(crate) trait Keep: Send + Sync {
+    async fn keep(&self, team_id: &str, sk: &str, item: Value) -> Result<(), String>;
+    /// The record at `sk` as stored (its text is its version), if any.
+    async fn read(&self, team_id: &str, sk: &str) -> Result<Option<String>, String>;
+    /// Writes `item` at `sk` only while the record is still `seen` (`None`:
+    /// no record yet). `Ok(false)` when it changed in the meantime.
+    async fn swap(
+        &self,
+        team_id: &str,
+        sk: &str,
+        seen: Option<&str>,
+        item: &str,
+    ) -> Result<bool, String>;
+}
+
+/// The settings table.
+pub(crate) struct DynamoKeep(pub Arc<AppState>);
+
+#[async_trait::async_trait]
+impl Keep for DynamoKeep {
+    async fn keep(&self, team_id: &str, sk: &str, item: Value) -> Result<(), String> {
+        put(&self.0, team_id, sk, &item).await
+    }
+
+    async fn read(&self, team_id: &str, sk: &str) -> Result<Option<String>, String> {
+        let r = self
+            .0
+            .dynamo
+            .get_item()
+            .table_name(&self.0.config.settings_table_name)
+            .key("pk", AttributeValue::S(team_id.to_string()))
+            .key("sk", AttributeValue::S(sk.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        Ok(r.item()
+            .and_then(|i| i.get("data"))
+            .and_then(|d| d.as_s().ok())
+            .cloned())
+    }
+
+    async fn swap(
+        &self,
+        team_id: &str,
+        sk: &str,
+        seen: Option<&str>,
+        item: &str,
+    ) -> Result<bool, String> {
+        let mut put = self
+            .0
+            .dynamo
+            .put_item()
+            .table_name(&self.0.config.settings_table_name)
+            .item("pk", AttributeValue::S(team_id.to_string()))
+            .item("sk", AttributeValue::S(sk.to_string()))
+            .item("data", AttributeValue::S(item.to_string()));
+        put = match seen {
+            Some(text) => put
+                .condition_expression("#d = :seen")
+                .expression_attribute_names("#d", "data")
+                .expression_attribute_values(":seen", AttributeValue::S(text.to_string())),
+            None => put.condition_expression("attribute_not_exists(sk)"),
+        };
+        match put.send().await {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|se| se.is_conditional_check_failed_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(format!("swap: {e}")),
+        }
+    }
+}
+
+/// Times a thread write re-reads the thread when someone else changed it
+/// between its read and its write.
+const THREAD_TRIES: usize = 8;
+
+/// Records that the thread holds at least `at_least` messages, on the
+/// thread as it is now: re-read and written only while unchanged, so a
+/// rename, a pin, a share or a later exchange made meanwhile is kept and
+/// the count never goes back. `thread` is used only when there is no
+/// record yet (a new thread).
+pub(crate) async fn keep_thread(
+    store: &dyn Keep,
+    team_id: &str,
+    thread: &Thread,
+    at_least: u32,
+) -> Result<(), String> {
+    let sk = thread_sk(&thread.id);
+    for _ in 0..THREAD_TRIES {
+        let seen = store.read(team_id, &sk).await?;
+        let mut now_thread = seen
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Thread>(s).ok())
+            .unwrap_or_else(|| thread.clone());
+        now_thread.messages = now_thread.messages.max(at_least);
+        now_thread.updated_at = now();
+        let text = serde_json::to_string(&now_thread).map_err(|e| format!("thread: {e}"))?;
+        if store.swap(team_id, &sk, seen.as_deref(), &text).await? {
+            return Ok(());
+        }
+    }
+    Err(format!("thread changed on each of {THREAD_TRIES} tries"))
+}
+
+/// Keeps one exchange: the question, the answer (at `seq + 1`, so a later
+/// keep of the same exchange replaces it in place) and the thread's count
+/// ([`keep_thread`], on the thread as it is now).
+pub(crate) async fn keep_exchange(
+    store: &dyn Keep,
+    team_id: &str,
+    thread: &Thread,
+    question: &Message,
+    answer: &Message,
+) -> Result<(), String> {
+    store
+        .keep(
+            team_id,
+            &message_sk(&thread.id, question.seq),
+            serde_json::to_value(question).unwrap_or_default(),
+        )
+        .await?;
+    store
+        .keep(
+            team_id,
+            &message_sk(&thread.id, answer.seq),
+            serde_json::to_value(answer).unwrap_or_default(),
+        )
+        .await?;
+    keep_thread(store, team_id, thread, question.seq + 2).await
+}
+
+/// What a kept pending answer becomes when its run fails, and what a pending
+/// answer left behind by a run that was stopped reads as.
+pub const COULDNT_FINISH: &str = "Chat couldn't finish this answer. Ask again to run it once more.";
+
+/// A pending answer older than this has no run behind it any more (every
+/// run ends well inside the streaming function's limit).
+pub const STALE_PENDING: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A pending answer whose run can no longer be going reads as unfinished,
+/// never as "still checking" for good.
+pub fn settle_stale(messages: &mut [Message], at: chrono::DateTime<chrono::Utc>) {
+    for m in messages.iter_mut().filter(|m| m.pending) {
+        let since = chrono::DateTime::parse_from_rfc3339(&m.at)
+            .map(|t| at.signed_duration_since(t.with_timezone(&chrono::Utc)))
+            .ok();
+        let stale = since.is_none_or(|d| d.num_seconds() >= STALE_PENDING.as_secs() as i64);
+        if stale {
+            m.pending = false;
+            m.grounded = false;
+            m.content = COULDNT_FINISH.to_string();
+        }
+    }
+}
+
+/// An answer that goes on in the background is kept as pending, with its
+/// question, so the thread shows it; the finished answer replaces it in
+/// place ([`keep_exchange`] at the same `seq`), and a run that fails after
+/// that leaves [`COULDNT_FINISH`] there instead ([`settled`]).
+pub(crate) struct Keeper<'a> {
+    pub store: &'a dyn Keep,
+    pub team_id: String,
+    pub thread: Thread,
+    pub question: Message,
+    /// A pending answer was (or may have been) kept.
+    pub kept: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> Keeper<'a> {
+    pub fn new(store: &'a dyn Keep, team_id: String, thread: Thread, question: Message) -> Self {
+        Keeper {
+            store,
+            team_id,
+            thread,
+            question,
+            kept: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The answer at its place in the thread.
+    pub fn answer_msg(&self, text: &str, pending: bool) -> Message {
+        Message {
+            seq: self.question.seq + 1,
+            role: "assistant".into(),
+            content: text.to_string(),
+            grounded: !pending,
+            at: now(),
+            pending,
+            ..Default::default()
+        }
+    }
+
+    fn was_kept(&self) -> bool {
+        self.kept.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// After a pending answer was kept and the run failed: the pending one
+    /// is replaced by [`COULDNT_FINISH`]. Nothing is written when no pending
+    /// answer was kept.
+    pub async fn settle_failed(&self) {
+        if !self.was_kept() {
+            return;
+        }
+        let failed = Message {
+            grounded: false,
+            ..self.answer_msg(COULDNT_FINISH, false)
+        };
+        if let Err(e) = keep_exchange(
+            self.store,
+            &self.team_id,
+            &self.thread,
+            &self.question,
+            &failed,
+        )
+        .await
+        {
+            error!(error = %e, "Chat pending answer not settled");
+        }
+    }
+
+    /// Keeps the finished answer in place of a pending one. When that write
+    /// fails after a pending answer was kept, the pending one is settled.
+    pub async fn finish(&self, answer: &Message) -> Result<(), String> {
+        let saved = keep_exchange(
+            self.store,
+            &self.team_id,
+            &self.thread,
+            &self.question,
+            answer,
+        )
+        .await;
+        if saved.is_err() {
+            self.settle_failed().await;
+        }
+        saved
+    }
+}
+
+/// Runs an answer. One that fails (`None`) or panics after a pending answer
+/// was kept leaves [`COULDNT_FINISH`] in its place, never the pending one.
+pub(crate) async fn settled<T>(
+    keeper: &Keeper<'_>,
+    run: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(Some(out)) => Some(out),
+        Ok(None) => {
+            keeper.settle_failed().await;
+            None
+        }
+        Err(_) => {
+            error!("Chat answer stopped on a panic");
+            keeper.settle_failed().await;
+            None
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl chat_agent::Background for Keeper<'_> {
+    async fn started(&self, holding: &str) {
+        // Marked first: a write that fails half way may still have kept it.
+        self.kept.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pending = self.answer_msg(holding, true);
+        if let Err(e) = keep_exchange(
+            self.store,
+            &self.team_id,
+            &self.thread,
+            &self.question,
+            &pending,
+        )
+        .await
+        {
+            error!(error = %e, "Chat pending answer not kept");
+        }
+    }
 }
 
 /// Largest mini map kept with a message (a message is one stored record);
@@ -522,6 +819,7 @@ pub async fn get_thread(
         .await
         .map_err(|e| internal("chat messages", e))?;
     messages.sort_by_key(|m| m.seq);
+    settle_stale(&mut messages, chrono::Utc::now());
     Ok(Json(json!({
         "thread": thread_json(&t, &claims.sub),
         "messages": messages,
@@ -1380,6 +1678,8 @@ Check before you claim:
 How to work:
 - Research before you answer a question about the team's code, docs or work. You can take many steps: look a repository over, list folders, read files, search the code, follow imports, read more. Keep going until you can answer from what you read. Most code questions need several reads. Small talk needs no lookups.
 - The team's repositories are listed below. When the question names one, by its full or short name however it is written, it means that repository. Open it with github__repo_overview; don't search the code or the code graph for the repository's own name.
+- An alert, an error or an incident (a pasted alarm, "why is X failing, slow or down"): the live evidence decides it, so get it before you read code. Read, together in one turn, the metric behind the alarm or error around when it fired with the traffic on the same target (request count), the service's logs for that window, and the service's resource metrics (CPU, memory). Read the alarm's definition or the code only to find the names those lookups need, and afterwards to explain what the evidence shows. Lead with the cause the evidence supports; say plainly what you couldn't check.
+- A result marked as cut off is not all of it: narrow the lookup (a shorter time window, a filter, fewer fields, the next page) and read the rest before you answer from it.
 - "How is X put together?" (built, structured, organized): look it over, then read the entry points and the files that tie it together (app or server setup, routing, main modules, configuration). Explain the main parts, what each does, and how a request or a job moves through them.
 - "Where is X handled?": search the code for the words and the likely names, read the matching files to confirm, and name the file and the function.
 - "What does file Y do?": read it (in ranges when it is long) and the files it leans on when that matters.
@@ -2166,7 +2466,14 @@ async fn run_tool(
                     false,
                 );
             }
-            let passage = compact_tool_result_for_model(&result);
+            // A long result keeps its head and tail and says what was cut
+            // and how to read it (`chat_agent::fit_result`).
+            let passage = chat_agent::fit_result(
+                &result
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| result.to_string()),
+            );
             let id = reg.add(SourceRef {
                 kind: match kind {
                     "connections" => "connection",
@@ -2698,7 +3005,7 @@ pub async fn brain_stream(
     }
 
     // The thread: the asker's own, or a new one.
-    let (mut thread, history) = match body.thread_id.as_deref().filter(|s| !s.is_empty()) {
+    let (thread, history) = match body.thread_id.as_deref().filter(|s| !s.is_empty()) {
         Some(id) => {
             let t = get_thread_record(&state, &claims.team_id, id)
                 .await
@@ -2709,6 +3016,10 @@ pub async fn brain_stream(
                 .await
                 .map_err(|e| internal("chat messages", e))?;
             h.sort_by_key(|m| m.seq);
+            // A pending answer is no answer yet: the model never reads its
+            // holding line as something it said.
+            settle_stale(&mut h, chrono::Utc::now());
+            h.retain(|m| !m.pending);
             (t, h)
         }
         None => {
@@ -2954,21 +3265,8 @@ pub async fn brain_stream(
             sink.send("done", json!({})).await;
             return;
         }
-        let Some((fin, used, map)) =
-            answer(&run, &sink, &user_id, &question, &history, &attachments).await
-        else {
-            // The model couldn't be reached: the error was sent, nothing is kept.
-            chat_answer_failed("/api/brain/stream", "model");
-            sink.send("done", json!({})).await;
-            return;
-        };
-        sink.send(
-            "answer",
-            json!({ "text": fin.text, "citations": fin.citations, "grounded": fin.grounded, "map": map }),
-        )
-        .await;
-        chat_answered("/api/brain/stream");
-        // Keep the exchange.
+        // The exchange's place in the thread: an answer that goes on in the
+        // background is kept there as pending, and replaced in place.
         let seq = thread.messages;
         let names: Vec<String> = attachments
             .iter()
@@ -2985,37 +3283,45 @@ pub async fn brain_stream(
             at: now(),
             ..Default::default()
         };
+        let store = DynamoKeep(run.state.clone());
+        let keeper = Keeper::new(&store, run.team_id.clone(), thread.clone(), user_msg);
+        let Some((fin, used, map)) = settled(
+            &keeper,
+            answer(
+                &run,
+                &sink,
+                &keeper,
+                &user_id,
+                &question,
+                &history,
+                &attachments,
+            ),
+        )
+        .await
+        else {
+            // The model couldn't be reached (the error was sent) or the run
+            // stopped: nothing new is kept, and a pending answer kept
+            // earlier now says it couldn't finish (`settled`).
+            chat_answer_failed("/api/brain/stream", "model");
+            sink.send("done", json!({})).await;
+            return;
+        };
+        sink.send(
+            "answer",
+            json!({ "text": fin.text, "citations": fin.citations, "grounded": fin.grounded, "map": map }),
+        )
+        .await;
+        chat_answered("/api/brain/stream");
+        // Keep the exchange: the finished answer replaces a pending one in
+        // place.
         let bot_msg = Message {
-            seq: seq + 1,
-            role: "assistant".into(),
-            content: fin.text.clone(),
             citations: fin.citations.clone(),
             grounded: fin.grounded,
             used,
-            at: now(),
             map: kept_map(map),
-            ..Default::default()
+            ..keeper.answer_msg(&fin.text, false)
         };
-        thread.messages = seq + 2;
-        thread.updated_at = now();
-        let saved = async {
-            put(
-                &run.state,
-                &run.team_id,
-                &message_sk(&thread.id, seq),
-                &user_msg,
-            )
-            .await?;
-            put(
-                &run.state,
-                &run.team_id,
-                &message_sk(&thread.id, seq + 1),
-                &bot_msg,
-            )
-            .await?;
-            put(&run.state, &run.team_id, &thread_sk(&thread.id), &thread).await
-        }
-        .await;
+        let saved = keeper.finish(&bot_msg).await;
         match saved {
             // One more Chat answer on the release this install runs (only
             // the count: the release evidence, common::release_use).
@@ -3153,6 +3459,7 @@ pub fn mention_note(repos: &[RepoInfo], question: &str) -> String {
 async fn answer(
     run: &Run,
     sink: &chat_agent::ChannelSink,
+    keeper: &Keeper<'_>,
     user_id: &str,
     question: &str,
     history: &[Message],
@@ -3246,6 +3553,7 @@ async fn answer(
     // an orientation's in the team's setup, a correction's in a check made
     // now: an answer that didn't look there goes back once.
     let must_look = understood.must_look(&offered, question);
+    let evidence = understood.evidence_first(&offered);
     notes.push_str(&run.run_note);
     if !problems.is_empty() {
         notes.push_str(&format!(
@@ -3292,9 +3600,12 @@ async fn answer(
         system: system_prompt(&run.code_repos, run.github_token.is_some()),
         messages,
         question,
-        limits: chat_agent::LIMITS,
+        limits: understood.limits(),
         must_look,
         uncited_ok: understood.uncited_ok(),
+        evidence,
+        background: Some(keeper),
+        firm: understood.intent().evidence_first(),
     };
     info!(team_id = %run.team_id, intent = understood.intent().key(), "Chat: the question reads");
     let out = chat_agent::run(&model, &mut toolbox, sink, &mut reg, ask)
@@ -3323,6 +3634,265 @@ mod tests {
             shared,
             ..Default::default()
         }
+    }
+
+    /// A change made by someone else between a thread read and its write.
+    type Meanwhile = Box<dyn FnOnce(&mut HashMap<String, String>) + Send>;
+
+    /// The settings table in memory. `fail_writes` refuses that many next
+    /// message writes; `meanwhile` lands a change just before the next swap.
+    #[derive(Default)]
+    struct MemKeep {
+        rows: std::sync::Mutex<HashMap<String, String>>,
+        fail_writes: std::sync::atomic::AtomicUsize,
+        meanwhile: std::sync::Mutex<Option<Meanwhile>>,
+    }
+
+    impl MemKeep {
+        fn get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> T {
+            serde_json::from_str(&self.rows.lock().unwrap()[key]).unwrap()
+        }
+        fn set<T: Serialize>(&self, key: &str, v: &T) {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), serde_json::to_string(v).unwrap());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Keep for MemKeep {
+        async fn keep(&self, team_id: &str, sk: &str, item: Value) -> Result<(), String> {
+            let left = self.fail_writes.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.fail_writes
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err("put: throttled".into());
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(format!("{team_id}|{sk}"), item.to_string());
+            Ok(())
+        }
+        async fn read(&self, team_id: &str, sk: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&format!("{team_id}|{sk}"))
+                .cloned())
+        }
+        async fn swap(
+            &self,
+            team_id: &str,
+            sk: &str,
+            seen: Option<&str>,
+            item: &str,
+        ) -> Result<bool, String> {
+            let mut rows = self.rows.lock().unwrap();
+            if let Some(change) = self.meanwhile.lock().unwrap().take() {
+                change(&mut rows);
+            }
+            let key = format!("{team_id}|{sk}");
+            if rows.get(&key).map(String::as_str) != seen {
+                return Ok(false);
+            }
+            rows.insert(key, item.to_string());
+            Ok(true)
+        }
+    }
+
+    fn keeper_on<'a>(store: &'a MemKeep, t: &Thread) -> Keeper<'a> {
+        Keeper::new(
+            store,
+            "team1".into(),
+            Thread {
+                messages: 4,
+                ..t.clone()
+            },
+            Message {
+                seq: 4,
+                role: "user".into(),
+                content: "why does the search latency alarm keep going off?".into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// An answer that goes on in the background is kept as pending at its
+    /// place in the thread, and the finished answer replaces it there.
+    #[tokio::test]
+    async fn a_background_answer_is_kept_pending_and_replaced_in_place() {
+        use chat_agent::Background;
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        keeper.started(chat_agent::STILL_CHECKING).await;
+        let key = format!("team1|{}", message_sk(&t.id, 5));
+        let tkey = format!("team1|{}", thread_sk(&t.id));
+        let pending: Message = store.get(&key);
+        assert!(pending.pending && pending.role == "assistant");
+        assert_eq!(pending.content, chat_agent::STILL_CHECKING);
+        assert_eq!(store.get::<Thread>(&tkey).messages, 6);
+        let done = Message {
+            grounded: true,
+            ..keeper.answer_msg("One path is slow all day [S1].", false)
+        };
+        keeper.finish(&done).await.unwrap();
+        // Same place: three records (question, answer, thread), the answer replaced.
+        assert_eq!(store.rows.lock().unwrap().len(), 3);
+        let fin: Message = store.get(&key);
+        assert!(!fin.pending);
+        assert_eq!(fin.seq, 5);
+        assert!(fin.content.starts_with("One path is slow all day"));
+        assert_eq!(store.get::<Thread>(&tkey).messages, 6);
+    }
+
+    /// The model goes down after the pending answer was kept: the pending
+    /// answer is replaced by the line saying it couldn't finish.
+    #[tokio::test]
+    async fn a_run_that_fails_after_the_pending_answer_leaves_no_pending_answer() {
+        use chat_agent::Background;
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        let out: Option<()> = settled(&keeper, async {
+            keeper.started(chat_agent::STILL_CHECKING).await;
+            None
+        })
+        .await;
+        assert!(out.is_none());
+        let m: Message = store.get(&format!("team1|{}", message_sk(&t.id, 5)));
+        assert!(!m.pending && !m.grounded, "{m:?}");
+        assert_eq!(m.content, COULDNT_FINISH);
+    }
+
+    /// A run that panics after the pending answer was kept: the same.
+    #[tokio::test]
+    async fn a_run_that_panics_after_the_pending_answer_leaves_no_pending_answer() {
+        use chat_agent::Background;
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        let out: Option<()> = settled(&keeper, async {
+            keeper.started(chat_agent::STILL_CHECKING).await;
+            panic!("a tool broke");
+        })
+        .await;
+        assert!(out.is_none());
+        let m: Message = store.get(&format!("team1|{}", message_sk(&t.id, 5)));
+        assert!(!m.pending);
+        assert_eq!(m.content, COULDNT_FINISH);
+    }
+
+    /// The finished answer can't be written after the pending one was: the
+    /// pending one is settled on the next try, never left as it was.
+    #[tokio::test]
+    async fn a_finished_answer_that_cant_be_kept_leaves_no_pending_answer() {
+        use chat_agent::Background;
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        keeper.started(chat_agent::STILL_CHECKING).await;
+        store
+            .fail_writes
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let done = keeper.answer_msg("One path is slow all day [S1].", false);
+        assert!(keeper.finish(&done).await.is_err());
+        let m: Message = store.get(&format!("team1|{}", message_sk(&t.id, 5)));
+        assert!(!m.pending);
+        assert_eq!(m.content, COULDNT_FINISH);
+    }
+
+    /// A run that fails before any pending answer writes nothing.
+    #[tokio::test]
+    async fn a_run_that_fails_in_the_foreground_keeps_nothing() {
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        let out: Option<()> = settled(&keeper, async { None }).await;
+        assert!(out.is_none());
+        assert!(store.rows.lock().unwrap().is_empty());
+    }
+
+    /// While the answer runs in the background the asker renames and pins
+    /// the thread and asks a follow-up (two more messages). The finished
+    /// answer keeps all of it: the count never goes back.
+    #[tokio::test]
+    async fn a_finished_answer_keeps_what_changed_on_the_thread_meanwhile() {
+        use chat_agent::Background;
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let keeper = keeper_on(&store, &t);
+        keeper.started(chat_agent::STILL_CHECKING).await;
+        let tkey = format!("team1|{}", thread_sk(&t.id));
+        let mut now_thread: Thread = store.get(&tkey);
+        now_thread.title = "Search alarm".into();
+        now_thread.pinned = true;
+        now_thread.messages = 8;
+        store.set(&tkey, &now_thread);
+        let done = keeper.answer_msg("One path is slow all day [S1].", false);
+        keeper.finish(&done).await.unwrap();
+        let kept: Thread = store.get(&tkey);
+        assert_eq!(kept.messages, 8);
+        assert!(kept.pinned);
+        assert_eq!(kept.title, "Search alarm");
+    }
+
+    /// A follow-up lands between the thread's read and its write: the write
+    /// is refused, the thread is read again, and the follow-up's count stays.
+    #[tokio::test]
+    async fn a_thread_write_raced_by_a_follow_up_is_redone_on_the_thread_as_it_is() {
+        let store = MemKeep::default();
+        let t = thread("u1", false);
+        let tkey = format!("team1|{}", thread_sk(&t.id));
+        store.set(
+            &tkey,
+            &Thread {
+                messages: 6,
+                ..t.clone()
+            },
+        );
+        let key = tkey.clone();
+        *store.meanwhile.lock().unwrap() = Some(Box::new(move |rows| {
+            let mut th: Thread = serde_json::from_str(&rows[&key]).unwrap();
+            th.messages = 10;
+            th.shared = true;
+            rows.insert(key, serde_json::to_string(&th).unwrap());
+        }));
+        keep_thread(&store, "team1", &t, 6).await.unwrap();
+        let kept: Thread = store.get(&tkey);
+        assert_eq!(kept.messages, 10);
+        assert!(kept.shared);
+    }
+
+    /// A pending answer whose run can't be going any more reads as
+    /// unfinished; a recent one stays pending.
+    #[test]
+    fn a_pending_answer_left_by_a_stopped_run_reads_as_unfinished() {
+        let at = chrono::Utc::now();
+        let old = (at - chrono::Duration::seconds(STALE_PENDING.as_secs() as i64 + 1)).to_rfc3339();
+        let recent = (at - chrono::Duration::seconds(30)).to_rfc3339();
+        let mut msgs = vec![
+            Message {
+                seq: 1,
+                pending: true,
+                at: old,
+                content: chat_agent::STILL_CHECKING.into(),
+                ..Default::default()
+            },
+            Message {
+                seq: 3,
+                pending: true,
+                at: recent,
+                content: chat_agent::STILL_CHECKING.into(),
+                ..Default::default()
+            },
+        ];
+        settle_stale(&mut msgs, at);
+        assert!(!msgs[0].pending && msgs[0].content == COULDNT_FINISH);
+        assert!(msgs[1].pending);
     }
 
     #[test]
