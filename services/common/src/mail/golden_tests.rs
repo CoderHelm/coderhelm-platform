@@ -79,12 +79,15 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             json!({"ticket": "Runs stop after the build step", "note": "Fixed in v0.8.1: update when you can.", "link": format!("{APP}/support/ticket/?id=7")}),
             Some("Acme"),
         ),
+        ("weekly_summary", "weekly_summary", weekly(), Some("Acme")),
+        // What an install older than the summary's items still sends.
         (
-            "weekly_summary",
+            "weekly_summary_legacy",
             "weekly_summary",
             json!({
-                "team": "Platform", "period": "Oct 19 to Oct 25", "merged": 14, "runs": 22,
-                "reviews": 31, "waiting": 2, "highlights": "Billing page shipped.\nFlaky test in api fixed.",
+                "team": "Acme Books", "period": "Nov 16 to Nov 22", "merged": 7, "runs": 9,
+                "reviews": 12, "waiting": 2,
+                "highlights": "Merged: Show the gift wrap option at checkout\nMerged: Fix the paperback price rounding",
                 "link": format!("{APP}/"), "unsubscribe": format!("{APP}/unsubscribe/?t=SIGNED"),
             }),
             Some("Acme"),
@@ -265,6 +268,35 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
     ]
 }
 
+/// A week at an invented bookstore: two things waiting on a person, five
+/// merged pull requests in three repositories, and last week's numbers.
+fn weekly() -> Value {
+    let run = |id: &str| format!("{APP}/runs/detail/?id={id}");
+    json!({
+        "team": "Acme Books", "period": "Nov 16 to Nov 22", "merged": 7, "runs": 9,
+        "reviews": 12, "waiting": 6,
+        "prev_merged": 4, "prev_runs": 9, "prev_reviews": 15,
+        "link": format!("{APP}/"), "runs_link": format!("{APP}/"),
+        "settings": format!("{APP}/settings/notifications/"),
+        "unsubscribe": format!("{APP}/unsubscribe/?t=SIGNED"),
+        "need1_title": "Which shipping zones get free delivery over $35?", "need1_repo": "acme/storefront",
+        "need1_link": run("R101"), "need1_why": "answer",
+        "need2_title": "Add a reading list export to the account page", "need2_repo": "acme/storefront",
+        "need2_link": run("R102"), "need2_why": "review",
+        "merged1_title": "BOOK-142 Show the gift wrap option at checkout", "merged1_repo": "acme/storefront",
+        "merged1_link": run("R091"),
+        "merged2_title": "Fix the paperback price rounding", "merged2_repo": "acme/storefront",
+        "merged2_link": run("R092"),
+        "merged3_title": "Retry the warehouse stock sync after a timeout", "merged3_repo": "acme/inventory",
+        "merged3_link": run("R093"),
+        "merged4_title": "Cache the bestseller list for ten minutes", "merged4_repo": "acme/storefront",
+        "merged4_link": run("R094"),
+        "merged5_title": "Send the restock alert once per title", "merged5_repo": "acme/notifications",
+        "merged5_link": run("R095"),
+        "highlights": "Merged: BOOK-142 Show the gift wrap option at checkout",
+    })
+}
+
 fn golden_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mail/golden")
 }
@@ -396,4 +428,133 @@ fn a_cloudfront_install_still_gets_a_human_sender_name() {
     let label = super::relay::sender_label(None, None, None, 0);
     let from = naming::from_header(&naming::display_name(label.as_deref()), RELAY_FROM);
     assert_eq!(from, "\"CoderHelm\" <notifications@notify.coderhelm.com>");
+}
+
+/// Highlights are their own rows, each with its link, grouped under their
+/// repository; nothing runs together on one line.
+#[test]
+fn the_summary_lists_each_item_on_its_own_linked_row() {
+    let (_, r) = written("weekly_summary", &weekly(), Some("Acme"));
+    for (title, id) in [
+        ("BOOK-142 Show the gift wrap option at checkout", "R091"),
+        ("Fix the paperback price rounding", "R092"),
+        ("Retry the warehouse stock sync after a timeout", "R093"),
+        ("Cache the bestseller list for ten minutes", "R094"),
+        ("Send the restock alert once per title", "R095"),
+        ("Which shipping zones get free delivery over $35?", "R101"),
+    ] {
+        let row = format!("<a href=\"{APP}/runs/detail/?id={id}\"");
+        let at = r
+            .html
+            .find(&row)
+            .unwrap_or_else(|| panic!("{title}: no link"));
+        let cell = &r.html[r.html[..at].rfind("<td").unwrap()..];
+        let cell = &cell[..cell.find("</td>").unwrap()];
+        assert!(cell.contains(&escape(title)), "{title}: {cell}");
+        // One item per row: no other item's link in the same cell.
+        assert_eq!(cell.matches("<a href").count(), 1, "{cell}");
+        assert!(
+            r.text.contains(&format!("- {title}\n")),
+            "{title}\n{}",
+            r.text
+        );
+    }
+    // Grouped: each repository named once, storefront's items under it.
+    assert_eq!(r.html.matches(">acme/storefront</td>").count(), 1);
+    assert!(r.html.contains(">acme/inventory</td>"));
+    let text_store = r.text.find("acme/storefront\n- BOOK-142").unwrap();
+    let text_inv = r.text.find("acme/inventory\n- Retry").unwrap();
+    assert!(text_store < text_inv, "{}", r.text);
+    // Who or what each waiting item waits for, and the rest counted.
+    assert!(r.text.contains("Waiting for your answer · acme/storefront"));
+    assert!(r.text.contains("Waiting for a review · acme/storefront"));
+    assert!(r.text.contains("and 4 more"), "{}", r.text);
+    // The change since last week.
+    assert!(r.text.contains("Pull requests merged: 7 (+3 vs last week)"));
+    assert!(r.text.contains("Runs finished: 9 (same as last week)"));
+    assert!(r.text.contains("Reviews written: 12 (-3 vs last week)"));
+    // Needs you comes before the numbers and the merged list.
+    let needs = r.text.find("NEEDS YOU").unwrap();
+    assert!(needs < r.text.find("Pull requests merged:").unwrap());
+    assert!(needs < r.text.find("MERGED THIS WEEK").unwrap());
+}
+
+/// An older install's highlights still read as one item per row.
+#[test]
+fn an_older_installs_highlights_are_separate_rows() {
+    let case = cases()
+        .into_iter()
+        .find(|c| c.0 == "weekly_summary_legacy")
+        .unwrap();
+    let (_, r) = written("weekly_summary", &case.2, case.3);
+    assert_eq!(
+        r.html.matches(r#"class="ln item""#).count(),
+        2,
+        "{}",
+        r.html
+    );
+    assert!(r.text.contains("- Fix the paperback price rounding\n"));
+    assert!(r.text.contains("2 items are waiting on someone."));
+}
+
+/// The only button is the way in; unsubscribing is a small footer link in
+/// every email, never the primary button.
+#[test]
+fn unsubscribe_is_never_the_primary_button() {
+    for (name, template, params, org) in cases() {
+        let (_, r) = written(template, &params, org);
+        let buttons = r.html.matches("<td align=\"center\" bgcolor=").count();
+        assert!(buttons <= 1, "{name}: {buttons} primary buttons");
+        if let Some(at) = r.html.find("<td align=\"center\" bgcolor=") {
+            let button = &r.html[at..at + r.html[at..].find("</td>").unwrap()];
+            assert!(!button.contains("unsubscribe"), "{name}: {button}");
+        }
+        if let Some(u) = params.get("unsubscribe").and_then(Value::as_str) {
+            let at = r.html.find(&format!("href=\"{}\"", escape(u))).unwrap();
+            let footer = r.html.rfind("</table>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\" class=\"t3\"").unwrap();
+            assert!(
+                at > footer,
+                "{name}: the unsubscribe link is above the footer"
+            );
+            assert!(!r.text.contains("Stop these emails"), "{name}");
+            let foot = &r.text[r.text.rfind("\n--\n").unwrap()..];
+            assert!(
+                foot.contains(&format!("Unsubscribe: {u}")),
+                "{name}: {foot}"
+            );
+        }
+    }
+}
+
+/// The plain-text part reads on its own: a heading, every link written
+/// out, no HTML, and the footer after a signature line.
+#[test]
+fn the_plain_text_part_stands_on_its_own() {
+    for (name, template, params, org) in cases() {
+        let (_, r) = written(template, &params, org);
+        assert!(
+            !r.text.contains('<') || template == "support_update",
+            "{name}"
+        );
+        assert!(
+            !r.text.contains("&amp;") && !r.text.contains("&#39;"),
+            "{name}"
+        );
+        assert!(r.text.contains("\n\n--\n"), "{name}: footer");
+        assert!(r.text.lines().all(|l| l.chars().count() <= 400), "{name}");
+        let first = r.text.lines().next().unwrap();
+        let c = first.chars().next().unwrap();
+        assert!(c.is_uppercase() || c.is_ascii_digit(), "{name}: {first}");
+    }
+    let (_, r) = written("weekly_summary", &weekly(), Some("Acme"));
+    assert!(
+        r.text
+            .starts_with("Your week with CoderHelm\nAcme Books · Nov 16 to Nov 22\n\n"),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains(&format!("  {APP}/runs/detail/?id=R091")));
+    assert!(r.text.contains(&format!("Open CoderHelm: {APP}/")));
+    // Small enough that no mail app clips it.
+    assert!(r.html.len() < 80_000, "{}", r.html.len());
 }

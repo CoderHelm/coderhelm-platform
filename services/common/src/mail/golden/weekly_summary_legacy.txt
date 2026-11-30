@@ -1,0 +1,27 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: your week: 7 merged, 9 runs
+
+Your week with CoderHelm
+Acme Books · Nov 16 to Nov 22
+
+7 pull requests merged, 9 runs finished and 12 reviews written.
+
+NEEDS YOU · 2
+2 items are waiting on someone. The Runs page lists them, oldest first.
+
+Pull requests merged: 7
+Runs finished: 9
+Reviews written: 12
+
+MERGED THIS WEEK · 7
+- Show the gift wrap option at checkout
+- Fix the paperback price rounding
+
+and 5 more
+
+Open CoderHelm: https://helm.example.org/
+
+--
+You get this every Monday because weekly summaries are on for your account on this install.
+Unsubscribe: https://helm.example.org/unsubscribe/?t=SIGNED
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
