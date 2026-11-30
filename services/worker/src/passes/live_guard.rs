@@ -441,6 +441,7 @@ impl LiveFacts {
                     path: u.path.clone(),
                     origin: u.origin.clone(),
                     missing: u.missing.clone(),
+                    opened: String::new(),
                 }
                 .body(),
             );

@@ -140,9 +140,10 @@ pub fn judge(findings: &mut [Finding], facts: &Facts<'_>) -> Vec<Made> {
             continue;
         }
         let actionable_matters = f.holds_merge() || super::review_rules::check_started(f).is_some();
-        let why = actionable_matters
-            .then(|| unactionable(f))
-            .flatten()
+        // Rule 0: a required rule whose premise nobody checked against the
+        // repository is a note (`review_rules::unchecked_premise`).
+        let why = super::review_rules::unchecked_premise(f)
+            .or_else(|| actionable_matters.then(|| unactionable(f)).flatten())
             .or_else(|| moved(f, facts.earlier))
             .or_else(|| opposite(f, facts.earlier))
             .or_else(|| deferred(f, facts.deferred, facts.changed_since_previous))

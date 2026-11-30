@@ -1,0 +1,31 @@
+{
+  "name": "a spec that opens another company's page and clicks a test id there still needs a probe",
+  "about": "The mirror of the mocked data case: the spec navigates to a payment vendor's checkout and clicks a test id on it, and no probe of that page observed the id. The probe gate holds it by rule.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "dashboard/package.json",
+      "dashboard/playwright.config.ts",
+      "dashboard/src/app/checkout/page.tsx",
+      "dashboard/e2e/pay.spec.ts"
+    ],
+    "own": [
+      "bookstore.example.org"
+    ],
+    "ticket": "Cover paying on the vendor's checkout.",
+    "files": [
+      {
+        "path": "dashboard/e2e/pay.spec.ts",
+        "status": "added",
+        "patch": "@@ -0,0 +1,5 @@\n+import { test } from \"@playwright/test\";\n+test(\"pays on the vendor's checkout\", async ({ page }) => {\n+  await page.goto(\"https://checkout.pay-vendor.test/session/1\");\n+  await page.getByTestId(\"pay-now\").click();\n+});\n",
+        "head": "import { test } from \"@playwright/test\";\ntest(\"pays on the vendor's checkout\", async ({ page }) => {\n  await page.goto(\"https://checkout.pay-vendor.test/session/1\");\n  await page.getByTestId(\"pay-now\").click();\n});"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "Selectors on `checkout.pay-vendor.test` that no probe observed"
+    ],
+    "holding": 1
+  }
+}
