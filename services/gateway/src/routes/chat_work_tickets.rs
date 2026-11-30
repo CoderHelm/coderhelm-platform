@@ -413,7 +413,7 @@ mod tests {
             if body["keys"].is_array() {
                 (
                     200,
-                    json!({"issues": [{"key": "ABC-7", "summary": "Embed the portal", "status": "In Review",
+                    json!({"issues": [{"key": "ABC-7", "summary": "Add gift cards", "status": "In Review",
                     "assignee": "Dana", "updated": "2026-11-12T10:00:00.000+0000",
                     "comments": [{"author": "Dana", "created": "2026-11-12", "text": "PR is up"}],
                     "links": [{"title": "PR #5", "url": "https://github.com/acme/web/pull/5"}]}]}),
@@ -436,7 +436,7 @@ mod tests {
             Some("https://team.atlassian.net/browse/ABC-7")
         );
         assert_eq!(t.as_of, "2026-11-12T10:00:00.000+0000");
-        let none = ask_jira(&gh, &app(), &[], Some("portal")).await.unwrap();
+        let none = ask_jira(&gh, &app(), &[], Some("gift")).await.unwrap();
         assert!(none.is_empty());
         assert!(ask_jira(&gh, &app(), &[], None).await.unwrap().is_empty());
         // The secret never shows in a log.
@@ -446,20 +446,8 @@ mod tests {
     #[test]
     fn tickets_come_from_the_runs_when_jira_cant_say() {
         let runs = vec![
-            record(&run(
-                "02",
-                "running",
-                "ABC-7",
-                "Embed the portal",
-                "acme/web",
-            )),
-            record(&run(
-                "01",
-                "failed",
-                "ABC-7",
-                "Embed the portal",
-                "acme/web",
-            )),
+            record(&run("02", "running", "ABC-7", "Add gift cards", "acme/web")),
+            record(&run("01", "failed", "ABC-7", "Add gift cards", "acme/web")),
             record(&{
                 let mut r = run("00", "completed", "GH-4", "Fix the footer", "acme/web");
                 r.insert(

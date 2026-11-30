@@ -1,11 +1,11 @@
 //! Team lessons on where a fix belongs.
 //!
 //! When people close CoderHelm's pull request without merging it, or say on
-//! the PR or the ticket that the fix was somewhere else (a setting in the
-//! booking system, an entry in the CMS), a model reads what happened and, when
-//! the fix did belong outside this code, writes one lesson for the next
-//! similar ticket: "Classes missing from the site are often because the
-//! semester is not available on web in the booking system; check that first."
+//! the PR or the ticket that the fix was somewhere else (a setting in a
+//! supplier's system, an entry in the CMS), a model reads what happened and,
+//! when the fix did belong outside this code, writes one lesson for the next
+//! similar ticket: "Books missing from the store are often because the
+//! supplier marks the edition out of print; check that first."
 //! It is stored in the repository's memory (the same store the planner
 //! recalls from at the start of every run), tagged so the planner sees the
 //! team's lessons on their own, ahead of other learnings.
@@ -98,17 +98,17 @@ impl Judgment {
 
 const SYSTEM: &str = "You read what happened to an automated coding agent's pull request and \
      decide whether the fix belonged outside the code: in data or settings held in another \
-     system (a booking or scheduling system, a CMS, a ticket tool's configuration, a feature \
+     system (a supplier, billing or inventory system, a CMS, a ticket tool's configuration, a feature \
      flag service, a cloud console). Say yes only when people say so (\"the fix was in the \
-     booking system\", \"this was a setting, not code\") or when the planner's findings show the \
+     supplier's system\", \"this was a setting, not code\") or when the planner's findings show the \
      code works as designed, the data explains the symptom, and the pull request overrode that \
      data in code (for example a hardcoded list of record ids). A PR closed for any other reason \
      (duplicate, superseded, wrong approach inside the code, no longer needed) is not one. \
      When yes, write ONE lesson for the next similar ticket on this repository: start from the \
      symptom people report, name the system and the setting to check first, in plain words, as \
      a general rule. No record ids, names of people or customers, dates, or ticket numbers. \
-     Example: \"Classes missing from the site are often because their semester is not available \
-     on the web in the booking system; check that setting first.\" \
+     Example: \"Books missing from the store are often because the supplier marks their \
+     edition out of print; check that flag first.\" \
      Output ONLY a fenced ```json block: {\"fix_was_elsewhere\": bool, \"where\": \"the system, \
      or empty\", \"lesson\": \"the lesson, or empty\", \"also_wants_code_change\": bool \
      (a comment that also asks for a change to this PR's code)}.";
@@ -746,14 +746,14 @@ mod tests {
             crate::passes::fix_location::parse(crate::passes::fix_location::fixture::PLANNER_REPLY)
                 .unwrap();
         LessonContext {
-            ticket_title: "Saturday class missing from the site".into(),
-            ticket_body: "Program 12345 doesn't show.".into(),
+            ticket_title: "Illustrated Owl Songs missing from the store".into(),
+            ticket_body: "Title 31 doesn't show.".into(),
             plan_findings: crate::passes::fix_location::reviewer_context(&d),
-            pr_title: "Force program 12345 active".into(),
-            pr_body: "Adds FORCE_ACTIVE_PROGRAM_IDS = {\"12345\"}".into(),
+            pr_title: "Force title 31 listed".into(),
+            pr_body: "Adds FORCE_LISTED_TITLE_IDS = {\"31\"}".into(),
             comments: vec![(
                 "owner".into(),
-                "For this the fix was in the booking system.".into(),
+                "For this the fix was in the supplier's system.".into(),
             )],
             closed_unmerged: true,
         }
@@ -762,26 +762,26 @@ mod tests {
     #[test]
     fn the_judge_sees_the_ticket_the_findings_the_pr_and_the_people() {
         let p = prompt(&closed_case());
-        assert!(p.contains("Saturday class missing from the site"));
-        assert!(p.contains("Data shows: Term 678 has available_on_web = false"));
-        assert!(p.contains("Force program 12345 active"));
+        assert!(p.contains("Illustrated Owl Songs missing from the store"));
+        assert!(p.contains("Data shows: Edition 9 has in_print = false"));
+        assert!(p.contains("Force title 31 listed"));
         assert!(p.contains("closed without being merged"));
-        assert!(p.contains("- owner: For this the fix was in the booking system."));
+        assert!(p.contains("- owner: For this the fix was in the supplier's system."));
     }
 
     #[test]
     fn only_a_fix_that_was_elsewhere_is_remembered() {
         let j = parse_judgment(
-            "```json\n{\"fix_was_elsewhere\": true, \"where\": \"the booking system\", \
-             \"lesson\": \"Classes missing from the site are often because the semester is not \
-             available on web in the booking system; check that first.\", \
+            "```json\n{\"fix_was_elsewhere\": true, \"where\": \"the supplier's system\", \
+             \"lesson\": \"Books missing from the store are often because the supplier marks the \
+             edition out of print; check that first.\", \
              \"also_wants_code_change\": false}\n```",
         )
         .unwrap();
-        assert!(j.lesson_to_store().unwrap().starts_with("Classes missing"));
+        assert!(j.lesson_to_store().unwrap().starts_with("Books missing"));
         let reply = ack_reply(&j);
-        assert!(reply.starts_with("The fix belongs in the booking system"));
-        assert!(reply.contains("> Classes missing from the site"));
+        assert!(reply.starts_with("The fix belongs in the supplier's system"));
+        assert!(reply.contains("> Books missing from the store"));
         assert!(reply.contains("I'm not changing the code"));
 
         let other =
@@ -795,14 +795,16 @@ mod tests {
     fn the_closing_note_says_the_cause_and_where_the_fix_belongs() {
         let j = Judgment {
             fix_was_elsewhere: true,
-            where_: "the booking system".into(),
-            lesson: "Classes missing from the site are often because their term is not on the web."
+            where_: "the supplier's system".into(),
+            lesson: "Books missing from the store are often because their edition is out of print."
                 .into(),
             also_wants_code_change: false,
         };
         let n = closing_note(&j.where_, &j.lesson);
-        assert!(n.starts_with("Closing this pull request: the fix belongs in the booking system"));
-        assert!(n.contains("**Cause:** Classes missing"));
+        assert!(
+            n.starts_with("Closing this pull request: the fix belongs in the supplier's system")
+        );
+        assert!(n.contains("**Cause:** Books missing"));
         assert!(n.contains("deleted the branch"));
     }
 

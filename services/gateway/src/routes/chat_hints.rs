@@ -291,10 +291,8 @@ mod tests {
 
     #[test]
     fn a_quoted_title_and_the_word_latest_make_a_status_question() {
-        let h = read(
-            "What's the latest on \u{201c}Embed the booking portal on the signup pages\u{201d}?",
-        );
-        assert_eq!(h.quoted, ["Embed the booking portal on the signup pages"]);
+        let h = read("What's the latest on \u{201c}Add gift cards to the checkout page\u{201d}?");
+        assert_eq!(h.quoted, ["Add gift cards to the checkout page"]);
         assert!(h.status && h.about_work());
         assert!(h.tickets.is_empty() && h.prs.is_empty());
         let h = read("what's the latest on \"Fix the login redirect\"");
@@ -317,8 +315,9 @@ mod tests {
 
     #[test]
     fn a_pull_request_link_names_its_number_repository_and_comment() {
-        let h = read("is this comment accurate https://github.com/acme/web/pull/1450#issuecomment-6450165666");
-        assert_eq!(h.prs, [1450]);
+        let h =
+            read("is this comment accurate https://github.com/acme/web/pull/14#issuecomment-1001");
+        assert_eq!(h.prs, [14]);
         assert_eq!(h.repos, ["acme/web"]);
         assert!(h.comment_link && h.about_work());
         let h = read("look at https://github.com/acme/web/pull/7/files please");

@@ -1303,7 +1303,7 @@ fn says_no_look(t: &str) -> bool {
 /// the plan's tasks change.
 ///
 /// Only a real removal or rename is split into expand and contract: a
-/// migration that writes values (`UPDATE classes SET start_time = '08:00',
+/// migration that writes values (`UPDATE gift_cards SET expires_on = '2030-06-30',
 /// updated_at = now()`) or only adds a field runs any time and needs no
 /// release. A field counts as removed when the plan's own words remove,
 /// drop, rename or unset it (`text`: the plan's text, see
@@ -2475,19 +2475,19 @@ jobs:
         );
     }
 
-    /// A schedule data fix: one migration writes the right class time and
+    /// A data fix: one migration writes a gift card's right expiry and
     /// bumps `updated_at`. Writing a column is not removing it, so the plan
-    /// needs no expand and contract (a run once was sent back to split a
-    /// data fix because its release listed `updated_at`).
+    /// needs no expand and contract, even when its release lists
+    /// `updated_at`.
     #[test]
     fn writing_a_column_is_not_a_removal() {
-        let sql = "UPDATE class_schedule SET start_time = '08:00', updated_at = now() \
-                   WHERE class_id = 42;";
+        let sql = "UPDATE gift_cards SET expires_on = '2030-06-30', updated_at = now() \
+                   WHERE card_id = 7;";
         let t = touches(sql);
         assert!(t.removes.is_empty(), "{t:?}");
         assert!(!shows_removal(sql, None));
         assert!(!shows_removal(sql, Some("updated_at")));
-        let rows = "DELETE FROM class_schedule WHERE updated_at < now() - interval '1 year';";
+        let rows = "DELETE FROM gift_cards WHERE updated_at < now() - interval '1 year';";
         assert!(
             !shows_removal(rows, Some("updated_at")),
             "rows, not a field"
@@ -2496,16 +2496,16 @@ jobs:
         assert!(!shows_removal(soft, Some("updated_at")));
 
         let files = vec![(
-            "src/database/migrations/1783400000000-FixClassTime.ts".to_string(),
+            "src/database/migrations/1893400000000-FixGiftCardExpiry.ts".to_string(),
             "added".to_string(),
             format!("+await queryRunner.query(`{sql}`);"),
         )];
         assert!(diff_gaps(&files).is_empty(), "{:?}", diff_gaps(&files));
 
-        let plan_text = "Correct the Saturday class time from 9am to 8am with a data \
-                         migration that runs UPDATE class_schedule SET start_time = '08:00', \
-                         updated_at = now() for the one class.";
-        let paths = vec!["src/database/migrations/1783400000000-FixClassTime.ts".to_string()];
+        let plan_text = "Correct the gift card's expiry from May to June with a data \
+                         migration that runs UPDATE gift_cards SET expires_on = '2030-06-30', \
+                         updated_at = now() for the one card.";
+        let paths = vec!["src/database/migrations/1893400000000-FixGiftCardExpiry.ts".to_string()];
         assert!(gaps(None, &paths, plan_text, &repo()).is_empty());
         // The planner listed the column it writes as a changed field: still
         // no removal.
@@ -2522,13 +2522,13 @@ jobs:
         assert!(!g.contains("Plan two migrations"), "{g}");
         let same = Release {
             fields: vec![FieldChange {
-                old: vec!["start_time".into()],
-                new: "start_time".into(),
+                old: vec!["expires_on".into()],
+                new: "expires_on".into(),
                 types: vec![],
             }],
             ..Default::default()
         };
-        assert!(real_removals(&same, "Drop the start_time column").is_empty());
+        assert!(real_removals(&same, "Drop the expires_on column").is_empty());
     }
 
     #[test]

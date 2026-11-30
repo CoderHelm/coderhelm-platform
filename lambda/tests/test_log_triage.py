@@ -17,7 +17,7 @@ NOW_DT = datetime.fromtimestamp(NOW, tz=timezone.utc)
 
 def upstream_line(request_id):
     return (
-        f"[Nest] 1  - 11/14/2026, 2:26:14 PM   ERROR [AuthGuard] AxiosError: Request failed with "
+        f"[shop-api] pid 1 - 01/01/2030, 12:00:00 PM  ERROR [SessionCheck] HttpError: Request failed with "
         f"status code 503 GET http://identity.shop.internal/v1/session request_id={request_id}"
     )
 
@@ -187,8 +187,8 @@ class SharedCases(unittest.TestCase):
 
 class SeenAgain(unittest.TestCase):
     def test_two_lines_at_the_usual_rate_reopen_quietly(self):
-        """The card that said "Seen again: Request failed with 503" for two
-        lines of an error the service logs most days."""
+        """Two lines of an error the service logs most days reopen the
+        finding without a "Seen again" card."""
         first = stored(run(burst(3, 1), [])[0].puts[0])
         first.update(status="resolved", resolved_at=(NOW_DT - timedelta(hours=3)).isoformat(),
                      last_seen_at=(NOW_DT - timedelta(hours=20)).isoformat(), daily_lines=history(3, 5))

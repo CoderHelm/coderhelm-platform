@@ -3,12 +3,12 @@
   "about": "A ticket filed as a bug complains that a page lacks a filter; the planner's answer lost its fix_location block. The run asked a person where the fix belongs after spending its budget. The plan's tasks name this repository's files, so the run codes them and asks nothing.",
   "case": "ticket_route",
   "input": {
-    "title": "The class schedule page has no way to filter by coach",
-    "body": "Members keep complaining that they can't find a coach's classes on the schedule page.\n\n## Acceptance criteria\n- A coach filter on the schedule page\n- The filter keeps the chosen coach when the week changes",
+    "title": "The order history page has no way to filter by author",
+    "body": "Readers write in that they can't find the books they bought from one author in their order history.\n\n## Acceptance criteria\n- An author filter on the order history page\n- The filter keeps the chosen author when the page changes",
     "ticket_type": "Bug",
     "model_intent": "bug",
-    "planner_answer": "## Design\nAdd a coach filter to the schedule page and pass it to the classes query.\n\n## Tasks\n- [ ] apps/web/src/app/schedule/page.tsx: [modify] Add the coach filter\n- [ ] apps/web/src/lib/classes.ts: [modify] Filter the query by coach\n",
-    "tasks": "- [ ] apps/web/src/app/schedule/page.tsx: [modify] Add the coach filter\n- [ ] apps/web/src/lib/classes.ts: [modify] Filter the query by coach"
+    "planner_answer": "## Design\nAdd an author filter to the order history page and pass it to the orders query.\n\n## Tasks\n- [ ] apps/shop/src/app/orders/page.tsx: [modify] Add the author filter\n- [ ] apps/shop/src/lib/orders.ts: [modify] Filter the query by author\n",
+    "tasks": "- [ ] apps/shop/src/app/orders/page.tsx: [modify] Add the author filter\n- [ ] apps/shop/src/lib/orders.ts: [modify] Filter the query by author"
   },
   "expect": {
     "route": "code",

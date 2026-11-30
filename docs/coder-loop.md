@@ -8,15 +8,16 @@ in code, so the loop holds whatever the model writes.
 
 Two pull requests show what went wrong.
 
-- **A data-pipeline ticket** asked to link four slots to a second wing. The plan
-  added a second map and helpers beside the existing overrides map, and made an
-  insert-only link sync replace and delete links. The build added warnings, three
-  counters and a log level change in shared code, plus a test of several hundred
-  lines with fake hooks and an invented payload. The right change was four map entries, an insert
-  that does nothing on conflict, and one small test.
-- **A web ticket's** end-to-end tests for a vendor's embedded portal were rewritten
-  three times, each time on a guess about the vendor's page. When a criterion met
-  the vendor's behaviour, the test was changed instead of the page.
+- **A catalog ticket** asked to list a few books under a second category. The
+  plan added a second lookup table and helpers beside the existing one, and made
+  a link sync that only inserts replace and delete links. The build added
+  warnings, counters and a log level change in shared code, plus a long test
+  with fake hooks and an invented payload. The right change was a few table
+  entries, an insert that does nothing on conflict, and one small test.
+- **A web ticket's** end-to-end tests for a third-party payment widget were
+  rewritten more than once, each time on a guess about the widget's page. When
+  a criterion met the widget's behaviour, the test was changed instead of the
+  page.
 
 The causes were in the loop, not only in prompt wording:
 
@@ -65,7 +66,7 @@ The causes were in the loop, not only in prompt wording:
    body (`minimal_change::write_semantics`: a `DELETE`, an `ON CONFLICT DO
    UPDATE`, a delete-then-insert, a relation `.set(`). A plan that reuses a
    replacing helper on a path that only inserts today is sent back unless the
-   ticket asks to replace. The slots run's plan named the right map, then
+   ticket asks to replace. The catalog run's plan named the right table, then
    reused the link helper that deletes every link it isn't given.
 
    The plan also writes `## Criteria map`: one line for each acceptance
@@ -75,8 +76,8 @@ The causes were in the loop, not only in prompt wording:
    (`common::e2e_proof`). A plan without that line, or with a unit test in
    place of the end-to-end test, is sent back (`plan_shape::criteria_gaps`).
    Unit tests may go with it; they never replace it. A ticket once asked
-   for one chip on one page and got hundreds of lines of unit tests and no
-   test of the page (`incidents::cp_criteria_proven_both_ways`).
+   for one total on one page and got many unit tests and no test of the
+   page (`incidents::cp_criteria_proven_both_ways`).
 
    Whatever is still open after the one send-back stays on the decision.
 
@@ -125,8 +126,8 @@ The causes were in the loop, not only in prompt wording:
    The CI job chosen is the one whose tests run for the plan's files
    (`test_env::from_workflows_for`). A workflow filtered to other paths, or a
    job in a folder none of the files is in, is used only when nothing fits
-   better. A web change in a monorepo was once given a lambda's `npm ci` and
-   `npm test` (`incidents::cm_test_env_for_the_change`).
+   better. A web change in a monorepo was once given another package's install
+   and test commands (`incidents::cm_test_env_for_the_change`).
 
    Each new or changed test runs in the sandbox with and without the
    change (`habits_check`). A test the runner finds nothing in goes back to the
@@ -190,8 +191,8 @@ The causes were in the loop, not only in prompt wording:
      breaks callers outside the diff. Only a change to nothing but test
      files runs just those files. This step replaces the test line taken
      from the first workflow that had one. On one pull request that line was
-     another package's `npm test --passWithNoTests`: it reported "2 of 2
-     checks passed" while `vitest` on the touched files exited 1.
+     another package's test command, which passed with no tests while the
+     touched files' tests failed.
    - **Checks before every push** (`push_checks::before_push`, in the CI fix
      round before `round::land`). If the checks ran on the fix's last edit
      and passed, the fix is pushed and the commit records what ran. If they
@@ -224,7 +225,7 @@ The causes were in the loop, not only in prompt wording:
      sandbox. Any sentence that blames the missing log is replaced.
    - **Fixtures use looked-up ids, and tests are sized to the behaviour**
      (`minimal_change::made_up_ids`, `repeated_cases`, in the habits check).
-     Ids like `wing-a` or `id-1` are sent back when the run's lookups
+     Ids like `item-a` or `id-1` are sent back when the run's lookups
      returned real ids. Three or more added cases that differ only in their
      values are sent back as one case per behaviour. The size check (test
      lines against code lines) runs too; it fires on a run that added hundreds
@@ -322,8 +323,8 @@ The causes were in the loop, not only in prompt wording:
      be narrowed (`minimal_change::whole_path`). A `Wider than the ticket:`
      line keeps it, with the reason.
    - **Fail on the base.** Each new test runs on the base and on the head the
-     way CI runs it. That includes a CI loop such as `for t in tests/test_*.py;
-     do python "$t"` (`TestEnv::file_command`, `habits_check::file_cmd`). A
+     way CI runs it. That includes a CI loop that runs each test file in
+     turn (`TestEnv::file_command`, `habits_check::file_cmd`). A
      bug fix that no test was shown to fail on the base for says `Unverified:`
      in its description.
 

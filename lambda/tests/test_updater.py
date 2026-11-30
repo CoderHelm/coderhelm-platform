@@ -170,7 +170,7 @@ class Handler(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_opening_settings_reads_a_copy_older_than_two_minutes_again(self):
-        # 16:51 the hourly check read v1.1.0; 17:22 v1.2.0 is out.
+        # An hourly check read v1.1.0; half an hour later v1.2.0 is out.
         out = [rel("v1.1.0")]
         calls = []
         fetch = lambda r: calls.append(r) or list(out)

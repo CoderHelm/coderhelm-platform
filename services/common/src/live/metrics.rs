@@ -686,8 +686,8 @@ mod tests {
     #[test]
     fn waf_metrics_read_where_the_web_acl_publishes_them() {
         // A CloudFront web ACL: no Region dimension, published in us-east-1.
-        let cf = json!({"namespace":"AWS/WAFV2","metric":"CountedRequests","dimensions":{"WebACL":"example-web-acl","Rule":"ExampleCrawlerCount"},"stat":"Sum"});
-        let blocked = json!({"namespace":"AWS/WAFV2","metric":"BlockedRequests","dimensions":{"WebACL":"example-web-acl","Rule":"ExampleCrawlerBlock"},"stat":"Sum"});
+        let cf = json!({"namespace":"AWS/WAFV2","metric":"CountedRequests","dimensions":{"WebACL":"example-web-acl","Rule":"ExampleBotCount"},"stat":"Sum"});
+        let blocked = json!({"namespace":"AWS/WAFV2","metric":"BlockedRequests","dimensions":{"WebACL":"example-web-acl","Rule":"ExampleBotBlock"},"stat":"Sum"});
         let q = check_query(
             &[cf.clone(), blocked],
             Some(3600),
@@ -699,7 +699,7 @@ mod tests {
         .unwrap();
         assert_eq!(q.region.as_deref(), Some("us-east-1"));
         assert!(q.describe().contains(
-            "AWS/WAFV2 CountedRequests Sum [Rule=ExampleCrawlerCount, WebACL=example-web-acl]"
+            "AWS/WAFV2 CountedRequests Sum [Rule=ExampleBotCount, WebACL=example-web-acl]"
         ));
         // A regional web ACL: its Region dimension.
         let regional = json!({"namespace":"AWS/WAFV2","metric":"BlockedRequests","dimensions":{"WebACL":"api-acl","Rule":"ALL","Region":"eu-west-1"},"stat":"Sum"});

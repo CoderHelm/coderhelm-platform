@@ -731,19 +731,19 @@ mod tests {
     use super::*;
     use crate::upgrade_notes::CallSite;
 
-    const UPLOADS: &str = "import { Controller, Post, UseInterceptors } from '@lattice/common';\nimport { FileInterceptor } from '@lattice/platform-http';\n\n@Controller('files')\nexport class FilesController {\n  @Post('upload')\n  @UseInterceptors(FileInterceptor('document', { limits: { fileSize: 2 * 1024 * 1024 } }))\n  upload() {}\n\n  @Get(':id')\n  one() {}\n\n  @Delete(':id')\n  remove() {}\n}\n";
+    const UPLOADS: &str = "import { Controller, Post, UseInterceptors } from '@acme/http';\nimport { uploads } from '@acme/http-uploads';\n\nconst upload = uploads({ limits: { fileSize: 5 * 1024 * 1024 } });\n\n@Controller('covers')\nexport class CoversController {\n  @Post('upload')\n  @UseInterceptors(upload.single('cover'))\n  upload() {}\n\n  @Get(':isbn')\n  one() {}\n\n  @Delete(':isbn')\n  remove() {}\n}\n";
 
     #[test]
     fn routes_are_read_in_every_syntax_and_a_delete_is_never_probed() {
-        let r = routes("src/files.controller.ts", UPLOADS);
+        let r = routes("src/covers.controller.ts", UPLOADS);
         let got: Vec<(&str, &str)> = r
             .iter()
             .map(|x| (x.method.as_str(), x.path.as_str()))
             .collect();
-        assert_eq!(got, vec![("POST", "/files/upload"), ("GET", "/files/1")]);
+        assert_eq!(got, vec![("POST", "/covers/upload"), ("GET", "/covers/1")]);
         assert!(r[0].upload);
-        assert_eq!(r[0].field, "document");
-        assert_eq!(r[0].limit, Some(2 * 1024 * 1024));
+        assert_eq!(r[0].field, "cover");
+        assert_eq!(r[0].limit, Some(5 * 1024 * 1024));
         // Call style, with a parameter in braces.
         let r = routes(
             "src/api.js",
@@ -772,18 +772,16 @@ mod tests {
 
     #[test]
     fn an_upload_is_probed_small_and_over_the_limit_and_a_write_on_its_error_paths() {
-        let r = routes("src/files.controller.ts", UPLOADS);
+        let r = routes("src/covers.controller.ts", UPLOADS);
         let q = requests_for(&r[0]);
         assert_eq!(q.len(), 2);
-        assert_eq!(q[0].what, "a small upload in the field `document`");
-        assert!(q[0]
-            .body
-            .contains("name=\"document\"; filename=\"probe.txt\""));
+        assert_eq!(q[0].what, "a small upload in the field `cover`");
+        assert!(q[0].body.contains("name=\"cover\"; filename=\"probe.txt\""));
         assert_eq!(
             q[1].what,
-            "an upload over the size limit the file states (2048 KiB)"
+            "an upload over the size limit the file states (5120 KiB)"
         );
-        assert_eq!(q[1].pad_kb, 2048 + 64);
+        assert_eq!(q[1].pad_kb, 5120 + 64);
         assert!(q[1]
             .content_type
             .starts_with("multipart/form-data; boundary="));
@@ -920,18 +918,14 @@ mod tests {
         // The review's case: the status is the same, the 400 body is not.
         let reqs = two_requests();
         let base = vec![
-            answer(
-                400,
-                "aaaa",
-                r#"{"message":["name must be a string"],"error":"Bad Request"}"#,
-            ),
+            answer(400, "aaaa", r#"{"error":"title is required"}"#),
             answer(400, "cccc", r#"{"message":"Unexpected end of JSON input"}"#),
         ];
         let head = vec![
             answer(
                 400,
                 "bbbb",
-                r#"{"issues":[{"path":["name"],"code":"invalid_type"}]}"#,
+                r#"{"issues":[{"path":["title"],"code":"missing"}]}"#,
             ),
             answer(400, "cccc", r#"{"message":"Unexpected end of JSON input"}"#),
         ];
@@ -939,7 +933,7 @@ mod tests {
         assert_eq!(c[0].outcome, Outcome::Changed);
         assert!(c[0]
             .detail
-            .starts_with("body before `{\"message\":[\"name must be a string\"]"));
+            .starts_with("body before `{\"error\":\"title is required\"}"));
         assert_eq!(c[1].outcome, Outcome::Same);
         assert!(c[0].reached && c[1].reached);
         let b = Behaviour {

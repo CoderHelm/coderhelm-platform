@@ -1,12 +1,12 @@
 //! The plan is the smallest correct change, and says so in five sections.
 //!
-//! Two plans went wrong before a line was written. One, for linking four
-//! tours to a second activity, planned a new map and helpers beside the
-//! existing overrides map and a sync that "replaces" links, so the build
-//! deleted links nobody asked about. The other, for embedding a vendor's
-//! portal, planned end-to-end assertions about the vendor's page from
-//! guesses, and when the vendor's page broke a criterion ("no double
-//! scrollbars") it planned to change the test instead of the page.
+//! A plan can go wrong before a line is written. One that lists a few
+//! books under one more genre can plan a new map and helpers beside the
+//! existing one and a sync that "replaces" links, so the build deletes
+//! links nobody asked about. One that embeds a partner's widget can plan
+//! end-to-end assertions about the partner's page from guesses, and when
+//! that page breaks a criterion, plan to change the test instead of the
+//! page.
 //!
 //! Each plan now writes, in design.md:
 //!
@@ -69,8 +69,8 @@ embed, an API, a webhook payload) and how you measure it before writing against 
 `probe_page` tool for a page (its test ids, sizes, what is enabled), a read-only lookup for \
 data. Write `None: the change stays inside this repository` when there are none. Never plan \
 selectors, fields or behaviour of another company's system from a guess.\n\
-- `## Smallest change`: the change in a few lines (for example \"4 entries in \
-`TOUR_OVERRIDES`; an insert with `ON CONFLICT DO NOTHING` in the 3 write branches\"), and why \
+- `## Smallest change`: the change in a few lines (for example \"2 entries in \
+`GENRE_ALIASES`; an insert with `ON CONFLICT DO NOTHING` where the link is written\"), and why \
 nothing smaller does it.\n\
 - `## Proof`: the one test or check that shows it, sized to the change: the new behaviour and \
 that nothing else changed, through the real entry point, with real or probed data. When an \
@@ -689,17 +689,17 @@ mod tests {
         }
     }
 
-    const GOOD: &str = "## Reuse\n- `TOUR_MULTI_STOP_OVERRIDES` and `get_tour_multi_stop_names` in dags/tours/stops.py\n\n## Must not change\nNo deletes: existing links stay. Logging stays as it is.\n\n## Measure first\nNone: the change stays inside this repository.\n\n## Smallest change\n4 entries in `TOUR_MULTI_STOP_OVERRIDES`; in the 3 write branches insert links for `get_tour_multi_stop_names` with ON CONFLICT DO NOTHING.\n\n## Proof\nOne test: the 4 names get Food Tasting and their own activity, others only their own, nothing deleted.\n\n## Out of scope\nNone: the ticket names the four tours and nothing else.\n";
+    const GOOD: &str = "## Reuse\n- `BOOK_EXTRA_SHELF_OVERRIDES` and `get_book_extra_shelf_names` in catalog/shelves/links.py\n\n## Must not change\nNo deletes: existing links stay. Logging stays as it is.\n\n## Measure first\nNone: the change stays inside this repository.\n\n## Smallest change\n3 entries in `BOOK_EXTRA_SHELF_OVERRIDES`; where links are written, insert links for `get_book_extra_shelf_names` with ON CONFLICT DO NOTHING.\n\n## Proof\nOne test: the 3 titles get Poetry and their own genre, others only their own, nothing deleted.\n\n## Out of scope\nNone: the ticket names the three books and nothing else.\n";
 
     #[test]
     fn the_small_plan_passes() {
         let p = plan(
             GOOD,
-            "- [ ] dags/tours/stops.py: add 4 entries\n- [ ] tests/test_stops.py: one test",
+            "- [ ] catalog/shelves/links.py: add 3 entries\n- [ ] tests/test_links.py: one test",
         );
         assert!(plan_gaps(
             &p,
-            "Link four tours to Food Tasting as well as their activity",
+            "Shelve three books under Poetry as well as their genre",
             false,
             &[]
         )
@@ -729,17 +729,17 @@ mod tests {
     fn a_parallel_map_and_a_replacing_sync_are_rejected() {
         let design = GOOD.replace(
             "## Smallest change\n",
-            "## Smallest change\nAdd `TOUR_TASTING_OVERRIDES` and `get_tour_tasting_names`; the sync upserts links and deletes stale ones. Change the INFO log to debug.\n",
+            "## Smallest change\nAdd `BOOK_POETRY_OVERRIDES` and `get_book_poetry_names`; the sync upserts links and deletes stale ones. Change the INFO log to debug.\n",
         );
         let g = plan_gaps(
-            &plan(&design, "- [ ] dags/tours/stops.py: x"),
-            "Link four tours to Food Tasting",
+            &plan(&design, "- [ ] catalog/shelves/links.py: x"),
+            "Shelve three books under Poetry",
             false,
             &[],
         );
         assert!(
             g.iter().any(|l| l.contains(
-                "`TOUR_TASTING_OVERRIDES` next to the existing `TOUR_MULTI_STOP_OVERRIDES`"
+                "`BOOK_POETRY_OVERRIDES` next to the existing `BOOK_EXTRA_SHELF_OVERRIDES`"
             )),
             "{g:?}"
         );
@@ -751,11 +751,11 @@ mod tests {
     fn an_outside_page_is_measured_and_the_product_changes_first() {
         let design = GOOD.replace(
             "None: the change stays inside this repository.",
-            "The vendor portal is loaded in an iframe; we assume it has no inner scroll.",
-        ) + "\nIf the vendor scrolls, update the test to match the vendor.\n";
-        let ticket = "Embed the booking portal.\n\nAcceptance criteria:\n- No double scrollbars on desktop\n";
+            "The partner's reviews widget is loaded in an iframe; we assume it sizes itself.",
+        ) + "\nIf the widget overflows, update the test to match the widget.\n";
+        let ticket = "Embed the partner reviews widget on the book page.\n\nAcceptance criteria:\n- The widget never overflows its box\n";
         let g = plan_gaps(
-            &plan(&design, "- [ ] e2e/portal.spec.ts: x"),
+            &plan(&design, "- [ ] e2e/reviews-widget.spec.ts: x"),
             ticket,
             false,
             &[],
@@ -771,15 +771,15 @@ mod tests {
         );
         let measured = design
             .replace(
-                "we assume it has no inner scroll",
+                "we assume it sizes itself",
                 "probe_page measured the frame and its test ids",
             )
             .replace(
-                "If the vendor scrolls, update the test to match the vendor.",
+                "If the widget overflows, update the test to match the widget.",
                 "",
             );
         assert!(plan_gaps(
-            &plan(&measured, "- [ ] e2e/portal.spec.ts: x"),
+            &plan(&measured, "- [ ] e2e/reviews-widget.spec.ts: x"),
             ticket,
             false,
             &[]
@@ -790,20 +790,19 @@ mod tests {
     #[test]
     fn the_tickets_words_become_searches() {
         let t = ticket_terms(
-            "Link full-day tours to Food Tasting",
-            "These tours should also show under Food Tasting: \"Harbor Day Tour\", \"Market Week\". See `TOUR_MULTI_STOP_OVERRIDES`.",
+            "Shelve the illustrated editions under Poetry",
+            "These books should also show under Poetry: \"Owl Songs\", \"Paper Moons\". See `BOOK_EXTRA_SHELF_OVERRIDES`.",
         );
-        assert_eq!(t[0], "TOUR_MULTI_STOP_OVERRIDES");
-        assert!(t.contains(&"Harbor Day Tour".to_string()));
-        assert!(t.contains(&"Tasting".to_string()));
+        assert_eq!(t[0], "BOOK_EXTRA_SHELF_OVERRIDES");
+        assert!(t.contains(&"Owl Songs".to_string()));
+        assert!(t.contains(&"Poetry".to_string()));
         let names = existing_names(&[(
-            "Food Tasting".into(),
-            vec!["dags/tours/stops.py\nTOUR_MULTI_STOP_OVERRIDES = {".into()],
+            "Poetry".into(),
+            vec!["catalog/shelves/links.py\nBOOK_EXTRA_SHELF_OVERRIDES = {".into()],
         )]);
-        assert_eq!(names, vec!["TOUR_MULTI_STOP_OVERRIDES"]);
+        assert_eq!(names, vec!["BOOK_EXTRA_SHELF_OVERRIDES"]);
         assert!(
-            existing_block(&[("Food Tasting".into(), vec!["dags/a.py".into()])])
-                .contains("## Reuse")
+            existing_block(&[("Poetry".into(), vec!["catalog/a.py".into()])]).contains("## Reuse")
         );
     }
 }

@@ -3053,7 +3053,7 @@ mod tests {
     /// over the limit), and fine print too long for one answer, in a field
     /// only the deployed schema names.
     fn huge_policy() -> Value {
-        let filler = "Members agree to the facility rules described in this section, including guest passes and locker use. ".repeat(3);
+        let filler = "Customers agree to the store terms described in this section, including gift card balances and return windows. ".repeat(3);
         let body: Vec<Value> = (0..400)
             .map(|i| {
                 if i == 399 {
@@ -3080,7 +3080,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         json!({"_id": "policy-1", "_type": "policy", "_rev": "r1", "_updatedAt": "2026-10-01T00:00:00Z",
-            "title": "Membership policy", "body": body, "sections": sections, "fineprint": fineprint})
+            "title": "Returns policy", "body": body, "sections": sections, "fineprint": fineprint})
     }
 
     /// The value at a GROQ path the piece reader writes
@@ -3222,7 +3222,7 @@ mod tests {
         let src = source(&["dataset:abc123:production"]);
         let item = Listed {
             external_id: stable_id("abc123", "production", "policy-1"),
-            title: "Membership policy".into(),
+            title: "Returns policy".into(),
             ..Default::default()
         };
         let d = c.fetch(&src, &item).await.expect("read in pieces");
@@ -3243,11 +3243,11 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} missing from the passages");
         }
-        assert_eq!(d.title, "Membership policy");
+        assert_eq!(d.title, "Returns policy");
         assert_eq!(d.updated_at, "2026-10-01T00:00:00Z");
         // Put back together exactly: the same text a whole read would give.
         let map = type_map(&json!({}), "policy");
-        let whole: String = doc_sections(&doc, "Membership policy", &map)
+        let whole: String = doc_sections(&doc, "Returns policy", &map)
             .iter()
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>()

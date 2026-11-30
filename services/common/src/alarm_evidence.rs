@@ -6,7 +6,7 @@
 //! matched, from WAF's sampled requests (the last three hours), and, when the
 //! web ACL logs to CloudWatch Logs, the TLS fingerprints (JA3, JA4) and user
 //! agents of the matching requests from its logs. A count rule that watches
-//! for a client that got past a block rule (a crawler that changed its
+//! for a client that got past a block rule (a bot that changed its
 //! signature) is fixed by updating the block rule's match to what these say.
 //!
 //! Reads only: `wafv2:ListWebACLs`, `wafv2:GetSampledRequests`,
@@ -1419,11 +1419,11 @@ async fn fingerprints(
 mod tests {
     use super::*;
 
-    const BODY: &str = "- Alarm: example-crawler-signature-drift\n\
+    const BODY: &str = "- Alarm: example-bot-signature-drift\n\
         - State: ALARM (was OK)\n\
-        - Description: ExampleCrawlerCount counts requests ExampleCrawlerBlock didn't block.\n\
+        - Description: ExampleBotCount counts requests ExampleBotBlock didn't block.\n\
         - Metric: AWS/WAFV2 / CountedRequests\n\
-        - Dimensions: WebACL=example-web-acl, Rule=ExampleCrawlerCount, Region=us-east-1\n";
+        - Dimensions: WebACL=example-web-acl, Rule=ExampleBotCount, Region=us-east-1\n";
 
     #[test]
     fn a_waf_alarm_names_its_web_acl_rule_and_region() {
@@ -1431,7 +1431,7 @@ mod tests {
             waf_alarm(BODY),
             Some(WafAlarm {
                 web_acl: "example-web-acl".into(),
-                rule: "ExampleCrawlerCount".into(),
+                rule: "ExampleBotCount".into(),
                 region: Some("us-east-1".into()),
             })
         );
@@ -1444,7 +1444,7 @@ mod tests {
             None
         );
         assert_eq!(
-            waf_alarm(&BODY.replace("Rule=ExampleCrawlerCount", "Rule=a/\"b")),
+            waf_alarm(&BODY.replace("Rule=ExampleBotCount", "Rule=a/\"b")),
             None
         );
     }
@@ -1490,8 +1490,8 @@ mod tests {
 
     #[test]
     fn the_log_query_and_destination_are_read_safely() {
-        let q = insights_query("ExampleCrawlerCount").unwrap();
-        assert!(q.contains("\"ruleId\":\"ExampleCrawlerCount\""));
+        let q = insights_query("ExampleBotCount").unwrap();
+        assert!(q.contains("\"ruleId\":\"ExampleBotCount\""));
         assert!(q.contains("ja3Fingerprint, ja4Fingerprint, ua"));
         assert_eq!(insights_query("a/ | fields @message"), None);
         assert_eq!(
@@ -1551,7 +1551,7 @@ mod tests {
         );
         // 2026-11-17 12:00 UTC, three hours back.
         let end = 1_794_916_800;
-        let q = athena_query(&t, "ExampleCrawlerCount", end - WINDOW_SECS, end).unwrap();
+        let q = athena_query(&t, "ExampleBotCount", end - WINDOW_SECS, end).unwrap();
         assert!(q.contains("FROM \"acme_waf_logs\".\"waf_logs\""), "{q}");
         assert!(
             q.contains("\"timestamp\" BETWEEN 1794906000000 AND 1794916800000"),
@@ -1561,8 +1561,8 @@ mod tests {
             q.contains("\"log_time\" BETWEEN '2026/11/17/09' AND '2026/11/17/12'"),
             "{q}"
         );
-        assert!(q.contains("terminatingruleid = 'ExampleCrawlerCount'"));
-        assert!(q.contains("r.ruleid = 'ExampleCrawlerCount'"));
+        assert!(q.contains("terminatingruleid = 'ExampleBotCount'"));
+        assert!(q.contains("r.ruleid = 'ExampleBotCount'"));
         assert!(q.contains("LIMIT 20"));
         for kept in [
             "ja4fingerprint AS ja4",
@@ -1593,14 +1593,14 @@ mod tests {
         assert_eq!(athena_query(&t, "a' OR 1=1 --", 0, 1), None);
         let mut bad = waf_log_table();
         bad.table = "waf\"; DROP".into();
-        assert_eq!(athena_query(&bad, "ExampleCrawlerCount", 0, 1), None);
+        assert_eq!(athena_query(&bad, "ExampleBotCount", 0, 1), None);
         let mut other = waf_log_table();
         other.columns.retain(|c| c != "httprequest");
-        assert_eq!(athena_query(&other, "ExampleCrawlerCount", 0, 1), None);
+        assert_eq!(athena_query(&other, "ExampleBotCount", 0, 1), None);
         // An older table without fingerprint columns still reads.
         let mut old = waf_log_table();
         old.columns.retain(|c| !c.ends_with("fingerprint"));
-        let q = athena_query(&old, "ExampleCrawlerCount", 0, 1).unwrap();
+        let q = athena_query(&old, "ExampleBotCount", 0, 1).unwrap();
         assert!(q.contains("CAST(NULL AS varchar) AS ja4"));
     }
 
@@ -1640,7 +1640,7 @@ mod tests {
             row(&[
                 "t13d1516h2_8daaf6152771_e5627efa2ab1",
                 "773906b0efdefa24a7f2b8eb6985bf37",
-                "CrawlerA/3.1",
+                "ScraperBot/2.0",
                 "en-US",
                 "/listings/42",
                 "false",
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("812 requests"));
         assert!(lines[0].contains("JA4 t13d1516h2_8daaf6152771_e5627efa2ab1"));
-        assert!(lines[0].contains("CrawlerA/3.1"));
+        assert!(lines[0].contains("ScraperBot/2.0"));
         assert!(lines[0].contains("no cookie"));
         assert_eq!(
             athena_lines(&rows[..1]),

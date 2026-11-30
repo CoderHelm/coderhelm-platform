@@ -68,17 +68,17 @@ impl Fake {
             )],
         );
         code_hits.insert(
-            "class_index".to_string(),
+            "title_index".to_string(),
             vec![
                 code(
                     "acme/ledger-api",
-                    "src/search/classes.service.ts",
-                    "'class_index'",
+                    "src/search/titles.service.ts",
+                    "'title_index'",
                 ),
                 code(
                     "acme/data-jobs",
-                    "dags/class_index_sync.py",
-                    "INDEX = \"class_index\"",
+                    "jobs/title_index_sync.py",
+                    "INDEX = \"title_index\"",
                 ),
             ],
         );
@@ -182,8 +182,8 @@ fn index_finding() -> Finding {
     finding(
         "idx",
         "/ecs/prod-ledger-api",
-        "OpenSearch class_index index missing (404) in /ecs/prod-ledger-api",
-        "search on class_index failed (attempt 1/4, status=404, error=ResponseError):",
+        "OpenSearch title_index index missing (404) in /ecs/prod-ledger-api",
+        "search on title_index failed (attempt 1/4, status=404, error=ResponseError):",
         "2030-03-12T05:24:23.261Z",
         "2030-03-12T05:26:38.950Z",
     )
@@ -249,16 +249,16 @@ fn the_lines_say_what_broke() {
     assert_eq!(s[0].kind, ErrorKind::DnsNotFound);
     assert_eq!(s[0].host, OLD_HOST);
     let s =
-        signals(&["search on class_index failed (attempt 1/4, status=404, error=ResponseError):"]);
+        signals(&["search on title_index failed (attempt 1/4, status=404, error=ResponseError):"]);
     assert_eq!(
         (s[0].kind, s[0].index.as_str()),
-        (ErrorKind::IndexMissing, "class_index")
+        (ErrorKind::IndexMissing, "title_index")
     );
     let s = signals(&[
-        r#"ResponseError: index_not_found_exception: [index_not_found_exception] Reason: no such index [class_index]"#,
+        r#"ResponseError: index_not_found_exception: [index_not_found_exception] Reason: no such index [title_index]"#,
     ]);
-    assert_eq!(s[0].index, "class_index");
-    let s = signals(&["search on class_index returned 503, retrying in 143ms"]);
+    assert_eq!(s[0].index, "title_index");
+    let s = signals(&["search on title_index returned 503, retrying in 143ms"]);
     assert!(s.iter().all(|x| x.kind != ErrorKind::IndexMissing));
     let s = signals(&["[OpenSearchService] TimeoutError: Request timed out"]);
     assert_eq!(s[0].kind, ErrorKind::Timeout);
@@ -356,11 +356,11 @@ async fn a_missing_index_after_a_new_domain_is_data_with_the_pipeline_named() {
     assert_eq!(d.resource, "ledger-os-opt");
     assert_eq!(
         d.summary,
-        "The new OpenSearch domain ledger-os-opt has no class_index index yet, so /ecs/prod-ledger-api gets 404s."
+        "The new OpenSearch domain ledger-os-opt has no title_index index yet, so /ecs/prod-ledger-api gets 404s."
     );
     assert_eq!(
         d.steps,
-        vec!["Rerun class_index_sync (dags/class_index_sync.py in acme/data-jobs) to rebuild the class_index index on ledger-os-opt.".to_string()]
+        vec!["Rerun title_index_sync (jobs/title_index_sync.py in acme/data-jobs) to rebuild the title_index index on ledger-os-opt.".to_string()]
     );
 }
 
@@ -390,20 +390,20 @@ async fn one_cause_across_findings_and_services_is_one_incident() {
     assert!(inc
         .diagnosis
         .summary
-        .contains("has no class_index index yet"));
+        .contains("has no title_index index yet"));
     assert!(inc
         .diagnosis
         .steps
         .iter()
-        .any(|s| s.starts_with("Rerun class_index_sync")));
+        .any(|s| s.starts_with("Rerun title_index_sync")));
     assert!(inc.id.starts_with("INC-"));
     // The same findings grouped again keep the id they were given.
     let mut again = items.clone();
     again[0].0.incident_id = inc.id.clone();
     assert_eq!(group(&again)[0].id, inc.id);
-    let note = ticket_note(inc, &["OpenSearch class_index index missing".into()]);
+    let note = ticket_note(inc, &["OpenSearch title_index index missing".into()]);
     assert!(note.contains("Where the fix belongs: infrastructure as code"));
-    assert!(note.contains("Also needed, outside this change: Rerun class_index_sync"));
+    assert!(note.contains("Also needed, outside this change: Rerun title_index_sync"));
 }
 
 #[tokio::test]
@@ -420,8 +420,8 @@ async fn different_causes_or_windows_stay_apart() {
     let later = finding(
         "later",
         "/ecs/prod-ledger-api",
-        "OpenSearch class_index index missing (404) in /ecs/prod-ledger-api",
-        "search on class_index failed (attempt 1/4, status=404, error=ResponseError):",
+        "OpenSearch title_index index missing (404) in /ecs/prod-ledger-api",
+        "search on title_index failed (attempt 1/4, status=404, error=ResponseError):",
         "2030-03-12T09:00:00Z",
         "2030-03-12T09:05:00Z",
     );
@@ -509,7 +509,7 @@ async fn two_findings_with_one_cause_make_one_card_that_says_what_was_done() {
         note.contains("Where the fix belongs: infrastructure as code"),
         "{note}"
     );
-    assert!(note.contains("The same cause also produced: OpenSearch class_index index missing"));
+    assert!(note.contains("The same cause also produced: OpenSearch title_index index missing"));
 }
 
 #[test]

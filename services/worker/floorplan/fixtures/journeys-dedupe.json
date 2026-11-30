@@ -3,19 +3,19 @@
   "name": "five overlapping journeys from different entries are one, the most complete",
   "flows": [
    {
-    "id": "book-a-booth",
-    "title": "Book a booth",
-    "entry": "screen:web:/booths",
+    "id": "book-a-shelf",
+    "title": "Book a shelf",
+    "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths",
+      "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/page.tsx",
+      "view": "f:harbor-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/page.tsx",
+        "file": "harbor-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -23,13 +23,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/BoothForm.tsx#BoothForm",
+      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/BoothForm.tsx",
+      "view": "f:harbor-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/BoothForm.tsx",
+        "file": "harbor-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -37,13 +37,13 @@
       "linked": true
      },
      {
-      "key": "req:GET /api/booths",
+      "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -51,13 +51,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pick",
+      "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pick/page.tsx",
+      "view": "f:harbor-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pick/page.tsx",
+        "file": "harbor-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -65,13 +65,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/quote",
+      "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -79,13 +79,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -93,13 +93,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/hold",
+      "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -135,13 +135,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/booked",
+      "key": "screen:web:/shelves/booked",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/booked/page.tsx",
+      "view": "f:harbor-web/app/shelves/booked/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/booked/page.tsx",
+        "file": "harbor-web/app/shelves/booked/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -151,19 +151,19 @@
     ]
    },
    {
-    "id": "book-a-booth-2",
-    "title": "Book a booth",
-    "entry": "screen:web:/booths",
+    "id": "book-a-shelf-2",
+    "title": "Book a shelf",
+    "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths",
+      "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/page.tsx",
+      "view": "f:harbor-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/page.tsx",
+        "file": "harbor-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -171,13 +171,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/BoothForm.tsx#BoothForm",
+      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/BoothForm.tsx",
+      "view": "f:harbor-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/BoothForm.tsx",
+        "file": "harbor-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -185,13 +185,13 @@
       "linked": true
      },
      {
-      "key": "req:GET /api/booths",
+      "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -199,13 +199,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pick",
+      "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pick/page.tsx",
+      "view": "f:harbor-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pick/page.tsx",
+        "file": "harbor-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -213,13 +213,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/hold",
+      "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -255,13 +255,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/booked",
+      "key": "screen:web:/shelves/booked",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/booked/page.tsx",
+      "view": "f:harbor-web/app/shelves/booked/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/booked/page.tsx",
+        "file": "harbor-web/app/shelves/booked/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -271,19 +271,19 @@
     ]
    },
    {
-    "id": "book-a-booth-3",
-    "title": "Book a booth",
-    "entry": "screen:web:/booths/pick",
+    "id": "book-a-shelf-3",
+    "title": "Book a shelf",
+    "entry": "screen:web:/shelves/pick",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths/pick",
+      "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pick/page.tsx",
+      "view": "f:harbor-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pick/page.tsx",
+        "file": "harbor-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -291,13 +291,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/quote",
+      "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -305,13 +305,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -319,13 +319,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/hold",
+      "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -361,13 +361,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/booked",
+      "key": "screen:web:/shelves/booked",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/booked/page.tsx",
+      "view": "f:harbor-web/app/shelves/booked/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/booked/page.tsx",
+        "file": "harbor-web/app/shelves/booked/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -391,19 +391,19 @@
     ]
    },
    {
-    "id": "a-book-a-booth",
-    "title": "A book a booth",
-    "entry": "part:harbor-web/components/BoothForm.tsx#BoothForm",
+    "id": "a-book-a-shelf",
+    "title": "A book a shelf",
+    "entry": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
     "origin": "trace",
     "steps": [
      {
-      "key": "part:harbor-web/components/BoothForm.tsx#BoothForm",
+      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/BoothForm.tsx",
+      "view": "f:harbor-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/BoothForm.tsx",
+        "file": "harbor-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -411,13 +411,13 @@
       "linked": true
      },
      {
-      "key": "req:GET /api/booths",
+      "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -425,13 +425,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pick",
+      "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pick/page.tsx",
+      "view": "f:harbor-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pick/page.tsx",
+        "file": "harbor-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -439,13 +439,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/quote",
+      "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -453,13 +453,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -467,13 +467,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/hold",
+      "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -509,13 +509,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/booked",
+      "key": "screen:web:/shelves/booked",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/booked/page.tsx",
+      "view": "f:harbor-web/app/shelves/booked/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/booked/page.tsx",
+        "file": "harbor-web/app/shelves/booked/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -525,19 +525,19 @@
     ]
    },
    {
-    "id": "a-book-a-booth-2",
-    "title": "The Book a booth",
-    "entry": "screen:web:/booths",
+    "id": "a-book-a-shelf-2",
+    "title": "The Book a shelf",
+    "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths",
+      "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/page.tsx",
+      "view": "f:harbor-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/page.tsx",
+        "file": "harbor-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -545,13 +545,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/BoothForm.tsx#BoothForm",
+      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/BoothForm.tsx",
+      "view": "f:harbor-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/BoothForm.tsx",
+        "file": "harbor-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -559,13 +559,13 @@
       "linked": true
      },
      {
-      "key": "req:GET /api/booths",
+      "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -573,13 +573,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pick",
+      "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pick/page.tsx",
+      "view": "f:harbor-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pick/page.tsx",
+        "file": "harbor-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -587,13 +587,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/quote",
+      "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -601,13 +601,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -615,13 +615,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/booths/hold",
+      "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/booths.controller.ts",
+      "view": "f:harbor-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/booths.controller.ts",
+        "file": "harbor-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -657,13 +657,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/booked",
+      "key": "screen:web:/shelves/booked",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/booked/page.tsx",
+      "view": "f:harbor-web/app/shelves/booked/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/booked/page.tsx",
+        "file": "harbor-web/app/shelves/booked/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -717,16 +717,16 @@
   ],
   "want": {
    "titles": [
-    "The Book a booth"
+    "The Book a shelf"
    ],
    "ids": [
-    "the-book-a-booth"
+    "the-book-a-shelf"
    ],
    "from": [
     [
-     "part:harbor-web/components/BoothForm.tsx#BoothForm",
-     "screen:web:/booths",
-     "screen:web:/booths/pick"
+     "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+     "screen:web:/shelves",
+     "screen:web:/shelves/pick"
     ]
    ]
   }
@@ -783,13 +783,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths",
+      "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/page.tsx",
+      "view": "f:harbor-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/page.tsx",
+        "file": "harbor-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -991,7 +991,7 @@
      }
     ],
     "split": [
-     "screen:web:/events/(class)",
+     "screen:web:/events/(talk)",
      "screen:web:/events/(event)"
     ]
    },
@@ -1081,18 +1081,18 @@
   "flows": [
    {
     "id": "pay",
-    "title": "Pay for a booth",
-    "entry": "screen:web:/booths/pay",
+    "title": "Pay for a shelf",
+    "entry": "screen:web:/shelves/pay",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1128,13 +1128,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/paid",
+      "key": "screen:web:/shelves/paid",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/paid/page.tsx",
+      "view": "f:harbor-web/app/shelves/paid/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/paid/page.tsx",
+        "file": "harbor-web/app/shelves/paid/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1145,18 +1145,18 @@
    },
    {
     "id": "pay-2",
-    "title": "Pay for a booth",
-    "entry": "screen:web:/booths/pay",
+    "title": "Pay for a shelf",
+    "entry": "screen:web:/shelves/pay",
     "origin": "trace",
     "steps": [
      {
-      "key": "screen:web:/booths/pay",
+      "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/pay/page.tsx",
+      "view": "f:harbor-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/pay/page.tsx",
+        "file": "harbor-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1192,13 +1192,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/booths/wallet-done",
+      "key": "screen:web:/shelves/wallet-done",
       "kind": "screen",
-      "view": "f:harbor-web/app/booths/wallet-done/page.tsx",
+      "view": "f:harbor-web/app/shelves/wallet-done/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/booths/wallet-done/page.tsx",
+        "file": "harbor-web/app/shelves/wallet-done/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1210,19 +1210,19 @@
   ],
   "want": {
    "titles": [
-    "Pay for a booth through POST /api/card",
-    "Pay for a booth through POST /api/wallet"
+    "Pay for a shelf through POST /api/card",
+    "Pay for a shelf through POST /api/wallet"
    ],
    "ids": [
-    "pay-for-a-booth-through-post-api-card",
-    "pay-for-a-booth-through-post-api-wallet"
+    "pay-for-a-shelf-through-post-api-card",
+    "pay-for-a-shelf-through-post-api-wallet"
    ],
    "from": [
     [
-     "screen:web:/booths/pay"
+     "screen:web:/shelves/pay"
     ],
     [
-     "screen:web:/booths/pay"
+     "screen:web:/shelves/pay"
     ]
    ]
   }

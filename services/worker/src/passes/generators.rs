@@ -2382,7 +2382,7 @@ mod tests {
         assert!(!glob_match("*.ts", "src/a.ts"));
     }
 
-    /// The production layout: the generator runs in `apps/studio` and its
+    /// A common layout: the generator runs in `apps/studio` and its
     /// config writes `../web/src/lib/sanity/sanity.types.ts`. Every output
     /// path is in the one spelling the diff and the plan use.
     #[test]

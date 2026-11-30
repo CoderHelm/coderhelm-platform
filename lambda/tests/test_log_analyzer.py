@@ -643,7 +643,7 @@ class WebhookEvents(unittest.TestCase):
         self.assertEqual(ev["data"]["url"], h.finding_url("01abc"))
 
     def test_resolved_findings_name_when_and_unknown_severities_read_as_info(self):
-        data = h.finding_event_data("01abc", "1", {"title": "t", "severity": "weird"}, resolved_at="2026-10-27T06:00:12Z")
+        data = h.finding_event_data("01abc", "1", {"title": "t", "severity": "weird"}, resolved_at="2030-01-01T06:00:00Z")
         self.assertEqual(
             sorted(data),
             sorted(["finding_id", "account_id", "title", "severity", "resolved_at", "url"]),

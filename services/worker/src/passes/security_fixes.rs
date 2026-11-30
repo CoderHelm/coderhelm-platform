@@ -5298,8 +5298,8 @@ mod tests {
     fn the_lockfile_for_a_manifest_is_found() {
         let tree: Vec<String> = [
             "pnpm-lock.yaml",
-            "lambdas/resizer/package-lock.json",
-            "lambdas/resizer/package.json",
+            "lambdas/receipts/package-lock.json",
+            "lambdas/receipts/package.json",
             "packages/ui/package.json",
             "node_modules/x/yarn.lock",
         ]
@@ -5308,8 +5308,8 @@ mod tests {
         .collect();
         assert_eq!(lockfiles_for("pnpm-lock.yaml", &tree), ["pnpm-lock.yaml"]);
         assert_eq!(
-            lockfiles_for("lambdas/resizer/package.json", &tree),
-            ["lambdas/resizer/package-lock.json"]
+            lockfiles_for("lambdas/receipts/package.json", &tree),
+            ["lambdas/receipts/package-lock.json"]
         );
         assert_eq!(
             lockfiles_for("packages/ui/package.json", &tree),
@@ -5317,7 +5317,7 @@ mod tests {
         );
         assert_eq!(
             lockfiles_for(sec::SBOM_MANIFEST, &tree),
-            ["pnpm-lock.yaml", "lambdas/resizer/package-lock.json"]
+            ["pnpm-lock.yaml", "lambdas/receipts/package-lock.json"]
         );
     }
 }

@@ -1229,12 +1229,12 @@ pub struct CodegenEnvMissing {
     #[schema(example = "acme/web")]
     pub repo: String,
     /// The generator that failed.
-    #[schema(example = "pnpm run typegen")]
+    #[schema(example = "npm run gen:types")]
     pub command: String,
     /// The public variable names it needs that aren't set. Set them in the
     /// dashboard under Settings, Repositories, the repository's Codegen
     /// environment (public values only, never secrets), then retry the run.
-    #[schema(example = json!(["SANITY_STUDIO_PROJECT_ID", "SANITY_STUDIO_DATASET"]))]
+    #[schema(example = json!(["CATALOG_API_URL", "CATALOG_REGION"]))]
     pub vars: Vec<String>,
 }
 
@@ -1245,7 +1245,7 @@ pub struct PushedCommit {
     #[schema(example = "4f2a9c1e7b3d5a6c8e0f1a2b3c4d5e6f7a8b9c0d")]
     pub sha: String,
     /// Its subject line.
-    #[schema(example = "WEB-42: Add the gallery tabs")]
+    #[schema(example = "WEB-42: Add the wishlist button")]
     pub message: String,
 }
 
@@ -1274,11 +1274,11 @@ pub struct RoundIncomplete {
     /// stopped, oldest first (never on the pull request).
     pub pushed: Vec<PushedCommit>,
     /// The files those commits changed.
-    #[schema(example = json!(["src/blocks/gallery/tabs.tsx"]))]
+    #[schema(example = json!(["src/components/wishlist/button.tsx"]))]
     pub files: Vec<String>,
     /// The branch the round's work so far is saved on. A round that didn't
     /// finish never pushes to the pull request; Resume continues from here.
-    #[schema(example = "coderhelm-wip/web-42-gallery")]
+    #[schema(example = "coderhelm-wip/web-42-wishlist")]
     pub wip_branch: String,
     /// When it stopped (RFC 3339).
     #[schema(example = "2026-10-22T15:40:02Z")]
@@ -1589,15 +1589,15 @@ pub(crate) fn round_incomplete_of(item: &run_search::Item) -> Option<RoundIncomp
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct RunToolingFailure {
     /// The exact command.
-    #[schema(example = "cd 'e2e' && pnpm exec tsc --noEmit -p tsconfig.json")]
+    #[schema(example = "cd 'checkout-tests' && npx tsc --noEmit")]
     pub command: String,
     /// The error it printed.
-    #[schema(example = "sh: 1: tsc: not found")]
+    #[schema(example = "tsc: command not found")]
     pub error: String,
     /// What the run tried first (installing the package's dependencies with
     /// its own manager, then the command again), with how each ended.
     #[serde(default)]
-    #[schema(example = json!(["`cd 'e2e' && (pnpm install --ignore-workspace --frozen-lockfile || pnpm install --ignore-workspace)` failed (exit 1)"]))]
+    #[schema(example = json!(["`cd 'checkout-tests' && npm ci` failed (exit 1)"]))]
     pub tried: Vec<String>,
 }
 
@@ -1616,14 +1616,14 @@ pub struct RunTrace {
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct RunTraceRow {
     /// The criterion, as written.
-    #[schema(example = "Only one wing filter chip shows on /slots")]
+    #[schema(example = "The cart total includes the gift card discount")]
     pub criterion: String,
     /// Where it was written: `ticket` or `plan` (the plan's criteria map).
     #[schema(example = "ticket")]
     pub source: String,
     /// The site path it is about, when it names one.
     #[serde(default)]
-    #[schema(example = "/slots")]
+    #[schema(example = "/cart")]
     pub page: String,
     /// The changed files traced to it, each with the definitions it adds
     /// or changes there.
@@ -1631,7 +1631,7 @@ pub struct RunTraceRow {
     pub code: Vec<RunTraceCode>,
     /// The tests that cover it (`file` or `file › title`).
     #[serde(default)]
-    #[schema(example = json!(["e2e/slots.spec.ts › shows one chip"]))]
+    #[schema(example = json!(["tests/cart.spec.ts › applies a gift card"]))]
     pub tests: Vec<String>,
     /// What proves it on the head.
     pub proof: RunTraceProof,
@@ -1641,11 +1641,11 @@ pub struct RunTraceRow {
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct RunTraceCode {
     /// The file's path in the repository.
-    #[schema(example = "src/utils/filters.ts")]
+    #[schema(example = "src/lib/cart-total.ts")]
     pub path: String,
     /// Functions, types and constants it adds or changes.
     #[serde(default)]
-    #[schema(example = json!(["dedupeBySlug"]))]
+    #[schema(example = json!(["applyGiftCard"]))]
     pub symbols: Vec<String>,
 }
 
@@ -1788,7 +1788,7 @@ pub struct RunCoveredBy {
     pub url: String,
     /// Its title.
     #[serde(default)]
-    #[schema(example = "Fix the cards list spec")]
+    #[schema(example = "Fix the order history spec")]
     pub title: String,
     /// Who opened it.
     #[serde(default)]
@@ -1796,7 +1796,7 @@ pub struct RunCoveredBy {
     pub author: String,
     /// Why it does the run's work, in one sentence.
     #[serde(default)]
-    #[schema(example = "It selects the card by its name, which is the ticket's fix.")]
+    #[schema(example = "It finds the order by its number, which is the ticket's fix.")]
     pub reason: String,
     /// It is CoderHelm's own pull request (opened by its app, on a branch in
     /// the repository, recorded by one of the team's runs). Only then does a
@@ -1871,7 +1871,7 @@ pub struct RunSupersededPr {
     pub url: String,
     /// Its title.
     #[serde(default)]
-    #[schema(example = "Add the card block")]
+    #[schema(example = "Add the author page")]
     pub title: String,
     /// A person closed it from the run page.
     #[serde(default)]

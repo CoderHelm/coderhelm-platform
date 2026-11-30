@@ -452,7 +452,7 @@ mod tests {
         for other in [
             "Grant the GitHub app Actions: write",
             "Which page should the export button go on?",
-            "The WAF rule should block crawler A by JA4",
+            "The WAF rule should block the scraper by JA4",
             "Grant access to the staging database password",
             "The read-only role reads WAF logs",
         ] {

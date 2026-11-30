@@ -1690,15 +1690,15 @@ mod tests {
         };
         let g = gate(
             vec![
-                q("What H1 and intro copy should each of the four library pages use? (Default: '{Library} Seasonal Slot Booking' plus one sentence.)"),
-                q("Which heading and intro sentence should the four library pages show? (Default: '{Library} Seasonal Slot Booking' plus one sentence.)"),
+                q("What heading and intro copy should each of the three author pages use? (Default: 'Books by {Author}' plus one sentence.)"),
+                q("Which heading and intro sentence should the three author pages show? (Default: 'Books by {Author}' plus one sentence.)"),
             ],
             &Context::default(),
         );
         assert_eq!(g.items.len(), 1, "the same question twice is one");
         match &g.items[0].1 {
             Outcome::Decided(d) => {
-                assert!(d.chose.contains("Seasonal Slot Booking"), "{d:?}");
+                assert!(d.chose.contains("Books by {Author}"), "{d:?}");
             }
             o => panic!("{o:?}"),
         }
@@ -1708,7 +1708,7 @@ mod tests {
     fn an_irreversible_customer_facing_choice_is_one_yes_no_on_the_recommendation() {
         let a = Ask {
             kind: Kind::Question,
-            text: "Should the migration email customers whose bookings move to the new library?"
+            text: "Should the migration email customers whose wishlists move to the new catalog?"
                 .into(),
             options: vec!["email them once".into(), "send nothing".into()],
             ..Default::default()
@@ -1801,8 +1801,8 @@ mod tests {
     fn a_deploy_coderhelm_holds_credentials_for_is_run_else_one_missing_thing() {
         let a = Ask {
             kind: Kind::Step,
-            text: "Deploy the staging Studio".into(),
-            how: "cd apps/studio && npm run deploy:staging".into(),
+            text: "Deploy the staging admin app".into(),
+            how: "cd apps/admin && npm run deploy:staging".into(),
             why_not: "the repository has no deploy workflow CoderHelm can start".into(),
             ..Default::default()
         };
@@ -1825,14 +1825,14 @@ mod tests {
     fn a_look_is_folded_into_the_review_and_owned_work_is_done() {
         let look = Ask {
             kind: Kind::Step,
-            text: "Look at Studio: the slot page document, listing Summary field".into(),
+            text: "Look at the admin app: the author record, its Bio field".into(),
             why_not: "how a page looks is a judgement only a person can make".into(),
             ..Default::default()
         };
         assert_eq!(decide(&look, &Context::default()).class(), Class::Review);
         let own = Ask::new(
             Kind::OpenItem,
-            "Missing from the end-to-end checklist: no step lists the 17 documents over the limit. Settle: Add a checklist step owned by CoderHelm to query and post all 17 over-limit documents. Only a person can settle this: a product decision.",
+            "Missing from the end-to-end checklist: no step lists the 6 records over the limit. Settle: Add a checklist step owned by CoderHelm to query and post all 6 over-limit records. Only a person can settle this: a product decision.",
         );
         assert_eq!(decide(&own, &Context::default()).class(), Class::Do);
     }
@@ -1879,7 +1879,7 @@ mod tests {
         }
         // Any paid action a customer takes does too.
         for t in [
-            "make one paid booking on the preview",
+            "make one paid order on the preview",
             "place a paid order with a live card",
             "two paid signups in safari",
             "a paid subscription renews",

@@ -313,15 +313,15 @@ mod tests {
     use super::*;
     use crate::upgrade_notes::lock_tools;
 
-    /// The CI lines of the run this module answers, as GitHub Actions printed
-    /// them (package names invented).
-    const NPM_CI: &str = "2030-03-12T19:43:02.1234567Z npm error code EUSAGE\n\
-        2030-03-12T19:43:02.1234567Z npm error\n\
-        2030-03-12T19:43:02.1234567Z npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.\n\
-        2030-03-12T19:43:02.1234567Z npm error\n\
-        2030-03-12T19:43:02.1234567Z npm error Invalid: lock file's undici@6.28.1 does not satisfy undici@8.12.4\n\
-        2030-03-12T19:43:02.1234567Z npm error Missing: @acme/streams@2.0.1 from lock file\n";
-    const PNPM_CI: &str = "Scope: all 6 workspace projects\n\
+    /// Made-up CI lines in the form GitHub Actions prints them: a
+    /// timestamp, then the manager's own words.
+    const NPM_CI: &str = "2030-01-15T10:00:01Z npm error code EUSAGE\n\
+        2030-01-15T10:00:01Z npm error\n\
+        2030-01-15T10:00:01Z npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.\n\
+        2030-01-15T10:00:01Z npm error\n\
+        2030-01-15T10:00:02Z npm error Invalid: lock file's page-cache@1.4.0 does not satisfy page-cache@2.1.0\n\
+        2030-01-15T10:00:02Z npm error Missing: @acme/shelf-utils@3.0.0 from lock file\n";
+    const PNPM_CI: &str = "Scope: all 4 workspace projects\n\
          \u{1b}[41m ERR_PNPM_LOCKFILE_CONFIG_MISMATCH \u{1b}[0m Cannot proceed with the frozen installation. The current \"overrides\" configuration doesn't match the value found in the lockfile\n\n\
         Update your lockfile using \"pnpm install --no-frozen-lockfile\"\n";
 
@@ -404,7 +404,7 @@ mod tests {
     fn lockfiles_are_named_and_a_hand_edit_is_refused_with_the_tool() {
         for (path, manager) in [
             ("package-lock.json", "npm"),
-            ("lambdas/thumbs/package-lock.json", "npm"),
+            ("lambdas/receipts/package-lock.json", "npm"),
             ("./pnpm-lock.yaml", "pnpm"),
             ("apps/web/yarn.lock", "yarn"),
             ("bun.lock", "bun"),
@@ -428,7 +428,7 @@ mod tests {
             assert_eq!(lock_manager(path), None, "{path}");
             assert!(!commits(path));
         }
-        let msg = refusal("lambdas/thumbs/package-lock.json");
+        let msg = refusal("lambdas/receipts/package-lock.json");
         assert!(msg.contains("REFUSED") && msg.contains("npm"), "{msg}");
         assert!(msg.contains("run_codegen"), "{msg}");
         assert!(msg.contains("Nothing was written"), "{msg}");
@@ -476,10 +476,10 @@ mod tests {
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",
             "apps/web/package.json",
-            "lambdas/thumbs/package.json",
-            "lambdas/thumbs/package-lock.json",
-            "lambdas/clips/package.json",
-            "lambdas/clips/package-lock.json",
+            "lambdas/receipts/package.json",
+            "lambdas/receipts/package-lock.json",
+            "lambdas/covers/package.json",
+            "lambdas/covers/package-lock.json",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -493,11 +493,11 @@ mod tests {
         let cmd = repair_command(&tools);
         // Each lockfile in its own folder, with its own manager.
         assert!(
-            cmd.contains("cd 'lambdas/clips' && ((npm install --package-lock-only"),
+            cmd.contains("cd 'lambdas/covers' && ((npm install --package-lock-only"),
             "{cmd}"
         );
         assert!(
-            cmd.contains("cd 'lambdas/thumbs' && ((npm install --package-lock-only"),
+            cmd.contains("cd 'lambdas/receipts' && ((npm install --package-lock-only"),
             "{cmd}"
         );
         assert!(
@@ -524,12 +524,12 @@ mod tests {
         let out = "CODERHELM_LOCKFILE 0 0\n\
                    CODERHELM_LOCKFILE 1 1\n\
                    npm error code ETARGET\n\
-                   npm error notarget No matching version found for acme-streams@9.9.9.\n\
+                   npm error notarget No matching version found for shelf-utils@9.9.9.\n\
                    CODERHELM_LOCKFILE 2 0\n";
         assert_eq!(repair_marks(out), vec![(0, 0), (1, 1), (2, 0)]);
         let tail = failure_tail(out, 1);
         assert!(
-            tail.contains("ETARGET") && tail.contains("acme-streams@9.9.9"),
+            tail.contains("ETARGET") && tail.contains("shelf-utils@9.9.9"),
             "{tail}"
         );
         assert!(!tail.contains("CODERHELM_LOCKFILE"), "{tail}");

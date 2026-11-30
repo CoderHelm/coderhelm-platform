@@ -1,27 +1,27 @@
 {
   "name": "a large test of code the change never edits still blocks",
-  "about": "The mirror of the spec case: the change edits the events tabs, and adds a test of hundreds of lines about the invoice export, which the change doesn't touch. Nothing the change edits is exercised by it, so the size is evidence against it and the finding holds.",
+  "about": "The mirror of the spec case: the change edits the book page's tabs, and adds a test of hundreds of lines about the invoice export, which the change doesn't touch. Nothing the change edits is exercised by it, so the size is evidence against it and the finding holds.",
   "case": "review_checks",
   "input": {
     "tree": [
       "package.json",
       "e2e/playwright.config.ts",
       "e2e/tests/home.spec.ts",
-      "apps/web/package.json",
-      "apps/web/src/app/page.tsx",
-      "apps/web/src/app/events/page.tsx",
-      "apps/web/src/components/EventTabs.tsx",
-      "apps/studio/package.json",
-      "apps/studio/sanity.config.ts",
-      "apps/studio/schemas/faqBlock.ts",
-      "e2e/tests/site/events.spec.ts"
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/admin/package.json",
+      "apps/admin/admin.config.ts",
+      "apps/admin/schemas/shippingNote.ts",
+      "e2e/tests/shop/books.spec.ts"
     ],
-    "ticket": "Open the tab the link names on the events page.",
+    "ticket": "Open the tab the link names on the book page.",
     "files": [
       {
-        "path": "apps/web/src/components/EventTabs.tsx",
+        "path": "apps/shop/src/components/BookTabs.tsx",
         "status": "modified",
-        "patch": "@@ -12,6 +12,12 @@ export function EventTabs({tabs}: Props) {\n   const [active, setActive] = useState(tabs[0]?.slug)\n+  useEffect(() => {\n+    const slug = new URLSearchParams(window.location.search).get('tab')\n+    if (slug && tabs.some((t) => t.slug === slug)) {\n+      setActive(slug)\n+    }\n+  }, [tabs])\n   return (\n"
+        "patch": "@@ -12,6 +12,12 @@ export function BookTabs({tabs}: Props) {\n   const [active, setActive] = useState(tabs[0]?.slug)\n+  useEffect(() => {\n+    const slug = new URLSearchParams(window.location.search).get('tab')\n+    if (slug && tabs.some((t) => t.slug === slug)) {\n+      setActive(slug)\n+    }\n+  }, [tabs])\n   return (\n"
       },
       {
         "path": "e2e/tests/billing/export.spec.ts",

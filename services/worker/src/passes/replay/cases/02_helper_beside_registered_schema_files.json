@@ -4,21 +4,21 @@
   "case": "registration",
   "input": {
     "tree": [
-      "studio/schemaTypes/documents/author.ts",
-      "studio/schemaTypes/documents/blog.ts",
-      "studio/schemaTypes/documents/blog-index.ts",
-      "studio/schemaTypes/documents/index.ts",
-      "studio/structure.ts"
+      "admin/models/records/invoice.ts",
+      "admin/models/records/order.ts",
+      "admin/models/records/order-index.ts",
+      "admin/models/records/index.ts",
+      "admin/menu.ts"
     ],
     "files": {
-      "studio/schemaTypes/documents/author.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'author',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
-      "studio/schemaTypes/documents/blog.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'blog',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
-      "studio/schemaTypes/documents/blog-index.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'blog-index',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
-      "studio/schemaTypes/documents/index.ts": "import author from './author'\nimport blog from './blog'\nimport blogIndex from './blog-index'\n\nexport const documents = [author, blog, blogIndex]\n",
-      "studio/structure.ts": "export const structure = (S) =>\n  S.list().items([\n    S.documentTypeListItem('author'),\n    S.documentTypeListItem('blog'),\n    S.documentTypeListItem('blog-index'),\n  ])\n"
+      "admin/models/records/invoice.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'invoice',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
+      "admin/models/records/order.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'order',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
+      "admin/models/records/order-index.ts": "import {defineField, defineType} from 'cms-kit'\n\nexport default defineType({\n  name: 'order-index',\n  type: 'document',\n  fields: [defineField({name: 'title', type: 'string'})],\n})\n",
+      "admin/models/records/index.ts": "import invoice from './invoice'\nimport order from './order'\nimport orderIndex from './order-index'\n\nexport const documents = [invoice, order, orderIndex]\n",
+      "admin/menu.ts": "export const structure = (S) =>\n  S.list().items([\n    S.documentTypeListItem('invoice'),\n    S.documentTypeListItem('order'),\n    S.documentTypeListItem('order-index'),\n  ])\n"
     },
-    "added": "studio/schemaTypes/documents/promotion-validation.ts",
-    "added_text": "import type {ValidationContext} from 'cms-kit'\n\nexport function endsAfterStart(value: unknown, context: ValidationContext) {\n  return true\n}\n\nexport const requireCode = (rule: any) => rule.custom((v: string) => !!v)\n"
+    "added": "admin/models/records/coupon-checks.ts",
+    "added_text": "import type {ValidationContext} from 'cms-kit'\n\nexport function expiresAfterIssue(value: unknown, context: ValidationContext) {\n  return true\n}\n\nexport const requireCode = (rule: any) => rule.custom((v: string) => !!v)\n"
   },
   "expect": {
     "blocking": 0

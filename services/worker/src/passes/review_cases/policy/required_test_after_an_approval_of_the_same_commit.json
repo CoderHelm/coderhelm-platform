@@ -8,7 +8,7 @@
       "push": {
         "head": "c1a2b3c",
         "changed": {
-          "apps/cms/plugins/uploads/upload-handler.ts": [
+          "apps/admin/covers/cover-upload.ts": [
             1,
             2,
             3,
@@ -52,14 +52,14 @@
           "summary": "x",
           "findings": [
             {
-              "file": "apps/cms/plugins/uploads/upload-handler.ts",
+              "file": "apps/admin/covers/cover-upload.ts",
               "line": 2,
               "severity": "medium",
               "category": "tests",
               "evidence": "verified-defect",
               "optional": true,
               "title": "sha256Hex check isn't kept as a test",
-              "body": "Verification step 2 compared sha256Hex with Node's createHash by hand. apps/cms has no test runner (no vitest in its package.json), so nothing keeps that check. When the package gets tests, a small case hashing a sample body that includes non-ASCII characters, compared with createHash('sha256').update(body, 'utf8').digest('hex'), would lock in the exact header CloudFront needs. This is a suggestion only."
+              "body": "Verification step 2 compared sha256Hex with Node's createHash by hand. apps/admin has no test runner (no vitest in its package.json), so nothing keeps that check. When the package gets tests, a small case hashing a sample body that includes non-ASCII characters, compared with createHash('sha256').update(body, 'utf8').digest('hex'), would lock in the exact header the storage proxy needs. This is a suggestion only."
             }
           ]
         }

@@ -311,7 +311,7 @@ mod tests {
             step(CheckKind::Lint, "pnpm lint"),
             step(
                 CheckKind::Tests,
-                "(cd lambdas/resizer && npm test) -- --passWithNoTests a.test.tsx",
+                "(cd lambdas/receipts && npm test) -- --passWithNoTests a.test.tsx",
             ),
         ];
         let pkg = to_steps(&[

@@ -13,8 +13,8 @@ test("a follow-up search can't close its string and add clauses", () => {
 });
 
 test("the same draft is the same summary, case, spacing and the last dot aside", () => {
-  assert.ok(f.sameSummary("Add alt validation to coach images.", "add  alt validation to Coach images"));
-  assert.ok(!f.sameSummary("Add alt validation", "Add alt validation to coach images"));
+  assert.ok(f.sameSummary("Show the author on each book card.", "show  the author on each Book card"));
+  assert.ok(!f.sameSummary("Show the author", "Show the author on each book card"));
   assert.ok(!f.sameSummary("", ""));
 });
 
@@ -81,15 +81,15 @@ test("a description keeps its paragraphs and line breaks", () => {
 test("the list path answers the follow-ups already filed, with their text, and drops non-keys", () => {
   const issues = [
     {
-      key: "ABC-96",
+      key: "ABC-9",
       fields: {
-        summary: "Fix alt on the unused components",
+        summary: "Remove the unused price helpers",
         status: { name: "To Do" },
         description: {
           type: "doc",
           version: 1,
           content: [
-            { type: "paragraph", content: [{ type: "text", text: "In Hero.tsx" }, { type: "hardBreak" }, { type: "text", text: "and ContactCard." }] },
+            { type: "paragraph", content: [{ type: "text", text: "In formatPrice.ts" }, { type: "hardBreak" }, { type: "text", text: "and roundCents." }] },
           ],
         },
       },
@@ -97,7 +97,7 @@ test("the list path answers the follow-ups already filed, with their text, and d
     { key: "not a key", fields: { summary: "x" } },
   ];
   assert.deepEqual(f.listedIssues(issues), [
-    { key: "ABC-96", summary: "Fix alt on the unused components", description: "In Hero.tsx\nand ContactCard.", status: "To Do" },
+    { key: "ABC-9", summary: "Remove the unused price helpers", description: "In formatPrice.ts\nand roundCents.", status: "To Do" },
   ]);
   assert.deepEqual(f.listedIssues(undefined), []);
   assert.equal(f.adfText("plain", 3), "pla");

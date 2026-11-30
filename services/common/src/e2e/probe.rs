@@ -1,13 +1,14 @@
 //! End-to-end tests against a page another company serves are built from
 //! what that page really has.
 //!
-//! A spec once clicked test ids and read JSON fields of a payment vendor's
-//! page that nobody had looked at: they didn't exist, and the run said the
-//! test "covered" the checkout. Later a portal spec checked "a slot goes in
-//! the cart while booking is open" from strings found in the vendor's
-//! script bundle: the ids were real, the behaviour wasn't (a signed-out
-//! visitor gets the vendor's sign-in drawer and the cart stays at $0), and
-//! the branch only ran the day the vendor opened booking. The rules:
+//! Say a spec clicks test ids and reads JSON fields of a payment
+//! provider's page nobody has looked at: they don't exist, and the run
+//! says the test "covered" the checkout. Or a widget spec checks "the
+//! chosen gift card goes in the order while it is in stock" from strings
+//! found in the provider's script bundle: the ids are real, the behaviour
+//! isn't (the widget asks for a delivery postcode first and the total
+//! never changes), and the branch only runs the day stock comes back. The
+//! rules:
 //!
 //! - [`probe_script`] loads the page in the sandbox with Playwright and
 //!   lists its test ids (`data-testid`, `data-test`, `data-cy`, also inside
@@ -546,30 +547,26 @@ export class VendorCheckout {
     /// with patterns: both are selectors the gate reads.
     #[test]
     fn wrapped_calls_and_patterns_are_selectors() {
-        let code = "this.frame.getByTestId(\n      \"portal-cart-subtotal\",\n    );\nthis.frame.getByTestId(\n  /^portal-option-guest-\\d+$/,\n);\nthis.frame.locator('[data-testid=\"drawer\"]');";
+        let code = "this.frame.getByTestId(\n      \"giftcard-order-total\",\n    );\nthis.frame.getByTestId(\n  /^giftcard-amount-\\d+$/,\n);\nthis.frame.locator('[data-testid=\"drawer\"]');";
         assert_eq!(
             selectors_in(code),
-            vec![
-                "/^portal-option-guest-\\d+$/",
-                "drawer",
-                "portal-cart-subtotal"
-            ]
+            vec!["/^giftcard-amount-\\d+$/", "drawer", "giftcard-order-total"]
         );
         let r = ProbeRecord {
-            testids: vec!["portal-option-guest-0".into()],
+            testids: vec!["giftcard-amount-0".into()],
             ..Default::default()
         };
-        assert!(r.observes("/^portal-option-guest-\\d+$/"));
-        assert!(!r.observes("/^portal-tag-guest-\\d+$/"));
+        assert!(r.observes("/^giftcard-amount-\\d+$/"));
+        assert!(!r.observes("/^giftcard-label-\\d+$/"));
     }
 
     /// Kept selectors count: the change touched the file, so what it
     /// leaves standing is held to the same probe.
     #[test]
     fn kept_selectors_in_a_changed_file_are_held_too() {
-        let full = "const URL = 'https://portal.vendor.test/p/1';\nthis.f.getByTestId('kept-id');\nthis.f.getByTestId('new-id');";
+        let full = "const URL = 'https://widgets.giftco.test/w/7';\nthis.f.getByTestId('kept-id');\nthis.f.getByTestId('new-id');";
         let files = vec![(
-            "e2e/pages/portal.ts".to_string(),
+            "e2e/pages/gift-card-widget.ts".to_string(),
             full.to_string(),
             "this.f.getByTestId('new-id');".to_string(),
         )];
@@ -596,23 +593,27 @@ export class VendorCheckout {
     #[test]
     fn a_probe_after_clicks_is_quoted_with_its_states() {
         let r = ProbeRecord {
-            origin: "portal.vendor.test".into(),
-            url: "https://portal.vendor.test/p/1".into(),
-            at: "2026-11-17T15:40:00Z".into(),
-            testids: vec!["week-0".into(), "option-0".into(), "sign-in-drawer".into()],
+            origin: "widgets.giftco.test".into(),
+            url: "https://widgets.giftco.test/w/7".into(),
+            at: "2030-04-02T10:00:00Z".into(),
+            testids: vec![
+                "denomination-0".into(),
+                "option-0".into(),
+                "postcode-prompt".into(),
+            ],
             states: vec![ProbeState {
-                testid: "week-0".into(),
+                testid: "denomination-0".into(),
                 visible: true,
                 enabled: true,
-                text: "Week 1".into(),
+                text: "$25".into(),
             }],
             steps: vec![
                 ProbeStep {
-                    click: "week-0".into(),
+                    click: "denomination-0".into(),
                     clicked: true,
                     states: vec![
                         ProbeState {
-                            testid: "week-0".into(),
+                            testid: "denomination-0".into(),
                             visible: true,
                             enabled: true,
                             ..Default::default()
@@ -621,7 +622,7 @@ export class VendorCheckout {
                             testid: "option-0".into(),
                             visible: true,
                             enabled: true,
-                            text: "Day slot (AM)".into(),
+                            text: "Classic design".into(),
                         },
                     ],
                 },
@@ -629,7 +630,7 @@ export class VendorCheckout {
                     click: "/^option-\\d+$/".into(),
                     clicked: true,
                     states: vec![ProbeState {
-                        testid: "sign-in-drawer".into(),
+                        testid: "postcode-prompt".into(),
                         visible: true,
                         enabled: true,
                         ..Default::default()
@@ -639,18 +640,18 @@ export class VendorCheckout {
             ..Default::default()
         };
         let q = quote(&r);
-        assert!(q.contains("Probe of `portal.vendor.test`"));
+        assert!(q.contains("Probe of `widgets.giftco.test`"));
         assert!(q.contains(
-            "After clicking `week-0`, newly visible: `option-0` (visible, \"Day slot (AM)\")"
+            "After clicking `denomination-0`, newly visible: `option-0` (visible, \"Classic design\")"
         ));
-        assert!(q.contains("newly visible: `sign-in-drawer` (visible)"));
+        assert!(q.contains("newly visible: `postcode-prompt` (visible)"));
         let answer = format!(
             "Probe of x.\n{RECORD_MARK}\n{}",
             serde_json::to_string(&r).unwrap()
         );
         assert_eq!(record_in(&answer), Some(r));
-        let script = probe_script("https://a.test/x", &["week-0".to_string()]);
-        assert!(script.contains("const clicks = [\"week-0\"];"));
+        let script = probe_script("https://a.test/x", &["denomination-0".to_string()]);
+        assert!(script.contains("const clicks = [\"denomination-0\"];"));
         assert!(!script.contains("__URL__"));
     }
 }

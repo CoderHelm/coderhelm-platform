@@ -682,7 +682,7 @@ fn mentions(line: &str, name: &str, loose: bool) -> bool {
 pub struct Query {
     pub ecosystem: String,
     pub package: String,
-    /// The folder whose code the manifest governs (`lambdas/resizer/`), or
+    /// The folder whose code the manifest governs (`lambdas/covers/`), or
     /// "" for the whole repository.
     pub dir: String,
     /// The direct dependencies that bring a transitive package in.
@@ -1434,7 +1434,7 @@ struct Graph {
 }
 
 /// `rel` from the folder `base`, with `.` and `..` resolved (`apps/web` and
-/// `../studio` is `apps/studio`).
+/// `../stockroom` is `apps/stockroom`).
 fn join_rel(base: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
     for seg in rel.split('/') {
@@ -2091,7 +2091,7 @@ mod tests {
             vec![query],
             &[
                 (
-                    "apps/studio/field.tsx",
+                    "apps/stockroom/field.tsx",
                     "import type { FieldProps } from \"acme-cms\";\nimport { type A, type B } from 'acme-cms';\nexport const f = (p: FieldProps) => p;\n",
                 ),
             ],
@@ -2109,7 +2109,7 @@ mod tests {
         let out = scan(
             vec![query],
             &[(
-                "apps/studio/field.tsx",
+                "apps/stockroom/field.tsx",
                 "import { type A, render } from 'acme-cms';\nrender();\n",
             )],
         );
@@ -2515,19 +2515,19 @@ snapshots:
             .collect()
     }
 
-    /// A site, a studio no CI job builds, a shared package the site links,
+    /// A site, a stockroom no CI job builds, a shared package the site links,
     /// and a docs project that takes neither changed package.
     #[test]
     fn pnpm_workspace_projects_that_consume_a_changed_line_are_found() {
-        let lock = "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      turbo:\n        specifier: ^2.0.0\n        version: 2.0.1\n  apps/web:\n    dependencies:\n      '@acme/ui':\n        specifier: workspace:*\n        version: link:../../packages/ui\n      next-ish:\n        specifier: ^14.0.0\n        version: 14.1.0\n  apps/studio:\n    dependencies:\n      studio-kit:\n        specifier: ^3.0.0\n        version: 3.2.0\n  apps/docs:\n    dependencies:\n      glob-walk:\n        specifier: ^4.0.0\n        version: 4.0.1\n  packages/ui:\n    dependencies:\n      path-match:\n        specifier: ^3.1.0\n        version: 3.1.2\npackages:\n  glob-walk@2.3.1: {}\n  glob-walk@4.0.1: {}\n  path-match@3.1.2: {}\n  next-ish@14.1.0: {}\n  studio-kit@3.2.0: {}\n  studio-cli@1.0.0: {}\n  turbo@2.0.1: {}\nsnapshots:\n  glob-walk@2.3.1: {}\n  glob-walk@4.0.1: {}\n  path-match@3.1.2: {}\n  next-ish@14.1.0: {}\n  studio-kit@3.2.0:\n    dependencies:\n      studio-cli: 1.0.0\n  studio-cli@1.0.0:\n    dependencies:\n      glob-walk: 2.3.1\n  turbo@2.0.1: {}\n";
+        let lock = "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      turbo:\n        specifier: ^2.0.0\n        version: 2.0.1\n  apps/web:\n    dependencies:\n      '@acme/ui':\n        specifier: workspace:*\n        version: link:../../packages/ui\n      next-ish:\n        specifier: ^14.0.0\n        version: 14.1.0\n  apps/stockroom:\n    dependencies:\n      stockroom-kit:\n        specifier: ^3.0.0\n        version: 3.2.0\n  apps/docs:\n    dependencies:\n      glob-walk:\n        specifier: ^4.0.0\n        version: 4.0.1\n  packages/ui:\n    dependencies:\n      path-match:\n        specifier: ^3.1.0\n        version: 3.1.2\npackages:\n  glob-walk@2.3.1: {}\n  glob-walk@4.0.1: {}\n  path-match@3.1.2: {}\n  next-ish@14.1.0: {}\n  stockroom-kit@3.2.0: {}\n  stockroom-cli@1.0.0: {}\n  turbo@2.0.1: {}\nsnapshots:\n  glob-walk@2.3.1: {}\n  glob-walk@4.0.1: {}\n  path-match@3.1.2: {}\n  next-ish@14.1.0: {}\n  stockroom-kit@3.2.0:\n    dependencies:\n      stockroom-cli: 1.0.0\n  stockroom-cli@1.0.0:\n    dependencies:\n      glob-walk: 2.3.1\n  turbo@2.0.1: {}\n";
         let projects = lock_projects("pnpm-lock.yaml", lock, &[], &asked()).unwrap();
         assert_eq!(
             uses(&projects),
             vec![
                 ("", vec![]),
-                // Two levels down, through the studio's tooling.
+                // Two levels down, through the stockroom's tooling.
                 ("apps/docs", vec![]),
-                ("apps/studio", vec!["glob-walk@2.3.1"]),
+                ("apps/stockroom", vec!["glob-walk@2.3.1"]),
                 // Through the workspace package it links.
                 ("apps/web", vec!["path-match@3.1.2"]),
                 ("packages/ui", vec!["path-match@3.1.2"]),
@@ -2544,23 +2544,23 @@ snapshots:
         let lock = r#"{"lockfileVersion":3,"packages":{
             "":{"name":"site","workspaces":["apps/*","packages/*"],"devDependencies":{"turbo":"^2.0.0"}},
             "apps/web":{"name":"web","dependencies":{"@acme/ui":"*","next-ish":"^14.0.0"}},
-            "apps/studio":{"name":"studio","dependencies":{"studio-kit":"^3.0.0"}},
+            "apps/stockroom":{"name":"stockroom","dependencies":{"stockroom-kit":"^3.0.0"}},
             "packages/ui":{"name":"@acme/ui","dependencies":{"path-match":"^3.1.0"}},
             "node_modules/@acme/ui":{"resolved":"packages/ui","link":true},
             "node_modules/web":{"resolved":"apps/web","link":true},
-            "node_modules/studio":{"resolved":"apps/studio","link":true},
+            "node_modules/stockroom":{"resolved":"apps/stockroom","link":true},
             "node_modules/turbo":{"version":"2.0.1","dev":true},
             "node_modules/next-ish":{"version":"14.1.0"},
             "node_modules/path-match":{"version":"3.1.2"},
-            "node_modules/studio-kit":{"version":"3.2.0","dependencies":{"glob-walk":"^2.3.0"}},
+            "node_modules/stockroom-kit":{"version":"3.2.0","dependencies":{"glob-walk":"^2.3.0"}},
             "node_modules/glob-walk":{"version":"4.0.1"},
-            "node_modules/studio-kit/node_modules/glob-walk":{"version":"2.3.1"}}}"#;
+            "node_modules/stockroom-kit/node_modules/glob-walk":{"version":"2.3.1"}}}"#;
         let projects = lock_projects("package-lock.json", lock, &[], &asked()).unwrap();
         assert_eq!(
             uses(&projects),
             vec![
                 ("", vec![]),
-                ("apps/studio", vec!["glob-walk@2.3.1"]),
+                ("apps/stockroom", vec!["glob-walk@2.3.1"]),
                 ("apps/web", vec!["path-match@3.1.2"]),
                 ("packages/ui", vec!["path-match@3.1.2"]),
             ]
@@ -2584,23 +2584,23 @@ snapshots:
                     .to_string(),
             ),
             (
-                "apps/studio".to_string(),
-                r#"{"name":"studio","devDependencies":{"studio-kit":"^3.0.0"}}"#.to_string(),
+                "apps/stockroom".to_string(),
+                r#"{"name":"stockroom","devDependencies":{"stockroom-kit":"^3.0.0"}}"#.to_string(),
             ),
             (
                 "packages/ui".to_string(),
                 r#"{"name":"@acme/ui","dependencies":{"path-match":"^3.1.0"}}"#.to_string(),
             ),
         ];
-        let classic = "# yarn lockfile v1\n\nglob-walk@^2.3.0:\n  version \"2.3.1\"\n\nglob-walk@^4.0.0:\n  version \"4.0.1\"\n\nnext-ish@^14.0.0:\n  version \"14.1.0\"\n\npath-match@^3.1.0:\n  version \"3.1.2\"\n\nstudio-kit@^3.0.0:\n  version \"3.2.0\"\n  dependencies:\n    glob-walk \"^2.3.0\"\n";
-        let berry = "__metadata:\n  version: 8\n\n\"glob-walk@npm:^2.3.0\":\n  version: 2.3.1\n  resolution: \"glob-walk@npm:2.3.1\"\n\n\"next-ish@npm:^14.0.0\":\n  version: 14.1.0\n  resolution: \"next-ish@npm:14.1.0\"\n\n\"path-match@npm:^3.1.0\":\n  version: 3.1.2\n  resolution: \"path-match@npm:3.1.2\"\n\n\"studio-kit@npm:^3.0.0\":\n  version: 3.2.0\n  resolution: \"studio-kit@npm:3.2.0\"\n  dependencies:\n    glob-walk: \"npm:^2.3.0\"\n";
+        let classic = "# yarn lockfile v1\n\nglob-walk@^2.3.0:\n  version \"2.3.1\"\n\nglob-walk@^4.0.0:\n  version \"4.0.1\"\n\nnext-ish@^14.0.0:\n  version \"14.1.0\"\n\npath-match@^3.1.0:\n  version \"3.1.2\"\n\nstockroom-kit@^3.0.0:\n  version \"3.2.0\"\n  dependencies:\n    glob-walk \"^2.3.0\"\n";
+        let berry = "__metadata:\n  version: 8\n\n\"glob-walk@npm:^2.3.0\":\n  version: 2.3.1\n  resolution: \"glob-walk@npm:2.3.1\"\n\n\"next-ish@npm:^14.0.0\":\n  version: 14.1.0\n  resolution: \"next-ish@npm:14.1.0\"\n\n\"path-match@npm:^3.1.0\":\n  version: 3.1.2\n  resolution: \"path-match@npm:3.1.2\"\n\n\"stockroom-kit@npm:^3.0.0\":\n  version: 3.2.0\n  resolution: \"stockroom-kit@npm:3.2.0\"\n  dependencies:\n    glob-walk: \"npm:^2.3.0\"\n";
         for lock in [classic, berry] {
             let projects = lock_projects("yarn.lock", lock, &manifests, &asked()).unwrap();
             assert_eq!(
                 uses(&projects),
                 vec![
                     ("", vec![]),
-                    ("apps/studio", vec!["glob-walk@2.3.1"]),
+                    ("apps/stockroom", vec!["glob-walk@2.3.1"]),
                     ("apps/web", vec!["path-match@3.1.2"]),
                     ("packages/ui", vec!["path-match@3.1.2"]),
                 ],

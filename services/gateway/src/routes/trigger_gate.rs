@@ -36,7 +36,7 @@
 //!   to its PR; reopening the ticket or changing its content starts a fresh
 //!   run, and the closed run stays as history
 //! - a ticket a person marked done on the ticket itself ("fixed in the
-//!   booking system") stays done until its content changes
+//!   billing system") stays done until its content changes
 //! - a run that ended covered by a merged PR, or waiting because the
 //!   worker couldn't tell whether the merged PR does the work, is a handled
 //!   ticket like any other: only a content change starts another run
@@ -1069,8 +1069,8 @@ mod tests {
         assert!(!n.contains("Title before"), "{n}");
     }
 
-    /// One alarm on a made-up library's slot sensors fired four times in a
-    /// day. Each firing past the alert's repeat window started a new run
+    /// One alarm on a made-up bookstore's stock sync fired several times in
+    /// a day. Each firing past the alert's repeat window started a new run
     /// beside the one already waiting on a person's answer, and each asked
     /// the same question again: the gate read every firing as an edited
     /// ticket. A firing is the alert opening again, never an edit.
@@ -1078,8 +1078,8 @@ mod tests {
     fn an_alert_firing_again_while_its_run_waits_starts_nothing() {
         let firing = |value: &str, at: &str| {
             let msg = serde_json::json!({
-                "AlarmName": "harbor-slot-sensor-drift",
-                "AlarmArn": "arn:aws:cloudwatch:us-east-1:111122223333:alarm:harbor-slot-sensor-drift",
+                "AlarmName": "acme-stock-sync-lag",
+                "AlarmArn": "arn:aws:cloudwatch:us-east-1:111122223333:alarm:acme-stock-sync-lag",
                 "NewStateValue": "ALARM",
                 "OldStateValue": "OK",
                 "NewStateReason": format!(
@@ -1090,13 +1090,13 @@ mod tests {
             });
             crate::routes::alerts::normalize(None, &msg.to_string())
         };
-        let first = firing("510.0", "2026-11-17T02:29:20.977+0000");
-        let again = firing("511.0", "2026-11-17T09:19:20.980+0000");
+        let first = firing("510.0", "2030-01-05T03:00:00.000+0000");
+        let again = firing("511.0", "2030-01-05T09:00:00.000+0000");
         assert_eq!(first.fingerprint, again.fingerprint);
         // What the run keeps as its ticket's hash: the text the worker reads.
         let kept = common::ticket_context_hash(
             &first.title,
-            &crate::routes::alerts::ticket_body("arn:aws:sns:us-east-1:1:harbor", &first, ""),
+            &crate::routes::alerts::ticket_body("arn:aws:sns:us-east-1:1:acme", &first, ""),
             &[],
         );
         let (hash, reopened) = alert_firing();

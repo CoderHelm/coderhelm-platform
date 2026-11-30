@@ -229,7 +229,7 @@ mod tests {
     /// The first question of the report: an orientation, never the list.
     #[test]
     fn a_newcomer_gets_an_orientation_from_the_setup_not_the_to_do_list() {
-        let q = "this is my first time using coderhelm. i'm the cto of the company. are are a few things that you think could be useful to me";
+        let q = "first time using coderhelm, and i'm the cto here. what could be useful to me?";
         let u = read(q, &[]);
         assert_eq!(u.intent(), Intent::Orientation);
         assert!(!u.needs_shape());
@@ -388,12 +388,12 @@ mod tests {
 
     #[test]
     fn a_linked_pull_request_comment_is_looked_up_by_number_and_repository() {
-        let q = "is this comment accurate https://github.com/acme/web/pull/1450#issuecomment-6450165666";
+        let q = "is this comment accurate https://github.com/acme/web/pull/14#issuecomment-1001";
         let u = read(q, &[]);
         assert_eq!(u.intent(), Intent::Judgement);
         let notes = u.notes(OFFERED);
         assert!(
-            notes.contains("work_pull_requests with number 1450 and repo \"acme/web\""),
+            notes.contains("work_pull_requests with number 14 and repo \"acme/web\""),
             "{notes}"
         );
         assert!(notes.contains("not its comments"), "{notes}");

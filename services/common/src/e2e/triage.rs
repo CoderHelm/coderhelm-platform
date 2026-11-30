@@ -414,12 +414,12 @@ mod tests {
     #[test]
     fn a_spec_the_change_shares_with_the_failing_test_is_not_related() {
         let changed = vec![
-            "e2e/classes.spec.ts".to_string(),
-            "e2e/pages/classes.ts".to_string(),
+            "e2e/books.spec.ts".to_string(),
+            "e2e/pages/books.ts".to_string(),
             "src/billing/Invoice.tsx".to_string(),
         ];
         let t = failing(
-            "expect(locator).toBeVisible() failed at e2e/classes.spec.ts:42 in classes.ts",
+            "expect(locator).toBeVisible() failed at e2e/books.spec.ts:42 in books.ts",
             &[],
         );
         assert!(related_changes(&t, &changed, None).is_empty());

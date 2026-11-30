@@ -941,13 +941,11 @@ mod tests {
     #[test]
     fn the_hints_put_the_right_tool_first_and_say_where_to_look() {
         let h = super::super::chat_hints::read(
-            "What's the latest on \u{201c}Embed the booking portal on the signup pages\u{201d}?",
+            "What's the latest on \u{201c}Add gift cards to the checkout page\u{201d}?",
         );
         let note = hint_note(&h, &TOOLS);
         assert!(
-            note.contains(
-                "work_tickets with query \"Embed the booking portal on the signup pages\""
-            ),
+            note.contains("work_tickets with query \"Add gift cards to the checkout page\""),
             "{note}"
         );
         assert!(note.contains("work_runs with query"));
@@ -1003,8 +1001,8 @@ mod tests {
     #[test]
     fn labels_read_plainly() {
         assert_eq!(
-            label(TICKETS, &json!({"query": "Embed the portal"})),
-            "Looked up tickets for \u{201c}Embed the portal\u{201d}"
+            label(TICKETS, &json!({"query": "Add gift cards"})),
+            "Looked up tickets for \u{201c}Add gift cards\u{201d}"
         );
         assert_eq!(
             label(RUNS, &json!({"status": "active"})),
@@ -1016,8 +1014,8 @@ mod tests {
         );
         assert_eq!(label(NEEDS_ME, &json!({})), "Checked what's waiting on you");
         assert_eq!(
-            words_of("Embed the Portal, on sign-up pages!"),
-            ["embed", "portal", "sign-up", "pages"]
+            words_of("Show the Wishlist, on check-out pages!"),
+            ["show", "wishlist", "check-out", "pages"]
         );
     }
 }

@@ -1,11 +1,11 @@
 {
-  "description": "A change to the hash that signs uploads (a header the CDN validates). The reviewer traced it but nothing proves the encoding matches what the CDN computes, and it called the point optional. A critical path with no test or proof blocks; the same finding with a test as proof is a note.",
+  "description": "A change to the hash that signs uploads (a header the storage proxy checks). The reviewer traced it but nothing proves the encoding matches what the storage proxy computes, and it called the point optional. A critical path with no test or proof blocks; the same finding with a test as proof is a note.",
   "steps": [
     {
       "push": {
         "head": "b1b2b3b",
         "changed": {
-          "apps/cms/plugins/uploads/upload-handler.ts": [
+          "apps/admin/covers/cover-upload.ts": [
             1,
             2,
             3,
@@ -24,13 +24,13 @@
           "summary": "x",
           "findings": [
             {
-              "file": "apps/cms/plugins/uploads/upload-handler.ts",
+              "file": "apps/admin/covers/cover-upload.ts",
               "line": 2,
               "severity": "low",
               "category": "correctness",
               "evidence": "unverified-concern",
               "optional": true,
-              "critical_path": "the x-amz-content-sha256 header the CDN validates",
+              "critical_path": "the checksum header the storage proxy checks",
               "proof": "",
               "title": "Nothing shows the hash matches the bytes fetch sends",
               "body": "sha256Hex hashes the JSON string with TextEncoder; fetch sends the same string as UTF-8. Nothing in the PR checks a non-ASCII body. Just a heads-up."
@@ -43,7 +43,7 @@
       "push": {
         "head": "b4b5b6b",
         "changed": {
-          "apps/cms/plugins/uploads/upload-handler.test.ts": [
+          "apps/admin/covers/cover-upload.test.ts": [
             1,
             2,
             3
@@ -66,14 +66,14 @@
           ],
           "findings": [
             {
-              "file": "apps/cms/plugins/uploads/upload-handler.test.ts",
+              "file": "apps/admin/covers/cover-upload.test.ts",
               "line": 2,
               "severity": "low",
               "category": "correctness",
               "evidence": "verified-defect",
               "optional": true,
-              "critical_path": "the x-amz-content-sha256 header the CDN validates",
-              "proof": "apps/cms/plugins/uploads/upload-handler.test.ts compares it with createHash on a non-ASCII body",
+              "critical_path": "the checksum header the storage proxy checks",
+              "proof": "apps/admin/covers/cover-upload.test.ts compares it with createHash on a non-ASCII body",
               "title": "Consider one more empty-body case",
               "body": "The test covers ASCII and non-ASCII bodies; an empty body would complete it."
             }
