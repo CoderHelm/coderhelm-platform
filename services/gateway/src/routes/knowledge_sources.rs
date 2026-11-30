@@ -162,6 +162,14 @@ pub fn source_json(s: &Source, now: i64) -> Value {
         m.insert("retrying".into(), retrying);
         m.insert("stops".into(), json!(s.stops));
         m.insert("stopped_since".into(), json!(s.stopped_since));
+        // When a stopped source tries again by itself, so the page never
+        // reads as stuck ("Retrying at 3:40 PM").
+        let retry_at = if matches!(status, Status::Error) || s.retrying.is_some() {
+            s.retry_at().map(ts).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        m.insert("retry_at".into(), json!(retry_at));
     }
     v
 }
@@ -1896,6 +1904,47 @@ pub async fn put_settings(
     Ok(Json(settings_reply(&state, &claims, &s).await))
 }
 
+/// The team's sources the token limit stopped (paused ones stay paused).
+pub fn budget_stopped(all: Vec<Source>) -> Vec<Source> {
+    all.into_iter()
+        .filter(|s| s.budget_stopped() && !s.paused)
+        .collect()
+}
+
+/// After an admin saves the team's monthly token limit: every source the
+/// limit stopped looks again now instead of at its next look. One that
+/// still has no room says so again at once, without listing anything.
+pub async fn resume_budget_stopped(state: &AppState, team: &str) -> usize {
+    use common::knowledge::sources::store::SyncStore;
+    let table = &state.config.settings_table_name;
+    let stopped = match store::team_sources(&state.dynamo, table, team).await {
+        Ok(all) => budget_stopped(all),
+        Err(e) => {
+            warn!(error = %e, "Sources the token limit stopped not read; the sweep looks for room on its own");
+            return 0;
+        }
+    };
+    let st = sync_store(state);
+    let mut started = 0;
+    for mut src in stopped {
+        src.next_sync_at = now_secs();
+        let _ = st.put_registry(team, &src).await;
+        match start_sync(state, team, &src.kb_id, &src.id, ks::trigger::LIMIT).await {
+            Ok(()) => started += 1,
+            Err(e) => {
+                warn!(error = %e, "Knowledge sync after a saved token limit not started; the sweep starts it")
+            }
+        }
+    }
+    if started > 0 {
+        info!(
+            team,
+            started, "Knowledge sources look for room after the token limit was saved"
+        );
+    }
+    started
+}
+
 /// Removes every trace of a source: its items and their indexes, its
 /// webhook (here and, for Sanity, in the project), its schedule, its record.
 pub(crate) async fn remove_source(
@@ -2553,6 +2602,8 @@ mod tests {
                 limit: 10_000_000,
                 used: 10_000_000 - left,
                 left,
+                share: 1_000_000,
+                embedded: 0,
             })
         };
         assert_eq!(approval_refused(Some(&e), None), None, "no limit");

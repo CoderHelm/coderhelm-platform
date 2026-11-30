@@ -103,13 +103,21 @@ pub mod trigger {
     pub const SIGN_IN: &str = "sign_in";
     /// Someone asked to read chosen pages again.
     pub const RETRY: &str = "retry";
+    /// A sync that stopped for a passing reason trying again by itself,
+    /// after its backoff ([`super::next_sync`]).
+    pub const AUTO_RETRY: &str = "auto_retry";
+    /// An admin saved the team's monthly token limit: a source the limit
+    /// stopped looks again at once.
+    pub const LIMIT: &str = "limit";
 
     /// A known trigger, or `schedule` for anything else.
     pub fn clean(raw: &str) -> &'static str {
-        [SCHEDULE, CHANGE, MANUAL, ADDED, EDITED, SIGN_IN, RETRY]
-            .into_iter()
-            .find(|t| *t == raw)
-            .unwrap_or(SCHEDULE)
+        [
+            SCHEDULE, CHANGE, MANUAL, ADDED, EDITED, SIGN_IN, RETRY, AUTO_RETRY, LIMIT,
+        ]
+        .into_iter()
+        .find(|t| *t == raw)
+        .unwrap_or(SCHEDULE)
     }
 }
 
@@ -548,7 +556,28 @@ impl SourceError {
     pub fn passing(&self) -> bool {
         self.action == "retry"
     }
+
+    /// The team's monthly token limit stopped the sync (the `budget`
+    /// action): it is looked at again every [`BUDGET_RECHECK_SECS`] and
+    /// goes on by itself once there is room.
+    pub fn budget(&self) -> bool {
+        self.action == "budget"
+    }
 }
+
+/// How often a source the token limit stopped looks again for room. The
+/// look is cheap (the source isn't listed while there is still no room),
+/// so a raised limit, a new month or usage that frees up is noticed within
+/// this long even when nobody presses anything.
+pub const BUDGET_RECHECK_SECS: i64 = 15 * 60;
+
+/// The first wait after a sync stopped for a passing reason; each stop in
+/// a row doubles it, up to the source's usual retry wait ([`next_sync`]).
+pub const RETRY_FIRST_SECS: i64 = 60;
+
+/// Delayed retries the worker queues itself go at most this far ahead (the
+/// queue's own limit); a longer wait is left to the scheduled sweep.
+pub const MAX_QUEUED_RETRY_SECS: i64 = 900;
 
 /// Records one more sync in a row that stopped. A passing cause leaves the
 /// source as it was (Ready, or Queued before its first sync) and says it is
@@ -599,6 +628,58 @@ impl Source {
         !self.paused && self.next_sync_at <= now && self.lease_until <= now
     }
 
+    /// The team's monthly token limit stopped its last sync.
+    pub fn budget_stopped(&self) -> bool {
+        self.status == Status::Error && self.error.as_ref().is_some_and(SourceError::budget)
+    }
+
+    /// When a stopped source tries again by itself (unix seconds): a
+    /// passing stop after its backoff, a budget stop at its next look for
+    /// room, any other stop at its next scheduled sync. `None` when it
+    /// isn't stopped, or is paused.
+    pub fn retry_at(&self) -> Option<i64> {
+        let stopped = self.status == Status::Error || self.retrying.is_some();
+        (stopped && !self.paused && self.next_sync_at > 0).then_some(self.next_sync_at)
+    }
+}
+
+/// Seconds until the worker should run a passing stop's retry itself: the
+/// backoff, when it is short enough to queue ([`MAX_QUEUED_RETRY_SECS`]);
+/// longer waits are the sweep's. `None` for anything else.
+pub fn auto_retry_in(s: &Source, now: i64) -> Option<i64> {
+    if s.paused || s.retrying.is_none() || s.status == Status::Error {
+        return None;
+    }
+    let wait = s.next_sync_at - now;
+    (wait <= MAX_QUEUED_RETRY_SECS).then_some(wait.max(1))
+}
+
+/// The first second of the month after `now` (UTC): when a monthly token
+/// limit starts again.
+pub fn next_month_start(now: i64) -> i64 {
+    use chrono::Datelike;
+    let d = chrono::DateTime::from_timestamp(now, 0)
+        .unwrap_or_default()
+        .date_naive();
+    let (y, m) = if d.month() == 12 {
+        (d.year() + 1, 1)
+    } else {
+        (d.year(), d.month() + 1)
+    };
+    chrono::NaiveDate::from_ymd_opt(y, m, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|t| t.and_utc().timestamp())
+        .unwrap_or(now + 31 * 24 * 60 * 60)
+}
+
+/// When a source the token limit stopped looks for room again: soon, and
+/// never later than the moment the month (and with it the limit) starts
+/// again.
+pub fn budget_recheck_at(now: i64) -> i64 {
+    (now + BUDGET_RECHECK_SECS).min(next_month_start(now).max(now + 1))
+}
+
+impl Source {
     pub fn kind_key(&self) -> &'static str {
         self.kind.map(Kind::key).unwrap_or("")
     }
@@ -792,15 +873,22 @@ pub fn keep_within(items: &mut Vec<Listed>, limit: usize) -> (bool, u64) {
     (cut, found)
 }
 
-/// The next scheduled sync after one that ended at `now`: sooner after a
-/// temporary failure, never sooner than five minutes.
+/// The next scheduled sync after one that ended at `now`. After a stop a
+/// person must fix, a quarter of the usual wait (never under five minutes),
+/// so a fix made meanwhile is picked up without anyone pressing anything.
+/// After a passing stop ([`Source::retrying`], counted in [`Source::stops`])
+/// it backs off: a minute, then twice as long each stop in a row, up to
+/// that same quarter.
 pub fn next_sync(s: &Source, now: i64, failed: bool) -> i64 {
-    let mins = if failed {
-        (s.interval_mins() / 4).max(5)
-    } else {
-        s.interval_mins()
-    };
-    now + mins * 60
+    if !failed {
+        return now + s.interval_mins() * 60;
+    }
+    let most = (s.interval_mins() / 4).max(5) * 60;
+    if s.retrying.is_none() {
+        return now + most;
+    }
+    let doublings = s.stops.saturating_sub(1).min(16);
+    now + RETRY_FIRST_SECS.saturating_mul(1 << doublings).min(most)
 }
 
 /// The selection, checked: at most [`MAX_SELECTED`], ids and titles kept
@@ -1013,6 +1101,80 @@ mod tests {
         s.webhook = false;
         s.signin = Some(SignIn::default());
         assert_eq!(next_sync(&s, 0, false), SIGNIN_INTERVAL_MINS * 60);
+    }
+
+    #[test]
+    fn stopped_sources_say_when_they_try_again_and_never_wait_for_a_person() {
+        // 2026-03-31 23:50 UTC: the next look for room is the month's start.
+        let late = chrono::DateTime::parse_from_rfc3339("2026-03-31T23:50:00Z")
+            .unwrap()
+            .timestamp();
+        let april = chrono::DateTime::parse_from_rfc3339("2026-04-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(next_month_start(late), april);
+        assert_eq!(budget_recheck_at(late), april);
+        assert_eq!(budget_recheck_at(april), april + BUDGET_RECHECK_SECS);
+        let december = chrono::DateTime::parse_from_rfc3339("2026-12-15T08:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            chrono::DateTime::from_timestamp(next_month_start(december), 0)
+                .unwrap()
+                .to_rfc3339(),
+            "2027-01-01T00:00:00+00:00"
+        );
+
+        let budget = SourceError {
+            action: "budget".into(),
+            ..Default::default()
+        };
+        let mut s = Source {
+            status: Status::Error,
+            error: Some(budget),
+            next_sync_at: 500,
+            ..Default::default()
+        };
+        assert!(s.budget_stopped());
+        assert_eq!(s.retry_at(), Some(500));
+        // Only a passing stop queues its own retry; the sweep has the rest.
+        assert_eq!(auto_retry_in(&s, 100), None);
+        s.paused = true;
+        assert_eq!(s.retry_at(), None);
+
+        let passing = Source {
+            status: Status::Ready,
+            retrying: Some(SourceError {
+                action: "retry".into(),
+                ..Default::default()
+            }),
+            stops: 1,
+            next_sync_at: 160,
+            ..Default::default()
+        };
+        assert_eq!(auto_retry_in(&passing, 100), Some(60));
+        let far = Source {
+            next_sync_at: 100 + MAX_QUEUED_RETRY_SECS + 1,
+            ..passing.clone()
+        };
+        assert_eq!(auto_retry_in(&far, 100), None, "the sweep's");
+        // Backoff: a minute, doubling, up to a quarter of the interval.
+        let backoff = |stops| {
+            next_sync(
+                &Source {
+                    stops,
+                    ..passing.clone()
+                },
+                0,
+                true,
+            )
+        };
+        assert_eq!(
+            [backoff(1), backoff(2), backoff(3), backoff(5), backoff(40)],
+            [60, 120, 240, 900, 900]
+        );
+        // A source that is fine has nothing to retry.
+        assert_eq!(Source::default().retry_at(), None);
     }
 
     #[test]
