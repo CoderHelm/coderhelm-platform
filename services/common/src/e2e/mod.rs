@@ -6,6 +6,8 @@
 //! - [`signature`] groups failures by what went wrong.
 //! - [`detect`] decides healthy, flaky, broken or fixed; pure and tested.
 //! - [`coverage`] maps code to the areas tests cover.
+//! - [`suggest`] turns changes into tests worth adding, one per page or
+//!   journey, ranked by risk.
 //! - [`store`] keeps runs, tests, failure groups and recommendations.
 //! - [`quarantine`] decides how a test leaves quarantine: by proving itself,
 //!   by a fix, or by a pull request that removes it.
@@ -62,6 +64,7 @@ pub mod shots;
 pub mod signature;
 pub mod stats;
 pub mod store;
+pub mod suggest;
 pub mod test_package;
 pub mod triage;
 pub mod workflow_gate;

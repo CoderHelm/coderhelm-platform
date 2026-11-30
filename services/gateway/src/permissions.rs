@@ -739,6 +739,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "tests::remove",
             "tests::accept_recommendation",
             "tests::dismiss_recommendation",
+            "tests::dismiss_recommendations",
         ],
     },
     Capability {
