@@ -371,6 +371,16 @@ pub async fn run(
     let sandbox = if !state.config.sandbox_bucket_name.is_empty()
         && !state.config.sandbox_project_name.is_empty()
     {
+        // Where the team's apps are served, from the default branch, so the
+        // sandbox's network reaches its own staging site and previews.
+        crate::agent::policy::learn_repo_hosts(
+            state,
+            github,
+            &msg.team_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+        )
+        .await;
         Some(
             crate::clients::sandbox::SandboxClient::new(
                 &state.codebuild,

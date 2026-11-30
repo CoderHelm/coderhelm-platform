@@ -57,6 +57,7 @@ pub mod model;
 pub mod owners;
 pub mod parse;
 pub mod probe;
+pub mod proof_routes;
 pub mod quarantine;
 pub mod report_source;
 pub mod shots;
