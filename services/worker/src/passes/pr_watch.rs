@@ -193,8 +193,9 @@ pub enum Act {
     FixFindings,
     /// Watch the merge commit's deploy (`health_check`).
     WatchDeploy,
-    /// Run again the round GitHub's rate limit ended (the round's record,
-    /// by when it stopped): `resume::resume_limit_ended`.
+    /// Run again the round GitHub's rate limit, or an older reader's fixed
+    /// count of steps, ended (the round's record, by when it stopped):
+    /// `resume::resume_limit_ended`.
     ResumeRound(String),
     /// Start, read or capture the head's preview (`preview::advance`,
     /// `preview::capture`): a skipped preview or end-to-end check that
@@ -368,8 +369,9 @@ pub struct Candidate {
     pub standing: String,
     /// The last look's [`Probe`], as stored ("" when none).
     pub probe: String,
-    /// When the run's last round stopped, if GitHub's rate limit is why
-    /// (`round::ended_by_limit`); "" otherwise.
+    /// When the run's last round stopped, if it is one that runs again by
+    /// itself (`round::runs_again`: GitHub's rate limit, or an older
+    /// reader's fixed count of steps); "" otherwise.
     pub limit_ended: String,
     /// The description writer version the catch-up last brought the pull
     /// request to ("" when never).
@@ -437,7 +439,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         standing: s(merge_standing::FIELD),
         probe: s(Probe::FIELD),
         limit_ended: common::run_round::Incomplete::from_item(item)
-            .filter(|inc| !inc.held && super::round::ended_by_limit(&inc.reason))
+            .filter(|inc| !inc.held && super::round::runs_again(&inc.reason))
             .map(|inc| inc.at)
             .unwrap_or_default(),
         writer: s(DESCRIPTION_WRITER),

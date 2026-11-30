@@ -34,8 +34,23 @@
 //!   CoderHelm may add (each one alone runs a skipped check, exists in the
 //!   repository, and is never a deploy, staging or production label, nor
 //!   added next to one).
+//! - A failing-test fix once held for good with its proof skipped and the
+//!   hold saying CoderHelm "can't tell from the workflow what runs it":
+//!   the workflow's own triggers were never read. Now they are: its `on:`
+//!   events ([`WorkflowGate::on`]), whether it can be started by hand
+//!   (`workflow_dispatch`, [`WorkflowGate::dispatch`]), the pull request
+//!   events it listens to, and the events a job's `if:` asks for
+//!   (`github.event.action == 'labeled'`, [`JobGate::events`]). A job that
+//!   runs when any label is added asks for [`ANY_LABEL`]; a check whose
+//!   workflow can be started by hand is [`Skipped::dispatchable`]; a check
+//!   that runs only on an event a pull request's proof never has (`closed`,
+//!   `push`, `schedule`) is no proof of the head ([`Skipped::other_event`]).
+//! - A check CoderHelm started (a label added, a workflow dispatched) is
+//!   waited for ([`Skipped::started`]), never held as one it can't start.
 //! - [`Skipped::action`] is the one plain thing a person can do when
-//!   CoderHelm can't start them itself.
+//!   CoderHelm can't start them itself: exactly what is missing (a label
+//!   the team's rules don't let CoderHelm add, a permission an admin
+//!   grants, a manual start the workflow lacks), never "mark it ready".
 
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +69,11 @@ pub struct LabelWay {
 pub struct JobGate {
     /// The job's key under `jobs:`.
     pub id: String,
+    /// The events its `if:` runs it on (`github.event.action == 'x'`,
+    /// `github.event_name == 'x'`), when every way of the condition asks
+    /// for one. Empty: any event.
+    #[serde(default)]
+    pub events: Vec<String>,
     /// Its `name:`, when it has one (a check is named after it).
     #[serde(default)]
     pub name: String,
@@ -81,7 +101,39 @@ pub struct WorkflowGate {
     /// skipped after the pull request is marked ready, until the next push.
     #[serde(default)]
     pub on_ready: bool,
+    /// The events that start it (its `on:` keys).
+    #[serde(default)]
+    pub on: Vec<String>,
+    /// It can be started by hand (`workflow_dispatch`).
+    #[serde(default)]
+    pub dispatch: bool,
+    /// The `types` of its `pull_request` triggers (empty: GitHub's
+    /// default, or none).
+    #[serde(default)]
+    pub pr_types: Vec<String>,
+    /// Its file (`.github/workflows/e2e.yml`), set by the caller that read
+    /// it; "" when unknown.
+    #[serde(default)]
+    pub path: String,
 }
+
+/// The label pattern of a job that runs when any label is added
+/// (`github.event.action == 'labeled'` with no name asked for).
+pub const ANY_LABEL: &str = "*";
+
+/// The events CoderHelm can bring about on its own open pull request: a
+/// push, marking it ready, a label, a manual start. A job that runs only on
+/// others (`closed`, `push` to a branch, `schedule`) is not its proof.
+const CAUSABLE: &[&str] = &[
+    "opened",
+    "synchronize",
+    "reopened",
+    "ready_for_review",
+    "labeled",
+    "pull_request",
+    "pull_request_target",
+    "workflow_dispatch",
+];
 
 impl WorkflowGate {
     /// Every label pattern any job asks for, in order.
@@ -143,6 +195,9 @@ pub fn read(yaml: &str) -> WorkflowGate {
     g.jobs = jobs(yaml);
     let types = pull_request_types(yaml);
     g.on_ready = types.iter().any(|t| t == "ready_for_review");
+    g.on = on_events(yaml);
+    g.dispatch = g.on.iter().any(|e| e == "workflow_dispatch");
+    g.pr_types = types.clone();
     // Started only when marked ready: it never starts on a draft's push.
     if g.on_ready
         && !types
@@ -206,16 +261,36 @@ fn jobs(yaml: &str) -> Vec<JobGate> {
         }
         Some(ways)
     }
+    let conds: Vec<(String, String)> = map
+        .iter()
+        .filter_map(|(k, job)| {
+            let id = k.as_str()?.to_string();
+            let cond = match job.get("if") {
+                Some(serde_yaml::Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Some((id, cond))
+        })
+        .collect();
+    let events = |id: &str| {
+        conds
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, c)| events_of(c))
+            .unwrap_or_default()
+    };
     raw.iter()
         .map(|(id, name, _, _, _)| match effective(&raw, id, 0) {
             Some(ways) => JobGate {
                 id: id.clone(),
+                events: events(id),
                 name: name.clone(),
                 ways,
                 unreadable: false,
             },
             None => JobGate {
                 id: id.clone(),
+                events: events(id),
                 name: name.clone(),
                 ways: Vec::new(),
                 unreadable: true,
@@ -298,8 +373,88 @@ enum Expr {
     Not(Box<Expr>),
     /// A label pattern the condition asks for.
     Label(String),
+    /// An event the condition asks for (`github.event.action == 'x'`).
+    Event(String),
     /// Something other than a label.
     Other,
+}
+
+/// The events a job's `if:` runs it on: when every way of the condition
+/// asks for one, those events; empty when it runs on any (or the condition
+/// can't be read, which [`ways_of`] says).
+pub fn events_of(cond: &str) -> Vec<String> {
+    let mut s = cond.trim();
+    if let Some(inner) = s.strip_prefix("${{").and_then(|x| x.strip_suffix("}}")) {
+        s = inner.trim();
+    }
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut p = Parser {
+        s: s.as_bytes(),
+        src: s,
+        i: 0,
+    };
+    let Some(e) = p.or() else {
+        return Vec::new();
+    };
+    p.ws();
+    if p.i < p.s.len() {
+        return Vec::new();
+    }
+    let Some(ways) = event_ways(&e, false) else {
+        return Vec::new();
+    };
+    if ways.iter().any(|w| w.is_empty()) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for e in ways.into_iter().flatten() {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The event ways (in disjunctive form) of an expression: each way the
+/// events it asks for all at once, empty for "any event". None past
+/// [`MAX_WAYS`].
+fn event_ways(e: &Expr, neg: bool) -> Option<Vec<Vec<String>>> {
+    match e {
+        Expr::Event(x) if !neg => Some(vec![vec![x.to_ascii_lowercase()]]),
+        Expr::Event(_) | Expr::Label(_) | Expr::Other => Some(vec![Vec::new()]),
+        Expr::Not(x) => event_ways(x, !neg),
+        Expr::And(xs) | Expr::Or(xs) => {
+            let conj = matches!(e, Expr::And(_)) != neg;
+            let mut acc: Option<Vec<Vec<String>>> = None;
+            for x in xs {
+                let w = event_ways(x, neg)?;
+                acc = Some(match acc {
+                    None => w,
+                    Some(a) if conj => {
+                        let mut out = Vec::new();
+                        for p in &a {
+                            for q in &w {
+                                let mut m = p.clone();
+                                m.extend(q.iter().cloned());
+                                out.push(m);
+                            }
+                        }
+                        out
+                    }
+                    Some(mut a) => {
+                        a.extend(w);
+                        a
+                    }
+                });
+                if acc.as_ref().is_some_and(|a| a.len() > MAX_WAYS) {
+                    return None;
+                }
+            }
+            acc
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -466,6 +621,16 @@ fn term(text: &str) -> Expr {
             return Expr::Label(v);
         }
     }
+    // `github.event.action == 'labeled'`, `github.event_name == 'push'`.
+    if (lower.contains("github.event.action") || lower.contains("github.event_name"))
+        && lower.contains("==")
+        && !lower.contains("!=")
+    {
+        let v = first();
+        if !v.is_empty() {
+            return Expr::Event(v);
+        }
+    }
     Expr::Other
 }
 
@@ -473,7 +638,7 @@ fn term(text: &str) -> Expr {
 /// negated. None past [`MAX_WAYS`].
 fn dnf(e: &Expr, neg: bool) -> Option<Vec<LabelWay>> {
     match e {
-        Expr::Other => Some(vec![LabelWay::default()]),
+        Expr::Other | Expr::Event(_) => Some(vec![LabelWay::default()]),
         Expr::Label(p) => Some(vec![if neg {
             LabelWay {
                 forbid: vec![p.clone()],
@@ -543,6 +708,29 @@ fn pull_request_types(yaml: &str) -> Vec<String> {
     out
 }
 
+/// The events that start a workflow: its `on:` keys (a name, a list, or a
+/// map of them).
+fn on_events(yaml: &str) -> Vec<String> {
+    let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        return Vec::new();
+    };
+    let Some(on) = v.get("on").or_else(|| v.get(serde_yaml::Value::Bool(true))) else {
+        return Vec::new();
+    };
+    match on {
+        serde_yaml::Value::String(s) => vec![s.clone()],
+        serde_yaml::Value::Sequence(xs) => xs
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        serde_yaml::Value::Mapping(m) => m
+            .keys()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The quoted strings in a condition fragment, in order.
 fn quoted(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -569,6 +757,9 @@ fn quoted(s: &str) -> Vec<String> {
 /// pattern needs more than the fixed part: `E2E:` itself is not an
 /// `E2E:` label. Case-insensitive, as GitHub compares them.
 pub fn matches(pattern: &str, label: &str) -> bool {
+    if pattern == ANY_LABEL {
+        return !label.trim().is_empty();
+    }
     let (p, l) = (pattern.to_ascii_lowercase(), label.to_ascii_lowercase());
     match (p.strip_prefix('*'), p.strip_suffix('*')) {
         (Some(_), Some(_)) if p.len() >= 2 => l.contains(&p[1..p.len() - 1]),
@@ -673,6 +864,67 @@ pub struct Skipped {
     pub label_gated: Vec<LabelGated>,
     /// Skipped for a reason CoderHelm can't read.
     pub unknown: Vec<String>,
+    /// Why each unknown check doesn't start from anything CoderHelm can do,
+    /// read from its workflow (empty when the workflow wasn't read).
+    #[serde(default)]
+    pub why_unknown: Vec<Unstartable>,
+    /// Skipped, in a workflow that can be started by hand
+    /// (`workflow_dispatch`): CoderHelm starts it.
+    #[serde(default)]
+    pub dispatchable: Vec<Dispatch>,
+    /// Skipped, and starting it by hand was refused: why (a permission the
+    /// app lacks, named).
+    #[serde(default)]
+    pub refused: Vec<Dispatch>,
+    /// Skipped because they run only on an event a pull request's proof
+    /// never has (`closed`, `push`, `schedule`): no proof of the head, and
+    /// nothing to wait for.
+    #[serde(default)]
+    pub other_event: Vec<String>,
+    /// CoderHelm started them on this head (a label added, a workflow
+    /// started by hand): they are waited for.
+    #[serde(default)]
+    pub started: Vec<String>,
+}
+
+/// A check whose workflow can be started by hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dispatch {
+    pub check: String,
+    /// Its workflow file.
+    pub workflow: String,
+    /// Why starting it was refused; empty until it was.
+    #[serde(default)]
+    pub why: String,
+}
+
+/// A skipped check nothing CoderHelm can do starts, and what is missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unstartable {
+    pub check: String,
+    /// Why, with the one change that lets CoderHelm start it.
+    pub why: String,
+}
+
+impl Skipped {
+    fn unstartable(&mut self, check: &str, why: String) {
+        self.unknown.push(check.to_string());
+        self.why_unknown.push(Unstartable {
+            check: check.to_string(),
+            why,
+        });
+    }
+}
+
+const ADD_DISPATCH: &str =
+    "add `workflow_dispatch:` to its workflow's triggers and CoderHelm starts it itself";
+
+fn at(path: &str) -> String {
+    if path.is_empty() {
+        "its workflow".to_string()
+    } else {
+        format!("its workflow (`{path}`)")
+    }
 }
 
 /// Whether a label on the pull request matches a pattern.
@@ -705,11 +957,22 @@ pub fn sort(skipped: &[(String, Option<WorkflowGate>)], on_pr: &[String]) -> Ski
     let mut s = Skipped::default();
     for (name, gate) in skipped {
         let Some(g) = gate else {
-            s.unknown.push(name.clone());
+            s.unstartable(
+                name,
+                "its workflow couldn't be read on this head; CoderHelm reads it again on its next \
+                 check"
+                    .to_string(),
+            );
             continue;
         };
         let Some((ways, own)) = ways_for(g, name) else {
-            s.unknown.push(name.clone());
+            s.unstartable(
+                name,
+                format!(
+                    "the `if:` of its job in {} can't be read; {ADD_DISPATCH}",
+                    at(&g.path)
+                ),
+            );
             continue;
         };
         if !ways.is_empty() {
@@ -723,7 +986,14 @@ pub fn sort(skipped: &[(String, Option<WorkflowGate>)], on_pr: &[String]) -> Ski
                 .collect();
             if live.is_empty() {
                 // A label on the pull request stops it.
-                s.unknown.push(name.clone());
+                s.unstartable(
+                    name,
+                    format!(
+                        "a label on the pull request stops it ({}); taken off, CoderHelm's next \
+                         check starts it",
+                        at(&g.path)
+                    ),
+                );
                 continue;
             }
             if !missing.iter().any(|m| m.is_empty()) {
@@ -751,12 +1021,53 @@ pub fn sort(skipped: &[(String, Option<WorkflowGate>)], on_pr: &[String]) -> Ski
                 continue;
             }
         }
+        let job_events: Vec<String> = g
+            .job_for(name)
+            .map(|j| j.events.clone())
+            .unwrap_or_default();
+        let causable = |e: &str| CAUSABLE.iter().any(|c| c.eq_ignore_ascii_case(e));
+        // A workflow that starts on a label among the pull request events
+        // CoderHelm can bring about, and on no push: a label added runs it.
+        let starts_on_label = g.pr_types.iter().any(|t| t == "labeled")
+            && !g
+                .pr_types
+                .iter()
+                .any(|t| matches!(t.as_str(), "opened" | "synchronize" | "reopened"));
         if g.draft && g.on_ready {
             s.draft_gated.push(name.clone());
         } else if g.draft {
             s.draft_no_start.push(name.clone());
+        } else if !job_events.is_empty() && !job_events.iter().any(|e| causable(e)) {
+            s.other_event.push(name.clone());
+        } else if job_events.iter().any(|e| e == "labeled") || starts_on_label {
+            s.label_gated.push(LabelGated {
+                check: name.clone(),
+                any: vec![ANY_LABEL.to_string()],
+                all: Vec::new(),
+                own: true,
+            });
+        } else if g.dispatch
+            && (job_events.is_empty() || job_events.iter().any(|e| e == "workflow_dispatch"))
+        {
+            s.dispatchable.push(Dispatch {
+                check: name.clone(),
+                workflow: g.path.clone(),
+                why: String::new(),
+            });
         } else {
-            s.unknown.push(name.clone());
+            let on = if g.on.is_empty() {
+                "events its file doesn't name".to_string()
+            } else {
+                list(&g.on)
+            };
+            s.unstartable(
+                name,
+                format!(
+                    "{} starts it only on {on}, with no label condition or manual start \
+                     CoderHelm can use; {ADD_DISPATCH}",
+                    at(&g.path)
+                ),
+            );
         }
     }
     s
@@ -780,6 +1091,23 @@ pub fn choose(
     }
     let mut out: Vec<String> = Vec::new();
     for g in s.label_gated.iter().filter(|g| g.own) {
+        // Any label runs it: the first one the team's settings name that
+        // the repository has (never a deploy label, never a prefix).
+        if g.any.iter().any(|p| p == ANY_LABEL) {
+            let pick = preferred.iter().find_map(|p| {
+                repo_labels
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(p))
+                    .filter(|l| !is_deploy_label(l) && !is_bare_prefix(l))
+                    .cloned()
+            });
+            if let Some(l) = pick {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(&l)) {
+                    out.push(l);
+                }
+            }
+            continue;
+        }
         let mut real: Vec<String> = Vec::new();
         for p in &g.any {
             if let Some(l) = resolve(p, repo_labels, preferred) {
@@ -850,6 +1178,9 @@ fn list(v: &[String]) -> String {
 
 /// A pattern as a person reads it: `E2E:…` for a prefix.
 fn shown(p: &str) -> String {
+    if p == ANY_LABEL {
+        return "any".to_string();
+    }
     match (p.strip_prefix('*'), p.strip_suffix('*')) {
         (Some(_), Some(_)) if p.len() >= 2 => format!("`…{}…`", &p[1..p.len() - 1]),
         (None, Some(prefix)) => format!("`{prefix}…`"),
@@ -865,6 +1196,77 @@ impl Skipped {
             && self.draft_no_start.is_empty()
             && self.label_gated.is_empty()
             && self.unknown.is_empty()
+            && self.dispatchable.is_empty()
+            && self.refused.is_empty()
+    }
+
+    /// Whether `check` is accounted for: sorted by why it was skipped, or
+    /// started by CoderHelm.
+    pub fn knows(&self, check: &str) -> bool {
+        let n = check.to_string();
+        self.draft_gated.contains(&n)
+            || self.draft_no_start.contains(&n)
+            || self.unknown.contains(&n)
+            || self.other_event.contains(&n)
+            || self.started.contains(&n)
+            || self.label_gated.iter().any(|g| g.check == check)
+            || self.dispatchable.iter().any(|d| d.check == check)
+            || self.refused.iter().any(|d| d.check == check)
+    }
+
+    /// The checks a label CoderHelm put on this head runs (`ours`), still
+    /// skipped because the run the label starts hasn't reported yet: moved
+    /// to [`Skipped::started`], never held as checks nothing starts. `rows`
+    /// are the checks with their workflow gates.
+    pub fn started_by_labels(&mut self, rows: &[(String, Option<WorkflowGate>)], ours: &[String]) {
+        if ours.is_empty() {
+            return;
+        }
+        let runs = |check: &str| {
+            rows.iter().any(|(name, g)| {
+                name == check
+                    && g.as_ref()
+                        .and_then(|g| ways_for(g, name))
+                        .is_some_and(|(ways, _)| {
+                            ways.iter()
+                                .any(|w| w.need.iter().any(|p| ours.iter().any(|l| matches(p, l))))
+                        })
+            })
+        };
+        let mut moved: Vec<String> = Vec::new();
+        self.label_gated.retain(|g| {
+            let go = g.any.iter().any(|p| p == ANY_LABEL) || runs(&g.check);
+            if go {
+                moved.push(g.check.clone());
+            }
+            !go
+        });
+        let unknown = std::mem::take(&mut self.unknown);
+        for n in unknown {
+            if runs(&n) {
+                moved.push(n);
+            } else {
+                self.unknown.push(n);
+            }
+        }
+        self.why_unknown.retain(|u| !moved.contains(&u.check));
+        for m in moved {
+            if !self.started.contains(&m) {
+                self.started.push(m);
+            }
+        }
+    }
+
+    /// The label-gated checks a label just added runs, moved to
+    /// [`Skipped::started`]: they are waited for now.
+    pub fn labels_started(&mut self, added: &[String]) {
+        let before: Vec<String> = self.label_gated.iter().map(|g| g.check.clone()).collect();
+        self.labels_added(added);
+        for c in before {
+            if !self.label_gated.iter().any(|g| g.check == c) && !self.started.contains(&c) {
+                self.started.push(c);
+            }
+        }
     }
 
     /// The labels that would run the label-gated checks (any one of them,
@@ -911,8 +1313,32 @@ impl Skipped {
         });
     }
 
+    /// A dispatchable check's start: on its way (`Ok`), or refused with
+    /// why (a missing permission, named).
+    pub fn dispatched(&mut self, workflow: &str, result: Result<(), String>) {
+        let (ours, rest): (Vec<Dispatch>, Vec<Dispatch>) = std::mem::take(&mut self.dispatchable)
+            .into_iter()
+            .partition(|d| d.workflow == workflow);
+        self.dispatchable = rest;
+        for mut d in ours {
+            match &result {
+                Ok(()) => {
+                    if !self.started.contains(&d.check) {
+                        self.started.push(d.check);
+                    }
+                }
+                Err(why) => {
+                    d.why = why.clone();
+                    self.refused.push(d);
+                }
+            }
+        }
+    }
+
     /// What a person can do, in one sentence, when CoderHelm can't start
-    /// the skipped checks (label-gated or unknown) itself.
+    /// the skipped checks itself: exactly what is missing (a label the
+    /// team's rules don't let it add, a permission an admin grants, a
+    /// manual start the workflow lacks). Never "mark it ready".
     pub fn action(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.draft_no_start.is_empty() {
@@ -939,24 +1365,98 @@ impl Skipped {
             }
         }
         for (labels, together, checks) in groups {
+            if labels.iter().any(|l| l == ANY_LABEL) {
+                parts.push(format!(
+                    "{} run when a label is added to the pull request, and the team's label \
+                     rules name none CoderHelm may add: name one in the reviewer's label rules \
+                     and CoderHelm adds it itself",
+                    list(&checks)
+                ));
+                continue;
+            }
             let word = if labels.len() == 1 { "label" } else { "labels" };
             let names: Vec<String> = labels.iter().map(|l| shown(l)).collect();
             let joined = names.join(if together { " and " } else { " or " });
-            parts.push(format!("Add the {joined} {word} to run {}", list(&checks)));
-        }
-        if !self.unknown.is_empty() {
+            let why = if labels.iter().any(|l| is_deploy_label(l)) {
+                "CoderHelm never adds a deploy, staging or production label by itself"
+            } else {
+                "the team's label rules don't let CoderHelm add it; once they do, CoderHelm \
+                 adds it itself"
+            };
             parts.push(format!(
-                "Start {} on this head (CoderHelm can't tell from the workflow what runs it)",
-                list(&self.unknown)
+                "Add the {joined} {word} to run {} ({why})",
+                list(&checks)
             ));
+        }
+        // Started by hand and refused: the one thing missing, said once.
+        let mut refusals: Vec<(String, Vec<String>)> = Vec::new();
+        for d in &self.refused {
+            match refusals.iter_mut().find(|(w, _)| *w == d.why) {
+                Some((_, checks)) => checks.push(d.check.clone()),
+                None => refusals.push((d.why.clone(), vec![d.check.clone()])),
+            }
+        }
+        for (why, checks) in refusals {
+            parts.push(format!(
+                "CoderHelm couldn't start {} by hand: {why}",
+                list(&checks)
+            ));
+        }
+        // Nothing CoderHelm can do starts them: what is missing for each.
+        for n in &self.unknown {
+            let why = self
+                .why_unknown
+                .iter()
+                .find(|u| &u.check == n)
+                .map(|u| u.why.clone())
+                .unwrap_or_else(|| {
+                    "nothing on this head says what starts it; CoderHelm reads its workflow \
+                     again on its next check"
+                        .to_string()
+                });
+            parts.push(format!("`{n}`: {why}"));
         }
         if parts.is_empty() {
             return None;
         }
-        Some(format!(
-            "{}, or mark it ready yourself if they aren't needed.",
-            parts.join("; ")
-        ))
+        let mut out = parts.join("; ");
+        if let Some(c) = out.get(..1) {
+            let up = c.to_ascii_uppercase();
+            out.replace_range(..1, &up);
+        }
+        Some(format!("{}.", out.trim_end_matches('.')))
+    }
+
+    /// Whether anything is left only a person can start ([`action`] has
+    /// words for it).
+    ///
+    /// [`action`]: Skipped::action
+    pub fn needs_a_person(&self) -> bool {
+        !self.draft_no_start.is_empty()
+            || !self.label_gated.is_empty()
+            || !self.refused.is_empty()
+            || !self.unknown.is_empty()
+    }
+}
+
+/// Why starting a workflow by hand was refused, in a person's words: a
+/// refusal for permission names the one an admin grants.
+pub fn dispatch_refusal(error: &str) -> String {
+    let e = error.to_ascii_lowercase();
+    if e.contains("403") || e.contains("resource not accessible") || e.contains("forbidden") {
+        "CoderHelm's GitHub app lacks the `actions: write` permission (start workflows); an \
+         organization owner grants it on the app's installation page, and CoderHelm then starts \
+         them itself"
+            .to_string()
+    } else if e.contains("422") {
+        "GitHub refused the start (the workflow asks for inputs it needs, or it doesn't run on \
+         this branch)"
+            .to_string()
+    } else {
+        format!(
+            "GitHub refused the start ({})",
+            crate::truncate_str(error.lines().next().unwrap_or("").trim(), 160)
+        )
     }
 }
 
@@ -1132,8 +1632,8 @@ jobs:
         named.resolve_labels(&repo, &[]);
         assert_eq!(
             named.action().unwrap(),
-            "Add the `CI:DEPLOY_STAGING` label to run `E2E after staging deploy`, or mark it \
-             ready yourself if they aren't needed."
+            "Add the `CI:DEPLOY_STAGING` label to run `E2E after staging deploy` (CoderHelm \
+             never adds a deploy, staging or production label by itself)."
         );
     }
 
@@ -1259,7 +1759,7 @@ jobs:
             ),
             "{a}"
         );
-        assert!(a.ends_with("or mark it ready yourself if they aren't needed."));
+        assert!(!a.contains("mark it ready yourself"), "{a}");
         let s = sort(
             &[
                 ("smoke".to_string(), None),
@@ -1269,7 +1769,10 @@ jobs:
         );
         assert_eq!(s.unknown, vec!["smoke"]);
         assert_eq!(s.labels(), vec!["CI:DEPLOY_STAGING"]);
-        assert!(s.action().unwrap().contains("Start `smoke` on this head"));
+        assert!(s
+            .action()
+            .unwrap()
+            .contains("`smoke`: its workflow couldn't be read on this head"));
         // Two labels together: named together.
         let both = read(&job(
             "contains(github.event.pull_request.labels.*.name, 'a') && contains(github.event.pull_request.labels.*.name, 'b')",
@@ -1279,5 +1782,187 @@ jobs:
             .action()
             .unwrap()
             .starts_with("Add the `a` and `b` labels"));
+    }
+
+    const LABELED_ANY: &str = r#"
+name: Review app checks
+on:
+  pull_request:
+    types: [labeled, synchronize, closed]
+jobs:
+  e2e:
+    name: Bookshelf e2e
+    if: github.event.action == 'labeled'
+    runs-on: ubuntu-latest
+    steps: []
+  cleanup:
+    name: Remove the review app
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps: []
+"#;
+
+    const DISPATCH_ONLY: &str = r#"
+name: Shelf suite
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  suite:
+    name: Shelf suite
+    runs-on: ubuntu-latest
+    steps: []
+"#;
+
+    const PUSH_ONLY: &str = r#"
+name: Nightly shelf suite
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  push:
+    branches: [main]
+jobs:
+  suite:
+    name: Nightly shelf suite
+    runs-on: ubuntu-latest
+    steps: []
+"#;
+
+    fn with_path(yaml: &str, path: &str) -> WorkflowGate {
+        WorkflowGate {
+            path: path.to_string(),
+            ..read(yaml)
+        }
+    }
+
+    #[test]
+    fn the_workflow_triggers_are_read() {
+        let g = read(LABELED_ANY);
+        assert_eq!(g.on, vec!["pull_request"]);
+        assert!(!g.dispatch);
+        assert_eq!(g.pr_types, vec!["labeled", "synchronize", "closed"]);
+        assert_eq!(g.job_for("Bookshelf e2e").unwrap().events, vec!["labeled"]);
+        assert_eq!(
+            g.job_for("Remove the review app").unwrap().events,
+            vec!["closed"]
+        );
+        let d = read(DISPATCH_ONLY);
+        assert!(d.dispatch);
+        assert_eq!(d.on, vec!["workflow_dispatch", "push"]);
+        // Either event, or any event at all.
+        assert_eq!(
+            events_of(
+                "github.event.action == 'labeled' || github.event_name == 'workflow_dispatch'"
+            ),
+            vec!["labeled", "workflow_dispatch"]
+        );
+        assert!(events_of("github.event.action == 'labeled' || always()").is_empty());
+        assert!(events_of("github.event.action != 'closed'").is_empty());
+        assert!(events_of("").is_empty());
+    }
+
+    #[test]
+    fn a_job_any_label_runs_gets_a_label_the_team_allows() {
+        let rows = vec![
+            (
+                "Bookshelf e2e".to_string(),
+                Some(with_path(LABELED_ANY, ".github/workflows/preview.yml")),
+            ),
+            (
+                "Remove the review app".to_string(),
+                Some(with_path(LABELED_ANY, ".github/workflows/preview.yml")),
+            ),
+        ];
+        let s = sort(&rows, &["ch-review".into()]);
+        // The cleanup runs only when the pull request closes: no proof.
+        assert_eq!(s.other_event, vec!["Remove the review app"]);
+        assert_eq!(s.label_gated.len(), 1);
+        assert_eq!(s.label_gated[0].any, vec![ANY_LABEL]);
+        let repo: Vec<String> = ["ch-review", "preview", "CI:DEPLOY_STAGING"]
+            .map(String::from)
+            .to_vec();
+        // The label the team's rules name, never a deploy label.
+        assert_eq!(
+            choose(
+                &s,
+                &repo,
+                &["CI:DEPLOY_STAGING".into(), "preview".into()],
+                &[]
+            ),
+            vec!["preview"]
+        );
+        let mut after = s.clone();
+        after.labels_started(&["preview".into()]);
+        assert_eq!(after.started, vec!["Bookshelf e2e"]);
+        assert!(!after.needs_a_person());
+        // Rules that name none: said exactly, once.
+        assert!(choose(&s, &repo, &[], &[]).is_empty());
+        let a = s.action().unwrap();
+        assert!(a.contains("run when a label is added"), "{a}");
+        assert!(
+            !a.contains("mark it ready") && !a.contains("can't tell"),
+            "{a}"
+        );
+        // A label CoderHelm put on this head starts it, even before the
+        // labelled run reports.
+        let mut later = sort(&rows, &["ch-review".into(), "preview".into()]);
+        later.started_by_labels(&rows, &["preview".into()]);
+        assert_eq!(later.started, vec!["Bookshelf e2e"]);
+        assert!(!later.needs_a_person());
+    }
+
+    #[test]
+    fn a_workflow_with_a_manual_start_is_started_and_a_refusal_names_the_permission() {
+        let rows = vec![(
+            "Shelf suite".to_string(),
+            Some(with_path(DISPATCH_ONLY, ".github/workflows/shelf.yml")),
+        )];
+        let s = sort(&rows, &[]);
+        assert_eq!(
+            s.dispatchable,
+            vec![Dispatch {
+                check: "Shelf suite".into(),
+                workflow: ".github/workflows/shelf.yml".into(),
+                why: String::new(),
+            }]
+        );
+        assert!(!s.needs_a_person());
+        let mut ok = s.clone();
+        ok.dispatched(".github/workflows/shelf.yml", Ok(()));
+        assert_eq!(ok.started, vec!["Shelf suite"]);
+        let mut no = s.clone();
+        no.dispatched(
+            ".github/workflows/shelf.yml",
+            Err(dispatch_refusal(
+                "HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/bookstore/actions/workflows/shelf.yml/dispatches): Resource not accessible by integration",
+            )),
+        );
+        assert!(no.needs_a_person());
+        let a = no.action().unwrap();
+        assert!(a.contains("`actions: write`"), "{a}");
+        assert!(a.contains("`Shelf suite`"), "{a}");
+        assert!(
+            !a.contains("mark it ready") && !a.contains("can't tell"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn a_check_nothing_starts_says_what_its_workflow_runs_on() {
+        let rows = vec![(
+            "Nightly shelf suite".to_string(),
+            Some(with_path(PUSH_ONLY, ".github/workflows/nightly.yml")),
+        )];
+        let s = sort(&rows, &[]);
+        assert_eq!(s.unknown, vec!["Nightly shelf suite"]);
+        let a = s.action().unwrap();
+        assert!(a.contains("`schedule`, `push`"), "{a}");
+        assert!(a.contains("`.github/workflows/nightly.yml`"), "{a}");
+        assert!(a.contains("add `workflow_dispatch:`"), "{a}");
+        assert!(
+            !a.contains("mark it ready") && !a.contains("can't tell"),
+            "{a}"
+        );
     }
 }

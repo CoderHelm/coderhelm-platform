@@ -17,7 +17,14 @@
 //!   would start with less than [`MIN_START_SECS`] left is parked
 //!   ([`State::Pending`]) and runs first thing in a fresh invocation.
 //! - A round that uses its budget with work left continues in a fresh
-//!   invocation, up to [`MAX_ATTEMPTS`] in all: a resumable unit.
+//!   invocation by itself, from its checkpoint, for as long as its steps
+//!   make progress: each step's checkpoints move its WIP branch
+//!   ([`Round::stepped`]). It stops at a dead end ([`MAX_IDLE_STEPS`] steps
+//!   in a row that saved nothing new) or at the ceiling ([`MAX_STEPS`] steps
+//!   in all), never at a fixed count of steps that ran out of time. A
+//!   review fix round once stopped after its third such step with the fix
+//!   and its test written on the WIP branch, and the run waited for a
+//!   person to press Resume.
 //! - The round being worked is on the run record ([`FIELD`]) with its
 //!   deadline, so the stuck-run sweep waits for that deadline (plus
 //!   [`SWEEP_GRACE_SECS`]) before it calls the worker gone.
@@ -26,12 +33,15 @@
 //!   commit there. When the round finishes, its changes land on the pull
 //!   request as ONE commit in the repository's commit style, so a round is
 //!   one push (one CI run; a repository that dismisses stale approvals
-//!   dismisses them once). A round that stops keeps its WIP branch, and
-//!   Resume continues from it; partial work never reaches the pull request.
+//!   dismisses them once). A round that stops lands the work it finished on
+//!   the pull request the same way (one commit), and says what it couldn't
+//!   do; only work the landing checks refuse stays on its WIP branch.
 //! - A round that doesn't finish while the pull request is open never fails
 //!   the run. The run is `completed` with [`INCOMPLETE_FIELD`] saying which
 //!   round, why, and the commits it pushed; [`status_line`] is how a person
-//!   reads it, and Resume ([`may_resume`]) runs the round again.
+//!   reads it. Nobody has to press Resume ([`may_resume`]): a round ended by
+//!   GitHub's limit, or by an older reader's fixed count of steps, is run
+//!   again by the pull request watch ([`runs_again`]).
 //!
 //! The sweep is Python (`lambda/stuck-run-cleanup/handler.py`) and mirrors
 //! the field names and numbers; a test below reads it.
@@ -53,8 +63,12 @@ pub const BUDGET_SECS: u64 = WORKER_LIMIT_SECS - 150;
 /// A round doesn't start in an invocation with less than this left; it is
 /// parked and runs first in a fresh one.
 pub const MIN_START_SECS: u64 = 420;
-/// How many invocations one round may use before it is left unfinished.
-pub const MAX_ATTEMPTS: u32 = 3;
+/// The most invocations one round may use, all told: the bound on a round
+/// that keeps making progress (about two hours of work).
+pub const MAX_STEPS: u32 = 12;
+/// Steps in a row that saved nothing new on the round's WIP branch: a
+/// round with this many is at a dead end and stops.
+pub const MAX_IDLE_STEPS: u32 = 2;
 /// How long past a round's deadline the stuck-run sweep waits before it
 /// decides the worker is gone.
 pub const SWEEP_GRACE_SECS: u64 = 300;
@@ -184,6 +198,12 @@ pub struct Round {
     /// Planned-work rounds in a row, before this one, that made no progress
     /// (no task finished and nothing pushed). Two stop the work.
     pub stalled: u32,
+    /// The WIP branch's head when the last step of this round ended (or
+    /// when the round opened it): a step that leaves it where it was saved
+    /// nothing new.
+    pub last_head: String,
+    /// Steps in a row, up to now, that saved nothing new.
+    pub idle: u32,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -241,6 +261,8 @@ impl Round {
             scoped,
             wip_branch: String::new(),
             stalled: 0,
+            last_head: String::new(),
+            idle: 0,
         }
     }
 
@@ -264,9 +286,26 @@ impl Round {
         }
     }
 
-    /// Whether another invocation may continue this round.
+    /// Whether another invocation may continue this round: it is under its
+    /// ceiling and its steps still save work.
     pub fn may_continue(&self) -> bool {
-        self.attempt < MAX_ATTEMPTS
+        self.attempt < MAX_STEPS && self.idle < MAX_IDLE_STEPS
+    }
+
+    /// This round after a step that ended with its WIP branch at `head`: a
+    /// head that moved is progress, one that didn't (or that couldn't be
+    /// read) is a step that saved nothing new.
+    pub fn stepped(&self, head: &str) -> Round {
+        let moved = !head.is_empty() && head != self.last_head;
+        Round {
+            last_head: if moved {
+                head.to_string()
+            } else {
+                self.last_head.clone()
+            },
+            idle: if moved { 0 } else { self.idle + 1 },
+            ..self.clone()
+        }
     }
 
     pub fn to_attr(&self) -> AttributeValue {
@@ -282,6 +321,8 @@ impl Round {
             ("scoped".to_string(), AttributeValue::Bool(self.scoped)),
             ("wip_branch".to_string(), s(&self.wip_branch)),
             ("stalled".to_string(), n(self.stalled)),
+            ("last_head".to_string(), s(&self.last_head)),
+            ("idle".to_string(), n(self.idle)),
         ]))
     }
 
@@ -307,6 +348,8 @@ impl Round {
                 .unwrap_or(true),
             wip_branch: get_s(m, "wip_branch"),
             stalled: get_n(m, "stalled"),
+            last_head: get_s(m, "last_head"),
+            idle: get_n(m, "idle"),
         })
     }
 
@@ -460,8 +503,9 @@ impl Incomplete {
         })
     }
 
-    /// The round to run again on Resume: parked, continuing from its WIP
-    /// branch and its starting point, with a fresh budget.
+    /// The round to run again (the pull request watch, or Resume): parked,
+    /// continuing from its WIP branch and its starting point, with a fresh
+    /// budget and a fresh count of steps.
     pub fn resume_round(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Round> {
         let kind = self.kind?;
         let mut r = Round::start(
@@ -504,15 +548,36 @@ pub fn held_status_line(reason: &str) -> String {
     }
 }
 
-/// Why a round that used every attempt's budget stopped.
-pub fn out_of_time(kind: Kind, attempts: u32) -> String {
-    match attempts {
-        0 | 1 => format!("the {} ran out of its time budget", kind.label()),
-        n => format!(
-            "the {} ran out of its time budget {n} times in a row",
-            kind.label()
-        ),
+/// Why a round whose steps kept running out of time stopped: its last
+/// steps saved nothing new (a dead end), or it used every step it may take.
+/// `owed` is what it was still to do, in a person's words ("" when the
+/// round didn't say).
+pub fn out_of_time(round: &Round, owed: &str) -> String {
+    let why = if round.idle >= MAX_IDLE_STEPS {
+        format!(
+            "the {} stopped at a dead end: its last {} steps saved no new work ({} steps in all)",
+            round.kind.label(),
+            round.idle,
+            round.attempt
+        )
+    } else {
+        format!(
+            "the {} used all {MAX_STEPS} steps a round may take",
+            round.kind.label()
+        )
+    };
+    match owed.trim() {
+        "" => why,
+        owed => format!("{why}; not done: {owed}"),
     }
+}
+
+/// Whether a round's "didn't finish" reason is one an older reader wrote
+/// when a round had a fixed count of steps (three that ran out of time):
+/// the round never reached a dead end, so the pull request watch runs it
+/// again from its WIP branch, under today's continuation.
+pub fn ended_on_step_count(reason: &str) -> bool {
+    reason.contains("ran out of its time budget")
 }
 
 /// Why a round failed with an error.
@@ -561,8 +626,9 @@ pub fn pushed_from_compare(compare: &serde_json::Value) -> (Vec<Pushed>, Vec<Str
     (pushed.into_iter().skip(skip).collect(), files)
 }
 
-/// One line for a progress note: what an unfinished round left, and where.
-/// The pull request itself is never changed by a round that didn't finish.
+/// One line for a progress note: what an unfinished round left, and
+/// where. Work that landed is on the pull request; work the landing checks
+/// refused is on its WIP branch with why. Never an ask to press Resume.
 pub fn pushed_note(pushed: &[Pushed], files: &[String], wip: &str) -> String {
     if pushed.is_empty() {
         return "It saved no work before it stopped; the pull request is unchanged.".to_string();
@@ -572,11 +638,20 @@ pub fn pushed_note(pushed: &[Pushed], files: &[String], wip: &str) -> String {
         .map(|p| p.sha.chars().take(7).collect())
         .collect();
     format!(
-        "Its work so far ({} checkpoint commit(s): {}, {} file(s)) is saved on branch `{wip}`; \
-         the pull request is unchanged, and Resume continues from there.",
+        "Its work so far ({} checkpoint commit(s): {}, {} file(s)) is kept on branch `{wip}`; \
+         CoderHelm lands it with the round's next step.",
         pushed.len(),
         shas.join(", "),
         files.len()
+    )
+}
+
+/// One line for a progress note: the work a stopped round finished landed
+/// on the pull request as one commit.
+pub fn landed_note(files: usize) -> String {
+    format!(
+        "The work it finished ({files} file(s)) is on the pull request as one commit; \
+         what it couldn't do is named above."
     )
 }
 
@@ -745,18 +820,59 @@ mod tests {
     }
 
     #[test]
-    fn a_round_continues_a_bounded_number_of_times() {
-        let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
+    fn a_round_continues_while_its_steps_make_progress() {
+        // Every step saves new checkpoints: it goes on past three steps,
+        // up to the ceiling.
+        let mut r = Round::start(Kind::ReviewFix, 1, "", "", true, now());
+        r.last_head = "h0".into();
         let mut continued = 0;
         while r.may_continue() {
+            r = r.stepped(&format!("h{}", continued + 1));
+            assert!(r.idle == 0);
+            if !r.may_continue() {
+                break;
+            }
             r = r.parked(true).resumed(now());
             continued += 1;
         }
-        assert_eq!(continued, MAX_ATTEMPTS - 1);
+        assert!(continued > 3, "{continued}");
+        assert_eq!(r.attempt, MAX_STEPS);
+        assert!(out_of_time(&r, "").contains(&format!("used all {MAX_STEPS} steps")));
         // Parking without using the budget (deferred before it started)
-        // doesn't spend an attempt.
+        // doesn't spend a step.
         let fresh = Round::start(Kind::ReviewFix, 1, "", "", true, now());
         assert_eq!(fresh.parked(false).attempt, 1);
+    }
+
+    #[test]
+    fn a_round_stops_only_at_a_dead_end() {
+        let mut r = Round::start(Kind::ReviewFix, 1, "", "", true, now());
+        r.last_head = "open".into();
+        // One step that saved nothing is not a dead end.
+        r = r.stepped("open");
+        assert_eq!(r.idle, 1);
+        assert!(r.may_continue());
+        // A step that saves work again resets it.
+        r = r.parked(true).resumed(now()).stepped("next");
+        assert_eq!(r.idle, 0);
+        assert!(r.may_continue());
+        // A head that couldn't be read saved nothing as far as is known.
+        r = r.parked(true).resumed(now()).stepped("");
+        r = r.parked(true).resumed(now()).stepped("next");
+        assert_eq!(r.idle, MAX_IDLE_STEPS);
+        assert!(!r.may_continue());
+        let why = out_of_time(&r, "the unit test for the cart total");
+        assert!(why.contains("dead end"), "{why}");
+        assert!(
+            why.ends_with("not done: the unit test for the cart total"),
+            "{why}"
+        );
+        assert!(!why.contains("Resume"));
+        assert!(!ended_on_step_count(&why));
+        // The fixed count an older reader wrote is run again by itself.
+        assert!(ended_on_step_count(
+            "the review fix round ran out of its time budget 3 times in a row"
+        ));
     }
 
     #[test]
@@ -804,10 +920,13 @@ mod tests {
 
     #[test]
     fn the_status_says_the_pr_is_open_never_failed() {
-        let line = status_line(&out_of_time(Kind::ReviewFix, 3));
+        let mut r = Round::start(Kind::ReviewFix, 1, "", "", true, now());
+        r.attempt = 5;
+        r.idle = MAX_IDLE_STEPS;
+        let line = status_line(&out_of_time(&r, ""));
         assert_eq!(
             line,
-            "Pull request open; the last fix round didn't finish: the review fix round ran out of its time budget 3 times in a row."
+            "Pull request open; the last fix round didn't finish: the review fix round stopped at a dead end: its last 2 steps saved no new work (5 steps in all)."
         );
         assert!(!line.to_lowercase().contains("failed"));
         assert_eq!(
@@ -845,7 +964,8 @@ mod tests {
         let note = pushed_note(&pushed, &files, "coderhelm-wip/feature/x");
         assert!(note.contains("2 checkpoint commit(s): aaaaaaa, bbbbbbb, 2 file(s)"));
         assert!(note.contains("`coderhelm-wip/feature/x`"));
-        assert!(note.contains("the pull request is unchanged"));
+        assert!(!note.contains("Resume"), "{note}");
+        assert!(landed_note(2).contains("on the pull request"));
         assert!(pushed_note(&[], &[], "w").contains("the pull request is unchanged"));
     }
 

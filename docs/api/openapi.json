@@ -3961,7 +3961,7 @@
             "type": "integer"
           },
           "pushed": {
-            "description": "The checkpoint commits the round saved on `wip_branch` before it\nstopped, oldest first (never on the pull request).",
+            "description": "The commits the round left: on the pull request when its finished\nwork landed (`wip_branch` empty), else its checkpoints on\n`wip_branch`, oldest first.",
             "items": {
               "$ref": "#/components/schemas/PushedCommit"
             },
@@ -3970,19 +3970,19 @@
           "reason": {
             "description": "Why it stopped, in plain words.",
             "examples": [
-              "the review fix round ran out of its time budget 3 times in a row"
+              "the review fix round stopped at a dead end: its last 2 steps saved no new work (6 steps in all)"
             ],
             "type": "string"
           },
           "summary": {
             "description": "The run's status as a person reads it.",
             "examples": [
-              "Pull request open; the last fix round didn't finish: the review fix round ran out of its time budget 3 times in a row."
+              "Pull request open; the last fix round didn't finish: the review fix round stopped at a dead end: its last 2 steps saved no new work (6 steps in all)."
             ],
             "type": "string"
           },
           "wip_branch": {
-            "description": "The branch the round's work so far is saved on. A round that didn't\nfinish never pushes to the pull request; Resume continues from here.",
+            "description": "The branch holding work the landing checks refused, with why in\n`reason`; empty when the round's finished work is on the pull\nrequest.",
             "examples": [
               "coderhelm-wip/web-42-wishlist"
             ],
