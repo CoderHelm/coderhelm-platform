@@ -97,13 +97,15 @@ If you'd rather not set up SES (verifying a sender and leaving the sandbox), an 
 
 If CoderHelm's mail service can't be reached, the email fails and shows in **Deliveries** and **Settings, Setup**. Nothing is sent another way instead.
 
-**What CoderHelm sees:** each recipient's address, the template id and its parameters (names, PR titles and run links in the weekly summary). It keeps only delivery metadata after sending: the template id, a shortened address (`d***@example.com`) and whether it was delivered, for 3 days. It never keeps the email itself.
+**What CoderHelm sees:** each recipient's address, the template id and its parameters (in the weekly summary: names, the week's and the week before's counts, and the titles, repositories and run links of what merged and what waits on someone). It keeps only delivery metadata after sending: the template id, a shortened address (`d***@example.com`) and whether it was delivered, for 3 days. It never keeps the email itself.
 
 **How it works:**
 
 - Your install sends a template id and its parameters, signed with its registration secret, never a subject or HTML. CoderHelm writes the email from its own templates.
 - Mail comes from `notifications@notify.coderhelm.com` with your organization as the name (`Acme CoderHelm`, from `email.organization`), else your install's own domain or CoderHelm name (`acme CoderHelm`), else plain `CoderHelm`; never the `*.cloudfront.net` address. A name that reads as CoderHelm itself (support, billing, security and similar words) is skipped. Subjects start with the same name (`Acme CoderHelm: update to v0.8.0 needs your OK`). Reply-To is the install's first admin when they are a listed admin, so replies reach a person. The footer names your install and its admin.
 - Every link in the email goes to your install's own verified address: its CloudFront address, its CoderHelm name, or its own domain once CoderHelm has reached your install over HTTPS on that name (DNS and certificate working) and the domain name doesn't read as CoderHelm's own. Your install asks for that by itself the first time it needs it, and the proof counts for a week at a time.
+- Every email has the same layout: CoderHelm's name and your organization at the top, one button for the main action (other links are plain links under it), and a short footer that names your install. It reads well on phones, in dark mode and in Outlook, and comes with a plain-text part. The weekly summary puts what waits on someone first (each item linked to its run), then the week's numbers with the change since the week before, then what merged, grouped by repository. Its unsubscribe and email settings links are small links in the footer.
+- An install from before this layout sends the weekly summary without the items and the week before's counts; it still reads in the new layout. An install sends the older form by itself when CoderHelm's mail service doesn't know the newer parameters yet.
 - It only sends to your install's people and pending invites, listed by an install admin, at most 50 new addresses a day, 30 emails a minute and 500 a day (100 a day for the first 14 days after your install proves its address).
 - An address that bounces or marks an email as spam gets nothing more. Too many bounces or complaints pause email for your install, and your install admins are told.
 

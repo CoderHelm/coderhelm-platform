@@ -80,6 +80,8 @@ pub struct MergedPr {
     pub title: String,
     pub url: String,
     pub repo: String,
+    /// The run's page on this deployment (the relay links only there).
+    pub run_link: String,
 }
 
 /// Why something is waiting on a person.
@@ -98,6 +100,8 @@ pub struct Attention {
     /// The PR when there is one, otherwise the run's page.
     pub url: String,
     pub why: Waiting,
+    /// The run's page on this deployment (the relay links only there).
+    pub run_link: String,
 }
 
 /// Tokens split the same way everywhere: new (uncached) input, read from
@@ -246,6 +250,17 @@ pub struct Summary {
     /// The stop judge's week: unnecessary stops and nuisance blocks
     /// (`common::decision_log`).
     pub decisions: common::decision_log::Summary,
+    /// The week before's headline numbers, for the change shown next to
+    /// each; `None` when they couldn't be counted.
+    pub previous: Option<Previous>,
+}
+
+/// The week before's headline numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Previous {
+    pub merged: u64,
+    pub completed: u64,
+    pub reviews: u64,
 }
 
 /// What a recipient may see, from their role.
@@ -357,6 +372,11 @@ fn pr_key(r: &Item) -> String {
     }
 }
 
+/// A run's page on this deployment.
+fn run_page(app: &str, r: &Item) -> String {
+    format!("{app}/runs/detail/?id={}", s(r, "run_id"))
+}
+
 /// Runs from the last 30 days → the week's numbers.
 ///
 /// * started / completed: runs created in the week, and those of them that
@@ -425,6 +445,7 @@ pub fn run_stats(rows: &[Item], start: DateTime<Utc>, end: DateTime<Utc>) -> Run
                             title: s(m, "title"),
                             url,
                             repo: s(m, "repo"),
+                            run_link: run_page(app, m),
                         },
                     ));
                 }
@@ -440,6 +461,7 @@ pub fn run_stats(rows: &[Item], start: DateTime<Utc>, end: DateTime<Utc>) -> Run
                         repo: s(last, "repo"),
                         url: s(last, "pr_url"),
                         why: Waiting::Review,
+                        run_link: run_page(app, last),
                     },
                 ));
             }
@@ -475,7 +497,7 @@ pub fn run_stats(rows: &[Item], start: DateTime<Utc>, end: DateTime<Utc>) -> Run
             continue;
         }
         let url = match s(r, "pr_url") {
-            u if u.is_empty() => format!("{app}/runs/detail/?id={}", s(r, "run_id")),
+            u if u.is_empty() => run_page(app, r),
             u => u,
         };
         waiting.push((
@@ -485,6 +507,7 @@ pub fn run_stats(rows: &[Item], start: DateTime<Utc>, end: DateTime<Utc>) -> Run
                 repo: s(r, "repo"),
                 url,
                 why: Waiting::Input,
+                run_link: run_page(app, r),
             },
         ));
     }
@@ -1681,8 +1704,14 @@ async fn settings_range(
     Ok(out)
 }
 
-async fn load_runs(src: &Source<'_>, team: &str, end: DateTime<Utc>) -> Result<Vec<Item>, BoxErr> {
-    let lo = ulid_at(end - Duration::days(RUN_LOOKBACK_DAYS), false);
+/// Runs created from `from` to `end`.
+async fn load_runs(
+    src: &Source<'_>,
+    team: &str,
+    from: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<Item>, BoxErr> {
+    let lo = ulid_at(from, false);
     let hi = ulid_at(end - Duration::milliseconds(1), true);
     let mut out = Vec::new();
     let mut start: Option<Item> = None;
@@ -1844,25 +1873,19 @@ pub async fn load_from(
     let (start, end) = week_before(now);
     let iso = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
     let last = end - Duration::milliseconds(1);
-    // Stats keys hold the review's own timestamp (nanoseconds), so the range
-    // ends just before the first key of `end`.
-    let rstat_lo = format!("{}{}", common::review_stats::PREFIX, iso(start));
-    let rstat_hi = format!("{}{}", common::review_stats::PREFIX, iso(end));
     let alert_lo = format!("ALERT_EVENT#{}", ulid_at(start, false));
     let alert_hi = format!("ALERT_EVENT#{}", ulid_at(last, true));
     let use_lo = format!("SKILLUSE#{}", ulid_at(start, false));
     let use_hi = format!("SKILLUSE#{}", ulid_at(last, true));
     let log_lo = format!("DSLOG#{}", iso(start));
     let log_hi = format!("DSLOG#{}", iso(end));
-    let (runs, reviews, alerts, access, lookups, usage, decided) = tokio::join!(
-        load_runs(src, team_id, end),
-        settings_range(
-            src,
-            team_id,
-            &rstat_lo,
-            &rstat_hi,
-            "sk, verdict, posted, repo, pr_number"
-        ),
+    let before = start - Duration::days(7);
+    let lookback = Duration::days(RUN_LOOKBACK_DAYS);
+    let (runs, reviews, reviews_before, alerts, access, lookups, usage, decided) = tokio::join!(
+        // Both weeks' runs: each week counts the 30 days before its end.
+        load_runs(src, team_id, start - lookback, end),
+        reviews_between(src, team_id, start, end),
+        reviews_between(src, team_id, before, start),
         settings_range(src, team_id, &alert_lo, &alert_hi, "kind, outcome"),
         settings_range(src, team_id, &use_lo, &use_hi, "#a, outcome"),
         settings_range(src, team_id, &log_lo, &log_hi, "outcome"),
@@ -1883,8 +1906,76 @@ pub async fn load_from(
         .map(common::decision_log::Record::from_item)
         .filter(|r| within(&r.created_at, start, end))
         .collect();
-    let mut reviews = reviews?;
-    // `rstat_hi` is exclusive in effect: a key at exactly `end` sorts after it
+    let reviews = reviews?;
+    let runs = runs?;
+    let since = |from: DateTime<Utc>, to: DateTime<Utc>| -> Vec<Item> {
+        let (lo, hi) = (ulid_at(from, false), ulid_at(to, false));
+        runs.iter()
+            .filter(|r| {
+                let id = s(r, "run_id");
+                id >= lo && id < hi
+            })
+            .cloned()
+            .collect()
+    };
+    let this_week = since(end - lookback, end + Duration::milliseconds(1));
+    let prior = run_stats(&since(start - lookback, start), before, start);
+    let previous = reviews_before.ok().map(|r| Previous {
+        merged: prior.merged,
+        completed: prior.completed,
+        reviews: review_stats(&r).posted,
+    });
+    let mut skills = common::skills::AccessCounts::default();
+    for i in access? {
+        skills.add(&s(&i, "action"), &s(&i, "outcome"));
+    }
+    let mut looked = LookupStats::default();
+    for i in lookups? {
+        looked.total += 1;
+        match s(&i, "outcome").as_str() {
+            "ok" => {}
+            "refused" => looked.refused += 1,
+            _ => looked.failed += 1,
+        }
+    }
+    Ok(Summary {
+        team_name: team_name.to_string(),
+        start,
+        end,
+        runs: run_stats(&this_week, start, end),
+        reviews: review_stats(&reviews),
+        alerts: alert_stats(&alerts?),
+        skill_reads: skills.reads.max(0) as u64,
+        agent_asks: skills.asks.max(0) as u64,
+        lookups: looked,
+        usage: usage?,
+        decisions: common::decision_log::summarize(&decisions),
+        previous,
+    })
+}
+
+/// Review stats records from `start` to `end`, with the review records
+/// from before every review wrote one.
+async fn reviews_between(
+    src: &Source<'_>,
+    team_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<Item>, BoxErr> {
+    let iso = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
+    // Stats keys hold the review's own timestamp (nanoseconds), so the range
+    // ends just before the first key of `end`.
+    let lo = format!("{}{}", common::review_stats::PREFIX, iso(start));
+    let hi = format!("{}{}", common::review_stats::PREFIX, iso(end));
+    let mut reviews = settings_range(
+        src,
+        team_id,
+        &lo,
+        &hi,
+        "sk, verdict, posted, repo, pr_number",
+    )
+    .await?;
+    // `hi` is exclusive in effect: a key at exactly `end` sorts after it
     // only when it has more digits; drop anything at or after `end`.
     reviews.retain(|r| {
         r.get("sk").and_then(|v| v.as_s().ok()).is_some_and(|sk| {
@@ -1905,32 +1996,7 @@ pub async fn load_from(
         let missing = reviews_missing_stats(&records, &reviews, start, gap_end);
         reviews.extend(missing);
     }
-    let mut skills = common::skills::AccessCounts::default();
-    for i in access? {
-        skills.add(&s(&i, "action"), &s(&i, "outcome"));
-    }
-    let mut looked = LookupStats::default();
-    for i in lookups? {
-        looked.total += 1;
-        match s(&i, "outcome").as_str() {
-            "ok" => {}
-            "refused" => looked.refused += 1,
-            _ => looked.failed += 1,
-        }
-    }
-    Ok(Summary {
-        team_name: team_name.to_string(),
-        start,
-        end,
-        runs: run_stats(&runs?, start, end),
-        reviews: review_stats(&reviews),
-        alerts: alert_stats(&alerts?),
-        skill_reads: skills.reads.max(0) as u64,
-        agent_asks: skills.asks.max(0) as u64,
-        lookups: looked,
-        usage: usage?,
-        decisions: common::decision_log::summarize(&decisions),
-    })
+    Ok(reviews)
 }
 
 async fn team_name(state: &WorkerState, team_id: &str) -> String {
@@ -2032,11 +2098,15 @@ pub fn unsubscribe_headers(link: &str) -> [(&'static str, String); 2] {
     ]
 }
 
-/// The relay form of a summary: the headline numbers and the merged PR
-/// titles as plain text (CoderHelm's mail relay writes the email from its
-/// own template; see `common::mail::templates`).
+/// The relay form of a summary (CoderHelm's mail relay writes the email
+/// from its own template; see `common::mail::templates`): the headline
+/// numbers with last week's, then what waits on a person and what merged,
+/// each linked to its run on this install. `highlights` repeats the merged
+/// titles as plain lines for a relay older than the items.
 pub fn relay_params(sm: &Summary, unsubscribe: &str) -> serde_json::Map<String, serde_json::Value> {
-    use common::mail::templates::fit;
+    use common::mail::templates::{fit, fit_words, LIST_MAX};
+    use serde_json::json;
+    let app = app();
     let highlights = sm
         .runs
         .top_merged
@@ -2044,20 +2114,46 @@ pub fn relay_params(sm: &Summary, unsubscribe: &str) -> serde_json::Map<String, 
         .map(|p| format!("Merged: {}", title_or(&p.title, &p.repo)))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut m = serde_json::json!({
+    let mut m = json!({
         "team": fit(if sm.team_name.is_empty() { "Your team" } else { &sm.team_name }, 80),
         "period": fit(&period(sm.start, sm.end), 40),
         "merged": sm.runs.merged,
         "runs": sm.runs.completed,
         "reviews": sm.reviews.posted,
         "waiting": sm.runs.attention_total,
-        "link": app(),
+        "link": app,
         "unsubscribe": unsubscribe,
+        "runs_link": format!("{app}/"),
+        "settings": format!("{app}/settings/notifications/"),
     });
     if !highlights.is_empty() {
-        m["highlights"] = serde_json::json!(fit(&highlights, 1500));
+        m["highlights"] = json!(fit(&highlights, 1500));
     }
-    m.as_object().cloned().unwrap_or_default()
+    if let Some(p) = sm.previous {
+        m["prev_merged"] = json!(p.merged);
+        m["prev_runs"] = json!(p.completed);
+        m["prev_reviews"] = json!(p.reviews);
+    }
+    for (i, a) in sm.runs.attention.iter().take(LIST_MAX).enumerate() {
+        let n = i + 1;
+        m[format!("need{n}_title")] = json!(fit_words(&title_or(&a.title, "Untitled run"), 200));
+        m[format!("need{n}_repo")] = json!(fit(&a.repo, 100));
+        m[format!("need{n}_link")] = json!(a.run_link);
+        m[format!("need{n}_why")] = json!(match a.why {
+            Waiting::Input => "answer",
+            Waiting::Review => "review",
+        });
+    }
+    for (i, p) in sm.runs.top_merged.iter().take(LIST_MAX).enumerate() {
+        let n = i + 1;
+        m[format!("merged{n}_title")] = json!(fit_words(&title_or(&p.title, &p.repo), 200));
+        m[format!("merged{n}_repo")] = json!(fit(&p.repo, 100));
+        m[format!("merged{n}_link")] = json!(p.run_link);
+    }
+    let mut out = m.as_object().cloned().unwrap_or_default();
+    // Empty values are left out: a repo-less item is sent without one.
+    out.retain(|_, v| v.as_str() != Some(""));
+    out
 }
 
 async fn send(
@@ -2362,6 +2458,7 @@ mod tests {
             title: title.into(),
             url: format!("https://github.com/{repo}/pull/{n}"),
             repo: repo.into(),
+            run_link: format!("{}/runs/detail/?id=R{n}", app()),
         }
     }
 
@@ -2384,6 +2481,50 @@ mod tests {
             assert_eq!(hosted_mentions(part), Vec::<String>::new());
         }
         assert!(r.html.contains(&format!("href=\"{EXAMPLE_SELF_HOST}")));
+        // Each waiting and merged item is its own linked row on the install,
+        // and the numbers carry last week's.
+        // (Hosted addresses again from here: only the path is compared.)
+        for p in &sample().runs.top_merged {
+            let path = &p.run_link[p.run_link.find("/runs/").unwrap()..];
+            let row = format!("- {}\n  {EXAMPLE_SELF_HOST}{path}", p.title);
+            assert!(r.text.contains(&row), "{row}\n{}", r.text);
+        }
+        assert!(
+            r.text.contains("Waiting for your answer · example/api"),
+            "{}",
+            r.text
+        );
+        assert!(
+            r.text
+                .contains("Pull requests merged: 14 (+3 vs last week)"),
+            "{}",
+            r.text
+        );
+        assert!(!r.html.contains("github.com"), "{}", r.html);
+        // An older relay gets the form it knows, and it still passes.
+        let older = templates::without_newer(t, &params);
+        assert!(older
+            .keys()
+            .all(|k| !k.starts_with("merged1") && !k.starts_with("prev_")));
+        assert!(older.contains_key("highlights"));
+        templates::check("weekly_summary", &older, std::slice::from_ref(&host), true).unwrap();
+    }
+
+    /// A long title is cut on a word, never mid-word, and keeps its ticket key.
+    #[test]
+    fn a_long_title_is_cut_on_a_whole_word() {
+        let mut sm = sample();
+        let long = format!("SHOP-7 {}", "Rework the checkout summary panel ".repeat(8));
+        sm.runs.top_merged[0].title = long.clone();
+        let params = relay_params(&sm, LINK);
+        let t = params["merged1_title"].as_str().unwrap();
+        assert!(t.chars().count() <= 200, "{t}");
+        assert!(t.starts_with("SHOP-7 Rework"), "{t}");
+        let kept = t.trim_end_matches('…');
+        assert!(
+            long.starts_with(kept) && long[kept.len()..].starts_with(' '),
+            "{t}"
+        );
     }
 
     /// A self-hosted install's weekly summary links to the install (runs,
@@ -2456,12 +2597,14 @@ mod tests {
                         repo: "example/web".into(),
                         url: "https://github.com/example/web/pull/15".into(),
                         why: Waiting::Review,
+                        run_link: format!("{app}/runs/detail/?id=01JWEB"),
                     },
                     Attention {
                         title: "Which region should the new queue live in?".into(),
                         repo: "example/api".into(),
                         url: format!("{app}/runs/detail/?id=01JABC"),
                         why: Waiting::Input,
+                        run_link: format!("{app}/runs/detail/?id=01JABC"),
                     },
                 ],
                 attention_total: 2,
@@ -2503,6 +2646,11 @@ mod tests {
                 limits: legacy_limit(200_000_000, true),
             },
             decisions: Default::default(),
+            previous: Some(Previous {
+                merged: 11,
+                completed: 14,
+                reviews: 9,
+            }),
         }
     }
 
@@ -2537,6 +2685,7 @@ mod tests {
                 limits: Default::default(),
             },
             decisions: Default::default(),
+            previous: None,
         }
     }
 
@@ -3068,6 +3217,7 @@ mod tests {
             lookups: LookupStats::default(),
             usage: Usage::default(),
             decisions: Default::default(),
+            previous: None,
         };
         let e = render(&sm, Access::Admin, LINK);
         assert!(e.has_data);
