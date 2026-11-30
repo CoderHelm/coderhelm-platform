@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use common::e2e::bug_rules::{self, Nature, ViewsRead};
 use common::e2e::check_gate;
 use common::e2e::failure::{self, FailureExtract};
+use common::e2e::fix_evidence;
 use common::e2e::fix_guard;
 use common::e2e::fix_ticket::{self, TicketRead};
 use common::e2e::flake::{self, RunResult, Tally};
@@ -134,6 +135,10 @@ pub struct Evidence {
     /// own config before anything is judged (see `stop_rules::environment`).
     #[serde(default)]
     pub environment: Option<TestEnvironment>,
+    /// The reopening this evidence was gathered for (the new failure quoted
+    /// in the ticket), so a reopened run reads its failure again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reopened_for: String,
 }
 
 impl Evidence {
@@ -178,6 +183,59 @@ impl Evidence {
     pub fn observed_error(&self) -> Option<&str> {
         self.failures.first().map(|f| f.error.as_str())
     }
+
+    /// The failure rate the reports kept show, over every test counted.
+    pub fn ci_rate(&self) -> Option<f64> {
+        let m: Vec<fix_evidence::Measure> = self
+            .tallies
+            .iter()
+            .map(fix_evidence::tally_measure)
+            .collect();
+        fix_evidence::rate_before(&m)
+    }
+
+    /// How the failure was seen: CoderHelm's repeat run on the base branch
+    /// against the test's target, or a kept report with the exact error and
+    /// the page. The page snapshot a failure on another pull request left
+    /// counts as a report.
+    pub fn reproduction(&self) -> fix_evidence::Repro {
+        let base = self.base_repeat.map(measure_of);
+        let target = self.target_url.as_str();
+        let r = fix_evidence::reproduction(
+            base.as_ref().map(|m| (m, target, self.observed_error())),
+            &self.failures,
+            self.tried
+                .iter()
+                .find(|t| !t.ok && t.what.starts_with("repeat run"))
+                .map(|t| t.outcome.as_str()),
+        );
+        match (&r, &self.expectation_wrong) {
+            (r, Some(_)) if !r.reproduced() => match self.failures.first() {
+                Some(f) => fix_evidence::Repro::Report {
+                    artifacts: fix_evidence::Artifacts::from_failure(f),
+                },
+                None => r.clone(),
+            },
+            _ => r,
+        }
+    }
+}
+
+/// A repeat run's counts as `fix_evidence` reads them: a run that passed
+/// only on a retry counts as a failure.
+pub fn measure_of(r: Repeat) -> fix_evidence::Measure {
+    fix_evidence::Measure {
+        passed: r.passed,
+        failed: r.failed + r.flaky,
+        not_reached: 0,
+    }
+}
+
+/// The reopening a ticket body names: the new failure after the merge.
+fn reopened_for(body: &str) -> String {
+    body.strip_prefix(fix_evidence::REOPEN_MARK)
+        .map(|rest| common::content_hash(rest.split("\n\n").next().unwrap_or("")))
+        .unwrap_or_default()
 }
 
 const HEAD: &str = "## What the failing test's reports show";
@@ -1252,8 +1310,13 @@ pub async fn for_run(
     {
         return None;
     }
+    let reopening = reopened_for(&msg.body);
     if let Some(ev) = load(state, &msg.team_id, run_id).await {
-        return Some(ev);
+        // A reopened run reads the new failure; anything else reuses what
+        // it read.
+        if ev.reopened_for == reopening {
+            return Some(ev);
+        }
     }
     let seed = super::e2e_attribution::load_seed(state, &msg.team_id, &msg.ticket_id).await;
     let mut ev = match (gather(state, msg, github, provider, usage).await, &seed) {
@@ -1301,6 +1364,7 @@ pub async fn for_run(
         ));
         ev.origin_pr = Some(format!("{}/{}#{}", seed.owner, seed.repo, seed.pr));
     }
+    ev.reopened_for = reopening;
     super::add_progress_note(state, &msg.team_id, run_id, &summary_note(&ev)).await;
     classify(state, msg, github, provider, usage, run_id, &mut ev).await;
     ev.environment = read_environment(state, msg, github, &ev).await;
@@ -1459,6 +1523,10 @@ pub struct PrFacts {
     /// The evidence that the expectation itself was wrong, when cited.
     #[serde(default)]
     pub expectation_wrong: Option<String>,
+    /// Root cause, class, evidence, why the change fixes it and the pass
+    /// rates (`fix_evidence::cause_section`), for the description.
+    #[serde(default)]
+    pub cause_section: String,
 }
 
 /// (path, status, patch) of each file in a compare.
@@ -1736,6 +1804,7 @@ fn facts(
     necessity: Vec<String>,
     expectation_wrong: Option<String>,
 ) -> PrFacts {
+    let cause_section = cause_of(ev, repeat, &head, &pk.target, notes);
     PrFacts {
         evidence: ev.clone(),
         package_lines: pk.lines,
@@ -1755,7 +1824,40 @@ fn facts(
         unit_proof,
         necessity,
         expectation_wrong,
+        cause_section,
     }
+}
+
+/// The description's cause section: the diagnosis in the notes, how the
+/// failure was seen, and the pass rates before and after, with the repeat
+/// proof judged against the rate before.
+fn cause_of(
+    ev: &Evidence,
+    repeat: Option<Repeat>,
+    head: &str,
+    target: &str,
+    notes: &str,
+) -> String {
+    let d = fix_evidence::Diagnosis::from_notes(notes);
+    let rates = fix_evidence::PassRates {
+        base: ev.base_repeat.map(measure_of),
+        head: repeat.map(measure_of),
+        bisect: None,
+    };
+    let before: Vec<fix_evidence::Measure> = rates
+        .base
+        .into_iter()
+        .chain(ev.tallies.iter().map(fix_evidence::tally_measure))
+        .collect();
+    let verdict = rates.head.map(|m| {
+        fix_evidence::proof(
+            fix_evidence::rate_before(&before),
+            &m,
+            (head, head),
+            (target, &ev.target_url),
+        )
+    });
+    fix_evidence::cause_section(&d, &ev.reproduction(), &rates, verdict.as_ref())
 }
 
 /// The check before the pull request opens, for runs with failing-test
@@ -1931,6 +2033,86 @@ async fn check_and_fix(
         }
         let bug = ev.is_bug();
         let refused = fix_guard::refused(&files, ev.waits_justified());
+
+        // The evidence rules (`fix_evidence`): reproduced first, one class
+        // that fits the evidence and places the fix, and no banned change.
+        // CoderHelm's own alerts are held to all of it; a person's ticket
+        // is the person's reproduction, and its fix is held to the class
+        // its notes name.
+        let diag = fix_evidence::Diagnosis::from_notes(&evidence.notes);
+        let repro = ev.reproduction();
+        let own_alert = matches!(w.msg.source, crate::models::TicketSource::Alert);
+        if own_alert && !changed.is_empty() {
+            let next = fix_evidence::next_step(&repro, diag.class, ev.ci_rate());
+            let stop = match &next {
+                fix_evidence::Next::Quarantine { reason } => Some(Some(reason.clone())),
+                fix_evidence::Next::GatherEvidence { .. } if !repro.reproduced() => Some(None),
+                _ => None,
+            };
+            if let Some(quarantine) = stop {
+                if let Some(reason) = quarantine {
+                    super::e2e::quarantine_for_fix(
+                        w.state,
+                        &w.msg.team_id,
+                        &w.msg.ticket_id,
+                        w.run_id,
+                        &reason,
+                    )
+                    .await;
+                }
+                super::add_progress_note(w.state, &w.msg.team_id, w.run_id, &repro.line()).await;
+                return Err(format!("{} {}", repro.line(), next.sentence()));
+            }
+        }
+        let evidence_texts: Vec<&str> = ev
+            .failures
+            .iter()
+            .flat_map(|f| {
+                [
+                    f.error.as_str(),
+                    f.page_state.as_str(),
+                    f.snippet.as_str(),
+                    f.failed_step.as_str(),
+                ]
+            })
+            .collect();
+        let rates = fix_evidence::PassRates {
+            base: ev.base_repeat.map(measure_of),
+            head: repeat.map(measure_of),
+            bisect: None,
+        };
+        let own_hosts: Vec<String> = [ev.target_url.as_str(), pk.target.as_str()]
+            .iter()
+            .flat_map(|t| fix_evidence::hosts_in(&format!("{t} ")))
+            .chain(
+                ev.target_url
+                    .split("://")
+                    .nth(1)
+                    .map(|h| h.split('/').next().unwrap_or("").to_string()),
+            )
+            .filter(|h| !h.is_empty())
+            .collect();
+        let mut evidence_problems: Vec<String> = Vec::new();
+        if own_alert || diag.class.is_some() {
+            evidence_problems.extend(fix_evidence::class_problems(
+                &diag, &repro, &rates, &own_hosts,
+            ));
+            evidence_problems.extend(fix_evidence::trace_problems(&diag, &evidence_texts));
+        }
+        // The guards above already report waits, retries and loosened
+        // assertions; these are the changes only the evidence rules catch.
+        let banned: Vec<fix_evidence::Rejection> = fix_evidence::judge_diff(&files, &diag)
+            .into_iter()
+            .filter(|r| match r.kind {
+                fix_evidence::Banned::BroadenedSelector
+                | fix_evidence::Banned::AppBugInTest
+                | fix_evidence::Banned::CodeForOutsideCause => true,
+                fix_evidence::Banned::FixedSleep | fix_evidence::Banned::AddedRetries => {
+                    ev.waits_justified()
+                }
+                _ => false,
+            })
+            .collect();
         let bug_problems = if bug {
             bug_rules::bug_fix_problems(&files, wrong.is_some())
         } else {
@@ -1995,6 +2177,8 @@ async fn check_and_fix(
                     .cloned(),
             )
             .chain(bug_problems.iter().cloned())
+            .chain(banned.iter().map(fix_evidence::Rejection::sentence))
+            .chain(evidence_problems.iter().cloned())
             .chain(unit_problem.iter().cloned())
             .chain(
                 views_missing
@@ -2116,6 +2300,15 @@ async fn check_and_fix(
         }
         for p in bug_problems.iter().chain(unit_problem.iter()) {
             feedback.push_str(&format!("\n- {p}"));
+        }
+        if !banned.is_empty() || !evidence_problems.is_empty() {
+            feedback.push_str(&format!("\n\n{}\n", fix_evidence::RULES));
+            for b in &banned {
+                feedback.push_str(&format!("\n- Refused: {}", b.sentence()));
+            }
+            for p in &evidence_problems {
+                feedback.push_str(&format!("\n- {p}"));
+            }
         }
         for m in &views_missing {
             feedback.push_str(&format!("\n- Record {m}."));
@@ -2271,6 +2464,13 @@ pub fn shape_body(body: String, f: &PrFacts) -> String {
     let body = match f.evidence.observed_error() {
         Some(e) => fix_ticket::with_observed_error(&body, e),
         None => body,
+    };
+    // The cause is named with its evidence and the pass rates, whatever the
+    // writer wrote.
+    let body = if !f.cause_section.is_empty() && !fix_evidence::body_problems(&body).is_empty() {
+        format!("{}\n\n## Cause\n\n{}", body.trim_end(), f.cause_section)
+    } else {
+        body
     };
     if f.small {
         fix_ticket::drop_open_sections(&body)

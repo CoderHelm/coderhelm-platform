@@ -372,6 +372,14 @@ pub struct Care {
     /// by itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bounces: Vec<String>,
+    /// While quarantined: its owner, reason, ticket and expiry
+    /// (`fix_evidence::QuarantineTerms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_terms: Option<super::fix_evidence::QuarantineTerms>,
+    /// The watch on a merged fix: the test's next default-branch runs
+    /// (`fix_evidence::Watch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<super::fix_evidence::Watch>,
 }
 
 /// A change of state, with why. Kept as the test's audit log.
