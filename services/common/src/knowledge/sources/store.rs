@@ -140,6 +140,15 @@ pub struct RegistryRow {
     pub account: String,
 }
 
+impl RegistryRow {
+    /// Does the sweep start this source now? Only its schedule and a
+    /// pause count: a source whose last sync stopped (for any reason) is
+    /// due at the time that stop set, never parked.
+    pub fn due(&self, now: i64) -> bool {
+        !self.paused && self.next <= now
+    }
+}
+
 /// The sweep's view: every registered source with when it is due and
 /// whether it is paused.
 pub async fn registry(

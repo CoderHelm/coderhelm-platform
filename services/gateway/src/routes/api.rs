@@ -5962,6 +5962,8 @@ pub async fn update_budget(
             error!("Failed to update token limits: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+        // Knowledge sources the limit stopped look for room now.
+        super::knowledge_sources::resume_budget_stopped(&state, &claims.team_id).await;
         return Ok(StatusCode::OK);
     }
 
@@ -5984,6 +5986,7 @@ pub async fn update_budget(
             error!("Failed to update token limit: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    super::knowledge_sources::resume_budget_stopped(&state, &claims.team_id).await;
 
     Ok(StatusCode::OK)
 }
