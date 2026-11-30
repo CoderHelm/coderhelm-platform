@@ -72,7 +72,8 @@ pub struct Reason {
 
 fn one_line(s: &str, max: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::truncate_str(&s, max).to_string()
+    // Cut at a word, with "…", never mid-word with nothing to say so.
+    crate::rendered::clip_bytes(&s, max)
 }
 
 impl Reason {

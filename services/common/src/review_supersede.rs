@@ -459,11 +459,7 @@ fn first_line(body: &str) -> String {
         .find(|l| !l.is_empty() && !l.starts_with("<!--"))
         .unwrap_or("");
     let line = line.trim_matches('*').trim();
-    if line.chars().count() <= 140 {
-        return line.to_string();
-    }
-    let cut: String = line.chars().take(139).collect();
-    format!("{}…", cut.trim_end())
+    crate::rendered::clip(line, 140)
 }
 
 /// What brings the full review a carry rests on back in sight, when an

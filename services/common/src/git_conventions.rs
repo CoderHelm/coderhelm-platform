@@ -35,7 +35,7 @@ pub const MAX_TEMPLATE_CHARS: usize = 120;
 pub const MAX_BRANCH_CHARS: usize = 100;
 /// Longest commit subject line produced.
 pub const MAX_COMMIT_CHARS: usize = 72;
-/// Longest PR title produced (longer ones end in "...").
+/// Longest PR title produced (longer ones are cut at a word, ending in "…").
 pub const MAX_PR_TITLE_CHARS: usize = 72;
 /// Longest `{slug}`.
 pub const MAX_SLUG_CHARS: usize = 40;
@@ -708,16 +708,10 @@ pub fn commit(template: &str, tokens: &Tokens) -> String {
 }
 
 /// The PR title for `template`: one line; past [`MAX_PR_TITLE_CHARS`] it is
-/// cut and ends in "...".
+/// cut at a word and ends in "…", never in the middle of a word.
 pub fn pr_title(template: &str, tokens: &Tokens) -> String {
     let line = render(template, tokens, |v| v.replace(['\n', '\r'], " "));
-    let line = line.trim();
-    if line.chars().count() > MAX_PR_TITLE_CHARS {
-        let head: String = line.chars().take(MAX_PR_TITLE_CHARS - 3).collect();
-        format!("{}...", head.trim_end())
-    } else {
-        line.to_string()
-    }
+    crate::rendered::clip(&line, MAX_PR_TITLE_CHARS)
 }
 
 /// Whether `name` is a valid git branch name (the rules of
@@ -928,7 +922,7 @@ mod tests {
         assert!(c.starts_with("ABC-1: word word"));
         let p = pr_title("{ticket}: {title}", &t);
         assert_eq!(p.chars().count(), MAX_PR_TITLE_CHARS.min(p.chars().count()));
-        assert!(p.ends_with("..."));
+        assert!(p.ends_with("word…"), "{p}");
     }
 
     #[test]

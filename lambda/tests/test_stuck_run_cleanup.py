@@ -419,6 +419,21 @@ class WaitingOnAPerson(unittest.TestCase):
         "**What I checked**\n- [code] read settings.ts"
     )
 
+    def test_a_pull_request_wait_hands_nothing_back_and_shows_no_json(self):
+        run = {
+            "pr_number": "12",
+            "pr_url": "https://github.com/acme/bookstore/pull/12",
+            "error_message": 'GitHub refused the pull request: Validation Failed: {"message":"Validation Failed","errors":[{"field":"title"}],"status":"422"}.',
+        }
+        detail = sweep.named_wait(run, "now")["detail"]
+        self.assertEqual(
+            detail,
+            "Open on the pull request: GitHub refused the pull request: Validation Failed. "
+            "Push a fix or comment on it, and CoderHelm picks it up from there.",
+        )
+        self.assertNotIn("Mark it ready", detail)
+        self.assertNotIn('"', detail)
+
     def test_the_reason_is_read_from_the_last_stop_note(self):
         wait = sweep.named_wait({"progress_notes": self.NOTES}, "now")
         self.assertEqual(

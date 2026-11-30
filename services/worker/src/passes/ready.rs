@@ -761,15 +761,16 @@ fn decide_raw(f: &Facts) -> Decision {
                     "CoderHelm's review hasn't approved this head".to_string()
                 });
             }
+            let n = h.items().len();
             reasons.push(Reason::new(
                 format!(
-                    "CoderHelm's own checks still find {} item(s) on this head ({}), and {}",
-                    h.items().len(),
+                    "CoderHelm's own checks still find {n} {} on this head ({}), and {}",
+                    if n == 1 { "item" } else { "items" },
                     h.items().join("; "),
                     not_yet.join(", and ")
                 ),
-                "Fix them on this branch, or mark it ready yourself if they're fine. Once CI is \
-                 green and the review approves, CoderHelm marks it ready with them listed.",
+                "CoderHelm marks it ready once CI is green and its review approves, with these \
+                 listed as open items.",
             ));
         }
     }
@@ -889,7 +890,7 @@ pub fn status_section(d: &Decision) -> String {
 fn failed_section(why: &str) -> String {
     format!(
         "{STATUS_START}\n**This pull request should be ready, but CoderHelm couldn't mark it:** \
-         {}. Mark it ready for review yourself; CoderHelm also tries again within the hour.\n\
+         {}. CoderHelm tries again within the hour.\n\
          {STATUS_END}",
         why.trim().trim_end_matches('.')
     )
@@ -1964,11 +1965,7 @@ async fn retry_or_give_up(ctx: &Ctx<'_>, run_id: &str, pr_url: &str, r: Refused)
     }
     if let Some(h) = DraftHold::new(
         Kind::Failed,
-        vec![Reason::new(
-            what,
-            "Mark it ready for review on GitHub yourself; CoderHelm also tries again within the \
-             hour.",
-        )],
+        vec![Reason::new(what, "CoderHelm tries again within the hour.")],
         ctx.pr,
         pr_url,
     ) {
@@ -2988,7 +2985,9 @@ mod tests {
                 assert_eq!(reasons.len(), 1);
                 assert!(reasons[0].what.contains("npm run test:unit"));
                 assert!(reasons[0].what.contains("CI fails on this head: `test`"));
-                assert!(reasons[0].todo.contains("mark it ready yourself"));
+                // CoderHelm marks it ready itself: nothing is handed to a person.
+                assert!(reasons[0].todo.contains("CoderHelm marks it ready"));
+                assert_eq!(common::rendered::person_text(&reasons[0].todo), None);
             }
             other => panic!("{other:?}"),
         }
