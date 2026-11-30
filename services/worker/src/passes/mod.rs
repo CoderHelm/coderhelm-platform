@@ -1416,6 +1416,7 @@ pub mod related;
 pub mod relay_retry;
 pub mod release_notes;
 pub mod release_plan;
+pub mod release_publisher;
 pub mod release_run;
 pub mod remote_mcp;
 #[cfg(test)]
