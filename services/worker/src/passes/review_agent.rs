@@ -1891,7 +1891,8 @@ pub async fn generate_review(
     knowledge: Option<&super::knowledge::KnowledgeTools>,
     observer: Option<&dyn llm::LoopObserver>,
     usage: &mut TokenUsage,
-) -> Result<ReviewOutput, String> {
+    opts: &PassOpts,
+) -> Result<(ReviewOutput, Vec<serde_json::Value>), String> {
     let graph_tools = graph.map(|g| g.tools()).unwrap_or_default();
     let mut system = review_system_prompt(
         owner,
@@ -1966,6 +1967,9 @@ pub async fn generate_review(
     // review goes on in a second pass over what it didn't reach, in this same
     // review, and the two are one answer.
     let mut first: Option<ReviewOutput> = None;
+    // The answers as the model gave them, kept so a review read in parts
+    // carries them to its next invocation (`common::review_parts`).
+    let mut answers: Vec<serde_json::Value> = Vec::new();
     let mut prompt_now = prompt;
     let result = loop {
         let mut messages = vec![(
@@ -1983,7 +1987,7 @@ pub async fn generate_review(
             &executor,
             usage,
             llm::ConverseOptions {
-                max_turns: REVIEW_MAX_TURNS,
+                max_turns: opts.max_turns,
                 max_tokens: 8192,
                 deadline: None,
                 effort: None,
@@ -1992,6 +1996,11 @@ pub async fn generate_review(
             None,
         )
         .await;
+        if let Ok(text) = &reply {
+            if let Some(v) = answer_value(text) {
+                answers.push(v);
+            }
+        }
         let out = match (reply, first.take()) {
             (Ok(text), earlier) => match (parse_review(&text), earlier) {
                 (Ok(o), Some(e)) => break Ok(merge_review(e, o)),
@@ -2017,11 +2026,90 @@ pub async fn generate_review(
     if let Some(s) = skills {
         s.drain_usage_into(usage);
     }
-    result
+    result.map(|o| (o, answers))
 }
 
 /// Tool steps one review pass has.
 pub const REVIEW_MAX_TURNS: usize = 30;
+
+/// How one pass of the reviewer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassOpts {
+    /// Tool steps it has.
+    pub max_turns: usize,
+}
+
+impl Default for PassOpts {
+    fn default() -> Self {
+        PassOpts {
+            max_turns: REVIEW_MAX_TURNS,
+        }
+    }
+}
+
+impl PassOpts {
+    /// The pass for a part read at `depth` (`common::review_parts`).
+    pub fn for_depth(depth: common::review_parts::Depth) -> Self {
+        match depth {
+            common::review_parts::Depth::Full => PassOpts::default(),
+            common::review_parts::Depth::Light => PassOpts {
+                max_turns: common::review_parts::LIGHT_TURNS,
+            },
+        }
+    }
+}
+
+/// The review in an answer, as the JSON the model wrote (the object
+/// [`parse_review`] reads): what a part read in one invocation carries to
+/// the next.
+pub fn answer_value(text: &str) -> Option<serde_json::Value> {
+    if let Some(start) = text.rfind("```json") {
+        let after = &text[start + 7..];
+        if let Some(end) = after.find("```") {
+            let block = after[..end].trim();
+            if serde_json::from_str::<ReviewOutput>(block).is_ok() {
+                return serde_json::from_str(block).ok();
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut start = None;
+    let mut best = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start {
+                        let piece = &text[s..=i];
+                        if serde_json::from_str::<ReviewOutput>(piece).is_ok() {
+                            best = serde_json::from_str(piece).ok();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// The review that answers of a review read in parts make, in order: each
+/// part's answers merged into one ([`merge_review`]). `None` when none of
+/// them reads as a review.
+pub fn review_from_answers(answers: &[&serde_json::Value]) -> Option<ReviewOutput> {
+    answers
+        .iter()
+        .filter_map(|v| serde_json::from_value::<ReviewOutput>((*v).clone()).ok())
+        .reduce(merge_review)
+}
 
 /// The pass was asked for its answer with the tools off: it ran out of
 /// steps before it was done.
@@ -2099,10 +2187,48 @@ pub fn merge_review(mut first: ReviewOutput, second: ReviewOutput) -> ReviewOutp
             first.findings.push(f);
         }
     }
+    // A part that didn't read the code a thread is about leaves it open; the
+    // part that did may find it settled.
     for p in second.prior {
-        if !first.prior.iter().any(|e| e.index == p.index) {
-            first.prior.push(p);
+        match first.prior.iter_mut().find(|e| e.index == p.index) {
+            Some(e) if !e.is_settled() && p.is_settled() => *e = p,
+            Some(_) => {}
+            None => first.prior.push(p),
         }
+    }
+    // Parts read different files: the overview lists every one of them.
+    for f in second.overview.files {
+        if !first.overview.files.iter().any(|e| e.path == f.path) {
+            first.overview.files.push(f);
+        }
+    }
+    for c in second.overview.changes {
+        if !first.overview.changes.contains(&c) {
+            first.overview.changes.push(c);
+        }
+    }
+    if first.overview.summary.trim().is_empty() {
+        first.overview.summary = second.overview.summary;
+    }
+    for l in second.labels {
+        if !first.labels.iter().any(|e| e.name == l.name) {
+            first.labels.push(l);
+        }
+    }
+    for m in second.memory_conflicts {
+        if !first
+            .memory_conflicts
+            .iter()
+            .any(|e| e.memory == m.memory && e.code == m.code)
+        {
+            first.memory_conflicts.push(m);
+        }
+    }
+    if first.tests_note.trim().is_empty() {
+        first.tests_note = second.tests_note;
+    }
+    if first.change_of_mind.trim().is_empty() {
+        first.change_of_mind = second.change_of_mind;
     }
     for u in second.unconfirmed_facts {
         if !first.unconfirmed_facts.iter().any(|e| e.fact == u.fact) {

@@ -504,8 +504,9 @@ const REVIEW_JOB_DEDUP_TTL_SECS: u64 = 6 * 3600;
 const REVIEW_HEAD_CLAIM_SECS: u64 = 600;
 
 /// How long one review job may run: below the worker's 15-minute Lambda
-/// timeout, so a slow review fails (and is retried) instead of being killed.
-const REVIEW_BUDGET_SECS: u64 = 13 * 60;
+/// timeout. A review that needs longer goes on in the next invocation from
+/// its checkpoint (`common::review_parts`); time is never a failure.
+const REVIEW_BUDGET_SECS: u64 = common::review_parts::BUDGET_SECS;
 
 /// The job claim while a review runs: past the budget plus the queue's
 /// visibility timeout, so a job killed outright can be redelivered and run.
@@ -579,7 +580,8 @@ fn base_dedup_key(msg: &ReviewMessage, reviewed_head: &str) -> String {
     loop {
         let rest = key
             .strip_prefix("retry#")
-            .or_else(|| key.strip_prefix("limit#"));
+            .or_else(|| key.strip_prefix("limit#"))
+            .or_else(|| key.strip_prefix("part#"));
         match rest {
             Some(rest) => key = rest.split_once('#').map(|(_, k)| k).unwrap_or(rest),
             None => break,
@@ -628,6 +630,10 @@ pub(crate) fn retry_message(
     if next.question.is_none() && !reviewed_head.is_empty() {
         next.head_sha = reviewed_head.to_string();
     }
+    // A retry goes on from the parts already read, with a new try's steps.
+    if let Some(c) = next.review_checkpoint.as_mut() {
+        c.steps = 1;
+    }
     // The original trigger's key, without an earlier retry's prefix.
     let base = base_dedup_key(msg, reviewed_head);
     next.dedup_key = format!("retry#{}#{base}", next.attempt);
@@ -636,21 +642,72 @@ pub(crate) fn retry_message(
     (next, hop)
 }
 
-/// The note on the PR once every retry failed. It is a plain comment, not a
-/// review: it neither blocks nor clears, and the previous verdict stands.
-pub(crate) fn gave_up_note(msg: &ReviewMessage, head: &str) -> String {
-    let short = &head[..head.len().min(7)];
-    if msg.question.is_some() {
-        "I couldn't answer this because of a service error on my side. Ask again          (mention **@coderhelm**) and I'll pick it up."
-            .to_string()
-    } else if short.is_empty() {
-        "CoderHelm's review didn't finish because of a service error, so there's no new          verdict and the previous one is unchanged. It runs again on the next push, or comment          **@coderhelm re-review** to run it now."
-            .to_string()
-    } else {
-        format!(
-            "CoderHelm's review of `{short}` didn't finish because of a service error, so              there's no new verdict and the previous one is unchanged. It runs again on the next              push, or comment **@coderhelm re-review** to run it now."
-        )
+/// A review that couldn't be finished is run again by the stuck-review sweep
+/// (`review_sweep::stuck`) after this long, at the sweep's next tick.
+pub(crate) const SWEEP_AGAIN_SECS: i64 = super::review_sweep::STUCK_AFTER_SECS + 15 * 60;
+
+/// Why a review didn't finish, as one plain clause: the first line of the
+/// error, its spacing tidied, short enough to read.
+pub(crate) fn plain_reason(reason: &str) -> String {
+    let line = reason.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut out = words.join(" ").replace('`', "'");
+    for mark in [",", ".", ";", ":", "!", "?", ")"] {
+        out = out.replace(&format!(" {mark}"), mark);
     }
+    let out = out.trim().trim_end_matches(['.', ',', ';', ':']).trim();
+    if out.is_empty() {
+        return "an error with no message".to_string();
+    }
+    if out.chars().count() > 200 {
+        return format!("{}...", out.chars().take(197).collect::<String>());
+    }
+    out.to_string()
+}
+
+/// When the review runs again on its own after every retry failed, in
+/// words: the stuck-review sweep's next run for this head, or, for a review
+/// that was already the sweep's, a day later (`review_sweep`).
+pub(crate) fn runs_again(msg: &ReviewMessage, now: i64) -> String {
+    if msg.trigger == "sweep" {
+        return "within a day".to_string();
+    }
+    let at = chrono::DateTime::from_timestamp(now + SWEEP_AGAIN_SECS, 0)
+        .map(|t| t.format("%H:%M UTC").to_string())
+        .unwrap_or_default();
+    if at.is_empty() {
+        "within the hour".to_string()
+    } else {
+        format!("by {at}")
+    }
+}
+
+/// The note on the PR once every retry failed. It is a plain comment, not a
+/// review: it neither blocks nor clears, and the previous verdict stands. It
+/// says what went wrong in the same words the check and the session use,
+/// as CoderHelm's own problem, and that CoderHelm runs the review again
+/// itself: it never asks a person to.
+pub(crate) fn gave_up_note(msg: &ReviewMessage, head: &str, reason: &str, now: i64) -> String {
+    let short = &head[..head.len().min(7)];
+    let why = plain_reason(reason);
+    let tries = msg.attempt + 1;
+    if msg.question.is_some() {
+        return format!(
+            "I couldn't answer this: {why}. That is a problem on CoderHelm's side, not in your \
+             question, and it stayed through {tries} tries."
+        );
+    }
+    let subject = if short.is_empty() {
+        "CoderHelm's review of this pull request".to_string()
+    } else {
+        format!("CoderHelm's review of `{short}`")
+    };
+    format!(
+        "{subject} didn't finish: {why}. That is a problem on CoderHelm's side, not in this pull \
+         request; it stayed through {tries} tries. CoderHelm runs the review again on its own {}, \
+         and any earlier verdict stands until the new one is posted.",
+        runs_again(msg, now)
+    )
 }
 
 /// Sends a review job to the worker queue with an SQS delay (at most 900s).
@@ -714,6 +771,12 @@ struct Session {
     /// before this job: a person's comment, or a re-review with nothing
     /// changed, says nothing about the verdict.
     restore: bool,
+    /// When the reading must stop in this invocation, so what follows it
+    /// still fits (`review_parts::AFTER_READING_SECS`).
+    reading_until: Option<std::time::Instant>,
+    /// What the reading has done so far: a job stopped at its budget goes
+    /// on from here in its next invocation.
+    progress: Option<common::review_parts::Progress>,
 }
 
 /// The key a job's check is held under: the job's dedup key (what the
@@ -797,6 +860,46 @@ impl LiveJob {
             started_at: chrono::Utc::now().timestamp(),
             session: Default::default(),
         }
+    }
+
+    /// This invocation's budget starts now: `budget` in all, the reading
+    /// stopping in time for what follows it.
+    fn begin_budget(&self, budget: std::time::Duration) {
+        let reading = budget.saturating_sub(std::time::Duration::from_secs(
+            common::review_parts::AFTER_READING_SECS,
+        ));
+        let mut s = self.session();
+        s.reading_until = Some(std::time::Instant::now() + reading);
+        s.progress = None;
+    }
+
+    /// Seconds the reading has left in this invocation.
+    fn reading_left_secs(&self) -> u64 {
+        match self.session().reading_until {
+            Some(t) => t
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs(),
+            None => REVIEW_BUDGET_SECS - common::review_parts::AFTER_READING_SECS,
+        }
+    }
+
+    fn set_progress(&self, p: common::review_parts::Progress) {
+        self.session().progress = Some(p);
+    }
+
+    fn take_progress(&self) -> Option<common::review_parts::Progress> {
+        self.session().progress.take()
+    }
+
+    /// `msg` carrying what this job read, for a retry to go on from.
+    fn carry_progress(&self, msg: &ReviewMessage) -> ReviewMessage {
+        let mut out = msg.clone();
+        if let Some(p) = self.session().progress.clone() {
+            if p.checkpoint.done() > 0 {
+                out.review_checkpoint = Some(p.checkpoint);
+            }
+        }
+        out
     }
 
     /// The job's session id, once its session page exists.
@@ -1186,14 +1289,23 @@ impl LiveJob {
             Finished::Retrying { reason, .. } => (
                 rs::STATUS_RETRYING,
                 Some(*reason),
-                "Didn't finish because of a service error; sent again".to_string(),
+                format!("Didn't finish: {}; sent again", plain_reason(reason)),
                 CheckEnd::Retrying { reason },
             ),
             Finished::Failed { reason } => (
                 rs::STATUS_FAILED,
                 Some(*reason),
-                "Didn't finish: every try hit a service error".to_string(),
+                format!("Didn't finish on any try: {}", plain_reason(reason)),
                 CheckEnd::Failed { reason },
+            ),
+            // The review goes on in its next job: this session's part of it
+            // is done, and its check (handed on, or taken over by the next
+            // job) stays open.
+            Finished::Continuing { reason, .. } => (
+                rs::STATUS_DONE,
+                Some(*reason),
+                format!("This step's part is done; the review goes on: {reason}"),
+                CheckEnd::Retrying { reason },
             ),
         };
         // Every job ends here, and says how in one line: a verdict, a skip
@@ -1234,6 +1346,7 @@ impl LiveJob {
             &last,
         )
         .await;
+        let check = check.filter(|_| !matches!(how, Finished::Continuing { .. }));
         if let Some((id, head)) = check {
             // A job that stopped before its session opened links the PR's
             // reviews page instead of a session page that doesn't exist.
@@ -1357,26 +1470,104 @@ pub async fn run(
                 Ok(Outcome::ReviewThenReply { .. }) | Ok(Outcome::Skipped { .. }) => {
                     FormalResult::Posted(None)
                 }
+                Ok(Outcome::Continue { checkpoint, head }) => {
+                    continue_review(state, &review, &head, *checkpoint, &job).await;
+                    FormalResult::Continuing
+                }
                 Err(e) => {
                     let limit = limit_wait_of(&*e, review.installation_id);
-                    review_failed(state, &review, &head, &e.to_string(), limit, &job).await;
+                    let carried = job.carry_progress(&review);
+                    review_failed(state, &carried, &head, &e.to_string(), limit, &job).await;
                     FormalResult::Failed
                 }
             };
             let out = post_reply(state, &msg, &job, *reply, formal).await;
-            // A failed formal review already shows its retry.
-            if formal != FormalResult::Failed {
+            // A failed formal review already shows its retry, and one read
+            // in parts its next step.
+            if !matches!(formal, FormalResult::Failed | FormalResult::Continuing) {
                 job.finished(state, &msg, common::review_live::Finished::Done)
                     .await;
             }
             out
         }
+        Ok(Outcome::Continue { checkpoint, head }) => {
+            continue_review(state, &msg, &head, *checkpoint, &job).await;
+            Ok(())
+        }
         Err(e) => {
             let limit = limit_wait_of(&*e, msg.installation_id);
-            review_failed(state, &msg, &reviewed_head, &e.to_string(), limit, &job).await;
+            // A retry goes on from the parts this job already read.
+            let carried = job.carry_progress(&msg);
+            review_failed(state, &carried, &reviewed_head, &e.to_string(), limit, &job).await;
             Ok(())
         }
     }
+}
+
+/// The job that goes on with a review read in parts: pinned to the head it
+/// reads, carrying the checkpoint, with its own dedup key. It spends no
+/// attempt: time is not a failure.
+pub(crate) fn continue_message(
+    msg: &ReviewMessage,
+    reviewed_head: &str,
+    checkpoint: common::review_parts::Checkpoint,
+) -> ReviewMessage {
+    let mut next = msg.clone();
+    if next.question.is_none() && !reviewed_head.is_empty() {
+        next.head_sha = reviewed_head.to_string();
+    }
+    next.dedup_key = format!(
+        "part#{}#{}",
+        checkpoint.steps,
+        base_dedup_key(msg, reviewed_head)
+    );
+    next.wait_secs = 0;
+    next.review_checkpoint = Some(checkpoint);
+    next
+}
+
+/// The review goes on in a new invocation from `checkpoint`: sent at once,
+/// the commit's check handed to it (queued, saying how far the review is),
+/// the dashboard still showing it as being reviewed. If the queue refuses,
+/// that is a real failure, retried like any other.
+async fn continue_review(
+    state: &WorkerState,
+    msg: &ReviewMessage,
+    head: &str,
+    checkpoint: common::review_parts::Checkpoint,
+    job: &LiveJob,
+) {
+    use common::review_parts as rp;
+    let next = continue_message(msg, head, checkpoint);
+    let ck = next.review_checkpoint.clone().unwrap_or_default();
+    if !enqueue_review(state, &next, 0).await {
+        let carried = job.carry_progress(&next);
+        let reason = "the queue refused the review's next step";
+        review_failed(state, &carried, head, reason, None, job).await;
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let title = rp::continuing_title(head, &ck);
+    let summary = rp::continuing_summary(head, &ck);
+    job.hand_off_check(state, msg, &next.dedup_key, now, &title, &summary)
+        .await;
+    job.finished(
+        state,
+        msg,
+        common::review_live::Finished::Continuing {
+            reason: &title,
+            budget_secs: REVIEW_LEASE_SECS as i64,
+        },
+    )
+    .await;
+    info!(
+        pr = msg.pr_number,
+        head = %head,
+        parts = ck.total(),
+        done = ck.done(),
+        step = ck.steps,
+        "review_continues: the review goes on in its next step from its checkpoint"
+    );
 }
 
 /// What one run of a review job did.
@@ -1396,6 +1587,12 @@ pub(crate) enum Outcome {
         review: Box<ReviewMessage>,
         reply: Box<PendingReply>,
     },
+    /// The review is read in parts and this invocation's time is used: it
+    /// goes on in the next one from `checkpoint`, on `head`.
+    Continue {
+        checkpoint: Box<common::review_parts::Checkpoint>,
+        head: String,
+    },
 }
 
 /// A reply waiting for the formal review it depends on.
@@ -1410,6 +1607,8 @@ pub(crate) struct PendingReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormalResult {
     Posted(Option<&'static str>),
+    /// Read in parts: it goes on in the next invocation.
+    Continuing,
     Failed,
 }
 
@@ -1430,9 +1629,13 @@ pub(crate) fn reply_after_formal(answer: &str, head: &str, formal: FormalResult)
             "{answer}\n\nThe formal review on `{short}` is updated: nothing in it holds the merge."
         ),
         FormalResult::Posted(None) => answer.to_string(),
+        FormalResult::Continuing => format!(
+            "{answer}\n\nThe formal review of `{short}` is larger than one step, so it is read in \
+             parts; the verdict updates when the last part is done."
+        ),
         FormalResult::Failed => format!(
-            "I re-ran the formal review on `{short}`, but it didn't finish because of a service \
-             error. It retries on its own and the verdict updates when it does."
+            "I re-ran the formal review on `{short}`, but it didn't finish this time. It retries \
+             on its own and the verdict updates when it does."
         ),
     }
 }
@@ -1680,6 +1883,22 @@ async fn review_failed_for_service(
         "review_gave_up: every retry of the review failed"
     );
     super::review_sweep::note_failure(state, msg, head, reason, msg.question.is_none()).await;
+    // The review is still owed: its check waits, queued, for the stuck-review
+    // sweep that runs it again, and says when. Only a review the sweep
+    // already ran again completes its check here.
+    let now = chrono::Utc::now().timestamp();
+    if msg.question.is_none() && msg.trigger != "sweep" && !head.is_empty() {
+        let (title, summary) = super::review_session::sweep_wait(reason, &runs_again(msg, now));
+        job.hand_off_check(
+            state,
+            msg,
+            &format!("sweep#{head}"),
+            now + SWEEP_AGAIN_SECS,
+            &title,
+            &summary,
+        )
+        .await;
+    }
     job.finished(state, msg, common::review_live::Finished::Failed { reason })
         .await;
     // Tell the PR once per head (or per question).
@@ -1707,11 +1926,14 @@ async fn review_failed_for_service(
             return;
         }
     };
-    let note = gave_up_note(msg, head);
+    let note = gave_up_note(msg, head, reason, now);
     let replier = super::conversation::Replier::new(state, &msg.team_id);
+    // Posted as written: the reason it gives is the one the check and the
+    // session show, and its stored gist is its own first sentence.
     let facts = review_facts(msg, head)
         .state("the review didn't finish: every retry failed")
-        .stopped(common::truncate_str(reason, 600));
+        .stopped(plain_reason(reason))
+        .as_written();
     let posted = match (msg.question.is_some(), msg.reply_to_comment_id) {
         (true, Some(cid)) => Box::pin(crate::passes::conversation::reply_review(
             &replier,
@@ -1995,7 +2217,10 @@ async fn run_once(
     // now. When later edits left text this commit was already reviewed with
     // (an edit after the queued review read it queues its own), it doesn't
     // run again; the text it reviews is marked so the same text isn't.
-    if msg.trigger == common::review_description::TRIGGER {
+    // A review going on from its checkpoint already took these claims in
+    // its first step: they are its own, not another review's.
+    let resuming = msg.review_checkpoint.is_some();
+    if msg.trigger == common::review_description::TRIGGER && !resuming {
         if let Some(fresh) = description_to_mark(&msg, pr_body) {
             let sk = common::review_description::seen_sk(
                 &msg.repo_owner,
@@ -2072,7 +2297,7 @@ async fn run_once(
     // the hand-off waits for that review and looks again (its verdict then
     // stands, `review_policy::start`); after the last wait it reviews, so a
     // claim whose review never came can't stop it.
-    if msg.trigger == super::review_scope::HANDOFF_TRIGGER && !head_sha.is_empty() {
+    if msg.trigger == super::review_scope::HANDOFF_TRIGGER && !head_sha.is_empty() && !resuming {
         let sk = super::review_policy::head_claim_sk(
             &msg.repo_owner,
             &msg.repo_name,
@@ -2756,6 +2981,10 @@ async fn run_once(
     // commit too: only the hunks changed since, with the earlier findings'
     // status; it never approves without a full review first.
     let mut review_diff = diff.clone();
+    // What the review reads, for a review read in parts: the note on top of
+    // the diff, and the compare its parts take their files from.
+    let mut diff_prefix = String::new();
+    let mut diff_compare = compare.clone();
     // The PR's own change is the one CoderHelm reviewed: every commit since
     // brought in only the base branch (merges of work already merged there,
     // or a rebase onto it).
@@ -2868,25 +3097,28 @@ async fn run_once(
                     // Reviewed again only to triage the facts the description
                     // marks unconfirmed: the change itself is the approved one.
                     info!(pr = msg.pr_number, approved = %approved, head = %head_sha, "Only the base branch came in since the approval — re-checking the PR's unconfirmed facts");
-                    review_diff = format!(
+                    diff_prefix = format!(
                         "(CoderHelm approved {short} earlier. Every commit since only brings in \
                          the base branch: the PR's own change below is the one approved. Review \
                          nothing new in it; triage the facts the description marks \
-                         unconfirmed.)\n{diff}"
+                         unconfirmed.)\n"
                     );
+                    review_diff = format!("{diff_prefix}{diff}");
                 } else if let (true, Some(at_approval)) = (ahead, at_approval.as_ref()) {
                     // Only the PR's own change since the approval: a merge of
                     // the base branch brings in files this PR doesn't change.
                     let moved = super::review_scope::own_files_moved(at_approval, &compare);
                     let own = super::review_scope::own_part_of(&since, &moved);
                     info!(pr = msg.pr_number, approved = %approved, head = %head_sha, files = ?super::review_scope::code_files(&own), left_out = ?super::review_scope::compare_paths(&since).len().saturating_sub(super::review_scope::compare_paths(&own).len()), "Reviewing only the PR's own change since the approval");
-                    review_diff = format!(
+                    diff_prefix = format!(
                         "(CoderHelm approved {short} earlier. This review covers only what the \
                          PR's own change (its diff with the merge base) changed since then; the \
                          rest of the PR was reviewed and approved. Files the base branch \
-                         brought in are not this PR's change and are left out.)\n{}",
-                        review_agent::format_diff(&own, 40_000)
+                         brought in are not this PR's change and are left out.)\n"
                     );
+                    review_diff =
+                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
+                    diff_compare = own;
                 } else {
                     info!(pr = msg.pr_number, approved = %approved, "Approved commit isn't an ancestor of the head (rebased), or its change couldn't be read, and the change differs — full review");
                 }
@@ -2973,11 +3205,11 @@ async fn run_once(
                     );
                     let own = super::review_scope::own_part_of(&since, &moved);
                     info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, files = ?super::review_scope::code_files(&own), "Reviewing only the hunks of the PR's own change since the previous review");
-                    review_diff = format!(
-                        "{}\n{}",
-                        super::review_scope::since_review_note(&reviewed),
-                        review_agent::format_diff(&own, 40_000)
-                    );
+                    diff_prefix =
+                        format!("{}\n", super::review_scope::since_review_note(&reviewed));
+                    review_diff =
+                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
+                    diff_compare = own;
                     since_review = Some(reviewed.clone());
                 }
                 Ok(_) => {
@@ -3472,35 +3704,69 @@ async fn run_once(
             job: live_job.id.clone(),
         });
     let observer = super::review_activity::ActivityObserver(activity.recorder().clone());
-    let output = review_agent::generate_review(
-        state,
-        &provider,
-        &github,
-        &msg.repo_owner,
-        &msg.repo_name,
+    // The reading is sized to its time (`common::review_parts`): a change
+    // that fits one pass is read in one, as always; a larger one in parts,
+    // across as many invocations as it needs, from the checkpoint the job
+    // carries. One review and one verdict come out of it either way.
+    let part_files = common::review_parts::Changed::from_compare(&diff_compare);
+    let mut checkpoint = common::review_parts::resume_or_plan(
+        msg.review_checkpoint.as_ref(),
         &head_sha,
-        title,
-        pr_body,
-        &review_diff,
-        &instructions_block,
-        Some(&graphs),
-        &extra_context,
-        &prior_context,
-        Some(&history),
-        ops.as_ref(),
-        live.as_ref(),
-        skills.as_ref(),
-        Some(&web),
-        mcp.as_ref(),
-        knowledge.as_ref(),
-        Some(&observer),
-        &mut usage,
-    )
-    .await;
+        &part_files,
+    );
+    if !checkpoint.whole() {
+        info!(pr = msg.pr_number, head = %head_sha, parts = checkpoint.total(), done = checkpoint.done(), step = checkpoint.steps, "Review read in parts");
+    }
+    let reading = {
+        let mut reader = PartsReader {
+            state,
+            msg: &msg,
+            live_job,
+            provider: &provider,
+            github: &github,
+            head_sha: &head_sha,
+            title,
+            pr_body,
+            whole_diff: &review_diff,
+            diff_prefix: &diff_prefix,
+            diff_compare: &diff_compare,
+            files: &part_files,
+            instructions_block: &instructions_block,
+            graphs: &graphs,
+            extra_context: &extra_context,
+            prior_context: &prior_context,
+            history: &history,
+            ops: ops.as_ref(),
+            live: live.as_ref(),
+            skills: skills.as_ref(),
+            web: &web,
+            mcp: mcp.as_ref(),
+            knowledge: knowledge.as_ref(),
+            observer: &observer,
+            usage: &mut usage,
+        };
+        let kept = PartAnswers { state, msg: &msg };
+        common::review_parts::read_parts(&mut checkpoint, &part_files, &mut reader, &kept).await
+    };
     // A review that didn't finish has no verdict: the job is retried (see
-    // `run`), and nothing is posted for it. Its tokens still count.
-    let mut output = match output {
-        Ok(o) => o,
+    // `run`), from the parts it read, and nothing is posted for it. Its
+    // tokens still count.
+    let mut output = match reading {
+        Ok(common::review_parts::Reading::Done) => {
+            match review_agent::review_from_answers(&checkpoint.answers()) {
+                Some(o) => o,
+                None => {
+                    return Err("the model's answers had no readable review".into());
+                }
+            }
+        }
+        Ok(common::review_parts::Reading::Continue) => {
+            let next = checkpoint.step_on()?;
+            return Ok(Outcome::Continue {
+                checkpoint: Box::new(next),
+                head: head_sha.clone(),
+            });
+        }
         Err(reason) => {
             return Err(reason.into());
         }
@@ -5356,11 +5622,14 @@ pub async fn review_for_run(
         outstanding_work: None,
         description_hash: None,
         full_review: false,
+        review_checkpoint: None,
     };
     let mut reviewed_head = head_sha.to_string();
     let job = LiveJob::start();
+    let budget = budget.min(std::time::Duration::from_secs(REVIEW_BUDGET_SECS));
+    job.begin_budget(budget);
     let out = tokio::time::timeout(
-        budget.min(std::time::Duration::from_secs(REVIEW_BUDGET_SECS)),
+        budget,
         run_once(state, msg.clone(), &mut reviewed_head, &job),
     )
     .await;
@@ -5382,19 +5651,32 @@ pub async fn review_for_run(
                 .await;
             None
         }
+        // Longer than the run can wait: the pull request's own review of
+        // this head (the run's hand-off) reads it, in parts as it needs, and
+        // takes over the check left open for it.
+        Ok(Ok(Outcome::Continue { .. })) | Err(_) => {
+            info!(pr = pr_number, "Run's review of its own PR is longer than the run's wait: the PR's own review reads it");
+            settle_job_claim(state, &msg, false).await;
+            let reason =
+                "Longer than the run's wait: the pull request's own review of this commit \
+                          reads it, in parts as it needs.";
+            job.finished(
+                state,
+                &msg,
+                Finished::Continuing {
+                    reason,
+                    budget_secs: REVIEW_LEASE_SECS as i64,
+                },
+            )
+            .await;
+            None
+        }
         Ok(Err(e)) => {
             warn!(pr = pr_number, error = %e, "Run's review of its own PR didn't finish");
             settle_job_claim(state, &msg, false).await;
             let reason = e.to_string();
             job.finished(state, &msg, Finished::Failed { reason: &reason })
                 .await;
-            None
-        }
-        Err(_) => {
-            warn!(pr = pr_number, "Run's review of its own PR ran out of time");
-            settle_job_claim(state, &msg, false).await;
-            let reason = "the review ran out of time";
-            job.finished(state, &msg, Finished::Failed { reason }).await;
             None
         }
     }
@@ -5688,8 +5970,246 @@ async fn settle_job_claim(state: &WorkerState, msg: &ReviewMessage, finished: bo
     }
 }
 
-/// Runs one review job inside the time budget: a job still running near
-/// the Lambda timeout is a failure (retried), not a silent kill.
+/// The compare `compare` keeps only the changed files in `paths`.
+pub(crate) fn compare_of(compare: &serde_json::Value, paths: &[String]) -> serde_json::Value {
+    let mut out = compare.clone();
+    let kept: Vec<serde_json::Value> = compare["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| {
+            f["filename"]
+                .as_str()
+                .is_some_and(|n| paths.iter().any(|p| p == n))
+        })
+        .cloned()
+        .collect();
+    out["files"] = serde_json::Value::Array(kept);
+    out
+}
+
+/// The diff part `index` of `ck` reads: the whole review diff when the
+/// review is one part (as it always was), else the part's own files under a
+/// note saying which part it is.
+pub(crate) fn part_diff(
+    ck: &common::review_parts::Checkpoint,
+    index: usize,
+    whole_diff: &str,
+    prefix: &str,
+    compare: &serde_json::Value,
+) -> String {
+    if ck.whole() {
+        return whole_diff.to_string();
+    }
+    let files = ck
+        .parts
+        .get(index)
+        .map(|p| p.files.as_slice())
+        .unwrap_or(&[]);
+    format!(
+        "{prefix}{}\n{}",
+        common::review_parts::part_note(ck, index),
+        review_agent::format_diff(&compare_of(compare, files), 40_000)
+    )
+}
+
+/// How long a finished part's answers are kept: far past the longest a
+/// review job runs, retries and their waits included.
+const PART_ANSWERS_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Where a review read in parts keeps each finished part's answers between
+/// invocations (`review_parts::AnswerStore`): one settings item per part,
+/// under the team, keyed by the pull request, the head commit and the part's
+/// files, expiring on its own. The queue message carries only the keys.
+struct PartAnswers<'a> {
+    state: &'a WorkerState,
+    msg: &'a ReviewMessage,
+}
+
+impl PartAnswers<'_> {
+    fn sk(&self, key: &str) -> String {
+        format!(
+            "REVIEW_PART#{}/{}#{}#{key}",
+            self.msg.repo_owner, self.msg.repo_name, self.msg.pr_number
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl common::review_parts::AnswerStore for PartAnswers<'_> {
+    async fn put(&self, key: &str, answers: &[serde_json::Value]) -> Result<(), String> {
+        let body = serde_json::to_string(answers).map_err(|e| e.to_string())?;
+        let ttl = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + PART_ANSWERS_TTL_SECS;
+        self.state
+            .dynamo
+            .put_item()
+            .table_name(&self.state.config.settings_table_name)
+            .item("pk", attr_s(&self.msg.team_id))
+            .item("sk", attr_s(&self.sk(key)))
+            .item("answers", attr_s(&body))
+            .item("ttl", attr_n(ttl))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Vec<serde_json::Value>>, String> {
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.settings_table_name)
+            .key("pk", attr_s(&self.msg.team_id))
+            .key("sk", attr_s(&self.sk(key)))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))?
+            .item;
+        let Some(body) = item
+            .as_ref()
+            .and_then(|i| i.get("answers"))
+            .and_then(|v| v.as_s().ok())
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(body)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The reviewer's pass over one part at a time (`review_parts::read_parts`).
+struct PartsReader<'a> {
+    state: &'a WorkerState,
+    msg: &'a ReviewMessage,
+    live_job: &'a LiveJob,
+    provider: &'a ModelProvider,
+    github: &'a GitHubClient,
+    head_sha: &'a str,
+    title: &'a str,
+    pr_body: &'a str,
+    whole_diff: &'a str,
+    diff_prefix: &'a str,
+    diff_compare: &'a serde_json::Value,
+    files: &'a [common::review_parts::Changed],
+    instructions_block: &'a str,
+    graphs: &'a super::code_graph::RepoGraphs,
+    extra_context: &'a str,
+    prior_context: &'a str,
+    history: &'a super::github_history::GithubHistory,
+    ops: Option<&'a super::ops_tools::OpsTools>,
+    live: Option<&'a super::live_sources::LiveSources>,
+    skills: Option<&'a super::skills::TeamSkills>,
+    web: &'a super::web_check::WebCheck,
+    mcp: Option<&'a super::remote_mcp::RemoteMcp>,
+    knowledge: Option<&'a super::knowledge::KnowledgeTools>,
+    observer: &'a super::review_activity::ActivityObserver,
+    usage: &'a mut TokenUsage,
+}
+
+#[async_trait::async_trait]
+impl common::review_parts::PartReader for PartsReader<'_> {
+    fn left_secs(&self) -> u64 {
+        self.live_job.reading_left_secs()
+    }
+
+    fn progress(&mut self, ck: &common::review_parts::Checkpoint, reading: Option<usize>) {
+        self.live_job.set_progress(common::review_parts::Progress {
+            checkpoint: ck.clone(),
+            reading,
+            files: self.files.to_vec(),
+        });
+    }
+
+    async fn read(
+        &mut self,
+        ck: &common::review_parts::Checkpoint,
+        index: usize,
+    ) -> common::review_parts::PartRead {
+        use common::review_parts::PartRead;
+        let Some(part) = ck.parts.get(index) else {
+            return PartRead::Failed(format!("the review has no {}", ck.label(index)));
+        };
+        if !ck.whole() {
+            let kinds: Vec<&str> = {
+                let mut k: Vec<&str> = part
+                    .files
+                    .iter()
+                    .map(|f| common::review_parts::kind_of(f).label())
+                    .collect();
+                k.sort_unstable();
+                k.dedup();
+                k
+            };
+            self.live_job
+                .step(
+                    self.state,
+                    self.msg,
+                    &format!("Reading {}", ck.label(index)),
+                    &format!(
+                        "{} files ({}), {} pass.",
+                        part.files.len(),
+                        kinds.join(", "),
+                        match part.depth {
+                            common::review_parts::Depth::Full => "the full",
+                            common::review_parts::Depth::Light => "a lighter",
+                        }
+                    ),
+                )
+                .await;
+        }
+        let diff = part_diff(
+            ck,
+            index,
+            self.whole_diff,
+            self.diff_prefix,
+            self.diff_compare,
+        );
+        let opts = review_agent::PassOpts::for_depth(part.depth);
+        let out = review_agent::generate_review(
+            self.state,
+            self.provider,
+            self.github,
+            &self.msg.repo_owner,
+            &self.msg.repo_name,
+            self.head_sha,
+            self.title,
+            self.pr_body,
+            &diff,
+            self.instructions_block,
+            Some(self.graphs),
+            self.extra_context,
+            self.prior_context,
+            Some(self.history),
+            self.ops,
+            self.live,
+            self.skills,
+            Some(self.web),
+            self.mcp,
+            self.knowledge,
+            Some(self.observer),
+            self.usage,
+            &opts,
+        )
+        .await;
+        match out {
+            Ok((_, answers)) if !answers.is_empty() => PartRead::Read(answers),
+            Ok(_) => PartRead::Failed("the model's answer had no readable review".into()),
+            Err(why) => PartRead::Failed(why),
+        }
+    }
+}
+
+/// Runs one review job inside the time budget. A job still running when
+/// the budget is used goes on in its next invocation from what it had read
+/// ([`stopped_at_budget`]): time is never a failure, and never a silent kill.
 async fn run_budgeted(
     state: &WorkerState,
     msg: ReviewMessage,
@@ -5697,17 +6217,43 @@ async fn run_budgeted(
     live_job: &LiveJob,
 ) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let job = msg.clone();
-    let out = match tokio::time::timeout(
-        std::time::Duration::from_secs(REVIEW_BUDGET_SECS),
-        run_once(state, msg, reviewed_head, live_job),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(format!("the review ran past its {REVIEW_BUDGET_SECS}s budget").into()),
-    };
+    let budget = std::time::Duration::from_secs(REVIEW_BUDGET_SECS);
+    live_job.begin_budget(budget);
+    let out =
+        match tokio::time::timeout(budget, run_once(state, msg, reviewed_head, live_job)).await {
+            Ok(r) => r,
+            Err(_) => stopped_at_budget(&job, reviewed_head, live_job),
+        };
     settle_job_claim(state, &job, keeps_job_claim(&out)).await;
     out
+}
+
+/// A job its budget stopped from outside: it goes on from what it had read,
+/// or fails (and is retried) only when this try has taken every step it may.
+fn stopped_at_budget(
+    msg: &ReviewMessage,
+    reviewed_head: &str,
+    live_job: &LiveJob,
+) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
+    let head = if reviewed_head.is_empty() {
+        msg.head_sha.clone()
+    } else {
+        reviewed_head.to_string()
+    };
+    let progress = live_job.take_progress();
+    warn!(
+        pr = msg.pr_number,
+        head = %head,
+        reading = ?progress.as_ref().and_then(|p| p.reading),
+        "review_budget_used: the review goes on in its next step from its checkpoint"
+    );
+    match common::review_parts::after_timeout(progress, msg.review_checkpoint.as_ref(), &head) {
+        Ok(ck) => Ok(Outcome::Continue {
+            checkpoint: Box::new(ck),
+            head,
+        }),
+        Err(why) => Err(why.into()),
+    }
 }
 
 /// Whether a job keeps its dedup claim for the dedup window. A job that
@@ -5717,10 +6263,12 @@ async fn run_budgeted(
 /// key of a push review of the same head) must run. A push review CoderHelm
 /// skipped as its own push during the run once kept `head#<sha>` for six
 /// hours, and the run's own review of that head was dropped as a repeat.
+/// A review that goes on in parts keeps it too: it is still reviewing, and
+/// a redelivered copy must not start a second review beside it.
 pub(crate) fn keeps_job_claim<E>(out: &Result<Outcome, E>) -> bool {
     matches!(
         out,
-        Ok(Outcome::Done { .. } | Outcome::ReviewThenReply { .. })
+        Ok(Outcome::Done { .. } | Outcome::ReviewThenReply { .. } | Outcome::Continue { .. })
     )
 }
 
@@ -7433,6 +7981,7 @@ mod superseded_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            review_checkpoint: None,
         }
     }
 
@@ -7856,6 +8405,7 @@ mod failure_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            review_checkpoint: None,
         }
     }
 
@@ -7923,13 +8473,16 @@ mod failure_tests {
         assert_eq!(failure_plan(m.attempt), FailurePlan::GiveUp);
         assert_eq!(delays, common::model_retry::REQUEUE_DELAYS_SECS.to_vec());
         assert_eq!(m.attempt, 3);
-        // The final word is a plain comment that keeps the previous verdict
-        // and says how to run it again.
-        let note = gave_up_note(&m, "a1b2c3d4");
+        // The final word is a plain comment that keeps the previous verdict,
+        // says why as CoderHelm's own problem, and runs the review again
+        // itself: it never asks a person to.
+        let note = gave_up_note(&m, "a1b2c3d4", "model API 529 overloaded", 1_795_000_000);
         assert!(note.contains("`a1b2c3d`"));
-        assert!(note.contains("service error"));
-        assert!(note.contains("@coderhelm re-review"));
-        assert!(note.contains("previous one is unchanged"));
+        assert!(note.contains("model API 529 overloaded"));
+        assert!(note.contains("CoderHelm's side"));
+        assert!(note.contains("runs the review again on its own"));
+        assert!(note.contains("any earlier verdict stands"));
+        assert!(!note.contains("re-review"));
         assert!(!note.contains("Requesting"));
         // A failed question keeps resolving the latest head.
         let mut q = msg();
@@ -7939,7 +8492,9 @@ mod failure_tests {
         let (next, _) = retry_message(&q, "a1b2c3d4", 120);
         assert!(next.head_sha.is_empty());
         assert_eq!(next.dedup_key, "retry#1#reply#9");
-        assert!(gave_up_note(&q, "").contains("Ask again"));
+        let asked = gave_up_note(&q, "", "model API 529 overloaded", 1_795_000_000);
+        assert!(asked.contains("model API 529 overloaded"));
+        assert!(!asked.contains("Ask again"));
     }
 
     /// The incident: a review failed on GitHub's rate limit at 20:07, was

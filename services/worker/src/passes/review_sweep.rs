@@ -465,6 +465,7 @@ fn sweep_message(
         outstanding_work: None,
         description_hash: None,
         full_review: false,
+        review_checkpoint: None,
     }
 }
 
