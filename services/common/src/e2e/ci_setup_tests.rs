@@ -119,7 +119,7 @@ fn inserts_the_upload_step_after_the_test_step_keeping_comments_and_order() {
     let upload = out.find(UPLOAD_STEP_NAME).unwrap();
     let report_comment = out.find("# Keep the HTML report").unwrap();
     assert!(test < upload && upload < report_comment, "{out}");
-    assert!(out.contains("      - name: Upload E2E results for Coderhelm\n        # Keeps"));
+    assert!(out.contains("      - name: Upload E2E results for CoderHelm\n        # Keeps"));
     assert!(out.contains("        if: ${{ !cancelled() }}"));
     assert!(out
         .contains("          path: |\n            playwright-report/\n            test-results/"));
@@ -191,7 +191,7 @@ fn the_quarantine_step_goes_before_the_test_step_and_wires_the_command() {
         "{out}"
     );
     assert!(
-        out.contains("::notice::Coderhelm quarantine list unavailable; running every test"),
+        out.contains("::notice::CoderHelm quarantine list unavailable; running every test"),
         "{out}"
     );
     // The test step has no if:, so neither does the quarantine step.
@@ -283,7 +283,7 @@ fn matrix_jobs_get_one_artifact_per_copy() {
 fn the_last_step_gets_the_upload_after_it() {
     let yaml = "on: push\njobs:\n  e2e:\n    runs-on: x\n    steps:\n    - uses: actions/checkout@v4\n    - run: npx playwright test\n\n# trailing comment\n";
     let p = plan(yaml, &scripts(), upload_only()).unwrap();
-    assert!(p.yaml.contains("    - run: npx playwright test\n    - name: Upload E2E results for Coderhelm\n      # Keeps"), "{}", p.yaml);
+    assert!(p.yaml.contains("    - run: npx playwright test\n    - name: Upload E2E results for CoderHelm\n      # Keeps"), "{}", p.yaml);
     assert!(p.yaml.ends_with("\n\n# trailing comment\n"));
 }
 
@@ -362,7 +362,7 @@ fn the_diff_shows_only_the_added_lines() {
     let p = plan(E2E, &scripts(), upload_only()).unwrap();
     let d = unified_diff(".github/workflows/e2e.yml", E2E, &p.yaml);
     assert!(d.starts_with("--- a/.github/workflows/e2e.yml\n+++ b/.github/workflows/e2e.yml\n@@ "));
-    assert!(d.contains("+      - name: Upload E2E results for Coderhelm\n"));
+    assert!(d.contains("+      - name: Upload E2E results for CoderHelm\n"));
     assert!(!d
         .lines()
         .any(|l| l.starts_with('-') && !l.starts_with("---")));
@@ -398,7 +398,7 @@ fn snippets_carry_the_repos_command() {
     let s = quarantine_snippet(Some("npm run e2e"));
     assert!(s.contains("run: npm run e2e -- ${QUARANTINED:+--grep-invert"));
     assert!(upload_snippet(Runner::Playwright, false)
-        .starts_with("- name: Upload E2E results for Coderhelm"));
+        .starts_with("- name: Upload E2E results for CoderHelm"));
     let job = find_test_job(E2E, &scripts()).unwrap();
     assert_eq!(
         test_command(E2E, &job).as_deref(),
@@ -500,7 +500,7 @@ fn the_pull_request_says_what_it_changes() {
     assert_eq!(r.base, "main");
     assert_eq!(
         r.title,
-        "Send E2E results to Coderhelm and skip quarantined tests"
+        "Send E2E results to CoderHelm and skip quarantined tests"
     );
     assert!(r.body.starts_with("## Summary\n"));
     assert!(r.body.contains("## Changes\n") && r.body.contains("## Verification\n"));
@@ -512,11 +512,11 @@ fn the_pull_request_says_what_it_changes() {
     let up = plan(E2E, &scripts(), upload_only()).unwrap();
     assert_eq!(
         pr_request("x", "main", &facts, &up, false).title,
-        "Send E2E results to Coderhelm"
+        "Send E2E results to CoderHelm"
     );
     assert_eq!(
         pr_request("x", "main", &facts, &up, true).title,
-        "Fix the E2E results upload for Coderhelm"
+        "Fix the E2E results upload for CoderHelm"
     );
 }
 

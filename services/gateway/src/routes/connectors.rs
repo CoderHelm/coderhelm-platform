@@ -5,7 +5,7 @@
 //!
 //! Admins only. Keys are sealed for the team and never returned. Every test
 //! call is written to the data-source activity log like an agent's lookup.
-//! Coderhelm never changes anything in a team's AWS account: when the role
+//! CoderHelm never changes anything in a team's AWS account: when the role
 //! lacks a permission, the page links to a stack the team adds itself.
 
 use std::collections::HashMap;
@@ -215,7 +215,7 @@ async fn record(
     .await;
 }
 
-/// The team's Coderhelm Jira app, when it can reach Confluence.
+/// The team's CoderHelm Jira app, when it can reach Confluence.
 async fn jira_app_of(state: &AppState, team_id: &str) -> Option<JiraApp> {
     jira_app::load(&state.dynamo, &state.config.jira_config_table_name, team_id).await
 }
@@ -261,7 +261,7 @@ fn confluence_access<'a>(
     let app = app.ok_or_else(|| {
         StepError::new(
             "reach",
-            "The Coderhelm app in Jira can't reach Confluence.",
+            "The CoderHelm app in Jira can't reach Confluence.",
             "The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).",
         )
     })?;
@@ -659,7 +659,7 @@ pub async fn save(
             let Some(a) = &app else {
                 return Err(fail(
                     StatusCode::BAD_REQUEST,
-                    "The Coderhelm app in Jira can't reach Confluence. The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).",
+                    "The CoderHelm app in Jira can't reach Confluence. The Jira app no longer reads Confluence. Connect Confluence in Settings, Integrations, Atlassian (an Atlassian sign-in, or an API token).",
                 ));
             };
             c.site = a.site.clone();

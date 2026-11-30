@@ -3,7 +3,7 @@
 //!
 //! A knowledge source can sync through the same per-person OAuth sign-in
 //! that Connected apps uses for agents (`mcp_remote`): the provider's MCP
-//! server registers Coderhelm dynamically, so it works in every install
+//! server registers CoderHelm dynamically, so it works in every install
 //! with no app to set up. The source records whose sign-in it reads with
 //! ([`super::SignIn`]); each sync opens that person's connection, which the
 //! runtime renews before it expires.
@@ -75,7 +75,7 @@ pub fn conn_error(provider: &str, e: ConnError) -> ConnectorError {
             retry_after,
             rate_limited: true,
         } => ConnectorError::rate_limited(
-            format!("{provider} is limiting how fast Coderhelm reads. {why}"),
+            format!("{provider} is limiting how fast CoderHelm reads. {why}"),
             retry_after,
         ),
         ConnError::Busy {
@@ -124,7 +124,7 @@ pub async fn tool(
         .cloned()
         .ok_or_else(|| {
             ConnectorError::Temporary(format!(
-                "{provider}'s MCP server no longer offers {}. Coderhelm needs an update to read it.",
+                "{provider}'s MCP server no longer offers {}. CoderHelm needs an update to read it.",
                 names.first().copied().unwrap_or("a tool it needs")
             ))
         })

@@ -2,7 +2,7 @@
 //! requests over a rate that a Block rule let through) reached a team's ops
 //! repository. The account's role stack predated the template's WAF reads,
 //! so the alarm's evidence was refused; CoderHelm refused the alarm's own
-//! metric itself ("AWS/WAFV2 isn't a namespace Coderhelm reads"); several
+//! metric itself ("AWS/WAFV2 isn't a namespace CoderHelm reads"); several
 //! lookups in the team's metrics tool were labelled "no lookups were
 //! made"; and the run ended `needs_outside_change` with "Needed from you:
 //! Nothing", asking a person to run an Athena query.
@@ -23,7 +23,7 @@ use serde_json::json;
 
 use crate::passes::fix_location::{self, FixDecision, Route};
 
-const OLD_REFUSAL: &str = "isn't a namespace Coderhelm reads";
+const OLD_REFUSAL: &str = "isn't a namespace CoderHelm reads";
 const OLD_LABEL: &str = "Not checked against the data (no lookups were made)";
 const ACCOUNT: &str = "111122223333";
 const ROLE: &str = "arn:aws:iam::111122223333:role/CoderHelmLogReader";

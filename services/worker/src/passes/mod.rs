@@ -1416,6 +1416,7 @@ pub mod related;
 pub mod relay_retry;
 pub mod release_notes;
 pub mod release_plan;
+pub mod release_publisher;
 pub mod release_run;
 pub mod remote_mcp;
 #[cfg(test)]
@@ -2388,7 +2389,7 @@ async fn run_passes(
     // written in the ticket) that is connected but not turned on for runs is
     // never swapped for another repo: the run stops as needs_input and says
     // so. validate_plan is the final safety net (tech-stack + plan-text checks).
-    // Set when Coderhelm chose the repo itself (repo, why), so a no-changes
+    // Set when CoderHelm chose the repo itself (repo, why), so a no-changes
     // result can say where it looked.
     let mut auto_pick: Option<(String, String)> = None;
     // The repo the ticket names as its own, read once: routing starts there,
@@ -6421,7 +6422,7 @@ false,
             let elsewhere_note = (!elsewhere.is_empty()).then(|| {
                 format!(
                     "The file(s) this ticket changes look like they're in {}, not {}/{}, so I could \
-                     read them but not change them. Turn that repo on for Coderhelm (Repos page) and \
+                     read them but not change them. Turn that repo on for CoderHelm (Repos page) and \
                      re-run, or move the ticket to it.",
                     elsewhere.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", "),
                     msg.repo_owner,
@@ -9388,7 +9389,7 @@ pub(crate) async fn update_pass(
     run_guard::on_pass(state, team_id, run_id).await
 }
 
-/// Why Coderhelm stopped trying to get CI green and left the PR to a person.
+/// Why CoderHelm stopped trying to get CI green and left the PR to a person.
 /// Stored as `ci_end`; the analytics page groups the runs that ended red by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GaveUp {
@@ -9438,7 +9439,7 @@ impl GaveUp {
 /// A CI result worth counting on the run record, for analytics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CiOutcome {
-    /// CI was red and Coderhelm started a fix cycle.
+    /// CI was red and CoderHelm started a fix cycle.
     FixAttempt,
     /// A fix cycle changed code and pushed it. Also keeps when, so a week's
     /// fixes can be counted whenever the run started.
@@ -9453,7 +9454,7 @@ pub(crate) enum CiOutcome {
     Rerun(String),
     /// These failing checks also fail on the base branch.
     RedOnBase(Vec<String>),
-    /// Coderhelm could not get CI green and left the PR to a person; the
+    /// CoderHelm could not get CI green and left the PR to a person; the
     /// first hand-off's time is kept, and the latest reason.
     HandedOff(GaveUp),
 }
@@ -13872,7 +13873,7 @@ fn format_progress(current_phase: &str, run_id: &str) -> String {
 
     let app = common::public_urls::app_url_from_env();
     format!(
-        "🔄 **Coderhelm is working on this**\n\n| Step | Status |\n|-------|--------|\n{rows}\n[View the run]({app}/runs/detail?id={run_id})"
+        "🔄 **CoderHelm is working on this**\n\n| Step | Status |\n|-------|--------|\n{rows}\n[View the run]({app}/runs/detail?id={run_id})"
     )
 }
 

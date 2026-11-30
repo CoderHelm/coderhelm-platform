@@ -174,7 +174,7 @@ fn read_failed<E: std::fmt::Debug>(
 ) -> impl FnOnce(E) -> String {
     move |e| {
         tracing::warn!(kind, error = ?e, "Chat: a records read failed");
-        format!("Coderhelm couldn't read the {what} just now.")
+        format!("CoderHelm couldn't read the {what} just now.")
     }
 }
 

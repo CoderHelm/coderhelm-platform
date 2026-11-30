@@ -1,4 +1,4 @@
-//! Whether an end-to-end failure on Coderhelm's own pull request comes from
+//! Whether an end-to-end failure on CoderHelm's own pull request comes from
 //! the change (see `common::e2e::attribution` for the rules), and what
 //! happens when it doesn't.
 //!
@@ -542,7 +542,7 @@ async fn note_blocked(state: &WorkerState, team_id: &str, run_id: &str, line: &s
         .await;
 }
 
-/// Handles failures on Coderhelm's own pull request. Returns the tests left
+/// Handles failures on CoderHelm's own pull request. Returns the tests left
 /// for the fix loop: the related ones and those nothing settled. Unrelated
 /// ones are said once, fixed in a separate pull request and block CI.
 pub async fn handle_own_pr(

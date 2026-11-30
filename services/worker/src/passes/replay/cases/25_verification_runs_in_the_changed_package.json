@@ -1,0 +1,46 @@
+{
+  "name": "verification of a subfolder app runs in its package and a missing script never holds the merge",
+  "about": "A change to a web app in a subfolder package, with an end-to-end spec, whose CI passed. The verification run used to run at the root, where the manifest has no type-check or unit-test script, and requested changes because the run failed with a missing script. It runs in the changed package with the scripts that package has, never hands an end-to-end spec to a unit-test runner, and a step that couldn't start (a missing script) is CoderHelm's problem, never the change's.",
+  "case": "review_verify",
+  "input": {
+    "tree": [
+      "package.json",
+      "package-lock.json",
+      ".github/workflows/ci.yml",
+      "dashboard/package.json",
+      "dashboard/package-lock.json",
+      "dashboard/tsconfig.json",
+      "dashboard/playwright.config.ts",
+      "dashboard/src/app/orders/page.tsx",
+      "dashboard/e2e/orders.spec.ts"
+    ],
+    "texts": {
+      "package.json": "{\"name\":\"bookstore\",\"private\":true,\"scripts\":{\"lint\":\"eslint .\"}}",
+      "dashboard/package.json": "{\"name\": \"dashboard\", \"scripts\": {\"typecheck\": \"tsc --noEmit\", \"lint\": \"next lint\", \"build\": \"next build\", \"test:e2e\": \"playwright test\"}, \"devDependencies\": {\"@playwright/test\": \"1.0.0\", \"typescript\": \"5.0.0\"}}"
+    },
+    "workflows": {
+      ".github/workflows/ci.yml": "on: pull_request\njobs:\n  dashboard:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: dashboard\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm run typecheck\n"
+    },
+    "changed": [
+      "dashboard/src/app/orders/page.tsx",
+      "dashboard/e2e/orders.spec.ts"
+    ],
+    "failures": [
+      {
+        "cmd_contains": "typecheck",
+        "code": 1,
+        "output": "npm error Missing script: \"typecheck\"\nnpm error To see a list of scripts, run:\nnpm error   npm run"
+      }
+    ]
+  },
+  "expect": {
+    "commands_include": [
+      "cd 'dashboard' && npm run typecheck"
+    ],
+    "commands_exclude": [
+      "test:unit",
+      "orders.spec.ts"
+    ],
+    "blocks": false
+  }
+}

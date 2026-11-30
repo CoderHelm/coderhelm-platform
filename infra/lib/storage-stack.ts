@@ -88,7 +88,7 @@ export class StorageStack extends cdk.Stack {
 
     const encryptionKey = new kms.Key(this, "BucketKey", {
       alias: `${props.cfg.prefix}-s3`,
-      description: "Coderhelm S3 encryption key",
+      description: "CoderHelm S3 encryption key",
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       pendingWindow: KEY_PENDING_WINDOW,

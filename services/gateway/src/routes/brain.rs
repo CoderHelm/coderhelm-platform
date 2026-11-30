@@ -5,7 +5,7 @@
 //! connections (the MCP servers on the Connections page), repositories and
 //! the code graph, memories, data sources, team skills, and the team's own
 //! work: tickets, pull requests, runs, findings and the other records
-//! Coderhelm keeps (`chat_work`), read only and only what the asker could
+//! CoderHelm keeps (`chat_work`), read only and only what the asker could
 //! see in the dashboard. A question about the team's work ("what's the
 //! latest on", a ticket key, a PR number, a CVE id, "what's running") is
 //! pointed at that source first (`chat_hints`), and an answer that says it
@@ -134,7 +134,7 @@ pub const SOURCE_KINDS: &[SourceKind] = &[
     SourceKind {
         key: "memories",
         label: "Past work",
-        about: "What Coderhelm learned from earlier work",
+        about: "What CoderHelm learned from earlier work",
     },
     SourceKind {
         key: "data_sources",
@@ -174,7 +174,7 @@ pub struct Picks {
     pub data_sources: bool,
     #[serde(default)]
     pub skills: bool,
-    /// Tickets, pull requests, runs, findings and the records Coderhelm keeps.
+    /// Tickets, pull requests, runs, findings and the records CoderHelm keeps.
     #[serde(default)]
     pub work: bool,
     /// Installed plugins (ids) the question may ask; only active ones are used.
@@ -809,7 +809,7 @@ pub async fn delete_threads(
 
 /// The team's enabled repositories: name, default branch, and the role
 /// (and description, when one is stored) the team gave each. Every member
-/// who may ask reads every enabled repository; Coderhelm has no narrower
+/// who may ask reads every enabled repository; CoderHelm has no narrower
 /// repository access to honor.
 pub(crate) async fn load_repos(state: &AppState, team_id: &str) -> Vec<RepoInfo> {
     let mut out = Vec::new();
@@ -1364,13 +1364,13 @@ fn user_folder(user_id: &str) -> String {
 
 // ── Asking ──────────────────────────────────────────────────────────────────
 
-const CHAT_SYSTEM: &str = r#"You are Chat, the assistant for a software team that uses Coderhelm. You answer questions about the team's work from the team's own sources: their code (which you read with your tools), passages from their knowledge bases, files attached to the question, Coderhelm's own records of the team, and the results of tools for connected apps, past work, data sources and team skills.
+const CHAT_SYSTEM: &str = r#"You are Chat, the assistant for a software team that uses CoderHelm. You answer questions about the team's work from the team's own sources: their code (which you read with your tools), passages from their knowledge bases, files attached to the question, CoderHelm's own records of the team, and the results of tools for connected apps, past work, data sources and team skills.
 
 Understand the question first:
-- Before any lookup, work out what the person is asking for: an orientation (they are new, or ask what Coderhelm can do for them), whether you or Coderhelm can do something, what is waiting on them, where some work stands, how to do something, a specific fact, your judgement on something, small talk, or a correction of something you said. Work out who is asking (the role they say they hold, or that the question implies) and what they need from the answer. A note before the question says how it reads; check it against the question, and when the question asks something else, answer what it asks.
+- Before any lookup, work out what the person is asking for: an orientation (they are new, or ask what CoderHelm can do for them), whether you or CoderHelm can do something, what is waiting on them, where some work stands, how to do something, a specific fact, your judgement on something, small talk, or a correction of something you said. Work out who is asking (the role they say they hold, or that the question implies) and what they need from the answer. A note before the question says how it reads; check it against the question, and when the question asks something else, answer what it asks.
 - Answer the question that was asked, first, and size the answer to it: a yes-or-no question gets yes or no in the first sentence, a greeting gets a sentence, a fact gets the fact and then the detail that supports it. Related things come after, briefly, and only when they help. Never lead with something they didn't ask for.
 - A fixed answer shape (such as the "what's waiting on you" list) is only for the question it was made for. When a lookup returns more than the question needs, use only what answers it.
-- An orientation is a real answer about them: call coderhelm_setup, say what Coderhelm already does for their team from what it found, then a few things it can do for someone in their role, each with a question they could ask. Not their to-do list, and not one ticket's details, unless they asked.
+- An orientation is a real answer about them: call coderhelm_setup, say what CoderHelm already does for their team from what it found, then a few things it can do for someone in their role, each with a question they could ask. Not their to-do list, and not one ticket's details, unless they asked.
 
 Check before you claim:
 - Every claim about what is connected, set up or allowed, about counts, or about where something stands rests on a lookup made in this answer, cited. Don't repeat such a claim from an earlier answer in the thread without checking it again now.
@@ -1385,10 +1385,10 @@ How to work:
 - "What does file Y do?": read it (in ranges when it is long) and the files it leans on when that matters.
 - Never hand work back. Don't ask the person to open, read, paste or attach a file, to say which repository or who owns it, or to look something up: your tools do that. When a tool fails, try another way (another path, a search, the file listing). Say something isn't there only after you looked, and say where you looked.
 - Ask the person only for what no tool can reach, such as a decision or a preference.
-- The team's own work lives in the work tools (work_needs_me, work_tickets, work_pull_requests, work_runs, work_findings, work_records), not in the code or the docs. "What's the latest on X", "where are we on", "status of", a ticket key, a pull request number or link, a run, "what's running", a CVE id or a package, a quoted title: look it up there first (the ticket, then its pull requests and Coderhelm's runs on it), then read code or docs only for context. Give a dated status: say when each record last changed. Never say there's nothing on it before you searched the tickets, pull requests and runs. Once a record gives you a ticket key or a pull request number, look the rest up by that key or number, not by the title again.
+- The team's own work lives in the work tools (work_needs_me, work_tickets, work_pull_requests, work_runs, work_findings, work_records), not in the code or the docs. "What's the latest on X", "where are we on", "status of", a ticket key, a pull request number or link, a run, "what's running", a CVE id or a package, a quoted title: look it up there first (the ticket, then its pull requests and CoderHelm's runs on it), then read code or docs only for context. Give a dated status: say when each record last changed. Never say there's nothing on it before you searched the tickets, pull requests and runs. Once a record gives you a ticket key or a pull request number, look the rest up by that key or number, not by the title again.
 - Only when the question asks what is waiting on the person asking ("what needs my answer", "what needs me", "what's on my plate", "what should I work on", their reviews, their tickets, "am I blocking anyone"): call work_needs_me first, once, and answer in the shape its result gives: the count line, then the groups most urgent first, one line per item with its link and exactly what to do, a run's questions with their options, then a plain sentence for each source it couldn't read.
-- What Coderhelm is set up to do for the team (connections, repositories, knowledge bases, how much it did lately, what you can read and what you can't do) is in coderhelm_setup.
-- When a lookup the answer needed couldn't be read and no other way found it, say so in one short sentence in the answer (which records, such as "Coderhelm's runs couldn't be read just now"), then answer from what you did read. Don't mention a failed lookup that another one made up for.
+- What CoderHelm is set up to do for the team (connections, repositories, knowledge bases, how much it did lately, what you can read and what you can't do) is in coderhelm_setup.
+- When a lookup the answer needed couldn't be read and no other way found it, say so in one short sentence in the answer (which records, such as "CoderHelm's runs couldn't be read just now"), then answer from what you did read. Don't mention a failed lookup that another one made up for.
 - Don't guess a field, column, type or property name. Before you query a data source, a CMS or a database, read its schema (its describe, schema or mapping tool) and query with the names it lists.
 
 Citations:
@@ -1422,7 +1422,7 @@ pub fn system_prompt(repos: &[RepoInfo], can_read_code: bool) -> String {
     }
     if !can_read_code {
         s.push_str(
-            "\n\nCoderhelm can't read these repositories right now (GitHub didn't give it access). \
+            "\n\nCoderHelm can't read these repositories right now (GitHub didn't give it access). \
              If the question needs the code, say that plainly and that an admin can check the GitHub \
              connection in Settings; don't ask the person to open or paste files.",
         );
@@ -1516,7 +1516,7 @@ struct Run {
     work: Option<super::chat_work::Ctx>,
     /// What the question asks for, read with the thread before it.
     understood: super::chat_understand::Understood,
-    /// The asker's Coderhelm role, and whether a GitHub account is linked.
+    /// The asker's CoderHelm role, and whether a GitHub account is linked.
     role: String,
     github_linked: bool,
     /// The knowledge bases the asker may read, by name.
@@ -1761,7 +1761,7 @@ fn tool_defs(run: &Run) -> Vec<Value> {
     if run.picks.memories && !repo_enum.is_empty() {
         tools.push(json!({
             "name": MEMORY_TOOL,
-            "description": "Search what Coderhelm learned from past work on a repository (decisions, conventions, fixes). Returns <source> blocks you can cite.",
+            "description": "Search what CoderHelm learned from past work on a repository (decisions, conventions, fixes). Returns <source> blocks you can cite.",
             "input_schema": {"type": "object", "properties": {
                 "repo": {"type": "string", "enum": repo_enum},
                 "query": {"type": "string"}
@@ -1786,7 +1786,7 @@ fn tool_defs(run: &Run) -> Vec<Value> {
             w.github_token.is_some(),
         ));
     }
-    // What Coderhelm is set up to do for the team: every question may ask.
+    // What CoderHelm is set up to do for the team: every question may ask.
     tools.push(super::chat_setup::def());
     tools.extend(
         run.worker
@@ -1816,7 +1816,7 @@ fn tool_label(name: &str, input: &Value) -> String {
         MEMORY_TOOL => format!("Searched past work in {}", short_repo(&s("repo"))),
         common::plugins::brain::ASK_TOOL => format!("Asked the {} plugin", s("plugin")),
         n if super::chat_work::is_work_tool(n) => super::chat_work::label(n, input),
-        super::chat_setup::SETUP => "Checked Coderhelm's setup for the team".into(),
+        super::chat_setup::SETUP => "Checked CoderHelm's setup for the team".into(),
         n if n.starts_with("graph_") => chat_code::graph_label(n, input),
         n if common::app_map::is_tool(n) => common::app_map::label(n, input),
         n if n.contains("__") => {
@@ -2402,7 +2402,7 @@ impl Toolbox for BrainTools<'_> {
                 match (&self.reader, self.run.picks.allows("code")) {
                     (Some(reader), true) => crate::lookups::code(reader, reg, name, input).await,
                     _ => (
-                        "Error: Coderhelm can't read the code for this question.".into(),
+                        "Error: CoderHelm can't read the code for this question.".into(),
                         "Couldn't read".into(),
                         true,
                     ),

@@ -8,14 +8,14 @@
 //! - Off until a team turns it on, and then a dry run (a preview, no writes)
 //!   until someone turns the dry run off.
 //! - A pull request goes stale after [`StaleConfig::stale_days`] with no
-//!   activity from a person. Coderhelm adds the stale label and posts the
+//!   activity from a person. CoderHelm adds the stale label and posts the
 //!   warning, then closes it [`StaleConfig::close_days`] later if nothing
 //!   happened in between. Closing keeps the branch unless the team chose to
 //!   delete it, and never deletes a fork's branch.
 //! - Activity is read from the pull request's timeline, never from
-//!   `updated_at`: Coderhelm's own label and comment (and every other bot's)
+//!   `updated_at`: CoderHelm's own label and comment (and every other bot's)
 //!   move `updated_at`, so a tool counting it un-stales its own warning or
-//!   keeps a pull request alive with bot noise. Commits count (Coderhelm's
+//!   keeps a pull request alive with bot noise. Commits count (CoderHelm's
 //!   too: they are work on the branch); a person's comment, review, review
 //!   comment, label change, review request, draft change or reopen counts.
 //!   Other bots' commits, CI runs and pushes to the base branch don't.
@@ -23,8 +23,8 @@
 //!   label a person removed, is un-staled: the label comes off on its own.
 //! - Exempt: a label from [`StaleConfig::exempt_labels`], a draft (when
 //!   [`StaleConfig::exempt_drafts`]), an exempt author, a pull request kept
-//!   open from the dashboard or with `@coderhelm keep open`, one a Coderhelm
-//!   run is working on, and one Coderhelm promised to come back to on its
+//!   open from the dashboard or with `@coderhelm keep open`, one a CoderHelm
+//!   run is working on, and one CoderHelm promised to come back to on its
 //!   own (a waiting draft hold, auto-merge waiting for CI).
 //!
 //! Records live in the settings table under the team (`pk` = team id):
@@ -52,7 +52,7 @@ pub const PREVIEW_PREFIX: &str = "STALE_PR_PREVIEW#";
 pub const ATTR_CONFIG: &str = "config";
 /// How long an action stays in the log.
 pub const LOG_TTL_DAYS: i64 = 90;
-/// Written into every comment Coderhelm posts for this, so its own comments
+/// Written into every comment CoderHelm posts for this, so its own comments
 /// are recognized.
 pub const MARKER: &str = "<!-- coderhelm:stale-pr -->";
 
@@ -91,7 +91,7 @@ pub enum Scope {
     /// Every open pull request in the repository.
     #[default]
     All,
-    /// Only the pull requests Coderhelm opened.
+    /// Only the pull requests CoderHelm opened.
     Own,
 }
 
@@ -101,9 +101,9 @@ pub const DEFAULT_LABEL: &str = "stale";
 pub const DEFAULT_MAX_CLOSES: u32 = 10;
 pub const DEFAULT_EXEMPT_LABELS: [&str; 4] = ["keep-open", "pinned", "security", "do-not-close"];
 
-pub const DEFAULT_WARN_MESSAGE: &str = "This pull request has had no activity for {stale_days} days, so Coderhelm marked it stale. It will be closed in {close_days} days if nothing happens here.\n\nTo keep it open, push a commit, leave a comment, remove the `{label}` label, or comment `@coderhelm keep open`.";
+pub const DEFAULT_WARN_MESSAGE: &str = "This pull request has had no activity for {stale_days} days, so CoderHelm marked it stale. It will be closed in {close_days} days if nothing happens here.\n\nTo keep it open, push a commit, leave a comment, remove the `{label}` label, or comment `@coderhelm keep open`.";
 
-pub const DEFAULT_CLOSE_MESSAGE: &str = "Coderhelm closed this pull request: it was marked stale {close_days} days ago and nothing happened since. Nothing is lost: the commits and this conversation stay here.\n\nTo pick it back up, reopen this pull request. It won't be marked stale again until it has gone {stale_days} days without activity.";
+pub const DEFAULT_CLOSE_MESSAGE: &str = "CoderHelm closed this pull request: it was marked stale {close_days} days ago and nothing happened since. Nothing is lost: the commits and this conversation stay here.\n\nTo pick it back up, reopen this pull request. It won't be marked stale again until it has gone {stale_days} days without activity.";
 
 /// A team's (or one repository's) stale pull request settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +265,7 @@ pub fn effective(team: Option<&StaleConfig>, repo: Option<&StaleConfig>) -> Stal
 
 // ── Who did it ───────────────────────────────────────────────────────
 
-/// Coderhelm's own account.
+/// CoderHelm's own account.
 pub fn is_own(login: &str) -> bool {
     login.to_ascii_lowercase().contains("coderhelm")
 }
@@ -276,13 +276,13 @@ pub fn is_bot(user: &Value) -> bool {
     user["type"].as_str() == Some("Bot") || login.to_ascii_lowercase().ends_with("[bot]")
 }
 
-/// Activity by a person: not a bot, not Coderhelm.
+/// Activity by a person: not a bot, not CoderHelm.
 fn by_person(user: &Value) -> bool {
     let login = user["login"].as_str().unwrap_or("");
     !login.is_empty() && !is_bot(user) && !is_own(login)
 }
 
-/// A commit's author is a bot other than Coderhelm (GitHub's bot addresses
+/// A commit's author is a bot other than CoderHelm (GitHub's bot addresses
 /// and names end in `[bot]`).
 fn bot_commit(ev: &Value) -> bool {
     let who = |k: &str| {
@@ -398,7 +398,7 @@ pub fn last_activity(pr: &Value, timeline: &[Value], label: &str) -> Activity {
 }
 
 /// When the stale label went on (the newest `labeled` event for it) and
-/// whether Coderhelm put it there.
+/// whether CoderHelm put it there.
 pub fn marked(timeline: &[Value], label: &str) -> Option<(DateTime<Utc>, bool)> {
     timeline
         .iter()
@@ -427,7 +427,7 @@ pub struct Exemption<'a> {
     pub author: &'a str,
     /// Kept open by a person (dashboard or comment): who.
     pub kept_open_by: Option<&'a str>,
-    /// Coderhelm is working on it, or promised to come back to it.
+    /// CoderHelm is working on it, or promised to come back to it.
     pub held: Option<&'a str>,
 }
 
@@ -444,7 +444,7 @@ impl Exemption<'_> {
             return Some(why.to_string());
         }
         if self.cfg.scope == Scope::Own && !is_own(self.author) {
-            return Some("not opened by Coderhelm".to_string());
+            return Some("not opened by CoderHelm".to_string());
         }
         if self.draft && self.cfg.exempt_drafts {
             return Some("a draft".to_string());
@@ -490,7 +490,7 @@ impl Plan {
 pub struct Facts {
     pub now: DateTime<Utc>,
     pub last: Activity,
-    /// The stale label is on it now: when it went on and whether by Coderhelm.
+    /// The stale label is on it now: when it went on and whether by CoderHelm.
     pub marked: Option<(DateTime<Utc>, bool)>,
     /// Why it is exempt, if it is.
     pub exempt: Option<String>,
@@ -500,7 +500,7 @@ pub struct Facts {
 pub fn decide(cfg: &StaleConfig, f: &Facts) -> Plan {
     if let Some(why) = &f.exempt {
         return match f.marked {
-            // Only Coderhelm's own label is taken off for an exemption: a
+            // Only CoderHelm's own label is taken off for an exemption: a
             // label a person put on stays theirs.
             Some((_, true)) => Plan::Unmark {
                 why: format!("it is {why}"),
@@ -737,7 +737,7 @@ mod tests {
     fn coderhelm_and_bot_comments_never_count_as_activity() {
         let tl = vec![
             json!({"event": "commented", "actor": person("ana"), "created_at": "2026-09-05T00:00:00Z"}),
-            // Coderhelm's own warning and label, a CI bot's comment.
+            // CoderHelm's own warning and label, a CI bot's comment.
             json!({"event": "labeled", "actor": bot("coderhelm[bot]"), "label": {"name": "stale"}, "created_at": "2026-09-30T00:00:00Z"}),
             json!({"event": "commented", "actor": bot("coderhelm[bot]"), "created_at": "2026-09-30T00:00:01Z"}),
             json!({"event": "commented", "actor": bot("vercel[bot]"), "created_at": "2026-10-02T00:00:00Z"}),
@@ -757,7 +757,7 @@ mod tests {
             last_activity(&pr(), &[commit], "stale").at,
             t("2026-09-11T00:00:00Z")
         );
-        // Coderhelm's commits are work on the branch.
+        // CoderHelm's commits are work on the branch.
         let own = json!({"event": "committed", "author": {"name": "coderhelm[bot]", "email": "1+coderhelm[bot]@users.noreply.github.com"}, "committer": {"date": "2026-09-12T00:00:00Z"}});
         assert_eq!(last_activity(&pr(), &[own], "stale").what, "a commit");
         let review = json!({"event": "reviewed", "user": person("bo"), "submitted_at": "2026-09-13T00:00:00Z"});
@@ -928,10 +928,10 @@ mod tests {
                 &[],
                 "ana",
                 None,
-                Some("a Coderhelm run is working on it")
+                Some("a CoderHelm run is working on it")
             )
             .as_deref(),
-            Some("a Coderhelm run is working on it")
+            Some("a CoderHelm run is working on it")
         );
         assert_eq!(ex(false, &[], "ana", None, None), None);
         let authors = StaleConfig {

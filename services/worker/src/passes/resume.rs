@@ -835,7 +835,7 @@ pub(crate) fn failing_check_names(checks: &Value) -> std::collections::BTreeSet<
 
 /// The head's failing checks split into this PR's own and those that also
 /// fail on the base branch's latest commit. A check failing on the base too
-/// was red before this PR: not Coderhelm's to fix, and not counted against it.
+/// was red before this PR: not CoderHelm's to fix, and not counted against it.
 fn split_base_failures(
     head: &std::collections::BTreeSet<String>,
     base: &std::collections::BTreeSet<String>,
@@ -2084,7 +2084,7 @@ pub async fn run(
                     run_id = msg.run_id,
                     "CI passed (missed webhook) — marking PR ready and completing"
                 );
-                // A green CI counts however Coderhelm learned of it: without
+                // A green CI counts however CoderHelm learned of it: without
                 // this, a fixed run that missed its webhook read "ended red".
                 record_flaky_pass(state, &msg, &run_record, branch_head.as_deref()).await;
                 super::record_ci_outcome(
@@ -2188,7 +2188,7 @@ pub async fn run(
     // (writer slot already held — acquired right after the awaiting_ci gate so
     // it also covers the squash fast-paths above.)
 
-    // Quarantined tests don't fail Coderhelm's decisions: when every failing
+    // Quarantined tests don't fail CoderHelm's decisions: when every failing
     // check failed only on quarantined tests, there's nothing to fix and the
     // run carries on as if CI passed. Decided before claiming the run, so a
     // wait for an unread test report leaves the run untouched.
@@ -2425,7 +2425,7 @@ pub async fn run(
         }
         if red_on_base_only {
             // Every failing check fails on the base branch too: red before
-            // this PR. Not a fix attempt, and not Coderhelm's to "fix". The
+            // this PR. Not a fix attempt, and not CoderHelm's to "fix". The
             // comparison is kept on the run first (`ci_repro`).
             if let Some(h) = branch_head.as_deref().filter(|h| !h.is_empty()) {
                 super::ci_repro::from_ci(state, &github, &ticket_msg, &msg.run_id, h, &on_base)

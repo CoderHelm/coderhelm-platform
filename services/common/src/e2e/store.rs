@@ -17,7 +17,7 @@
 //! | `T#{team}` | `COVERAGE#{repo}` | areas, their tests and untested routes |
 //! | `T#{team}` | `CI#{repo}` | results and quarantine calls seen per workflow |
 //! | `T#{team}` | `SETUP#{repo}` | the setup pull request and the last workflow check |
-//! | `TEAM#{team}#AUTOFIX` | `{repo}#{ISO week}` | fix and removal runs Coderhelm started by itself that week (`n`, expires) |
+//! | `TEAM#{team}#AUTOFIX` | `{repo}#{ISO week}` | fix and removal runs CoderHelm started by itself that week (`n`, expires) |
 //! | `INDEX#e2e-teams` | `{team}` | the teams with saved settings, for the periodic sweep (`settings_index`) |
 //!
 //! Every item keeps its payload as JSON in `data`.
@@ -278,7 +278,7 @@ impl<'a> Store<'a> {
 
     // ── the weekly spend guard ──────────────────────────────────────────
 
-    /// Runs Coderhelm started by itself for `repo` in the week of `now`.
+    /// Runs CoderHelm started by itself for `repo` in the week of `now`.
     pub async fn auto_fixes_used(
         &self,
         team: &str,

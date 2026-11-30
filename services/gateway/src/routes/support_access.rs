@@ -1,4 +1,4 @@
-//! Support access: a team admin lets Coderhelm support see the team's
+//! Support access: a team admin lets CoderHelm support see the team's
 //! workspace for a fixed window, and the team sees every read support made.
 //!
 //! - Off until a team admin or owner turns it on, for 24 hours, 72 hours or

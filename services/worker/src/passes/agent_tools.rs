@@ -2,7 +2,7 @@
 //!
 //! A team agent (an `agents/*.md` file in the team's skills repository) is
 //! asked one question by the planner, coder or reviewer. It gets exactly the
-//! read-only Coderhelm tools its own file lists (`common::skills::
+//! read-only CoderHelm tools its own file lists (`common::skills::
 //! agent_toolset`): reading and searching the repository the asking agent is
 //! on, and the asking agent's own history, code graph, package and data
 //! source reads when its file lists those. Never a write, a command or an MCP
@@ -26,7 +26,7 @@ pub const MAX_CALLS: usize = 12;
 /// What one tool call may return to the agent.
 const RESULT_CHARS: usize = 12_000;
 
-/// Repository reads Coderhelm runs itself for an agent, against the
+/// Repository reads CoderHelm runs itself for an agent, against the
 /// repository and ref the asking agent is on.
 pub const OWN: &[&str] = &[
     "read_file",
@@ -81,7 +81,7 @@ fn clone_def(t: &ToolDefinition) -> ToolDefinition {
     }
 }
 
-/// The definitions Coderhelm has for its own repository reads.
+/// The definitions CoderHelm has for its own repository reads.
 fn own_defs() -> Vec<ToolDefinition> {
     let mut out: Vec<ToolDefinition> = super::implement::coder_tools()
         .into_iter()

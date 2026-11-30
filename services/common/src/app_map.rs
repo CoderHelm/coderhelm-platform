@@ -1391,7 +1391,7 @@ pub fn recent_from_runs(idx: &MapIndex, runs: &[WorkItem]) -> Option<Value> {
             w.ticket.clone()
         };
         for id in ids {
-            items.push(json!({ "id": id, "task": task, "change": "changed", "note": format!("Changed by Coderhelm's run for {what}") }));
+            items.push(json!({ "id": id, "task": task, "change": "changed", "note": format!("Changed by CoderHelm's run for {what}") }));
         }
     }
     (!items.is_empty()).then(|| {
@@ -1425,8 +1425,8 @@ pub fn issues_from_findings(idx: &MapIndex, found: &[HealthItem]) -> Vec<Value> 
                 "id": format!("coderhelm:{}:{}", h.kind, h.id),
                 "kind": format!("coderhelm-{}", h.kind),
                 "severity": severity_level(&h.severity),
-                "title": format!("Coderhelm {}: {}", label(&h.kind), h.title),
-                "detail": format!("Found by Coderhelm. See it in Coderhelm: {}", h.link),
+                "title": format!("CoderHelm {}: {}", label(&h.kind), h.title),
+                "detail": format!("Found by CoderHelm. See it in CoderHelm: {}", h.link),
                 "items": items,
                 "notes": {},
                 "locations": placed.iter().filter(|(_, l)| *l > 0).map(|(p, l)| json!({"file": p, "line": l})).collect::<Vec<_>>(),
@@ -1568,7 +1568,7 @@ pub fn with_overlays(
 pub fn for_viewer(mut graph: Value, now: &str) -> Value {
     graph["meta"]["root"] = Value::Null;
     graph["meta"]["agent"] = json!("none");
-    graph["meta"]["exported"] = json!({ "at": now, "by": "Coderhelm" });
+    graph["meta"]["exported"] = json!({ "at": now, "by": "Coderhelm" }); // brand-spelling: allow: saved in exported maps
     graph
 }
 
@@ -3187,7 +3187,7 @@ mod tests {
             .contains("pull/7"));
         assert_eq!(
             r["items"],
-            json!([{"id": "f:harbor-api/src/bookings.js", "task": 0, "change": "changed", "note": "Changed by Coderhelm's run for WING-42"}])
+            json!([{"id": "f:harbor-api/src/bookings.js", "task": 0, "change": "changed", "note": "Changed by CoderHelm's run for WING-42"}])
         );
         // No run on the map: no recent work at all.
         assert!(with_overlays(harbor(), Some(&runs[1..]), None)
@@ -3290,7 +3290,7 @@ mod tests {
                 ("harbor-web".to_string(), 1)
             ])
         );
-        assert_eq!(view["meta"]["exported"]["by"], "Coderhelm");
+        assert_eq!(view["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
         assert!(view["meta"]["root"].is_null());
         for (r, f) in [
             (Some(&runs[..]), Some(&found[..])),
@@ -3473,7 +3473,7 @@ mod tests {
         let g = for_viewer(harbor(), "2026-11-21T00:00:00Z");
         assert!(g["meta"]["root"].is_null());
         assert_eq!(g["meta"]["agent"], "none");
-        assert_eq!(g["meta"]["exported"]["by"], "Coderhelm");
+        assert_eq!(g["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
     }
 
     #[test]
@@ -3988,8 +3988,8 @@ mod tests {
             .collect();
         assert_eq!(parts, vec!["web", "api", "stripe"]);
         assert_eq!(mini["parts"], json!(["api", "stripe", "web"]));
-        assert_eq!(mini["graph"]["meta"]["exported"]["by"], "Coderhelm");
-        // The overview and a search touch no part: no mini map.
+        assert_eq!(mini["graph"]["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
+                                                                          // The overview and a search touch no part: no mini map.
         let mut b = Lookups::new(harbor());
         b.lookup("map_overview", &json!({}));
         b.lookup("map_find", &json!({"query": "slot"}));

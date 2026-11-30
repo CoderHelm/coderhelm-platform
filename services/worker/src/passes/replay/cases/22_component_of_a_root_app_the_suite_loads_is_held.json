@@ -1,0 +1,29 @@
+{
+  "name": "a component of a single app at the root, which serves the pages the suite opens, still needs its spec",
+  "about": "The mirror of the golden and error page cases: the repository is one web app at its root with an end-to-end suite, and the change alters a component the app's pages render with no spec in the suite. The root package serves a page, so the suite reaches it and the finding blocks by rule.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "playwright.config.ts",
+      "e2e/cart.spec.ts",
+      "src/app/page.tsx",
+      "src/app/cart/page.tsx",
+      "src/components/CartTotal.tsx"
+    ],
+    "ticket": "Show the cart total with tax.",
+    "files": [
+      {
+        "path": "src/components/CartTotal.tsx",
+        "status": "modified",
+        "patch": "@@ -8,6 +8,7 @@ export function CartTotal({cart}: Props) {\n   const subtotal = sum(cart.lines)\n+  const total = subtotal + tax(subtotal)\n   return (\n"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 1
+  }
+}

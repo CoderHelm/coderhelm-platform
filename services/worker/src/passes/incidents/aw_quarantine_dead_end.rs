@@ -19,13 +19,13 @@
 //! Guarantee: a quarantined test always shows where it stands and what
 //! happens next (`common::e2e::quarantine::standing`): the fix pull request
 //! with its state, the run that is working, or the actions (fix, remove)
-//! with the one reason Coderhelm has not fixed it by itself. A test that
+//! with the one reason CoderHelm has not fixed it by itself. A test that
 //! proved healthy leaves by itself with the evidence, and its ticket is
 //! closed. A cause the runs disprove is marked out of date. Automatic fixes
 //! go to the longest quarantined first, a fix that did not hold is tried
 //! again after a week, and the weekly number is said with the day it starts
 //! again. A person's request is never counted and never dropped. A removal
-//! is a pull request for the team: Coderhelm proposes one only under its
+//! is a pull request for the team: CoderHelm proposes one only under its
 //! rule and never merges it.
 
 use chrono::{DateTime, Duration, Utc};
@@ -386,7 +386,7 @@ fn a_removal_is_proposed_only_under_the_rule_and_never_merged() {
         r.events.push(e);
     }
     assert_eq!(quarantine::may_propose_removal(&r, now(), &peers), Ok(()));
-    // With nothing else covering it, Coderhelm does not propose it; a
+    // With nothing else covering it, CoderHelm does not propose it; a
     // person may still ask, and the description says what is lost.
     assert!(quarantine::may_propose_removal(&r, now(), &[]).is_err());
     assert_eq!(quarantine::removal_blocked(&r, now()), None);

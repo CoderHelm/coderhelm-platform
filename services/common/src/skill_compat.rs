@@ -1,25 +1,25 @@
-//! How Coderhelm runs a repository skill, command or agent.
+//! How CoderHelm runs a repository skill, command or agent.
 //!
 //! A team's items are written for other tools: they name shell commands,
-//! local paths, MCP servers and outside systems. Coderhelm checks each item's
-//! whole text against what the team really has in Coderhelm (an
+//! local paths, MCP servers and outside systems. CoderHelm checks each item's
+//! whole text against what the team really has in CoderHelm (an
 //! [`Inventory`]) and keeps, for every step the item lays out, what it relies
-//! on and whether Coderhelm has it:
+//! on and whether CoderHelm has it:
 //!
-//! - `available`: Coderhelm has exactly that;
-//! - `translated`: Coderhelm has an equivalent, named in `uses`;
-//! - `missing`: nothing in Coderhelm does it; `fix` says what to connect;
+//! - `available`: CoderHelm has exactly that;
+//! - `translated`: CoderHelm has an equivalent, named in `uses`;
+//! - `missing`: nothing in CoderHelm does it; `fix` says what to connect;
 //! - `blocked`: a write to an outside system no connected tool can make.
 //!
 //! The model reads the item and lists what each step relies on. Then this
 //! module settles every requirement it can from the inventory alone, the
 //! same way every time ([`Requirement::basis`] says which were settled
-//! here): a Coderhelm tool named outright is available, a command in the
+//! here): a CoderHelm tool named outright is available, a command in the
 //! inventory's translations is translated, talking to the person is always
 //! possible, a person's local path never is. Only what's left keeps the
 //! model's call, checked against the inventory (a tool it names must be one
 //! the team has, an outside write needs a connected tool that can write). It
-//! also keeps a translated version of the item that uses Coderhelm's names
+//! also keeps a translated version of the item that uses CoderHelm's names
 //! and marks each gap where it happens.
 //!
 //! One check per item, only when its text or the team's inventory changed,
@@ -41,7 +41,7 @@ pub const MAX_TRANSLATED_CHARS: usize = 64_000;
 const MAX_STEPS: usize = 40;
 const MAX_REQUIREMENTS: usize = 12;
 
-/// One tool Coderhelm's agents have.
+/// One tool CoderHelm's agents have.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
@@ -50,7 +50,7 @@ pub struct Tool {
     /// system.
     #[serde(default)]
     pub writes_repo: bool,
-    /// Which of Coderhelm's agents have it ("planner", "coder", "reviewer"),
+    /// Which of CoderHelm's agents have it ("planner", "coder", "reviewer"),
     /// when not all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
@@ -66,7 +66,7 @@ pub struct Server {
     pub id: String,
     pub name: String,
     pub what: String,
-    /// Switched on and its credentials saved: Coderhelm's agents get it.
+    /// Switched on and its credentials saved: CoderHelm's agents get it.
     pub ready: bool,
     /// Its tools as agents call them (`server__tool`), when known.
     #[serde(default)]
@@ -90,33 +90,33 @@ pub struct Source {
     pub writes: Vec<String>,
 }
 
-/// A command a skill may name that Coderhelm does another way: no shell, but
+/// A command a skill may name that CoderHelm does another way: no shell, but
 /// a GitHub API backed tool does the same read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Translation {
     /// The commands, as a skill writes them, e.g. "git log, git blame".
     pub commands: String,
-    /// The Coderhelm tools that do it.
+    /// The CoderHelm tools that do it.
     pub uses: Vec<String>,
     /// One line on how, e.g. "Reads history through the GitHub API".
     pub note: String,
 }
 
-/// Everything a team's items can rely on in Coderhelm, and what Coderhelm
+/// Everything a team's items can rely on in CoderHelm, and what CoderHelm
 /// never does. Sorted, so equal inventories give equal fingerprints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
     pub builtin: Vec<Tool>,
-    /// What Coderhelm can do with the repository on GitHub.
+    /// What CoderHelm can do with the repository on GitHub.
     pub github: Vec<String>,
     pub servers: Vec<Server>,
-    /// MCP servers Coderhelm offers that the team hasn't switched on, by
+    /// MCP servers CoderHelm offers that the team hasn't switched on, by
     /// `id: name`.
     pub connectable: Vec<String>,
     pub sources: Vec<Source>,
     /// The team's own approved tools on its data sources.
     pub team_tools: Vec<Tool>,
-    /// Commands Coderhelm does another way (only those whose tools it has).
+    /// Commands CoderHelm does another way (only those whose tools it has).
     #[serde(default)]
     pub translations: Vec<Translation>,
     /// Monitoring, docs and pipeline connections the team can set up in
@@ -131,12 +131,12 @@ pub struct Inventory {
     /// lists). Empty is the readers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runtime: String,
-    /// Coderhelm tools that exist but this item never gets (an agent's
+    /// CoderHelm tools that exist but this item never gets (an agent's
     /// file didn't list them, or they write). Never valid in `uses` or the
     /// translation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elsewhere: Vec<String>,
-    /// What Coderhelm can do in place of a person's machine
+    /// What CoderHelm can do in place of a person's machine
     /// ([`crate::host_steps::catalogue`]), each with its limits and the
     /// action that adds it. Part of the fingerprint: a capability added or
     /// switched on checks every item again.
@@ -170,7 +170,7 @@ impl Inventory {
 
     /// The inventory a team agent runs with: only the `granted` tools (the
     /// read-only ones its file lists), no MCP server (agents never get one),
-    /// and every other Coderhelm tool listed under `elsewhere`.
+    /// and every other CoderHelm tool listed under `elsewhere`.
     pub fn for_agent(&self, granted: &[String]) -> Inventory {
         let has = |n: &str| granted.iter().any(|g| g == n);
         let all = self.tool_names();
@@ -274,7 +274,7 @@ impl Inventory {
 
     /// Whether `name` can write to an outside system: only a ready MCP
     /// server's tools can (what each may do is set by the server's own
-    /// token). Coderhelm's own tools write to the repository at most.
+    /// token). CoderHelm's own tools write to the repository at most.
     pub fn writes_outside(&self, name: &str) -> bool {
         if self
             .sources
@@ -293,7 +293,7 @@ impl Inventory {
     }
 }
 
-/// What a team agent never does in Coderhelm.
+/// What a team agent never does in CoderHelm.
 const AGENT_NEVER: &[&str] = &[
     "Write anything: no file, pull request, comment or outside page (it answers the agent that \
      asked it, which decides what to do)",
@@ -303,7 +303,7 @@ const AGENT_NEVER: &[&str] = &[
     "Browse the web",
 ];
 
-/// What one step relies on, and how Coderhelm covers it.
+/// What one step relies on, and how CoderHelm covers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
     /// What the item asks for, in its words: a tool, a command, a system.
@@ -314,7 +314,7 @@ pub struct Requirement {
     pub kind: String,
     /// "available", "translated", "missing" or "blocked".
     pub status: String,
-    /// Coderhelm tools that do it.
+    /// CoderHelm tools that do it.
     pub uses: Vec<String>,
     /// "none", "repo" or "outside": what it writes to.
     pub write: String,
@@ -336,7 +336,7 @@ pub struct Requirement {
     /// Worked out here, never by the model: "connect" (offer a link to
     /// connect it), "credentials" (switched on, its credentials missing) or
     /// "none" (nothing to connect: the integration is already there and
-    /// doesn't do this, or it can't run in Coderhelm).
+    /// doesn't do this, or it can't run in CoderHelm).
     #[serde(default)]
     pub action: String,
     /// Worked out here, never by the model: the dashboard page (with the
@@ -349,7 +349,7 @@ pub struct Requirement {
     #[serde(default)]
     pub basis: String,
     /// Worked out here, never by the model: for something that only exists
-    /// on a person's own machine, what Coderhelm does instead. Empty
+    /// on a person's own machine, what CoderHelm does instead. Empty
     /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instead: String,
@@ -361,7 +361,7 @@ pub struct Step {
     /// What the step does, in a sentence.
     pub does: String,
     pub requirements: Vec<Requirement>,
-    /// Not needed on Coderhelm: it only exists because the item assumed a
+    /// Not needed on CoderHelm: it only exists because the item assumed a
     /// person's own machine (a login check, an output folder, an install).
     /// Left out of the translated version silently, never a gap, never
     /// counted against the item ([`crate::host_steps::PURPOSE`]).
@@ -393,7 +393,7 @@ pub struct Need {
     /// Steps it holds up.
     pub steps: usize,
     /// It assumes a person's own machine (a local path, a terminal): there
-    /// is nothing to connect, and `instead` says what Coderhelm does.
+    /// is nothing to connect, and `instead` says what CoderHelm does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -407,7 +407,7 @@ pub struct Counts {
     pub translated: usize,
     pub missing: usize,
     pub blocked: usize,
-    /// Steps not needed on Coderhelm: they run as far as the item is
+    /// Steps not needed on CoderHelm: they run as far as the item is
     /// concerned (there is nothing to do), and never count against it.
     #[serde(default)]
     pub not_needed: usize,
@@ -524,22 +524,22 @@ pub fn system() -> String {
 }
 
 const SYSTEM_INTRO: &str = "You check a team's written skill, command or agent brief against what \
-the team really has in Coderhelm, a hosted coding agent. The item was written for another tool \
-(often Claude Code on a person's laptop). Coderhelm runs it as guidance for its own agents: they \
+the team really has in CoderHelm, a hosted coding agent. The item was written for another tool \
+(often Claude Code on a person's laptop). CoderHelm runs it as guidance for its own agents: they \
 read and change the repository through a pull request and may use only the tools in the \
-inventory you are given. The inventory's `capabilities` say what Coderhelm can do in place of a \
+inventory you are given. The inventory's `capabilities` say what CoderHelm can do in place of a \
 person's machine, each with its limits and its tools; one that isn't available names the one \
 action (`enable`) that adds it.";
 
 const SYSTEM_RULES: &str =
     "The inventory's `runtime` says what runs the item. `readers` (or none): a skill or command, \
-read as guidance by Coderhelm's planner, coder and reviewer, with the tools listed (a tool's \
-`passes` says which of them has it when not all). `agent`: a team agent. Coderhelm's planner, \
+read as guidance by CoderHelm's planner, coder and reviewer, with the tools listed (a tool's \
+`passes` says which of them has it when not all). `agent`: a team agent. CoderHelm's planner, \
 coder or reviewer asks it one question; it answers with ONLY the read-only tools its own file \
-lists, mapped to Coderhelm's (exactly the inventory's tools), within a few calls. It never \
+lists, mapped to CoderHelm's (exactly the inventory's tools), within a few calls. It never \
 writes (no file, pull request, comment or page: a write it asks for is blocked, `write` repo or \
 outside), never runs a command or check, and never gets any other tool. `elsewhere` lists \
-Coderhelm tools this item does NOT get: never put one in `uses` or in the translation.
+CoderHelm tools this item does NOT get: never put one in `uses` or in the translation.
 
 Read the WHOLE text, not just its front matter. Split it into the ordered steps it lays out (its \
 own headings or numbered steps; a short item may be one or two steps). For each step list every \
@@ -548,23 +548,23 @@ against the inventory:
 
 Every step needs a short `title` in plain words (what the step is) and a one sentence `does`.
 
-- available: the inventory has exactly that (put the Coderhelm tool names in `uses`).
-- translated: the inventory has a real equivalent. Put the exact Coderhelm tool names in `uses` \
+- available: the inventory has exactly that (put the CoderHelm tool names in `uses`).
+- translated: the inventory has a real equivalent. Put the exact CoderHelm tool names in `uses` \
 (for example a request for service logs maps to `logs_search` when a logs source covers them; a \
 SQL check maps to `db_query` on a named database source). Only name tools listed in the \
 inventory, never invent one, and only call it an equivalent when it really does the job. The \
-inventory's `translations` list commands Coderhelm does another way (for example `git log` \
+inventory's `translations` list commands CoderHelm does another way (for example `git log` \
 through a GitHub history tool, `git clone` or `cat` through reading the repository it already \
 has, `grep -r` through `search_code`): those are translated, never missing, with the listed \
 tools in `uses`.
 - missing: nothing in the inventory does it (a shell command, a CLI, a local file or path, a \
 system that isn't connected, an MCP server that is switched on but not ready). `needs` is the \
 short name of what's missing (a product name like the monitoring tool's name, or 'Shell access'), \
-`fix` one plain line on what to connect in Coderhelm or why it can't run there, `connect` where \
+`fix` one plain line on what to connect in CoderHelm or why it can't run there, `connect` where \
 that's done: plugins (MCP servers), data_sources (APIs, databases, logs), github, or none. For \
 plugins, `server` is the id of the MCP server it means from the inventory's servers or \
 connectable list, or empty when none fits. When it is one of the inventory's `connections` (New \
-Relic, Confluence, CloudWatch metrics, Airflow on MWAA: these are Coderhelm integrations, not MCP \
+Relic, Confluence, CloudWatch metrics, Airflow on MWAA: these are CoderHelm integrations, not MCP \
 servers), set `connect` to data_sources and `connection` to its id; otherwise `connection` is \
 empty. Only what no capability does stays missing: reading a file on a person's own computer, a \
 system that isn't connected, a program that needs a person at the keyboard. When a capability \
@@ -577,11 +577,11 @@ files back is `read_output`: translated.
 and no connected tool can write there. Set `write` to outside. Writing files in the repository \
 is `write: repo` and is fine.
 
-Coderhelm has no interactive terminal and never reads a person's machine or home folder; it runs \
+CoderHelm has no interactive terminal and never reads a person's machine or home folder; it runs \
 code only in the sandbox (`run_skill_script`, the repository's checks) and only reads outside \
 systems unless a connected MCP server's tool writes. Steps that are only thinking or writing a \
 reply need nothing: give them no requirements. Mark `dropped` true for a step that is not needed \
-on Coderhelm (rule 1 above) and still list what it relies on; its status doesn't matter then. A \
+on CoderHelm (rule 1 above) and still list what it relies on; its status doesn't matter then. A \
 step that fetches data, computes, writes or reports is never dropped.
 
 Borderline cases, decided the same way every time:
@@ -596,19 +596,19 @@ files'.
 Shell access or local files is missing only when the step can't be done any other way with the \
 inventory, its translations and capabilities included: reading a file on someone's own \
 computer, a program that needs a person at the keyboard.
-- A Coderhelm tool named outright is available, with that tool in `uses`.
+- A CoderHelm tool named outright is available, with that tool in `uses`.
 - When unsure between two statuses for the same request, pick the one the inventory supports \
 directly; don't change your mind between checks of the same text.
 
-Then write `translated`: the item rewritten for Coderhelm, in the same markdown style. Keep its \
+Then write `translated`: the item rewritten for CoderHelm, in the same markdown style. Keep its \
 intent, structure, order and output format. Only name tools this inventory gives the item \
-(never one under `elsewhere`). Replace each tool or command with the Coderhelm tool \
+(never one under `elsewhere`). Replace each tool or command with the CoderHelm tool \
 that does it, by its exact name and source (for a translated command, say so briefly, e.g. \
 \"uses the GitHub API instead of git clone\"). Where something is missing, keep the step and mark \
-it inline as `GAP: <step> — <what it tried to do> — not connected in Coderhelm (<fix>)`, so a \
+it inline as `GAP: <step> — <what it tried to do> — not connected in CoderHelm (<fix>)`, so a \
 run reports it instead of skipping it. Where a write is blocked, have the agent put what it \
 would have written in its own reply for a person to apply. Leave out the steps that are not \
-needed on Coderhelm without a word about them. For a kept script, say exactly how to call \
+needed on CoderHelm without a word about them. For a kept script, say exactly how to call \
 `run_skill_script`: the item, the script, its arguments (write `{out}` where the item names its \
 output folder) and the repositories it reads, for its token. Read what it wrote back with \
 `read_output`, keep any file the item writes with `save_output`, and give the person the links \
@@ -642,7 +642,7 @@ pub fn user_message(
 /// so it is cached across a sync's items.
 pub fn inventory_message(inv: &Inventory) -> String {
     format!(
-        "## Coderhelm inventory for this team\n```json\n{}\n```\n\n",
+        "## CoderHelm inventory for this team\n```json\n{}\n```\n\n",
         serde_json::to_string_pretty(inv).unwrap_or_default()
     )
 }
@@ -874,7 +874,7 @@ pub fn partial(why: &str) -> Analysis {
         counts: Counts::default(),
         needs: Vec::new(),
         status: "partial".into(),
-        summary: "Coderhelm couldn't list this item's steps yet".into(),
+        summary: "CoderHelm couldn't list this item's steps yet".into(),
         notes: vec![format!(
             "Two tries came back without usable steps ({}). The item is still read as written. \
              Re-check to try again.",
@@ -929,29 +929,29 @@ fn made_title(does: &str, reqs: &[Requirement]) -> String {
 }
 
 /// Paths on a person's own computer, as skills written for a laptop name
-/// them. Coderhelm never reads these.
+/// them. CoderHelm never reads these.
 const LOCAL_PATHS: &[&str] = &["~/", "~\\", "$HOME", "${HOME}", "/Users/", "/home/", "C:\\"];
 
 /// What `needs` and `fix` say for a person's local path, the same every time.
 const LOCAL_NEEDS: &str = "Local files";
-const LOCAL_FIX: &str = "Coderhelm reads the repository, never a file on someone's own computer.";
-/// What Coderhelm does instead of reading a person's local file.
+const LOCAL_FIX: &str = "CoderHelm reads the repository, never a file on someone's own computer.";
+/// What CoderHelm does instead of reading a person's local file.
 const LOCAL_INSTEAD: &str = "Reads the repository and the team's connected sources instead";
-/// What Coderhelm does instead of writing to a folder on a person's
+/// What CoderHelm does instead of writing to a folder on a person's
 /// computer.
 const LOCAL_SAVE_INSTEAD: &str =
     "Kept with the work's outputs (save_output) and linked on the run's page, not a folder on someone's computer";
-/// What Coderhelm does instead of running a command on a person's machine.
+/// What CoderHelm does instead of running a command on a person's machine.
 const TERMINAL_INSTEAD: &str =
     "Works through GitHub and runs only the repository's own checks; there is no terminal";
 
-/// Something only a person's own machine has, that Coderhelm does its own
+/// Something only a person's own machine has, that CoderHelm does its own
 /// way or doesn't need. Matched on what a requirement asks for, lowercased
 /// and without backticks: `starts` as a prefix, `names` as the whole ask.
 struct LocalEquivalent {
     starts: &'static [&'static str],
     names: &'static [&'static str],
-    /// "translated" (Coderhelm has its own way) or "available" (the step
+    /// "translated" (CoderHelm has its own way) or "available" (the step
     /// runs without it).
     status: &'static str,
     instead: &'static str,
@@ -960,7 +960,7 @@ struct LocalEquivalent {
 /// Checked before [`LOCAL_PATHS`], so `~/.claude/...` is memory, not a
 /// missing file.
 const LOCAL_EQUIVALENTS: &[LocalEquivalent] = &[
-    // A coding assistant's own memory and history on the laptop: Coderhelm
+    // A coding assistant's own memory and history on the laptop: CoderHelm
     // keeps the team's memory and recalls it for the work by itself.
     LocalEquivalent {
         starts: &[
@@ -982,7 +982,7 @@ const LOCAL_EQUIVALENTS: &[LocalEquivalent] = &[
             "conversation history",
         ],
         status: "translated",
-        instead: "Team memory: Coderhelm recalls what the team's earlier work learned and keeps \
+        instead: "Team memory: CoderHelm recalls what the team's earlier work learned and keeps \
                   what this work learns",
     },
     // Tools that only show something on the person's screen.
@@ -998,12 +998,12 @@ const LOCAL_EQUIVALENTS: &[LocalEquivalent] = &[
             "exitplanmode",
         ],
         status: "available",
-        instead: "Runs without it: Coderhelm puts the result in its reply or the pull request, \
+        instead: "Runs without it: CoderHelm puts the result in its reply or the pull request, \
                   and keeps files with the work's outputs",
     },
 ];
 
-/// What Coderhelm does instead, when `asks` names something only a
+/// What CoderHelm does instead, when `asks` names something only a
 /// person's machine has.
 fn local_equivalent(asks: &str) -> Option<&'static LocalEquivalent> {
     let a = asks.trim().to_lowercase().replace('`', "");
@@ -1024,13 +1024,13 @@ fn local_path(asks: &str) -> bool {
 /// said. Returns whether it did; otherwise the model's call stands (and is
 /// checked by [`check`]).
 ///
-/// - something only a person's machine has that Coderhelm does its own way
+/// - something only a person's machine has that CoderHelm does its own way
 ///   ([`LOCAL_EQUIVALENTS`]) is translated or runs without it, whatever its
 ///   kind or what it writes;
 /// - a path on a person's computer is missing, whatever its kind or what it
 ///   writes;
 /// - talking to the person (`kind` person) always runs as written;
-/// - a Coderhelm tool named outright is available;
+/// - a CoderHelm tool named outright is available;
 /// - commands that are all in the inventory's translations are translated,
 ///   with the tools those translations name.
 fn settle(q: &mut Requirement, inv: &Inventory) -> bool {
@@ -1189,7 +1189,7 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
     }
     let settled = settle(&mut q, inv);
     q.basis = if settled { "inventory" } else { "model" }.into();
-    // Talking to the person, or something Coderhelm does its own way with
+    // Talking to the person, or something CoderHelm does its own way with
     // no tool to name: covered without a tool in `uses`.
     let talks = settled && (q.kind == "person" || !q.instead.is_empty());
     let covered = matches!(q.status.as_str(), "available" | "translated");
@@ -1207,7 +1207,7 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
             .filter(|u| inv.elsewhere.contains(u))
             .collect();
         if !not_given.is_empty() {
-            // Coderhelm has it, this item doesn't get it: say so, whatever
+            // CoderHelm has it, this item doesn't get it: say so, whatever
             // the model wrote.
             q.fix = elsewhere_fix(inv, &not_given);
             q.needs = clip(
@@ -1224,10 +1224,10 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
         }
         if q.fix.is_empty() {
             q.fix = if unknown.is_empty() {
-                "Coderhelm has no tool for this.".into()
+                "CoderHelm has no tool for this.".into()
             } else {
                 format!(
-                    "Coderhelm has no tool called {}.",
+                    "CoderHelm has no tool called {}.",
                     unknown
                         .iter()
                         .map(|u| format!("`{u}`"))
@@ -1243,7 +1243,7 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
     {
         q.status = "blocked".into();
         if q.fix.is_empty() {
-            q.fix = "Coderhelm only reads outside systems here. Connect a tool that can write, \
+            q.fix = "CoderHelm only reads outside systems here. Connect a tool that can write, \
                      or leave this step to a person."
                 .into();
         }
@@ -1288,7 +1288,7 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
                 kind.label()
             ),
             (false, _, false) if kind == crate::live::connectors::ConnKind::Confluence => {
-                "Connect Confluence in Settings under Integrations, or install the Coderhelm app in Jira (it reads Confluence on the same site).".into()
+                "Connect Confluence in Settings under Integrations, or install the CoderHelm app in Jira (it reads Confluence on the same site).".into()
             }
             (false, _, false) => format!("Connect {} in Settings under Integrations.", kind.label()),
         };
@@ -1301,13 +1301,13 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
     q.action = match q.connect.as_str() {
         // Every team has GitHub connected: never send anyone to connect it.
         "github" => {
-            q.fix = "Coderhelm's GitHub connection doesn't do this yet.".into();
+            q.fix = "CoderHelm's GitHub connection doesn't do this yet.".into();
             "none"
         }
         "plugins" => match server {
             Some(s) if s.ready => {
                 q.fix = format!(
-                    "{} is connected, but Coderhelm doesn't offer this from it yet.",
+                    "{} is connected, but CoderHelm doesn't offer this from it yet.",
                     s.name
                 );
                 "none"
@@ -1337,7 +1337,7 @@ fn check_inner(q: Requirement, inv: &Inventory) -> Requirement {
 const AGENT_WRITE_FIX: &str =
     "Team agents only read and answer; the planner, coder or reviewer that asked makes any change.";
 
-/// What `fix` says for tools Coderhelm has that this item doesn't get. No
+/// What `fix` says for tools CoderHelm has that this item doesn't get. No
 /// backticks: it names tools the item can't use.
 fn elsewhere_fix(inv: &Inventory, tools: &[&String]) -> String {
     let names = tools
@@ -1558,9 +1558,9 @@ fn needs(steps: &[Step]) -> Vec<Need> {
     v
 }
 
-/// "7 of 7 steps run · 3 with Coderhelm's tools · 2 not needed here" when
+/// "7 of 7 steps run · 3 with CoderHelm's tools · 2 not needed here" when
 /// every step runs; otherwise "4 of 10 steps run as written · 2 translated ·
-/// 1 needs New Relic". A step not needed on Coderhelm counts as running.
+/// 1 needs New Relic". A step not needed on CoderHelm counts as running.
 pub fn summary(c: &Counts, needs: &[Need]) -> String {
     if c.missing + c.blocked == 0 && c.steps > 0 {
         let mut parts = vec![format!(
@@ -1579,7 +1579,7 @@ pub fn summary(c: &Counts, needs: &[Need]) -> String {
             }
         )];
         if c.translated > 0 {
-            parts.push(format!("{} with Coderhelm's tools", c.translated));
+            parts.push(format!("{} with CoderHelm's tools", c.translated));
         }
         if c.not_needed > 0 {
             parts.push(format!("{} not needed here", c.not_needed));
@@ -1693,9 +1693,9 @@ fn settled_reason(step: &Step) -> String {
         .map(|q| format!("`{}`", q.asks))
         .collect();
     let why = match step.status.as_str() {
-        "available" => "runs as written in Coderhelm",
-        "translated" => "is one of the commands Coderhelm does another way",
-        _ => "is never possible in Coderhelm",
+        "available" => "runs as written in CoderHelm",
+        "translated" => "is one of the commands CoderHelm does another way",
+        _ => "is never possible in CoderHelm",
     };
     if asks.is_empty() {
         format!("worked out from the team's tools ({why})")
@@ -1759,7 +1759,7 @@ pub fn stabilize(
                 let n = &a.steps[j];
                 if n.status != p.status {
                     notes.push(format!(
-                        "Step \"{}\" changed from {} to {}: Coderhelm's or the team's tools changed since the last check.",
+                        "Step \"{}\" changed from {} to {}: CoderHelm's or the team's tools changed since the last check.",
                         n.title,
                         status_label(&p.status),
                         status_label(&n.status)
@@ -2124,7 +2124,7 @@ mod tests {
         assert_eq!(q.connection, "confluence");
         assert_eq!(q.action, "connect");
         assert!(
-            q.fix.starts_with("Connect Confluence in Settings under Integrations, or install the Coderhelm app in Jira"),
+            q.fix.starts_with("Connect Confluence in Settings under Integrations, or install the CoderHelm app in Jira"),
             "{}",
             q.fix
         );
@@ -2202,7 +2202,7 @@ mod tests {
                 { "title": "Errors", "does": "Find errors", "dropped": false,
                   "requirements": [req("error tracker", "available", &["tracker__search"], "none", "")] }
             ],
-            "translated": "  # Debug\nGAP: Metrics — deploy markers — not connected in Coderhelm\n "
+            "translated": "  # Debug\nGAP: Metrics — deploy markers — not connected in CoderHelm\n "
         });
         let (a, translated) = finish(&raw, &inv(), 40).unwrap();
         let st: Vec<&str> = a.steps.iter().map(|s| s.status.as_str()).collect();
@@ -2218,7 +2218,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            a.steps[2].requirements[0].fix, "Coderhelm has no tool called `git_log`.",
+            a.steps[2].requirements[0].fix, "CoderHelm has no tool called `git_log`.",
             "an invented tool name is missing, not translated"
         );
         assert_eq!(a.steps[4].requirements[0].write, "outside");
@@ -2247,7 +2247,7 @@ mod tests {
     fn statuses_roll_up_to_ready_or_translated() {
         let one = |status: &str, uses: &[&str]| {
             json!({ "steps": [{ "title": "Step a", "does": "b", "dropped": false,
-                "requirements": [req("x", status, uses, "none", "")] }], "translated": "Step a, with Coderhelm's tools." })
+                "requirements": [req("x", status, uses, "none", "")] }], "translated": "Step a, with CoderHelm's tools." })
         };
         let (a, _) = finish(&one("available", &["read_file"]), &inv(), 0).unwrap();
         assert_eq!(
@@ -2342,13 +2342,13 @@ mod tests {
             let raw = json!({ "steps": [step("Do it", "Do the thing.", vec![json!({
                 "asks": "thing", "kind": "tool", "status": "missing", "uses": [], "write": "none",
                 "needs": "Thing", "fix": "Connect it.", "connect": connect, "server": server
-            })])], "translated": "Do the thing with Coderhelm's tools." });
+            })])], "translated": "Do the thing with CoderHelm's tools." });
             let (a, _) = finish(&raw, &inv(), 0).unwrap();
             a.steps[0].requirements[0].clone()
         };
         let gh = missing("github", "");
         assert_eq!(gh.action, "none");
-        assert_eq!(gh.fix, "Coderhelm's GitHub connection doesn't do this yet.");
+        assert_eq!(gh.fix, "CoderHelm's GitHub connection doesn't do this yet.");
         let ready = missing("plugins", "tracker");
         assert_eq!(ready.action, "none");
         assert!(ready.fix.starts_with("Tracker is connected"));
@@ -2405,7 +2405,7 @@ mod tests {
     fn ask(asks: &str, kind: &str, status: &str, uses: &[&str], needs: &str) -> Value {
         json!({
             "asks": asks, "kind": kind, "status": status, "uses": uses, "write": "none",
-            "needs": needs, "fix": if needs.is_empty() { "" } else { "Coderhelm has no terminal." },
+            "needs": needs, "fix": if needs.is_empty() { "" } else { "CoderHelm has no terminal." },
             "connect": "none", "server": "", "connection": ""
         })
     }
@@ -2526,7 +2526,7 @@ mod tests {
 
     fn analysis(steps: Vec<Value>) -> Analysis {
         let raw =
-            json!({ "steps": steps, "translated": "The whole item, translated for Coderhelm." });
+            json!({ "steps": steps, "translated": "The whole item, translated for CoderHelm." });
         finish(&raw, &inv(), 10).unwrap().0
     }
 
@@ -2894,7 +2894,7 @@ mod tests {
     fn rq(asks: &str, kind: &str, status: &str, uses: &[&str], write: &str) -> Value {
         json!({ "asks": asks, "kind": kind, "status": status, "uses": uses, "write": write,
                 "needs": if status == "missing" { "Shell access" } else { "" },
-                "fix": if status == "missing" { "Coderhelm cannot run shell commands" } else { "" },
+                "fix": if status == "missing" { "CoderHelm cannot run shell commands" } else { "" },
                 "connect": if status == "missing" { "github" } else { "none" },
                 "server": "", "connection": "" })
     }
@@ -2951,7 +2951,7 @@ mod tests {
         assert!(a.needs.is_empty(), "{:?}", a.needs);
         assert_eq!(
             a.summary,
-            "7 of 7 steps run · 3 with Coderhelm's tools · 2 not needed here"
+            "7 of 7 steps run · 3 with CoderHelm's tools · 2 not needed here"
         );
         assert_eq!(a.counts.not_needed, 2);
         assert_eq!(a.steps[3].requirements[0].uses, ["run_skill_script"]);
@@ -3081,7 +3081,7 @@ mod tests {
         );
         assert_eq!(
             a.summary,
-            "2 of 2 steps run · 1 with Coderhelm's tools · 1 not needed here"
+            "2 of 2 steps run · 1 with CoderHelm's tools · 1 not needed here"
         );
         // Checking the same text against the same tools again changes nothing.
         let (again, _) = finish(&new_answer, &inv, 10).unwrap();

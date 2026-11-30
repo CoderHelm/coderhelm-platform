@@ -7,7 +7,9 @@
 //!      notes guide when it has one (e.g. a `changelog-deploy` skill):
 //!        - technical GitHub Release notes (engineers), and
 //!        - a business-facing changelog entry (ops / IT / leadership);
-//!   3. publishes: the GitHub Release for the tag, the entry prepended to the
+//!   3. publishes: the GitHub Release for the tag (or, on a repository that
+//!      publishes its own, the notes added to that release once it exists:
+//!      `release_publisher`), the entry prepended to the
 //!      repo's Confluence changelog (through the CoderHelm Jira app), and the
 //!      entry POSTed to the team's email webhook (e.g. an Atlassian Automation
 //!      rule that emails the IT distro).
@@ -27,6 +29,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use tracing::{info, warn};
 
+use super::release_publisher as publisher;
 use super::{attr_n, attr_s};
 use crate::agent::provider::{self, ModelProvider};
 use crate::clients::github::GitHubClient;
@@ -849,9 +852,6 @@ async fn run_locked(
         )
         .await?;
         let notes = parse_notes(&reply).ok_or("The model's release notes could not be parsed")?;
-        if let Some(r) = existing.as_ref().and_then(|r| r["html_url"].as_str()) {
-            rec.insert("github_release_url".into(), r.to_string());
-        }
         rec.insert("prev_tag".into(), prev.unwrap_or_default());
         rec.insert("pr_count".into(), prs.len().to_string());
         rec.insert("github_release_md".into(), notes.github_release_md.clone());
@@ -866,17 +866,27 @@ async fn run_locked(
         notes
     };
 
-    // 2) GitHub Release (skipped when one already exists for the tag).
-    if rec.get("github_release_url").is_none_or(|s| s.is_empty()) {
+    // 2) GitHub Release. Who publishes it is read from the repository first
+    // (`release_publisher`): a repository that publishes its own gets the
+    // notes added to its release, never a release of CoderHelm's.
+    let github_done = rec.get("github_release_url").is_some_and(|s| !s.is_empty())
+        || rec.get("github_note").is_some_and(|s| !s.is_empty());
+    if !github_done {
         let body = if notes.github_release_md.trim().is_empty() {
             notes.entry_md.clone()
         } else {
             notes.github_release_md.clone()
         };
-        let created = github.create_release(owner, repo, tag, tag, &body).await?;
-        let url = created["html_url"].as_str().unwrap_or("").to_string();
-        rec.insert("github_release_url".into(), url);
-        save_record(state, &msg.team_id, &record_sk, tag, &rec).await;
+        if let Some(delay) =
+            github_release(state, &github, msg, &record_sk, &mut rec, &body).await?
+        {
+            // Read again later; the record keeps the notes for that run.
+            return if enqueue_after(state, msg, delay).await {
+                Ok(())
+            } else {
+                Err("Release notes: could not queue the next read of the tag's release".into())
+            };
+        }
     }
     let release_url = rec.get("github_release_url").cloned().unwrap_or_default();
     let date = chrono::Utc::now()
@@ -1009,6 +1019,177 @@ async fn run_locked(
             .await;
     }
     Ok(())
+}
+
+/// Reads the tag's workflows, runs and release (`release_publisher`).
+async fn read_tag(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    sha: &str,
+    rec: &HashMap<String, String>,
+) -> Result<publisher::TagRead, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::clients::github::is_not_found;
+    let mut read = publisher::TagRead::default();
+    // The workflows as they are at the tag's commit: the ones that run.
+    let entries = match github
+        .list_directory(owner, repo, ".github/workflows", sha)
+        .await
+    {
+        Ok(e) => e,
+        Err(e) if is_not_found(&*e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    for e in entries.iter().filter(|e| {
+        e.entry_type == "file" && (e.name.ends_with(".yml") || e.name.ends_with(".yaml"))
+    }) {
+        let text = github.read_file(owner, repo, &e.path, sha).await?;
+        read.workflows
+            .push(publisher::TagWorkflow::read(&e.path, &text, tag));
+    }
+    read.runs = match github.list_runs_for_ref(owner, repo, tag).await {
+        Ok(runs) => runs
+            .iter()
+            .filter_map(publisher::TagRun::from_api)
+            .collect(),
+        Err(e) => {
+            warn!(%tag, error = %e, "Release notes: could not read the tag's workflow runs");
+            Vec::new()
+        }
+    };
+    read.release = github
+        .get_release_by_tag(owner, repo, tag)
+        .await
+        .as_ref()
+        .and_then(publisher::SeenRelease::from_api);
+    if let Some(id) = rec.get("github_draft_id").and_then(|s| s.parse().ok()) {
+        read.own_draft = github
+            .get_release(owner, repo, id)
+            .await?
+            .as_ref()
+            .and_then(publisher::SeenRelease::from_api);
+    }
+    if read.release.as_ref().is_some_and(|r| r.immutable.is_none()) {
+        read.repo_immutable = github.immutable_releases(owner, repo).await;
+    }
+    read.waited = rec
+        .get("github_wait_since")
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds())
+        .unwrap_or(0)
+        .max(0);
+    if read.release.is_none() {
+        // How long these workflows take, from their own recent runs: the
+        // wait for them is measured against that.
+        let watched: Vec<&str> = read
+            .workflows
+            .iter()
+            .filter(|w| w.on_tag || w.publishes())
+            .filter_map(|w| w.path.rsplit('/').next())
+            .take(5)
+            .collect();
+        for file in watched {
+            if let Ok(runs) = github.finished_workflow_runs(owner, repo, file).await {
+                read.typical = read.typical.max(publisher::longest_run_secs(&runs));
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// The GitHub step: reads the tag, then creates, fills, publishes or leaves
+/// the release. `Some(delay)` asks for another read after that many seconds.
+async fn github_release(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &ReleaseNotesMessage,
+    record_sk: &str,
+    rec: &mut HashMap<String, String>,
+    body: &str,
+) -> Result<Option<i32>, Box<dyn std::error::Error + Send + Sync>> {
+    use publisher::GhStep;
+    let (owner, repo, tag) = (
+        msg.repo_owner.as_str(),
+        msg.repo_name.as_str(),
+        msg.tag.as_str(),
+    );
+    let read = read_tag(github, owner, repo, tag, &msg.sha, rec).await?;
+    let started_waiting = |rec: &mut HashMap<String, String>| {
+        rec.entry("github_wait_since".into())
+            .or_insert_with(|| chrono::Utc::now().to_rfc3339());
+    };
+    let step = read.decide(body);
+    match step {
+        GhStep::Wait { delay, why } => {
+            // Said once, on the first read that waits.
+            if !rec.contains_key("github_wait_since") {
+                info!(%tag, %why, "Release notes: waiting for the tag's release");
+            }
+            started_waiting(rec);
+            save_record(state, &msg.team_id, record_sk, tag, rec).await;
+            return Ok(Some(delay));
+        }
+        GhStep::AddNotes { id, url, body } => {
+            match github
+                .update_release(owner, repo, id, &json!({ "body": body }))
+                .await
+            {
+                Ok(_) => {
+                    info!(%tag, "Release notes: added to the repository's own release");
+                }
+                // GitHub refuses the edit: the release can't take it.
+                Err(e) if e.to_string().contains("(422 ") => {
+                    let why = format!("the repository's release refused the edit ({e}), so it is left as published");
+                    info!(%tag, %why, "Release notes: GitHub left alone");
+                    rec.insert("github_note".into(), why);
+                }
+                Err(e) => return Err(e),
+            }
+            rec.insert("github_release_url".into(), url);
+        }
+        GhStep::Keep { url } => {
+            rec.insert("github_release_url".into(), url);
+        }
+        GhStep::LeaveAlone { url, why } => {
+            info!(%tag, %why, "Release notes: GitHub left alone");
+            rec.insert("github_release_url".into(), url);
+            rec.insert("github_note".into(), why);
+        }
+        GhStep::NoRelease { why } => {
+            info!(%tag, %why, "Release notes: no GitHub release");
+            rec.insert("github_note".into(), why);
+        }
+        GhStep::Create { draft: true } => {
+            let created = github
+                .create_release(owner, repo, tag, tag, body, true)
+                .await?;
+            let id = created["id"]
+                .as_u64()
+                .ok_or("the draft release has no id")?;
+            info!(%tag, "Release notes: draft release while the tag's workflows run");
+            rec.insert("github_draft_id".into(), id.to_string());
+            started_waiting(rec);
+            save_record(state, &msg.team_id, record_sk, tag, rec).await;
+            return Ok(Some(60));
+        }
+        GhStep::Create { draft: false } => {
+            let created = github
+                .create_release(owner, repo, tag, tag, body, false)
+                .await?;
+            let url = created["html_url"].as_str().unwrap_or("").to_string();
+            rec.insert("github_release_url".into(), url);
+        }
+        GhStep::Publish { id } => {
+            let published = github
+                .update_release(owner, repo, id, &json!({ "draft": false }))
+                .await?;
+            let url = published["html_url"].as_str().unwrap_or("").to_string();
+            rec.insert("github_release_url".into(), url);
+        }
+    }
+    save_record(state, &msg.team_id, record_sk, tag, rec).await;
+    Ok(None)
 }
 
 fn chrono_tz_ny() -> chrono::FixedOffset {

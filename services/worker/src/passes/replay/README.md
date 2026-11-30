@@ -28,8 +28,12 @@ only (no company, customer, repository, ticket or person names).
   `learning_edits` (what counts as people rewriting a change),
   `learning_coder_lesson` (what a coder lesson says) and
   `decision_overturned` (the outcome log in the stop judge's prompt), and
-  `review_checks` (a diff, tree and ticket through the review's checks;
-  `expect.blocking`, `notes`, `absent` titles and `holding`). Each
+  `review_checks` (a diff, tree and ticket through the review's checks,
+  the probe gate included: a changed spec's `head` text, the case's
+  `probes` and the team's `own` hosts; `expect.blocking`, `notes`,
+  `absent` titles and `holding`), and `review_verify` (a verification run
+  from the tree, manifests, workflows, changed files and failing steps;
+  `expect.commands_include`, `commands_exclude` and `blocks`). Each
   reads its own `input` and `expect`; the existing cases show both.
 - `replies`: where the stop judge is called, the model's recorded answers,
   one list per trial, in call order (a rule-breaking first answer followed by

@@ -1,4 +1,4 @@
-//! Support tickets: anyone on a team can ask Coderhelm for help from inside
+//! Support tickets: anyone on a team can ask CoderHelm for help from inside
 //! the dashboard, follow the thread, and get an email when support answers.
 //! Platform admins work every team's tickets from one queue.
 //!
@@ -302,7 +302,7 @@ impl Fail {
             Fail::NotFound => (StatusCode::NOT_FOUND, "Ticket not found.".to_string()),
             Fail::Forbidden => (
                 StatusCode::FORBIDDEN,
-                "Only Coderhelm platform admins can do this.".to_string(),
+                "Only CoderHelm platform admins can do this.".to_string(),
             ),
             Fail::Denied(m) => (StatusCode::FORBIDDEN, m),
             Fail::TooMany(m) => (StatusCode::TOO_MANY_REQUESTS, m),
@@ -1664,7 +1664,7 @@ pub async fn admin_set<S: Store>(
 
 // ── What each side sees ──────────────────────────────────────────────────
 
-/// A thread as the customer sees it: support's people are "Coderhelm support",
+/// A thread as the customer sees it: support's people are "CoderHelm support",
 /// not their own addresses.
 pub fn customer_view(thread: Vec<Message>) -> Vec<Message> {
     thread
@@ -1672,7 +1672,7 @@ pub fn customer_view(thread: Vec<Message>) -> Vec<Message> {
         .map(|mut m| {
             if m.author == "support" {
                 m.author_email = String::new();
-                m.author_name = "Coderhelm support".into();
+                m.author_name = "CoderHelm support".into();
             }
             m
         })
@@ -1683,7 +1683,7 @@ pub fn customer_view(thread: Vec<Message>) -> Vec<Message> {
 pub fn customer_ticket(mut t: Ticket) -> Ticket {
     t.context.user_agent = String::new();
     if t.last_actor == "support" && !t.last_snippet.is_empty() {
-        t.last_author_name = "Coderhelm support".into();
+        t.last_author_name = "CoderHelm support".into();
     }
     t
 }
@@ -1802,7 +1802,7 @@ fn html_page(
             esc(label)
         )).unwrap_or_default(),
         if signed {
-            "<p style=\"font-size:12px;color:#71717a;margin:24px 0 0\">Coderhelm support</p>"
+            "<p style=\"font-size:12px;color:#71717a;margin:24px 0 0\">CoderHelm support</p>"
         } else {
             ""
         },
@@ -1960,15 +1960,15 @@ pub fn people_words(t: &Ticket) -> String {
         .join(", ")
 }
 
-/// The line under each email: members answer in Coderhelm; an outside
+/// The line under each email: members answer in CoderHelm; an outside
 /// address cannot sign in, so it is told how to get an answer to support.
 /// Replies by email are not read (there is no inbound mail), and each email
 /// says so.
 fn footer(r: &Recipient) -> &'static str {
     if r.member {
-        "Reply by visiting the ticket in Coderhelm. Replies to this email are not read."
+        "Reply by visiting the ticket in CoderHelm. Replies to this email are not read."
     } else {
-        "You are copied on this ticket. This address cannot sign in to Coderhelm and replies to this email are not read; ask someone on the team to answer in Coderhelm."
+        "You are copied on this ticket. This address cannot sign in to CoderHelm and replies to this email are not read; ask someone on the team to answer in CoderHelm."
     }
 }
 
@@ -1979,7 +1979,7 @@ const OUTSIDE_SUBJECT: &str = "An update on a support ticket you're copied on";
 
 /// `staff_written`: `quote` is CoderHelm support's own answer (sent to
 /// outside addresses too); otherwise outside addresses get a fixed line.
-/// `signed`: support's answer carries "Coderhelm support" under it; nothing a
+/// `signed`: support's answer carries "CoderHelm support" under it; nothing a
 /// customer set off does.
 fn mail_to_people(
     t: &Ticket,
@@ -2052,7 +2052,7 @@ pub fn mail_support_reply(t: &Ticket, m: &Message) -> Vec<Mail> {
     let heading = if t.status == Status::Resolved {
         format!("Resolved: {}", t.subject)
     } else {
-        format!("Coderhelm support replied: {}", t.subject)
+        format!("CoderHelm support replied: {}", t.subject)
     };
     mail_to_people(
         t,
@@ -2070,7 +2070,7 @@ pub fn mail_status(t: &Ticket, action: &str, by: &str) -> Vec<Mail> {
     let (heading, note) = match action {
         "resolved" => (
             format!("Resolved: {}", t.subject),
-            format!("{by} marked this ticket resolved. Reply in Coderhelm if it is not, and it opens again."),
+            format!("{by} marked this ticket resolved. Reply in CoderHelm if it is not, and it opens again."),
         ),
         "reopened" => (
             format!("Reopened: {}", t.subject),
@@ -2081,7 +2081,7 @@ pub fn mail_status(t: &Ticket, action: &str, by: &str) -> Vec<Mail> {
             format!("{by} is waiting for an answer from your team."),
         ),
         _ => (
-            format!("With Coderhelm support: {}", t.subject),
+            format!("With CoderHelm support: {}", t.subject),
             format!("{by} marked this ticket open; it is support's turn."),
         ),
     };
@@ -2093,7 +2093,7 @@ pub fn mail_status(t: &Ticket, action: &str, by: &str) -> Vec<Mail> {
 /// and until it confirms it gets no other email from this ticket.
 pub fn mail_copy_confirm(email: &str, link: &str) -> Mail {
     let heading = "Confirm emails for a support ticket";
-    let body = "Someone on a team that uses Coderhelm copied this address on a support ticket. To get that ticket's emails, confirm below. If you don't, you won't get any more email about it.";
+    let body = "Someone on a team that uses CoderHelm copied this address on a support ticket. To get that ticket's emails, confirm below. If you don't, you won't get any more email about it.";
     Mail {
         to: email.to_string(),
         subject: heading.to_string(),
@@ -2263,7 +2263,7 @@ pub struct CopyQuery {
 
 fn copy_page(status: StatusCode, title: &str, body: &str, _token: &str) -> Response {
     let html = format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"robots\" content=\"noindex\"><title>{} · Coderhelm</title></head><body style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:480px;margin:48px auto;padding:0 16px\"><h1>{}</h1>{body}</body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"robots\" content=\"noindex\"><title>{} · CoderHelm</title></head><body style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:480px;margin:48px auto;padding:0 16px\"><h1>{}</h1>{body}</body></html>",
         esc(title),
         esc(title)
     );
@@ -3091,7 +3091,7 @@ pub async fn admin_status(
         .await
         .map_err(Fail::reply)?;
     if let Some(action) = changed.filter(|_| !from_install(&t)) {
-        for mail in mail_status(&t, &action, "Coderhelm support") {
+        for mail in mail_status(&t, &action, "CoderHelm support") {
             send(&state, mail).await;
         }
     }
@@ -3437,7 +3437,7 @@ mod tests {
         // Customer-set-off mail is never signed as support.
         assert!(mails
             .iter()
-            .all(|m| !m.html.contains("Coderhelm support</p>")));
+            .all(|m| !m.html.contains("CoderHelm support</p>")));
     }
 
     #[test]
@@ -3445,7 +3445,7 @@ mod tests {
         assert_eq!(safe_subject("Help with deploys"), "Help with deploys");
         assert!(!safe_subject("Login at evil-reset.vip now").contains("evil-reset"));
         assert_eq!(
-            safe_subject("Your Coderhelm account will be closed"),
+            safe_subject("Your CoderHelm account will be closed"),
             "Support ticket"
         );
     }
@@ -4100,7 +4100,7 @@ mod tests {
         }];
         let v = customer_view(thread);
         assert_eq!(v[0].author_email, "");
-        assert_eq!(v[0].author_name, "Coderhelm support");
+        assert_eq!(v[0].author_name, "CoderHelm support");
     }
 
     /// A self-hosted install's support emails link to the install and go to
@@ -4132,7 +4132,7 @@ mod tests {
             .await
             .unwrap();
         mails.push(mail_customer_reply(&inbox(), &t, &m));
-        mails.extend(mail_status(&t, "resolved", "Coderhelm support"));
+        mails.extend(mail_status(&t, "resolved", "CoderHelm support"));
         mails.push(mail_team_resolved(&inbox(), &t, "alice"));
         common::public_urls::override_for_this_thread(None);
         assert!(mails.len() >= 5);
@@ -4194,7 +4194,7 @@ mod tests {
             mail_customer_reply("help@example.com", &t, &m).to,
             "help@example.com"
         );
-        let resolved = mail_status(&t, "resolved", "Coderhelm support");
+        let resolved = mail_status(&t, "resolved", "CoderHelm support");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].to, "alice@example.com");
     }
@@ -4797,7 +4797,7 @@ mod tests {
             .contains(&format!("/support/ticket/?id={}", t.id)));
         assert!(member
             .text
-            .contains("Reply by visiting the ticket in Coderhelm"));
+            .contains("Reply by visiting the ticket in CoderHelm"));
         let outside = &mails[2];
         assert!(!outside.text.contains("/support/ticket/"));
         assert!(!outside.html.contains("/support/ticket/"));
@@ -4808,7 +4808,7 @@ mod tests {
         let (t, action) = admin_set(&store, &staff, &t.id, Some(Status::Resolved), None)
             .await
             .unwrap();
-        let mails = mail_status(&t, action.as_deref().unwrap(), "Coderhelm support");
+        let mails = mail_status(&t, action.as_deref().unwrap(), "CoderHelm support");
         assert_eq!(mails.len(), 3);
         assert!(mails
             .iter()
@@ -4885,11 +4885,11 @@ mod tests {
         assert_eq!(av.len(), 1, "only the people on this ticket");
         assert_eq!(av["alice@example.com"], "https://avatars.example.com/alice");
 
-        // Support's latest line reads as Coderhelm support to the customer.
+        // Support's latest line reads as CoderHelm support to the customer.
         let (t, _) = admin_reply(&store, &admin(), &t.id, "On it", None)
             .await
             .unwrap();
-        assert_eq!(customer_ticket(t).last_author_name, "Coderhelm support");
+        assert_eq!(customer_ticket(t).last_author_name, "CoderHelm support");
     }
 
     // ── People named as a ticket opens ───────────────────────────────────

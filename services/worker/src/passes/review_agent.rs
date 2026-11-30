@@ -127,6 +127,14 @@ pub struct Finding {
     /// [`super::review_rules::apply`], never by the model.
     #[serde(skip)]
     pub required: Option<String>,
+    /// What the check that set `required` read in the repository and saw
+    /// hold: the premise the rule rests on (the file is code a person
+    /// sees and the suite reaches it, the spec opens an outside page, the
+    /// diff line that misses the criterion). Set with `required` by
+    /// [`super::review_rules::require`]; a required rule with no premise
+    /// is a note, never a block (`review_rules::mandatory`).
+    #[serde(skip)]
+    pub premise: Option<String>,
     /// The checked exemption that lifted a required rule.
     #[serde(skip)]
     pub exempt: Option<String>,
@@ -571,7 +579,7 @@ pub const UNCONFIRMED_RULE: &str = "UNCONFIRMED FACTS: for each fact the PR's ow
      differing from production is expected. `why` then says in a few words why the change \
      doesn't rest on it. ";
 
-/// How the reviewer checks tests of UI state (and Coderhelm's own test
+/// How the reviewer checks tests of UI state (and CoderHelm's own test
 /// fixes in self-review).
 /// How the reviewer judges code on a critical path.
 pub const CRITICAL_PATH_RULE: &str = "CRITICAL PATHS: analyse critically and never hedge. When \

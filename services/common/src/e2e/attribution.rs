@@ -1,4 +1,4 @@
-//! Whether an end-to-end failure on Coderhelm's own pull request comes from
+//! Whether an end-to-end failure on CoderHelm's own pull request comes from
 //! the change, decided from what the page showed and from the code the
 //! failing steps run, never from a file name the error happens to mention.
 //!

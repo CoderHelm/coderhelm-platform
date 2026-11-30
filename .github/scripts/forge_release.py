@@ -310,7 +310,7 @@ def behind_report(lines, latest, features):
         return "", ""
     latest_text = f"latest {latest}" if latest else "latest unknown"
     md = ["", "## Sites still behind", ""]
-    md.append("Each one runs an older Coderhelm app until a site admin accepts the update.")
+    md.append("Each one runs an older CoderHelm app until a site admin accepts the update.")
     md.append(admin_steps() + " CoderHelm shows the same on the team's Integrations page.")
     md.append("")
     lacking = []
@@ -322,7 +322,7 @@ def behind_report(lines, latest, features):
         lacking += [m for m in missing if m not in lacking]
     what = f" They lack: {', '.join(lacking)}." if lacking else ""
     warning = (
-        f"{len(rows)} installation(s) still run an older Coderhelm app ({latest_text}).{what}"
+        f"{len(rows)} installation(s) still run an older CoderHelm app ({latest_text}).{what}"
         " " + admin_steps()
     )
     return "\n".join(md) + "\n", warning

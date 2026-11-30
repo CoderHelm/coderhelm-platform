@@ -20,9 +20,9 @@ use regex::Regex;
 /// What the person wants from the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
-    /// New to Coderhelm, or asking what it can do for them.
+    /// New to CoderHelm, or asking what it can do for them.
     Orientation,
-    /// Whether Chat or Coderhelm can do something.
+    /// Whether Chat or CoderHelm can do something.
     Capability,
     /// What is waiting on the person asking.
     NeedsMe,
@@ -44,8 +44,8 @@ impl Intent {
     /// In a few words, for the note and the logs.
     pub fn words(self) -> &'static str {
         match self {
-            Intent::Orientation => "an orientation: what Coderhelm already does for their team and what it can do for them",
-            Intent::Capability => "whether Chat or Coderhelm can do something",
+            Intent::Orientation => "an orientation: what CoderHelm already does for their team and what it can do for them",
+            Intent::Capability => "whether Chat or CoderHelm can do something",
             Intent::NeedsMe => "what is waiting on them",
             Intent::Status => "where a piece of work stands",
             Intent::HowTo => "how to do something",
@@ -85,7 +85,7 @@ impl Intent {
 
     /// A kind of question whose answer can be in the team's code or in how
     /// its product is built and behaves: a fact, a how-to or a verdict. The
-    /// other kinds are answered from somewhere else (Coderhelm's setup, the
+    /// other kinds are answered from somewhere else (CoderHelm's setup, the
     /// person's list, a piece of work, the thread, nothing at all).
     pub fn may_read_code(self) -> bool {
         matches!(self, Intent::Lookup | Intent::HowTo | Intent::Judgement)
@@ -94,8 +94,8 @@ impl Intent {
     /// How the answer is sized and laid out.
     pub fn shape(self) -> &'static str {
         match self {
-            Intent::Orientation => "Call coderhelm_setup first. Open with one or two sentences on what Coderhelm already does for this team, from what it found (cited). Then three to five things Coderhelm can do for someone in their role, each in a line with one example question they could ask. Don't list their to-do items or one ticket's details unless they asked; if things are waiting on them, say so in one line and that \"What needs my answer?\" lists them. Keep it under about 250 words.",
-            Intent::Capability => "Say yes or no first: whether Chat or Coderhelm can do it, from coderhelm_setup or the tools you have this turn, cited. Then, in a few lines, what you can do instead or how to get it done. If it's something you can do right now with your tools, do it.",
+            Intent::Orientation => "Call coderhelm_setup first. Open with one or two sentences on what CoderHelm already does for this team, from what it found (cited). Then three to five things CoderHelm can do for someone in their role, each in a line with one example question they could ask. Don't list their to-do items or one ticket's details unless they asked; if things are waiting on them, say so in one line and that \"What needs my answer?\" lists them. Keep it under about 250 words.",
+            Intent::Capability => "Say yes or no first: whether Chat or CoderHelm can do it, from coderhelm_setup or the tools you have this turn, cited. Then, in a few lines, what you can do instead or how to get it done. If it's something you can do right now with your tools, do it.",
             Intent::NeedsMe => "Answer in the shape work_needs_me's result gives.",
             Intent::Status => "Lead with where it stands and when that last changed, then only the detail that explains it.",
             Intent::HowTo => "Give the shortest way to do it first, as numbered steps, from the team's own docs or code (cited), then any exceptions.",
@@ -125,7 +125,7 @@ pub struct Reading {
     pub intent: Intent,
     /// The role the person says they hold ("cto", "product manager").
     pub role: Option<String>,
-    /// They say they are new to Coderhelm.
+    /// They say they are new to CoderHelm.
     pub newcomer: bool,
     /// The sentences of Chat's last answer the person questions.
     pub disputed: Vec<String>,
@@ -176,7 +176,7 @@ const NEWCOMER: &[&str] = &[
     "show me around",
 ];
 
-/// Asks what Coderhelm or Chat offers them, in general.
+/// Asks what CoderHelm or Chat offers them, in general.
 const OFFER: &[&str] = &[
     "what can you do",
     "what can coderhelm do",
@@ -561,7 +561,7 @@ impl Reading {
             ));
         }
         if self.newcomer {
-            out.push_str("- They are new to Coderhelm.\n");
+            out.push_str("- They are new to CoderHelm.\n");
         }
         if !self.disputed.is_empty() {
             out.push_str("- What they question in your last answer:\n");
@@ -666,16 +666,16 @@ mod tests {
 
     #[test]
     fn a_correction_names_what_it_questions_in_the_last_answer() {
-        let last = "Welcome. Three runs are waiting on you. Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list. Ask me for a DORA report.";
+        let last = "Welcome. Three runs are waiting on you. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list. Ask me for a DORA report.";
         let q = "what do you mean that jira isn't connected? i see atlassian in the integrations";
         let reading = read(q, Some(last), Signals::default());
         assert_eq!(reading.intent, Intent::Correction);
         assert_eq!(
             reading.disputed,
-            ["Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list"]
+            ["Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list"]
         );
         let note = reading.note();
-        assert!(note.contains("Jira isn't connected to Coderhelm"), "{note}");
+        assert!(note.contains("Jira isn't connected to CoderHelm"), "{note}");
         assert!(
             note.contains("Check the disputed point again now"),
             "{note}"

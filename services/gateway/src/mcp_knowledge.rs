@@ -48,7 +48,7 @@ pub fn listing() -> Vec<Value> {
         json!({
             "name": SEARCH,
             "title": "Search knowledge",
-            "description": "Searches the team's Coderhelm knowledge bases you can read (synced from Notion, Confluence, Google Drive, Sanity, GitHub, websites and uploaded files) and returns the best passages, each with its source's title, link, last updated time and score. Use it to ground answers in the team's own documents.",
+            "description": "Searches the team's CoderHelm knowledge bases you can read (synced from Notion, Confluence, Google Drive, Sanity, GitHub, websites and uploaded files) and returns the best passages, each with its source's title, link, last updated time and score. Use it to ground answers in the team's own documents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -64,7 +64,7 @@ pub fn listing() -> Vec<Value> {
         json!({
             "name": LIST,
             "title": "List knowledge bases",
-            "description": "Lists the Coderhelm knowledge bases you can read: id, name, description and whether it is a source of truth.",
+            "description": "Lists the CoderHelm knowledge bases you can read: id, name, description and whether it is a source of truth.",
             "inputSchema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
             "annotations": ann("List knowledge bases"),
         }),
@@ -96,7 +96,7 @@ impl Reader {
 /// read with each person's sign-in.
 pub fn readable(bases: Vec<Base>, r: &Reader) -> Result<Vec<Base>, String> {
     if !r.holder.holds("brain_ask") {
-        return Err("Your role in Coderhelm can't ask questions in Chat, so it can't search knowledge here either. Ask an admin.".into());
+        return Err("Your role in CoderHelm can't ask questions in Chat, so it can't search knowledge here either. Ask an admin.".into());
     }
     let mut out = crate::routes::knowledge::chat_readable(bases, &r.holder, &r.person);
     if let Some(only) = &r.key_bases {

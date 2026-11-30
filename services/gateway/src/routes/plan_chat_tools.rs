@@ -192,7 +192,7 @@ pub fn prompt(w: &WorkerTools) -> String {
         return String::new();
     }
     format!(
-        "\n\nWhen it helps the plan, use the team's own guidance and data the same way Coderhelm's \
+        "\n\nWhen it helps the plan, use the team's own guidance and data the same way CoderHelm's \
          planner does: read a fitting team skill with read_skill, ask a fitting team agent with \
          ask_team_agent, and look facts up in the team's connected data sources. Each is \
          read-only and logged; don't call them on greetings or questions that don't need them.{}",

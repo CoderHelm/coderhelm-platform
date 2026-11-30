@@ -1,11 +1,11 @@
-//! Quarantined tests don't fail Coderhelm's own CI decisions.
+//! Quarantined tests don't fail CoderHelm's own CI decisions.
 //!
 //! A quarantined test still runs in the team's CI, and unless their workflow
 //! skips it (the Tests page shows the step), its failure still turns GitHub's
-//! check red. Coderhelm reads every workflow run's test report (`e2e::ingest`)
+//! check red. CoderHelm reads every workflow run's test report (`e2e::ingest`)
 //! and keeps what it found with the run's claim. When every failing check on a
 //! commit belongs to a workflow run whose only failures were quarantined tests,
-//! the commit counts as passing for Coderhelm: the CI-fix loop doesn't start,
+//! the commit counts as passing for CoderHelm: the CI-fix loop doesn't start,
 //! the run goes on to review and ready-for-review, and armed auto-merge isn't
 //! held back.
 //!
@@ -25,14 +25,14 @@ use tracing::{info, warn};
 use crate::clients::github::GitHubClient;
 use crate::WorkerState;
 
-/// How long after a failing check completes Coderhelm waits for its test
+/// How long after a failing check completes CoderHelm waits for its test
 /// report to be read before it treats the failure as real. Reading starts 20s
 /// after the run ends and usually takes well under a minute.
 pub const RESULTS_WAIT_SECS: i64 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
-    /// Something failed for real, or Coderhelm can't tell: treat as failed.
+    /// Something failed for real, or CoderHelm can't tell: treat as failed.
     Real,
     /// Every failure so far may be quarantined, but a test report hasn't been
     /// read yet. Check again shortly.
@@ -194,7 +194,7 @@ pub fn decide(
 }
 
 /// Whether `git_ref` (a commit sha or branch) failed only on quarantined tests.
-/// Anything Coderhelm can't confirm is [`Gate::Real`], so this never turns a
+/// Anything CoderHelm can't confirm is [`Gate::Real`], so this never turns a
 /// real failure into a pass.
 pub async fn gate(
     state: &WorkerState,
@@ -257,7 +257,7 @@ pub async fn gate(
     g
 }
 
-/// The line Coderhelm records when it treats a commit as passing.
+/// The line CoderHelm records when it treats a commit as passing.
 pub fn passing_line(tests: &[String]) -> String {
     let shown: Vec<String> = tests.iter().take(10).map(|t| format!("`{t}`")).collect();
     let more = if tests.len() > shown.len() {
@@ -266,7 +266,7 @@ pub fn passing_line(tests: &[String]) -> String {
         String::new()
     };
     format!(
-        "Only quarantined tests failed: {}{more}. Coderhelm treats this as passing.",
+        "Only quarantined tests failed: {}{more}. CoderHelm treats this as passing.",
         shown.join(", ")
     )
 }
@@ -413,7 +413,7 @@ mod tests {
     fn the_passing_line_names_the_tests() {
         assert_eq!(
             passing_line(&["a".into(), "b".into()]),
-            "Only quarantined tests failed: `a`, `b`. Coderhelm treats this as passing."
+            "Only quarantined tests failed: `a`, `b`. CoderHelm treats this as passing."
         );
     }
 }

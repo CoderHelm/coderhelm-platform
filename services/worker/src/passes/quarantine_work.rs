@@ -16,7 +16,7 @@
 //! - **Removing a test** ([`start_removal`]): a pull request that deletes the
 //!   one test case and what only it used, with why removal is reasonable in
 //!   its description ([`removal_pr_seen`], written through `description`).
-//!   Coderhelm never merges it: the merge gate is told so for that pull
+//!   CoderHelm never merges it: the merge gate is told so for that pull
 //!   request, whatever the team's on-approve setting.
 //!
 //! Automatic work (a fix or a removal nobody asked for) is counted against
@@ -46,7 +46,7 @@ const MAX_LOOKED_AT: usize = 200;
 pub(crate) const NEVER_MERGE: &str =
     "A pull request that removes a test is the team's to approve and merge";
 /// Who an automatic action is recorded as.
-pub(crate) const AUTOMATIC: &str = "Coderhelm (automatic)";
+pub(crate) const AUTOMATIC: &str = "Coderhelm (automatic)"; // brand-spelling: allow: stored actor, matched in e2e.rs
 
 fn parse(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
@@ -502,7 +502,7 @@ fn peers_of(rows: &[Value], id: &str) -> Vec<Peer> {
 }
 
 /// Starts the run that opens a pull request removing the test. Asked for by
-/// a person it starts at once; asked for by Coderhelm it starts only when
+/// a person it starts at once; asked for by CoderHelm it starts only when
 /// the rule is met.
 pub(crate) async fn start_removal(
     state: &WorkerState,
@@ -611,7 +611,7 @@ async fn never_merge(state: &WorkerState, team: &str, owner: &str, name: &str, n
         .send()
         .await
     {
-        warn!(pr = number, error = %e, "Could not record that a removal is never merged by Coderhelm");
+        warn!(pr = number, error = %e, "Could not record that a removal is never merged by CoderHelm");
     }
 }
 
@@ -740,7 +740,7 @@ async fn refresh_removal(
                 .await
                 .unwrap_or_else(|| "someone".into());
             let why = format!(
-                "The removal pull request was closed without merging by {by} on {}. Coderhelm does not propose it again; it can still be asked for.",
+                "The removal pull request was closed without merging by {by} on {}. CoderHelm does not propose it again; it can still be asked for.",
                 day(pr["closed_at"].as_str().unwrap_or(&seen.seen_at))
             );
             if let Some(m) = r.care.removal.as_mut() {
@@ -751,7 +751,7 @@ async fn refresh_removal(
             r.events.push(event("quarantined", "quarantined", why));
         }
         _ => {
-            // Still open: linked, never merged by Coderhelm, and its
+            // Still open: linked, never merged by CoderHelm, and its
             // description keeps the evidence through any rewrite.
             if m.status == "running" || m.pr.is_none() {
                 removal_pr_seen(state, gh, team, owner, name, &r.id, &pr).await;

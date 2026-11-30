@@ -1,4 +1,4 @@
-//! Analytics: is Coderhelm worth it, and where does it struggle?
+//! Analytics: is CoderHelm worth it, and where does it struggle?
 //!
 //! Everything here is computed on request from the records the product already
 //! keeps (runs, review stats, data-source lookups, pass traces) for one period
@@ -115,7 +115,7 @@ pub struct RunRow {
     pub current_pass: String,
     /// The last pass in `pass_history`.
     pub last_pass: String,
-    /// Why Coderhelm left a red PR to a person (worker `GaveUp`).
+    /// Why CoderHelm left a red PR to a person (worker `GaveUp`).
     pub ci_end: String,
     /// Why the run guard ended this run (worker `run_guard::Trip`), empty
     /// when it never did.
@@ -561,17 +561,17 @@ pub fn run_failure_reason(r: &RunRow, trace_pass: Option<&str>) -> String {
 /// How a run whose CI went red ended up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CiEnd {
-    /// Green after a fix Coderhelm pushed.
+    /// Green after a fix CoderHelm pushed.
     GreenAfterFix,
     /// Green after a re-run of the failed jobs, with no code change.
     Flaky,
-    /// Green without a Coderhelm fix (a person's push, a later run).
+    /// Green without a CoderHelm fix (a person's push, a later run).
     GreenOtherwise,
     /// Red only on checks that also fail on the base branch.
     RedOnBase,
     /// The run is still working on it.
     Running,
-    /// Coderhelm left it red to a person, for this reason.
+    /// CoderHelm left it red to a person, for this reason.
     GaveUp(String),
 }
 
@@ -649,7 +649,7 @@ impl RunRow {
 
 /// CI self-fixes, told honestly: runs red only on checks that fail on the
 /// base branch too are counted apart, and every red run is placed in one
-/// outcome, with the reason when Coderhelm gave up.
+/// outcome, with the reason when CoderHelm gave up.
 pub fn ci_outcomes(runs: &[&RunRow]) -> Value {
     let red: Vec<&RunRow> = runs.iter().copied().filter(|r| r.ci_went_red()).collect();
     let own: Vec<&RunRow> = red
@@ -3665,13 +3665,13 @@ mod tests {
             ..run(id, 2, status)
         };
         let runs = [
-            // Fixed by a Coderhelm push.
+            // Fixed by a CoderHelm push.
             RunRow {
                 ci_fix_commits: 1,
                 ci_last: "passed".into(),
                 ..red("1", "completed")
             },
-            // Green after a person's push, no Coderhelm fix.
+            // Green after a person's push, no CoderHelm fix.
             RunRow {
                 ci_last: "passed".into(),
                 ..red("2", "completed")

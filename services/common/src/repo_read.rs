@@ -182,7 +182,7 @@ fn github_status(status: u16, what: &str) -> ReadError {
     match status {
         404 | 410 => ReadError::NotFound(format!("{what} wasn't found on GitHub.")),
         401 | 403 => ReadError::Unavailable(format!(
-            "GitHub didn't let Coderhelm read {what} (status {status})."
+            "GitHub didn't let CoderHelm read {what} (status {status})."
         )),
         _ => ReadError::Unavailable(format!("GitHub answered {status} for {what}.")),
     }

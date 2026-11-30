@@ -144,7 +144,7 @@ async fn read_repo(
     let branch = gh
         .get_default_branch(owner, name)
         .await
-        .map_err(|_| "Coderhelm's GitHub App can't read this repository. Install the app on it, then sync again.".to_string())?;
+        .map_err(|_| "CoderHelm's GitHub App can't read this repository. Install the app on it, then sync again.".to_string())?;
     let sha = gh
         .get_ref(owner, name, &branch)
         .await
@@ -282,7 +282,7 @@ pub struct TeamSkills {
     asks: std::sync::atomic::AtomicUsize,
     /// Tokens spent asking team agents, added to the run's own count.
     usage: std::sync::Mutex<crate::models::TokenUsage>,
-    /// The asks made here, for the "Consulted" line on what Coderhelm writes.
+    /// The asks made here, for the "Consulted" line on what CoderHelm writes.
     asked: std::sync::Mutex<Vec<AgentAsk>>,
     /// The asking agent's tools, from which a team agent is lent the
     /// read-only ones its own file lists.
@@ -1185,7 +1185,7 @@ impl TeamSkills {
             "Agent read a team skill"
         );
         let version = if translated {
-            ", in the version the team had translated for Coderhelm's tools; any GAP line marks \
+            ", in the version the team had translated for CoderHelm's tools; any GAP line marks \
              something not connected, so report it rather than work around it"
         } else {
             ""
@@ -1743,7 +1743,7 @@ pub fn consulted(
     out
 }
 
-/// The line Coderhelm adds to a PR body, review or reply when it asked team
+/// The line CoderHelm adds to a PR body, review or reply when it asked team
 /// agents, each linked to its page. Empty when it asked none.
 pub fn consulted_markdown(list: &[Consulted], base: &str) -> String {
     if list.is_empty() {

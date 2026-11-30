@@ -72,7 +72,7 @@ fn classify_data_api_error(code: &str, msg: &str, transport: Option<&str>) -> St
         ),
         "BadRequestException" | "DatabaseErrorException" if msg.contains("password authentication") || msg.contains("secret") => StepError::new(
             "sign_in",
-            format!("The database didn't accept Coderhelm's read-only user ({why})."),
+            format!("The database didn't accept CoderHelm's read-only user ({why})."),
             "Run the setup script again and choose this database; it resets that user's password.",
         ),
         "BadRequestException" | "DatabaseErrorException" if msg.contains("Communications link failure") || msg.contains("is not currently available") => StepError::new(
@@ -467,7 +467,7 @@ fn access_problem(access: &Row) -> Option<StepError> {
     None
 }
 
-/// Checks again that the user Coderhelm signs in as can't change any table.
+/// Checks again that the user CoderHelm signs in as can't change any table.
 /// The agents run this before their first lookup in a database, so a user
 /// given more rights after connecting is refused, not used.
 pub async fn verify_read_only_user(session: &Session, t: &AwsTarget) -> Result<(), StepError> {
@@ -477,7 +477,7 @@ pub async fn verify_read_only_user(session: &Session, t: &AwsTarget) -> Result<(
     match access_problem(&access) {
         Some(mut e) => {
             e.message = format!(
-                "{} Coderhelm won't use this database until that's fixed.",
+                "{} CoderHelm won't use this database until that's fixed.",
                 e.message
             );
             Err(e)
@@ -538,7 +538,7 @@ pub async fn connect_checks(session: Result<Session, StepError>, t: &AwsTarget) 
             checks.push(pass(
                 "role",
                 L_ROLE,
-                "Coderhelm can use the role, and only with your private ID.",
+                "CoderHelm can use the role, and only with your private ID.",
             ));
             s
         }
@@ -553,7 +553,7 @@ pub async fn connect_checks(session: Result<Session, StepError>, t: &AwsTarget) 
         Ok(_) => {
             let e = StepError::new(
                 "sign_in",
-                "The database didn't say who Coderhelm is signed in as.",
+                "The database didn't say who CoderHelm is signed in as.",
                 "Run the setup script again.",
             );
             checks.push(fail("sign_in", L_SIGN_IN, &e));

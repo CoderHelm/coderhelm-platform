@@ -794,12 +794,16 @@ pub struct Suite {
 pub fn e2e_suite(tree: &[String]) -> Option<Suite> {
     let mut found: Vec<Suite> = tree
         .iter()
-        .filter(|p| !p.contains("node_modules/"))
+        .filter(|p| !p.contains("node_modules/") && !is_test_data(p))
         .filter_map(|p| {
             let name = p.rsplit('/').next().unwrap_or(p);
-            let runner = if name.starts_with("playwright.config.") {
+            // A runner reads its config only as code: a copy kept as text
+            // (`playwright.config.ts.txt`) is a test's input, not a suite.
+            let ext = name.rsplit('.').next().unwrap_or("");
+            let code = ["ts", "js", "mjs", "cjs", "mts", "cts"].contains(&ext);
+            let runner = if name.starts_with("playwright.config.") && code {
                 "playwright"
-            } else if name.starts_with("cypress.config.") || name == "cypress.json" {
+            } else if (name.starts_with("cypress.config.") && code) || name == "cypress.json" {
                 "cypress"
             } else {
                 return None;
@@ -816,9 +820,40 @@ pub fn e2e_suite(tree: &[String]) -> Option<Suite> {
     found.into_iter().next()
 }
 
+/// A file a test reads or compares against rather than code that runs: a
+/// golden of expected output, a fixture, a snapshot, test data or a mock.
+/// Its change is what a test expects, never a change a person sees, and a
+/// config inside it is a test's input, never the repository's suite.
+pub fn is_test_data(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let segs: Vec<&str> = p.split('/').collect();
+    let name = segs.last().copied().unwrap_or("");
+    segs[..segs.len().saturating_sub(1)].iter().any(|d| {
+        [
+            "golden",
+            "goldens",
+            "__golden__",
+            "fixture",
+            "fixtures",
+            "__fixtures__",
+            "testdata",
+            "test-data",
+            "test_data",
+            "snapshots",
+            "__snapshots__",
+            "__mocks__",
+            "mocks",
+        ]
+        .contains(d)
+    }) || name.contains(".golden.")
+        || name.ends_with(".snap")
+        || name.ends_with(".snapshot")
+}
+
 fn is_test_file(p: &str) -> bool {
     let p = p.to_ascii_lowercase();
-    p.contains("/test/")
+    is_test_data(&p)
+        || p.contains("/test/")
         || p.contains("/tests/")
         || p.contains("__tests__")
         || p.contains(".test.")
@@ -859,6 +894,17 @@ pub fn is_user_visible(path: &str) -> bool {
     }
     let name = p.rsplit('/').next().unwrap_or(&p);
     if name.contains(".config.") || name.starts_with('.') || name.ends_with(".d.ts") {
+        return false;
+    }
+    // An email template shows in a mail client, never in a browser the
+    // suite drives.
+    let ext = name.rsplit('.').next().unwrap_or("");
+    let mail_dir = p
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|d| ["mail", "mails", "email", "emails", "mailer", "mailers"].contains(&d));
+    if mail_dir && ["html", "hbs", "mjml", "liquid", "erb", "njk", "txt"].contains(&ext) {
         return false;
     }
     if crate::pr_facts::is_ui(&p) {
@@ -1071,7 +1117,11 @@ pub fn e2e_reach(visible: &[String], suite: &Suite, tree: &[String]) -> Reach {
         } else {
             format!("`{pkg}`")
         };
-        if pkg == suite_pkg {
+        // A suite inside an app's package drives that app. A suite of its
+        // own drives what serves pages, the root package included: a file
+        // with no package above it is reached only when the root serves a
+        // page, never because both sit outside any package.
+        if pkg == suite_pkg && !own_suite {
             out.reached.push((
                 file.clone(),
                 format!("the suite in {at} belongs to {named}, the package `{file}` is in"),
@@ -1956,10 +2006,50 @@ jobs:
         assert_eq!(r.reached.len(), 1);
         assert_eq!(r.unreached[0].0, "apps/admin/src/app/page.tsx");
         // One package: the suite reaches everything in it.
-        let single = s(&["e2e/playwright.config.ts", "src/components/Total.tsx"]);
+        let single = s(&[
+            "e2e/playwright.config.ts",
+            "src/app/page.tsx",
+            "src/components/Total.tsx",
+        ]);
         let suite = e2e_suite(&single).unwrap();
         let (need, _) = e2e_need_reached(&s(&["src/components/Total.tsx"]), Some(&suite), &single);
         assert!(need.missing());
+    }
+
+    /// Goldens, fixtures and snapshots are what tests expect, and a text
+    /// copy of a runner's config is a test's input: neither is a page or a
+    /// suite. A file outside any package isn't reached unless the root
+    /// serves a page.
+    #[test]
+    fn test_data_is_never_seen_and_never_a_suite() {
+        assert!(is_test_data("services/shelf/src/mail/golden/receipt.html"));
+        assert!(is_test_data("web/src/__snapshots__/Cart.tsx.snap"));
+        assert!(!is_user_visible(
+            "services/shelf/src/mail/golden/receipt.html"
+        ));
+        assert!(!is_user_visible("web/tests/fixtures/shelf/index.html"));
+        assert!(!is_user_visible(
+            "services/shelf/src/mail/templates/receipt.hbs"
+        ));
+        assert!(is_user_visible("web/src/components/Cart.tsx"));
+        let tree = s(&[
+            "package.json",
+            "services/shelf/src/runner/testdata/playwright.config.ts.txt",
+            "web/fixtures/app/playwright.config.ts",
+        ]);
+        assert_eq!(e2e_suite(&tree), None);
+        let tree = s(&[
+            "package.json",
+            "e2e/playwright.config.ts",
+            "services/shelf/src/report/summary.html",
+        ]);
+        let suite = e2e_suite(&tree).unwrap();
+        let r = e2e_reach(
+            &s(&["services/shelf/src/report/summary.html"]),
+            &suite,
+            &tree,
+        );
+        assert!(r.reached.is_empty(), "{r:?}");
     }
 
     #[test]

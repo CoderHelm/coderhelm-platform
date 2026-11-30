@@ -335,8 +335,8 @@ pub(crate) async fn generate_agents_md(
          Given a repo's file tree and key config files, generate a concise AGENTS.md file that describes:\n\
          1. Project overview (1-2 sentences). CRITICAL: Describe what THIS SPECIFIC REPO does — its unique role, what it deploys, what it serves. \
             Do NOT describe the overall product/organization. \
-            BAD: 'Coderhelm is an AI coding platform...' \
-            GOOD: 'Next.js dashboard that provides repo management and infrastructure visualization for the Coderhelm platform.' \
+            BAD: 'CoderHelm is an AI coding platform...' \
+            GOOD: 'Next.js dashboard that provides repo management and infrastructure visualization for the CoderHelm platform.' \
             GOOD: 'Rust Lambda backend (gateway + worker) that processes GitHub webhooks and runs AI agents.'\n\
          2. Tech stack and key dependencies\n\
          3. Directory structure with brief descriptions\n\
@@ -538,7 +538,7 @@ fn fallback_global_context(repo_names: &[String]) -> String {
         .collect();
     format!(
         "# Organization Agent Context\n\n\
-         This organization has {} repositories configured with Coderhelm:\n\n\
+         This organization has {} repositories configured with CoderHelm:\n\n\
          {}\n",
         repo_names.len(),
         entries.join("\n")

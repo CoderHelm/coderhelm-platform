@@ -62,6 +62,13 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts -p test_domain_examples.py
           python3 .github/scripts/domain_examples.py
+      # The product is written CoderHelm in every string, comment and page
+      # people or a model read; identifiers, stored values and names other
+      # systems match keep theirs (.github/scripts/brand_spelling.py).
+      - name: Brand spelling
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_brand_spelling.py
+          python3 .github/scripts/brand_spelling.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"

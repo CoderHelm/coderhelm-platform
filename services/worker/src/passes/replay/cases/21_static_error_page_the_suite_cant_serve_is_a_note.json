@@ -1,0 +1,31 @@
+{
+  "name": "a spelling fix on a static error page the suite can't serve is a note, not a block",
+  "about": "A one-word spelling fix on a static error page of an infrastructure package was held for an end-to-end spec. The package serves no page route the suite loads, so a spec proves nothing about the change: the finding is advice that says why.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/storefront/package.json",
+      "apps/storefront/src/app/cart/page.tsx",
+      "infra/package.json",
+      "infra/error-pages/404.html",
+      "infra/lib/cdn-stack.ts"
+    ],
+    "ticket": "Fix the spelling on the not found page.",
+    "files": [
+      {
+        "path": "infra/error-pages/404.html",
+        "status": "modified",
+        "patch": "@@ -6,7 +6,7 @@\n   <main>\n-    <p>We could not find that pgae.</p>\n+    <p>We could not find that page.</p>\n   </main>\n"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

@@ -3,7 +3,7 @@
 //! in without a person.
 //!
 //! An admin who manages knowledge bases makes a key in Settings and picks the
-//! bases it reads. The secret is shown once; Coderhelm keeps only its SHA-256
+//! bases it reads. The secret is shown once; CoderHelm keeps only its SHA-256
 //! hash. A key holds one scope, `knowledge:read`, and reaches only the
 //! knowledge tools. It is used either way AgentCore Gateway's outbound
 //! authorization supports for an MCP server target:
@@ -162,7 +162,7 @@ impl Refusal {
         match self {
             Refusal::Invalid => "The key isn't valid.",
             Refusal::Expired => "The key or its access token has expired.",
-            Refusal::Revoked => "This key was revoked in Coderhelm.",
+            Refusal::Revoked => "This key was revoked in CoderHelm.",
         }
     }
 }

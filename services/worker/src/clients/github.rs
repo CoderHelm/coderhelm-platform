@@ -5174,7 +5174,7 @@ impl GitHubClient {
         self.get(&url).await.ok()
     }
 
-    /// Create a GitHub Release for an existing tag.
+    /// Create a GitHub Release for an existing tag, as a draft when `draft`.
     pub async fn create_release(
         &self,
         owner: &str,
@@ -5182,6 +5182,7 @@ impl GitHubClient {
         tag: &str,
         name: &str,
         body: &str,
+        draft: bool,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/releases");
         self.post(
@@ -5190,11 +5191,94 @@ impl GitHubClient {
                 "tag_name": tag,
                 "name": name,
                 "body": body,
-                "draft": false,
+                "draft": draft,
                 "prerelease": false,
             }),
         )
         .await
+    }
+
+    /// One release by id (drafts included, which the by-tag read never
+    /// returns). `Ok(None)` when it no longer exists.
+    pub async fn get_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: u64,
+    ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        match self
+            .get(&format!("{API_BASE}/repos/{owner}/{repo}/releases/{id}"))
+            .await
+        {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if is_not_found(&*e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Change a release's fields (`body`, `draft`, ...).
+    pub async fn update_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: u64,
+        fields: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.patch(
+            &format!("{API_BASE}/repos/{owner}/{repo}/releases/{id}"),
+            fields,
+        )
+        .await
+    }
+
+    /// Whether the repository has immutable releases turned on. `None` when
+    /// GitHub doesn't say (no permission, an error): the caller then goes
+    /// by each release's own `immutable` field.
+    pub async fn immutable_releases(&self, owner: &str, repo: &str) -> Option<bool> {
+        match self
+            .get_status(&format!("/repos/{owner}/{repo}/immutable-releases"))
+            .await
+        {
+            Ok((200, v)) => v["enabled"].as_bool(),
+            // GitHub answers 404 for a repository with them off.
+            Ok((404, _)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Workflow runs on a ref (a tag's runs carry the tag as `head_branch`,
+    /// whatever started them), newest first.
+    pub async fn list_runs_for_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/actions/runs?branch={}&per_page=50",
+            urlencoding::encode(git_ref)
+        );
+        Ok(self.get(&url).await?["workflow_runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// The latest finished runs of one workflow (by file name), any ref.
+    pub async fn finished_workflow_runs(
+        &self,
+        owner: &str,
+        repo: &str,
+        workflow_file: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/actions/workflows/{}/runs?status=completed&per_page=10",
+            urlencoding::encode(workflow_file)
+        );
+        Ok(self.get(&url).await?["workflow_runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// Create an ANNOTATED tag pointing at `sha` (a release tag after an
@@ -6069,7 +6153,7 @@ impl GitHubClient {
         self.post_empty(&url, &serde_json::json!({})).await
     }
 
-    /// Deletes a branch. Used only for the short-lived branches Coderhelm
+    /// Deletes a branch. Used only for the short-lived branches CoderHelm
     /// makes itself to check a generated test against older code.
     pub async fn delete_branch(
         &self,
@@ -6192,7 +6276,7 @@ impl GitHubClient {
         }
         // Label doesn't exist — create it
         let create_url = format!("{API_BASE}/repos/{owner}/{repo}/labels");
-        let payload = serde_json::json!({ "name": label, "color": "7B61FF", "description": "Managed by Coderhelm" });
+        let payload = serde_json::json!({ "name": label, "color": "7B61FF", "description": "Managed by CoderHelm" });
         self.post(&create_url, &payload).await?;
         Ok(())
     }

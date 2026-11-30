@@ -255,7 +255,7 @@ test("KMS.2: the install helper decrypts with the table key by its ARN, never wi
   assert.equal(out[1], "Arn");
   const key = rel.children.Database.Resources[out[0]];
   assert.equal(key.Type, "AWS::KMS::Key");
-  assert.equal(key.Properties.Description, "Coderhelm DynamoDB encryption key");
+  assert.equal(key.Properties.Description, "CoderHelm DynamoDB encryption key");
   assert.deepEqual(R.Allowlist.DependsOn, ["HelperTableKey"]);
   // No role the release makes (its parts included) decrypts with every key; the
   // pinned deploy role, which creates the keys, is the one exception (security.md).

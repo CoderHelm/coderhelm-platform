@@ -340,7 +340,7 @@ pub const CATALOG: &[McpServerDef] = &[
         npx_package: "",
         remote_url: "",
         remote_key: false,
-        key_unavailable: "Snyk's MCP server runs through the Snyk command line, which Coderhelm can't run yet.",
+        key_unavailable: "Snyk's MCP server runs through the Snyk command line, which CoderHelm can't run yet.",
         env_mapping: &[],
     },
     McpServerDef {
@@ -363,7 +363,7 @@ pub const CATALOG: &[McpServerDef] = &[
         npx_package: "",
         remote_url: "https://mcp.launchdarkly.com/mcp/launchdarkly",
         remote_key: false,
-        key_unavailable: "LaunchDarkly's MCP server needs start options Coderhelm can't pass yet: use Sign in with LaunchDarkly.",
+        key_unavailable: "LaunchDarkly's MCP server needs start options CoderHelm can't pass yet: use Sign in with LaunchDarkly.",
         env_mapping: &[],
     },
     McpServerDef {
@@ -425,7 +425,7 @@ pub const CATALOG: &[McpServerDef] = &[
         npx_package: "",
         remote_url: "https://mcp.grafana.com/mcp",
         remote_key: false,
-        key_unavailable: "Grafana's MCP server runs as its own program, which Coderhelm can't run yet. Use Sign in with Grafana.",
+        key_unavailable: "Grafana's MCP server runs as its own program, which CoderHelm can't run yet. Use Sign in with Grafana.",
         env_mapping: &[],
     },
     McpServerDef {
@@ -448,7 +448,7 @@ pub const CATALOG: &[McpServerDef] = &[
         npx_package: "",
         remote_url: "",
         remote_key: false,
-        key_unavailable: "Redis's MCP server runs with Python, which Coderhelm can't run yet.",
+        key_unavailable: "Redis's MCP server runs with Python, which CoderHelm can't run yet.",
         env_mapping: &[],
     },
     McpServerDef {
@@ -595,7 +595,7 @@ pub struct OwnApp {
     pub refresh: &'static str,
     /// Exactly what the package (and the connection check) calls.
     pub scopes: &'static [&'static str],
-    /// What those scopes let Coderhelm do, in plain words, for the card
+    /// What those scopes let CoderHelm do, in plain words, for the card
     /// (the scope names themselves go behind its "Details").
     pub reads: &'static str,
     /// The environment variable the package reads the token from.
@@ -634,7 +634,7 @@ pub fn own_app(id: &str) -> Option<OwnApp> {
             token: "https://api.figma.com/v1/oauth/token",
             refresh: "https://api.figma.com/v1/oauth/refresh",
             scopes: &["current_user:read", "file_content:read"],
-            reads: "Coderhelm reads your Figma files and the name of the account that signs in. It can't change anything in Figma.",
+            reads: "CoderHelm reads your Figma files and the name of the account that signs in. It can't change anything in Figma.",
             env_var: "FIGMA_OAUTH_TOKEN",
             check: "https://api.figma.com/v1/me",
             console: "https://www.figma.com/developers/apps",

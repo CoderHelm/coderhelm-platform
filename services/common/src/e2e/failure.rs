@@ -279,7 +279,7 @@ pub fn parsed_failures(tests: &[ParsedTest]) -> Vec<FailureExtract> {
     out
 }
 
-/// The failures in any report Coderhelm reads, by its file name.
+/// The failures in any report CoderHelm reads, by its file name.
 pub fn failures_in(name: &str, bytes: &[u8]) -> Option<Vec<FailureExtract>> {
     let lower = name.to_lowercase();
     if lower.ends_with(".html") {

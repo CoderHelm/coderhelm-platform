@@ -1228,7 +1228,7 @@ mod tests {
         ));
         // CoderHelm's own comments, by name, by account type and by text.
         assert!(!is_person(Source::Jira, "CoderHelm", "app", "Questions"));
-        assert!(!is_person(Source::Jira, "Coderhelm for Jira", "", "x"));
+        assert!(!is_person(Source::Jira, "Coderhelm for Jira", "", "x")); // brand-spelling: allow: Jira's name for the app
         assert!(!is_person(Source::Jira, "Automation", "app", "x"));
         assert!(!is_person(Source::Jira, "Renamed App", "", &ack_reply()));
         assert!(!is_person(Source::Github, "coderhelm[bot]", "Bot", "x"));

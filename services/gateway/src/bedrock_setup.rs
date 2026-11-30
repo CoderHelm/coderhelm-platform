@@ -143,14 +143,14 @@ pub enum Refused {
 impl Refused {
     pub fn message(&self) -> String {
         match self {
-            Refused::Unknown => "This setup link isn't one Coderhelm made. Start again from Knowledge, Use in Bedrock.".into(),
+            Refused::Unknown => "This setup link isn't one CoderHelm made. Start again from Knowledge, Use in Bedrock.".into(),
             Refused::Expired => "This setup link has expired (they work for two hours). Start again from Knowledge, Use in Bedrock.".into(),
             Refused::Spent => "This setup link was already used. Start again from Knowledge, Use in Bedrock.".into(),
             Refused::Replaced => "A newer setup replaced this one. Use the newest link from Knowledge, Use in Bedrock.".into(),
             Refused::OtherStack => "Another stack already reported with this setup link. Start again from Knowledge, Use in Bedrock.".into(),
             Refused::WrongAccount(a) => format!("Create this stack in AWS account {a}, the install's own."),
             Refused::OutOfOrder => "The stack reported a step out of order. Start again from Knowledge, Use in Bedrock.".into(),
-            Refused::BadOutputs(m) => format!("Coderhelm can't use what the stack made: {m}"),
+            Refused::BadOutputs(m) => format!("CoderHelm can't use what the stack made: {m}"),
         }
     }
 }

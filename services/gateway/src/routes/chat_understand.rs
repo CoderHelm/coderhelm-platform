@@ -40,13 +40,13 @@ pub struct Understood {
 
 /// The note for a question that may be about the code when the team's map
 /// is built.
-pub const MAP_FIRST: &str = "when the answer is in the team's code or in how its product is built or behaves (what a repository is or how it is put together, how something works, where something lives, what a change would touch), start from the app map (map_find or map_overview, then map_part, map_screen or map_file) and answer from it in plain words, as numbered steps in the order things happen when it asks how something happens, citing the map. When it asks what a change would reach or break (shared code, an endpoint), call map_impact on the file, the endpoint (METHOD /path) or the part. Then read the code with your code tools only for the exact lines a step needs. When the answer lives somewhere else (the knowledge bases, the logs, Coderhelm's setup), look there.";
+pub const MAP_FIRST: &str = "when the answer is in the team's code or in how its product is built or behaves (what a repository is or how it is put together, how something works, where something lives, what a change would touch), start from the app map (map_find or map_overview, then map_part, map_screen or map_file) and answer from it in plain words, as numbered steps in the order things happen when it asks how something happens, citing the map. When it asks what a change would reach or break (shared code, an endpoint), call map_impact on the file, the endpoint (METHOD /path) or the part. Then read the code with your code tools only for the exact lines a step needs. When the answer lives somewhere else (the knowledge bases, the logs, CoderHelm's setup), look there.";
 
 /// The note for a question that may be about the code when the team has
 /// no map yet.
 pub const NO_MAP: &str = "the team has no app map yet. When the answer is in the code, say so in one line first (it can be built on the App map page, /app-map), then answer from the code with your code tools.";
 
-/// Words that put a disputed point on Coderhelm's own setup.
+/// Words that put a disputed point on CoderHelm's own setup.
 const SETUP_WORDS: &[&str] = &[
     "connect",
     "integration",
@@ -108,7 +108,7 @@ impl Understood {
         self.intent().uncited_ok()
     }
 
-    /// The disputed point is about Coderhelm's own setup (a connection,
+    /// The disputed point is about CoderHelm's own setup (a connection,
     /// an integration, access).
     fn disputes_setup(&self, question: &str) -> bool {
         let text = format!("{question} {}", self.reading.disputed.join(" ")).to_lowercase();
@@ -166,7 +166,7 @@ impl Understood {
         match self.intent() {
             Intent::Orientation if has(SETUP) => Some(MustLook {
                 tools: vec![SETUP.to_string()],
-                what: "what Coderhelm is set up to do for this team, checked now".into(),
+                what: "what CoderHelm is set up to do for this team, checked now".into(),
                 always: true,
                 if_called: Vec::new(),
             }),
@@ -253,7 +253,7 @@ mod tests {
     fn a_correction_about_a_connection_must_check_the_setup_again() {
         let history = vec![
             msg("user", "first time here, what can you do for me?"),
-            msg("assistant", "Welcome. 24 items need you. Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list."),
+            msg("assistant", "Welcome. 24 items need you. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list."),
         ];
         let q = "what do you mean that jira isn't connected? i see atlassian in the integrations";
         let u = read(q, &history);

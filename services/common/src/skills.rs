@@ -75,7 +75,7 @@ pub const STAT_DAYS: i64 = 30;
 pub const STAT_KEEP_DAYS: i64 = 35;
 /// The agents whose reads are counted.
 pub const READERS: [&str; 3] = ["planner", "coder", "reviewer"];
-/// Every Coderhelm agent that reads items: the [`READERS`] and the
+/// Every CoderHelm agent that reads items: the [`READERS`] and the
 /// "writer" (PR descriptions and release notes, given always-applied items
 /// only). Anyone else on the access log is a person.
 pub const AGENTS: [&str; 4] = ["planner", "coder", "reviewer", "writer"];
@@ -91,7 +91,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
 /// even when the commit is the one already read.
 ///
 /// With `recheck`, the repository isn't read: its items are checked again
-/// against what the team has in Coderhelm (one item when `path` is set).
+/// against what the team has in CoderHelm (one item when `path` is set).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct SkillSyncMessage {
     pub team_id: String,
@@ -363,10 +363,10 @@ fn tool_base_name(t: &str) -> Option<String> {
     (!base.is_empty() && base != "*").then(|| base.to_string())
 }
 
-/// Claude Code's tool names, and the Coderhelm tools that do the same job.
-/// Only real equivalents are listed: Coderhelm's agents read, search, edit
+/// Claude Code's tool names, and the CoderHelm tools that do the same job.
+/// Only real equivalents are listed: CoderHelm's agents read, search, edit
 /// and write a repository's files. A test in the worker checks that every
-/// Coderhelm name here is a tool its coding agent is given.
+/// CoderHelm name here is a tool its coding agent is given.
 pub const TOOL_EQUIVALENTS: &[(&str, &[&str])] = &[
     ("Read", &["read_file", "read_file_lines"]),
     ("Edit", &["edit_file"]),
@@ -377,10 +377,10 @@ pub const TOOL_EQUIVALENTS: &[(&str, &[&str])] = &[
     ("LS", &["list_directory"]),
 ];
 
-/// The tools an item asks for that Coderhelm's agents don't have. A Claude
+/// The tools an item asks for that CoderHelm's agents don't have. A Claude
 /// Code name counts as had when [`TOOL_EQUIVALENTS`] lists an equivalent, and
-/// Coderhelm's own tool names count as they are. Everything else (a shell,
-/// the web, sub agents, notebooks, MCP tools) is missing: Coderhelm runs the
+/// CoderHelm's own tool names count as they are. Everything else (a shell,
+/// the web, sub agents, notebooks, MCP tools) is missing: CoderHelm runs the
 /// item without it.
 pub fn missing_tools(asked: &[String]) -> Vec<String> {
     asked
@@ -396,7 +396,7 @@ pub fn missing_tools(asked: &[String]) -> Vec<String> {
 
 // ─── What a team agent may use ──────────────────────────────
 
-/// Coderhelm tools a team agent may be given: each only reads (the
+/// CoderHelm tools a team agent may be given: each only reads (the
 /// repository, its history, a registry, a connected data source or
 /// connection). An agent gets one only when its own file asks for it, by
 /// this name or through [`AGENT_TOOL_MAP`].
@@ -454,7 +454,7 @@ pub const AGENT_WRITE_TOOLS: &[&str] = &[
     "confluence_append",
 ];
 
-/// Claude Code's tools an agent file may list, and the read-only Coderhelm
+/// Claude Code's tools an agent file may list, and the read-only CoderHelm
 /// tools that do the same for a team agent. Fixed: an agent never gets a
 /// tool by any other route.
 pub const AGENT_TOOL_MAP: &[(&str, &[&str])] = &[
@@ -485,7 +485,7 @@ const AGENT_GIT_READS: &[&str] = &[
 const AGENT_COUNT_READS: &[&str] = &["cloc", "tokei", "scc"];
 
 /// MCP servers an agent file may list (`mcp__<server>__...`) whose reads a
-/// Coderhelm connection does, by a word in the server's name.
+/// CoderHelm connection does, by a word in the server's name.
 const AGENT_MCP_MAP: &[(&str, &[&str])] = &[
     (
         "newrelic",
@@ -545,9 +545,9 @@ const AGENT_MCP_MAP: &[(&str, &[&str])] = &[
 pub struct AgentToolset {
     /// What its file lists, as written.
     pub declared: Vec<String>,
-    /// The Coderhelm tools it gets: read-only, each from something it lists.
+    /// The CoderHelm tools it gets: read-only, each from something it lists.
     pub granted: Vec<String>,
-    /// What it lists that Coderhelm has no read-only equivalent for.
+    /// What it lists that CoderHelm has no read-only equivalent for.
     pub missing: Vec<String>,
     /// What it lists that writes: never given to an agent.
     pub blocked: Vec<String>,
@@ -752,14 +752,14 @@ pub struct Parsed {
     pub hash: String,
     /// Files kept next to a skill (paths in the repository).
     pub files: Vec<String>,
-    /// Tools its front matter asks for that Coderhelm's agents don't have.
+    /// Tools its front matter asks for that CoderHelm's agents don't have.
     pub missing_tools: Vec<String>,
 }
 
 /// The tools an item asks for that it won't get. A team agent gets only
 /// read-only equivalents of what its file lists ([`agent_toolset`]): what has
 /// none, and every write, is missing. A skill or command is read by
-/// Coderhelm's agents, who have the tools [`missing_tools`] knows.
+/// CoderHelm's agents, who have the tools [`missing_tools`] knows.
 pub fn item_missing_tools(kind: Kind, text: &str) -> Vec<String> {
     match kind {
         Kind::Agent => {
@@ -951,19 +951,19 @@ pub struct SkillMeta {
     pub hash: String,
     pub enabled: bool,
     pub files: Vec<String>,
-    /// Tools its front matter asks for that Coderhelm's agents don't have.
+    /// Tools its front matter asks for that CoderHelm's agents don't have.
     pub missing_tools: Vec<String>,
     pub uses: i64,
     pub last_used_at: String,
     pub last_used_by: String,
     pub updated_at: String,
-    /// Questions Coderhelm's agents put to it (an admin's tries not counted).
+    /// Questions CoderHelm's agents put to it (an admin's tries not counted).
     pub asks: i64,
     pub last_asked_at: String,
     /// Who last flipped its switch, and when. Empty if never.
     pub switched_by: String,
     pub switched_at: String,
-    /// How Coderhelm runs it, from its last check (see `skill_compat`).
+    /// How CoderHelm runs it, from its last check (see `skill_compat`).
     pub compat: CompatMeta,
     /// Whether it's given in full to matching work (see `skill_apply`).
     pub always: AlwaysApply,
@@ -1008,7 +1008,7 @@ pub struct CompatMeta {
 /// One thing an item needs, in the short form kept for lists: its name and
 /// what to do about it (`skill_compat::Requirement::action`: "connect",
 /// "credentials" or "none"). `local` marks one that assumes a person's own
-/// machine, with what Coderhelm does `instead`.
+/// machine, with what CoderHelm does `instead`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NeedRef {
     pub name: String,
@@ -1507,7 +1507,7 @@ pub fn agent_system_prompt(brief: &str, asker: &str, tools: &[String]) -> (Optio
         )
     };
     let system = format!(
-        "You are one of this team's own agents, asked a question by Coderhelm's {asker}. Answer \
+        "You are one of this team's own agents, asked a question by CoderHelm's {asker}. Answer \
          from your brief below and the question and context you're given. {has} Keep the answer \
          focused, under about 600 words.{}\n\n## Your brief\n{}",
         crate::host_steps::section(
@@ -2039,7 +2039,7 @@ impl SkillStore<'_> {
         }
     }
 
-    /// Counts one question Coderhelm's agents put to an agent.
+    /// Counts one question CoderHelm's agents put to an agent.
     pub async fn count_ask(&self, repo: &str, path: &str) -> Result<(), String> {
         self.dynamo
             .update_item()
@@ -2499,7 +2499,7 @@ impl SkillStore<'_> {
                 if *same == format!("{}|{sha}", it.hash) {
                     if missing.as_ref() != Some(&it.missing_tools) {
                         // Same text, but its missing tools were never kept or
-                        // Coderhelm's tools changed: only those are written.
+                        // CoderHelm's tools changed: only those are written.
                         self.dynamo
                             .update_item()
                             .table_name(self.table)
@@ -2684,7 +2684,7 @@ impl ReadDay {
 /// How a team's skills and agents were used over the last [`STAT_DAYS`] days
 /// up to `today`: per day, per agent reading, and per item. Only items still
 /// kept count, so a removed item's leftover rows drop out. An admin's tries
-/// are counted apart from the asks Coderhelm's agents made.
+/// are counted apart from the asks CoderHelm's agents made.
 pub fn usage_stats(
     items: &[SkillMeta],
     reads: &[ReadDay],
@@ -3489,7 +3489,7 @@ mod tests {
         let c = agent_toolset("---\ntools: Read, Bash(cloc:*), Bash(tokei src)\n---\nx");
         assert_eq!(c.granted, ["read_file", "read_file_lines", "count_lines"]);
         assert!(c.missing.is_empty());
-        // An MCP server Coderhelm has a connection for maps to its reads.
+        // An MCP server CoderHelm has a connection for maps to its reads.
         let m = agent_toolset("---\ntools: mcp__newrelic__run_nrql, mcp__slack__post\n---\nx");
         assert!(m.granted.contains(&"newrelic_nrql".to_string()));
         assert_eq!(m.missing, ["mcp__slack__post"]);
@@ -3525,7 +3525,7 @@ mod tests {
         let brief = "---\nname: x\ntools: Bash, Write\nmodel: \"Opus\"\n---\nCheck the spec.\n";
         let (hint, system) = agent_system_prompt(brief, "reviewer", &[]);
         assert_eq!(hint.as_deref(), Some("opus"));
-        assert!(system.contains("Coderhelm's reviewer"));
+        assert!(system.contains("CoderHelm's reviewer"));
         assert!(system.ends_with("## Your brief\nCheck the spec.\n"));
         assert!(!system.contains("tools: Bash"));
         assert_eq!(
