@@ -1019,6 +1019,11 @@ Rules:
             chrono::Utc::now(),
         );
         r.attempt = msg.round_attempt + 1;
+        // Its progress so far: a continuing step goes on counting from it.
+        if let Some(p) = prior.as_ref() {
+            r.last_head = p.last_head.clone();
+            r.idle = p.idle;
+        }
         r
     };
     // The round writes its checkpoints to its own WIP branch; the pull
@@ -1034,6 +1039,15 @@ Rules:
             .unwrap_or_default(),
     )
     .await?;
+    if feedback_round.last_head.is_empty() {
+        feedback_round.last_head = super::round::branch_head(
+            &github,
+            &msg.repo_owner,
+            &msg.repo_name,
+            &feedback_round.wip_branch,
+        )
+        .await;
+    }
     super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
 
     let executor = FeedbackToolExecutor {
@@ -1099,7 +1113,19 @@ Rules:
         Some(super::round::deadline(start)),
         std::time::Instant::now(),
     ) {
+        // Progress is what its checkpoints saved: the round goes on while
+        // its steps move the WIP branch, never for a fixed count.
+        feedback_round = feedback_round.stepped(
+            &super::round::branch_head(
+                &github,
+                &msg.repo_owner,
+                &msg.repo_name,
+                &feedback_round.wip_branch,
+            )
+            .await,
+        );
         if feedback_round.may_continue() {
+            super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
             let mut next = msg.clone();
             next.round_attempt = feedback_round.attempt;
             if send_delayed_feedback(state, &next, 5).await {
@@ -1108,9 +1134,9 @@ Rules:
                     &msg.team_id,
                     &msg.run_id,
                     &format!(
-                        "The feedback round used its time budget with work left; it continues in a fresh step with its own budget (step {} of {}).",
+                        "The feedback round used its time budget with work left; it continues from its checkpoint in a fresh step with its own budget (step {}; it goes on while its steps save work, up to {}).",
                         feedback_round.attempt + 1,
-                        common::run_round::MAX_ATTEMPTS
+                        common::run_round::MAX_STEPS
                     ),
                 )
                 .await;
@@ -1128,7 +1154,7 @@ Rules:
                 branch: &branch,
             },
             &feedback_round,
-            &common::run_round::out_of_time(feedback_round.kind, feedback_round.attempt),
+            &common::run_round::out_of_time(&feedback_round, ""),
         )
         .await;
         super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;

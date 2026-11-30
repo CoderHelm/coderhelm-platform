@@ -3353,6 +3353,17 @@ pub async fn run(
             {
                 Ok(wip) => {
                     ci_round.wip_branch = wip;
+                    // Where its WIP branch stands before this step: a step
+                    // that leaves it there saved nothing new.
+                    if ci_round.last_head.is_empty() {
+                        ci_round.last_head = super::round::branch_head(
+                            &github,
+                            &repo_owner,
+                            &repo_name,
+                            &ci_round.wip_branch,
+                        )
+                        .await;
+                    }
                     implement::run(
                         state,
                         &ticket_msg,
@@ -3398,6 +3409,17 @@ pub async fn run(
                         )
                         .await;
                         mark_events_processed(state, &msg.run_id, &events).await;
+                        // Progress is what its checkpoints saved: the round
+                        // goes on while its steps move the WIP branch.
+                        ci_round = ci_round.stepped(
+                            &super::round::branch_head(
+                                &github,
+                                &repo_owner,
+                                &repo_name,
+                                &ci_round.wip_branch,
+                            )
+                            .await,
+                        );
                         if ci_round.may_continue() {
                             park_round(
                                 state,
@@ -3416,7 +3438,10 @@ pub async fn run(
                         // the supervisor's ending (what broke the checks comes
                         // out, else the run ends with exactly what fails).
                         super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                        tried.push(run_round::out_of_time(ci_round.kind, ci_round.attempt));
+                        tried.push(run_round::out_of_time(
+                            &ci_round,
+                            &super::implement::owed_line(&result.owed),
+                        ));
                         return hand_off_red_ci(
                         state,
                         &msg,
@@ -4892,11 +4917,11 @@ async fn park_round(
     super::round::record(state, &msg.team_id, &msg.run_id, &parked).await;
     let note = if next_attempt {
         format!(
-            "The {} (fix {}) used its time budget with work left; it continues in a fresh step with its own budget (step {} of {}).",
+            "The {} (fix {}) used its time budget with work left; it continues from its checkpoint in a fresh step with its own budget (step {}; it goes on while its steps save work, up to {}).",
             round.kind.label(),
             round.number,
             parked.attempt,
-            run_round::MAX_ATTEMPTS
+            run_round::MAX_STEPS
         )
     } else {
         format!(
@@ -4925,9 +4950,10 @@ async fn park_round(
 
 /// Runs one fix round's implement inside its own budget. A round that would
 /// start with too little of this invocation left, or that uses its budget
-/// with work left, is parked for a fresh invocation (bounded by
-/// `run_round::MAX_ATTEMPTS`); a round that can't finish leaves the run
-/// completed with the pull request open and says what it pushed.
+/// with work left, is parked for a fresh invocation and goes on from its
+/// checkpoint while its steps save work (`run_round::Round::stepped`, up to
+/// `run_round::MAX_STEPS`); a round at a dead end lands what it finished on
+/// the pull request and says what it couldn't do.
 #[allow(clippy::too_many_arguments)]
 async fn run_fix_round(
     state: &WorkerState,
@@ -4965,6 +4991,12 @@ async fn run_fix_round(
     round.wip_branch =
         super::round::open_wip(&ctx.github, pr.owner, pr.repo, pr.branch, &round.wip_branch)
             .await?;
+    // Where its WIP branch stands before this step: a step that leaves it
+    // there saved nothing new.
+    if round.last_head.is_empty() {
+        round.last_head =
+            super::round::branch_head(&ctx.github, pr.owner, pr.repo, &round.wip_branch).await;
+    }
     super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
     super::update_pass(state, &msg.team_id, &msg.run_id, "implement").await?;
     let feedback = if round.attempt > 1 || continuing {
@@ -5030,6 +5062,11 @@ async fn run_fix_round(
             // What it wrote and put back on purpose is settled: the next
             // step goes on from it instead of deciding it again.
             round.feedback = run_round::settled_first(&round.feedback, &r.conversation_log);
+            // Progress is what its checkpoints saved: the round goes on
+            // while its steps move the WIP branch, never for a fixed count.
+            round = round.stepped(
+                &super::round::branch_head(&ctx.github, pr.owner, pr.repo, &round.wip_branch).await,
+            );
             if round.may_continue() {
                 park_round(
                     state,
@@ -5074,15 +5111,50 @@ async fn run_fix_round(
                     ))
                     .await;
                 }
-                super::round::finish_incomplete(
+                // A dead end: what it finished lands on the pull request,
+                // never stranded on its WIP branch, and the run says what
+                // it couldn't do.
+                let message =
+                    super::round::round_message(state, &msg.team_id, &ctx.ticket_msg, &round).await;
+                let landed = super::round::stop_landing(
                     state,
                     &msg.team_id,
                     &msg.run_id,
                     &gh,
                     &round,
-                    &run_round::out_of_time(round.kind, round.attempt),
+                    &run_round::out_of_time(&round, &super::implement::owed_line(&r.owed)),
+                    (&message, pr.number, r.evidence.latest_notes()),
                 )
                 .await;
+                if landed > 0 {
+                    // A sentence it wrote into a file that says a check
+                    // passes stands only on a recorded result.
+                    super::file_claims::settle(
+                        state,
+                        &ctx.ticket_msg,
+                        &ctx.github,
+                        pr.branch,
+                        &r.evidence,
+                    )
+                    .await;
+                    let _ = super::description::head_moved(
+                        &super::description::Moved {
+                            state,
+                            github: &ctx.github,
+                            team_id: &msg.team_id,
+                            installation_id: ctx.ticket_msg.installation_id,
+                            owner: pr.owner,
+                            repo: pr.repo,
+                            number: pr.number,
+                            ticket_id: &ctx.ticket_msg.ticket_id,
+                            team_instructions: &ctx.ticket_msg.team_instructions,
+                            requests: &[],
+                        },
+                        &ctx.provider,
+                        &mut ctx.usage,
+                    )
+                    .await;
+                }
                 Ok(RoundEnd::Incomplete)
             }
         }
@@ -10212,7 +10284,9 @@ pub(crate) async fn wait_out_github(
 }
 
 /// Runs again the round GitHub's rate limit ended on a finished run (its
-/// record says "didn't finish" for the limit): the round is parked with
+/// record says "didn't finish" for the limit), or one an older reader
+/// stopped after a fixed count of steps (`round::runs_again`; on the first
+/// sweep after a deploy, those rounds go on): the round is parked with
 /// what it was asked, its work branch and where it started, the run goes
 /// back to waiting on it, and a resume is sent, as pressing Resume does
 /// (the gateway's `resume_round`), with nobody pressing it. A round with
@@ -10257,10 +10331,11 @@ pub(crate) async fn resume_limit_ended(
     if !run_round::may_resume(&status, pr_number, true)
         || inc.held
         || inc.kind == Some(run_round::Kind::Feedback)
-        || !super::round::ended_by_limit(&inc.reason)
+        || !super::round::runs_again(&inc.reason)
     {
         return false;
     }
+    let by_limit = super::round::ended_by_limit(&inc.reason);
     let now = chrono::Utc::now();
     let parked = Some(&inc)
         .filter(|i| !i.feedback.trim().is_empty())
@@ -10313,8 +10388,14 @@ pub(crate) async fn resume_limit_ended(
             state,
             team_id,
             run_id,
-            "GitHub's hourly limit ended the last fix round; the limit has reset, so CoderHelm \
-             is running that round again from the work it kept.",
+            if by_limit {
+                "GitHub's hourly limit ended the last fix round; the limit has reset, so CoderHelm \
+                 is running that round again from the work it kept."
+            } else {
+                "The last fix round stopped after a fixed count of steps, not at a dead end; \
+                 CoderHelm is running it again from the work it kept, and it now goes on while \
+                 its steps save work."
+            },
         )
         .await;
     }

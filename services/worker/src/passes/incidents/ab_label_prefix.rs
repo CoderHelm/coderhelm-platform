@@ -130,8 +130,8 @@ fn nothing_is_added_and_the_hold_names_the_real_label() {
     s.resolve_labels(&repo_labels(), &named);
     assert_eq!(
         s.action().unwrap(),
-        "Add the `deploy:stage` label to run `e2e (stage)`, or mark it \
-         ready yourself if they aren't needed."
+        "Add the `deploy:stage` label to run `e2e (stage)` (CoderHelm never adds a deploy, \
+         staging or production label by itself)."
     );
     // A family allows its labels, never the bare prefix.
     let rules = LabelRules::parse("e2e:*, e2e:run, deploy:stage", "", "");
@@ -185,7 +185,7 @@ fn a_label_is_added_only_from_the_repo_labels_and_only_when_certain() {
     assert!(!gate.contains("skipped.labels()"));
     // Gates read the old way are never used again.
     let cache = include_str!("../skipped_checks.rs");
-    assert!(cache.contains("WORKFLOW_GATES2#"));
+    assert!(cache.contains("WORKFLOW_GATES3#"));
 }
 
 #[test]
