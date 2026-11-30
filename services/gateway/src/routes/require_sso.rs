@@ -972,14 +972,25 @@ pub async fn readiness(
                 .is_some_and(|(tid, _)| tid == m.tid),
             _ => false,
         };
+    // Microsoft sign-in needs the deployment's own Microsoft app: without it
+    // nobody can sign in through the tenant, so it is never "on" for the rule,
+    // whatever the stored setup says (the page says it isn't available).
+    let app_ready =
+        provider != SsoProvider::Microsoft || super::oidc_signin::microsoft_client(state).is_some();
     Ok(Readiness {
         provider,
         set_up: live.is_some(),
-        enabled: live.is_some_and(Live::enabled),
+        enabled: provider_on(live, app_ready),
         domains_verified,
         session_from_provider: from_provider,
         is_owner: claims.role == "owner" && claims.support_view.is_none(),
     })
+}
+
+/// Whether the provider is on for Require single sign-on: its setup is
+/// turned on and the deployment can sign anyone in through it.
+pub fn provider_on(live: Option<&Live>, app_ready: bool) -> bool {
+    app_ready && live.is_some_and(Live::enabled)
 }
 
 /// Whether a member's Okta link is to the live setup's issuer.
@@ -1996,6 +2007,19 @@ mod tests {
             ["a@example.com", "c@example.com"]
         );
         assert_eq!(unlinked(&members, None).len(), 3);
+    }
+
+    #[test]
+    fn a_tenant_is_never_on_without_the_deployments_microsoft_app() {
+        let ms = Live::Microsoft(super::super::entra_sso::EntraSetup {
+            team_id: "T".into(),
+            tid: "tid".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(provider_on(Some(&ms), true));
+        assert!(!provider_on(Some(&ms), false));
+        assert!(!provider_on(None, true));
     }
 
     #[test]
