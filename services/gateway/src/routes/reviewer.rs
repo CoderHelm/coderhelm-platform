@@ -78,12 +78,47 @@ pub async fn get_org_config(
         .and_then(|v| v.as_l().ok())
         .map(|l| l.iter().filter_map(|v| v.as_s().ok().cloned()).collect())
         .unwrap_or_default();
+    let suggested = suggested_web_domains(&state, &claims.team_id, &web_domains).await;
     Ok(Json(json!({
         "instructions": item_str(&item, "instructions", ""),
         // The team's own public sites agents may check pages on (check_url);
         // a domain covers its subdomains.
         "web_domains": web_domains,
+        // Domains the team's default branches name as where their apps are
+        // served (end-to-end config, workflow environments, deploys) that
+        // aren't verified yet: an admin adds one to `web_domains` once, and
+        // CoderHelm's sandbox reaches the hosts under it from then on.
+        "suggested_web_domains": suggested,
     })))
+}
+
+/// The domains the repositories' default branches name that the team
+/// hasn't verified (`common::agent_policy::repo_hosts`), each with where it
+/// was read.
+async fn suggested_web_domains(state: &AppState, team_id: &str, verified: &[String]) -> Vec<Value> {
+    use common::agent_policy::repo_hosts::{self, RepoHosts};
+    let items = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+        .expression_attribute_values(":pk", attr_s(team_id))
+        .expression_attribute_values(":sk", attr_s(repo_hosts::SK_PREFIX))
+        .send()
+        .await
+        .map(|o| o.items().to_vec())
+        .unwrap_or_default();
+    let derived: Vec<repo_hosts::Derived> = items
+        .iter()
+        .filter_map(|i| i.get("hosts").and_then(|v| v.as_s().ok()))
+        .filter_map(|j| serde_json::from_str::<RepoHosts>(j).ok())
+        .flat_map(|r| r.derived)
+        .collect();
+    let (_, proposed) = repo_hosts::sort(&derived, verified);
+    proposed
+        .into_iter()
+        .map(|p| json!({"domain": p.domain, "source": p.source}))
+        .collect()
 }
 
 /// The `web_domains` a PUT sets: `None` when the body doesn't send them (so

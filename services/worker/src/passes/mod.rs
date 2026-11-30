@@ -1403,6 +1403,7 @@ mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
 mod proof;
+pub(crate) mod proof_routes;
 mod push_checks;
 pub mod quarantine;
 pub mod quarantine_work;

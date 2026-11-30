@@ -202,6 +202,10 @@ pub enum Act {
     /// covers the change is closed by CoderHelm, also on pull requests
     /// whose run finished before this existed.
     Preview,
+    /// Run the proof the run's own review asks for and its sandbox
+    /// couldn't reach, along its routes (`proof_routes::advance`), and hand
+    /// the result to the review of the head ([`proof_due`]).
+    ProveOwed,
 }
 
 impl Act {
@@ -218,6 +222,9 @@ impl Act {
             // Done on every look until the head's preview is settled; each
             // step of it is idempotent per head (`preview_state`).
             Act::Preview => None,
+            // Each step is kept on the run's plan for the head
+            // (`proof_routes`), which ends once its result is handed over.
+            Act::ProveOwed => None,
         }
     }
 }
@@ -330,6 +337,31 @@ pub fn preview_due(stored: &str, head: &str, fresh: bool, now: &str) -> bool {
     }
 }
 
+/// Whether the proof the run's own review asks for is owed on the head: the
+/// review asks for changes on this very head, its findings already had their
+/// fix round here (so nothing else picks them up), and one of them is a
+/// repeat run CoderHelm's sandbox couldn't reach (`owed`, from the run's
+/// ledger: `own_review_ledger::Ledger::owed_proofs`). A pull request once
+/// sat a week this way. Done until the proof's plan for the head (`plan`)
+/// handed its result over. Pull requests whose run finished before this
+/// existed are picked up by the same sweep.
+pub fn proof_due(status: &str, seen: &Seen, marks: &Marks, owed: &[String], plan: &str) -> bool {
+    let changes =
+        matches!(&seen.own_verdict, Some((v, sha)) if v == "REQUEST_CHANGES" && *sha == seen.head);
+    let handed = common::e2e::proof_routes::Plan::of_json(plan)
+        .is_some_and(|p| p.head == seen.head && p.reported);
+    watched(status)
+        && status != "merged"
+        && seen.open
+        && !seen.merged
+        && !seen.head.is_empty()
+        && seen.reviewer_on
+        && changes
+        && marks.findings_head == seen.head
+        && !owed.is_empty()
+        && !handed
+}
+
 /// The round to run again before anything else is decided: one GitHub's
 /// rate limit ended (`limit_ended`: when that round stopped, "" when the
 /// run's last round wasn't ended by a limit), on a pull request still open,
@@ -387,6 +419,11 @@ pub struct Candidate {
     /// Its pull request is held as a draft (`draft_hold` on the run): the
     /// run's work waits on CoderHelm's next look, so it is looked at first.
     pub draft_held: bool,
+    /// Its own review's findings whose repeat proof the sandbox couldn't
+    /// reach (`own_review_ledger::Ledger::owed_proofs`).
+    pub owed_proofs: Vec<String>,
+    /// The proof's plan for the head, as kept (`proof_routes`), "" when none.
+    pub proof_plan: String,
 }
 
 impl Candidate {
@@ -448,6 +485,8 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         hold: common::draft_hold::DraftHold::of_item(item),
         checks_passed: s("ci_last") == "passed",
         draft_held: item.contains_key(common::draft_hold::FIELD),
+        owed_proofs: super::own_review_ledger::of_item(item).owed_proofs(),
+        proof_plan: s(common::e2e::proof_routes::FIELD),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -710,7 +749,11 @@ pub fn is_working(act: &Act, performed: Performed, status: &str) -> bool {
     let started = performed == Performed::Started
         && matches!(
             act,
-            Act::ReviewHead | Act::FixFindings | Act::ResolveConflict | Act::ResumeRound(_)
+            Act::ReviewHead
+                | Act::FixFindings
+                | Act::ResolveConflict
+                | Act::ResumeRound(_)
+                | Act::ProveOwed
         );
     started || common::run_status::IN_FLIGHT.contains(&status)
 }
@@ -731,6 +774,7 @@ async fn perform(
     match act {
         Act::Nothing => Performed::Settled,
         Act::Preview => preview(state, github, c).await,
+        Act::ProveOwed => prove_owed(state, github, c, seen).await,
         Act::ResolveConflict => super::resume::start_conflict_round(
             state,
             &c.team_id,
@@ -917,6 +961,102 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
     Performed::Settled
 }
 
+/// Runs one process's owed proofs one at a time: a sandbox route runs a
+/// build for minutes.
+static PROVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Moves the owed proof of the head on by one route, and once it gave its
+/// result (proven, a real failure, or every route's reason) hands it to the
+/// review of the head as the round it reads (`Ledger::proof_given`).
+async fn prove_owed(
+    state: &WorkerState,
+    github: &GitHubClient,
+    c: &Candidate,
+    seen: &Seen,
+) -> Performed {
+    use common::e2e::proof_routes::{self as routes, Verdict};
+    if PROVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Performed::NotStarted;
+    }
+    let mut ledger = super::own_review_ledger::load(state, &c.team_id, &c.run_id).await;
+    let items = ledger.owed_proofs();
+    let branch = github
+        .get_pull_request(&c.owner, &c.repo, c.pr)
+        .await
+        .ok()
+        .and_then(|p| p["head"]["ref"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    if items.is_empty() || branch.is_empty() {
+        PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Performed::Settled;
+    }
+    let tests = owed_tests(state, c, &items).await;
+    let repeat = routes::repeat_asked(&items.join(" "), common::e2e::test_package::REPEAT_RUNS);
+    let target = super::ci_repro::Target {
+        team_id: &c.team_id,
+        run_id: &c.run_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        pr: c.pr,
+        branch: &branch,
+        head: &seen.head,
+    };
+    let mut plan = super::proof_routes::advance(state, github, target, &tests, repeat).await;
+    PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
+    match plan.verdict() {
+        Verdict::Pending | Verdict::Open => Performed::Started,
+        _ => {
+            let account = plan.account();
+            ledger.proof_given(&items, &account);
+            super::own_review_ledger::save(state, &c.team_id, &c.run_id, &ledger).await;
+            plan.reported = true;
+            super::proof_routes::save(state, &c.team_id, &c.run_id, &plan).await;
+            super::add_progress_note(
+                state,
+                &c.team_id,
+                &c.run_id,
+                account.lines().next().unwrap_or(""),
+            )
+            .await;
+            info!(run_id = %c.run_id, pr = c.pr, "PR watch: the owed proof gave its result; the head is reviewed with it");
+            review_head(state, c, &seen.head).await
+        }
+    }
+}
+
+/// The tests an owed proof repeats: the ones the run's failing-test
+/// evidence names (`spec › title`), else its spec files, else the files
+/// the findings point at.
+async fn owed_tests(state: &WorkerState, c: &Candidate, items: &[String]) -> Vec<String> {
+    if let Some(ev) = super::test_fix::load(state, &c.team_id, &c.run_id).await {
+        let named: Vec<String> = ev
+            .read
+            .tests
+            .iter()
+            .filter(|t| t.contains(" › "))
+            .cloned()
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        if !ev.spec_files.is_empty() {
+            return ev.spec_files.clone();
+        }
+    }
+    items
+        .iter()
+        .filter_map(|i| i.rsplit_once("(`").map(|(_, at)| at))
+        .map(|at| {
+            at.trim_end_matches([')', '`'])
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 /// Asks for CoderHelm's review of the head.
 async fn review_head(state: &WorkerState, c: &Candidate, head: &str) -> Performed {
     (!matches!(
@@ -1060,8 +1200,11 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         }));
     let mut act = resume_after_limit(&c.status, &seen, &c.marks, &c.limit_ended)
         .unwrap_or_else(|| decide_all(&c.status, &seen, &c.marks));
+    if act == Act::Nothing && proof_due(&c.status, &seen, &c.marks, &c.owed_proofs, &c.proof_plan) {
+        act = Act::ProveOwed;
+    }
     let mut performed = Performed::NotStarted;
-    if act == Act::Preview {
+    if matches!(act, Act::Preview | Act::ProveOwed) {
         performed = perform(state, github, c, &seen, &act).await;
     } else if let Some((field, value)) = act.claim(&seen) {
         if !claim(state, c, field, &value).await {

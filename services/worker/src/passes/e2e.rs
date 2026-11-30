@@ -1675,13 +1675,13 @@ async fn no_burn_in_note(
     r.events.push(event(
         "flaky",
         "flaky",
-        "Fix opened without repeat runs: the E2E workflow can't be started with repeats.".into(),
+        "Fix opened; the E2E workflow takes no repeat input, so its proof goes along the other routes.".into(),
     ));
     if let Some(pr) = pr {
         let _ = crate::passes::conversation::github(gh, owner, repo, pr, common::conversation::Say::note("e2e", format!(
-                    "CoderHelm couldn't prove this fix with repeat runs, because the E2E workflow has no `workflow_dispatch` input for repeats, so it's ready for review without them. Run `{}` about 20 times (e.g. `npx playwright test --grep \"{}\" --repeat-each=20`) before merging. Adding a `repeat_each` input to the workflow lets CoderHelm do this itself.",
+                    "The E2E workflow takes no repeat input, so CoderHelm proves `{}` along its other routes on this pull request: the sandbox against the preview, staging or the app started from the repository's own script, else the workflow started once per run until it reaches {} runs.",
                     r.title,
-                    grep_for(std::slice::from_ref(&r.title))
+                    BURN_IN_RUNS
                 )))
             .await;
     }
