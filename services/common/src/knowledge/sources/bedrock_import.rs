@@ -1,11 +1,11 @@
 //! Importing a Bedrock knowledge base: finding where its documents are, so
-//! Coderhelm can read the originals and index them itself.
+//! CoderHelm can read the originals and index them itself.
 //!
 //! Bedrock has no export of its passages or vectors (and a MANAGED base's
 //! store can't be reached at all), so the faithful copy is the knowledge
 //! base's own data source. An S3 data source becomes an S3 source here
 //! ([`super::s3`]) on its bucket and inclusion prefixes; a Confluence or web
-//! data source points at Coderhelm's own connector, which reads the
+//! data source points at CoderHelm's own connector, which reads the
 //! originals rather than Bedrock's passages; the rest are said plainly.
 //!
 //! The knowledge base's settings are read with `bedrock:GetKnowledgeBase`,
@@ -39,7 +39,7 @@ pub struct DataSource {
     pub prefixes: Vec<String>,
     /// It can be imported as an S3 source.
     pub importable: bool,
-    /// The Coderhelm connector to use instead (`confluence`, `web`).
+    /// The CoderHelm connector to use instead (`confluence`, `web`).
     pub use_instead: String,
     /// What to do, in plain words.
     pub note: String,
@@ -101,7 +101,7 @@ pub fn plan_one(d: &Described, kb_account: &str) -> DataSource {
                     .collect();
                 out.importable = true;
                 out.note = format!(
-                    "Coderhelm reads the documents in bucket {} itself and indexes them; nothing in Bedrock changes.",
+                    "CoderHelm reads the documents in bucket {} itself and indexes them; nothing in Bedrock changes.",
                     out.bucket
                 );
             }
@@ -111,16 +111,16 @@ pub fn plan_one(d: &Described, kb_account: &str) -> DataSource {
         },
         "CONFLUENCE" => {
             out.use_instead = "confluence".into();
-            out.note = "Connect Confluence in Coderhelm instead: it reads the original pages and keeps them in sync.".into();
+            out.note = "Connect Confluence in CoderHelm instead: it reads the original pages and keeps them in sync.".into();
         }
         "WEB" => {
             out.use_instead = "web".into();
             out.note =
-                "Add these pages as a Website source instead: Coderhelm reads them itself.".into();
+                "Add these pages as a Website source instead: CoderHelm reads them itself.".into();
         }
         "SHAREPOINT" | "SALESFORCE" => {
             out.note = format!(
-                "Coderhelm has no {} connector yet. Connect the knowledge base in place to search it live instead.",
+                "CoderHelm has no {} connector yet. Connect the knowledge base in place to search it live instead.",
                 if d.kind == "SHAREPOINT" { "SharePoint" } else { "Salesforce" }
             );
         }

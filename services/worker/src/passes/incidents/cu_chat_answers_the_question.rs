@@ -24,7 +24,7 @@ const FIRST: &str = "new to coderhelm here. i'm the engineering manager on our s
 
 /// The answer as it was given (shortened): the list first, then a claim
 /// no check made in that answer supported.
-const GIVEN: &str = "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n## 1. Questions only you can answer\nI checked what's waiting on your GitHub account: 6 items: 3 need you now, 2 today, 1 when you can. Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list.";
+const GIVEN: &str = "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n## 1. Questions only you can answer\nI checked what's waiting on your GitHub account: 6 items: 3 need you now, 2 today, 1 when you can. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list.";
 
 const NEXT: &str =
     "what do you mean jira isn't connected? atlassian shows up on my integrations page";
@@ -58,7 +58,7 @@ fn the_follow_up_is_a_correction_that_names_the_unchecked_claim() {
     assert_eq!(r.intent, Intent::Correction);
     assert_eq!(
         r.disputed,
-        ["Jira isn't connected to Coderhelm, so your Jira tickets aren't in this list"]
+        ["Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list"]
     );
     let note = r.note();
     assert!(

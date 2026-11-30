@@ -24,10 +24,10 @@ test("the SES v2 template answer becomes the message, with Cognito's code placeh
   const out = await run(event("CustomMessage_ResendCode"), ses);
   assert.equal(asked, "coderhelm-test-verify-email");
   assert.equal(out.response.emailMessage, "<p>Code {####}</p>");
-  assert.equal(out.response.emailSubject, "Verify your Coderhelm email");
+  assert.equal(out.response.emailSubject, "Verify your CoderHelm email");
   const reset = await run(event("CustomMessage_ForgotPassword"), { getTemplate: async (n) => ((asked = n), sesAnswer) });
   assert.equal(asked, "coderhelm-test-reset-password");
-  assert.equal(reset.response.emailSubject, "Reset your Coderhelm password");
+  assert.equal(reset.response.emailSubject, "Reset your CoderHelm password");
 });
 
 test("a missing or broken template leaves Cognito's default message", async () => {

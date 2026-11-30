@@ -1,4 +1,4 @@
-//! A repository's agent file: what Coderhelm learned about the repository
+//! A repository's agent file: what CoderHelm learned about the repository
 //! (`pk = <team>`, `sk = AGENTS#REPO#<owner/repo>`, settings table), and when
 //! it is written again by itself.
 //!
@@ -475,7 +475,7 @@ pub fn removed_dir_label(dir: &str) -> String {
 pub struct Record {
     pub repo: String,
     pub has_content: bool,
-    /// When the file was last written by Coderhelm or saved by a person.
+    /// When the file was last written by CoderHelm or saved by a person.
     pub updated_at: Option<DateTime<Utc>>,
     /// Saved by hand since it was last generated.
     pub edited: bool,

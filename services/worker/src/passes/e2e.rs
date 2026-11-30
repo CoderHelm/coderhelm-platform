@@ -7,7 +7,7 @@
 //! - **On a PR:** records one calm triage line per failing test (known flaky,
 //!   bad run, failing on the default branch, or likely caused by the PR). The
 //!   reviewer folds these into its review ([`triage_markdown`]).
-//! - **On Coderhelm's own PRs:** when the PR caused the failure, it goes back
+//! - **On CoderHelm's own PRs:** when the PR caused the failure, it goes back
 //!   to the fix loop with the failing test's error; when it didn't, the failed
 //!   jobs are re-run once to confirm and one short comment says why, instead of
 //!   staying silent.
@@ -759,9 +759,9 @@ pub async fn triage_markdown(
     }
 }
 
-// ── Coderhelm's own PRs ──────────────────────────────────────────────────
+// ── CoderHelm's own PRs ──────────────────────────────────────────────────
 
-/// The newest Coderhelm run for a branch: (run id, status).
+/// The newest CoderHelm run for a branch: (run id, status).
 pub(crate) async fn run_for_branch(
     state: &WorkerState,
     team_id: &str,
@@ -808,7 +808,7 @@ fn e2e_rounds_ended_note(caused: &[&Line], why: &str) -> String {
     )
 }
 
-/// What happens when E2E fails on a PR Coderhelm opened: fix what the change
+/// What happens when E2E fails on a PR CoderHelm opened: fix what the change
 /// broke; otherwise confirm with one re-run and say why, once.
 async fn own_pr_failures(
     state: &WorkerState,
@@ -854,7 +854,7 @@ async fn own_pr_failures(
         else {
             warn!(
                 pr,
-                "No Coderhelm run for this branch; can't send the E2E failure back to it"
+                "No CoderHelm run for this branch; can't send the E2E failure back to it"
             );
             return;
         };
@@ -952,7 +952,7 @@ async fn own_pr_failures(
                     info!(
                         pr,
                         tests = caused.len(),
-                        "E2E failures caused by Coderhelm's PR sent to the fix loop"
+                        "E2E failures caused by CoderHelm's PR sent to the fix loop"
                     );
                 }
             }
@@ -1188,7 +1188,7 @@ pub(crate) fn rescued_note(workflow: &str, sha: &str, tests: &[String]) -> Strin
     };
     let wf = if workflow.is_empty() { "E2E" } else { workflow };
     format!(
-        "Only quarantined tests failed: {}{more}. Coderhelm treats this as passing.\n\n\
+        "Only quarantined tests failed: {}{more}. CoderHelm treats this as passing.\n\n\
          From **{wf}** on `{}`. Quarantined tests still run and are still recorded. To keep them from \
          failing the build itself, see \"Make quarantined tests stop failing your build\" on the Tests page.",
         shown.join(", "),
@@ -1253,7 +1253,7 @@ pub(super) async fn file_ticket(
          - Failure or flip rate over 30 days: {rate:.0}% of {runs} runs\n\
          - Likely cause: {cause}\n\
          - Owner: {owner}\n\n\
-         Fix it or remove it: on the Tests page, Quarantine, Coderhelm opens a pull request that fixes it or one that removes it. This was filed automatically after {days} in quarantine, and is closed when the test leaves quarantine.",
+         Fix it or remove it: on the Tests page, Quarantine, CoderHelm opens a pull request that fixes it or one that removes it. This was filed automatically after {days} in quarantine, and is closed when the test leaves quarantine.",
         title = r.title,
         file = r.file,
         since = r.quarantined_since.as_deref().unwrap_or("?"),
@@ -1679,7 +1679,7 @@ async fn no_burn_in_note(
     ));
     if let Some(pr) = pr {
         let _ = crate::passes::conversation::github(gh, owner, repo, pr, common::conversation::Say::note("e2e", format!(
-                    "Coderhelm couldn't prove this fix with repeat runs, because the E2E workflow has no `workflow_dispatch` input for repeats, so it's ready for review without them. Run `{}` about 20 times (e.g. `npx playwright test --grep \"{}\" --repeat-each=20`) before merging. Adding a `repeat_each` input to the workflow lets Coderhelm do this itself.",
+                    "CoderHelm couldn't prove this fix with repeat runs, because the E2E workflow has no `workflow_dispatch` input for repeats, so it's ready for review without them. Run `{}` about 20 times (e.g. `npx playwright test --grep \"{}\" --repeat-each=20`) before merging. Adding a `repeat_each` input to the workflow lets CoderHelm do this itself.",
                     r.title,
                     grep_for(std::slice::from_ref(&r.title))
                 )))
@@ -1787,7 +1787,7 @@ pub(crate) fn cause_for_fix(cause: Option<&Cause>) -> String {
     out
 }
 
-/// One of Coderhelm's own tickets about a test (a fix, a removal), on the
+/// One of CoderHelm's own tickets about a test (a fix, a removal), on the
 /// repository's default branch, as the run named `run_id`.
 pub(super) fn internal_ticket(
     msg: &TestIngest,
@@ -1921,7 +1921,7 @@ pub(crate) async fn fix_unrelated_test(
                 repo: repo.clone(),
                 action: "fix".into(),
                 target_id: r.id.clone(),
-                actor: format!("Coderhelm (it failed outside the change on pull request #{pr})"),
+                actor: format!("Coderhelm (it failed outside the change on pull request #{pr})"), // brand-spelling: allow: stored actor
                 setup: None,
             };
             if let Err(e) = Box::pin(act(state, a)).await {
@@ -2072,6 +2072,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 st.put_record(&a.team_id, &r).await?;
                 return Ok(());
             }
+            // brand-spelling: allow: matches stored actors
             r.care.fix_by = Some(if a.actor.starts_with("Coderhelm") {
                 "auto".to_string()
             } else {
@@ -2625,7 +2626,7 @@ async fn recommend_from_pr(
             .await;
         }
     }
-    // A bug fix Coderhelm made, with no test that would catch it coming back.
+    // A bug fix CoderHelm made, with no test that would catch it coming back.
     // CoderHelm's PR is known by its author: a team's branch pattern can be
     // anything. Its own E2E branches keep the default shape.
     let e2e_branch = format!("{}e2e-", common::git_conventions::DEFAULT_BRANCH_PREFIX);
@@ -2959,7 +2960,7 @@ mod tests {
             &["checkout › pays".into(), "login".into(), "login".into()],
         );
         assert!(note.starts_with(
-            "Only quarantined tests failed: `checkout › pays`, `login`. Coderhelm treats this as passing."
+            "Only quarantined tests failed: `checkout › pays`, `login`. CoderHelm treats this as passing."
         ));
         assert!(note.contains("**E2E** on `abcdef1`"));
         let many: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();

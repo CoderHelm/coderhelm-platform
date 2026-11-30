@@ -1876,7 +1876,7 @@ pub(crate) fn rerequest_key(delivery_id: &str, payload: &Value) -> String {
     )
 }
 
-/// Track PR merges for Coderhelm branches — updates run status to "merged".
+/// Track PR merges for CoderHelm branches — updates run status to "merged".
 async fn handle_pull_request(
     state: &AppState,
     payload: &Value,

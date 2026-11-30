@@ -789,7 +789,7 @@ fn squash(s: &str) -> String {
 
 pub fn uses_reserved_wording(s: &str) -> bool {
     let sq = squash(s);
-    // "Coder Helm" and "Coder-Helm" read the same.
+    // "Coder Helm" and "Coder-Helm" read the same. // brand-spelling: allow: look-alikes
     let joined = sq.replace("coder helm", "coderhelm");
     RESERVED_PHRASES.iter().any(|p| joined.contains(p))
 }

@@ -1440,7 +1440,7 @@
         "type": "object"
       },
       "KnowledgeWebhookBody": {
-        "description": "POST /webhooks/knowledge/:token — a provider says something changed.\nSanity posts to each source's own address (the token is also its\nsigning secret); Notion posts to `/webhooks/knowledge/notion` for the\nwhole install. A verified event only starts a sync; content is always\nread back with the source's own connection.\nA provider's change event (the fields Coderhelm reads; the rest is\nignored). Sanity sends the changed document's projection; Notion sends\nan event naming its workspace.",
+        "description": "POST /webhooks/knowledge/:token — a provider says something changed.\nSanity posts to each source's own address (the token is also its\nsigning secret); Notion posts to `/webhooks/knowledge/notion` for the\nwhole install. A verified event only starts a sync; content is always\nread back with the source's own connection.\nA provider's change event (the fields CoderHelm reads; the rest is\nignored). Sanity sends the changed document's projection; Notion sends\nan event naming its workspace.",
         "examples": [
           {
             "_id": "post-returns",
@@ -6240,7 +6240,7 @@
             "description": "The group: `jira`, `github`, `coderhelm`, `alert`, `plan`,\n`dashboard` or `chat`. Treat a value you don't know as `coderhelm`."
           },
           "label": {
-            "description": "What started it, to show as is: `Jira`, `GitHub issue`, `Alert`,\n`Plan`, `Started by Coderhelm · flaky test`, `Dashboard · log finding`.",
+            "description": "What started it, to show as is: `Jira`, `GitHub issue`, `Alert`,\n`Plan`, `Started by CoderHelm · flaky test`, `Dashboard · log finding`.",
             "examples": [
               "Jira"
             ],

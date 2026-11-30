@@ -1656,7 +1656,7 @@ pub async fn mfa_setup(
 
     let secret = result.secret_code().unwrap_or_default();
     let qr_uri = format!(
-        "otpauth://totp/Coderhelm:{}?secret={}&issuer=Coderhelm",
+        "otpauth://totp/CoderHelm:{}?secret={}&issuer=CoderHelm",
         claims.email, secret
     );
 

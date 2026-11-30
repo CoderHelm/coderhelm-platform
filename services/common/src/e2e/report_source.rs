@@ -2,7 +2,7 @@
 //! settings, and the address its end-to-end tests run against.
 //!
 //! A fix for a failing or flaky test starts from the failing run's report, so
-//! Coderhelm has to find that report the moment a ticket arrives (reports kept
+//! CoderHelm has to find that report the moment a ticket arrives (reports kept
 //! by CI often expire after about a day). A team gives one location per
 //! repository:
 //!
@@ -25,7 +25,7 @@ pub struct ReportSource {
     /// `s3://bucket/path/{run_id}/{attempt}/` or `ci`.
     pub location: String,
     /// The preview or staging address the end-to-end tests run against when
-    /// Coderhelm repeats them (`https://staging.example.com`). `{pr}` is
+    /// CoderHelm repeats them (`https://staging.example.com`). `{pr}` is
     /// replaced with the pull request number. Empty: none.
     #[serde(default)]
     pub target_url: String,
@@ -103,7 +103,7 @@ pub fn parse_location(raw: &str) -> Result<Location, String> {
     for b in braces(pattern) {
         if !PLACEHOLDERS.contains(&b) {
             return Err(format!(
-                "`{b}` isn't a placeholder Coderhelm fills in; use {{run_id}} and {{attempt}}."
+                "`{b}` isn't a placeholder CoderHelm fills in; use {{run_id}} and {{attempt}}."
             ));
         }
     }

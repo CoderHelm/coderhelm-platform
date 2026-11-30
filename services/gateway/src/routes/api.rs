@@ -4304,7 +4304,7 @@ pub async fn forge_register_urls(
     // read back, so each must be a Forge web trigger (https on
     // *.atlassian-dev.net, no port or credentials), the same check the
     // hybrid relay makes. Anything else would let whoever holds the Forge
-    // secret point Coderhelm at an internal address.
+    // secret point CoderHelm at an internal address.
     if let Err(field) = forge_triggers_ok(&body) {
         warn!(team_id = %raw_team_id, field, "Forge registration refused: a trigger isn't a Forge web trigger");
         return Err(StatusCode::BAD_REQUEST);
@@ -5776,7 +5776,7 @@ pub async fn get_repo_agents(
 ) -> Result<Json<Value>, StatusCode> {
     let repo = format!("{owner}/{name}");
     validate_repo_name(&repo)?;
-    // The text, plus when and why Coderhelm last wrote it and whether it is
+    // The text, plus when and why CoderHelm last wrote it and whether it is
     // out of date (`common::agent_file`).
     let result = state
         .dynamo

@@ -60,7 +60,7 @@ mod tests {
     /// Files that name such instructions without following their steps.
     const NOT_A_READER: &[(&str, &str)] = &[
         ("common/src/host_steps.rs", "the shared module itself"),
-        ("common/src/agent_file.rs", "writes Coderhelm's own agent file"),
+        ("common/src/agent_file.rs", "writes CoderHelm's own agent file"),
         ("common/src/guide.rs", "writes the repository's guide"),
         ("common/src/repo_read.rs", "lists files for reading code"),
         ("common/src/pr_conventions.rs", "reads how pull request titles are written, not steps to run"),
@@ -71,9 +71,9 @@ mod tests {
         ("common/src/agent_policy/registry.rs", "tool risk table"),
         ("common/src/agent_policy/model.rs", "records an admin's accepted sandbox host"),
         ("common/src/agent_policy/sandbox.rs", "suggests sandbox hosts from AGENTS.md for an admin to accept; runs nothing"),
-        ("common/src/plugins/manifest.rs", "plugin skills are written for Coderhelm's plugin runtime, not a laptop"),
-        ("common/src/plugins/package.rs", "plugin skills are written for Coderhelm's plugin runtime, not a laptop"),
-        ("common/src/plugins/release_check.rs", "plugin skills are written for Coderhelm's plugin runtime, not a laptop"),
+        ("common/src/plugins/manifest.rs", "plugin skills are written for CoderHelm's plugin runtime, not a laptop"),
+        ("common/src/plugins/package.rs", "plugin skills are written for CoderHelm's plugin runtime, not a laptop"),
+        ("common/src/plugins/release_check.rs", "plugin skills are written for CoderHelm's plugin runtime, not a laptop"),
         ("worker/src/passes/mod.rs", "assembles the coder's instructions; implement.rs adds the shared section to that prompt"),
         ("worker/src/passes/skills.rs", "serves read_skill and asks team agents; the reading agent's prompt carries the section, and the asked agent's comes from common/src/skills.rs"),
         ("worker/src/passes/cross_repo.rs", "a line in the planner's prompt, which carries the section"),
@@ -81,7 +81,7 @@ mod tests {
         ("worker/src/passes/infra_repo.rs", "writes a checklist line the coder (routed) follows"),
         ("worker/src/passes/generators.rs", "finds the repository's code generators, which run in the sandbox"),
         ("worker/src/passes/guide_pr.rs", "writes the repository's guide"),
-        ("worker/src/passes/onboard.rs", "writes Coderhelm's own agent file"),
+        ("worker/src/passes/onboard.rs", "writes CoderHelm's own agent file"),
         ("worker/src/passes/release_notes.rs", "writes release notes in a guide's wording from facts it is given, with no tools and no steps to run"),
         ("worker/src/passes/review_labels.rs", "picks labels the repository's docs allow"),
         ("worker/src/passes/review_scope.rs", "decides which files a review reads"),
@@ -192,7 +192,7 @@ mod tests {
         // pull request.
         let planner = common::host_steps::section(&crate::passes::plan::PLANNER_READERS, &caps);
         assert!(planner.contains(common::host_steps::PURPOSE));
-        assert!(planner.contains("never give a person a step a capability below lets Coderhelm do"));
+        assert!(planner.contains("never give a person a step a capability below lets CoderHelm do"));
         // The reviewer.
         let reviewer =
             common::host_steps::section(&crate::passes::review_agent::REVIEW_READERS, &caps);

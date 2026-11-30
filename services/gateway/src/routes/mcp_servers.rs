@@ -79,7 +79,7 @@ fn dashboard_origin(stage: &str) -> &'static str {
 /// routes to the API).
 pub const METADATA_DOCUMENT_PATH: &str = "/integrations/mcp-client.json";
 
-/// Coderhelm's Client ID Metadata Document: the `client_id` a sign-in
+/// CoderHelm's Client ID Metadata Document: the `client_id` a sign-in
 /// server that supports them fetches to learn who is asking and where it
 /// may send people back.
 ///
@@ -110,7 +110,7 @@ pub fn metadata_document(stage: &str) -> Option<Value> {
     let app = dashboard_origin(stage);
     Some(json!({
         "client_id": id,
-        "client_name": "Coderhelm",
+        "client_name": "CoderHelm",
         "client_uri": app,
         "redirect_uris": [redirect_uri(stage)],
         "grant_types": ["authorization_code", "refresh_token"],
@@ -219,7 +219,7 @@ fn detected_json(d: &Detected) -> Value {
                 "issuer": a.issuer,
                 "resource": p.resource,
                 "scopes": p.scopes,
-                // Whether Coderhelm can get a client id by itself.
+                // Whether CoderHelm can get a client id by itself.
                 "registration": if a.cimd_supported || a.registration_endpoint.is_some() { "automatic" } else { "manual" },
             })
         }

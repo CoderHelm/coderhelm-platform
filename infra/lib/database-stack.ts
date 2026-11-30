@@ -45,19 +45,19 @@ export class DatabaseStack extends cdk.Stack {
     // KMS key for DynamoDB encryption
     this.encryptionKey = new kms.Key(this, "TableKey", {
       alias: `${props.cfg.prefix}-dynamo`,
-      description: "Coderhelm DynamoDB encryption key",
+      description: "CoderHelm DynamoDB encryption key",
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       pendingWindow: KEY_PENDING_WINDOW,
       policy: hostedKeyPolicy(this, props.cfg, "symmetric"),
     });
 
-    // KMS key that seals the keys teams give Coderhelm for their own systems
+    // KMS key that seals the keys teams give CoderHelm for their own systems
     // (data sources). Separate from the table key so each service gets only the
     // direction it needs: the gateway seals and opens, the worker only opens.
     this.secretsKey = new kms.Key(this, "SecretsKey", {
       alias: `${props.cfg.prefix}-secrets`,
-      description: "Coderhelm: seals team-provided keys for data sources",
+      description: "CoderHelm: seals team-provided keys for data sources",
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       pendingWindow: KEY_PENDING_WINDOW,

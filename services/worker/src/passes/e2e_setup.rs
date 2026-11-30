@@ -50,7 +50,7 @@ fn error_words(e: &str) -> String {
     if lower.contains("workflow")
         && (lower.contains("refusing") || lower.contains("403") || lower.contains("permission"))
     {
-        return "GitHub refused the change: Coderhelm's GitHub app needs the Workflows permission to edit files in .github/workflows. Accept the permission update in your GitHub app settings, or use Do it myself.".into();
+        return "GitHub refused the change: CoderHelm's GitHub app needs the Workflows permission to edit files in .github/workflows. Accept the permission update in your GitHub app settings, or use Do it myself.".into();
     }
     common::truncate_str(e, 300).to_string()
 }

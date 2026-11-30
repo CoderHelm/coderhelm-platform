@@ -72,7 +72,7 @@ pub async fn save_token(
         Kind::Confluence => save_confluence(state, claims, body).await,
         Kind::GoogleDrive => Err(fail(
             StatusCode::BAD_REQUEST,
-            "Google Drive connects only through Google sign-in: ask whoever runs Coderhelm to set it up.",
+            "Google Drive connects only through Google sign-in: ask whoever runs CoderHelm to set it up.",
         )),
         _ => Err(fail(
             StatusCode::BAD_REQUEST,
@@ -205,12 +205,12 @@ pub async fn sign_in_apps(
     let redirect = super::mcp_servers::redirect_uri(&state.config.stage);
     let mut apps: Vec<Value> = Vec::new();
     for k in [Kind::Notion, Kind::Confluence, Kind::GoogleDrive] {
-        // A hybrid install may sign in through Coderhelm's own app instead.
+        // A hybrid install may sign in through CoderHelm's own app instead.
         let brokered = super::hybrid_install::brokered(&state, k).await.is_some();
         let source = if app(&state, k).is_set() || !brokered {
             app_source(&state.secrets, k)
         } else {
-            "Coderhelm's app (hybrid)"
+            "CoderHelm's app (hybrid)"
         };
         apps.push(app_row(
             k,

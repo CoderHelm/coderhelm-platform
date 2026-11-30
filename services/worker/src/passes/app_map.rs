@@ -1142,7 +1142,7 @@ async fn step(
                         result["architecture"].to_string()
                     },
                 ),
-                ("What Coderhelm already knows about each repository", known),
+                ("What CoderHelm already knows about each repository", known),
             ];
             let answer = run_job(
                 state,

@@ -197,7 +197,7 @@ pub fn facts_markdown(ev: &Evidence) -> String {
         ));
     }
     if ev.location.is_empty() {
-        s.push_str("Reports: the team hasn't said where this repository's test reports are kept (Tests settings), so only the run's GitHub Actions artifacts and Coderhelm's own test history were read.\n");
+        s.push_str("Reports: the team hasn't said where this repository's test reports are kept (Tests settings), so only the run's GitHub Actions artifacts and CoderHelm's own test history were read.\n");
     } else {
         s.push_str(&format!("Reports are kept at `{}`.\n", ev.location));
     }
@@ -923,7 +923,7 @@ pub(crate) async fn open_s3(
     None
 }
 
-/// Runs and outcomes from Coderhelm's own test history (teams with test
+/// Runs and outcomes from CoderHelm's own test history (teams with test
 /// tracking on), for the tests `names`.
 async fn store_history(
     state: &WorkerState,
@@ -2845,7 +2845,7 @@ pub async fn ready_gate(
             g.noted = sha.clone();
             let how = if no_repeat {
                 format!(
-                    " No repeat run could start: the end-to-end workflow has no `workflow_dispatch` input for repeats and no test address is set in Tests settings. Run the affected test about {} times (Playwright: `--repeat-each={}`) and mark this ready yourself, or add a `repeat_each` input so Coderhelm can.",
+                    " No repeat run could start: the end-to-end workflow has no `workflow_dispatch` input for repeats and no test address is set in Tests settings. Run the affected test about {} times (Playwright: `--repeat-each={}`) and mark this ready yourself, or add a `repeat_each` input so CoderHelm can.",
                     test_package::REPEAT_RUNS,
                     test_package::REPEAT_RUNS
                 )

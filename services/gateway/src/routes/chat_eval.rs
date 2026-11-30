@@ -1007,7 +1007,7 @@ mod tests {
                     );
                     say(&format!(
                         "HAR-27 is In Review, assigned to Dana Ruiz, last changed 2026-11-12 [{t}]. Its pull request #88 is open: \
-                         the build passed and the e2e checks are still running, with an approval [{p}]. Coderhelm's run on it is \
+                         the build passed and the e2e checks are still running, with an approval [{p}]. CoderHelm's run on it is \
                          waiting on the pull request's CI checks, last updated 2026-11-12 [{r}]."
                     ))
                 }),
@@ -1062,7 +1062,7 @@ mod tests {
                 Box::new(|_| calls("a", work::TICKETS, json!({"key": "OTH-9"}))),
                 Box::new(|_| calls("b", work::RUNS, json!({"ticket": "OTH-9"}))),
                 Box::new(|_| {
-                    say("I looked for OTH-9 in the team's tickets and Coderhelm's runs and found no ticket by that key that you can see.")
+                    say("I looked for OTH-9 in the team's tickets and CoderHelm's runs and found no ticket by that key that you can see.")
                 }),
             ],
         }

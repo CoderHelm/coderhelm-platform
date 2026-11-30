@@ -2163,7 +2163,7 @@ mod tests {
                     FileStatus::Failed,
                     "2026-11-01",
                 );
-                f.error = "Sanity is limiting how fast Coderhelm reads.".into();
+                f.error = "Sanity is limiting how fast CoderHelm reads.".into();
                 f.reason = "rate_limited".into();
                 f.retry_at = format!("2026-11-11T12:{:02}:00+00:00", 10 + i % 40);
                 f

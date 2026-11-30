@@ -85,7 +85,7 @@ pub trait Keys: Send + Sync {
 pub fn too_large(what: &str, len: usize) -> Option<String> {
     (len > MAX_SEALED_BYTES).then(|| {
         format!(
-            "{what} came to {} KB, over the {} KB Coderhelm can store for one value, so nothing was saved.",
+            "{what} came to {} KB, over the {} KB CoderHelm can store for one value, so nothing was saved.",
             len.div_ceil(1024),
             MAX_SEALED_BYTES / 1024
         )

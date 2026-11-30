@@ -61,7 +61,7 @@ pub const ALWAYS_REGISTERED: &[&str] = &[
 pub const REGISTER_AGAIN: &str = "register_again";
 
 /// Words for a team with no Jira connection at all.
-pub const NOT_CONNECTED: &str = "Jira isn't connected to Coderhelm";
+pub const NOT_CONNECTED: &str = "Jira isn't connected to CoderHelm";
 
 fn text(item: &Item, k: &str) -> String {
     item.get(k)
@@ -78,7 +78,7 @@ fn link(item: &Item, k: &str) -> Option<String> {
 /// The team's Jira connection, as every reader sees it.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Connection {
-    /// The Coderhelm app registered on a site: its comment trigger and the
+    /// The CoderHelm app registered on a site: its comment trigger and the
     /// shared secret are kept.
     pub app: bool,
     /// A plain Jira webhook is set up (the `JIRA_SECRET` record).
@@ -107,7 +107,7 @@ pub enum Gap {
     /// No Jira connection at all.
     NotConnected,
     /// The app is connected but hasn't registered its ticket lookup with
-    /// Coderhelm yet (it gained it after it registered).
+    /// CoderHelm yet (it gained it after it registered).
     LookupNotRegistered,
     /// Only a plain Jira webhook is set up: it sends events, it can't be
     /// asked for tickets.
@@ -119,8 +119,8 @@ impl Gap {
     pub fn words(self) -> &'static str {
         match self {
             Gap::NotConnected => NOT_CONNECTED,
-            Gap::LookupNotRegistered => "Jira is connected, but the Coderhelm app on the Jira site hasn't registered its ticket lookup with Coderhelm yet, so tickets can't be looked up on demand right now (Coderhelm has asked the app to register it again, which usually takes a minute)",
-            Gap::WebhookOnly => "Jira is connected through a Jira webhook, which sends Coderhelm ticket events but can't be asked for tickets (the Coderhelm app in Jira adds ticket lookups)",
+            Gap::LookupNotRegistered => "Jira is connected, but the CoderHelm app on the Jira site hasn't registered its ticket lookup with CoderHelm yet, so tickets can't be looked up on demand right now (CoderHelm has asked the app to register it again, which usually takes a minute)",
+            Gap::WebhookOnly => "Jira is connected through a Jira webhook, which sends CoderHelm ticket events but can't be asked for tickets (the CoderHelm app in Jira adds ticket lookups)",
         }
     }
 }

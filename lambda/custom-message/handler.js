@@ -21,9 +21,9 @@ function pick(triggerSource) {
   switch (triggerSource) {
     case "CustomMessage_SignUp":
     case "CustomMessage_ResendCode":
-      return { template: `${PREFIX}-verify-email`, subject: "Verify your Coderhelm email" };
+      return { template: `${PREFIX}-verify-email`, subject: "Verify your CoderHelm email" };
     case "CustomMessage_ForgotPassword":
-      return { template: `${PREFIX}-reset-password`, subject: "Reset your Coderhelm password" };
+      return { template: `${PREFIX}-reset-password`, subject: "Reset your CoderHelm password" };
     default:
       return null;
   }

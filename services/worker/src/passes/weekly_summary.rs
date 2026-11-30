@@ -1,4 +1,4 @@
-//! The weekly summary email: what Coderhelm did for a team in the seven whole
+//! The weekly summary email: what CoderHelm did for a team in the seven whole
 //! UTC days before the send (Monday to Sunday for the Monday send).
 //!
 //! A schedule drops `{"type":"weekly_summary"}` on the ticket queue every
@@ -55,18 +55,18 @@ fn unsubscribe_mailto() -> String {
 fn site_line_html(t3: &str) -> String {
     match common::public_urls::site_url() {
         Some(site) => format!(
-            "Coderhelm&nbsp;·&nbsp;<a href=\"{site}\" class=\"t3\" style=\"color:{t3};text-decoration:none\">{host}</a>&nbsp;·&nbsp;<a href=\"{site}/privacy\" class=\"t3\" style=\"color:{t3};text-decoration:none\">Privacy</a>",
+            "CoderHelm&nbsp;·&nbsp;<a href=\"{site}\" class=\"t3\" style=\"color:{t3};text-decoration:none\">{host}</a>&nbsp;·&nbsp;<a href=\"{site}/privacy\" class=\"t3\" style=\"color:{t3};text-decoration:none\">Privacy</a>",
             host = common::public_urls::host_of(site),
         ),
-        None => "Coderhelm".to_string(),
+        None => "CoderHelm".to_string(),
     }
 }
 
 /// The email's last line (text).
 fn site_line_text() -> String {
     match common::public_urls::site_url() {
-        Some(site) => format!("Coderhelm · {site}"),
-        None => "Coderhelm".to_string(),
+        Some(site) => format!("CoderHelm · {site}"),
+        None => "CoderHelm".to_string(),
     }
 }
 
@@ -87,7 +87,7 @@ pub struct MergedPr {
 pub enum Waiting {
     /// The run stopped to ask a question.
     Input,
-    /// The PR is open and done on Coderhelm's side.
+    /// The PR is open and done on CoderHelm's side.
     Review,
 }
 
@@ -125,10 +125,10 @@ pub struct RunStats {
     /// PRs merged in the week (one per PR), whenever their run started.
     pub merged: u64,
     pub top_merged: Vec<MergedPr>,
-    /// CI fixes Coderhelm pushed in the week, and on how many PRs.
+    /// CI fixes CoderHelm pushed in the week, and on how many PRs.
     pub ci_fix_pushes: u64,
     pub ci_fix_prs: u64,
-    /// PRs Coderhelm handed to a person in the week because it could not get
+    /// PRs CoderHelm handed to a person in the week because it could not get
     /// CI green.
     pub ci_handed_off: u64,
     /// Waiting on a person, most recent first, at most `TOP_ATTENTION`.
@@ -1240,22 +1240,22 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
     let fact = |cd: &Card| format!("{} {}", cd.value, cd.label);
     let (subject, headline) = match cs.as_slice() {
         [] => (
-            "Your Coderhelm week: a quiet one".to_string(),
-            "A quiet week on Coderhelm".to_string(),
+            "Your CoderHelm week: a quiet one".to_string(),
+            "A quiet week on CoderHelm".to_string(),
         ),
         [a] => (
-            format!("Your Coderhelm week: {}", fact(a)),
-            format!("Your week on Coderhelm: {}", fact(a)),
+            format!("Your CoderHelm week: {}", fact(a)),
+            format!("Your week on CoderHelm: {}", fact(a)),
         ),
         [a, b, ..] => (
-            format!("Your Coderhelm week: {} and {}", fact(a), fact(b)),
-            format!("Your week on Coderhelm: {}", fact(a)),
+            format!("Your CoderHelm week: {} and {}", fact(a), fact(b)),
+            format!("Your week on CoderHelm: {}", fact(a)),
         ),
     };
     let intro = if has_data {
-        format!("Here is what Coderhelm did for {team} this week.")
+        format!("Here is what CoderHelm did for {team} this week.")
     } else {
-        format!("Nothing happened in Coderhelm for {team} from {when}.")
+        format!("Nothing happened in CoderHelm for {team} from {when}.")
     };
     let preview = if r.attention_total > 0 {
         format!(
@@ -1305,7 +1305,7 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
     // ── Plain text ──
     let mut text = format!("{headline}\n{team} · {when}\n");
     if !has_data {
-        text.push_str("\nNothing happened in Coderhelm this week.\n");
+        text.push_str("\nNothing happened in CoderHelm this week.\n");
     }
     if !cs.is_empty() {
         text.push('\n');
@@ -1385,8 +1385,8 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
     }
     let _ = write!(
         text,
-        "\nOpen Coderhelm: {app}/\n\n--\nYou get this every Monday because weekly summaries are on \
-         for your Coderhelm account.\nManage notifications: {app}/settings/notifications/\n\
+        "\nOpen CoderHelm: {app}/\n\n--\nYou get this every Monday because weekly summaries are on \
+         for your CoderHelm account.\nManage notifications: {app}/settings/notifications/\n\
          Unsubscribe from weekly summaries: {unsubscribe_url}\n{site}\n",
         site = site_line_text(),
     );
@@ -1400,7 +1400,7 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
         match cs.first() {
             // The number and what it counts stay on one line.
             Some(a) => format!(
-                "Your week on Coderhelm: {}",
+                "Your week on CoderHelm: {}",
                 esc(&fact(a)).replace(' ', "&nbsp;")
             ),
             None => no_orphan(&esc(&headline)),
@@ -1549,7 +1549,7 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
     let _ = write!(
         rows,
         r#"<tr><td class="px" style="padding:4px 40px 40px">{}</td></tr>"#,
-        button("Open Coderhelm", &format!("{app}/"))
+        button("Open CoderHelm", &format!("{app}/"))
     );
 
     let html = format!(
@@ -1574,14 +1574,14 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
 <!--[if mso]><table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
 <div style="max-width:600px;margin:0 auto">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-<td style="padding:0 4px 20px;font-family:{MONO};font-size:18px;line-height:24px;font-weight:700;white-space:nowrap"><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span><span style="color:{blue};letter-spacing:-0.08em">/</span><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span>&nbsp;<span class="t1" style="color:{t1};letter-spacing:-0.02em">Coderhelm</span></td>
+<td style="padding:0 4px 20px;font-family:{MONO};font-size:18px;line-height:24px;font-weight:700;white-space:nowrap"><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span><span style="color:{blue};letter-spacing:-0.08em">/</span><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span>&nbsp;<span class="t1" style="color:{t1};letter-spacing:-0.02em">CoderHelm</span></td>
 <td align="right" class="t3" style="padding:0 4px 20px;font-size:13px;line-height:24px;color:{t3}">{when}</td>
 </tr></table>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-card" bgcolor="{card}" style="width:100%;background:{card};border:1px solid {border};border-radius:16px;border-collapse:separate">
 {rows}
 </table>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" class="t3" style="padding:28px 24px 0;font-size:13px;line-height:20px;color:{t3}">
-<p style="margin:0">You get this every Monday because weekly summaries are on for your Coderhelm account.</p>
+<p style="margin:0">You get this every Monday because weekly summaries are on for your CoderHelm account.</p>
 <p style="margin:8px 0 0"><a href="{app}/settings/notifications/" class="t2" style="color:{t2};text-decoration:underline;white-space:nowrap">Manage notifications</a> &nbsp;·&nbsp; <a href="{unsub}" class="t2" style="color:{t2};text-decoration:underline;white-space:nowrap">Unsubscribe from weekly summaries</a></p>
 <p style="margin:16px 0 0">{site_line}</p>
 </td></tr></table>
@@ -3072,7 +3072,7 @@ mod tests {
         let e = render(&sm, Access::Admin, LINK);
         assert!(e.has_data);
         assert!(e.html.contains(">Reviews<"));
-        assert_eq!(e.subject, "Your Coderhelm week: 1 PR reviewed");
+        assert_eq!(e.subject, "Your CoderHelm week: 1 PR reviewed");
         for gone in [
             "Needs your attention",
             "Merged this week",
@@ -3117,11 +3117,11 @@ mod tests {
             .contains(&format!("Unsubscribe from weekly summaries: {LINK}")));
         assert_eq!(
             e.subject,
-            "Your Coderhelm week: 14 PRs merged and 12 runs completed"
+            "Your CoderHelm week: 14 PRs merged and 12 runs completed"
         );
         assert!(e
             .html
-            .contains("Your week on Coderhelm: 14&nbsp;PRs&nbsp;merged"));
+            .contains("Your week on CoderHelm: 14&nbsp;PRs&nbsp;merged"));
         assert!(e.html.contains("Oct 12 – 18, 2026"));
         // Five merged PRs by name, the rest counted.
         assert!(e.html.contains("and 9 more"));

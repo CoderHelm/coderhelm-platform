@@ -1,13 +1,13 @@
 //! Reaching a team's AWS account: its logs and its databases.
 //!
-//! The team creates a role in its own account that Coderhelm may use, with a
-//! private ID only that team is given (so nobody else using Coderhelm can point
+//! The team creates a role in its own account that CoderHelm may use, with a
+//! private ID only that team is given (so nobody else using CoderHelm can point
 //! it at their role), and with permissions that only read. The role and all
 //! its permissions come from one CloudFormation template
 //! (`infra/cfn/coderhelm-log-reader.yaml`, `CoderHelmLogReader`); a database
 //! or a warehouse also needs a read-only user inside it, which the script a
 //! team pastes into AWS CloudShell makes ([`setup_script`]) before it creates
-//! or updates that stack. It prints a line they paste back into Coderhelm
+//! or updates that stack. It prints a line they paste back into CoderHelm
 //! ([`parse_setup_code`]). Roles the older script made (`CoderhelmReadOnly`)
 //! are still accepted, and move to the stack's role
 //! (`crate::role_move`).
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::StepError;
 
-/// Every role Coderhelm can use starts with this name. Coderhelm's own
+/// Every role CoderHelm can use starts with this name. CoderHelm's own
 /// permission to take on roles is limited to it, so it can't be pointed at an
 /// unrelated role in someone's account.
 pub const ROLE_PREFIX: &str = "CoderhelmReadOnly";
@@ -37,7 +37,7 @@ const SESSION_SECONDS: i32 = 900;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwsTarget {
     pub role_arn: String,
-    /// The team's private ID. Always set by Coderhelm from its own records,
+    /// The team's private ID. Always set by CoderHelm from its own records,
     /// never taken from anything a person pastes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub external_id: String,
@@ -58,7 +58,7 @@ pub struct AwsTarget {
     /// The Redshift cluster's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cluster_id: String,
-    /// The Redshift user Coderhelm signs in as, with no password.
+    /// The Redshift user CoderHelm signs in as, with no password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub db_user: String,
     /// Redshift databases the team shared.
@@ -156,7 +156,7 @@ pub fn check_role_arn(arn: &str) -> Result<(), StepError> {
     if ok {
         Ok(())
     } else {
-        Err(bad("That isn't a Coderhelm read-only role.", fix))
+        Err(bad("That isn't a CoderHelm read-only role.", fix))
     }
 }
 
@@ -256,7 +256,7 @@ fn check_warehouse(t: &AwsTarget) -> Result<(), StepError> {
     }
     if t.db_user != DB_USER {
         return Err(bad(
-            format!("Coderhelm only signs in to a warehouse as {DB_USER}."),
+            format!("CoderHelm only signs in to a warehouse as {DB_USER}."),
             "Run the setup script again and choose the warehouse.",
         ));
     }
@@ -289,7 +289,7 @@ pub fn parse_setup_code(code: &str) -> Result<AwsTarget, StepError> {
     Ok(t)
 }
 
-/// A new private ID for a team. Kept by Coderhelm; the team never chooses it.
+/// A new private ID for a team. Kept by CoderHelm; the team never chooses it.
 pub fn new_external_id() -> String {
     format!("coderhelm-{}{}", ulid::Ulid::new(), ulid::Ulid::new()).to_lowercase()
 }
@@ -323,15 +323,15 @@ STACK={stack}
 TEMPLATE_URL='{template_url}'
 REGION="${{AWS_REGION:-us-east-1}}"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-echo "Setting up read-only access for Coderhelm in account $ACCOUNT ($REGION)..."
+echo "Setting up read-only access for CoderHelm in account $ACCOUNT ($REGION)..."
 DB_ARN=""; RS_ID=""; DB_PART=""; RS_PART=""
 CLUSTERS=$(aws rds describe-db-clusters --region "$REGION" --query "DBClusters[?Engine=='aurora-postgresql' && HttpEndpointEnabled].DBClusterIdentifier" --output text | tr '\t' '\n' | sed '/^$/d')
 if [ -n "$CLUSTERS" ]; then
   echo
-  echo "Databases Coderhelm can read from (PostgreSQL with the Data API on):"
+  echo "Databases CoderHelm can read from (PostgreSQL with the Data API on):"
   i=0; for c in $CLUSTERS; do i=$((i+1)); echo "  $i) $c"; done
   echo "  0) none for now"
-  read -r -p "Which one should Coderhelm read? [0-$i]: " PICK </dev/tty
+  read -r -p "Which one should CoderHelm read? [0-$i]: " PICK </dev/tty
   if [ "${{PICK:-0}}" -gt 0 ] 2>/dev/null; then
     CLUSTER_ID=$(echo "$CLUSTERS" | sed -n "${{PICK}}p")
     if [ -z "$CLUSTER_ID" ]; then echo "There is no database number $PICK. Run the script again."; exit 1; fi
@@ -362,7 +362,7 @@ if [ -n "$CLUSTERS" ]; then
     if aws secretsmanager describe-secret --region "$REGION" --secret-id "$SECRET_NAME" >/dev/null 2>&1; then
       aws secretsmanager put-secret-value --region "$REGION" --secret-id "$SECRET_NAME" --secret-string "$SECRET_VALUE" >/dev/null
     else
-      aws secretsmanager create-secret --region "$REGION" --name "$SECRET_NAME" --description "Coderhelm read-only database user" --secret-string "$SECRET_VALUE" >/dev/null
+      aws secretsmanager create-secret --region "$REGION" --name "$SECRET_NAME" --description "CoderHelm read-only database user" --secret-string "$SECRET_VALUE" >/dev/null
     fi
     SECRET_ARN=$(aws secretsmanager describe-secret --region "$REGION" --secret-id "$SECRET_NAME" --query ARN --output text)
     DB_ARN="$CLUSTER_ARN"
@@ -373,10 +373,10 @@ fi
 WAREHOUSES=$(aws redshift describe-clusters --region "$REGION" --query 'Clusters[].ClusterIdentifier' --output text 2>/dev/null | tr '\t' '\n' | sed '/^$/d')
 if [ -n "$WAREHOUSES" ]; then
   echo
-  echo "Redshift warehouses Coderhelm can read from:"
+  echo "Redshift warehouses CoderHelm can read from:"
   i=0; for c in $WAREHOUSES; do i=$((i+1)); echo "  $i) $c"; done
   echo "  0) none for now"
-  read -r -p "Which one should Coderhelm read? [0-$i]: " PICK </dev/tty
+  read -r -p "Which one should CoderHelm read? [0-$i]: " PICK </dev/tty
   if [ "${{PICK:-0}}" -gt 0 ] 2>/dev/null; then
     RS_ID=$(echo "$WAREHOUSES" | sed -n "${{PICK}}p")
     if [ -z "$RS_ID" ]; then echo "There is no warehouse number $PICK. Run the script again."; exit 1; fi
@@ -444,7 +444,7 @@ ROLE_ARN=$(aws iam get-role --role-name "$ROLE" --query Role.Arn --output text)
 echo "Role ready: $ROLE_ARN (it reads; the only change it may make is an Athena query's results, only when you turn WAF logs on)."
 CODE=$(printf '{{"role_arn":"%s","region":"%s"%s%s}}' "$ROLE_ARN" "$REGION" "$DB_PART" "$RS_PART" | base64 | tr -d '\n')
 echo
-echo "Done. Copy this whole line and paste it into Coderhelm:"
+echo "Done. Copy this whole line and paste it into CoderHelm:"
 echo
 echo "coderhelm:$CODE"
 echo
@@ -671,7 +671,7 @@ pub async fn assume_exact(
             tracing::info!(code = %code, error = %why, "Could not take on a team's role");
             StepError::new(
                 "sign_in",
-                format!("Coderhelm couldn't use the role in your AWS account ({why})."),
+                format!("CoderHelm couldn't use the role in your AWS account ({why})."),
                 "Run the setup script again in AWS CloudShell. If someone changed or removed the role, the script puts it back.",
             )
         })?;
@@ -690,7 +690,7 @@ pub async fn assume_exact(
 }
 
 /// True when the role can be used WITHOUT the team's private ID, which would
-/// let anyone using Coderhelm reach it. Connecting is refused when it can.
+/// let anyone using CoderHelm reach it. Connecting is refused when it can.
 pub async fn opens_without_private_id(sts: &aws_sdk_sts::Client, target: &AwsTarget) -> bool {
     sts.assume_role()
         .role_arn(&target.role_arn)
@@ -720,7 +720,7 @@ pub fn logs_client(s: &Session) -> aws_sdk_cloudwatchlogs::Client {
 }
 
 /// S3 through the team's read-only role: only to read the test reports a
-/// team pointed Coderhelm at (`crate::e2e::report_source`).
+/// team pointed CoderHelm at (`crate::e2e::report_source`).
 pub fn s3_client(s: &Session) -> aws_sdk_s3::Client {
     use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
     let creds = Credentials::new(

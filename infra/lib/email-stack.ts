@@ -101,7 +101,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "WelcomeTemplate", {
       template: {
         templateName: `${prefix}-welcome`,
-        subjectPart: "Welcome to Coderhelm: your AI coding agent is ready",
+        subjectPart: "Welcome to CoderHelm: your AI coding agent is ready",
         htmlPart: fill(WELCOME_HTML),
         textPart: fill(WELCOME_TEXT),
       },
@@ -110,7 +110,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "RunCompleteTemplate", {
       template: {
         templateName: `${prefix}-run-complete`,
-        subjectPart: "Coderhelm completed: {{title}}",
+        subjectPart: "CoderHelm completed: {{title}}",
         htmlPart: fill(RUN_COMPLETE_HTML),
         textPart: fill(RUN_COMPLETE_TEXT),
       },
@@ -119,7 +119,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "RunFailedTemplate", {
       template: {
         templateName: `${prefix}-run-failed`,
-        subjectPart: "Coderhelm failed: {{title}}",
+        subjectPart: "CoderHelm failed: {{title}}",
         htmlPart: fill(RUN_FAILED_HTML),
         textPart: fill(RUN_FAILED_TEXT),
       },
@@ -138,7 +138,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "WeeklySummaryTemplate", {
       template: {
         templateName: `${prefix}-weekly-summary`,
-        subjectPart: "Your Coderhelm weekly summary",
+        subjectPart: "Your CoderHelm weekly summary",
         htmlPart: fill(WEEKLY_SUMMARY_HTML),
         textPart: fill(WEEKLY_SUMMARY_TEXT),
       },
@@ -149,7 +149,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "ResetPasswordTemplate", {
       template: {
         templateName: `${prefix}-reset-password`,
-        subjectPart: "Reset your Coderhelm password",
+        subjectPart: "Reset your CoderHelm password",
         htmlPart: fill(RESET_PASSWORD_HTML),
         textPart: fill(RESET_PASSWORD_TEXT),
       },
@@ -158,7 +158,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "TeamInviteTemplate", {
       template: {
         templateName: `${prefix}-team-invite`,
-        subjectPart: "You've been invited to {{org}} on Coderhelm",
+        subjectPart: "You've been invited to {{org}} on CoderHelm",
         htmlPart: fill(TEAM_INVITE_HTML),
         textPart: fill(TEAM_INVITE_TEXT),
       },
@@ -167,7 +167,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "VerifyEmailTemplate", {
       template: {
         templateName: `${prefix}-verify-email`,
-        subjectPart: "Verify your Coderhelm email",
+        subjectPart: "Verify your CoderHelm email",
         htmlPart: fill(VERIFY_EMAIL_HTML),
         textPart: fill(VERIFY_EMAIL_TEXT),
       },
@@ -176,7 +176,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "PasswordChangedTemplate", {
       template: {
         templateName: `${prefix}-password-changed`,
-        subjectPart: "Your Coderhelm password was changed",
+        subjectPart: "Your CoderHelm password was changed",
         htmlPart: fill(PASSWORD_CHANGED_HTML),
         textPart: fill(PASSWORD_CHANGED_TEXT),
       },
@@ -185,7 +185,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "PasskeyAddedTemplate", {
       template: {
         templateName: `${prefix}-passkey-added`,
-        subjectPart: "A passkey was added to your Coderhelm account",
+        subjectPart: "A passkey was added to your CoderHelm account",
         htmlPart: fill(PASSKEY_ADDED_HTML),
         textPart: fill(PASSKEY_ADDED_TEXT),
       },
@@ -194,7 +194,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "PasskeyRemovedTemplate", {
       template: {
         templateName: `${prefix}-passkey-removed`,
-        subjectPart: "A passkey was removed from your Coderhelm account",
+        subjectPart: "A passkey was removed from your CoderHelm account",
         htmlPart: fill(PASSKEY_REMOVED_HTML),
         textPart: fill(PASSKEY_REMOVED_TEXT),
       },
@@ -205,7 +205,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "TokenWarningTemplate", {
       template: {
         templateName: `${prefix}-token-warning`,
-        subjectPart: "Coderhelm: {{usage_pct}}% of your monthly {{limit_name}} limit used",
+        subjectPart: "CoderHelm: {{usage_pct}}% of your monthly {{limit_name}} limit used",
         htmlPart: fill(TOKEN_WARNING_HTML),
         textPart: fill(TOKEN_WARNING_TEXT),
       },
@@ -214,7 +214,7 @@ export class EmailStack extends cdk.Stack {
     new ses.CfnTemplate(this, "TokenLimitReachedTemplate", {
       template: {
         templateName: `${prefix}-token-limit-reached`,
-        subjectPart: "Coderhelm: monthly {{limit_name}} limit reached",
+        subjectPart: "CoderHelm: monthly {{limit_name}} limit reached",
         htmlPart: fill(TOKEN_LIMIT_REACHED_HTML),
         textPart: fill(TOKEN_LIMIT_REACHED_TEXT),
       },
@@ -263,10 +263,10 @@ const EMAIL_WRAPPER = (body: string) => `<!DOCTYPE html>
 <tr><td align="center">
 <table width="600" cellpadding="0" cellspacing="0" style="background:#111;border-radius:8px;border:1px solid #222">
 <tr><td style="padding:32px 40px 24px">
-  <img src="__LOGO_URL__" width="32" height="32" alt="Coderhelm" style="display:block;margin-bottom:24px">
+  <img src="__LOGO_URL__" width="32" height="32" alt="CoderHelm" style="display:block;margin-bottom:24px">
   ${body}
   <p style="color:#666;font-size:12px;margin-top:32px;padding-top:16px;border-top:1px solid #222">
-    You're receiving this because you have notifications enabled for your Coderhelm account.<br>
+    You're receiving this because you have notifications enabled for your CoderHelm account.<br>
     <a href="__APP_URL__/settings" style="color:#888">Manage notification preferences</a>__PRIVACY_LINK__
   </p>
 </td></tr>
@@ -277,9 +277,9 @@ const EMAIL_WRAPPER = (body: string) => `<!DOCTYPE html>
 </html>`;
 
 const WELCOME_HTML = EMAIL_WRAPPER(`
-  <h1 style="color:#fff;font-size:24px;margin:0 0 16px">Welcome to Coderhelm</h1>
+  <h1 style="color:#fff;font-size:24px;margin:0 0 16px">Welcome to CoderHelm</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6">
-    Your AI coding agent is ready. Connect your GitHub organization and install the Coderhelm app to get started.
+    Your AI coding agent is ready. Connect your GitHub organization and install the CoderHelm app to get started.
   </p>
   <p style="color:#ccc;font-size:15px;line-height:1.6">
     Once installed, assign an issue to <code style="background:#1a1a1a;padding:2px 6px;border-radius:4px;color:#4ade80">coderhelm[bot]</code>
@@ -288,9 +288,9 @@ const WELCOME_HTML = EMAIL_WRAPPER(`
   <a href="__APP_URL__/settings/github" style="display:inline-block;background:#fff;color:#000;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:16px">Connect GitHub</a>
 `);
 
-const WELCOME_TEXT = `Welcome to Coderhelm!
+const WELCOME_TEXT = `Welcome to CoderHelm!
 
-Your AI coding agent is ready. Connect your GitHub organization and install the Coderhelm app to get started.
+Your AI coding agent is ready. Connect your GitHub organization and install the CoderHelm app to get started.
 
 Once installed, assign an issue to coderhelm[bot] or add the "coderhelm" label.
 
@@ -388,7 +388,7 @@ const TOKEN_WARNING_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#f59e0b;font-size:20px;margin:0 0 16px">{{usage_pct}}% of your {{limit_name}} limit used</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
     Your team has used <strong style="color:#fff">{{used_tokens}}</strong> of its <strong style="color:#fff">{{limit_tokens}}</strong> monthly {{limit_name}} limit for {{month}}.
-    When it reaches the limit, Coderhelm stops starting new work until the month ends or the limit is raised.
+    When it reaches the limit, CoderHelm stops starting new work until the month ends or the limit is raised.
   </p>
   <a href="__APP_URL__/settings/budget" style="display:inline-block;background:#fff;color:#000;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:8px">Review token limits</a>
 `);
@@ -396,7 +396,7 @@ const TOKEN_WARNING_HTML = EMAIL_WRAPPER(`
 const TOKEN_WARNING_TEXT = `{{usage_pct}}% of your {{limit_name}} limit used
 
 Your team has used {{used_tokens}} of its {{limit_tokens}} monthly {{limit_name}} limit for {{month}}.
-When it reaches the limit, Coderhelm stops starting new work until the month ends or the limit is raised.
+When it reaches the limit, CoderHelm stops starting new work until the month ends or the limit is raised.
 
 Token limits: __APP_URL__/settings/budget`;
 
@@ -404,7 +404,7 @@ const TOKEN_LIMIT_REACHED_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#ef4444;font-size:20px;margin:0 0 16px">Monthly {{limit_name}} limit reached</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
     Your team has used <strong style="color:#fff">{{used_tokens}}</strong> of its <strong style="color:#fff">{{limit_tokens}}</strong> monthly {{limit_name}} limit for {{month}}.
-    Coderhelm won't start new work until the month ends or an admin raises or clears this limit.
+    CoderHelm won't start new work until the month ends or an admin raises or clears this limit.
   </p>
   <a href="__APP_URL__/settings/budget" style="display:inline-block;background:#fff;color:#000;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:8px">Review token limits</a>
 `);
@@ -412,7 +412,7 @@ const TOKEN_LIMIT_REACHED_HTML = EMAIL_WRAPPER(`
 const TOKEN_LIMIT_REACHED_TEXT = `Monthly {{limit_name}} limit reached
 
 Your team has used {{used_tokens}} of its {{limit_tokens}} monthly {{limit_name}} limit for {{month}}.
-Coderhelm won't start new work until the month ends or an admin raises or clears this limit.
+CoderHelm won't start new work until the month ends or an admin raises or clears this limit.
 
 Token limits: __APP_URL__/settings/budget`;
 
@@ -421,7 +421,7 @@ Token limits: __APP_URL__/settings/budget`;
 const RESET_PASSWORD_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Reset your password</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    Use the code below to reset your Coderhelm password. This code expires in 15 minutes.
+    Use the code below to reset your CoderHelm password. This code expires in 15 minutes.
   </p>
   <div style="background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:20px;text-align:center;margin:24px 0">
     <span style="color:#fff;font-size:32px;font-weight:700;letter-spacing:8px;font-family:monospace">{{code}}</span>
@@ -431,7 +431,7 @@ const RESET_PASSWORD_HTML = EMAIL_WRAPPER(`
   </p>
 `);
 
-const RESET_PASSWORD_TEXT = `Reset your Coderhelm password
+const RESET_PASSWORD_TEXT = `Reset your CoderHelm password
 
 Your reset code: {{code}}
 
@@ -440,15 +440,15 @@ This code expires in 15 minutes. If you didn't request this, ignore this email.`
 const TEAM_INVITE_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">You've been invited</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    <strong style="color:#fff">{{inviter}}</strong> has invited you to join <strong style="color:#fff">{{org}}</strong> on Coderhelm as a <strong style="color:#fff">{{role}}</strong>.
+    <strong style="color:#fff">{{inviter}}</strong> has invited you to join <strong style="color:#fff">{{org}}</strong> on CoderHelm as a <strong style="color:#fff">{{role}}</strong>.
   </p>
   <p style="color:#ccc;font-size:15px;line-height:1.6">
-    Coderhelm is an AI coding agent that turns GitHub issues and Jira tickets into production-ready pull requests.
+    CoderHelm is an AI coding agent that turns GitHub issues and Jira tickets into production-ready pull requests.
   </p>
   <a href="__APP_URL__" style="display:inline-block;background:#fff;color:#000;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:16px">Accept Invite</a>
 `);
 
-const TEAM_INVITE_TEXT = `You've been invited to {{org}} on Coderhelm
+const TEAM_INVITE_TEXT = `You've been invited to {{org}} on CoderHelm
 
 {{inviter}} invited you as a {{role}}.
 
@@ -457,26 +457,26 @@ Accept your invite: __APP_URL__`;
 const VERIFY_EMAIL_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Verify your email</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    Enter the code below to verify your Coderhelm account.
+    Enter the code below to verify your CoderHelm account.
   </p>
   <div style="background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:20px;text-align:center;margin:24px 0">
     <span style="color:#fff;font-size:32px;font-weight:700;letter-spacing:8px;font-family:monospace">{{code}}</span>
   </div>
   <p style="color:#888;font-size:14px;line-height:1.6">
-    If you didn't create a Coderhelm account, you can safely ignore this email.
+    If you didn't create a CoderHelm account, you can safely ignore this email.
   </p>
 `);
 
-const VERIFY_EMAIL_TEXT = `Verify your Coderhelm email
+const VERIFY_EMAIL_TEXT = `Verify your CoderHelm email
 
 Your verification code: {{code}}
 
-If you didn't create a Coderhelm account, ignore this email.`;
+If you didn't create a CoderHelm account, ignore this email.`;
 
 const PASSWORD_CHANGED_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Your password was changed</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    The password for your Coderhelm account (<strong style="color:#fff">{{email}}</strong>) was just changed.
+    The password for your CoderHelm account (<strong style="color:#fff">{{email}}</strong>) was just changed.
   </p>
   <p style="color:#ccc;font-size:15px;line-height:1.6">
     If you made this change, no further action is needed.
@@ -486,7 +486,7 @@ const PASSWORD_CHANGED_HTML = EMAIL_WRAPPER(`
   </p>
 `);
 
-const PASSWORD_CHANGED_TEXT = `Your Coderhelm password was changed
+const PASSWORD_CHANGED_TEXT = `Your CoderHelm password was changed
 
 The password for your account ({{email}}) was just changed.
 
@@ -498,7 +498,7 @@ Contact: __SUPPORT_INBOX__`;
 const PASSKEY_ADDED_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Passkey added to your account</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    A new passkey was registered on your Coderhelm account (<strong style="color:#fff">{{email}}</strong>).
+    A new passkey was registered on your CoderHelm account (<strong style="color:#fff">{{email}}</strong>).
   </p>
   <table style="width:100%;border-collapse:collapse;margin:16px 0">
     <tr><td style="color:#888;padding:4px 0;font-size:14px">Device</td><td style="color:#fff;padding:4px 0;font-size:14px">{{device_name}}</td></tr>
@@ -512,7 +512,7 @@ const PASSKEY_ADDED_HTML = EMAIL_WRAPPER(`
   </p>
 `);
 
-const PASSKEY_ADDED_TEXT = `Passkey added to your Coderhelm account
+const PASSKEY_ADDED_TEXT = `Passkey added to your CoderHelm account
 
 A new passkey was registered on your account ({{email}}).
 
@@ -525,7 +525,7 @@ If you didn't, review your security settings: __APP_URL__/settings`;
 const PASSKEY_REMOVED_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Passkey removed from your account</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    A passkey was removed from your Coderhelm account (<strong style="color:#fff">{{email}}</strong>).
+    A passkey was removed from your CoderHelm account (<strong style="color:#fff">{{email}}</strong>).
   </p>
   <table style="width:100%;border-collapse:collapse;margin:16px 0">
     <tr><td style="color:#888;padding:4px 0;font-size:14px">Device</td><td style="color:#fff;padding:4px 0;font-size:14px">{{device_name}}</td></tr>
@@ -539,7 +539,7 @@ const PASSKEY_REMOVED_HTML = EMAIL_WRAPPER(`
   </p>
 `);
 
-const PASSKEY_REMOVED_TEXT = `Passkey removed from your Coderhelm account
+const PASSKEY_REMOVED_TEXT = `Passkey removed from your CoderHelm account
 
 A passkey was removed from your account ({{email}}).
 

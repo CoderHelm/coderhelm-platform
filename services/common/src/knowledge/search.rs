@@ -204,7 +204,7 @@ pub struct PackRef {
 pub use super::pack::Shard;
 
 /// Searches a base connected in place ([`super::Backend::Remote`]) where it
-/// lives: the provider ranks, Coderhelm only merges. Takes the team, like
+/// lives: the provider ranks, CoderHelm only merges. Takes the team, like
 /// every [`Store`] method, and reaches the base only with that team's own
 /// access (its role and private ID), so another team's id finds nothing.
 #[async_trait::async_trait]

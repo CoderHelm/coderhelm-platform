@@ -436,7 +436,7 @@ mod tests {
     fn an_organization_that_reads_as_coderhelm_staff_is_refused() {
         for bad in [
             "CoderHelm",
-            "Coder Helm",
+            "Coder Helm", // brand-spelling: allow: a look-alike the check refuses
             "C0derHe1m Labs",
             "Acme Support",
             "Billing",

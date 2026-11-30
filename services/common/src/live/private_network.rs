@@ -321,7 +321,7 @@ pub async fn describe_named(domain: &str, region: &str) -> Result<Option<DomainP
                 return Err(format!("No OpenSearch domain named {domain} in {region} in this AWS account: it was deleted, or it is in another account."));
             }
             return Err(format!(
-                "Coderhelm couldn't read the domain {domain}: {}",
+                "CoderHelm couldn't read the domain {domain}: {}",
                 super::error_detail("", &text)
             ));
         }
@@ -524,7 +524,7 @@ pub fn rule(region: &str, target_group: &str, source_group: &str) -> Rule {
         source_group: source_group.to_string(),
         console_url: format!("https://{region}.console.aws.amazon.com/ec2/home?region={region}#ModifyInboundSecurityGroupRules:securityGroupId={target_group}"),
         command: format!(
-            "aws ec2 authorize-security-group-ingress --region {region} --group-id {target_group} --ip-permissions 'IpProtocol=tcp,FromPort=443,ToPort=443,UserIdGroupPairs=[{{GroupId={source_group},Description=Coderhelm private network read-only lookups}}]'"
+            "aws ec2 authorize-security-group-ingress --region {region} --group-id {target_group} --ip-permissions 'IpProtocol=tcp,FromPort=443,ToPort=443,UserIdGroupPairs=[{{GroupId={source_group},Description=CoderHelm private network read-only lookups}}]'"
         ),
     }
 }

@@ -196,7 +196,7 @@ pub fn build(what: &str, input: &Value, shared: &[String]) -> Result<Get, StepEr
         other => return Err(refused(format!("{other} isn't something this tool reads."))),
     };
     if !allowed_path(&path) {
-        return Err(refused(format!("{path} isn't a path Coderhelm reads.")));
+        return Err(refused(format!("{path} isn't a path CoderHelm reads.")));
     }
     Ok(Get {
         environment,
@@ -217,7 +217,7 @@ pub trait AirflowApi: Send + Sync {
 pub async fn read(api: &dyn AirflowApi, req: &Get) -> Result<(String, usize), StepError> {
     if !allowed_path(&req.path) {
         return Err(refused(format!(
-            "{} isn't a path Coderhelm reads.",
+            "{} isn't a path CoderHelm reads.",
             req.path
         )));
     }

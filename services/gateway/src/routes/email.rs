@@ -32,10 +32,10 @@ fn notifications_url() -> String {
 fn footer() -> String {
     match common::public_urls::site_url() {
         Some(site) => format!(
-            "Coderhelm · <a href=\"{site}\" style=\"color:inherit\">{}</a>",
+            "CoderHelm · <a href=\"{site}\" style=\"color:inherit\">{}</a>",
             common::public_urls::host_of(site)
         ),
-        None => "Coderhelm".to_string(),
+        None => "CoderHelm".to_string(),
     }
 }
 
@@ -201,7 +201,7 @@ fn page(outcome: &Outcome) -> Response {
                 StatusCode::OK,
                 format!("Unsubscribe from weekly summaries for {team}?"),
                 format!(
-                    "<p>You'll stop getting the Monday summary email for {team}. Other Coderhelm \
+                    "<p>You'll stop getting the Monday summary email for {team}. Other CoderHelm \
                      emails stay as they are.</p>\
                      <form method=\"post\"><button class=\"button\" type=\"submit\">Unsubscribe</button></form>\
                      <p class=\"more\">Changed your mind? Just close this page. \
@@ -213,7 +213,7 @@ fn page(outcome: &Outcome) -> Response {
             StatusCode::OK,
             "You're unsubscribed".to_string(),
             format!(
-                "<p>You won't get the weekly summary email from Coderhelm any more. Other \
+                "<p>You won't get the weekly summary email from CoderHelm any more. Other \
                  emails you have on are not affected.</p>\
                  <a class=\"button\" href=\"{notifications}\">Turn it back on</a>"
             ),
@@ -249,8 +249,8 @@ fn page(outcome: &Outcome) -> Response {
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"dark\">\
          <meta name=\"referrer\" content=\"no-referrer\"><meta name=\"robots\" content=\"noindex\">\
-         <title>{title} · Coderhelm</title><style>{STYLE}</style></head><body>\
-         <div class=\"wrap\"><div class=\"mark\" aria-label=\"Coderhelm\"><i>/</i><b>/</b><i>/</i>&nbsp;Coderhelm</div>\
+         <title>{title} · CoderHelm</title><style>{STYLE}</style></head><body>\
+         <div class=\"wrap\"><div class=\"mark\" aria-label=\"CoderHelm\"><i>/</i><b>/</b><i>/</i>&nbsp;CoderHelm</div>\
          <main><h1>{title}</h1>{body}</main>\
          <footer>{footer}</footer>\
          </div></body></html>"

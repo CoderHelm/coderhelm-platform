@@ -466,7 +466,7 @@ pub fn s3_error(code: &str, message: &str, bucket: &str, account: &str) -> Conne
         // private network that has no way to S3.
         "" => ConnectorError::unavailable(
             format!(
-                "Coderhelm couldn't reach S3 ({}). An install in a private network needs a VPC endpoint for S3.",
+                "CoderHelm couldn't reach S3 ({}). An install in a private network needs a VPC endpoint for S3.",
                 crate::truncate_str(message, 160)
             ),
             None,

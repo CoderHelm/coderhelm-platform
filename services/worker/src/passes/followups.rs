@@ -1107,7 +1107,7 @@ async fn file_one(
                 .await;
             match sent {
                 Err(_) => Filed::NotFiled(format!(
-                    "the Coderhelm app on {} didn't answer",
+                    "the CoderHelm app on {} didn't answer",
                     if site.is_empty() {
                         "the Jira site"
                     } else {
@@ -1248,7 +1248,7 @@ pub fn jira_filed(status: u16, v: &Value, site: &str, project: &str) -> Filed {
     };
     let linked = if v["followup"].as_u64() != Some(1) {
         Linked::No(
-            "the site's Coderhelm app is older than the version that links follow-ups".into(),
+            "the site's CoderHelm app is older than the version that links follow-ups".into(),
         )
     } else if v["linked"]["ok"].as_bool() == Some(true) {
         Linked::Yes
