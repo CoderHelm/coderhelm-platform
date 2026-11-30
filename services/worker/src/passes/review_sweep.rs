@@ -44,6 +44,9 @@ pub struct ReviewRecord {
     /// The review as posted, without the rating footer (empty on a record
     /// older than it): a carried approval carries it to a new head.
     pub posted_body: String,
+    /// The reviewer build that wrote the verdict (`review_build`); 0 on a
+    /// record older than the stamp. A carry has its full review's build.
+    pub reviewer_build: u32,
 }
 
 impl ReviewRecord {
@@ -130,6 +133,11 @@ fn record_from_item(i: &HashMap<String, AttributeValue>) -> ReviewRecord {
         fingerprint: serde_json::from_str(&s_of(i, "fingerprint")).ok(),
         holding: serde_json::from_str(&s_of(i, "holding")).unwrap_or_default(),
         posted_body: s_of(i, "posted_body"),
+        reviewer_build: i
+            .get("reviewer_build")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0),
     }
 }
 
@@ -241,6 +249,38 @@ pub fn stuck(
         && age_secs(&n.updated_at, now).is_some_and(|a| a >= STUCK_AFTER_SECS)
         && !reviewed_since)
         .then_some("every retry of the review of this head failed")
+}
+
+/// Why the sweep reviews a PR whose standing request for changes an older
+/// reviewer build wrote (`review_build::stale_hold`).
+pub const OLDER_BUILD: &str =
+    "an older reviewer build wrote the standing request for changes, so it is reviewed again";
+
+/// Why the sweep sends a PR's head for review again, or None: a review that
+/// didn't finish ([`stuck`]), or a request for changes an older reviewer
+/// build left standing. That one needs no wait: the build that wrote it has
+/// been replaced by the deploy the sweep runs on.
+pub fn again(
+    records: &[ReviewRecord],
+    note: Option<&FailureNote>,
+    current_head: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    stuck(records, note, current_head, now)
+        .or_else(|| super::review_build::stale_hold(records).map(|_| OLDER_BUILD))
+}
+
+/// The sweep's once-per-head claim. A verdict an older build left is claimed
+/// per build, so a later build's fix reviews it again.
+pub fn sweep_claim(repo: &str, pr: u64, head: &str, why: &str) -> String {
+    if why == OLDER_BUILD {
+        format!(
+            "REVIEWSWEEP#{repo}#{pr:0>6}#{head}#build{}",
+            super::review_build::REVIEWER_BUILD
+        )
+    } else {
+        format!("REVIEWSWEEP#{repo}#{pr:0>6}#{head}")
+    }
 }
 
 /// What one sweep did.
@@ -413,16 +453,21 @@ async fn sweep_repo(
             }
         }
         let note = failure_note(state, &r.team_id, &r.repo, number).await;
-        let Some(why) = stuck(&records, note.as_ref(), head, now) else {
+        let Some(why) = again(&records, note.as_ref(), head, now) else {
             continue;
         };
-        // Once per head: a review that keeps failing isn't re-run every tick.
-        let claim = format!("REVIEWSWEEP#{}#{number:0>6}#{head}", r.repo);
+        // Once per head: a review that keeps failing isn't re-run every tick,
+        // and a verdict an older build left is reviewed once per build.
+        let claim = sweep_claim(&r.repo, number, head, why);
         if !super::review_pr::claim_once_ttl(state, &r.team_id, &claim, SWEEP_CLAIM_TTL_SECS).await
         {
             continue;
         }
-        let msg = sweep_message(r, installation_id, owner, name, number, head);
+        let mut msg = sweep_message(r, installation_id, owner, name, number, head);
+        if why == OLDER_BUILD {
+            msg.full_review = true;
+            msg.dedup_key = format!("sweep#{head}#build{}", super::review_build::REVIEWER_BUILD);
+        }
         if super::review_pr::enqueue_review(state, &msg, 0).await {
             super::review_pr::note_queued(state, &msg, 0).await;
             let line = format!("{}#{number}@{}: {why}", r.repo, &head[..head.len().min(7)]);
@@ -488,6 +533,7 @@ mod tests {
             fingerprint: None,
             holding: Vec::new(),
             posted_body: String::new(),
+            reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
         }
     }
 

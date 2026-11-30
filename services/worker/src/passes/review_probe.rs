@@ -76,6 +76,40 @@ pub fn record_in_answer(answer: &str) -> Option<ProbeRecord> {
         .ok()
 }
 
+/// The gaps the pull request's own change makes. `files` are each changed
+/// end-to-end file's (path, text at the head, added lines). A gap is the
+/// change's when the line that opens the outside page is one it adds (then
+/// every selector the file uses on that page is), or else for the selectors
+/// and fields it uses on lines it adds. A selector only on lines the change
+/// keeps, under an opening line it keeps, was there before the change and is
+/// not this pull request's to prove.
+pub fn of_the_change(gaps: Vec<Unprobed>, files: &[(String, String, String)]) -> Vec<Unprobed> {
+    gaps.into_iter()
+        .filter_map(|gap| {
+            let added = files
+                .iter()
+                .find(|(p, _, _)| *p == gap.path)
+                .map(|(_, _, a)| a.as_str())
+                .unwrap_or("");
+            let opened = gap.opened.trim();
+            if !opened.is_empty() && added.lines().any(|l| l.trim() == opened) {
+                return Some(gap);
+            }
+            let written: Vec<String> = common::e2e::probe::selectors_in(added)
+                .into_iter()
+                .chain(common::e2e::probe::fields_in(added))
+                .collect();
+            let missing: Vec<String> = gap
+                .missing
+                .iter()
+                .filter(|m| written.contains(m))
+                .cloned()
+                .collect();
+            (!missing.is_empty()).then(|| Unprobed { missing, ..gap })
+        })
+        .collect()
+}
+
 /// What the reviewer's own probe settled for one gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probed {

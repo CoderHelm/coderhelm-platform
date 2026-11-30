@@ -465,6 +465,7 @@ impl Sim {
                 fingerprint: None,
                 holding: Vec::new(),
                 posted_body: String::new(),
+                reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
             },
         );
     }

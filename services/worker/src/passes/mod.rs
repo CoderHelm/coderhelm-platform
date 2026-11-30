@@ -1435,6 +1435,7 @@ pub mod review_acceptance;
 pub mod review_actions;
 pub mod review_activity;
 pub mod review_agent;
+pub mod review_build;
 pub mod review_ci;
 pub mod review_configs;
 pub mod review_discipline;

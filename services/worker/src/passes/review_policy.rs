@@ -150,6 +150,8 @@ pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewReco
         return Start::Review;
     }
     match review_of_head(records, head) {
+        // An older reviewer build's verdict doesn't stand for this build.
+        Some(r) if super::review_build::predates(r.reviewer_build) => Start::Review,
         Some(r) => match &r.fingerprint {
             Some(f) if f.description != description => Start::DescriptionChanged,
             _ => Start::ReturnExisting {
@@ -388,6 +390,46 @@ fn on_changed_lines(f: &Finding, changed: &HashMap<String, HashSet<u64>>) -> boo
         return !lines.is_empty();
     }
     near(lines, f.line, f.end_line.unwrap_or(f.line).max(f.line))
+}
+
+/// [`anchor_on_the_change`]'s note.
+pub const OFF_CHANGE_NOTE: &str =
+    "On a line this pull request doesn't add or change, so a note, not a block.";
+
+/// Rule 5. A finding holds the merge only on a line the pull request adds or
+/// changes. `pr_changed` is the pull request's own diff with its base
+/// ([`changed_lines`] of the base...head compare). A blocker anchored on a
+/// line the change keeps (a context line, or a file it doesn't touch) is a
+/// note, a required rule's included: the rule's premise is code that was
+/// there before the change. What isn't anchored on a line stays as it is: a
+/// finding of the whole pull request (no file: a failing check, the
+/// verification run, an unconfirmed fact), or one of a whole changed file
+/// (line 0), and a failing check's finding, which a check run states. An
+/// empty `pr_changed` (the diff couldn't be read) changes nothing. Returns
+/// how many were made notes.
+pub fn anchor_on_the_change(
+    findings: &mut [Finding],
+    pr_changed: &HashMap<String, HashSet<u64>>,
+) -> usize {
+    if pr_changed.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    for f in findings.iter_mut() {
+        if !f.holds_merge()
+            || f.file.trim().is_empty()
+            || super::review_rules::cites_failing_check(f)
+            || on_changed_lines(f, pr_changed)
+        {
+            continue;
+        }
+        // A required rule is lifted only by a finding that isn't the
+        // change's (`review_rules::mandatory`).
+        f.caused_by_diff = Some(false);
+        demote(f, OFF_CHANGE_NOTE);
+        n += 1;
+    }
+    n
 }
 
 /// What rule 4 knows about this review.
@@ -808,6 +850,7 @@ mod tests {
             fingerprint: None,
             holding: Vec::new(),
             posted_body: String::new(),
+            reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
         }
     }
 

@@ -246,7 +246,9 @@ pub fn plan(
 ) -> Plan {
     let lines = workflow_lines(workflows);
     let mut packages: BTreeMap<String, (&'static str, Vec<String>)> = BTreeMap::new();
-    for f in changed {
+    // Prose no check reads (a readme, a changelog) starts nothing: a root
+    // readme never runs the root package's checks.
+    for f in changed.iter().filter(|f| !prose(f)) {
         if let Some((dir, manifest)) = package_of(tree, f) {
             packages
                 .entry(dir)
@@ -263,6 +265,15 @@ pub fn plan(
         }
     }
     out
+}
+
+/// A file only people read: no type-check, build or test reads it.
+pub(crate) fn prose(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    [".md", ".markdown", ".txt", ".rst", ".adoc"]
+        .iter()
+        .any(|e| name.ends_with(e))
+        || name == "license"
 }
 
 /// Adds `step` unless the same command is already planned; its index.
