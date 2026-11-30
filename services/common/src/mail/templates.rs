@@ -40,6 +40,9 @@ pub struct Param {
     /// Kept out of every log, record and preview (signed links).
     pub secret: bool,
     pub required: bool,
+    /// Added after installs already sent this template: optional, and left
+    /// out when an older relay doesn't know it yet ([`without_newer`]).
+    pub newer: bool,
 }
 
 const fn p(name: &'static str, kind: Kind) -> Param {
@@ -48,6 +51,7 @@ const fn p(name: &'static str, kind: Kind) -> Param {
         kind,
         secret: false,
         required: true,
+        newer: false,
     }
 }
 
@@ -57,6 +61,7 @@ const fn secret(name: &'static str, kind: Kind) -> Param {
         kind,
         secret: true,
         required: true,
+        newer: false,
     }
 }
 
@@ -66,6 +71,17 @@ const fn optional(name: &'static str, kind: Kind) -> Param {
         kind,
         secret: false,
         required: false,
+        newer: false,
+    }
+}
+
+const fn newer(name: &'static str, kind: Kind) -> Param {
+    Param {
+        name,
+        kind,
+        secret: false,
+        required: false,
+        newer: true,
     }
 }
 
@@ -86,9 +102,143 @@ pub enum Part {
     Command(&'static str),
     /// The parts for one value of a `OneOf` parameter.
     Case(&'static str, &'static [(&'static str, &'static [Part])]),
-    /// A button: label and the link parameter it opens.
+    /// A button: label and the link parameter it opens. The first button
+    /// an email shows is its one primary button; any later one is a plain
+    /// link under it.
     Button(&'static str, &'static str),
+    /// The email's heading and a quiet line under it, in place of the
+    /// subject (which is the heading otherwise).
+    Title(&'static str, &'static str),
+    /// The hidden line mail apps show next to the subject.
+    Preview(&'static str),
+    /// Numbers with their change since the period before: label, the
+    /// number, the number the period before (optional), and what the
+    /// period before is called ("last week").
+    Stats(
+        &'static [(&'static str, &'static str, &'static str)],
+        &'static str,
+    ),
+    /// A list sent as numbered parameters (see [`Items`]).
+    Items(&'static Items),
+    /// A small link in the footer, never a button (unsubscribe, settings).
+    FooterLink(&'static str, &'static str),
+    /// Why the reader gets this email, in the footer.
+    Why(&'static str),
 }
+
+/// A list an install sends as numbered parameters: `{prefix}1_title`,
+/// `{prefix}1_repo`, `{prefix}1_link` and, when `why` is set,
+/// `{prefix}1_why`, up to `max`. Each item is its own row with its title
+/// linked; `total` counts every item, so the rest show as "and N more".
+#[derive(Debug, Clone, Copy)]
+pub struct Items {
+    pub heading: &'static str,
+    pub prefix: &'static str,
+    pub max: usize,
+    /// Items listed under their repository, in the order sent.
+    pub by_repo: bool,
+    /// The values of `{prefix}N_why` and how each reads.
+    pub why: &'static [(&'static str, &'static str)],
+    /// The parameter holding how many there are in all.
+    pub total: &'static str,
+    /// The link for "and N more" and for a count sent without items.
+    pub more: &'static str,
+    /// Shown when `total` is 0 ("" for nothing).
+    pub none: &'static str,
+    /// Shown when an older install sends only `total`.
+    pub count_only: &'static str,
+    /// An older install's text parameter with one item per line.
+    pub legacy: &'static str,
+    /// What each of those lines starts with that the heading already says.
+    pub legacy_lead: &'static str,
+}
+
+impl Items {
+    /// Every parameter name the list reads, in item order.
+    pub fn names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in 1..=self.max {
+            for f in ["title", "repo", "link"] {
+                out.push(format!("{}{i}_{f}", self.prefix));
+            }
+            if !self.why.is_empty() {
+                out.push(format!("{}{i}_why", self.prefix));
+            }
+        }
+        out
+    }
+}
+
+/// How many items a list sends by name; the rest are counted.
+pub const LIST_MAX: usize = 5;
+
+/// What is waiting on a person in the weekly summary.
+pub const NEEDS_WHY: &[&str] = &["answer", "review"];
+
+/// The weekly summary's parameters: the numbers every install sends, then
+/// what newer installs add (last week's numbers, and the waiting and merged
+/// items, each with the install's own link).
+macro_rules! weekly_params {
+    ($($n:literal),*) => {
+        &[
+            p("team", Kind::Line(80)),
+            p("period", Kind::Line(40)),
+            p("merged", Kind::Number),
+            p("runs", Kind::Number),
+            p("reviews", Kind::Number),
+            p("waiting", Kind::Number),
+            optional("highlights", Kind::Text(1500)),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            newer("prev_merged", Kind::Number),
+            newer("prev_runs", Kind::Number),
+            newer("prev_reviews", Kind::Number),
+            newer("runs_link", Kind::Link),
+            newer("settings", Kind::Link),
+            $(
+                newer(concat!("need", $n, "_title"), Kind::Line(200)),
+                newer(concat!("need", $n, "_repo"), Kind::Line(100)),
+                newer(concat!("need", $n, "_link"), Kind::Link),
+                newer(concat!("need", $n, "_why"), Kind::OneOf(NEEDS_WHY)),
+                newer(concat!("merged", $n, "_title"), Kind::Line(200)),
+                newer(concat!("merged", $n, "_repo"), Kind::Line(100)),
+                newer(concat!("merged", $n, "_link"), Kind::Link),
+            )*
+        ]
+    };
+}
+
+const WEEKLY_NEEDS: Items = Items {
+    heading: "Needs you",
+    prefix: "need",
+    max: LIST_MAX,
+    by_repo: false,
+    why: &[
+        ("answer", "Waiting for your answer"),
+        ("review", "Waiting for a review"),
+    ],
+    total: "waiting",
+    more: "runs_link",
+    none: "Nothing is waiting on anyone.",
+    count_only:
+        "{waiting|item is|items are} waiting on someone. The Runs page lists them, oldest first.",
+    legacy: "",
+    legacy_lead: "",
+};
+
+const WEEKLY_MERGED: Items = Items {
+    heading: "Merged this week",
+    prefix: "merged",
+    max: LIST_MAX,
+    by_repo: true,
+    why: &[],
+    total: "merged",
+    more: "runs_link",
+    none: "",
+    count_only: "",
+    legacy: "highlights",
+    legacy_lead: "Merged: ",
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Template {
@@ -504,29 +654,25 @@ pub const TEMPLATES: &[Template] = &[
         subject: "your week: {merged} merged, {runs} runs",
         subject_by: "",
         subjects: &[],
-        params: &[
-            p("team", Kind::Line(80)),
-            p("period", Kind::Line(40)),
-            p("merged", Kind::Number),
-            p("runs", Kind::Number),
-            p("reviews", Kind::Number),
-            p("waiting", Kind::Number),
-            optional("highlights", Kind::Text(1500)),
-            p("link", Kind::Link),
-            secret("unsubscribe", Kind::Link),
-        ],
+        params: weekly_params!("1", "2", "3", "4", "5"),
         body: &[
-            Part::Para("{team}'s week with CoderHelm, {period}."),
-            Part::Facts(&[
-                ("Pull requests merged", "{merged}"),
-                ("Runs finished", "{runs}"),
-                ("Reviews written", "{reviews}"),
-                ("Waiting on someone", "{waiting}"),
-            ]),
-            Part::Quote("Highlights", "highlights"),
-            Part::Para("Anything waiting on someone is on the Runs page, oldest first."),
+            Part::Preview("{waiting} waiting on someone · {merged} merged · {runs|run|runs} finished"),
+            Part::Title("Your week with CoderHelm", "{team} · {period}"),
+            Part::Para("{merged|pull request|pull requests} merged, {runs|run|runs} finished and {reviews|review|reviews} written."),
+            Part::Items(&WEEKLY_NEEDS),
+            Part::Stats(
+                &[
+                    ("Pull requests merged", "merged", "prev_merged"),
+                    ("Runs finished", "runs", "prev_runs"),
+                    ("Reviews written", "reviews", "prev_reviews"),
+                ],
+                "last week",
+            ),
+            Part::Items(&WEEKLY_MERGED),
             Part::Button("Open CoderHelm", "link"),
-            Part::Button("Stop these emails", "unsubscribe"),
+            Part::Why("You get this every Monday because weekly summaries are on for your account on this install."),
+            Part::FooterLink("Email settings", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
         install_may_send: true,
     },
@@ -1051,6 +1197,31 @@ pub fn fit(s: &str, max: usize) -> String {
     out
 }
 
+/// Like [`fit`], but a cut text ends on a whole word (titles in a list).
+pub fn fit_words(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max.saturating_sub(1)).collect();
+    let cut = match head.rsplit_once(char::is_whitespace) {
+        Some((words, _)) if !words.trim().is_empty() => words.trim_end().to_string(),
+        _ => head,
+    };
+    format!("{cut}…")
+}
+
+/// The parameters an older relay knows: everything but the ones marked
+/// [`Param::newer`]. An install sends this when the relay refuses a newer
+/// parameter, so a summary still goes out in the older form.
+pub fn without_newer(t: &Template, params: &Map<String, Value>) -> Map<String, Value> {
+    params
+        .iter()
+        .filter(|(k, _)| t.params.iter().any(|p| p.name == k.as_str() && !p.newer))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// A written email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
@@ -1074,38 +1245,44 @@ pub fn escape(v: &str) -> String {
     out
 }
 
+/// One `{...}` slot's value: `{name}` is the parameter, and
+/// `{name|one|many}` is a count with its word ("1 run", "3 runs").
+fn slot_value(slot: &str, v: &Values) -> String {
+    let mut bits = slot.split('|');
+    let name = bits.next().unwrap_or("");
+    let value = v.get(name);
+    match (bits.next(), bits.next()) {
+        (Some(one), Some(many)) => {
+            format!("{value} {}", if value == "1" { one } else { many })
+        }
+        _ => value.to_string(),
+    }
+}
+
 fn fill(pattern: &str, v: &Values, html: bool) -> String {
     let mut out = String::new();
     let mut rest = pattern;
+    let esc = |s: &str| if html { escape(s) } else { s.to_string() };
     while let Some(start) = rest.find('{') {
-        out.push_str(&if html {
-            escape(&rest[..start])
-        } else {
-            rest[..start].to_string()
-        });
+        out.push_str(&esc(&rest[..start]));
         let after = &rest[start + 1..];
         let Some(end) = after.find('}') else {
             out.push_str(&rest[start..]);
             return out;
         };
-        let name = &after[..end];
-        let value = v.get(name);
-        out.push_str(&if html {
-            escape(value)
-        } else {
-            value.to_string()
-        });
+        out.push_str(&esc(&slot_value(&after[..end], v)));
         rest = &after[end + 1..];
     }
-    out.push_str(&if html { escape(rest) } else { rest.to_string() });
+    out.push_str(&esc(rest));
     out
 }
 
-/// The `{name}`s a piece of text uses.
+/// The `{name}`s a piece of text uses (`{name|one|many}` uses `name`).
 pub fn slots(text: &str) -> Vec<&str> {
     text.split('{')
         .skip(1)
         .filter_map(|x| x.split_once('}').map(|(n, _)| n))
+        .map(|n| n.split('|').next().unwrap_or(""))
         .collect()
 }
 
@@ -1129,25 +1306,404 @@ pub fn subject(t: &Template, v: &Values) -> String {
     fill(sharp.unwrap_or(t.subject), v, false)
 }
 
-const P_STYLE: &str = "color:#222;font-size:15px;line-height:1.5;margin:0 0 16px";
-const HEAD_STYLE: &str = "color:#222;font-size:14px;font-weight:600;margin:0 0 6px";
-const QUOTE_STYLE: &str =
-    "border-left:3px solid #ccc;margin:0 0 16px;padding:4px 12px;color:#444;white-space:pre-wrap";
-const LABEL_STYLE: &str =
-    "color:#666;font-size:14px;padding:3px 16px 3px 0;vertical-align:top;white-space:nowrap";
-const VALUE_STYLE: &str = "color:#222;font-size:14px;padding:3px 0;vertical-align:top";
-const CODE_STYLE: &str = "background:#f5f5f5;border:1px solid #e5e5e5;border-radius:6px;padding:10px 12px;margin:0 0 16px;font-family:SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;color:#222;white-space:pre-wrap;word-break:break-all";
-const BUTTON_STYLE: &str = "display:inline-block;background:#222;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none";
+// ── How every relayed email looks ─────────────────────────────────────────
+//
+// Built the way mail apps need it: tables for layout, every style inline
+// (the <style> block only adds dark mode, phone spacing and guards on top),
+// a 600px column that narrows on phones, system fonts, no images (the mark
+// is text, so nothing breaks with images off), and a hidden preview line.
+// Light by default; mail apps that support it get the dark palette from
+// `prefers-color-scheme`, and Outlook.com's dark mode (`data-ogsc`,
+// `data-ogsb`) gets the same values. Text colors pass AA contrast on both.
 
-fn write_parts(parts: &[Part], v: &Values, text: &mut Vec<String>, html: &mut String) {
+/// The light palette, used inline everywhere.
+mod c {
+    pub const PAGE: &str = "#f4f4f5";
+    pub const CARD: &str = "#ffffff";
+    pub const TILE: &str = "#fafafa";
+    pub const BORDER: &str = "#e4e4e7";
+    pub const T1: &str = "#18181b";
+    pub const T2: &str = "#3f3f46";
+    pub const T3: &str = "#71717a";
+    pub const LINK: &str = "#1d4ed8";
+    pub const BLUE: &str = "#2563eb";
+    pub const BUTTON: &str = "#2563eb";
+    pub const BAR: &str = "#d4d4d8";
+    /// Status chips: (background, text).
+    pub const CHIP_A: (&str, &str) = ("#fef3c7", "#92400e");
+    pub const CHIP_R: (&str, &str) = ("#dbeafe", "#1e40af");
+}
+
+const FONT: &str = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
+const MONO: &str = "ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace";
+
+/// The dark palette by class, for `prefers-color-scheme` and Outlook.com.
+const DARK_RULES: &str = ".bg-page{background:#09090b !important}\
+.bg-card{background:#18181b !important;border-color:#27272a !important}\
+.bg-tile{background:#202024 !important;border-color:#27272a !important}\
+.ln{border-color:#27272a !important}\
+.t1{color:#f4f4f5 !important}\
+.t2{color:#d4d4d8 !important}\
+.t3{color:#a1a1aa !important}\
+.lk{color:#93c5fd !important}\
+.chip-a{background:#422006 !important;color:#fde68a !important}\
+.chip-r{background:#172554 !important;color:#bfdbfe !important}";
+
+fn style_block() -> String {
+    let ogsc: String = DARK_RULES
+        .split('}')
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let sel = r.split('{').next().unwrap_or("");
+            let attr = if sel.starts_with(".bg") || sel.starts_with(".chip") {
+                "[data-ogsb]"
+            } else {
+                "[data-ogsc]"
+            };
+            format!("{attr} {r}}}")
+        })
+        .collect();
+    format!(
+        ":root{{color-scheme:light dark;supported-color-schemes:light dark}}\
+body{{margin:0;padding:0;-webkit-text-size-adjust:100%}}\
+a[x-apple-data-detectors]{{color:inherit !important;text-decoration:none !important;font:inherit !important}}\
+@media (prefers-color-scheme:dark){{{DARK_RULES}}}\
+{ogsc}\
+@media (max-width:480px){{\
+.px{{padding-left:20px !important;padding-right:20px !important}}\
+.h1{{font-size:22px !important;line-height:28px !important}}\
+.stack{{display:block !important;width:100% !important;box-sizing:border-box;margin:0 0 8px}}\
+.gap{{display:none !important}}\
+}}"
+    )
+}
+
+fn p_html(inner: &str) -> String {
+    format!(
+        r#"<p class="t2" style="margin:0 0 16px;font-size:16px;line-height:24px;color:{t2}">{inner}</p>"#,
+        t2 = c::T2
+    )
+}
+
+fn h2_html(text: &str) -> String {
+    format!(
+        r#"<h2 class="t3" style="margin:0 0 4px;font-family:{FONT};font-size:13px;line-height:20px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:{t3}">{}</h2>"#,
+        escape(text),
+        t3 = c::T3
+    )
+}
+
+/// A section with space and a hairline above it.
+fn section_html(inner: &str) -> String {
+    format!(
+        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:8px 0 16px"><tr><td class="ln" style="padding:24px 0 0;border-top:1px solid {line}">{inner}</td></tr></table>"#,
+        line = c::BORDER
+    )
+}
+
+/// Line breaks a mail app keeps even where it drops `white-space`.
+fn lines_html(s: &str) -> String {
+    escape(s).replace('\n', "<br>")
+}
+
+fn primary_button(label: &str, url: &str) -> String {
+    format!(
+        r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 4px"><tr><td align="center" bgcolor="{bg}" style="border-radius:8px;background:{bg}"><a href="{url}" style="display:inline-block;padding:12px 24px;font-family:{FONT};font-size:16px;line-height:24px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;white-space:nowrap">{label}</a></td></tr></table>"#,
+        bg = c::BUTTON,
+        url = escape(url),
+        label = escape(label),
+    )
+}
+
+fn link_html(label: &str, url: &str) -> String {
+    format!(
+        r#"<a href="{}" class="lk" style="color:{lk};font-weight:600;text-decoration:none">{}</a>"#,
+        escape(url),
+        escape(label),
+        lk = c::LINK
+    )
+}
+
+/// Everything a template's parts add, before the page is put together.
+#[derive(Default)]
+struct Out {
+    text: Vec<String>,
+    html: String,
+    title: Option<(String, String)>,
+    preview: String,
+    buttons: usize,
+    footer_links: Vec<(String, String)>,
+    why: Vec<String>,
+}
+
+/// One item of a list.
+struct Item {
+    title: String,
+    repo: String,
+    link: String,
+    why: String,
+}
+
+fn items_of(list: &Items, v: &Values) -> Vec<Item> {
+    let mut out: Vec<Item> = (1..=list.max)
+        .filter_map(|i| {
+            let get = |f: &str| v.get(&format!("{}{i}_{f}", list.prefix)).to_string();
+            let title = get("title");
+            if title.is_empty() {
+                return None;
+            }
+            let why = list
+                .why
+                .iter()
+                .find(|(k, _)| *k == get("why"))
+                .map(|(_, label)| label.to_string())
+                .unwrap_or_default();
+            Some(Item {
+                title,
+                repo: get("repo"),
+                link: get("link"),
+                why,
+            })
+        })
+        .collect();
+    if out.is_empty() && !list.legacy.is_empty() {
+        out = v
+            .get(list.legacy)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| Item {
+                title: l.strip_prefix(list.legacy_lead).unwrap_or(l).to_string(),
+                repo: String::new(),
+                link: String::new(),
+                why: String::new(),
+            })
+            .collect();
+    }
+    out
+}
+
+fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
+    let border = if first {
+        String::new()
+    } else {
+        format!("border-top:1px solid {};", c::BORDER)
+    };
+    let title = if it.link.is_empty() {
+        format!(
+            r#"<span class="t1" style="color:{t1};font-size:16px;line-height:24px;font-weight:600">{}</span>"#,
+            escape(&it.title),
+            t1 = c::T1
+        )
+    } else {
+        format!(
+            r#"<a href="{}" class="t1" style="color:{t1};font-size:16px;line-height:24px;font-weight:600;text-decoration:none">{}</a>"#,
+            escape(&it.link),
+            escape(&it.title),
+            t1 = c::T1
+        )
+    };
+    let mut meta = Vec::new();
+    if !it.why.is_empty() {
+        let (bg, fg, class) = if it.why.contains("answer") {
+            (c::CHIP_A.0, c::CHIP_A.1, "chip-a")
+        } else {
+            (c::CHIP_R.0, c::CHIP_R.1, "chip-r")
+        };
+        meta.push(format!(
+            r#"<span class="{class}" style="display:inline-block;padding:0 8px;border-radius:999px;background:{bg};color:{fg};font-size:12px;line-height:20px;font-weight:600;white-space:nowrap">{}</span>"#,
+            escape(&it.why)
+        ));
+    }
+    if show_repo && !it.repo.is_empty() {
+        meta.push(format!(
+            r#"<span style="font-family:{MONO};font-size:13px">{}</span>"#,
+            escape(&it.repo)
+        ));
+    }
+    let meta = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="t3" style="margin-top:4px;font-size:14px;line-height:20px;color:{t3}">{}</div>"#,
+            meta.join("&nbsp;&nbsp;"),
+            t3 = c::T3
+        )
+    };
+    format!(
+        r#"<tr><td class="ln item" style="padding:10px 0;{border}word-break:break-word">{title}{meta}</td></tr>"#
+    )
+}
+
+fn write_items(list: &Items, v: &Values, out: &mut Out) {
+    let total: u64 = v.get(list.total).parse().unwrap_or(0);
+    let items = items_of(list, v);
+    let more_link = v.get(list.more);
+    let heading = if total > 0 {
+        format!("{} · {total}", list.heading)
+    } else {
+        list.heading.to_string()
+    };
+    if items.is_empty() {
+        let line = if total == 0 {
+            list.none.to_string()
+        } else if complete(list.count_only, v) {
+            fill(list.count_only, v, false)
+        } else {
+            String::new()
+        };
+        if line.is_empty() {
+            return;
+        }
+        let mut html = format!("{}{}", h2_html(&heading), p_html(&escape(&line)));
+        let mut text = format!("{}\n{line}", heading.to_uppercase());
+        if total > 0 && !more_link.is_empty() {
+            html.push_str(&p_html(&link_html("Open the Runs page", more_link)));
+            text.push_str(&format!("\nOpen the Runs page: {more_link}"));
+        }
+        out.html.push_str(&section_html(&html));
+        out.text.push(text);
+        return;
+    }
+    // Groups in the order sent: one group without a heading unless by repo.
+    let mut groups: Vec<(String, Vec<&Item>)> = Vec::new();
+    for it in &items {
+        let key = if list.by_repo {
+            it.repo.clone()
+        } else {
+            String::new()
+        };
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.push(it),
+            None => groups.push((key, vec![it])),
+        }
+    }
+    let mut rows = String::new();
+    let mut text = vec![heading.to_uppercase()];
+    for (gi, (repo, group)) in groups.iter().enumerate() {
+        if !repo.is_empty() {
+            rows.push_str(&format!(
+                r#"<tr><td class="t3" style="padding:{top} 0 2px;font-family:{MONO};font-size:13px;line-height:20px;font-weight:600;color:{t3}">{}</td></tr>"#,
+                escape(repo),
+                top = if gi == 0 { "8px" } else { "18px" },
+                t3 = c::T3
+            ));
+            text.push(if gi == 0 {
+                repo.clone()
+            } else {
+                format!("\n{repo}")
+            });
+        }
+        for (i, it) in group.iter().enumerate() {
+            rows.push_str(&item_row_html(it, !list.by_repo, i == 0));
+            let mut t = format!("- {}", it.title);
+            let mut meta = Vec::new();
+            if !it.why.is_empty() {
+                meta.push(it.why.clone());
+            }
+            if !list.by_repo && !it.repo.is_empty() {
+                meta.push(it.repo.clone());
+            }
+            if !meta.is_empty() {
+                t.push_str(&format!("\n  {}", meta.join(" · ")));
+            }
+            if !it.link.is_empty() {
+                t.push_str(&format!("\n  {}", it.link));
+            }
+            text.push(t);
+        }
+    }
+    let mut html = format!(
+        r#"{}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="items" style="width:100%">{rows}</table>"#,
+        h2_html(&heading)
+    );
+    let more = total.saturating_sub(items.len() as u64);
+    if more > 0 {
+        let label = format!("and {more} more");
+        if more_link.is_empty() {
+            html.push_str(&format!(
+                r#"<p class="t3" style="margin:8px 0 0;font-size:15px;line-height:22px;color:{t3}">{}</p>"#,
+                escape(&label),
+                t3 = c::T3
+            ));
+            let indent = if list.by_repo { "\n" } else { "  " };
+            text.push(format!("{indent}{label}"));
+        } else {
+            html.push_str(&format!(
+                r#"<p style="margin:8px 0 0;font-size:15px;line-height:22px">{}</p>"#,
+                link_html(&label, more_link)
+            ));
+            let indent = if list.by_repo { "\n" } else { "  " };
+            text.push(format!("{indent}{label}: {more_link}"));
+        }
+    }
+    out.html.push_str(&section_html(&html));
+    out.text.push(text.join("\n"));
+}
+
+/// "+3 vs last week", "-2 vs last week", "same as last week".
+fn change(now: &str, before: &str, since: &str) -> Option<String> {
+    let (now, before) = (now.parse::<i64>().ok()?, before.parse::<i64>().ok()?);
+    Some(match now - before {
+        0 => format!("same as {since}"),
+        d if d > 0 => format!("+{d} vs {since}"),
+        d => format!("{d} vs {since}"),
+    })
+}
+
+fn write_stats(rows: &[(&str, &str, &str)], since: &str, v: &Values, out: &mut Out) {
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|(_, n, _)| !v.get(n).is_empty())
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let mut cells = Vec::new();
+    let mut text = Vec::new();
+    for (label, n, prev) in &rows {
+        let delta = change(v.get(n), v.get(prev), since);
+        text.push(match &delta {
+            Some(d) => format!("{label}: {} ({d})", v.get(n)),
+            None => format!("{label}: {}", v.get(n)),
+        });
+        let delta = delta
+            .map(|d| {
+                format!(
+                    r#"<div class="t3" style="margin-top:2px;font-size:13px;line-height:18px;color:{t3}">{}</div>"#,
+                    escape(&d),
+                    t3 = c::T3
+                )
+            })
+            .unwrap_or_default();
+        cells.push(format!(
+            r#"<td valign="top" width="32%" class="stack bg-tile" bgcolor="{tile}" style="width:32%;padding:16px;background:{tile};border:1px solid {border};border-radius:10px"><div class="t1" style="font-size:28px;line-height:34px;font-weight:700;letter-spacing:-0.02em;color:{t1};font-variant-numeric:tabular-nums">{}</div><div class="t2" style="margin-top:4px;font-size:14px;line-height:20px;color:{t2}">{}</div>{delta}</td>"#,
+            escape(v.get(n)),
+            escape(label),
+            tile = c::TILE,
+            border = c::BORDER,
+            t1 = c::T1,
+            t2 = c::T2,
+        ));
+    }
+    let gap =
+        r#"<td width="2%" class="gap" style="width:2%;font-size:0;line-height:0">&nbsp;</td>"#;
+    out.html.push_str(&format!(
+        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="stats" style="width:100%;margin:8px 0 16px;border-collapse:separate"><tr>{}</tr></table>"#,
+        cells.join(gap)
+    ));
+    out.text.push(text.join("\n"));
+}
+
+fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
     for part in parts {
         match part {
             Part::Para(p) => {
                 if !complete(p, v) {
                     continue;
                 }
-                text.push(fill(p, v, false));
-                html.push_str(&format!("<p style=\"{P_STYLE}\">{}</p>", fill(p, v, true)));
+                out.text.push(fill(p, v, false));
+                out.html.push_str(&p_html(&fill(p, v, true)));
             }
             Part::Quote(heading, name) => {
                 let q = v.get(name);
@@ -1155,11 +1711,14 @@ fn write_parts(parts: &[Part], v: &Values, text: &mut Vec<String>, html: &mut St
                     continue;
                 }
                 let quoted = q.lines().map(|l| format!("> {l}")).collect::<Vec<_>>();
-                text.push(format!("{heading}:\n{}", quoted.join("\n")));
-                html.push_str(&format!(
-                    "<p style=\"{HEAD_STYLE}\">{}</p><blockquote style=\"{QUOTE_STYLE}\">{}</blockquote>",
+                out.text.push(format!("{heading}:\n{}", quoted.join("\n")));
+                out.html.push_str(&format!(
+                    r#"<p class="t1" style="margin:0 0 6px;font-size:14px;line-height:20px;font-weight:600;color:{t1}">{}</p><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="t2" style="border-left:3px solid {bar};padding:2px 0 2px 12px;font-size:15px;line-height:22px;color:{t2}">{}</td></tr></table>"#,
                     escape(heading),
-                    escape(q)
+                    lines_html(q),
+                    t1 = c::T1,
+                    t2 = c::T2,
+                    bar = c::BAR,
                 ));
             }
             Part::Facts(rows) => {
@@ -1167,36 +1726,48 @@ fn write_parts(parts: &[Part], v: &Values, text: &mut Vec<String>, html: &mut St
                 if rows.is_empty() {
                     continue;
                 }
-                text.push(
+                out.text.push(
                     rows.iter()
                         .map(|(label, val)| format!("{label}: {}", fill(val, v, false)))
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
-                html.push_str("<table role=\"presentation\" style=\"border-collapse:collapse;margin:0 0 16px\">");
-                for (label, val) in rows {
+                let mut html = String::new();
+                for (i, (label, val)) in rows.iter().enumerate() {
+                    let border = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("border-top:1px solid {};", c::BORDER)
+                    };
                     html.push_str(&format!(
-                        "<tr><td style=\"{LABEL_STYLE}\">{}</td><td style=\"{VALUE_STYLE}\">{}</td></tr>",
+                        r#"<tr><td class="t3 ln" style="{border}padding:8px 16px 8px 0;font-size:14px;line-height:20px;color:{t3};vertical-align:top;white-space:nowrap">{}</td><td class="t1 ln" style="{border}padding:8px 0;font-size:14px;line-height:20px;color:{t1};vertical-align:top;word-break:break-word">{}</td></tr>"#,
                         escape(label),
-                        fill(val, v, true)
+                        fill(val, v, true),
+                        t1 = c::T1,
+                        t3 = c::T3,
                     ));
                 }
-                html.push_str("</table>");
+                out.html.push_str(&format!(
+                    r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px;border-collapse:collapse">{html}</table>"#
+                ));
             }
-            Part::Command(c) => {
-                if !complete(c, v) {
+            Part::Command(cmd) => {
+                if !complete(cmd, v) {
                     continue;
                 }
-                text.push(format!("    {}", fill(c, v, false)));
-                html.push_str(&format!(
-                    "<pre style=\"{CODE_STYLE}\"><code>{}</code></pre>",
-                    fill(c, v, true)
+                out.text.push(format!("    {}", fill(cmd, v, false)));
+                out.html.push_str(&format!(
+                    r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="bg-tile t1" bgcolor="{tile}" style="background:{tile};border:1px solid {border};border-radius:6px;padding:10px 12px;font-family:{MONO};font-size:13px;line-height:20px;color:{t1};word-break:break-all">{}</td></tr></table>"#,
+                    fill(cmd, v, true),
+                    tile = c::TILE,
+                    border = c::BORDER,
+                    t1 = c::T1,
                 ));
             }
             Part::Case(name, cases) => {
                 let value = v.get(name);
                 if let Some((_, inner)) = cases.iter().find(|(k, _)| *k == value) {
-                    write_parts(inner, v, text, html);
+                    write_parts(inner, v, out);
                 }
             }
             Part::Button(label, name) => {
@@ -1204,14 +1775,69 @@ fn write_parts(parts: &[Part], v: &Values, text: &mut Vec<String>, html: &mut St
                 if link.is_empty() {
                     continue;
                 }
-                text.push(format!("{label}: {link}"));
-                html.push_str(&format!(
-                    "<p style=\"margin:0 0 16px\"><a href=\"{}\" style=\"{BUTTON_STYLE}\">{}</a></p>",
-                    escape(link),
-                    escape(label)
-                ));
+                out.text.push(format!("{label}: {link}"));
+                // One primary button; the rest are plain links under it.
+                if out.buttons == 0 {
+                    out.html.push_str(&primary_button(label, link));
+                } else {
+                    out.html.push_str(&format!(
+                        r#"<p style="margin:12px 0 0;font-size:15px;line-height:22px">{}</p>"#,
+                        link_html(label, link)
+                    ));
+                }
+                out.buttons += 1;
+            }
+            Part::Title(title, sub) => {
+                if complete(title, v) {
+                    let sub = if complete(sub, v) {
+                        fill(sub, v, false)
+                    } else {
+                        String::new()
+                    };
+                    out.title = Some((fill(title, v, false), sub));
+                }
+            }
+            Part::Preview(p) => {
+                if complete(p, v) {
+                    out.preview = fill(p, v, false);
+                }
+            }
+            Part::Stats(rows, since) => write_stats(rows, since, v, out),
+            Part::Items(list) => write_items(list, v, out),
+            Part::FooterLink(label, name) => {
+                let link = v.get(name);
+                if !link.is_empty() {
+                    out.footer_links.push((label.to_string(), link.to_string()));
+                }
+            }
+            Part::Why(w) => {
+                if complete(w, v) {
+                    out.why.push(fill(w, v, false));
+                }
             }
         }
+    }
+}
+
+/// The hidden line mail apps show next to the subject, padded so no body
+/// text shows after it.
+fn preheader(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let filler = "&#8199;&#65279;&#847; ".repeat(60);
+    format!(
+        r#"<div style="display:none;max-height:0;max-width:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;opacity:0" aria-hidden="true">{}{filler}</div>"#,
+        escape(text)
+    )
+}
+
+/// "Your account is ready" from "your account is ready".
+fn sentence_case(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
     }
 }
 
@@ -1228,27 +1854,132 @@ pub fn render(
 ) -> Rendered {
     let mut v = v.clone();
     v.0.insert(INSTALL_SLOT.to_string(), install_host.to_string());
-    let mut text = Vec::new();
-    let mut html = String::new();
-    write_parts(t.body, &v, &mut text, &mut html);
+    let mut out = Out::default();
+    write_parts(t.body, &v, &mut out);
+    let subject_line = subject(t, &v);
+    let subject = if t.install_may_send {
+        format!("{}{subject_line}", super::naming::subject_prefix(label))
+    } else {
+        subject_line.clone()
+    };
+    let (title, sub) = out
+        .title
+        .clone()
+        .unwrap_or_else(|| (sentence_case(&subject_line), String::new()));
     let footer = footer(install_host, contact);
-    text.push(String::new());
-    text.push(footer.clone());
-    html.push_str(&format!(
-        "<p style=\"color:#777;font-size:12px;border-top:1px solid #ddd;padding-top:12px;margin-top:24px\">{}</p>",
+
+    // ── Plain text ──
+    let mut text = vec![if sub.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}\n{sub}")
+    }];
+    text.extend(out.text.iter().cloned());
+    let mut foot = vec!["--".to_string()];
+    foot.extend(out.why.iter().cloned());
+    for (l, link) in &out.footer_links {
+        foot.push(format!("{l}: {link}"));
+    }
+    foot.push(footer.clone());
+    text.push(foot.join("\n"));
+
+    // ── HTML ──
+    let brand = match label.filter(|_| t.install_may_send) {
+        Some(l) if !l.trim().is_empty() => format!(
+            r#"<td align="right" class="t3" style="padding:0 4px 16px;font-size:13px;line-height:24px;color:{t3}">{}</td>"#,
+            escape(l.trim()),
+            t3 = c::T3
+        ),
+        _ => String::new(),
+    };
+    let sub_html = if sub.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="t3" style="margin:6px 0 0;font-size:14px;line-height:20px;color:{t3}">{}</p>"#,
+            escape(&sub),
+            t3 = c::T3
+        )
+    };
+    let mut foot_html = String::new();
+    for w in &out.why {
+        foot_html.push_str(&format!(r#"<p style="margin:0 0 8px">{}</p>"#, escape(w)));
+    }
+    if !out.footer_links.is_empty() {
+        let links: Vec<String> = out
+            .footer_links
+            .iter()
+            .map(|(l, link)| {
+                format!(
+                    r#"<a href="{}" class="t3" style="color:{t3};text-decoration:underline;white-space:nowrap">{}</a>"#,
+                    escape(link),
+                    escape(l),
+                    t3 = c::T3
+                )
+            })
+            .collect();
+        foot_html.push_str(&format!(
+            r#"<p style="margin:0 0 8px">{}</p>"#,
+            links.join(" &nbsp;·&nbsp; ")
+        ));
+    }
+    foot_html.push_str(&format!(
+        r#"<p style="margin:8px 0 0">{}</p>"#,
         escape(&footer)
     ));
-    let subject = if t.install_may_send {
-        format!("{}{}", super::naming::subject_prefix(label), subject(t, &v))
-    } else {
-        subject(t, &v)
-    };
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en" dir="ltr" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x-apple-disable-message-reformatting">
+<meta name="format-detection" content="telephone=no,date=no,address=no,email=no,url=no">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>{title_tag}</title>
+<!--[if mso]><style>td,th,div,p,a,h1,h2{{font-family:Arial,sans-serif}}</style><![endif]-->
+<style>{style}</style>
+</head>
+<body class="bg-page" bgcolor="{page}" style="margin:0;padding:0;background:{page};word-spacing:normal">
+{pre}
+<div role="article" aria-roledescription="email" aria-label="{title_tag}" lang="en" dir="ltr" class="bg-page" style="background:{page};font-family:{FONT};font-size:16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-page" bgcolor="{page}" style="width:100%;background:{page}"><tr><td align="center" style="padding:24px 12px 32px">
+<!--[if mso]><table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+<div style="max-width:600px;margin:0 auto">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+<td style="padding:0 4px 16px;font-family:{MONO};font-size:16px;line-height:24px;font-weight:700;white-space:nowrap"><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span><span style="color:{blue};letter-spacing:-0.08em">/</span><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span>&nbsp;<span class="t1" style="color:{t1};letter-spacing:-0.02em">CoderHelm</span></td>{brand}
+</tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-card" bgcolor="{card}" style="width:100%;background:{card};border:1px solid {border};border-radius:12px;border-collapse:separate">
+<tr><td class="px" style="padding:32px 32px 28px;text-align:left">
+<h1 class="t1 h1" style="margin:0;font-family:{FONT};font-size:24px;line-height:32px;font-weight:700;letter-spacing:-0.01em;color:{t1}">{title_html}</h1>{sub_html}
+<div style="height:20px;line-height:20px;font-size:0">&nbsp;</div>
+{body}
+</td></tr>
+</table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" class="t3" style="padding:20px 16px 0;font-size:12px;line-height:18px;color:{t3}">{foot_html}</td></tr></table>
+</div>
+<!--[if mso]></td></tr></table><![endif]-->
+</td></tr></table>
+</div>
+</body>
+</html>"#,
+        title_tag = escape(&subject),
+        style = style_block(),
+        page = c::PAGE,
+        card = c::CARD,
+        border = c::BORDER,
+        t1 = c::T1,
+        t3 = c::T3,
+        blue = c::BLUE,
+        pre = preheader(&out.preview),
+        title_html = escape(&title),
+        body = out.html,
+    );
     Rendered {
         subject,
         text: text.join("\n\n"),
-        html: format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#fff;padding:24px\">{html}</body></html>"
-        ),
+        html,
     }
 }
 
@@ -1256,11 +1987,11 @@ pub fn render(
 /// CoderHelm never asks for passwords or codes.
 pub fn footer(install_host: &str, contact: Option<&str>) -> String {
     let ask = match contact {
-        Some(c) if !c.is_empty() => format!(" Questions about it go to the install's admin, {c}."),
-        _ => " Questions about it go to the install's admins.".to_string(),
+        Some(c) if !c.is_empty() => format!(" Questions go to its admin, {c}."),
+        _ => " Questions go to its admins.".to_string(),
     };
     format!(
-        "Sent through CoderHelm's mail service for the self-hosted CoderHelm install at {install_host}. Links in this email go only to that install.{ask} CoderHelm never asks for your password or sign-in codes by email."
+        "Sent for the self-hosted CoderHelm install at {install_host}; its links go only there.{ask} CoderHelm never asks for your password or sign-in codes by email."
     )
 }
 
@@ -1339,21 +2070,43 @@ mod tests {
 
     /// Every `{name}` and parameter a list of parts uses, with buttons'
     /// links and cases' parameters.
-    fn used(parts: &[Part], out: &mut Vec<(&'static str, bool)>) {
+    fn used(parts: &[Part], out: &mut Vec<(String, bool)>) {
+        let text = |s: &str, out: &mut Vec<(String, bool)>| {
+            out.extend(slots(s).into_iter().map(|n| (n.to_string(), false)));
+        };
         for part in parts {
             match part {
-                Part::Para(s) | Part::Command(s) => {
-                    out.extend(slots(s).into_iter().map(|n| (n, false)));
+                Part::Para(s) | Part::Command(s) | Part::Preview(s) | Part::Why(s) => text(s, out),
+                Part::Title(a, b) => {
+                    text(a, out);
+                    text(b, out);
                 }
                 Part::Facts(rows) => {
                     for (_, v) in *rows {
-                        out.extend(slots(v).into_iter().map(|n| (n, false)));
+                        text(v, out);
                     }
                 }
-                Part::Quote(_, n) => out.push((n, false)),
-                Part::Button(_, n) => out.push((n, true)),
+                Part::Stats(rows, _) => {
+                    for (_, n, prev) in *rows {
+                        out.push((n.to_string(), false));
+                        out.push((prev.to_string(), false));
+                    }
+                }
+                Part::Items(list) => {
+                    for n in list.names() {
+                        out.push((n.clone(), n.ends_with("_link")));
+                    }
+                    out.push((list.total.to_string(), false));
+                    out.push((list.more.to_string(), true));
+                    if !list.legacy.is_empty() {
+                        out.push((list.legacy.to_string(), false));
+                    }
+                    text(list.count_only, out);
+                }
+                Part::Quote(_, n) => out.push((n.to_string(), false)),
+                Part::Button(_, n) | Part::FooterLink(_, n) => out.push((n.to_string(), true)),
                 Part::Case(n, cases) => {
-                    out.push((n, false));
+                    out.push((n.to_string(), false));
                     for (_, inner) in *cases {
                         used(inner, out);
                     }
@@ -1376,7 +2129,7 @@ mod tests {
                 if n == INSTALL_SLOT {
                     continue;
                 }
-                let spec = t.params.iter().find(|p| p.name == n);
+                let spec = t.params.iter().find(|p| p.name == n.as_str());
                 assert!(spec.is_some(), "{} uses {n} without declaring it", t.id);
                 if button {
                     assert_eq!(
