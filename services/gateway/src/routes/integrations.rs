@@ -806,6 +806,18 @@ fn sources_of(sources: &[common::knowledge::sources::Source], kind: SourceKind) 
     sources.iter().filter(|s| s.kind == Some(kind)).count()
 }
 
+/// Pure: this check is the first to say the role may apply database
+/// maintenance (the one before it did not).
+pub fn maintenance_granted(
+    before: Option<&common::live::permissions::PermissionCheck>,
+    now: &common::live::permissions::PermissionCheck,
+) -> bool {
+    let may = |c: &common::live::permissions::PermissionCheck| {
+        c.optional_ability("maintenance") == Some(true)
+    };
+    may(now) && !before.is_some_and(may)
+}
+
 /// Checks the account's role (read-only) and saves what it can do.
 pub(crate) async fn check_and_save(
     state: &AppState,
@@ -874,6 +886,21 @@ pub(crate) async fn check_and_save(
     .await
     {
         warn!(error = %e, account = %a.account, "Could not save the permissions check");
+    }
+    // The role may now apply database maintenance: approved actions AWS
+    // refused for that permission go to AWS again, with no new approval.
+    if maintenance_granted(a.permissions.as_ref(), &perms) {
+        let msg =
+            crate::models::WorkerMessage::SecurityEvent(crate::models::SecurityEventMessage {
+                team_id: team_id.to_string(),
+                kind: "infrastructure_apply_retry".into(),
+                ..Default::default()
+            });
+        if let Err(e) =
+            super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &msg).await
+        {
+            warn!(error = ?e, account = %a.account, "Could not queue the retry of approved maintenance");
+        }
     }
     a.permissions = Some(perms);
     if let Err(e) = aws_account::save_abilities(
@@ -1662,6 +1689,31 @@ pub async fn set_aws_abilities(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_check_that_newly_grants_maintenance_asks_for_the_retry() {
+        use common::live::aws::AwsTarget;
+        use common::live::permissions::PermissionCheck;
+        let target = AwsTarget {
+            role_arn: "arn:aws:iam::111122223333:role/CoderHelmLogReader".into(),
+            region: "us-east-1".into(),
+            ..Default::default()
+        };
+        let check = |missing: &[&str]| {
+            let mut c = PermissionCheck::for_install(&target, "2030-04-02T10:00:00Z", None, false);
+            c.works = true;
+            c.optional_checked = true;
+            c.optional_missing = missing.iter().map(|m| m.to_string()).collect();
+            c
+        };
+        let lacks = check(&["rds:ApplyPendingMaintenanceAction"]);
+        let may = check(&[]);
+        assert!(super::maintenance_granted(Some(&lacks), &may));
+        assert!(super::maintenance_granted(None, &may));
+        // Already allowed before: nothing new, no retry sent.
+        assert!(!super::maintenance_granted(Some(&may), &may));
+        assert!(!super::maintenance_granted(Some(&lacks), &lacks));
+    }
+
     use super::*;
 
     #[test]

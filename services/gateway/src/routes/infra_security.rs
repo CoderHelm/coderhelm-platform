@@ -282,10 +282,15 @@ pub fn account_states_for(
             });
             v["apply_maintenance"] = json!(may);
             if refused && may != Some(true) {
-                v["update_url"] = json!(super::connectors::update_stack_url(
+                // The one step that lets the role apply what was approved:
+                // the account's update stack with ApplyMaintenance already
+                // on, which an AWS admin of the account creates.
+                let url = super::connectors::update_stack_url(
                     &a.region,
-                    &a.chosen().with_maintenance(true)
-                ));
+                    &a.chosen().with_maintenance(true),
+                );
+                v["update_url"] = json!(url);
+                v["apply_access_url"] = json!(url);
             }
             v
         })

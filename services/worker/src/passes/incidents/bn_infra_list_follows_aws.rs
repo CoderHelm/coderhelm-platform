@@ -676,7 +676,11 @@ fn production_waits_for_staging_and_a_refusal_names_the_permission() {
         "User is not authorized to perform: rds:ApplyPendingMaintenanceAction",
     );
     assert_eq!(perm, "rds:ApplyPendingMaintenanceAction");
-    assert!(note.contains("ApplyMaintenance"), "{note}");
+    assert!(note.contains("waiting for access"), "{note}");
+    assert!(
+        !note.contains("ApplyMaintenance") && !note.contains("rds:"),
+        "{note}"
+    );
     let (perm, _) = infra_findings::refusal(
         "InvalidParameterCombination",
         "No pending maintenance action",

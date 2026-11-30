@@ -47,10 +47,14 @@ pub const REFRESH_KIND: &str = "infrastructure_refresh";
 /// CoderHelm applies in AWS (`repo` = the finding id, `action` = when:
 /// `next-maintenance` or `immediate`, `requested_by` = who).
 pub const APPLY_KIND: &str = "infrastructure_apply";
+/// `SecurityEventMessage.kind` sent when a permission check finds that an
+/// account's role may now apply maintenance: approved actions AWS refused
+/// for that permission are sent again, with no new approval.
+pub const RETRY_KIND: &str = "infrastructure_apply_retry";
 
 /// Whether a security event is this pass's.
 pub fn handles(kind: &str) -> bool {
-    [CHECK_KIND, FIX_KIND, REFRESH_KIND, APPLY_KIND].contains(&kind)
+    [CHECK_KIND, FIX_KIND, REFRESH_KIND, APPLY_KIND, RETRY_KIND].contains(&kind)
 }
 
 fn s(i: &Item, k: &str) -> String {
@@ -671,6 +675,9 @@ pub async fn on_event(state: &WorkerState, msg: &SecurityEventMessage) {
         cards(state, team, &cfg, &recs).await;
     } else if msg.kind == APPLY_KIND {
         approve(state, team, &msg.repo, &msg.action, &msg.requested_by).await;
+    } else if msg.kind == RETRY_KIND {
+        let mut recs = load_records(state, team).await;
+        apply_due(state, team, &mut recs).await;
     } else if msg.kind == FIX_KIND {
         let mut recs = load_records(state, team).await;
         let iid = if msg.installation_id > 0 {
@@ -780,8 +787,20 @@ async fn approve(state: &WorkerState, team_id: &str, id: &str, opt_in: &str, by:
 }
 
 /// Sends every approved action that is due, and notes why the others wait.
+/// One AWS refused for a missing permission is sent again, with the
+/// approval it has, once the role may ([`records::retry_blocked`]).
 async fn apply_due(state: &WorkerState, team_id: &str, recs: &mut [Record]) {
+    if !recs.iter().any(|r| r.apply.is_some()) {
+        return;
+    }
     let today = Utc::now().format("%Y-%m-%d").to_string();
+    let accounts = common::live::aws_account::list(
+        &state.dynamo,
+        &state.config.aws_insights_table_name,
+        team_id,
+    )
+    .await
+    .unwrap_or_default();
     for i in 0..recs.len() {
         if recs[i].apply.is_none() {
             continue;
@@ -797,14 +816,27 @@ async fn apply_due(state: &WorkerState, team_id: &str, recs: &mut [Record]) {
             }
             None => {
                 let r = &mut recs[i];
-                send_apply(state, team_id, r).await;
+                let perms = accounts
+                    .iter()
+                    .find(|a| a.account == r.finding.account)
+                    .and_then(|a| a.permissions.as_ref());
+                let may = perms.and_then(|p| p.optional_ability("maintenance"));
+                let checked_at = perms.map(|p| p.checked_at.as_str()).unwrap_or("");
+                let blocked = r
+                    .apply
+                    .as_ref()
+                    .is_some_and(|a| !records::retry_blocked(a, may, checked_at, Utc::now()));
+                if !blocked {
+                    send_apply(state, team_id, r).await;
+                }
             }
         }
     }
 }
 
 /// What a refusal from AWS means for the page: the permission the role
-/// lacks, when that is why. Pure.
+/// lacks, when that is why, and the line that says so in plain words. The
+/// one step that grants it is the account's access link on the page. Pure.
 pub(crate) fn refusal(code: &str, message: &str) -> (String, String) {
     let denied = matches!(
         code,
@@ -813,13 +845,67 @@ pub(crate) fn refusal(code: &str, message: &str) -> (String, String) {
     if denied {
         (
             matching::APPLY_PERMISSION.to_string(),
-            format!(
-                "AWS refused: the CoderHelm role in this account may not call {}. Turn ApplyMaintenance on in the role's update stack (the account's Update link), or follow the runbook.",
-                matching::APPLY_PERMISSION
-            ),
+            "Approved, waiting for access: AWS refused because CoderHelm's role in this account may not apply database maintenance yet. Once an AWS admin of the account allows it, CoderHelm applies it with this approval.".into(),
         )
     } else {
-        (String::new(), format!("AWS refused ({code}): {message}"))
+        (String::new(), format!("AWS refused it: {message} ({code})"))
+    }
+}
+
+/// The update in words for the page and the timeline: "the operating
+/// system update". Pure.
+pub(crate) fn update_words(r: &Record) -> String {
+    match r.finding.fix.meaning {
+        Some(m) if m != common::infra_vuln::actions::Meaning::Unknown => {
+            format!("the {}", m.label())
+        }
+        _ => "the pending maintenance".into(),
+    }
+}
+
+/// Records what AWS answered for an approved action: the ARNs it accepted
+/// so far, and either its acceptance of every one or its refusal. Returns
+/// the line for the finding's timeline, `None` when a retry was refused
+/// the same way as before (nothing new to say). Accepted is "sent", never
+/// "applied": that takes a later read of the account
+/// ([`records::Record::apply_stage`]). Pure.
+pub(crate) fn settle(
+    r: &mut Record,
+    accepted: Vec<String>,
+    outcome: Result<(), (String, String)>,
+    opt_in: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<String> {
+    let now_s = now.to_rfc3339();
+    r.updated_at = now_s.clone();
+    let what = update_words(r);
+    let a = r.apply.as_mut()?;
+    a.applied = accepted;
+    match outcome {
+        Err((code, message)) => {
+            let (missing, note) = refusal(&code, &message);
+            let again = a.note == note && a.missing_permission == missing;
+            a.missing_permission = missing;
+            a.note = note.clone();
+            a.refused_at = now_s;
+            (!again).then(|| format!("Not applied: {note}"))
+        }
+        Ok(()) => {
+            let when = if opt_in == "immediate" {
+                "now"
+            } else {
+                "in the next maintenance window"
+            };
+            a.applied_at = now_s;
+            a.missing_permission.clear();
+            a.refused_at.clear();
+            a.note = format!(
+                "AWS accepted {what} {when}. It counts as applied once CoderHelm reads the database again and AWS no longer lists it as pending."
+            );
+            Some(format!(
+                "Sent to AWS: AWS accepted {what} {when}; the next read confirms it"
+            ))
+        }
     }
 }
 
@@ -873,55 +959,26 @@ async fn send_apply(state: &WorkerState, team_id: &str, r: &mut Record) {
         .filter(|a| !accepted.contains(a))
         .cloned()
         .collect();
+    let mut outcome = Ok(());
     for arn in &todo {
         match super::infra_inventory::apply_pending(&session, arn, &plan.action, &opt_in).await {
             Ok(()) => accepted.push(arn.clone()),
-            Err((code, message)) => {
-                let (missing, note) = refusal(&code, &message);
-                if let Some(a) = r.apply.as_mut() {
-                    a.applied = accepted.clone();
-                    a.missing_permission = missing;
-                    a.note = note.clone();
-                }
-                r.updated_at = Utc::now().to_rfc3339();
-                save(state, team_id, r).await;
-                super::security_fixes::add_event(
-                    state,
-                    team_id,
-                    &r.finding.id,
-                    &format!("Not applied: {note}"),
-                    None,
-                )
-                .await;
-                warn!(team_id, code = %code, "infra apply: AWS refused");
-                return;
+            Err(e) => {
+                warn!(team_id, code = %e.0, "infra apply: AWS refused");
+                outcome = Err(e);
+                break;
             }
         }
     }
-    let when = if opt_in == "immediate" {
-        "now"
-    } else {
-        "in the next maintenance window"
-    };
-    if let Some(a) = r.apply.as_mut() {
-        a.applied = accepted;
-        a.applied_at = Utc::now().to_rfc3339();
-        a.missing_permission.clear();
-        a.note = format!(
-            "AWS accepted `{}` {when}. CoderHelm reads the account again and closes this when the action is no longer pending.",
-            plan.action
-        );
-    }
-    r.updated_at = Utc::now().to_rfc3339();
+    let refused = outcome.is_err();
+    let event = settle(r, accepted, outcome, &opt_in, Utc::now());
     save(state, team_id, r).await;
-    super::security_fixes::add_event(
-        state,
-        team_id,
-        &r.finding.id,
-        &format!("Applied in AWS ({}) {when}", plan.action),
-        None,
-    )
-    .await;
+    if let Some(e) = event {
+        super::security_fixes::add_event(state, team_id, &r.finding.id, &e, None).await;
+    }
+    if refused {
+        return;
+    }
     // Applied now: read it back in a quarter of an hour.
     if opt_in == "immediate" && !state.config.ticket_queue_url.is_empty() {
         let msg = WorkerMessage::SecurityEvent(SecurityEventMessage {
