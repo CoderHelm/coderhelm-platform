@@ -22,7 +22,7 @@
 //! Everything here is a pure read of what GitHub returned, so the choice is
 //! tested without GitHub.
 
-use common::preview::glob;
+use common::filter_pattern;
 use serde_json::Value;
 
 /// Opens the notes section CoderHelm adds to a release it didn't create, so
@@ -62,20 +62,6 @@ fn yaml_strings(v: Option<&serde_yaml::Value>) -> Vec<String> {
     }
 }
 
-/// Whether a list of GitHub tag filters (`!` excludes, read in order)
-/// takes `tag`.
-fn filters_take(patterns: &[String], tag: &str) -> bool {
-    let mut on = false;
-    for p in patterns {
-        match p.strip_prefix('!') {
-            Some(neg) if glob(neg, tag) => on = false,
-            None if glob(p, tag) => on = true,
-            _ => {}
-        }
-    }
-    on
-}
-
 /// Whether a workflow's `push` trigger (its body, `None` for a bare `push`)
 /// starts on a push of `tag`.
 fn push_takes_tag(push: Option<&serde_yaml::Value>, tag: &str) -> bool {
@@ -86,10 +72,10 @@ fn push_takes_tag(push: Option<&serde_yaml::Value>, tag: &str) -> bool {
     let tags = yaml_strings(push.get("tags"));
     let tags_ignore = yaml_strings(push.get("tags-ignore"));
     if !tags.is_empty() {
-        return filters_take(&tags, tag);
+        return filter_pattern::list_takes(&tags, tag);
     }
     if !tags_ignore.is_empty() {
-        return !tags_ignore.iter().any(|p| glob(p, tag));
+        return !tags_ignore.iter().any(|p| filter_pattern::matches(p, tag));
     }
     // Branch filters alone mean branch pushes only; path filters alone
     // still let every tag through (GitHub doesn't read paths for tags).
@@ -492,6 +478,32 @@ jobs:
         assert!(!TagWorkflow::read("d", branches, "v2").on_tag);
         assert!(TagWorkflow::read("e", "on: push\njobs: {}\n", "v2").on_tag);
         assert!(TagWorkflow::read("f", "on: [push, pull_request]\njobs: {}\n", "v2").on_tag);
+    }
+
+    /// A release workflow on a semver filter written with GitHub's `[...]`,
+    /// `+` and `?` starts on the tag, so CoderHelm leaves the release to it.
+    #[test]
+    fn semver_tag_filters_take_the_tag() {
+        let semver = r#"
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+jobs:
+  r:
+    steps:
+      - uses: softprops/action-gh-release@v2
+"#;
+        let w = TagWorkflow::read("s.yml", semver, "v1.4.0");
+        assert!(w.on_tag && w.publishes());
+        assert!(!TagWorkflow::read("s.yml", semver, "v1.4").on_tag);
+        assert!(!TagWorkflow::read("s.yml", semver, "v1.4.0-rc1").on_tag);
+        let optional_v = "on:\n  push:\n    tags: ['v?[0-9]*']\njobs: {}\n";
+        assert!(TagWorkflow::read("o", optional_v, "v1.4.0").on_tag);
+        assert!(TagWorkflow::read("o", optional_v, "1.4.0").on_tag);
+        assert!(!TagWorkflow::read("o", optional_v, "nightly").on_tag);
+        let ignore = "on:\n  push:\n    tags-ignore: ['v[0-9]+.[0-9]+.[0-9]+-*']\njobs: {}\n";
+        assert!(TagWorkflow::read("i", ignore, "v1.4.0").on_tag);
+        assert!(!TagWorkflow::read("i", ignore, "v1.4.0-rc1").on_tag);
     }
 
     #[test]
