@@ -1138,9 +1138,9 @@ mod tests {
     #[test]
     fn release_tooling_enforces_conventional_commits_with_the_scope_and_case_people_use() {
         let merged = people(&[
-            "feat(studio): add the listing warning",
+            "feat(stockroom): add the blurb warning",
             "fix(api): handle an empty page",
-            "fix(studio): keep the draft",
+            "fix(stockroom): keep the draft",
             "Tidy the readme",
             "chore: bump the lockfile",
             "HARBOR-1: something",
@@ -1161,18 +1161,18 @@ mod tests {
             "{}",
             c.evidence
         );
-        assert_eq!(c.scopes, vec!["studio".to_string(), "api".to_string()]);
+        assert_eq!(c.scopes, vec!["stockroom".to_string(), "api".to_string()]);
         assert_eq!(c.lower, Some(true));
-        let paths = vec!["apps/studio/schemaTypes/listing.ts".to_string()];
+        let paths = vec!["apps/stockroom/kinds/book.ts".to_string()];
         let w = subject_for(
             &c,
             &Key::None("x".into()),
-            "feat: Warns when Listing summary exceeds 200 characters.",
+            "feat: Warns when Book blurb exceeds 300 characters.",
             &paths,
         );
         assert_eq!(
             w.text,
-            "feat(studio): warn when Listing summary exceeds 200 characters"
+            "feat(stockroom): warn when Book blurb exceeds 300 characters"
         );
         // No scope fits: none is made up.
         let w = subject_for(
@@ -1200,7 +1200,7 @@ mod tests {
             tidy_summary("[WIP] CoderHelm: Warns when the summary is long \u{1F680} [bot]"),
             "Warn when the summary is long"
         );
-        let long = "HARBOR-64: Add a warning when the Listing summary exceeds two hundred characters in Studio";
+        let long = "HARBOR-64: Add a warning when the Book blurb exceeds three hundred characters in the stockroom";
         let fit = fit_title(long);
         assert!(fit.chars().count() <= TITLE_TARGET, "{fit}");
         assert!(!fit.contains('\u{2026}') && !fit.ends_with("..."), "{fit}");
@@ -1220,10 +1220,10 @@ mod tests {
         );
         assert_eq!(
             title_defects(
-                "HARBOR-64: Warn when the Listing summary exceeds 200 characters",
+                "HARBOR-64: Warn when the Book blurb exceeds 300 characters",
                 &plain,
                 Some("HARBOR-64"),
-                "coderhelm/HARBOR-64-listing-summary-warning"
+                "coderhelm/HARBOR-64-book-blurb-warning"
             ),
             Vec::<String>::new()
         );

@@ -2009,7 +2009,7 @@ mod tests {
 
     /// The shape a server-rendered page carries its data in: JSON escaped
     /// inside a script string.
-    const RENDERED: &str = r#"<html><head><title>Pottery classes</title></head><body><script>self.__next_f.push([1,"{\"id\":\"class-42\",\"location\":\"loc-east\",\"locationName\":\"East Studio\",\"address\":\"1 Example Street, Springfield\"}"])</script></body></html>"#;
+    const RENDERED: &str = r#"<html><head><title>Author events</title></head><body><script>self.__next_f.push([1,"{\"id\":\"event-42\",\"store\":\"store-east\",\"storeName\":\"East Branch\",\"address\":\"1 Example Street, Springfield\"}"])</script></body></html>"#;
 
     #[test]
     fn find_shows_the_rendered_value_unescaped() {
@@ -2019,11 +2019,8 @@ mod tests {
             hits[0].contains(r#""address":"1 Example Street, Springfield""#),
             "{hits:?}"
         );
-        assert!(
-            hits[0].contains(r#""locationName":"East Studio""#),
-            "{hits:?}"
-        );
-        assert!(find_in(RENDERED, "West Studio").is_empty());
+        assert!(hits[0].contains(r#""storeName":"East Branch""#), "{hits:?}");
+        assert!(find_in(RENDERED, "West Branch").is_empty());
     }
 
     #[test]
@@ -2042,7 +2039,7 @@ mod tests {
             "text/html",
             RENDERED,
         );
-        let find = vec!["class-42".to_string(), "West Studio".to_string()];
+        let find = vec!["event-42".to_string(), "West Branch".to_string()];
         let c = check_and_find(
             "https://example.com/classes",
             &find,
@@ -2051,10 +2048,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(c.title.as_deref(), Some("Pottery classes"));
+        assert_eq!(c.title.as_deref(), Some("Author events"));
         let text = c.render("https://example.com/classes");
         assert!(text.contains("1 Example Street"), "{text}");
-        assert!(text.contains("\"West Studio\": not in the page"), "{text}");
+        assert!(text.contains("\"West Branch\": not in the page"), "{text}");
     }
 
     #[tokio::test]

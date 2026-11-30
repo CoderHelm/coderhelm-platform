@@ -734,7 +734,7 @@ mod tests {
         LogEvidence {
             log_group: "/ecs/site".into(),
             disk_gib: Some(20),
-            fill_mb_per_hour: Some(347.0),
+            fill_mb_per_hour: Some(320.0),
             tried: vec![
                 SourceTry {
                     source: "logs:StartQuery".into(),
@@ -761,7 +761,7 @@ mod tests {
             vec!["I inferred this from the framework's behaviour.".to_string()]
         );
         assert!(!check_hedges(body, &ev()).passed);
-        assert!(check_hedges("Disk fills in 59 h.", &ev()).passed);
+        assert!(check_hedges("Disk fills in 64 h.", &ev()).passed);
     }
 
     #[test]
@@ -782,7 +782,7 @@ mod tests {
     fn limits_must_be_backed() {
         let d = diff(&["const MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024;"]);
         assert!(!check_limits(&d, "Bounds the cache.", &LogEvidence::default()).passed);
-        assert!(check_limits(&d, "A 2 GiB budget keeps about 6 h at 347 MB/h.", &ev()).passed);
+        assert!(check_limits(&d, "A 2 GiB budget keeps about 6 h at 320 MB/h.", &ev()).passed);
         // Comments and tests don't count.
         let d = json!({"files": [
             {"filename": "a.js", "patch": "+// max 5000 entries"},

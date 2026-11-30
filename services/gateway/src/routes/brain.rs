@@ -3898,7 +3898,7 @@ mod tests {
         let old: Picks = serde_json::from_value(json!({"code": true})).unwrap();
         assert!(!old.work);
         // "What's the latest on <a run's title>" reads the work, not only code.
-        let runs = vec![run("Embed the portal", "acme/web")];
+        let runs = vec![run("Add gift cards", "acme/web")];
         let q = starter_questions(&[], &["acme/web".into()], &runs);
         let latest = q
             .iter()

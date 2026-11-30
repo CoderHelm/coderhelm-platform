@@ -271,20 +271,21 @@ mod tests {
     #[test]
     fn the_first_write_follows_a_search_and_names_what_it_reuses() {
         let g = ExploreGuard::for_build();
-        let w = json!({"path": "dags/tours.py"});
+        let w = json!({"path": "shop/genres.py"});
         assert!(g
             .check_first_write(&w)
             .unwrap_err()
             .contains("search before the first edit"));
         g.saw("read_file", &json!({}));
         assert!(g.check_first_write(&w).is_err());
-        g.saw("bash", &json!({"command": "grep -rn OVERRIDES dags"}));
+        g.saw("bash", &json!({"command": "grep -rn ALIASES shop"}));
         assert!(g.check_first_write(&w).unwrap_err().contains("`reuses`"));
-        let named = json!({"path": "dags/tours.py", "reuses": "`TOUR_OVERRIDES` in dags/tours.py"});
+        let named =
+            json!({"path": "shop/genres.py", "reuses": "`GENRE_ALIASES` in shop/genres.py"});
         assert!(g.check_first_write(&named).is_ok());
         // Later writes go ahead.
         assert!(g.check_first_write(&w).is_ok());
-        assert!(g.evidence_lines().starts_with("Reuses: `TOUR_OVERRIDES`"));
+        assert!(g.evidence_lines().starts_with("Reuses: `GENRE_ALIASES`"));
         // A fix round asks for none of it.
         assert!(ExploreGuard::for_fix().check_first_write(&w).is_ok());
     }
@@ -292,23 +293,21 @@ mod tests {
     #[test]
     fn a_twin_beside_the_existing_map_needs_a_reason() {
         let g = ExploreGuard::for_fix();
-        let old = "TOUR_STOP_OVERRIDES = {\n    \"a\": [\"x\"],\n}\n";
-        let twin = format!("{old}TOUR_TASTING_STOP_OVERRIDES = {{\n}}\n");
+        let old = "GENRE_ALIASES = {\n    \"a\": [\"x\"],\n}\n";
+        let twin = format!("{old}GENRE_POETRY_ALIASES = {{\n}}\n");
         let e = g
-            .check_edit("dags/tours.py", old, &twin, &json!({}))
+            .check_edit("shop/genres.py", old, &twin, &json!({}))
             .unwrap_err();
-        assert!(
-            e.contains("`TOUR_TASTING_STOP_OVERRIDES` next to the existing `TOUR_STOP_OVERRIDES`")
-        );
+        assert!(e.contains("`GENRE_POETRY_ALIASES` next to the existing `GENRE_ALIASES`"));
         // Entries in the existing map are the change it should make.
-        let entries = old.replace("}\n", "    \"b\": [\"x\", \"tasting\"],\n}\n");
+        let entries = old.replace("}\n", "    \"b\": [\"x\", \"verse\"],\n}\n");
         assert!(g
-            .check_edit("dags/tours.py", old, &entries, &json!({}))
+            .check_edit("shop/genres.py", old, &entries, &json!({}))
             .is_ok());
         // A stated reason is let through and kept.
         assert!(g
             .check_edit(
-                "dags/tours.py",
+                "shop/genres.py",
                 old,
                 &twin,
                 &json!({"why_new": "a different key type"})
@@ -316,7 +315,7 @@ mod tests {
             .is_ok());
         assert!(g
             .evidence_lines()
-            .contains("Wider than the ticket: dags/tours.py: a different key type"));
+            .contains("Wider than the ticket: shop/genres.py: a different key type"));
         let mut schema = json!({"type": "object", "properties": {}});
         offer_fields(&mut schema);
         assert!(schema["properties"]["reuses"].is_object());

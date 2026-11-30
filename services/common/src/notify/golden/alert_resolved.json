@@ -24,7 +24,7 @@
               {
                 "color": "Good",
                 "size": "Medium",
-                "text": "✅ Resolved · Airflow Task Failures",
+                "text": "✅ Resolved · Invoice Export Failures",
                 "type": "TextBlock",
                 "weight": "Bolder",
                 "wrap": true
@@ -43,13 +43,13 @@
           },
           {
             "spacing": "Small",
-            "text": "A task has failed to run. Please check MWAA for more information.",
+            "text": "The nightly invoice export did not finish. See the job logs.",
             "type": "TextBlock",
             "wrap": true
           },
           {
             "spacing": "Small",
-            "text": "TaskInstanceFailures: **5** (alarms above 1)",
+            "text": "ExportFailures: **4** (alarms above 1)",
             "type": "TextBlock",
             "wrap": true
           },
@@ -61,15 +61,15 @@
                 "facts": [
                   {
                     "title": "Reason",
-                    "value": "Threshold Crossed: 1 out of the last 1 datapoints [5.0 (12/10/26 16:54:00)] was greater than the threshold (1.0)"
+                    "value": "Threshold Crossed: 1 out of the last 1 datapoints [4.0 (01/15/30 02:00:00)] was greater than the threshold (1.0)"
                   },
                   {
                     "title": "Metric",
-                    "value": "AmazonMWAA / TaskInstanceFailures"
+                    "value": "Acme/Billing / ExportFailures"
                   },
                   {
                     "title": "Dimensions",
-                    "value": "Task=All, Environment=prod-etl, DAG=All"
+                    "value": "Job=invoice-export, Stage=prod"
                   },
                   {
                     "title": "Statistic",

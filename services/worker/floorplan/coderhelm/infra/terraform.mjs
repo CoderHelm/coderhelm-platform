@@ -17,7 +17,7 @@ export const CONNECTORS = new Set(['aws_s3_bucket_notification', 'aws_lambda_per
   'aws_lb_listener_rule', 'aws_pipes_pipe', 'aws_sfn_state_machine']);
 const ENV_TOK = /(^|[-_.])(prod|production|staging|stage|stg|dev|development|preview|test|qa|uat|sandbox)(?=$|[-_.])/g;
 
-/** A name with environment words taken out: prod-image-resizer and staging-image-resizer are one. */
+/** A name with environment words taken out: prod-thumbnailer and staging-thumbnailer are one. */
 export const logical = (name) => (name || '*').replace(ENV_TOK, '$1').replace(/^[-_.]+|[-_.]+$/g, '') || '*';
 
 class Dir {

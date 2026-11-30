@@ -52,6 +52,9 @@ pub struct OnApproveConfig {
     /// The label that opts a person's PR into review (and so into the merge
     /// gate's status comment). Default `ch-review`.
     pub review_label: String,
+    /// The repo reviews every person's pull request, labelled or not
+    /// (`common::review_config::Trigger::EveryPr`): each is opted in.
+    pub review_every_pr: bool,
 }
 
 impl Default for OnApproveConfig {
@@ -67,6 +70,7 @@ impl Default for OnApproveConfig {
             health_check: false,
             deploy_label: String::new(),
             review_label: "ch-review".to_string(),
+            review_every_pr: false,
         }
     }
 }
@@ -161,6 +165,8 @@ impl OnApproveConfig {
             health_check: get_bool("health_check", d.health_check),
             deploy_label,
             review_label,
+            review_every_pr: common::review_config::Trigger::of(&item)
+                == common::review_config::Trigger::EveryPr,
         })
     }
 }

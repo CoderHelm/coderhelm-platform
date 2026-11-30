@@ -1,13 +1,11 @@
 //! What a person answered on the ticket is a decision, in every run and on
 //! every pull request for it.
 //!
-//! The failure this was written for: a run asked on its ticket for the
-//! page's heading and intro copy, with a proposed default. The product
-//! owner answered on the ticket ("Skip the heading and intro copy. Just use
-//! the title."). That run took the answer as a round on its own pull
-//! request. Two days later a new run on the same ticket opened a new pull
-//! request: the answer was already marked handled, so the new run never
-//! read it, built the intro anyway and listed it under "Decisions pending
+//! Say a run asks on its ticket for a page's heading and intro copy, with a
+//! proposed default, and a person answers on the ticket. If the run takes
+//! the answer as a round on its own pull request and marks it handled, a
+//! later run on the same ticket that opens a new pull request never reads
+//! it, builds the intro anyway and lists it under "Decisions pending
 //! product input".
 //!
 //! Now:
@@ -472,14 +470,14 @@ mod tests {
 
     #[test]
     fn an_answered_item_leaves_the_pending_list() {
-        let body = "## Summary\nAdds the page.\n\n### Decisions pending product input\n- Final heading and intro copy per library: built with the default for now.\n- Analytics event names\n\n## Testing\n- unit tests\n";
+        let body = "## Summary\nAdds the page.\n\n### Decisions pending product input\n- Final heading and intro copy per author: built with the default for now.\n- Analytics event names\n\n## Testing\n- unit tests\n";
         let a = answer(
-            "Final heading and intro copy per library? Proposed default: '{Library} Slot Booking'.",
+            "Final heading and intro copy per author? Proposed default: 'Books by {Author}'.",
             "Skip the heading and intro copy. Just use the title",
         );
         let s = settle(body, &[a], &[]);
         assert!(
-            !s.body.contains("intro copy per library: built"),
+            !s.body.contains("intro copy per author: built"),
             "{}",
             s.body
         );
@@ -491,9 +489,9 @@ mod tests {
 
     #[test]
     fn an_emptied_pending_section_goes() {
-        let body = "## Summary\nx\n\n**Open questions**\n- Heading and intro copy for each library\n\n## Testing\n- ok\n";
+        let body = "## Summary\nx\n\n**Open questions**\n- Heading and intro copy for each author\n\n## Testing\n- ok\n";
         let a = answer(
-            "Heading and intro copy per library?",
+            "Heading and intro copy per author?",
             "Skip both, use the title",
         );
         let s = settle(body, &[a], &[]);
@@ -504,11 +502,7 @@ mod tests {
     #[test]
     fn an_unrelated_answer_changes_nothing() {
         let body = "### Pending\n- Analytics event names\n";
-        let s = settle(
-            body,
-            &[answer("Which library goes first?", "Library A")],
-            &[],
-        );
+        let s = settle(body, &[answer("Which author goes first?", "Author A")], &[]);
         assert_eq!(s.body, body);
     }
 

@@ -7,7 +7,7 @@
     { "name": "days without lines are no sighting", "daily_lines": [{ "day": "2030-01-31", "lines": 5 }, { "day": "2030-02-02", "lines": 0 }, { "day": "2030-02-01", "lines": 2 }], "last_resolved_at": "", "reopened_at": "", "quiet_days": 3 },
     { "name": "resolved, then back 4 days later (one day of history)", "daily_lines": [{ "day": "2030-03-02", "lines": 6000 }], "last_resolved_at": "2030-02-26T05:12:40.472966+00:00", "reopened_at": "2030-03-02T05:12:51.255562+00:00", "quiet_days": 8 },
     { "name": "back the same day it resolved", "daily_lines": [], "last_resolved_at": "2030-02-26T03:00:00+00:00", "reopened_at": "2030-02-26T10:00:00+00:00", "quiet_days": 2 },
-    { "name": "a half day rounds to even", "daily_lines": [], "last_resolved_at": "2030-02-19T00:00:00+00:00", "reopened_at": "2030-02-21T12:00:00+00:00", "quiet_days": 4 },
+    { "name": "twelve hours rounds to even", "daily_lines": [], "last_resolved_at": "2030-02-19T00:00:00+00:00", "reopened_at": "2030-02-21T12:00:00+00:00", "quiet_days": 4 },
     { "name": "reopen time before the resolve is ignored", "daily_lines": [], "last_resolved_at": "2030-02-26T03:00:00+00:00", "reopened_at": "2030-02-19T03:00:00+00:00", "quiet_days": 3 },
     { "name": "a rare error is capped", "daily_lines": [{ "day": "2026-09-01", "lines": 1 }, { "day": "2026-09-21", "lines": 1 }], "last_resolved_at": "", "reopened_at": "", "quiet_days": 14 },
     { "name": "Z and nanosecond times", "daily_lines": [], "last_resolved_at": "2030-02-26T03:48:40Z", "reopened_at": "2030-03-04T03:48:40.123456789Z", "quiet_days": 12 }

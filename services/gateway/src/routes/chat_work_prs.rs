@@ -579,7 +579,7 @@ pub(crate) mod tests {
                 (
                     200,
                     json!({"items": [
-                        {"number": 5, "title": "Embed portal", "state": "open", "updated_at": "2026-11-10T00:00:00Z",
+                        {"number": 5, "title": "Gift card checkout", "state": "open", "updated_at": "2026-11-10T00:00:00Z",
                          "repository_url": "https://api.github.com/repos/acme/web", "html_url": "https://github.com/acme/web/pull/5"},
                         {"number": 9, "title": "Not ours", "state": "open", "updated_at": "2026-11-11T00:00:00Z",
                          "repository_url": "https://api.github.com/repos/other/secret", "html_url": "https://github.com/other/secret/pull/9"}
@@ -588,7 +588,7 @@ pub(crate) mod tests {
             } else if r.url.ends_with("/pulls/5") {
                 (
                     200,
-                    json!({"number": 5, "title": "Embed portal", "state": "open", "updated_at": "2026-11-10T00:00:00Z",
+                    json!({"number": 5, "title": "Gift card checkout", "state": "open", "updated_at": "2026-11-10T00:00:00Z",
                     "head": {"sha": "abc", "ref": "coderhelm/abc-7"}, "html_url": "https://github.com/acme/web/pull/5", "user": {"login": "dev"}}),
                 )
             } else if r.url.contains("/check-runs") {

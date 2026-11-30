@@ -148,8 +148,8 @@ mod tests {
     #[test]
     fn plain_text_is_kept() {
         assert_eq!(
-            text_of("fixed in the booking system"),
-            "fixed in the booking system"
+            text_of("fixed in the billing system"),
+            "fixed in the billing system"
         );
         assert_eq!(text_of("{not json"), "{not json");
         assert_eq!(text_of(r#"{"a":1}"#), r#"{"a":1}"#);

@@ -1,15 +1,15 @@
 //! A red check that names missing content, data or a migration is a content
 //! gap, never a code failure to retry.
 //!
-//! A feature read club addresses from the CMS. Staging had none, so the
-//! change carried a migration to fill them, and its own end-to-end test
-//! failed by name until the migration ran ("... is incomplete in this
-//! dataset; run apps/studio/migrations/..."). The repository had no staging
-//! CMS write connection, so CoderHelm could never run it. Its CI fix rounds
-//! met the same failure four times, changed no code (the code was right:
-//! it already left the block out when the address was missing), spent the
-//! run's fix budget and ended the run failed. A second feature met the
-//! same shape with test fixtures a migration adds.
+//! Say a feature reads store branch postcodes from the catalog. Staging
+//! has none, so the change carries a migration to fill them, and its own
+//! end-to-end test fails by name until the migration runs ("... is
+//! incomplete in this dataset; run apps/admin/migrations/..."). With no
+//! staging write connection CoderHelm can never run it, and CI fix rounds
+//! that meet the same failure again and again change no code (the code is
+//! right: it already leaves the block out when the postcode is missing),
+//! spend the run's fix budget and end the run failed. Test fixtures a
+//! migration adds have the same shape.
 //!
 //! The rules, each enforced in code:
 //!
@@ -522,8 +522,8 @@ pub fn throw_instruction(found: &[String]) -> String {
 mod tests {
     use super::*;
 
-    const ADDR: &str = "Error: libraryClub /library-a metadata.address is incomplete in this dataset; run apps/studio/migrations/fill-library-addresses";
-    const FIX: &str = "Error: Tour date \"e2e-callout-expired\" is missing from the Tour Indexes: run the add-callout-e2e-fixtures migration on the staging dataset.";
+    const ADDR: &str = "Error: storeBranch /store-north metadata.postcode is incomplete in this dataset; run apps/admin/migrations/fill-branch-postcodes";
+    const FIX: &str = "Error: Promo code \"e2e-promo-expired\" is missing from the Promo Index: run the add-promo-e2e-fixtures migration on the staging dataset.";
 
     fn step(text: &str, blocked: bool) -> Step {
         Step {
@@ -539,10 +539,10 @@ mod tests {
         let g = names_gap(ADDR).unwrap();
         assert_eq!(
             g.run.as_deref(),
-            Some("apps/studio/migrations/fill-library-addresses")
+            Some("apps/admin/migrations/fill-branch-postcodes")
         );
         let g = names_gap(FIX).unwrap();
-        assert_eq!(g.run.as_deref(), Some("add-callout-e2e-fixtures"));
+        assert_eq!(g.run.as_deref(), Some("add-promo-e2e-fixtures"));
         let g = names_gap("sitemap paths that answer 301: /x. The redirect-source snapshot is stale: run pnpm --filter web redirects:sync (docs)").unwrap();
         assert_eq!(g.run.as_deref(), Some("pnpm --filter web redirects:sync"));
         assert!(names_gap("TypeError: x is not a function").is_none());
@@ -552,15 +552,15 @@ mod tests {
     #[test]
     fn a_test_waiting_on_a_blocked_step_awaits_it() {
         let steps = [
-            step("Dry run, then run the migration on staging apps/studio/migrations/fill-library-addresses/index.ts", true),
+            step("Dry run, then run the migration on staging apps/admin/migrations/fill-branch-postcodes/index.ts", true),
             step("Tag the release", false),
         ];
         match classify(ADDR, true, &steps) {
-            Verdict::AwaitsStep { step, .. } => assert!(step.contains("fill-library-addresses")),
+            Verdict::AwaitsStep { step, .. } => assert!(step.contains("fill-branch-postcodes")),
             v => panic!("{v:?}"),
         }
         let steps = [step(
-            "Run the fixture migration cd apps/studio && npx sanity migration run add-callout-e2e-fixtures --dataset staging",
+            "Run the fixture migration cd apps/admin && npx cms-cli migration run add-promo-e2e-fixtures --dataset staging",
             true,
         )];
         assert!(matches!(
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn a_build_on_missing_content_is_the_codes_to_tolerate() {
         let steps = [step(
-            "run apps/studio/migrations/fill-library-addresses",
+            "run apps/admin/migrations/fill-branch-postcodes",
             true,
         )];
         assert!(matches!(
@@ -581,7 +581,7 @@ mod tests {
         ));
         // A step CoderHelm can still do, or one already done, is not waited on.
         let open = [step(
-            "run apps/studio/migrations/fill-library-addresses",
+            "run apps/admin/migrations/fill-branch-postcodes",
             false,
         )];
         assert!(matches!(
@@ -626,28 +626,28 @@ mod tests {
     #[test]
     fn a_round_that_finds_content_missing_ends_the_loop_with_no_step_of_its_own() {
         let failure =
-            "Error: Absent staging content: /blocks needs a Card whose image has alt text";
+            "Error: Absent staging content: /books needs a Book card whose cover has a price";
         // No word of the old list in it.
         assert!(names_gap(failure).is_none());
-        let account = "I reproduced it. The code renders alt text when the CMS has it.\n\
-                       Cause: content: /blocks needs a Card block whose image has alt text in staging";
+        let account = "I reproduced it. The code renders the price when the catalog has it.\n\
+                       Cause: content: /books needs a Book card whose cover has a price in staging";
         match after_round(account, failure, false, true, &[]) {
             Verdict::AwaitsStep { gap, step } => {
-                assert!(gap.line.contains("Card block whose image has alt text"));
+                assert!(gap.line.contains("Book card whose cover has a price"));
                 assert!(step.starts_with("Add the content the test reads"), "{step}");
             }
             v => panic!("{v:?}"),
         }
         // A change's own waiting step is the one named.
-        let steps = [step("Run the alt-text-cards migration on staging", false)];
+        let steps = [step("Run the price-cards migration on staging", false)];
         match after_round(
-            "Cause: content: run the alt-text-cards migration",
+            "Cause: content: run the price-cards migration",
             failure,
             false,
             true,
             &steps,
         ) {
-            Verdict::AwaitsStep { step, .. } => assert!(step.contains("alt-text-cards")),
+            Verdict::AwaitsStep { step, .. } => assert!(step.contains("price-cards")),
             v => panic!("{v:?}"),
         }
         // Code changed, a code verdict, or a build failure: not a content end.
@@ -674,13 +674,13 @@ mod tests {
 
     #[test]
     fn a_throw_on_missing_content_is_found_in_app_code_only() {
-        let patch = "@@ -1,3 +1,8 @@\n+export async function clubJsonLd(slug: string) {\n+  const club = await client.fetch(queryClub, { slug });\n+  if (!club?.metadata?.address) {\n+    throw new Error(`club ${slug} address is missing; run the migration`);\n+  }\n";
-        let found = content_throws("apps/web/src/lib/club-jsonld.ts", patch);
+        let patch = "@@ -1,3 +1,8 @@\n+export async function branchJsonLd(slug: string) {\n+  const branch = await client.fetch(queryBranch, { slug });\n+  if (!branch?.metadata?.postcode) {\n+    throw new Error(`branch ${slug} postcode is missing; run the migration`);\n+  }\n";
+        let found = content_throws("apps/shop/src/lib/branch-jsonld.ts", patch);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(throw_instruction(&found).contains("must not fail"));
-        assert!(content_throws("e2e/tests/site/seo.spec.ts", patch).is_empty());
-        assert!(content_throws("apps/studio/migrations/fill/index.ts", patch).is_empty());
+        assert!(content_throws("e2e/tests/shop/seo.spec.ts", patch).is_empty());
+        assert!(content_throws("apps/admin/migrations/fill/index.ts", patch).is_empty());
         let plain = "@@\n+function parse(x: string) {\n+  if (x.length > 10) throw new Error('too long');\n+}\n";
-        assert!(content_throws("apps/web/src/lib/parse.ts", plain).is_empty());
+        assert!(content_throws("apps/shop/src/lib/parse.ts", plain).is_empty());
     }
 }

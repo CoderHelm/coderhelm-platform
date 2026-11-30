@@ -22,8 +22,8 @@ export const harborAnswers = () => ({ 'floorplan/architecture.json': read('archi
 export const libraryAnswers = () => ({
   'floorplan/architecture.json': {
     $schema: 'floorplan/architecture@1',
-    project: { name: 'Library', summary: 'A website where patrons find a booth and join the library.' },
-    nodes: [{ id: 'site', label: 'Library website', kind: 'ui', summary: 'Where patrons find a booth, sign up and pay for the season.', paths: ['library-web'] }],
+    project: { name: 'Library', summary: 'A website where readers find a shelf of books and join the library.' },
+    nodes: [{ id: 'site', label: 'Library website', kind: 'ui', summary: 'Where readers find a shelf, sign up and pay for the year.', paths: ['library-web'] }],
   },
 });
 

@@ -1,0 +1,5 @@
+# wk. `wk_every_pr_reviewed`
+
+**What happened:** A repository's owner asked for every pull request to be reviewed, with no label needed. The reviewer only started from the repo's review label, a push to a labelled pull request, or an `@coderhelm re-review` comment, so a pull request nobody labelled was never reviewed, and there was no setting to change that.
+
+**The guarantee:** Each repo's review settings have a trigger next to the label: when labelled (the default, so a repo set up before the setting reviews exactly what it did) or every pull request. With every pull request, a pull request opened, reopened, marked ready for review or pushed to is reviewed, whether a person or a dependency bot opened it, through the same path a labelled one takes: a draft waits until it is ready, each commit is reviewed once, and every review counts against the team's token limit. The label still works as a manual ask. CoderHelm's own pull requests are reviewed through the label it adds when it opens them, so they are never reviewed twice.

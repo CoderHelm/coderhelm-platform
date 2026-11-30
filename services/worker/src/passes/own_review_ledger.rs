@@ -1030,9 +1030,9 @@ mod tests {
     /// The shape of the finding the run deferred: a one-line config
     /// omission, with its file and line. The second review words it
     /// differently and its line moved.
-    const NAV: &str = "Site navbar and footer still render on the portal page; booking-portal isn't in settings.bareLayout (`apps/web/src/lib/routing/renderers.tsx:132`)";
-    const NAV_LATER: &str = "The site navbar and footer still render on the portal pages because `booking-portal` isn't in settings.bareLayout (`apps/web/src/lib/routing/renderers.tsx:136`)";
-    const LINT: &str = "e2e lint fails on the two new files (`e2e/tests/booking.spec.ts:121`)";
+    const NAV: &str = "Site navbar and footer still render on the gift card page; gift-card-checkout isn't in settings.bareLayout (`apps/shop/src/lib/layout/pages.tsx:48`)";
+    const NAV_LATER: &str = "The site navbar and footer still render on the gift card pages because `gift-card-checkout` isn't in settings.bareLayout (`apps/shop/src/lib/layout/pages.tsx:52`)";
+    const LINT: &str = "e2e lint fails on the two new files (`e2e/tests/gift-card.spec.ts:40`)";
 
     fn ended(l: &mut Ledger, focus: &[&str], blocked: Vec<Blocker>, account: &str) {
         l.start_round(&focus.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -1173,7 +1173,7 @@ mod tests {
 
     #[test]
     fn a_finding_the_ticket_rules_out_is_settled_by_the_ticket_not_deferred() {
-        let ticket = "### Ticket: Booking pages\nEmbed the portal.\n\n### Comment on the ticket by a person\nKeep the site's own header and footer on these pages. The footer can stay.";
+        let ticket = "### Ticket: Gift card pages\nAdd the gift card checkout.\n\n### Comment on the ticket by a person\nKeep the site's own header and footer on these pages. The footer can stay.";
         let mut l = Ledger::default();
         let open = vec![NAV.to_string()];
         l.observe(&open, ticket);

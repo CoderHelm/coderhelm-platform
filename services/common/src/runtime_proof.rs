@@ -1211,7 +1211,7 @@ mod tests {
         }
     }
 
-    /// The site is what CI builds; the studio has a build script and no CI
+    /// The site is what CI builds; the stockroom has a build script and no CI
     /// job; the shared package declares no build.
     fn workspace_plan() -> ProofPlan {
         let mut plan = discover(
@@ -1229,9 +1229,9 @@ mod tests {
                     Some(r#"{"build":"next build"}"#),
                 ),
                 affected(
-                    "apps/studio",
+                    "apps/stockroom",
                     &["glob-walk@2.3.1"],
-                    Some(r#"{"build":"studio build"}"#),
+                    Some(r#"{"build":"stockroom build"}"#),
                 ),
                 affected(
                     "packages/ui",
@@ -1255,12 +1255,12 @@ mod tests {
             cmds,
             vec![
                 ("pnpm --filter web build", "apps/web"),
-                ("pnpm run build", "apps/studio"),
+                ("pnpm run build", "apps/stockroom"),
             ]
         );
         assert_eq!(
             plan.builds[1].source,
-            "the `build` script of `apps/studio/package.json`"
+            "the `build` script of `apps/stockroom/package.json`"
         );
         // The site is covered by the build CI runs in its folder.
         assert_eq!(plan.projects[0].builds, vec![0]);
@@ -1270,11 +1270,11 @@ mod tests {
             "`packages/ui/package.json` declares no `build` script"
         );
         let sh = script(&plan);
-        assert!(sh.contains("( cd 'apps/studio' && pnpm run build )"));
-        // The studio's build failing never keeps the site's start from
+        assert!(sh.contains("( cd 'apps/stockroom' && pnpm run build )"));
+        // The stockroom's build failing never keeps the site's start from
         // running: only the main project's builds gate it.
-        let studio = sh.lines().find(|l| l.contains("apps/studio")).unwrap();
-        assert!(!studio.contains("ch_built=1"), "{studio}");
+        let stockroom = sh.lines().find(|l| l.contains("apps/stockroom")).unwrap();
+        assert!(!stockroom.contains("ch_built=1"), "{stockroom}");
         let web = sh.lines().find(|l| l.contains("--filter web")).unwrap();
         assert!(web.contains("ch_built=1"), "{web}");
     }
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn a_project_that_cannot_be_built_in_the_sandbox_is_named_as_not_proven() {
         let plan = workspace_plan();
-        // The studio's build needs a token the sandbox does not have: it
+        // The stockroom's build needs a token the sandbox does not have: it
         // fails on the base branch too.
         let base = ProofResult {
             ran: true,
@@ -1320,7 +1320,7 @@ mod tests {
         );
         let open = unproven_projects(&plan, Some(&base), Some(&head));
         assert_eq!(open.len(), 2);
-        assert_eq!(open[0].0, "apps/studio");
+        assert_eq!(open[0].0, "apps/stockroom");
         assert!(
             open[0].1.contains("fails on the base branch too"),
             "{}",
@@ -1328,7 +1328,7 @@ mod tests {
         );
         let r = report(&plan, Some(&base), Some(&head));
         assert!(
-            r.contains("- Project `apps/studio` takes `glob-walk@2.3.1`: **not proven here**: its build `pnpm run build` fails on the base branch too"),
+            r.contains("- Project `apps/stockroom` takes `glob-walk@2.3.1`: **not proven here**: its build `pnpm run build` fails on the base branch too"),
             "{r}"
         );
         assert!(
@@ -1346,19 +1346,19 @@ mod tests {
     #[test]
     fn the_project_of_another_lockfile_is_built_after_its_own_install() {
         let mut plan = discover("package-lock.json", &[], &pkg(r#"{"build":"vite build"}"#));
-        let studio = discover(
-            "studio/package-lock.json",
+        let stockroom = discover(
+            "stockroom/package-lock.json",
             &[],
             &[(
-                "studio/package.json".to_string(),
-                r#"{"scripts":{"build":"studio build"}}"#.to_string(),
+                "stockroom/package.json".to_string(),
+                r#"{"scripts":{"build":"stockroom build"}}"#.to_string(),
             )],
         );
-        add_lockfile(&mut plan, "studio/package-lock.json", 3, &studio);
+        add_lockfile(&mut plan, "stockroom/package-lock.json", 3, &stockroom);
         let tools = discover("tools/package-lock.json", &[], &[]);
         add_lockfile(&mut plan, "tools/package-lock.json", 1, &tools);
         assert_eq!(plan.builds.len(), 2);
-        assert_eq!(plan.builds[1].dir, "studio");
+        assert_eq!(plan.builds[1].dir, "stockroom");
         assert!(
             plan.builds[1]
                 .cmd
@@ -1368,7 +1368,7 @@ mod tests {
         );
         assert_eq!(
             plan.projects[0].because,
-            "has its own lockfile `studio/package-lock.json` with 3 of the bumps"
+            "has its own lockfile `stockroom/package-lock.json` with 3 of the bumps"
         );
         assert!(
             plan.projects[1]
@@ -1405,7 +1405,7 @@ mod tests {
         let tree: Vec<String> = [
             "package.json",
             "apps/web/package.json",
-            "apps/studio/package.json",
+            "apps/stockroom/package.json",
             "apps/web/node_modules/x/package.json",
             "packages/ui/package.json",
             "packages/deep/inner/package.json",
@@ -1417,7 +1417,7 @@ mod tests {
         assert_eq!(
             workspace_dirs(r#"{"workspaces":["apps/*","packages/**"]}"#, &tree, ""),
             vec![
-                "apps/studio",
+                "apps/stockroom",
                 "apps/web",
                 "packages/deep/inner",
                 "packages/ui"

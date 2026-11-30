@@ -80,7 +80,7 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// Whether a token reads as a code identifier in mixed case
-/// (`imageWithAlt`, `ContactCard`): a lowercase letter followed by an
+/// (`bookWithPrice`, `GiftCardTile`): a lowercase letter followed by an
 /// uppercase one.
 fn mixed_case(t: &str) -> bool {
     let c: Vec<char> = t.chars().collect();
@@ -88,7 +88,7 @@ fn mixed_case(t: &str) -> bool {
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-/// A file name's stem (`Hero` of `apps/web/Hero.tsx:85`), when `t` names a
+/// A file name's stem (`PromoBanner` of `apps/shop/PromoBanner.tsx:41`), when `t` names a
 /// file: a dot followed by a short extension of letters.
 fn file_stem(t: &str) -> Option<String> {
     let t = t.split(':').next().unwrap_or(t);
@@ -101,7 +101,7 @@ fn file_stem(t: &str) -> Option<String> {
 
 /// The key files and components a text names: file names (their stems),
 /// code identifiers in mixed case, and names in backticks that read as
-/// code (`slot-promo`, `image_with_alt`), all lowercased. Two drafts about the same component share these whatever
+/// code (`gift-wrap`, `book_with_price`), all lowercased. Two drafts about the same component share these whatever
 /// their wording.
 pub fn marks(text: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
@@ -116,7 +116,7 @@ pub fn marks(text: &str) -> std::collections::BTreeSet<String> {
         } else if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             && t.chars().any(|c| c.is_ascii_alphabetic())
             && t.len() > 2
-            // A plain word in backticks (`alt`) is an attribute, not a part.
+            // A plain word in backticks (`price`) is an attribute, not a part.
             && (mixed_case(t) || t.contains('_') || t.contains('-'))
         {
             out.insert(t.to_ascii_lowercase());
@@ -1005,7 +1005,7 @@ pub fn is_filing_step(tool: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
-    const PROPOSAL: &str = "# Audit\n\n## Answer\n1. not a draft\n\n## Follow-up tickets to file (additive only)\n1. Record in the ticket that `Hero.tsx` and `ContactCard.tsx` are not rendered. There is no code change.\n2. Add alt-required validation to `imageWithAlt` (when an asset is set). Then run typegen.\n3. **Coach images**: require alt, and fill the 3 missing ones.\n   - with setIfMissing\n\n## Scope\nAn audit only.\n";
+    const PROPOSAL: &str = "# Audit\n\n## Answer\n1. not a draft\n\n## Follow-up tickets to file (additive only)\n1. Record in the ticket that `PromoBanner.tsx` and `GiftCardTile.tsx` are not rendered. There is no code change.\n2. Add currency validation to `bookWithPrice` (when a price is set). Then rebuild the types.\n3. **Author photos**: require a caption, and fill the 2 missing ones.\n   - with a default caption\n\n## Scope\nAn audit only.\n";
 
     #[test]
     fn the_drafts_are_the_list_under_the_follow_up_heading() {
@@ -1013,14 +1013,14 @@ mod tests {
         assert_eq!(d.len(), 3, "{d:?}");
         assert_eq!(
             d[0].summary,
-            "Record in the ticket that Hero.tsx and ContactCard.tsx are not rendered"
+            "Record in the ticket that PromoBanner.tsx and GiftCardTile.tsx are not rendered"
         );
         assert_eq!(
             d[1].summary,
-            "Add alt-required validation to imageWithAlt (when an asset is set)"
+            "Add currency validation to bookWithPrice (when a price is set)"
         );
-        assert_eq!(d[2].summary, "Coach images");
-        assert!(d[2].description.contains("with setIfMissing"));
+        assert_eq!(d[2].summary, "Author photos");
+        assert!(d[2].description.contains("with a default caption"));
         assert!(from_proposal("# Plan\n1. a step\n").is_empty());
     }
 
@@ -1028,11 +1028,11 @@ mod tests {
     fn the_plan_s_own_drafts_win_and_repeats_are_one() {
         let planned = vec![
             Draft {
-                summary: "Fix the alt".into(),
+                summary: "Fix the price".into(),
                 description: "x".into(),
             },
             Draft {
-                summary: "fix the  alt.".into(),
+                summary: "fix the  price.".into(),
                 description: "y".into(),
             },
         ];
@@ -1044,11 +1044,11 @@ mod tests {
     #[test]
     fn a_draft_keeps_its_id_across_runs() {
         let a = Draft {
-            summary: "Fix the alt.".into(),
+            summary: "Fix the price.".into(),
             ..Default::default()
         };
         let b = Draft {
-            summary: "fix  the alt".into(),
+            summary: "fix  the price".into(),
             description: "other words".into(),
         };
         assert_eq!(draft_id("ABC-1", &a), draft_id("abc-1", &b));
@@ -1124,18 +1124,18 @@ mod tests {
         let c = comment(&d, &filed, &t);
         assert!(c.starts_with("Filed 2 follow-up tickets"), "{c}");
         assert!(c.contains("ABC-20: Record in the ticket"), "{c}");
-        assert!(c.contains("ABC-21: Add alt-required validation to imageWithAlt (when an asset is set) [filed earlier]"), "{c}");
+        assert!(c.contains("ABC-21: Add currency validation to bookWithPrice (when a price is set) [filed earlier]"), "{c}");
         assert!(
             c.contains("Not filed, because the Jira app answered HTTP 500"),
             "{c}"
         );
-        assert!(c.contains("1. Coach images"), "{c}");
+        assert!(c.contains("1. Author photos"), "{c}");
         let none = comment(&d, &[], &Tracker::Comment("no tracker".into()));
         assert!(
             none.contains("They weren't filed because no tracker"),
             "{none}"
         );
-        assert!(none.contains("3. Coach images"), "{none}");
+        assert!(none.contains("3. Author photos"), "{none}");
     }
 
     #[test]
@@ -1168,47 +1168,50 @@ mod tests {
 
     #[test]
     fn marks_are_files_components_and_ticked_names() {
-        let m = marks("Fix `apps/web/Hero.tsx:85` and query.ts:5; extend imageWithAlt and ContactCard, not `alt`.");
-        for k in ["hero", "query", "imagewithalt", "contactcard"] {
+        let m = marks("Fix `apps/shop/PromoBanner.tsx:41` and money.ts:7; extend bookWithPrice and GiftCardTile, not `price`.");
+        for k in ["promobanner", "money", "bookwithprice", "giftcardtile"] {
             assert!(m.contains(k), "{k}: {m:?}");
         }
-        assert!(!m.contains("alt"), "{m:?}");
+        assert!(!m.contains("price"), "{m:?}");
         assert!(!m.contains("fix"));
-        let w = topic_words("Replace placeholder and whitespace alt text with data-derived alt");
+        let w =
+            topic_words("Replace placeholder and whitespace prices with catalog-derived prices");
         assert!(w.contains("placeholder") && w.contains("derived") && !w.contains("and"));
-        assert!(topic_words("Coach images").contains("image"));
+        assert!(topic_words("Author photos").contains("photo"));
     }
 
     #[test]
     fn a_reworded_draft_is_the_topic_already_filed() {
         let earlier = vec![
-            filed("ABC-92", "Stop using image filenames as alt text in imageFragmentFields"),
-            filed("ABC-93", "Require alt text on imageWithAlt and add alt to mediaAsset images"),
-            filed("ABC-94", "Replace generic placeholder alt text with data-derived or empty alt"),
-            filed("ABC-95", "Coach images: fall back to the coach name for alt; empty when the name is adjacent"),
-            filed("ABC-96", "Fix alt on the unused Hero, ContactCard, FeatureSection and CoachesCarousel components"),
-            filed("ABC-97", "Confirm hardcoded alt=\"\" images are decorative"),
+            filed("ABC-92", "Stop using SKU codes as titles in priceFragmentFields"),
+            filed("ABC-93", "Require a currency on bookWithPrice and add currency to giftCardAsset prices"),
+            filed("ABC-94", "Replace generic placeholder prices with catalog-derived or empty prices"),
+            filed("ABC-95", "Author photos: fall back to the author name for captions; empty when the name is adjacent"),
+            filed("ABC-96", "Fix prices on the unused PromoBanner, GiftCardTile, WishlistStrip and AuthorsCarousel components"),
+            filed("ABC-97", "Confirm hardcoded price=\"\" tiles are free samples"),
         ];
         let same = |s: &str| match near(&draft(s), &earlier) {
             Near::Same(e) => Some(e.key.clone()),
             _ => None,
         };
         assert_eq!(
-            same("Remove unused Hero, FeatureSection and ContactCard prototype components"),
+            same("Remove unused PromoBanner, WishlistStrip and GiftCardTile prototype components"),
             Some("ABC-96".into())
         );
         assert_eq!(
-            same("Replace placeholder and whitespace alt text with data-derived or decorative alt"),
+            same("Replace placeholder and whitespace prices with catalog-derived or free prices"),
             Some("ABC-94".into())
         );
         assert_eq!(
-            same("Studio: warn when image alt is missing on imageWithAlt and coach image"),
+            same(
+                "Admin: warn when the price currency is missing on bookWithPrice and author price"
+            ),
             Some("ABC-93".into())
         );
         // The same projection in other words: near, for the small check,
         // with the ticket it is among the candidates.
         let Near::Maybe(c) = near(
-            &draft("Image alt falls back to the asset filename in GROQ projections"),
+            &draft("Book title falls back to the SKU code in price projections"),
             &earlier,
         ) else {
             panic!("near");
@@ -1219,17 +1222,20 @@ mod tests {
         );
         // Other work stays new.
         assert_eq!(
-            near(&draft("Content-image alt: apply the same missing-alt warning to block alt fields and title fallbacks on the web"), &earlier),
+            near(&draft("Cart totals: apply the same missing-currency warning to line items and invoice fallbacks on the shop"), &earlier),
             Near::New
         );
         assert_eq!(
-            near(&draft("Add a sitemap entry for the slots page"), &earlier),
+            near(
+                &draft("Add a sitemap entry for the wishlist page"),
+                &earlier
+            ),
             Near::New
         );
         // An exact summary is always the same, case and dots aside.
         assert_eq!(
             topic(
-                &draft("confirm hardcoded alt=\"\" images are decorative."),
+                &draft("confirm hardcoded price=\"\" tiles are free samples."),
                 &earlier[5]
             ),
             Topic::Same
@@ -1239,25 +1245,25 @@ mod tests {
     #[test]
     fn grown_scope_is_what_the_draft_names_beyond_the_ticket() {
         let e = Existing {
-            marks: vec!["imagewithalt".into()],
-            ..filed("ABC-93", "Require alt text on imageWithAlt")
+            marks: vec!["bookwithprice".into()],
+            ..filed("ABC-93", "Require a currency on bookWithPrice")
         };
         let d = Draft {
-            summary: "Warn when alt is missing on imageWithAlt".into(),
-            description: "Also the coach image in `coach.ts`.".into(),
+            summary: "Warn when the currency is missing on bookWithPrice".into(),
+            description: "Also the author photo in `author.ts`.".into(),
         };
-        assert_eq!(added_scope(&d, &e), vec!["coach".to_string()]);
+        assert_eq!(added_scope(&d, &e), vec!["author".to_string()]);
         let c = scope_comment(&d, &added_scope(&d, &e), "ABC-89");
         assert!(
-            c.contains("follow-up of ABC-89") && c.contains("Also names: coach"),
+            c.contains("follow-up of ABC-89") && c.contains("Also names: author"),
             "{c}"
         );
     }
 
     #[test]
     fn the_small_check_never_files_beside_a_ticket_it_did_not_clear() {
-        let d = draft("Fall back to the coach name");
-        let a = filed("ABC-95", "Coach images: fall back to the name");
+        let d = draft("Fall back to the author name");
+        let a = filed("ABC-95", "Author photos: fall back to the name");
         let b = filed("ABC-96", "Something near");
         let asks = vec![
             (&d, vec![&a, &b]),
@@ -1283,12 +1289,12 @@ mod tests {
             vec![Some("ABC-95".into())]
         );
         let p = same_topic_prompt(&asks[..1]);
-        assert!(p.contains("1. Draft: Fall back to the coach name") && p.contains("Filed ABC-95"));
+        assert!(p.contains("1. Draft: Fall back to the author name") && p.contains("Filed ABC-95"));
     }
 
     #[test]
     fn the_posted_comment_names_what_was_filed() {
-        let c = "Filed 2 follow-up tickets from this ticket's findings:\n\nABC-98: Remove unused prototypes (https://x.atlassian.net/browse/ABC-98)\n\nABC-99: Studio: warn when alt is missing [filed earlier]\n\nNot filed again, because ...:\n\nOther draft: covered by ABC-96";
+        let c = "Filed 2 follow-up tickets from this ticket's findings:\n\nABC-98: Remove unused prototypes (https://x.atlassian.net/browse/ABC-98)\n\nABC-99: Admin: warn when the currency is missing [filed earlier]\n\nNot filed again, because ...:\n\nOther draft: covered by ABC-96";
         let t = titles_from_comment(c);
         assert_eq!(t.len(), 2, "{t:?}");
         assert_eq!(
@@ -1299,7 +1305,7 @@ mod tests {
                 "https://x.atlassian.net/browse/ABC-98"
             )
         );
-        assert_eq!(t[1].summary, "Studio: warn when alt is missing");
+        assert_eq!(t[1].summary, "Admin: warn when the currency is missing");
     }
 
     #[test]
@@ -1324,7 +1330,7 @@ mod tests {
             Filed::Covered {
                 key: "ABC-96".into(),
                 url: String::new(),
-                title: "Fix alt on the unused components".into(),
+                title: "Fix prices on the unused components".into(),
             },
             Filed::Ticket {
                 key: "ABC-98".into(),
@@ -1344,7 +1350,7 @@ mod tests {
         assert!(c.starts_with("Filed 1 follow-up ticket"), "{c}");
         assert!(
             c.contains(
-                "Remove unused prototypes: covered by ABC-96 (Fix alt on the unused components)"
+                "Remove unused prototypes: covered by ABC-96 (Fix prices on the unused components)"
             ),
             "{c}"
         );
@@ -1400,8 +1406,8 @@ mod tests {
         assert_eq!(source_of_labels(&["coderhelm", "coderhelm:acme/web"]), None);
         let body = description(
             &Draft {
-                summary: "Fix alt".into(),
-                description: "Add alt text.".into(),
+                summary: "Fix the price".into(),
+                description: "Add a currency.".into(),
             },
             "ABC-1",
             "Audit",
@@ -1409,8 +1415,8 @@ mod tests {
         );
         assert!(is_followup_body(&body), "{body}");
         assert_eq!(source_of_body(&body), Some("ABC-1".into()));
-        assert!(!is_followup_body("Add alt text to the images."));
-        assert_eq!(source_of_body("Add alt text to the images."), None);
+        assert!(!is_followup_body("Add a currency to the prices."));
+        assert_eq!(source_of_body("Add a currency to the prices."), None);
         assert_eq!(of_record_sk("abc-9"), "FOLLOWUP_OF#ABC-9");
         assert_eq!(
             day_record_sk("abc-1", "2026-11-24"),

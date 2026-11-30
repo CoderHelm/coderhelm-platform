@@ -140,8 +140,8 @@ impl RunFilter {
         let status_words = status.replace('_', " ");
         let prs = pr_numbers(item);
         self.terms.iter().all(|term| {
-            // "8532" and "#8532" are a ticket or PR number: "ABC-8532" and
-            // PR 8532 match, "ABC-18532" does not.
+            // "85" and "#85" are a ticket or PR number: "ABC-85" and
+            // PR 85 match, "ABC-185" does not.
             let digits = term.strip_prefix('#').unwrap_or(term);
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                 return ticket_number(&ticket) == Some(digits)
@@ -240,18 +240,18 @@ mod tests {
         let r = run(
             "1",
             "completed",
-            "ABC-8532",
+            "ABC-85",
             "Fix the login page",
             "acme/web",
             None,
         );
-        assert!(q("8532").matches(&r));
-        assert!(q("#8532").matches(&r));
-        assert!(q("abc-8532").matches(&r));
-        assert!(q("ABC-8532").matches(&r));
-        assert!(!q("853").matches(&r));
-        let longer = run("2", "completed", "ABC-18532", "Other", "acme/web", None);
-        assert!(!q("8532").matches(&longer));
+        assert!(q("85").matches(&r));
+        assert!(q("#85").matches(&r));
+        assert!(q("abc-85").matches(&r));
+        assert!(q("ABC-85").matches(&r));
+        assert!(!q("8").matches(&r));
+        let longer = run("2", "completed", "ABC-185", "Other", "acme/web", None);
+        assert!(!q("85").matches(&longer));
     }
 
     #[test]
@@ -274,15 +274,15 @@ mod tests {
             "1",
             "needs_input",
             "ABC-1",
-            "Show the Class Schedule",
+            "Show the Author Index",
             "acme/web",
             None,
         );
-        assert!(q("class schedule").matches(&r));
+        assert!(q("author index").matches(&r));
         assert!(q("ACME/WEB").matches(&r));
         assert!(q("needs input").matches(&r));
         assert!(q("needs_input").matches(&r));
-        assert!(!q("schedule billing").matches(&r));
+        assert!(!q("index billing").matches(&r));
     }
 
     #[test]

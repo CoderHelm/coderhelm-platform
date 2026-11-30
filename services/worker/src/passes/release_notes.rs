@@ -1335,12 +1335,12 @@ mod tests {
     #[test]
     fn jira_keys_found_once_in_order() {
         let k = jira_keys(&[
-            "ABC-8344: browse tests",
-            "fixes ABC-12 and abc-99 (lowercase ignored), see ABC-8344",
-            "branch feat/ABC-7001-join",
+            "ABC-34: cart tests",
+            "fixes ABC-12 and abc-99 (lowercase ignored), see ABC-34",
+            "branch feat/ABC-7-checkout",
             "not a key: UTF-8, X-1, ABCD-",
         ]);
-        assert_eq!(k, vec!["ABC-8344", "ABC-12", "ABC-7001", "UTF-8"]);
+        assert_eq!(k, vec!["ABC-34", "ABC-12", "ABC-7", "UTF-8"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Reviewer eval cases
 
-Each JSON file here is a real review history, anonymized, replayed as a
+Each JSON file here is a made-up review history, replayed as a
 regression case by `passes/review_eval.rs`. Every reviewer incident becomes a
 case, so the same class of mistake can't come back silently.
 
@@ -38,7 +38,7 @@ case, so the same class of mistake can't come back silently.
 ## Diff cases (`live_review`)
 
 Classifying comments can't catch a reviewer that raises the wrong finding. A
-case may carry a small anonymized PR that the live layer reviews the way
+case may carry a small made-up PR that the live layer reviews the way
 production does (`review_eval_live_diff_reviews`):
 
 1. the reviewer's own system prompt (`review_agent::review_system_prompt`,
