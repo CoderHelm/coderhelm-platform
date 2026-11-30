@@ -100,6 +100,10 @@ pub struct RunFailure<'a> {
     /// Numbers added to fields in the same write (tokens, cost): what this
     /// invocation used, on top of what earlier ones recorded.
     pub add: Vec<(&'static str, AttributeValue)>,
+    /// The run is an alert's: it has no ticket thread, so a wait's action
+    /// says what to do first and then Retry on the run page
+    /// (`run_wake::for_alert`).
+    pub alert: bool,
 }
 
 /// The status-index sort key of a failed run.
@@ -168,9 +172,17 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         ("#detail".to_string(), rr::FIELD_ERROR_DETAIL.to_string()),
         ("#kind".to_string(), rr::FIELD_ERROR_KIND.to_string()),
     ]);
+    // What the person does: an alert run has no thread to comment on.
+    let action_of = |needs: &rr::NeedsYou| {
+        if f.alert {
+            crate::run_wake::for_alert(&needs.action)
+        } else {
+            needs.action.clone()
+        }
+    };
     // A wait on a person, through the gate with what they do.
     let needs_you = |needs: &rr::NeedsYou| {
-        let wait = crate::run_wait::WaitingOn::action(&needs.action, &needs.detail, "")
+        let wait = crate::run_wait::WaitingOn::action(&action_of(needs), &needs.detail, "")
             .unwrap_or_else(|| {
                 crate::run_wait::WaitingOn::fixed(
                     "Put right what the error below names, then say so in a comment on the ticket; the run continues by itself when the comment arrives",
@@ -208,7 +220,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
             }
             Ending::NeedsYou(c, needs) => {
                 let (w, wo) = needs_you(&needs);
-                let said = format!("{} {}.", needs.detail, needs.action);
+                let said = format!("{} {}.", needs.detail, action_of(&needs));
                 (
                     w,
                     needs.detail.clone(),
@@ -222,7 +234,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         Cause::NeedsYou { needs, .. } => {
             let kind = needs.kind;
             let (w, wo) = needs_you(needs);
-            let said = format!("{} {}.", needs.detail, needs.action);
+            let said = format!("{} {}.", needs.detail, action_of(needs));
             (
                 w,
                 needs.detail.clone(),

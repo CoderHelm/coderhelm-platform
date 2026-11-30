@@ -11,6 +11,12 @@
 //! - The team's usage limit raised or cleared: [`wake_team`] with
 //!   `Wake::Limit`.
 //!
+//! - The approval an agent policy asked for answered: the same run goes on
+//!   with the work it kept ([`approval_answered`]), so the one-time grant
+//!   applies.
+//! - An alert run (no ticket thread): the alert firing again resumes its
+//!   waiting run, and the alert clearing closes it ([`alert_delivery`]).
+//!
 //! A woken run is the same start as a person's Retry: the ticket again,
 //! with the waiting run's plan and branch when its plan wasn't what stopped
 //! it, and the waiting run marked as superseded by the new one. Only a run
@@ -228,6 +234,193 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
             false
         }
     }
+}
+
+/// A run of the team by id.
+async fn run_item(state: &AppState, team_id: &str, run_id: &str) -> Option<Item> {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()?
+        .item
+}
+
+/// The newest run of `ticket_id`, whatever its status.
+async fn newest_of_ticket(state: &AppState, team_id: &str, ticket_id: &str) -> Option<Item> {
+    let out = state
+        .dynamo
+        .query()
+        .table_name(&state.config.runs_table_name)
+        .index_name("ticket-index")
+        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
+        .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
+        .expression_attribute_values(":ticket", AttributeValue::S(ticket_id.to_string()))
+        .send()
+        .await
+        .ok()?;
+    out.items()
+        .iter()
+        .max_by(|a, b| text(a, "run_id").cmp(text(b, "run_id")))
+        .cloned()
+}
+
+/// The answer to approval `approval_id` sends the run that waited for it
+/// on: the work it kept, as the same run, after the run is marked working
+/// again (only while it still waits for this approval). A run that kept no
+/// work starts again as Retry would. `true` when the run went on.
+pub async fn approval_answered(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    approval_id: &str,
+) -> bool {
+    if run_id.is_empty() {
+        return false;
+    }
+    let Some(item) = run_item(state, team_id, run_id).await else {
+        return false;
+    };
+    let wait = WaitingOn::of_item(&item).unwrap_or_default();
+    if !run_wake::approval_resumes(
+        text(&item, "status"),
+        &wait.handback,
+        text(&item, "policy_approval"),
+        approval_id,
+    ) {
+        return false;
+    }
+    let kept = text(&item, common::run_recovery::FIELD_RESUME_MESSAGE).to_string();
+    if kept.is_empty() {
+        return wake_one(
+            state,
+            team_id,
+            &item,
+            "the approval it waited for was answered",
+        )
+        .await;
+    }
+    let back = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .update_expression(
+            "SET #status = :s, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
+        )
+        .condition_expression("#status = :waiting AND policy_approval = :a")
+        .expression_attribute_names("#status", "status")
+        .run_status(
+            ":s",
+            &common::run_ending::working(common::run_ending::Working::Queued, run_id),
+        )
+        .expression_attribute_values(":waiting", AttributeValue::S(run_wake::WAITING.into()))
+        .expression_attribute_values(":a", AttributeValue::S(approval_id.to_string()))
+        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if back.is_err() {
+        return false;
+    }
+    match state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(kept)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            info!(run_id, approval_id, "Approval answered: the run goes on");
+            true
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not send the approved run on");
+            false
+        }
+    }
+}
+
+/// An alert delivery for the alert whose run's ticket is `ticket_id`:
+/// firing again (`cleared` false) resumes its waiting run as Retry would;
+/// clearing closes it, since nothing is left to fix. `true` when the run
+/// moved (a firing then starts no second run).
+pub async fn alert_delivery(
+    state: &AppState,
+    team_id: &str,
+    ticket_id: &str,
+    cleared: bool,
+) -> bool {
+    let Some(item) = newest_of_ticket(state, team_id, ticket_id).await else {
+        return false;
+    };
+    let wait = WaitingOn::of_item(&item).unwrap_or_default();
+    match run_wake::alert_wake(text(&item, "status"), &wait.handback, cleared) {
+        Some(run_wake::AlertWake::Resume) => {
+            wake_one(state, team_id, &item, "its alert fired again").await
+        }
+        Some(run_wake::AlertWake::Close) => close_cleared(state, team_id, &item).await,
+        None => false,
+    }
+}
+
+/// Closes a waiting alert run whose alert cleared by itself.
+async fn close_cleared(state: &AppState, team_id: &str, item: &Item) -> bool {
+    let run_id = text(item, "run_id").to_string();
+    let why = "the alert cleared by itself, so nothing is left to fix";
+    let closed = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.clone()))
+        .update_expression(
+            "SET #status = :s, status_run_id = :sri, updated_at = :t, \
+             progress_notes = list_append(if_not_exists(progress_notes, :empty), :n)",
+        )
+        .condition_expression("#status = :waiting")
+        .expression_attribute_names("#status", "status")
+        .run_status(
+            ":s",
+            &common::run_ending::gate(
+                &run_id,
+                &common::run_ending::RunEnd::Stopped(common::run_ending::Stopped {
+                    reason: common::run_ending::Stop::ClosedBy {
+                        who: "CoderHelm".into(),
+                        why: why.into(),
+                    },
+                    tried: Default::default(),
+                }),
+            ),
+        )
+        .expression_attribute_values(":waiting", AttributeValue::S(run_wake::WAITING.into()))
+        .expression_attribute_values(":empty", AttributeValue::L(vec![]))
+        .expression_attribute_values(
+            ":n",
+            AttributeValue::L(vec![AttributeValue::M(HashMap::from([
+                (
+                    "message".to_string(),
+                    AttributeValue::S(format!("Closed: {why}.")),
+                ),
+                (
+                    "timestamp".to_string(),
+                    AttributeValue::S(chrono::Utc::now().to_rfc3339()),
+                ),
+            ]))]),
+        )
+        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if closed.is_ok() {
+        info!(run_id, "Alert cleared: its waiting run closed");
+    }
+    closed.is_ok()
 }
 
 #[cfg(test)]

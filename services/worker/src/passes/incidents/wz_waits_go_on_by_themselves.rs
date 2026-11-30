@@ -38,6 +38,13 @@ const IMPLEMENT: &str = include_str!("../implement.rs");
 const RESUME: &str = include_str!("../resume.rs");
 const PERMISSIONS: &str = include_str!("../../../../common/src/live/permissions.rs");
 const UPDATER: &str = include_str!("../../../../../lambda/updater/handler.py");
+const RECOVER: &str = include_str!("../recover.rs");
+const PASSES_MOD: &str = include_str!("../mod.rs");
+const CHANGE_WAIT: &str = include_str!("../change_wait.rs");
+const POLICY: &str = include_str!("../../agent/policy.rs");
+const MAIN: &str = include_str!("../../main.rs");
+const AGENT_POLICY_ROUTES: &str = include_str!("../../../../gateway/src/routes/agent_policy.rs");
+const ALERTS: &str = include_str!("../../../../gateway/src/routes/alerts.rs");
 
 #[test]
 fn a_wait_says_the_run_goes_on_by_itself() {
@@ -237,4 +244,66 @@ fn the_updater_waits_out_aws_and_names_one_admin_action() {
     assert_eq!(person_text(&fix), None, "{fix}");
     // The API's own example no longer hands the ready mark to a person.
     assert!(!API.contains("Mark it ready once"));
+}
+
+/// The month resets the usage limit: the 15-minute sweep reads each waiting
+/// team's limit and starts its waiting runs once it allows runs.
+#[test]
+fn a_limit_wait_wakes_when_the_limit_allows_runs_again() {
+    assert!(RECOVER.contains("report.woken = super::run_wake::wake_limit_waits(state).await;"));
+    let src = include_str!("../run_wake.rs");
+    assert!(src.contains("super::check_budget_exceeded(state, &team).await.is_some()"));
+}
+
+/// A change that closed: reopened, the run waits for it again; merged, it
+/// goes on; a changed ticket starts a new run. Never "press Retry".
+#[test]
+fn a_reopened_change_takes_its_run_back() {
+    assert!(!CHANGE_WAIT.contains("then press Retry"));
+    assert!(CHANGE_WAIT.contains("action: cw::closed_action(&dep),"));
+    assert!(CHANGE_WAIT.contains("out.resumed += check_closed(state).await;"));
+    assert_eq!(
+        common::change_wait::after_close(Some(("open", false))),
+        Some(common::change_wait::AfterClose::Reopened)
+    );
+}
+
+/// An answer to the approval resumes the same run with the work it kept.
+#[test]
+fn an_answered_approval_resumes_the_run_that_waited() {
+    assert!(!POLICY.contains("then press Retry"));
+    assert!(POLICY.contains("common::run_wake::APPROVAL_ACTION"));
+    assert!(MAIN.contains("agent::policy::keep_for_answer(&state, team, run_id, &raw).await;"));
+    assert_eq!(
+        AGENT_POLICY_ROUTES
+            .matches("super::run_wake::approval_answered(")
+            .count(),
+        2,
+        "both ways of answering (the dashboard and the signed link)"
+    );
+    let again = crate::agent::policy::resume_as_same_run(
+        &serde_json::json!({"type": "ticket", "ticket_id": "WEB-7"}),
+        "01RUN",
+    );
+    assert_eq!(again["continuation_run_id"], "01RUN");
+    assert_eq!(person_text(common::run_wake::APPROVAL_ACTION), None);
+}
+
+/// An alert run has no thread: firing again resumes it, clearing closes
+/// it, and its wait says what to do first.
+#[test]
+fn an_alert_run_resumes_or_closes_with_its_alert() {
+    assert!(ALERTS.contains("super::run_wake::alert_delivery(state, &route.team_id, &tid, false)"));
+    assert!(ALERTS
+        .contains("super::run_wake::alert_delivery(state, &route.team_id, &ticket_id(fp), true)"));
+    assert!(PASSES_MOD.contains("common::run_wake::for_alert(&wait.action)"));
+    assert!(PASSES_MOD.contains("alert: matches!(msg.source, TicketSource::Alert),"));
+    assert!(RECOVER.contains("alert: matches!(msg.source, crate::models::TicketSource::Alert),"));
+    let a = common::run_wake::for_alert(&person_action(HumanOnly::Unrepaired));
+    assert!(
+        a.contains("Once that is done, press Retry on the run page"),
+        "{a}"
+    );
+    assert!(!a.contains("comment"), "{a}");
+    assert_eq!(person_text(&a), None, "{a}");
 }
