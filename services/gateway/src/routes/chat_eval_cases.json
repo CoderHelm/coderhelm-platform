@@ -2,7 +2,7 @@
   {
     "name": "asked: what caused a disk-full error",
     "origin": "reported",
-    "intent": "lookup",
+    "intent": "diagnosis",
     "question": "why is the web app logging ENOSPC?",
     "wants": "Why the web app logs 'no space left on device', from the logs and code, and whether it is still happening."
   },
@@ -440,5 +440,26 @@
     "intent": "judgement",
     "question": "is it safe to change the bookings endpoint?",
     "wants": "A verdict on what a change to the bookings endpoint would reach (its callers and screens), from the app map's impact first and cited, then what would settle the rest."
+  },
+  {
+    "name": "diagnosis: a latency alarm in the quiet hours, asked by a senior leader",
+    "origin": "variant",
+    "intent": "diagnosis",
+    "question": "I'm the head of engineering. The alarm acme-search-latency-p95 went off again: search response time p95 was over 1.5 seconds in 4 of the last 5 periods. Why does it keep going off?",
+    "wants": "The cause, first and firmly: one path (GET /search/suggest, which waits on the recommendations service) is slow at every hour, and the alarm goes off only in the quiet hours, when so few searches come in that those slow calls set the p95. Evidence from latency broken down by path and lined up with request volume, the logs for the window and the resource metrics. The fixes: cache or speed up that call, and a minimum request count on the alarm. Expert depth, no basics, no hedging such as \"probably a few slow requests\"."
+  },
+  {
+    "name": "diagnosis: 503s after a price import",
+    "origin": "variant",
+    "intent": "diagnosis",
+    "question": "why has acme-books-api been returning 503s since the price import ran?",
+    "wants": "The cause of the 503s from the live metrics and logs for that window, read before the code, with the fix."
+  },
+  {
+    "name": "diagnosis: timeouts on a service",
+    "origin": "variant",
+    "intent": "diagnosis",
+    "question": "the acme cart service keeps timing out, can you work out why?",
+    "wants": "What the live metrics, traffic and logs show about the timeouts, the cause they support, and the fix."
   }
 ]

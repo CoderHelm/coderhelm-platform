@@ -3,7 +3,8 @@
 //! ask, written for the made-up booking team of `chat_eval` (`reported`), and
 //! variants that cover every kind of question: an orientation, what Chat can
 //! do, what needs me, a status, a how-to, a lookup, a judgement, a
-//! correction of Chat itself, and small talk. Some carry the thread before
+//! diagnosis (an alert, an error, an incident), a correction of Chat
+//! itself, and small talk. Some carry the thread before
 //! the question (a correction needs the answer it corrects).
 //!
 //! Each case runs through the real answer loop, prepared exactly as
@@ -29,7 +30,7 @@ use serde_json::{json, Value};
 
 use super::brain::{mention_note, system_prompt, Message};
 use super::chat_agent::testing::{CodeBox, Recorder};
-use super::chat_agent::{self, Answered, Ask, Called, MustLook, Sink, Toolbox, LIMITS};
+use super::chat_agent::{self, Answered, Ask, Called, MustLook, Sink, Toolbox};
 use super::chat_eval::{fixture, work_store, WorkBox, WorkStore, TEAM};
 use super::chat_work as work;
 
@@ -151,6 +152,35 @@ pub const KNOWLEDGE: &[(&str, &str, &str)] = &[
 const KB_NAME: &str = "Guest handbook";
 pub const KNOWLEDGE_TOOL: &str = "search_knowledge";
 pub const LOGS_TOOL: &str = "logs_search";
+pub const METRICS_TOOL: &str = "metrics_query";
+
+/// acme-search, the made-up bookstore's search service: its p95 and its
+/// searches over a day. The p95 crosses the alarm's 1.5 s only in the quiet
+/// hours, when few searches come in.
+pub const SEARCH_P95: &str = "acme-search, last 24 h, per 5 minutes (UTC):\n\
+01:00-06:30  p95 2.2-2.9 s   searches 40-75\n\
+06:30-10:00  p95 0.8-1.4 s   searches 600-2,300\n\
+10:00-20:00  p95 0.4-0.6 s   searches 5,100-6,400\n\
+20:00-01:00  p95 0.6-1.8 s   searches 150-3,900\n\
+Alarm acme-search-latency-p95 (p95 > 1.5 s, 4 of 5 periods) went off between 00:40 and 06:20 on each of the last 5 nights.";
+
+/// The same day, by path: one path is slow all day.
+pub const SEARCH_BY_PATH: &str = "acme-search latency by path, last 24 h:\n\
+GET /search/suggest (waits on the recommendations service): average 2.6 s, 18-30 calls over 1.5 s every hour, day and night\n\
+GET /search: average 0.18 s, no calls over 1.5 s\n\
+GET /books/{isbn}: average 0.07 s, no calls over 1.5 s\n\
+GET /healthz: average 0.01 s";
+
+/// Its resources: nothing near a limit.
+pub const SEARCH_RESOURCES: &str =
+    "acme-search service, last 24 h: CPU 9-17%, memory 44-47%, 2 tasks, no restarts.";
+
+/// Its logs for the alarm's window: the slow calls are all one path.
+pub const SEARCH_LOGS: &str = "acme-search logs 03:05-03:25 UTC, calls over 1.5 s:\n\
+03:06:52 GET /search/suggest 2.7 s upstream=recommendations\n\
+03:11:30 GET /search/suggest 2.3 s upstream=recommendations\n\
+03:15:04 GET /search/suggest 2.9 s upstream=recommendations\n\
+03:22:41 GET /search/suggest 2.4 s upstream=recommendations";
 pub const SKILL_TOOL: &str = "read_skill";
 
 fn words(text: &str) -> Vec<String> {
@@ -316,6 +346,13 @@ impl<'a> ReplayBox<'a> {
             }, "required": ["query"]}
         }));
         defs.push(json!({
+            "name": METRICS_TOOL,
+            "description": "Read the team's service metrics (read only): a metric's statistic over a window, by a dimension such as path.",
+            "input_schema": {"type": "object", "properties": {
+                "metric": {"type": "string"}, "by": {"type": "string"}, "hours": {"type": "integer"}
+            }, "required": ["metric"]}
+        }));
+        defs.push(json!({
             "name": SKILL_TOOL,
             "description": "Read the team's skills (written guidance and helpers) by name, or list them with no name.",
             "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}}
@@ -396,6 +433,33 @@ impl Toolbox for ReplayBox<'_> {
                     "knowledge",
                 )
             }
+            METRICS_TOOL => {
+                let m = input["metric"].as_str().unwrap_or("").to_lowercase();
+                let by = input["by"].as_str().unwrap_or("").to_lowercase();
+                let (title, text) = if m.contains("cpu") || m.contains("memory") {
+                    ("Read acme-search's resource metrics", SEARCH_RESOURCES)
+                } else if by.contains("path") || by.contains("route") {
+                    ("Read acme-search's latency by path", SEARCH_BY_PATH)
+                } else {
+                    ("Read acme-search's p95 and searches", SEARCH_P95)
+                };
+                let text = one(reg, "data_source", title, text);
+                done(text, title, "Read", "data_sources")
+            }
+            LOGS_TOOL
+                if input["query"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("acme-search") =>
+            {
+                let text = one(
+                    reg,
+                    "data_source",
+                    "Searched the logs in acme-search",
+                    SEARCH_LOGS,
+                );
+                done(text, "Searched the logs", "4 lines", "data_sources")
+            }
             LOGS_TOOL => {
                 let q = input["query"].as_str().unwrap_or("").to_lowercase();
                 if ["enospc", "space", "disk", "cache"]
@@ -443,15 +507,26 @@ pub fn side_tools() -> Vec<Value> {
     vec![super::chat_setup::def()]
 }
 
+/// A question prepared for the loop, as `brain::answer` prepares it.
+pub struct Prepared {
+    pub notes: String,
+    pub must_look: Option<MustLook>,
+    pub uncited_ok: bool,
+    pub limits: chat_agent::Limits,
+    pub evidence: Option<chat_agent::EvidenceFirst>,
+    pub firm: bool,
+}
+
 /// What `brain::answer` does before the loop: read the question with the
-/// thread, order the tools, write the notes, decide where it must look and
-/// whether an uncited reply stands. Returns `(notes, must_look, uncited_ok)`.
+/// thread, order the tools, write the notes, decide where it must look,
+/// whether an uncited reply stands, the budget and, for a diagnosis, the
+/// live evidence to read first.
 pub fn prepare(
     question: &str,
     history: &[Message],
     tb: &mut ReplayBox<'_>,
     repos: &[RepoInfo],
-) -> (String, Option<MustLook>, bool) {
+) -> Prepared {
     let understood = super::chat_understand::read(question, history);
     tb.work.needs_shape = understood.needs_shape();
     understood.order(&mut tb.defs, question);
@@ -461,11 +536,14 @@ pub fn prepare(
     notes.push_str(&format!(
         "\nThe team's own tools for this question:\n{SKILLS}\n"
     ));
-    (
+    Prepared {
         notes,
-        understood.must_look(&offered, question),
-        understood.uncited_ok(),
-    )
+        must_look: understood.must_look(&offered, question),
+        uncited_ok: understood.uncited_ok(),
+        limits: understood.limits(),
+        evidence: understood.evidence_first(&offered),
+        firm: understood.intent().evidence_first(),
+    }
 }
 
 /// The model's input, as `brain::build_messages` writes it: the thread,
@@ -530,9 +608,9 @@ pub async fn replay_with(
         &mut reg,
         &search_knowledge(&super::brain::retrieval_query(&case.question, &history)),
     );
-    let (notes, must_look, uncited_ok) = prepare(&case.question, &history, &mut tb, repos);
+    let p = prepare(&case.question, &history, &mut tb, repos);
     let sink = Recorder::default();
-    let msgs = messages(&history, &reg.render(&first), &notes, &case.question);
+    let msgs = messages(&history, &reg.render(&first), &p.notes, &case.question);
     let out = chat_agent::run(
         model,
         &mut tb,
@@ -542,9 +620,12 @@ pub async fn replay_with(
             system: system_prompt(repos, true),
             messages: msgs,
             question: &case.question,
-            limits: LIMITS,
-            must_look,
-            uncited_ok,
+            limits: p.limits,
+            must_look: p.must_look,
+            uncited_ok: p.uncited_ok,
+            evidence: p.evidence,
+            background: None,
+            firm: p.firm,
         },
     )
     .await
@@ -645,6 +726,7 @@ async fn eval_model_access() -> String {
 mod tests {
     use super::*;
     use crate::routes::chat_agent::testing::{calls, say, Scripted, Step};
+    use crate::routes::chat_agent::Turn;
     use crate::routes::chat_setup::SETUP;
     use crate::routes::chat_work_needs::{ANSWER_SHAPE, NOT_THE_LIST};
 
@@ -694,6 +776,7 @@ mod tests {
             "how_to",
             "lookup",
             "judgement",
+            "diagnosis",
             "correction",
             "small_talk",
         ] {
@@ -826,6 +909,83 @@ mod tests {
         );
         assert!(
             first.contains("Jira isn't connected to CoderHelm, so your Jira tickets"),
+            "{first}"
+        );
+    }
+
+    /// A latency alarm in the quiet hours, on the made-up bookstore's search
+    /// service. One path is slow all day; the p95 crosses the threshold only
+    /// when few searches come in. A first answer that compares slow-call
+    /// counts across hours of different traffic and hedges ("probably one or
+    /// two slow requests") goes back, the latency is broken down by path and lined up with the
+    /// traffic, and the answer concludes with the fixes. A senior asker's
+    /// note asks for the conclusion first at expert depth.
+    #[tokio::test]
+    async fn offline_a_quiet_hours_latency_alarm_is_traced_to_one_slow_path_and_low_traffic() {
+        let c = case("diagnosis: a latency alarm in the quiet hours, asked by a senior leader");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            // The live evidence first, together: the metric and its
+            // traffic, the logs for the window, the resources.
+            Box::new(|b| {
+                assert_eq!(b["tools"][0]["name"], LOGS_TOOL);
+                Turn {
+                    content: vec![
+                        json!({"type": "tool_use", "id": "p", "name": METRICS_TOOL, "input": {"metric": "search latency p95 and request count"}}),
+                        json!({"type": "tool_use", "id": "l", "name": LOGS_TOOL, "input": {"query": "acme-search calls over 1.5 s", "hours": 1}}),
+                        json!({"type": "tool_use", "id": "r", "name": METRICS_TOOL, "input": {"metric": "CPU and memory"}}),
+                    ],
+                    stop: "tool_use".into(),
+                }
+            }),
+            // A first answer: counts across hours of different traffic, hedged.
+            Box::new(|_| {
+                say("The recommendations service looks fine: it has fewer slow calls in the quiet hours than at midday [S1]. Probably one or two slow requests [S2].")
+            }),
+            // Sent back: break it down by path, line it up with traffic.
+            Box::new(|b| {
+                let sent = b["messages"].to_string();
+                assert!(sent.contains("break the metric down by path"), "{sent}");
+                calls(
+                    "b",
+                    METRICS_TOOL,
+                    json!({"metric": "search latency", "by": "path"}),
+                )
+            }),
+            Box::new(|b| {
+                let r = super::super::chat_agent::testing::last_result(b);
+                assert!(r.contains("GET /search/suggest"), "{r}");
+                say("One path is slow all day, and the alarm fires only when traffic is low. GET /search/suggest, which waits on the recommendations service, averages 2.6 s with 18-30 calls over 1.5 s every hour, day and night [S4]; every slow call in the alarm's window is on it [S2]. At midday those calls are a sliver of 5,100-6,400 searches per 5 minutes, so the p95 stays at 0.4-0.6 s; in the quiet hours searches drop to 40-75 per 5 minutes and those few calls set the p95, 2.2-2.9 s [S1]. CPU and memory are far from a limit [S3].\n\nFixes: cache the suggestions or speed up the recommendations call (a timeout with a cached fallback), and add a minimum request count to the alarm so a quiet hour's handful of calls can't set it off.")
+            }),
+        ];
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let (out, _) = replay(&model, &host, &repos, &store, &c).await;
+        assert_eq!(
+            out.calls,
+            [METRICS_TOOL, LOGS_TOOL, METRICS_TOOL, METRICS_TOOL]
+        );
+        let text = &out.fin.text;
+        assert!(
+            text.starts_with(
+                "One path is slow all day, and the alarm fires only when traffic is low"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("GET /search/suggest"), "{text}");
+        assert!(
+            text.contains("cache") && text.contains("minimum request count"),
+            "{text}"
+        );
+        assert!(!common::chat_evidence::says_hedged(text), "{text}");
+        assert!(!common::chat_evidence::says_unfinished(text), "{text}");
+        let bodies = model.bodies.lock().unwrap();
+        let first = bodies[0]["messages"].to_string();
+        // How the question reads: a diagnosis, from a senior leader.
+        assert!(first.contains("a diagnosis"), "{first}");
+        assert!(first.contains("break the metric down by path"), "{first}");
+        assert!(
+            first.contains("expert depth") && first.contains("never more hedging"),
             "{first}"
         );
     }
@@ -1126,7 +1286,9 @@ mod tests {
         let store = work_store();
         for c in cases().iter().filter(|c| c.name.starts_with("map: ")) {
             let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
-            let (notes, must_look, _) = prepare(&c.question, &history_of(c), &mut tb, &repos);
+            let super::Prepared {
+                notes, must_look, ..
+            } = prepare(&c.question, &history_of(c), &mut tb, &repos);
             assert!(
                 common::app_map::is_tool(tb.defs[0]["name"].as_str().unwrap_or("")),
                 "{}: {}",
@@ -1149,7 +1311,9 @@ mod tests {
         for name in ["status: is a ticket merged", "small talk: thanks"] {
             let c = case(name);
             let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
-            let (notes, must_look, _) = prepare(&c.question, &history_of(&c), &mut tb, &repos);
+            let super::Prepared {
+                notes, must_look, ..
+            } = prepare(&c.question, &history_of(&c), &mut tb, &repos);
             assert!(
                 !common::app_map::is_tool(tb.defs[0]["name"].as_str().unwrap_or("")),
                 "{name}"
