@@ -14,8 +14,11 @@
 //! ([`Depth::Light`]). A pull request that fits one part is reviewed exactly
 //! as before, in one pass over the whole diff.
 //!
-//! Parts are read in order. What each finished part answered is kept in a
-//! [`Checkpoint`] the review job carries. When the time left in the
+//! Parts are read in order. What each finished part answered is kept in an
+//! [`AnswerStore`], keyed by the head commit and the part's files; the
+//! [`Checkpoint`] the review job carries holds only those keys and counts, so
+//! the queue message stays small however many parts there are
+//! ([`MAX_MESSAGE_BYTES`]). When the time left in the
 //! invocation is too short for the next part ([`next_step`]), or a part runs
 //! out of time while it reads ([`Checkpoint::stalled`]), the job sends itself
 //! on with the checkpoint and the next invocation goes on at the first part
@@ -54,6 +57,11 @@ pub const LIGHT_TURNS: usize = 8;
 /// Times one file alone may run out of time before the review counts it as
 /// a failure: once with the full pass, then twice with the lighter one.
 pub const MAX_STALLS: u32 = 3;
+
+/// The queue's limit on one message body. A review job carrying its
+/// checkpoint stays well under it: the checkpoint holds file paths, keys and
+/// counts, never the answers themselves.
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// What a changed file is, for how closely it is read.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,9 +219,22 @@ pub struct Part {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stalls: u32,
     /// The model's answers for this part, in order (a pass that ran out of
-    /// tool steps goes on in a second one); set once it is done.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// tool steps goes on in a second one); set once it is done. Held in
+    /// memory only: they never travel in the queue message.
+    #[serde(skip)]
     pub answers: Option<Vec<Value>>,
+    /// Where the answers are kept once the part is done ([`AnswerStore`]):
+    /// what the queue message carries in their place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+}
+
+/// A finished part's answers in the [`AnswerStore`]: the key and how many
+/// answers it holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub key: String,
+    pub answers: usize,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -228,11 +249,70 @@ impl Part {
             est_secs: estimate_secs(files, depth),
             stalls: 0,
             answers: None,
+            kept: None,
         }
     }
 
+    /// Read: its answers are here, or kept in the store.
     pub fn done(&self) -> bool {
-        self.answers.is_some()
+        self.answers.is_some() || self.kept.is_some()
+    }
+
+    /// The key this part's answers are kept under on `head`: the commit and
+    /// what the part reads, so a part planned differently never takes
+    /// another's answers.
+    pub fn store_key(&self, head: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("{:?}\n", self.depth));
+        for f in &self.files {
+            h.update(f.as_bytes());
+            h.update(b"\n");
+        }
+        format!("{head}#{}", &hex::encode(h.finalize())[..16])
+    }
+}
+
+/// Where finished parts' answers are kept between invocations, so the queue
+/// message carries only their keys ([`Kept`]). Kept answers outlive the
+/// review job by a while and then expire.
+#[async_trait::async_trait]
+pub trait AnswerStore: Send + Sync {
+    async fn put(&self, key: &str, answers: &[Value]) -> Result<(), String>;
+    /// `None` when nothing is kept under `key` (never written, or expired).
+    async fn get(&self, key: &str) -> Result<Option<Vec<Value>>, String>;
+}
+
+/// An [`AnswerStore`] in memory: for tests.
+#[derive(Default)]
+pub struct MemoryAnswers(std::sync::Mutex<std::collections::HashMap<String, Vec<Value>>>);
+
+impl MemoryAnswers {
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|m| m.len()).unwrap_or(0)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Forget everything, as an expired store would.
+    pub fn clear(&self) {
+        if let Ok(mut m) = self.0.lock() {
+            m.clear();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AnswerStore for MemoryAnswers {
+    async fn put(&self, key: &str, answers: &[Value]) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(key.to_string(), answers.to_vec());
+        Ok(())
+    }
+    async fn get(&self, key: &str) -> Result<Option<Vec<Value>>, String> {
+        Ok(self.0.lock().map_err(|e| e.to_string())?.get(key).cloned())
     }
 }
 
@@ -332,6 +412,53 @@ impl Checkpoint {
         if let Some(p) = self.parts.get_mut(index) {
             p.answers = Some(answers);
         }
+    }
+
+    /// Keep part `index`'s answers in `store`, so the checkpoint can carry
+    /// only their key. When the store refuses them, the part stays done in
+    /// this invocation (its answers are here) but a checkpoint sent on reads
+    /// it again, rather than carrying the answers.
+    pub async fn keep(&mut self, index: usize, store: &dyn AnswerStore) -> Result<(), String> {
+        let head = self.head_sha.clone();
+        let Some(p) = self.parts.get_mut(index) else {
+            return Ok(());
+        };
+        let Some(answers) = p.answers.as_ref() else {
+            return Ok(());
+        };
+        let key = p.store_key(&head);
+        store.put(&key, answers).await?;
+        p.kept = Some(Kept {
+            key,
+            answers: answers.len(),
+        });
+        Ok(())
+    }
+
+    /// Bring back the answers of every part read in an earlier invocation.
+    /// A part whose answers can't be read back whole (expired, or the store
+    /// failed) is read again: it is no longer done. How many are.
+    pub async fn restore(&mut self, store: &dyn AnswerStore) -> usize {
+        let mut again = 0;
+        for p in &mut self.parts {
+            let Some(kept) = p.kept.clone() else {
+                continue;
+            };
+            if p.answers.is_some() {
+                continue;
+            }
+            match store.get(&kept.key).await {
+                Ok(Some(a)) if a.len() == kept.answers => p.answers = Some(a),
+                got => {
+                    if let Err(e) = got {
+                        tracing::warn!(key = %kept.key, error = %e, "A part's kept answers couldn't be read; it is read again");
+                    }
+                    p.kept = None;
+                    again += 1;
+                }
+            }
+        }
+        again
     }
 
     /// Every answer of every part read, in part order.
@@ -479,13 +606,16 @@ pub trait PartReader: Send {
 /// Read the parts of `ck` not read yet, in order, for as long as this
 /// invocation has time ([`next_step`]); each part runs under the time it was
 /// given, and the first part of an invocation that runs out of it is made
-/// smaller for the next one ([`Checkpoint::stalled`]). `Err` only for a real
-/// error.
+/// smaller for the next one ([`Checkpoint::stalled`]). The answers of parts
+/// read before come back from `store` first, and each part read here is kept
+/// there before the reading goes on. `Err` only for a real error.
 pub async fn read_parts<R: PartReader + ?Sized>(
     ck: &mut Checkpoint,
     files: &[Changed],
     reader: &mut R,
+    store: &dyn AnswerStore,
 ) -> Result<Reading, String> {
+    ck.restore(store).await;
     let mut read_here = 0;
     loop {
         match next_step(ck, reader.left_secs(), read_here) {
@@ -506,6 +636,9 @@ pub async fn read_parts<R: PartReader + ?Sized>(
                 match got {
                     PartRead::Read(answers) => {
                         ck.finish(index, answers);
+                        if let Err(e) = ck.keep(index, store).await {
+                            tracing::warn!(part = index, error = %e, "A part's answers couldn't be kept; a later step reads it again");
+                        }
                         read_here += 1;
                         reader.progress(ck, None);
                     }
@@ -760,14 +893,27 @@ mod tests {
         assert!(err.contains("`src/s0.ts`"), "{err}");
     }
 
-    #[test]
-    fn steps_are_bounded_and_the_checkpoint_survives_the_queue() {
+    #[tokio::test]
+    async fn steps_are_bounded_and_the_checkpoint_survives_the_queue() {
+        let store = MemoryAnswers::default();
         let mut ck = Checkpoint::new("h", plan(&[file("a.rs", 1)]));
         ck.finish(0, vec![serde_json::json!({"summary": "ok"})]);
+        ck.keep(0, &store).await.unwrap();
         let body = serde_json::to_string(&ck).unwrap();
-        let back: Checkpoint = serde_json::from_str(&body).unwrap();
+        assert!(
+            !body.contains("\"summary\""),
+            "no answer in the message: {body}"
+        );
+        let mut back: Checkpoint = serde_json::from_str(&body).unwrap();
+        assert_eq!(back.done(), 1);
+        assert_eq!(back.restore(&store).await, 0);
         assert_eq!(back, ck);
         assert_eq!(back.answers().len(), 1);
+        // Answers the store no longer has are read again, never lost.
+        let mut lost: Checkpoint = serde_json::from_str(&body).unwrap();
+        store.clear();
+        assert_eq!(lost.restore(&store).await, 1);
+        assert_eq!(lost.done(), 0);
         let mut c = Checkpoint::new("h", vec![]);
         for _ in 1..MAX_STEPS {
             c = c.step_on().unwrap();

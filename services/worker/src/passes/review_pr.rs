@@ -3744,7 +3744,8 @@ async fn run_once(
             observer: &observer,
             usage: &mut usage,
         };
-        common::review_parts::read_parts(&mut checkpoint, &part_files, &mut reader).await
+        let kept = PartAnswers { state, msg: &msg };
+        common::review_parts::read_parts(&mut checkpoint, &part_files, &mut reader, &kept).await
     };
     // A review that didn't finish has no verdict: the job is retried (see
     // `run`), from the parts it read, and nothing is posted for it. Its
@@ -6010,6 +6011,77 @@ pub(crate) fn part_diff(
         common::review_parts::part_note(ck, index),
         review_agent::format_diff(&compare_of(compare, files), 40_000)
     )
+}
+
+/// How long a finished part's answers are kept: far past the longest a
+/// review job runs, retries and their waits included.
+const PART_ANSWERS_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Where a review read in parts keeps each finished part's answers between
+/// invocations (`review_parts::AnswerStore`): one settings item per part,
+/// under the team, keyed by the pull request, the head commit and the part's
+/// files, expiring on its own. The queue message carries only the keys.
+struct PartAnswers<'a> {
+    state: &'a WorkerState,
+    msg: &'a ReviewMessage,
+}
+
+impl PartAnswers<'_> {
+    fn sk(&self, key: &str) -> String {
+        format!(
+            "REVIEW_PART#{}/{}#{}#{key}",
+            self.msg.repo_owner, self.msg.repo_name, self.msg.pr_number
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl common::review_parts::AnswerStore for PartAnswers<'_> {
+    async fn put(&self, key: &str, answers: &[serde_json::Value]) -> Result<(), String> {
+        let body = serde_json::to_string(answers).map_err(|e| e.to_string())?;
+        let ttl = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + PART_ANSWERS_TTL_SECS;
+        self.state
+            .dynamo
+            .put_item()
+            .table_name(&self.state.config.settings_table_name)
+            .item("pk", attr_s(&self.msg.team_id))
+            .item("sk", attr_s(&self.sk(key)))
+            .item("answers", attr_s(&body))
+            .item("ttl", attr_n(ttl))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Vec<serde_json::Value>>, String> {
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.settings_table_name)
+            .key("pk", attr_s(&self.msg.team_id))
+            .key("sk", attr_s(&self.sk(key)))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))?
+            .item;
+        let Some(body) = item
+            .as_ref()
+            .and_then(|i| i.get("answers"))
+            .and_then(|v| v.as_s().ok())
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(body)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The reviewer's pass over one part at a time (`review_parts::read_parts`).

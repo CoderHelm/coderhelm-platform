@@ -13,10 +13,12 @@
 //! work is sized before the reading starts and split into parts that each
 //! fit the budget; code gets the full pass, tests, test data, docs and
 //! generated files a lighter one. Parts are read across as many invocations
-//! as they need, from a checkpoint the job carries (the parts done, what
-//! they answered, the head commit), and merged into one review with one
-//! verdict on that head. A part that runs out of time while it reads is made
-//! smaller and read again in the next invocation; the parts already read
+//! as they need, from a checkpoint the job carries (the parts done, the
+//! head commit, and where each finished part's answers are kept outside the
+//! queue message, which stays small however many parts there are), and
+//! merged into one review with one verdict on that head. A part that runs
+//! out of time while it reads is made smaller and read again in the next
+//! invocation; the parts already read
 //! are never read again. Only a real error is a failure: it is retried with
 //! backoff from the checkpoint, and after the last retry CoderHelm says so
 //! once, as its own problem, with the same reason on the pull request, in
@@ -30,7 +32,7 @@ use common::review_parts::{
 use serde_json::{json, Value};
 
 use crate::models::ReviewMessage;
-use crate::passes::{review_agent, review_pr, review_session};
+use crate::passes::{review_agent, review_pr, review_session, review_sweep};
 
 const HEAD: &str = "4e1d9a07c2b35f6e8d0a1b2c3d4e5f60718293a4";
 
@@ -116,6 +118,10 @@ fn answer_for(files: &[String]) -> Value {
     })
 }
 
+fn one_answer(files: &[String]) -> Vec<Value> {
+    vec![answer_for(files)]
+}
+
 /// One invocation's clock and a model that takes the time it takes: a fake
 /// reader, the same one the job's own reader stands in for.
 struct Invocation<'a> {
@@ -127,6 +133,8 @@ struct Invocation<'a> {
     reads: &'a mut Vec<Vec<String>>,
     /// A part whose read fails for a real error.
     fails: Option<&'a str>,
+    /// What the model answers for a part, by its files.
+    answers: fn(&[String]) -> Vec<Value>,
     progress: Option<(Checkpoint, Option<usize>)>,
 }
 
@@ -153,7 +161,7 @@ impl PartReader for Invocation<'_> {
         }
         self.now += took;
         self.reads.push(part.files.clone());
-        PartRead::Read(vec![answer_for(&part.files)])
+        PartRead::Read((self.answers)(&part.files))
     }
 }
 
@@ -164,9 +172,12 @@ async fn review_until_done(
     files: &[Changed],
     takes: &(dyn Fn(&rp::Part) -> u64 + Sync),
     reads: &mut Vec<Vec<String>>,
-) -> (Checkpoint, u32) {
+    answers: fn(&[String]) -> Vec<Value>,
+) -> (Checkpoint, u32, usize) {
+    let store = rp::MemoryAnswers::default();
     let mut msg = job();
     let mut invocations = 0;
+    let mut largest = 0;
     loop {
         invocations += 1;
         assert!(
@@ -179,16 +190,29 @@ async fn review_until_done(
             takes,
             reads,
             fails: None,
+            answers,
             progress: None,
         };
-        match rp::read_parts(&mut ck, files, &mut inv).await {
-            Ok(Reading::Done) => return (ck, invocations),
+        match rp::read_parts(&mut ck, files, &mut inv, &store).await {
+            Ok(Reading::Done) => return (ck, invocations, largest),
             Ok(Reading::Continue) => {
                 let next = review_pr::continue_message(&msg, HEAD, ck.step_on().unwrap());
                 assert_eq!(next.attempt, msg.attempt, "time spends no attempt");
                 assert_eq!(next.head_sha, HEAD, "the same head");
-                let body = serde_json::to_string(&next).unwrap();
-                msg = serde_json::from_str(&body).unwrap();
+                // The body the queue gets, as `enqueue_review` sends it.
+                let body = review_sweep::review_job_body(&next);
+                assert!(
+                    body.len() < rp::MAX_MESSAGE_BYTES,
+                    "the next step's message is {} bytes",
+                    body.len()
+                );
+                largest = largest.max(body.len());
+                let crate::models::WorkerMessage::Review(back) =
+                    serde_json::from_str(&body).unwrap()
+                else {
+                    panic!("not a review job: {body}");
+                };
+                msg = back;
             }
             Err(why) => panic!("time is not a failure: {why}"),
         }
@@ -222,7 +246,7 @@ async fn a_big_rewrite_finishes_across_steps_with_one_verdict() {
     assert!(plan[1..].iter().all(|p| p.depth == rp::Depth::Light));
 
     let mut reads = Vec::new();
-    let (ck, invocations) = review_until_done(&files, &slow, &mut reads).await;
+    let (ck, invocations, _) = review_until_done(&files, &slow, &mut reads, one_answer).await;
     assert!(invocations > 1, "more than one invocation");
     // Every file read exactly once: no part read again after a step.
     let mut read: Vec<String> = reads.concat();
@@ -238,6 +262,85 @@ async fn a_big_rewrite_finishes_across_steps_with_one_verdict() {
     assert_eq!(review.overview.files.len(), files.len(), "every file in it");
     let verdict = review_agent::decide_verdict(&review.findings, 0, &[], false);
     assert_eq!(verdict, "REQUEST_CHANGES");
+}
+
+/// A full-size answer for a part, twice (a pass that ran out of tool steps
+/// and went on in a second one): a long summary, an overview line per file
+/// and a finding for each file, so the merge shows it saw every part.
+fn full_size_answers(files: &[String]) -> Vec<Value> {
+    let long = "The part reads the order flow end to end. ".repeat(900);
+    let pass = |n: usize| {
+        json!({
+            "verdict": "COMMENT",
+            "summary": format!("Pass {n}. {long}"),
+            "findings": files.iter().map(|f| json!({
+                "file": f,
+                "line": 3 + n,
+                "severity": "low",
+                "category": "correctness",
+                "title": format!("Pass {n} of {f}: the retry has no ceiling"),
+                "body": long.clone(),
+                "evidence": "verified-defect"
+            })).collect::<Vec<_>>(),
+            "overview": {
+                "summary": "Rewrites the order flow.",
+                "files": files.iter().map(|f| json!({"path": f, "description": "rewritten"})).collect::<Vec<_>>()
+            }
+        })
+    };
+    vec![pass(1), pass(2)]
+}
+
+/// Many parts, each answering at full size: the queue message that carries
+/// the review on stays small (the answers are kept outside it), and the
+/// merge at the end still sees every part.
+#[tokio::test]
+async fn many_full_size_answers_never_outgrow_the_queue_message() {
+    // Two parts fit each step; the review takes seven steps.
+    let files: Vec<Changed> = (0..14)
+        .map(|i| Changed {
+            path: format!("src/orders/flows/a_rather_long_module_path_{i:02}/handler.ts"),
+            additions: 200,
+            deletions: 50,
+        })
+        .collect();
+    let plan = rp::plan(&files);
+    assert_eq!(plan.len(), files.len(), "each file a part of its own");
+    let raw: usize = plan
+        .iter()
+        .map(|p| {
+            serde_json::to_string(&full_size_answers(&p.files))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    assert!(
+        raw > 4 * rp::MAX_MESSAGE_BYTES,
+        "the answers alone are far past the limit: {raw} bytes"
+    );
+
+    let quick = |_: &rp::Part| 100;
+    let mut reads = Vec::new();
+    let (ck, invocations, largest) =
+        review_until_done(&files, &quick, &mut reads, full_size_answers).await;
+    assert!(invocations > 3, "carried across many steps: {invocations}");
+    assert!(
+        largest > 0 && largest < 16 * 1024,
+        "the message stays small: {largest} bytes"
+    );
+    assert_eq!(reads.len(), files.len(), "every part read once");
+
+    assert_eq!(ck.done(), ck.total());
+    assert_eq!(ck.answers().len(), 2 * files.len(), "every part's answers");
+    let review = review_agent::review_from_answers(&ck.answers()).expect("one review");
+    for f in &files {
+        assert!(
+            review.findings.iter().any(|x| x.file == f.path),
+            "the merge saw {}",
+            f.path
+        );
+    }
+    assert_eq!(review.overview.files.len(), files.len(), "every file in it");
 }
 
 #[tokio::test]
@@ -261,9 +364,11 @@ async fn a_part_that_runs_out_of_time_resumes_from_the_checkpoint() {
         takes: &takes,
         reads: &mut reads,
         fails: None,
+        answers: one_answer,
         progress: None,
     };
-    let got = rp::read_parts(&mut ck, &code, &mut inv).await;
+    let store = rp::MemoryAnswers::default();
+    let got = rp::read_parts(&mut ck, &code, &mut inv, &store).await;
     assert_eq!(got, Ok(Reading::Continue), "out of time is not a failure");
     assert_eq!(ck.total(), 2, "the part that ran out of time is split");
     assert_eq!(ck.done(), 0);
@@ -277,9 +382,10 @@ async fn a_part_that_runs_out_of_time_resumes_from_the_checkpoint() {
             takes: &takes,
             reads: &mut reads,
             fails: None,
+            answers: one_answer,
             progress: None,
         };
-        let r = rp::read_parts(&mut ck, &code, &mut inv).await;
+        let r = rp::read_parts(&mut ck, &code, &mut inv, &store).await;
         assert_eq!(r, Ok(Reading::Done));
         msg.review_checkpoint = Some(ck.clone());
         (ck, msg)
@@ -327,9 +433,13 @@ async fn a_service_error_retries_then_reports_once_truthfully() {
         takes: &quick,
         reads: &mut reads,
         fails: Some(&failing),
+        answers: one_answer,
         progress: None,
     };
-    let reason = rp::read_parts(&mut ck, &files, &mut inv).await.unwrap_err();
+    let store = rp::MemoryAnswers::default();
+    let reason = rp::read_parts(&mut ck, &files, &mut inv, &store)
+        .await
+        .unwrap_err();
     assert!(reason.contains("529"));
     let (progress, _) = inv.progress.clone().unwrap();
     assert_eq!(
