@@ -176,6 +176,74 @@ pub(crate) async fn finish_incomplete(
     inc
 }
 
+/// A round that stops at a dead end (`run_round::out_of_time`): the work it
+/// finished lands on the pull request as one commit, through the same
+/// landing as a finished round ([`land_agreeing`]), and the run is
+/// completed saying what it couldn't do. Work the landing refuses stays on
+/// the WIP branch with why ([`finish_incomplete`]). Returns the files that
+/// landed.
+pub(crate) async fn stop_landing(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    pr: &Pr<'_>,
+    round: &Round,
+    reason: &str,
+    (message, number, account): (&str, u64, &str),
+) -> usize {
+    match land_agreeing(
+        pr,
+        &round.wip_branch,
+        &round.base_sha,
+        message,
+        number,
+        account,
+    )
+    .await
+    {
+        Landed::Pushed { files } => {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut inc = Incomplete::of(round, reason, &now);
+            // Nothing is left on a WIP branch: the work is on the pull
+            // request.
+            inc.wip_branch = String::new();
+            let (commits, changed) =
+                pushed(pr.github, pr.owner, pr.repo, &round.base_sha, pr.branch).await;
+            inc.pushed = commits;
+            inc.files = changed;
+            write_incomplete(state, team_id, run_id, &inc).await;
+            super::add_progress_note(
+                state,
+                team_id,
+                run_id,
+                &format!("{} {}", inc.status_line(), run_round::landed_note(files)),
+            )
+            .await;
+            info!(
+                run_id,
+                files, "Fix round stopped at a dead end; what it finished is on the pull request"
+            );
+            files
+        }
+        Landed::Nothing => {
+            finish_incomplete(state, team_id, run_id, pr, round, reason).await;
+            0
+        }
+        Landed::Refused(why) => {
+            finish_incomplete(
+                state,
+                team_id,
+                run_id,
+                pr,
+                round,
+                &format!("{reason}; its work couldn't land: {why}"),
+            )
+            .await;
+            0
+        }
+    }
+}
+
 /// A round whose work is done but held from landing by CoderHelm's checks:
 /// on the run record (`round_incomplete`, held), with its WIP branch, where
 /// it started and what it was asked, so a mention on the pull request or
@@ -665,6 +733,16 @@ pub(crate) fn ended_by_limit(reason: &str) -> bool {
         || r.contains("hourly limit")
         || r.contains("(429")
         || (r.contains("(403 forbidden)") && r.contains("api.github.com"))
+}
+
+/// Whether a round's "didn't finish" is one the pull request watch runs
+/// again by itself, with nobody pressing Resume: GitHub's limit ended it
+/// ([`ended_by_limit`]), or an older reader stopped it after a fixed count
+/// of steps that ran out of time (`run_round::ended_on_step_count`), which
+/// is never a dead end. A round at a dead end says what it couldn't do and
+/// is not run again on its own.
+pub(crate) fn runs_again(reason: &str) -> bool {
+    ended_by_limit(reason) || run_round::ended_on_step_count(reason)
 }
 
 /// Whether the round's work branch is kept for the next try. Its work is

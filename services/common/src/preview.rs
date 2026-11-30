@@ -719,7 +719,15 @@ pub struct State {
     /// because a person or another app took them off, or CoderHelm couldn't
     /// tell who did (`crate::deploy_label::removed_by`).
     pub kept_off: Vec<crate::deploy_label::KeptOff>,
+    /// The reading that wrote it ([`READER`]): a "not needed" from an older
+    /// one is read again.
+    pub reader: u32,
 }
+
+/// The preview reading's version. 2: a change to the end-to-end suite's own
+/// tests or page objects needs those tests run ([`e2e_proof_paths`]); an
+/// older reading called it "not needed" as a change with no page.
+pub const READER: u32 = 2;
 
 impl State {
     pub fn to_json(&self) -> String {
@@ -973,6 +981,27 @@ impl E2eNeed {
             suite.runner
         ))
     }
+}
+
+/// Whether a changed path may be a test (a spec, a page object, test data):
+/// the tree is read to tell for sure ([`e2e_proof_paths`]).
+pub fn may_be_test(path: &str) -> bool {
+    is_test_file(path)
+}
+
+/// The changed files that are the end-to-end suite's own (its specs, page
+/// objects and helpers): a change to them is proven only by running them.
+/// A failing-test fix that changes only a page object once read as "no
+/// page a person sees", so nothing ran the test it fixed.
+pub fn e2e_proof_paths(changed: &[String], suite: Option<&Suite>) -> Vec<String> {
+    let Some(suite) = suite else {
+        return Vec::new();
+    };
+    changed
+        .iter()
+        .filter(|p| is_e2e_spec(p, suite) && !is_test_data(p))
+        .cloned()
+        .collect()
 }
 
 /// [`E2eNeed`] from the changed paths and the repository's suite.

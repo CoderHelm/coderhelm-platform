@@ -144,6 +144,15 @@ pub fn owed_first(feedback: &str, owed: &[String]) -> String {
     )
 }
 
+/// What a step left owed, in a person's words ("" when nothing): what a
+/// round that stops still had to run.
+pub fn owed_line(owed: &[String]) -> String {
+    owed.iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: &WorkerState,
