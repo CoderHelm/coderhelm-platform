@@ -189,7 +189,8 @@ pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> V
         let at = patch.and_then(|p| shown_line(p, &r.shows));
         let why = r.why.trim().trim_end_matches('.');
         match (line, at) {
-            (Some(criterion), Some(at)) => out.push(Finding {
+            (Some(criterion), Some(at)) => {
+                let mut f = Finding {
                 file: path.clone(),
                 line: at,
                 severity: "blocking".into(),
@@ -203,9 +204,13 @@ pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> V
                 basis: Some("code".into()),
                 caused_by_diff: Some(true),
                 defeats_goal: Some(true),
-                required: Some(ACCEPTANCE_RULE.to_string()),
                 ..Default::default()
-            }),
+                };
+                // The premise: the diff line the read quotes, found at `at`.
+                let premise = format!("`{path}:{at}` reads `{}`", squash(r.shows.trim()));
+                super::review_rules::require(&mut f, ACCEPTANCE_RULE, &premise);
+                out.push(f);
+            }
             _ => {
                 let lacks = match (line, patch) {
                     (None, _) => "it names no acceptance line the ticket has",
@@ -217,10 +222,7 @@ pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> V
                     severity: "medium".into(),
                     category: "question".into(),
                     title: UNMET_TITLE.into(),
-                    body: format!(
-                        "The ticket asks: \"{}\". {why}.",
-                        r.criterion.trim()
-                    ),
+                    body: format!("The ticket asks: \"{}\". {why}.", r.criterion.trim()),
                     evidence: Some("question".into()),
                     caused_by_diff: Some(true),
                     ..Default::default()

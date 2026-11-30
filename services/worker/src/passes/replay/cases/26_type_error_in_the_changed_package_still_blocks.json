@@ -1,0 +1,42 @@
+{
+  "name": "a type error the change makes in its own package still holds the merge",
+  "about": "The mirror of the package case: the same subfolder app, and its own type-check ran and failed on the changed file. That is the change's failure, and the verification run requests changes.",
+  "case": "review_verify",
+  "input": {
+    "tree": [
+      "package.json",
+      "package-lock.json",
+      ".github/workflows/ci.yml",
+      "dashboard/package.json",
+      "dashboard/package-lock.json",
+      "dashboard/tsconfig.json",
+      "dashboard/playwright.config.ts",
+      "dashboard/src/app/orders/page.tsx",
+      "dashboard/e2e/orders.spec.ts"
+    ],
+    "texts": {
+      "package.json": "{\"name\":\"bookstore\",\"private\":true,\"scripts\":{\"lint\":\"eslint .\"}}",
+      "dashboard/package.json": "{\"name\": \"dashboard\", \"scripts\": {\"typecheck\": \"tsc --noEmit\", \"lint\": \"next lint\", \"build\": \"next build\", \"test:e2e\": \"playwright test\"}, \"devDependencies\": {\"@playwright/test\": \"1.0.0\", \"typescript\": \"5.0.0\"}}"
+    },
+    "workflows": {
+      ".github/workflows/ci.yml": "on: pull_request\njobs:\n  dashboard:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: dashboard\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm run typecheck\n"
+    },
+    "changed": [
+      "dashboard/src/app/orders/page.tsx",
+      "dashboard/e2e/orders.spec.ts"
+    ],
+    "failures": [
+      {
+        "cmd_contains": "typecheck",
+        "code": 2,
+        "output": "src/app/orders/page.tsx(14,9): error TS2322: Type 'string' is not assignable to type 'number'."
+      }
+    ]
+  },
+  "expect": {
+    "commands_include": [
+      "cd 'dashboard' && npm run typecheck"
+    ],
+    "blocks": true
+  }
+}

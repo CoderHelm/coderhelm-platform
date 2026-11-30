@@ -1,0 +1,33 @@
+{
+  "name": "links inside the mocked responses of the team's own app are data, not outside pages",
+  "about": "A spec of the team's own dashboard mocks every request; the mocked JSON carries links to a code host, an advisory database and a chat webhook, and the spec asserts one link's href. The probe gate read each host as another company's page the spec drives and held it for a probe. The spec opens only its own app's paths: no outside page is driven.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "dashboard/package.json",
+      "dashboard/playwright.config.ts",
+      "dashboard/src/app/orders/[id]/page.tsx",
+      "dashboard/e2e/orders.spec.ts"
+    ],
+    "own": [
+      "bookstore.example.org"
+    ],
+    "ticket": "Link each order to its pull request.",
+    "files": [
+      {
+        "path": "dashboard/e2e/orders.spec.ts",
+        "status": "added",
+        "patch": "@@ -0,0 +1,16 @@\n+import { test, expect } from \"@playwright/test\";\n+const ORDER = {\n+  id: \"ord_12\",\n+  pr: { number: 12, url: \"https://code-host.test/acme/bookstore/pull/12\" },\n+  advisories: [\"https://advisories.vendor.test/BOOK-2031-1\"],\n+  hook: { url: \"https://hooks.chat.test/services/T1/B2\" },\n+};\n+test(\"the order page links its pull request\", async ({ page }) => {\n+  await page.route((url) => url.hostname !== \"localhost\", (route) => route.abort());\n+  await page.route(\"**/api/orders/*\", (route) => route.fulfill({ json: ORDER }));\n+  await page.goto(\"/orders/ord_12\");\n+  await expect(page.getByTestId(\"order-pr\")).toHaveAttribute(\n+    \"href\",\n+    \"https://code-host.test/acme/bookstore/pull/12\",\n+  );\n+});\n",
+        "head": "import { test, expect } from \"@playwright/test\";\nconst ORDER = {\n  id: \"ord_12\",\n  pr: { number: 12, url: \"https://code-host.test/acme/bookstore/pull/12\" },\n  advisories: [\"https://advisories.vendor.test/BOOK-2031-1\"],\n  hook: { url: \"https://hooks.chat.test/services/T1/B2\" },\n};\ntest(\"the order page links its pull request\", async ({ page }) => {\n  await page.route((url) => url.hostname !== \"localhost\", (route) => route.abort());\n  await page.route(\"**/api/orders/*\", (route) => route.fulfill({ json: ORDER }));\n  await page.goto(\"/orders/ord_12\");\n  await expect(page.getByTestId(\"order-pr\")).toHaveAttribute(\n    \"href\",\n    \"https://code-host.test/acme/bookstore/pull/12\",\n  );\n});"
+      }
+    ]
+  },
+  "expect": {
+    "absent": [
+      "Selectors on `code-host.test` that no probe observed",
+      "Selectors on `advisories.vendor.test` that no probe observed",
+      "Selectors on `hooks.chat.test` that no probe observed"
+    ],
+    "holding": 0
+  }
+}

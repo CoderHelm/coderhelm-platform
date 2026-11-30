@@ -37,6 +37,27 @@
 
 use super::review_agent::Finding;
 
+/// Holds `f` to the required `rule`, resting on `premise`: what the check
+/// read in the repository and saw hold (the file is one the suite loads,
+/// the spec opens an outside page, the diff line that misses the
+/// criterion). Every required rule is set here, with the premise it was
+/// checked on; a required rule with no premise checked (an empty one) is
+/// never a block ([`mandatory`]): the review posts it as a note and says
+/// what wasn't checked ([`unchecked_premise`]).
+pub fn require(f: &mut Finding, rule: &str, premise: &str) {
+    f.required = Some(rule.to_string());
+    let premise = premise.trim();
+    f.premise = (!premise.is_empty()).then(|| premise.to_string());
+}
+
+/// Why a finding held by a required rule is a note: nothing checked the
+/// premise its rule rests on against the repository.
+pub fn unchecked_premise(f: &Finding) -> Option<String> {
+    (f.required.is_some() && f.premise.is_none() && f.exempt.is_none()).then(|| {
+        "A note, not a block: what the rule it cites rests on wasn't checked against the repository (the file's kind, what the suite loads, the page the test opens), so it can't be required.".to_string()
+    })
+}
+
 /// The required rule "Require tests" sets.
 pub const TESTS_RULE: &str =
     "tests with behavior changes (this repository's \"Require tests\" setting)";
@@ -88,7 +109,7 @@ pub fn e2e_finding(changed: &[String], tree: &[String]) -> Option<Finding> {
             .take(2)
             .map(|(_, why)| why.clone())
             .collect();
-        return Some(Finding {
+        let mut f = Finding {
             file: first.clone(),
             severity: "blocking".into(),
             category: "tests".into(),
@@ -96,9 +117,10 @@ pub fn e2e_finding(changed: &[String], tree: &[String]) -> Option<Finding> {
             body: format!("{body}\n\nThe suite reaches it: {}.", shown.join("; ")),
             evidence: Some("verified-defect".into()),
             caused_by_diff: Some(true),
-            required: Some(E2E_RULE.to_string()),
             ..Default::default()
-        });
+        };
+        require(&mut f, E2E_RULE, &shown.join("; "));
+        return Some(f);
     }
     let (first, why) = reach.unreached.first()?;
     let mut f = Finding {
@@ -137,16 +159,25 @@ pub const PROBE_RULE: &str = "end-to-end selectors and JSON fields on another co
 /// fields of an outside page no probe observed (`common::e2e::probe`).
 pub fn probe_findings(gaps: &[common::e2e::probe::Unprobed]) -> Vec<Finding> {
     gaps.iter()
-        .map(|g| Finding {
-            file: g.path.clone(),
-            severity: "blocking".into(),
-            category: "tests".into(),
-            title: format!("Selectors on `{}` that no probe observed", g.origin),
-            body: g.body(),
-            evidence: Some("verified-defect".into()),
-            caused_by_diff: Some(true),
-            required: Some(PROBE_RULE.to_string()),
-            ..Default::default()
+        .map(|g| {
+            let mut f = Finding {
+                file: g.path.clone(),
+                severity: "blocking".into(),
+                category: "tests".into(),
+                title: format!("Selectors on `{}` that no probe observed", g.origin),
+                body: g.body(),
+                evidence: Some("verified-defect".into()),
+                caused_by_diff: Some(true),
+                ..Default::default()
+            };
+            // The premise: the file opens that page, not a link in its data.
+            let opened = if g.opened.is_empty() {
+                String::new()
+            } else {
+                format!("`{}` opens `{}`: `{}`", g.path, g.origin, g.opened)
+            };
+            require(&mut f, PROBE_RULE, &opened);
+            f
         })
         .collect()
 }
@@ -163,21 +194,27 @@ pub fn wider_findings(found: &[super::minimal_change::Widening]) -> Vec<Finding>
     use super::minimal_change::Kind;
     found
         .iter()
-        .map(|w| Finding {
-            file: w.path.clone(),
-            severity: "blocking".into(),
-            category: match w.kind {
-                Kind::TestSize | Kind::InventedPayload | Kind::MadeUpIds => "tests",
-                Kind::Replacing => "data",
-                _ => "scope",
+        .map(|w| {
+            let mut f = Finding {
+                file: w.path.clone(),
+                severity: "blocking".into(),
+                category: match w.kind {
+                    Kind::TestSize | Kind::InventedPayload | Kind::MadeUpIds => "tests",
+                    Kind::Replacing => "data",
+                    _ => "scope",
+                }
+                .into(),
+                title: w.point().to_string(),
+                body: w.instruction(),
+                evidence: Some("verified-defect".into()),
+                caused_by_diff: Some(true),
+                ..Default::default()
+            };
+            if !w.excusable() {
+                // The premise: what the diff of that file shows.
+                require(&mut f, SMALLEST_RULE, &format!("`{}`: {}", w.path, w.what));
             }
-            .into(),
-            title: w.point().to_string(),
-            body: w.instruction(),
-            evidence: Some("verified-defect".into()),
-            caused_by_diff: Some(true),
-            required: (!w.excusable()).then(|| SMALLEST_RULE.to_string()),
-            ..Default::default()
+            f
         })
         .collect()
 }
@@ -365,16 +402,23 @@ pub fn check_newer_than(f: &Finding, previous_review_at: &str) -> bool {
 pub fn vendor_flip_findings(flips: &[super::minimal_change::VendorFlip]) -> Vec<Finding> {
     flips
         .iter()
-        .map(|f| Finding {
-            file: f.path.clone(),
-            severity: "blocking".into(),
-            category: "tests".into(),
-            title: "A test changed to the outside page's behaviour against a criterion".into(),
-            body: f.body(),
-            evidence: Some("verified-defect".into()),
-            caused_by_diff: Some(true),
-            required: Some(SMALLEST_RULE.to_string()),
-            ..Default::default()
+        .map(|flip| {
+            let mut f = Finding {
+                file: flip.path.clone(),
+                severity: "blocking".into(),
+                category: "tests".into(),
+                title: "A test changed to the outside page's behaviour against a criterion".into(),
+                body: flip.body(),
+                evidence: Some("verified-defect".into()),
+                caused_by_diff: Some(true),
+                ..Default::default()
+            };
+            let premise = format!(
+                "`{}` replaces `{}` with `{}` against \"{}\"",
+                flip.path, flip.removed, flip.added, flip.criterion
+            );
+            require(&mut f, SMALLEST_RULE, &premise);
+            f
         })
         .collect()
 }
@@ -729,7 +773,18 @@ pub fn apply(findings: &mut [Finding], policy: &Policy, changed_files: &[String]
                 }
                 Err(_) => {}
             }
-            f.required = Some(TESTS_RULE.to_string());
+            // The premise: the change edits behaviour code and no
+            // exemption the changed files bear out lifts the rule.
+            let premise = format!(
+                "\"Require tests\" is on and no exemption holds against the changed files ({})",
+                changed_files
+                    .iter()
+                    .take(3)
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            require(f, TESTS_RULE, &premise);
             let mut body = strip_hedges(&f.body);
             let no_runner = says_no_runner(&format!(
                 "{} {} {}",
@@ -754,7 +809,12 @@ pub fn apply(findings: &mut [Finding], policy: &Policy, changed_files: &[String]
             })
         });
         if let Some(rule) = quoted {
-            f.required = Some(rule.clone());
+            let quote = f.team_rule.clone().unwrap_or_default();
+            require(
+                f,
+                rule,
+                &format!("the finding quotes the required line \"{quote}\""),
+            );
             f.body = strip_hedges(&f.body);
             a.required += 1;
         }
@@ -886,7 +946,9 @@ pub fn mandatory(f: &Finding) -> Option<&'static str> {
     if f.caused_by_diff == Some(false) || f.exempt.is_some() {
         return None;
     }
-    if f.required.is_some() {
+    // A required rule blocks only on the premise its check read in the
+    // repository (`require`); without one it is a note (`unchecked_premise`).
+    if f.required.is_some() && f.premise.is_some() {
         return Some(REQUIRED_WHY);
     }
     if f.tracked == Some(true) {
@@ -1006,7 +1068,11 @@ mod e2e_rule_tests {
     /// on; nothing after it makes it a note.
     #[test]
     fn a_visible_change_with_no_e2e_spec_requests_changes() {
-        let tree = s(&["e2e/playwright.config.ts", "e2e/tests/cart.spec.ts"]);
+        let tree = s(&[
+            "e2e/playwright.config.ts",
+            "e2e/tests/cart.spec.ts",
+            "web/src/app/cart/page.tsx",
+        ]);
         let changed = s(&[
             "web/src/components/cart/Total.tsx",
             "web/src/components/cart/Total.test.tsx",

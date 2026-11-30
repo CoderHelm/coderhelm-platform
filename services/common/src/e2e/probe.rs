@@ -297,12 +297,83 @@ pub fn drives_frame(code: &str) -> bool {
     code.contains("frameLocator(") || code.contains(".contentFrame()")
 }
 
-/// The https hosts a piece of code reaches that aren't the team's own
-/// (`own` hosts and their subdomains, previews included), and [`FRAMED`]
-/// when it drives a frame and names no outside host.
+/// Calls and settings whose argument is a page the browser goes to.
+const NAVIGATES: &[&str] = &[
+    "goto(",
+    "waitForURL(",
+    "toHaveURL(",
+    "frameLocator(",
+    "visit(",
+    "baseURL:",
+    "baseURL =",
+    "baseUrl:",
+];
+
+/// Whether code opens only its own app: it navigates, every navigation
+/// (`goto`, `visit`) is to a path of the app under test (`'/security'`,
+/// `` `/detail?id=${id}` ``), and it drives no frame. Such a spec mocks
+/// what the app fetches; no name it binds to a URL is a page it opens.
+fn opens_only_own_paths(code: &str) -> bool {
+    let mut navigates = false;
+    for call in ["goto(", "visit("] {
+        for (i, _) in code.match_indices(call) {
+            navigates = true;
+            let arg = code[i + call.len()..].trim_start();
+            let relative = arg
+                .strip_prefix(['\'', '"', '`'])
+                .is_some_and(|a| a.starts_with('/'));
+            if !relative {
+                return false;
+            }
+        }
+    }
+    navigates && !drives_frame(code)
+}
+
+/// Whether the URL that starts at byte `at` of `code` is a page the code
+/// drives: the argument of a navigation ([`NAVIGATES`]), or a value bound
+/// to a name (`const URL = '…'`, a page object's `url = '…'`) in code that
+/// may open it (not [`opens_only_own_paths`]). A URL that is data (an
+/// object's field in a mocked response, an array item, an assertion's
+/// expected `href`) is the app's content, never a page the test opens.
+fn drives_at(code: &str, at: usize, own_paths_only: bool) -> bool {
+    let before = code[..at].trim_end_matches(['\'', '"', '`']).trim_end();
+    if NAVIGATES.iter().any(|n| before.ends_with(n.trim_end())) {
+        return true;
+    }
+    let Some(rest) = before.strip_suffix('=') else {
+        return false;
+    };
+    // `==`, `!=`, `<=`, `>=` compare; only a lone `=` binds.
+    !own_paths_only && !rest.ends_with(['=', '!', '<', '>'])
+}
+
+/// The https hosts a piece of code drives a page on ([`drives_at`]) that
+/// aren't the team's own (`own` hosts and their subdomains, previews
+/// included), and [`FRAMED`] when it drives a frame and names no outside
+/// host. A host named only in data (a mocked response of the team's own
+/// app, an expected link) is not one: the test never opens that page.
 pub fn outside_origins(code: &str, own: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    opened_origins(code, own)
+        .into_iter()
+        .map(|(host, _)| host)
+        .collect()
+}
+
+/// [`outside_origins`], each with the line of `code` that opens it: the
+/// evidence a finding about that page rests on.
+pub fn opened_origins(code: &str, own: &[String]) -> Vec<(String, String)> {
+    let line_at = |i: usize| {
+        let start = code[..i].rfind('\n').map_or(0, |n| n + 1);
+        let end = code[i..].find('\n').map_or(code.len(), |n| i + n);
+        code[start..end].trim().to_string()
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let own_paths_only = opens_only_own_paths(code);
     for (i, _) in code.match_indices("https://") {
+        if !drives_at(code, i, own_paths_only) {
+            continue;
+        }
         let host: String = code[i + 8..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
@@ -317,12 +388,17 @@ pub fn outside_origins(code: &str, own: &[String]) -> Vec<String> {
         }) || host.contains("preview")
             || host.contains("localhost")
             || host.ends_with("example.com");
-        if !ours && !out.contains(&host) {
-            out.push(host);
+        if !ours && !out.iter().any(|(h, _)| *h == host) {
+            out.push((host, line_at(i)));
         }
     }
-    if out.is_empty() && drives_frame(code) {
-        out.push(FRAMED.to_string());
+    if out.is_empty() {
+        let frame = ["frameLocator(", ".contentFrame()"]
+            .iter()
+            .find_map(|m| code.find(m));
+        if let Some(i) = frame {
+            out.push((FRAMED.to_string(), line_at(i)));
+        }
     }
     out
 }
@@ -333,6 +409,10 @@ pub struct Unprobed {
     pub path: String,
     pub origin: String,
     pub missing: Vec<String>,
+    /// The line of the file that opens the page ([`opened_origins`]): what
+    /// shows the selectors are on another company's page. Empty when
+    /// nothing read the file.
+    pub opened: String,
 }
 
 impl Unprobed {
@@ -368,7 +448,7 @@ pub fn unprobed(
 ) -> Vec<Unprobed> {
     let mut out = Vec::new();
     for (path, full, _added) in files {
-        let origins = outside_origins(full, own);
+        let origins = opened_origins(full, own);
         if origins.is_empty() {
             continue;
         }
@@ -379,7 +459,7 @@ pub fn unprobed(
         if used.is_empty() {
             continue;
         }
-        for origin in origins {
+        for (origin, opened) in origins {
             let seen: Vec<&ProbeRecord> = probes
                 .iter()
                 .filter(|p| origin == FRAMED || p.origin.eq_ignore_ascii_case(&origin))
@@ -394,6 +474,7 @@ pub fn unprobed(
                     path: path.clone(),
                     origin,
                     missing,
+                    opened: opened.clone(),
                 });
             }
         }
@@ -575,6 +656,20 @@ export class VendorCheckout {
         )];
         let u = unprobed(&files, &[], &[]);
         assert_eq!(u[0].missing, vec!["kept-id", "new-id"]);
+    }
+
+    /// A link inside a mocked response, an array item or an expected
+    /// `href` is data of the app under test, not a page the spec opens; a
+    /// navigation to an outside host, or a URL a page object binds, is.
+    #[test]
+    fn only_a_host_the_code_opens_is_outside() {
+        let mocked = "const R = { pr: { url: 'https://code.test/a/b/pull/1' }, urls: [\"https://db.test/x\"] };\nconst LINK = 'https://code.test/a';\nawait page.goto('/orders');\nawait expect(page.getByTestId('pr')).toHaveAttribute('href', 'https://code.test/a/b/pull/1');";
+        assert!(outside_origins(mocked, &[]).is_empty());
+        let opened = "await page.goto(\n  'https://shop.vendor.test/cart',\n);\nawait page.getByTestId('buy').click();";
+        assert_eq!(outside_origins(opened, &[]), vec!["shop.vendor.test"]);
+        let bound = "const BASE = 'https://shop.vendor.test';\nawait page.goto(`${BASE}/cart`);";
+        assert_eq!(outside_origins(bound, &[]), vec!["shop.vendor.test"]);
+        assert!(outside_origins("if (u === 'https://shop.vendor.test') {}", &[]).is_empty());
     }
 
     /// A spec that drives a frame and names no host is still on a page

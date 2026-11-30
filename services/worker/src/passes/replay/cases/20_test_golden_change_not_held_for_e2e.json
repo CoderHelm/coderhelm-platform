@@ -1,0 +1,30 @@
+{
+  "name": "a test golden in a repository with no end-to-end suite is not a change a person sees",
+  "about": "A one-line change to the expected output of an email a test renders was held for an end-to-end spec. The repository has no suite: a runner's config kept as text under test data was read as one, the golden's html as a page, and the crate with no package above it as the suite's package. A golden is what a test expects, and a text copy of a config is a test's input.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "infra/package.json",
+      "infra/error-pages/403.html",
+      "services/shelf/src/mail/golden/order_shipped.html",
+      "services/shelf/src/mail/golden/order_shipped.txt",
+      "services/shelf/src/mail/golden_tests.rs",
+      "services/shelf/src/runner/testdata/playwright.config.ts.txt"
+    ],
+    "ticket": "Use the store's own name in the shipped order email.",
+    "files": [
+      {
+        "path": "services/shelf/src/mail/golden/order_shipped.html",
+        "status": "modified",
+        "patch": "@@ -4,7 +4,7 @@\n <body>\n   <h1>Your order shipped</h1>\n-  <p>Thanks for shopping at Example Store.</p>\n+  <p>Thanks for shopping at Acme Books.</p>\n </body>\n"
+      }
+    ]
+  },
+  "expect": {
+    "absent": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

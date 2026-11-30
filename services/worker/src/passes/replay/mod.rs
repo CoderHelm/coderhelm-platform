@@ -26,8 +26,12 @@
 //!   `decision_log::overturned_lines` into the stop judge's prompt.
 //! - `review_checks`: a pull request's diff, tree and ticket through the
 //!   review's checks (`review_rules::e2e_finding`,
-//!   `review_rules::diff_check_findings`, `review_acceptance`) and
+//!   `review_rules::diff_check_findings`, the probe gate,
+//!   `review_acceptance`) and
 //!   `review_discipline::judge`, graded on which findings hold the merge.
+//! - `review_verify`: a pull request's verification run through
+//!   `review_verify::plan` and `review_verify::judge`, graded on the
+//!   commands it runs and whether it holds the merge.
 //!
 //! Where the stop judge is involved the case carries the model's recorded
 //! answers for `k` trials (pass^k: every trial must pass, k = 3), so CI is
@@ -770,6 +774,39 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     let mut findings = Vec::new();
     findings.extend(review_rules::e2e_finding(&changed, &tree));
     findings.extend(review_rules::diff_check_findings(&diff, &[], ticket, false));
+    // End-to-end code against another company's page: each changed spec's
+    // text at the head (`head`, else its added lines), the probes the case
+    // records (`probes`) and the team's own hosts (`own`), through the
+    // probe gate (`common::e2e::probe::unprobed`).
+    let suite = common::preview::e2e_suite(&tree);
+    let specs: Vec<(String, String, String)> = i["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| s(f, "status") != "removed")
+        .filter(|f| {
+            suite
+                .as_ref()
+                .is_some_and(|st| common::preview::is_e2e_spec(s(f, "path"), st))
+        })
+        .map(|f| {
+            let added: String = s(f, "patch")
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .map(|l| &l[1..])
+                .collect::<Vec<_>>()
+                .join("\n");
+            let head = match s(f, "head") {
+                "" => added.clone(),
+                h => h.to_string(),
+            };
+            (s(f, "path").to_string(), head, added)
+        })
+        .collect();
+    let probes: Vec<common::e2e::probe::ProbeRecord> =
+        serde_json::from_value(i["probes"].clone()).unwrap_or_default();
+    let gaps = common::e2e::probe::unprobed(&specs, &probes, &strings(&i["own"]));
+    findings.extend(review_rules::probe_findings(&gaps));
     let gens: Vec<generators::Generator> = i["generators"]
         .as_array()
         .into_iter()
@@ -824,6 +861,72 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     Ok(())
 }
 
+/// A pull request's verification run through the review's planner and
+/// reader (`review_verify::plan`, `review_verify::judge`): the tree, the
+/// manifests' text (`texts`), the workflows, the changed files and what
+/// each failing step printed (`failures`, found by a part of its command).
+/// Graded on the commands run (`expect.commands_include`,
+/// `commands_exclude`) and whether the run holds the merge (`blocks`).
+fn run_review_verify(c: &Case, _: &Model) -> Result<(), String> {
+    use crate::passes::review_verify::{judge, plan, STEP_MARK};
+    let i = &c.input;
+    let tree = strings(&i["tree"]);
+    let changed = strings(&i["changed"]);
+    let map = |v: &Value| -> Vec<(String, String)> {
+        v.as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, t)| (k.clone(), t.as_str().unwrap_or("").to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let texts = map(&i["texts"]);
+    let workflows = map(&i["workflows"]);
+    let read = |p: &str| texts.iter().find(|(k, _)| k == p).map(|(_, t)| t.clone());
+    let p = plan(&tree, &changed, &workflows, &read);
+    let cmds: Vec<&str> = p.steps.iter().map(|s| s.cmd.as_str()).collect();
+    let e = &c.expect;
+    for want in strings(&e["commands_include"]) {
+        if !cmds.contains(&want.as_str()) {
+            return Err(format!("`{want}` isn't run: {cmds:?}"));
+        }
+    }
+    for bad in strings(&e["commands_exclude"]) {
+        if cmds.iter().any(|c| c.contains(&bad)) {
+            return Err(format!("a command runs `{bad}`: {cmds:?}"));
+        }
+    }
+    let failures: Vec<(usize, i64, String)> = i["failures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let n = cmds.iter().position(|c| c.contains(s(f, "cmd_contains")))?;
+            Some((
+                n + 1,
+                f["code"].as_i64().unwrap_or(1),
+                s(f, "output").to_string(),
+            ))
+        })
+        .collect();
+    let mut out = String::new();
+    for (n, _, text) in &failures {
+        out.push_str(&format!("--- verify step {n} output ---\n{text}\n"));
+    }
+    for n in 1..=p.steps.len() {
+        let code = failures.iter().find(|(k, _, _)| *k == n).map_or(0, |f| f.1);
+        out.push_str(&format!("{STEP_MARK} {n} {code}\n"));
+    }
+    let v = judge(&p, &changed, &out);
+    if let Some(want) = e["blocks"].as_bool() {
+        if v.blocks() != want {
+            return Err(format!("blocks: {}, want {want}: {}", v.blocks(), v.md));
+        }
+    }
+    Ok(())
+}
+
 fn run_one(c: &Case, model: &Model) -> Result<(), String> {
     match c.case.as_str() {
         "learning_threads" => run_learning_threads(c, model),
@@ -838,6 +941,7 @@ fn run_one(c: &Case, model: &Model) -> Result<(), String> {
         "blocker_comment" => run_blocker_comment(c, model),
         "deploy_count" => run_deploy_count(c, model),
         "review_checks" => run_review_checks(c, model),
+        "review_verify" => run_review_verify(c, model),
         other => Err(format!("unknown case kind `{other}`")),
     }
 }
