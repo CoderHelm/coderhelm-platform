@@ -116,12 +116,53 @@ fn finished_current(
     cur: Option<&am::Status>,
     build: &str,
     repos: u32,
+    note: &str,
     now: i64,
 ) -> Option<am::Status> {
-    am::finished(cur, build, repos, "", now).map(|mut s| {
+    am::finished(cur, build, repos, note, now).map(|mut s| {
         s.extractor = am::EXTRACTOR_VERSION.to_string();
         s
     })
+}
+
+/// The finished build's note on the YAML files the driver left out of the
+/// snapshot (`result.leftOut`, from floorplan/coderhelm/yaml-guard.mjs):
+/// over the size limit, or not read by the map's YAML reader within its time
+/// limit. Empty when none was. Pure.
+pub fn left_out_note(result: &Value) -> String {
+    let mut size = Vec::new();
+    let mut time = Vec::new();
+    for f in result["leftOut"].as_array().into_iter().flatten() {
+        let Some(file) = f["file"].as_str() else {
+            continue;
+        };
+        if f["why"] == "size" {
+            size.push(file);
+        } else {
+            time.push(file);
+        }
+    }
+    let list = |v: &[&str]| {
+        let mut s = v.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        if v.len() > 5 {
+            s.push_str(&format!(" and {} more", v.len() - 5));
+        }
+        s
+    };
+    let mut parts = Vec::new();
+    if !time.is_empty() {
+        parts.push(format!(
+            "The map was built without {} (reading it took longer than the time limit).",
+            list(&time)
+        ));
+    }
+    if !size.is_empty() {
+        parts.push(format!(
+            "The map was built without {} (larger than the YAML size limit).",
+            list(&size)
+        ));
+    }
+    parts.join(" ")
 }
 
 /// What to do after a sandbox step, from what Floorplan said.
@@ -894,7 +935,7 @@ async fn step(
         if up_to_date(have_map, &heads, &job) {
             info!(team_id, "App map: no default branch moved, nothing to redo");
             return change(state, team_id, |cur, now| {
-                finished_current(cur, build, 0, now)
+                finished_current(cur, build, 0, "", now)
             })
             .await;
         }
@@ -1225,8 +1266,12 @@ async fn step(
             )
             .await?;
             let n = job.heads.len() as u32;
+            let note = left_out_note(&result);
+            if !note.is_empty() {
+                warn!(team_id, note = %note, "App map: built without files its YAML reader couldn't read");
+            }
             change(state, team_id, |cur, now| {
-                finished_current(cur, build, n, now)
+                finished_current(cur, build, n, &note, now)
             })
             .await?;
             if result["coderhelm"]["ok"] == json!(false) {
@@ -2025,10 +2070,41 @@ mod tests {
         let q = am::queue_next(None, 1, "b1").unwrap();
         let running = am::take_turn(Some(&q), "b1", 0, 2).unwrap();
         assert_eq!(
-            finished_current(Some(&running), "b1", 1, 3)
+            finished_current(Some(&running), "b1", 1, "", 3)
                 .unwrap()
                 .extractor,
             am::EXTRACTOR_VERSION
+        );
+    }
+
+    #[test]
+    fn a_build_says_which_yaml_files_it_left_out() {
+        assert_eq!(left_out_note(&json!({})), "");
+        let r = json!({"leftOut": [
+            {"file": "shop-api/serverless.yml", "why": "time"},
+            {"file": "shop-api/big.yaml", "why": "size"},
+        ]});
+        let note = left_out_note(&r);
+        assert!(
+            note.contains("without shop-api/serverless.yml (reading it took longer"),
+            "{note}"
+        );
+        assert!(
+            note.contains("without shop-api/big.yaml (larger than"),
+            "{note}"
+        );
+        let many: Vec<Value> = (0..7)
+            .map(|i| json!({"file": format!("a/{i}.yml"), "why": "time"}))
+            .collect();
+        assert!(left_out_note(&json!({ "leftOut": many })).contains("and 2 more"));
+        // It is the finished status's note.
+        let q = am::queue_next(None, 1, "b1").unwrap();
+        let running = am::take_turn(Some(&q), "b1", 0, 2).unwrap();
+        assert_eq!(
+            finished_current(Some(&running), "b1", 1, &note, 3)
+                .unwrap()
+                .error,
+            note
         );
     }
 
@@ -2083,6 +2159,9 @@ mod tests {
         assert!(names.contains(&"app-map/root/harbor-api/src/server.js".to_string()));
         assert!(names.contains(&"app-map/root/floorplan/graph.json".to_string()));
         assert!(names.contains(&"app-map/coderhelm/flows.mjs".to_string()));
+        // The YAML guard the driver runs before Floorplan lists files.
+        assert!(names.contains(&"app-map/coderhelm/yaml-guard.mjs".to_string()));
+        assert!(names.contains(&"app-map/coderhelm/yaml-probe.mjs".to_string()));
     }
 
     #[test]

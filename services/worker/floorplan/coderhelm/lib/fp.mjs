@@ -2,6 +2,7 @@
 // from wherever the release sits: fp/skills/floorplan in the sandbox, vendor/floorplan in tests.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { YAML_MAX_BYTES } from '../yaml-guard.mjs';
 
 export const fp = { buildScreens: null, parseYaml: null };
 
@@ -15,6 +16,8 @@ export async function loadFloorplan(skill) {
 /** YAML through Floorplan's reader, with CloudFormation's short tags made into their long form
  *  ("!Ref Bucket" becomes {Ref: "Bucket"}, "!GetAtt Fn.Arn" becomes {"Fn::GetAtt": ["Fn", "Arn"]}). */
 export function yaml(text) {
+  // Larger files are left out of the snapshot unread (yaml-guard.mjs); never read one here either.
+  if (text.length > YAML_MAX_BYTES) return null;
   let doc;
   try { doc = fp.parseYaml(keepBlocks(text)); } catch { return null; }
   const tag = (v) => {

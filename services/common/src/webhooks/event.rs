@@ -364,7 +364,7 @@ mod tests {
                 "title": "Normal words stay",
                 "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
                 "token": "abc",
-                "nested": [{"secret": "x"}, "whsec_C2FVsBQIhrscChlQIMV"],
+                "nested": [{"secret": "x"}, "whsec_example_nested_secret"],
                 "long": "x".repeat(5000),
             }),
         );
@@ -376,7 +376,7 @@ mod tests {
             "AKIAABCD",
             "sk-live",
             "MIIE",
-            "whsec_C2F",
+            "whsec_example",
             "\"abc\"",
         ] {
             assert!(!body.contains(leak), "{leak} leaked: {body}");

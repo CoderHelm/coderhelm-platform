@@ -45,8 +45,11 @@ aws-smithy-types = "1"
 jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 hmac = "0.12"
 sha2 = { version = "0.10", features = ["oid"] }
-# SNS message signature verification (alert intake)
-rsa = "0.9"
+# SNS message signature verification (alert intake). rsa 0.10 hashes with
+# the digest 0.11 crates: its own sha2, and SHA-1 here (the sha1 above is
+# for HMAC, on digest 0.10).
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha1_rsa = { package = "sha1", version = "0.11", features = ["oid"] }
 sha1 = { version = "0.10", features = ["oid"] }
 x509-cert = "0.2"
 hex = "0.4"
@@ -86,7 +89,7 @@ flate2 = "1"
 tar = "0.4"
 
 [dev-dependencies]
-# rsa 0.9 key generation needs the rand 0.8 RNG traits (tests only)
-rand08 = { package = "rand", version = "0.8" }
+# the operating system's RNG in the RNG traits rsa 0.10 takes (test keys)
+crypto-common = { version = "0.2", features = ["getrandom"] }
 # signs test messages the way CoderHelm's KMS key does (hosted_sig)
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false }

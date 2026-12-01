@@ -3659,8 +3659,8 @@ mod tests {
     }
 
     fn signer(kid: &str) -> Signer {
-        let mut rng = rand08::thread_rng();
-        let private = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let mut rng = crypto_common::getrandom::SysRng;
+        let private = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
         let der = private.to_pkcs1_der().unwrap();
         let public = private.to_public_key();
         let jwks: JwkSet = serde_json::from_value(json!({
@@ -3668,8 +3668,8 @@ mod tests {
                 "kty": "RSA",
                 "use": "sig",
                 "kid": kid,
-                "n": B64URL.encode(public.n().to_bytes_be()),
-                "e": B64URL.encode(public.e().to_bytes_be()),
+                "n": B64URL.encode(public.n_bytes()),
+                "e": B64URL.encode(public.e_bytes()),
             }]
         }))
         .unwrap();
