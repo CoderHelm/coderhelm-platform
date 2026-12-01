@@ -1,0 +1,422 @@
+//! The worker's side of `common::token_room`: runs the team's token limit
+//! refused are paused with their checkpoint kept, new runs wait for room,
+//! and both go on by themselves.
+//!
+//! - [`start_room`]: before a new run's first pass, what is left of the
+//!   month's limit after the runs in progress is compared with what a run
+//!   of its kind takes. When it is short the run waits ("Waiting for token
+//!   room") instead of starting and dying half way.
+//! - [`pause`]: a run the limit refused (at its start, or mid-run) waits
+//!   on the limit with its continuation kept (`recover::keep_resume_message`):
+//!   the same run, from its checkpoint, plan and branch.
+//! - [`wake_team`]: the limit's wake (`run_wake::wake_limit_waits`, from the
+//!   15-minute sweep, the month's turn at 00:00 UTC on the 1st, and a saved
+//!   limit) starts the waiting runs in place, runs paused half way first,
+//!   new runs while room is left. Runs an older release stopped on the
+//!   limit as "an error it doesn't know how to repair" are found by their
+//!   stored words ([`is_token_wait`]) and go on the same way.
+
+use std::collections::HashMap;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use common::run_wait::WaitingOn;
+use common::token_room::{self as tr, Pause, PauseKind, RunUse, Waiting};
+use common::usage::UsageTotals;
+use tracing::{info, warn};
+
+use super::{add_progress_note, attr_s};
+use crate::models::{TicketMessage, TicketSource, TokenUsage, WorkerMessage};
+use crate::WorkerState;
+
+type Item = HashMap<String, AttributeValue>;
+
+/// Days of runs read for what a run takes and what the runs in progress
+/// still need.
+pub const HISTORY_DAYS: i64 = 30;
+
+/// Most waiting runs one wake starts.
+pub const MAX_WOKEN: usize = 50;
+
+fn s<'a>(item: &'a Item, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map(|x| x.as_str())
+        .unwrap_or("")
+}
+
+fn n(item: &Item, k: &str) -> u64 {
+    item.get(k)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|x| x.parse::<f64>().ok())
+        .map(|f| f.max(0.0) as u64)
+        .unwrap_or(0)
+}
+
+/// The kind a run's estimate is read by: its ticket source.
+pub fn kind_of(source: &TicketSource) -> &'static str {
+    match source {
+        TicketSource::Github => "github",
+        TicketSource::Jira => "jira",
+        TicketSource::Alert => "alert",
+    }
+}
+
+/// What a run used so far, from its record.
+pub fn used_of(item: &Item) -> UsageTotals {
+    UsageTotals {
+        tokens_in_uncached: n(item, "tokens_in"),
+        cache_read: n(item, "cache_read_tokens"),
+        cache_write: n(item, "cache_write_tokens"),
+        tokens_out: n(item, "tokens_out"),
+    }
+}
+
+/// The pause a waiting run's record holds, if any.
+pub fn pause_of(item: &Item) -> Option<Pause> {
+    WaitingOn::of_item(item).and_then(|w| w.pause)
+}
+
+/// Whether the run waits on the token limit (`token_room::waits_on_limit`).
+pub fn is_token_wait(item: &Item) -> bool {
+    tr::waits_on_limit(item)
+}
+
+/// One run's record as the estimate reads it.
+pub fn run_use(item: &Item) -> RunUse {
+    let paused_mid_run = s(item, "status") == common::run_status::NEEDS_INPUT
+        && is_token_wait(item)
+        && pause_of(item).is_none_or(|p| p.mid_run());
+    RunUse {
+        run_id: s(item, "run_id").to_string(),
+        kind: s(item, "ticket_source").to_string(),
+        status: s(item, "status").to_string(),
+        updated_at: s(item, "updated_at").to_string(),
+        used: used_of(item),
+        paused_mid_run,
+    }
+}
+
+/// A waiting run as the wake reads it.
+pub fn waiting_of(item: &Item) -> Waiting {
+    let wait = WaitingOn::of_item(item).unwrap_or_default();
+    let mid_run = wait.pause.as_ref().is_none_or(Pause::mid_run);
+    let room_wait = wait
+        .pause
+        .as_ref()
+        .is_some_and(|p| p.kind == PauseKind::TokenRoom);
+    Waiting {
+        run_id: s(item, "run_id").to_string(),
+        kind: s(item, "ticket_source").to_string(),
+        mid_run,
+        room_wait,
+        since: if wait.since.is_empty() {
+            s(item, "updated_at").to_string()
+        } else {
+            wait.since
+        },
+        used: used_of(item),
+    }
+}
+
+/// The team's runs of the last [`HISTORY_DAYS`].
+pub async fn history(state: &WorkerState, team_id: &str) -> Vec<RunUse> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(HISTORY_DAYS)).to_rfc3339();
+    let filter = super::team_runs::Filter {
+        expr: "updated_at >= :since",
+        names: vec![
+            ("#s", "status"),
+            ("#wo", common::run_wait::FIELD_WAITING_ON),
+        ],
+        values: vec![(":since", attr_s(&since))],
+        projection: Some(
+            "run_id, ticket_source, #s, updated_at, tokens_in, tokens_out, cache_read_tokens, \
+             cache_write_tokens, #wo, error_message, error_detail",
+        ),
+    };
+    match super::team_runs::of_team(state, team_id, &filter).await {
+        Ok(items) => items.iter().map(run_use).collect(),
+        Err(e) => {
+            warn!(team_id, error = %e, "Runs not read for the token room; nothing is held back");
+            Vec::new()
+        }
+    }
+}
+
+/// The month's counts and the team's limits. `None` when either can't be
+/// read: nothing is held back on a failed read.
+async fn limits_and_month(
+    state: &WorkerState,
+    team_id: &str,
+) -> Option<(common::token_limits::TokenLimits, UsageTotals)> {
+    let limits =
+        common::token_limits::load(&state.dynamo, &state.config.settings_table_name, team_id)
+            .await
+            .ok()?;
+    let month = chrono::Utc::now().format("%Y-%m").to_string();
+    let totals = common::token_limits::load_month_usage(
+        &state.dynamo,
+        &state.config.analytics_table_name,
+        team_id,
+        &month,
+    )
+    .await
+    .ok()?;
+    Some((limits, totals))
+}
+
+/// Before a new run's first pass: the wait when what is left of the
+/// month's limit, after what the runs in progress still need, is less than
+/// a run of its kind takes. `None`: it starts.
+pub async fn start_room(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> Option<Pause> {
+    let (limits, month) = limits_and_month(state, &msg.team_id).await?;
+    if limits.is_empty() {
+        return None;
+    }
+    let history = history(state, &msg.team_id).await;
+    let need = tr::estimate(&history, kind_of(&msg.source))?;
+    let reserve = tr::reserved(&history, &[run_id]);
+    tr::start_room(&limits, &month, &reserve, &need, chrono::Utc::now())
+}
+
+/// Before a costly step (the implement pass) of a run under way: the wait
+/// when what is left of the month's limit is less than the rest of a run of
+/// its kind. Pausing here, between steps, keeps the step whole instead of
+/// meeting the limit half way through it. `None`: it goes on.
+pub async fn step_room(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> Option<Pause> {
+    let (limits, month) = limits_and_month(state, &msg.team_id).await?;
+    if limits.is_empty() {
+        return None;
+    }
+    let history = history(state, &msg.team_id).await;
+    let need = tr::estimate(&history, kind_of(&msg.source))?;
+    let spent = history
+        .iter()
+        .find(|r| r.run_id == run_id)
+        .map(|r| r.used)
+        .unwrap_or_default();
+    tr::step_room(&limits, &month, &need, &spent, chrono::Utc::now())
+}
+
+/// Pauses the run on the token limit: its continuation (the same run, from
+/// its checkpoint, plan and branch) is kept for the wake, and the run waits
+/// with its one line. Nothing is opened as a stopped draft and nobody is
+/// asked to do anything.
+pub async fn pause(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    needs: &common::run_recovery::NeedsYou,
+    usage: &TokenUsage,
+    duration: u64,
+) {
+    // `stop_for_person` keeps the continuation for a pause.
+    super::recover::stop_for_person(state, msg, run_id, needs, usage, duration).await;
+    info!(
+        run_id,
+        line = needs.pause.as_ref().map_or("", |p| p.line.as_str()),
+        "Run paused on the token limit"
+    );
+}
+
+/// Starts the waiting run `item` in place: the same run, from its
+/// checkpoint (its kept continuation, or one built from its record), after
+/// one conditional write claims it so two wakes never send it twice.
+pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bool {
+    let team_id = s(item, "team_id");
+    let run_id = s(item, "run_id");
+    let Some(resend) = super::recover::resend_for(item) else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    let stale = (now - chrono::Duration::minutes(tr::CLAIM_STALE_MINS)).to_rfc3339();
+    let claimed = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #w = :now")
+        .condition_expression("#s = :waiting AND (attribute_not_exists(#w) OR #w < :stale)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#w", tr::FIELD_WOKEN_AT)
+        .expression_attribute_values(":now", attr_s(&now.to_rfc3339()))
+        .expression_attribute_values(":stale", attr_s(&stale))
+        .expression_attribute_values(":waiting", attr_s(common::run_wake::WAITING))
+        .send()
+        .await
+        .is_ok();
+    if !claimed {
+        return false;
+    }
+    let body = match resend {
+        super::recover::Resend::Ticket(t) => serde_json::to_string(&WorkerMessage::Ticket(*t)).ok(),
+        super::recover::Resend::Resume { .. } => {
+            // A run with its pull request open goes back to waiting on its
+            // checks, where its resume picks it up.
+            let _ = state
+                .dynamo
+                .update_item()
+                .table_name(&state.config.runs_table_name)
+                .key("team_id", attr_s(team_id))
+                .key("run_id", attr_s(run_id))
+                .update_expression("SET #s = :a, status_run_id = :sri")
+                .condition_expression("#s = :waiting")
+                .expression_attribute_names("#s", "status")
+                .expression_attribute_values(":a", attr_s(common::run_status::AWAITING_CI))
+                .expression_attribute_values(
+                    ":sri",
+                    common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id)
+                        .sri_attr(),
+                )
+                .expression_attribute_values(":waiting", attr_s(common::run_wake::WAITING))
+                .send()
+                .await;
+            Some(
+                serde_json::json!({
+                    "type": "resume",
+                    "team_id": team_id,
+                    "run_id": run_id,
+                    "installation_id": n(item, "installation_id"),
+                })
+                .to_string(),
+            )
+        }
+    };
+    let Some(body) = body else {
+        return false;
+    };
+    match state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            add_progress_note(
+                state,
+                team_id,
+                run_id,
+                &format!("Resumed by itself when {what}: the run goes on from its checkpoint"),
+            )
+            .await;
+            info!(
+                run_id,
+                what, "Run waiting on the token limit resumed in place"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not send the paused run on; the next wake tries again");
+            false
+        }
+    }
+}
+
+/// What woke the team's runs, said on each run's page.
+pub fn wake_reason(waiting: &[&Item], now: chrono::DateTime<chrono::Utc>) -> &'static str {
+    let turned = waiting
+        .iter()
+        .filter_map(|i| pause_of(i))
+        .any(|p| p.month_turned(now));
+    if turned {
+        "the month turned and the token limit started again"
+    } else {
+        "the token limit allowed runs again"
+    }
+}
+
+/// The team's runs waiting on the token limit that start now
+/// ([`tr::plan_wakes`]), each resumed in place. Returns how many started.
+pub async fn wake_team(state: &WorkerState, team_id: &str, waiting: &[&Item]) -> usize {
+    if waiting.is_empty() {
+        return 0;
+    }
+    let Some((limits, month)) = limits_and_month(state, team_id).await else {
+        return 0;
+    };
+    let history = history(state, team_id).await;
+    let reads: Vec<Waiting> = waiting.iter().map(|i| waiting_of(i)).collect();
+    let order = tr::plan_wakes(&limits, &month, &history, &reads, MAX_WOKEN);
+    let what = wake_reason(waiting, chrono::Utc::now());
+    let mut started = 0;
+    for id in order {
+        if let Some(item) = waiting.iter().find(|i| s(i, "run_id") == id) {
+            if resume_in_place(state, item, what).await {
+                started += 1;
+            }
+        }
+    }
+    if started > 0 {
+        info!(
+            team_id,
+            started, what, "Runs waiting on the token limit resumed"
+        );
+    }
+    started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(pairs: &[(&str, &str)]) -> Item {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), attr_s(v)))
+            .collect()
+    }
+
+    #[test]
+    fn a_run_an_older_release_stopped_on_the_limit_is_a_token_wait() {
+        let stuck = item(&[
+            ("status", "needs_input"),
+            (
+                "error_message",
+                "CoderHelm met an error it doesn't know how to repair, and stopped without trying \
+                 again: Monthly new tokens limit reached (40.3M of 40M). New model calls are \
+                 stopped until the month turns or an admin raises the limit in Settings, Token \
+                 Limit.",
+            ),
+        ]);
+        assert!(is_token_wait(&stuck));
+        let w = waiting_of(&stuck);
+        assert!(w.mid_run, "it was stopped half way");
+        // Another wait is not.
+        let other = item(&[
+            ("status", "needs_input"),
+            ("error_message", "Review pull request #4"),
+        ]);
+        assert!(!is_token_wait(&other));
+        // Not waiting any more.
+        let done = item(&[
+            ("status", "completed"),
+            (
+                "error_message",
+                "Monthly new tokens limit reached (1M of 1M).",
+            ),
+        ]);
+        assert!(!is_token_wait(&done));
+    }
+
+    #[test]
+    fn a_pause_on_the_record_says_its_kind() {
+        let now = chrono::Utc::now();
+        let p = Pause::no_room("new tokens", 38, 40, 1, 3, now);
+        let wait = WaitingOn {
+            action: p.line.clone(),
+            handback: "usage_limit".into(),
+            pause: Some(p),
+            since: "2026-11-20T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let mut i = item(&[("status", "needs_input"), ("run_id", "01Q")]);
+        i.insert(common::run_wait::FIELD_WAITING_ON.into(), wait.to_attr());
+        assert!(is_token_wait(&i));
+        let w = waiting_of(&i);
+        assert!(!w.mid_run, "a new run waiting for room");
+        assert_eq!(w.since, "2026-11-20T10:00:00Z");
+        assert!(!run_use(&i).paused_mid_run);
+    }
+}
