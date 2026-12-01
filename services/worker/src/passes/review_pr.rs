@@ -232,7 +232,12 @@ async fn probe_gaps(
         }
     }
     let own = super::web_check::team_domains(state, team_id).await;
-    let gaps = common::e2e::probe::unprobed(&files, &probes, &own);
+    // Only what the change writes: a selector on a line it keeps was there
+    // before it (`review_probe::of_the_change`).
+    let gaps = super::review_probe::of_the_change(
+        common::e2e::probe::unprobed(&files, &probes, &own),
+        &files,
+    );
     if gaps.is_empty() {
         return Vec::new();
     }
@@ -264,7 +269,10 @@ async fn probe_gaps(
             }
         }
     }
-    let gaps = common::e2e::probe::unprobed(&files, &probes, &own);
+    let gaps = super::review_probe::of_the_change(
+        common::e2e::probe::unprobed(&files, &probes, &own),
+        &files,
+    );
     // What is still unobserved: the reviewer probes the page itself.
     let mut out = Vec::new();
     for gap in &gaps {
@@ -1739,6 +1747,7 @@ async fn send_reply(
             posted: true,
             ..Default::default()
         },
+        super::review_build::REVIEWER_BUILD,
     )
     .await;
     record_review_usage(state, &msg.team_id, &record_sk, usage).await;
@@ -2861,10 +2870,18 @@ async fn run_once(
     // the base of what this review stores.
     let read_now = read_fingerprint(state, &github, &msg, &head_sha, pr_body, base).await;
     let review_before = super::review_policy::review_of_head(&records, &head_sha).cloned();
-    let changed_since = super::review_fingerprint::changes(
+    let mut changed_since = super::review_fingerprint::changes(
         review_before.as_ref().and_then(|r| r.fingerprint.as_ref()),
         &read_now,
     );
+    // A verdict another reviewer build wrote is never held against this
+    // review, nor given as the answer to an ask (`review_build`).
+    if review_before
+        .as_ref()
+        .is_some_and(|r| super::review_build::other_build(&r.reviewer_build))
+    {
+        changed_since.push(super::review_fingerprint::Changed::Reviewer);
+    }
     // A person asked again and nothing changed: the standing verdict is the
     // answer, with no model review, and the threads stay as they are.
     if super::review_policy::answers_from_standing(
@@ -3033,7 +3050,15 @@ async fn run_once(
                 } else {
                     None
                 };
-                if nothing_new && carried.is_none() {
+                // An approval another reviewer build wrote is reviewed
+                // again in full, never carried (`review_build`).
+                let stale = carried
+                    .as_ref()
+                    .is_some_and(|o| super::review_build::other_build(&o.build));
+                if nothing_new && stale {
+                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, build = carried.as_ref().map(|o| o.build.as_str()), current = super::review_build::REVIEWER_BUILD, "The approval was written by another reviewer build — full review, not carried");
+                    own_change_unchanged = false;
+                } else if nothing_new && carried.is_none() {
                     warn!(pr = msg.pr_number, approved = %approved, head = %head_sha, "No stored review of the approved commit to carry to the new head — full review");
                     own_change_unchanged = false;
                 } else if let (true, Some(carried)) = (
@@ -3133,7 +3158,17 @@ async fn run_once(
         msg.full_review,
         &records,
         &head_sha,
-    ) {
+    )
+    .filter(|reviewed| {
+        // A request for changes another reviewer build wrote is reviewed
+        // again in full: never carried, and its findings are not the start
+        // of a hunks-only re-review (`review_build`).
+        let stale = super::review_build::latest_other_build(&records);
+        if stale {
+            info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, current = super::review_build::REVIEWER_BUILD, "The standing review was written by another reviewer build — full review, not carried");
+        }
+        !stale
+    }) {
         let short = reviewed[..reviewed.len().min(7)].to_string();
         let at_review = github
             .get_diff(&msg.repo_owner, &msg.repo_name, base, &reviewed)
@@ -4298,6 +4333,18 @@ async fn run_once(
     // verification. Everything else (notes, concerns it couldn't verify,
     // environment notes such as a staging system without data) is posted
     // with the approval.
+    // Rule 5: a finding holds the merge only on a line the pull request adds
+    // or changes; one on a line it keeps is a note.
+    let off_change = super::review_policy::anchor_on_the_change(
+        &mut findings,
+        &super::review_policy::pr_changed_lines(&compare),
+    );
+    if off_change > 0 {
+        info!(
+            pr = msg.pr_number,
+            off_change, "Blockers on lines the pull request doesn't change made notes"
+        );
+    }
     let unconfirmed = review_agent::unconfirmed_external_facts(pr_body, &output.unconfirmed_facts);
     let verdict: &'static str =
         review_agent::decide_verdict(&findings, still_open_holding, &unconfirmed, verify_failed);
@@ -4975,6 +5022,7 @@ async fn run_once(
             posted: should_comment,
             priors_known: true,
         },
+        super::review_build::REVIEWER_BUILD,
     )
     .await;
     record_review_usage(state, &msg.team_id, &record_sk, &usage).await;
@@ -5281,6 +5329,9 @@ pub(crate) struct CarryOrigin {
     /// The full review as it was posted, without the rating footer (empty
     /// on a record older than that): what brings it back if it was cut.
     pub posted: String,
+    /// The reviewer build that wrote the full review (`review_build`): a
+    /// verdict from another build is reviewed again, never carried.
+    pub build: String,
 }
 
 impl CarryOrigin {
@@ -5345,6 +5396,13 @@ pub(crate) fn carry_origin(
         verdict: r.verdict.clone(),
         with_notes: full_text.contains("Approved with notes"),
         posted: full.posted_body.trim().to_string(),
+        // A carry never makes its verdict look current when the review
+        // behind it, or the carry itself, is from another build.
+        build: if full.reviewer_build == r.reviewer_build {
+            full.reviewer_build.clone()
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -5563,6 +5621,8 @@ async fn carry_approval(
             posted: true,
             ..Default::default()
         },
+        // A carry is as new as the review it rests on.
+        super::review_build::carried_build(&carry.origin.build),
     )
     .await;
     info!(pr = msg.pr_number, head = %head, reviewed = %carry.approved, origin = %carry.origin.sha, verdict = %carry.origin.verdict, event, "Verdict carried to the new head with a short review");
@@ -7024,6 +7084,8 @@ struct ReviewRecord<'a> {
     created_at: &'a str,
     /// The job (session) that wrote it, when its session page exists.
     session_id: Option<&'a str>,
+    /// The reviewer build the verdict comes from (`review_build`).
+    reviewer_build: &'a str,
 }
 
 /// Pure: a review record's sort key and item.
@@ -7053,6 +7115,7 @@ fn review_record_item(
         ("thumbs_up", attr_n(0)),
         ("thumbs_down", attr_n(0)),
         ("created_at", attr_s(r.created_at)),
+        ("reviewer_build", attr_s(r.reviewer_build)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -7097,6 +7160,7 @@ async fn store_review_record(
     posted_as: &str,
     action_summary: &str,
     counts: &common::review_stats::ReviewCounts,
+    reviewer_build: &str,
 ) -> String {
     let created_at = chrono::Utc::now().to_rfc3339();
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
@@ -7113,6 +7177,7 @@ async fn store_review_record(
             action_summary,
             created_at: &created_at,
             session_id: session_id.as_deref(),
+            reviewer_build,
         },
     );
     if let Err(e) = state
@@ -8130,6 +8195,7 @@ mod verdict_tests {
             verdict: verdict.into(),
             with_notes,
             posted: String::new(),
+            build: crate::passes::review_build::REVIEWER_BUILD.into(),
         };
         let carry = |approved, only_base_merged, origin| super::CarriedApproval {
             approved,
@@ -8446,6 +8512,7 @@ mod failure_tests {
                     action_summary: "",
                     created_at: "2026-11-10T12:00:00+00:00",
                     session_id,
+                    reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
                 },
             )
         };

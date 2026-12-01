@@ -1404,6 +1404,7 @@ mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
 mod proof;
+pub(crate) mod proof_routes;
 mod push_checks;
 pub mod quarantine;
 pub mod quarantine_work;
@@ -1436,6 +1437,7 @@ pub mod review_acceptance;
 pub mod review_actions;
 pub mod review_activity;
 pub mod review_agent;
+pub mod review_build;
 pub mod review_ci;
 pub mod review_configs;
 pub mod review_discipline;
@@ -1458,6 +1460,9 @@ pub mod review_rules;
 pub mod review_scope;
 pub(crate) mod review_session;
 pub mod review_severity;
+// Compiled by `build.rs` for the stamp; here only for its tests.
+#[cfg(test)]
+mod review_stamp;
 pub mod review_sweep;
 pub mod review_thread_reply;
 pub mod review_tidy;

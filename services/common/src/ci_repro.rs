@@ -761,13 +761,13 @@ pub fn leg_of(target: &str, output: &str) -> Leg {
     leg
 }
 
-fn quote(s: &str) -> Option<String> {
+pub(crate) fn quote(s: &str) -> Option<String> {
     (!s.is_empty() && !s.contains('\'') && !s.contains('\n') && !s.starts_with('-'))
         .then(|| format!("'{s}'"))
 }
 
 /// A test title as a `--grep` pattern: its regex characters escaped.
-fn grep_of(title: &str) -> String {
+pub(crate) fn grep_of(title: &str) -> String {
     let mut out = String::new();
     for c in title.chars() {
         if "\\^$.|?*+()[]{}".contains(c) {

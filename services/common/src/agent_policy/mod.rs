@@ -40,6 +40,7 @@ pub mod notify;
 pub mod pause;
 pub mod presets;
 pub mod registry;
+pub mod repo_hosts;
 pub mod sandbox;
 pub mod signin;
 pub mod store;

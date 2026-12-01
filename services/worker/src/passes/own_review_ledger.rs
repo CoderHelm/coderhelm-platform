@@ -413,7 +413,10 @@ pub fn round_rules(ticket: &str) -> String {
          allowlist refuses a site, a browser won't install or a tool is missing, say so in one \
          line with the exact error, then get the proof another way (the repository's CI on this \
          branch, read with `github_history`; a page check with `check_url`) and write what is \
-         proven and what is not.{ticket}",
+         proven and what is not. A repeat run is never a person's either: CoderHelm runs it in \
+         the sandbox against the preview, staging or the app started from the repository's own \
+         script, and else on CI by starting the end-to-end workflow as many times as the count \
+         needs. Proving the fix is the ticket's work, never a CI change outside it.{ticket}",
         codes.join(", ")
     )
 }
@@ -718,6 +721,43 @@ impl Ledger {
         }
     }
 
+    /// The findings whose proof CoderHelm's own environment kept it from
+    /// running (a round met [`Blocker::Tooling`]) and that ask for a repeat
+    /// run: their proof is owed, along every route
+    /// (`common::e2e::proof_routes`), never a person's.
+    pub fn owed_proofs(&self) -> Vec<String> {
+        self.findings
+            .iter()
+            .filter(|t| matches!(t.settled, None | Some(Settled::Noted { .. })))
+            .filter(|t| t.tooling > 0 || t.last_blocked.contains(&Blocker::Tooling))
+            .filter(|t| common::e2e::proof_routes::asks_repeat(&t.item))
+            .map(|t| t.item.clone())
+            .collect()
+    }
+
+    /// The owed proof of `items` gave its result (`account`): it is the
+    /// round the next review of the head reads, and the findings are open
+    /// again for that review to settle on the result.
+    pub fn proof_given(&mut self, items: &[String], account: &str) {
+        for t in self
+            .findings
+            .iter_mut()
+            .filter(|t| items.iter().any(|i| same_finding(&t.item, i)))
+        {
+            t.tooling = 0;
+            t.last_blocked.retain(|b| *b != Blocker::Tooling);
+            if matches!(t.settled, Some(Settled::Noted { .. })) {
+                t.settled = None;
+            }
+        }
+        self.last = Some(LastRound {
+            taken: items.to_vec(),
+            blocked: Vec::new(),
+            account: common::truncate_str(account, 6_000).to_string(),
+            ended: true,
+        });
+    }
+
     /// Whether every finding still open on `open` is settled with a reason
     /// (a person-gate reason, or the ticket), so the review's verdict on the
     /// head must not hold on it.
@@ -804,11 +844,16 @@ pub fn instruction(approach: &Approach, focus: &[String]) -> String {
             "\n\n## This round's approach\nThe last round on {what} didn't fail on the code: \
              {}. That is CoderHelm's own environment, never a person's step, and the sandbox now \
              reaches the team's own sites and Playwright's browser downloads. Run what the finding \
-             asks for again first, as its own `bash` call. If the sandbox still can't, change \
-             approach: read the repository's CI runs on this branch with `github_history` (the \
-             end-to-end workflow's results on this head are the proof), check the pages with \
-             `check_url`, and write what is proven and what is not, with the exact error. Never \
-             write a {NEEDS_A_PERSON} line for CoderHelm's sandbox, its allowlist or its tools.",
+             asks for again first, as its own `bash` call, and if the staging site or the preview \
+             is refused, against the app started in the sandbox from the repository's own dev or \
+             start script. If the sandbox still can't, write the exact error, read what the end-to-end workflow \
+             already shows on this head with `github_history` and check the pages with \
+             `check_url`: \
+             CoderHelm runs the proof on CI itself (the end-to-end workflow started or re-run on \
+             this head until the repeat count is reached) and the review reads its result. \
+             Proving the fix is this ticket's work, never a CI change outside it. Never write a \
+             {NEEDS_A_PERSON} line for CoderHelm's sandbox, its allowlist, its tools or a repeat \
+             run.",
             b.iter().map(|x| x.words()).collect::<Vec<_>>().join("; ")
         ),
         Approach::Unblock(b) => format!(
