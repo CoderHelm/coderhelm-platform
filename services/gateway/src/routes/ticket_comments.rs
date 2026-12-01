@@ -159,6 +159,7 @@ pub async fn receive(state: &AppState, inc: &Incoming<'_>) -> Result<Received, S
             comment: comment.text.clone(),
             context_hash: String::new(),
             action: None,
+            ..Default::default()
         });
         match serde_json::to_string(&message) {
             Ok(body) => {
@@ -376,7 +377,9 @@ pub async fn on_github_issue_comment(
     let name = payload["repository"]["name"].as_str().unwrap_or("");
     let ticket_id = format!("GH-{number}");
     let Some(run) = working_run(state, team_id, &ticket_id).await else {
-        return false;
+        // No run works on the issue: one that waits on a person for this
+        // answer goes on by itself (`run_wake`).
+        return answer_waiting_run(state, payload, installation_id, team_id, &ticket_id).await;
     };
     if !run.repo.eq_ignore_ascii_case(&format!("{owner}/{name}")) {
         return false;
@@ -429,6 +432,189 @@ pub async fn on_github_issue_comment(
     )
     .await
     .is_ok()
+}
+
+/// A person's comment on a GitHub issue whose newest run waits on a person
+/// for it: kept, and sent to the worker with the issue's run that takes up
+/// the waiting run (its plan and branch, as Retry does), so the run goes on
+/// by itself. `false` when the issue's newest run doesn't wait for a
+/// comment, or the commenter has no standing.
+async fn answer_waiting_run(
+    state: &AppState,
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+    ticket_id: &str,
+) -> bool {
+    let owner = payload["repository"]["owner"]["login"]
+        .as_str()
+        .unwrap_or("");
+    let name = payload["repository"]["name"].as_str().unwrap_or("");
+    let Some(item) = newest_run(state, team_id, ticket_id, &format!("{owner}/{name}")).await else {
+        return false;
+    };
+    let (resumes, waiting_for) = super::run_wake::comment_wakes(&item);
+    if !resumes {
+        return false;
+    }
+    let user = &payload["comment"]["user"];
+    let author = user["login"].as_str().unwrap_or("");
+    let kind = user["type"].as_str().unwrap_or("");
+    let text = payload["comment"]["body"].as_str().unwrap_or("");
+    if !tc::is_person(Source::Github, author, kind, text) {
+        return false;
+    }
+    if !super::github_webhook::may_start_work(
+        state,
+        team_id,
+        installation_id,
+        payload,
+        &payload["comment"],
+        "comment",
+    )
+    .await
+    {
+        return false;
+    }
+    let id = payload["comment"]["id"]
+        .as_u64()
+        .map(|i| i.to_string())
+        .unwrap_or_default();
+    let issue = &payload["issue"];
+    let field = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let run_id = field("run_id");
+    // Kept as context for the run it starts, which reads the issue's
+    // comments; the worker reads this one first.
+    keep(
+        state,
+        &Incoming {
+            team_id,
+            installation_id,
+            source: Source::Github,
+            ticket_id,
+            comment_id: &id,
+            author,
+            author_kind: kind,
+            text,
+            ..Default::default()
+        },
+    )
+    .await;
+    let message = WorkerMessage::JiraComment(JiraCommentMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        ticket_id: ticket_id.to_string(),
+        title: issue["title"].as_str().unwrap_or("").to_string(),
+        run_id: run_id.clone(),
+        run_status: field("status"),
+        pr_number: 0,
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        author: author.to_string(),
+        comment: text.to_string(),
+        context_hash: String::new(),
+        action: Some(Box::new(WorkerMessage::Ticket(answer_run(
+            team_id,
+            installation_id,
+            payload,
+            super::run_wake::resumed_from(&item),
+        )))),
+        resumes: Some(true),
+        waiting_for,
+    });
+    let body = match serde_json::to_string(&message) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(error = %e, "Could not serialize the answer to a waiting run");
+            return false;
+        }
+    };
+    match state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            info!(
+                ticket_id,
+                run_id, "Comment on a waiting run's issue: the run goes on"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(ticket_id, error = %e, "Could not send the answer to a waiting run");
+            false
+        }
+    }
+}
+
+/// The issue's run an answer to its waiting run starts: the issue as a
+/// ticket, its commenter as the one asking, and the waiting run to take up.
+pub fn answer_run(
+    team_id: &str,
+    installation_id: u64,
+    payload: &Value,
+    resume_from: Option<String>,
+) -> crate::models::TicketMessage {
+    let issue = &payload["issue"];
+    let repo = &payload["repository"];
+    let login = payload["comment"]["user"]["login"].as_str().unwrap_or("");
+    crate::models::TicketMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        source: crate::models::TicketSource::Github,
+        ticket_id: format!("GH-{}", issue["number"].as_u64().unwrap_or(0)),
+        title: issue["title"].as_str().unwrap_or("").to_string(),
+        body: issue["body"].as_str().unwrap_or("").to_string(),
+        repo_owner: repo["owner"]["login"].as_str().unwrap_or("").to_string(),
+        repo_name: repo["name"].as_str().unwrap_or("").to_string(),
+        issue_number: issue["number"].as_u64().unwrap_or(0),
+        sender: login.to_string(),
+        requester: common::requester::Requester::github(login),
+        ticket_type: common::messages::ticket_type_of_github(issue),
+        resume_from,
+        ..Default::default()
+    }
+}
+
+/// The issue's newest run in `repo`, whatever its status.
+async fn newest_run(
+    state: &AppState,
+    team_id: &str,
+    ticket_id: &str,
+    repo: &str,
+) -> Option<std::collections::HashMap<String, AttributeValue>> {
+    let out = state
+        .dynamo
+        .query()
+        .table_name(&state.config.runs_table_name)
+        .index_name("ticket-index")
+        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
+        .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
+        .expression_attribute_values(":ticket", AttributeValue::S(ticket_id.to_string()))
+        .send()
+        .await
+        .map_err(|e| warn!(ticket_id, error = %e, "Could not look up the issue's runs"))
+        .ok()?;
+    let s = |i: &std::collections::HashMap<String, AttributeValue>, k: &str| {
+        i.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    out.items()
+        .iter()
+        .filter(|i| s(i, "repo").eq_ignore_ascii_case(repo))
+        .max_by_key(|i| s(i, "run_id"))
+        .cloned()
 }
 
 /// The ticket's run that is working now.

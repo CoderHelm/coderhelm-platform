@@ -1,0 +1,252 @@
+//! The worker's side of `common::run_wake`: runs waiting on the team's
+//! usage limit go on by themselves once the limit allows runs again,
+//! whether a person raised it or a new month reset it.
+//!
+//! The 15-minute sweep (`recover::self_heal_sweep`) reads every run waiting
+//! on the usage limit, asks each team's limit once, and starts every such
+//! run of a team whose limit allows runs again, the way Retry does: the
+//! ticket again, taking up the waiting run's plan and branch, with the
+//! waiting run marked superseded by one conditional write (only while it
+//! still waits), so two sweeps never start two runs. A run whose new run
+//! couldn't be queued is put back to waiting (`run_wake::put_back`), so the
+//! next sweep starts it.
+
+use std::collections::{HashMap, HashSet};
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use common::run_ending::EndWrite;
+use common::run_wait::WaitingOn;
+use common::run_wake::{self, Wake};
+use tracing::{info, warn};
+
+use super::attr_s;
+use crate::models::{TicketMessage, TicketSource, WorkerMessage};
+use crate::WorkerState;
+
+type Item = HashMap<String, AttributeValue>;
+
+fn s<'a>(item: &'a Item, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map(|x| x.as_str())
+        .unwrap_or("")
+}
+
+fn n(item: &Item, k: &str) -> u64 {
+    item.get(k)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Most waiting runs one sweep starts again.
+const MAX_WOKEN: usize = 50;
+
+/// The runs in `items` that wait on the usage limit, by team.
+pub fn limit_waits(items: &[Item]) -> HashMap<String, Vec<&Item>> {
+    let mut out: HashMap<String, Vec<&Item>> = HashMap::new();
+    for i in items {
+        let wait = WaitingOn::of_item(i).unwrap_or_default();
+        if run_wake::wakes_run(s(i, "status"), &wait.handback, Wake::Limit) {
+            out.entry(s(i, "team_id").to_string()).or_default().push(i);
+        }
+    }
+    out
+}
+
+/// The ticket a waiting run starts again with, from its record, as a
+/// person's Retry builds it: the same ticket, the waiting run's plan and
+/// branch taken up unless the plan was what stopped it, and the repository
+/// picked again for a Jira ticket.
+pub fn retry_ticket(item: &Item) -> Option<TicketMessage> {
+    let run_id = s(item, "run_id");
+    let (owner, name) = s(item, "repo").split_once('/')?;
+    let source = match s(item, "ticket_source") {
+        "jira" => TicketSource::Jira,
+        "alert" => TicketSource::Alert,
+        _ => TicketSource::Github,
+    };
+    let (owner, name) = if matches!(source, TicketSource::Jira) {
+        (String::new(), String::new())
+    } else {
+        (owner.to_string(), name.to_string())
+    };
+    let error = format!("{} {}", s(item, "error_message"), s(item, "error"));
+    Some(TicketMessage {
+        team_id: s(item, "team_id").to_string(),
+        installation_id: n(item, "installation_id"),
+        ticket_id: s(item, "ticket_id").to_string(),
+        title: s(item, "title").to_string(),
+        body: if matches!(source, TicketSource::Github) {
+            String::new()
+        } else {
+            s(item, "ticket_body").to_string()
+        },
+        source,
+        repo_owner: owner,
+        repo_name: name,
+        issue_number: n(item, "issue_number"),
+        sender: "CoderHelm".to_string(),
+        resume_from: common::run_status::retry_resumes(s(item, "current_pass"), &error)
+            .then(|| run_id.to_string()),
+        ..Default::default()
+    })
+}
+
+/// Starts the waiting run `item` again (see [`retry_ticket`]), after it is
+/// marked superseded while it still waits. `what`: what arrived.
+pub async fn wake_item(state: &WorkerState, item: &Item, what: &str) -> bool {
+    let team_id = s(item, "team_id");
+    let run_id = s(item, "run_id");
+    let Some(ticket) = retry_ticket(item) else {
+        return false;
+    };
+    let ticket_id = ticket.ticket_id.clone();
+    let Ok(body) = serde_json::to_string(&WorkerMessage::Ticket(ticket)) else {
+        return false;
+    };
+    let woken = common::run_ending::gate(
+        run_id,
+        &common::run_ending::superseded(&format!(
+            "the run CoderHelm started by itself when {what}"
+        )),
+    );
+    let woken_at = chrono::Utc::now().to_rfc3339();
+    let ended = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
+        .condition_expression("#s = :waiting")
+        .expression_attribute_names("#s", "status")
+        .run_status(":s", &woken)
+        .expression_attribute_values(":waiting", attr_s(run_wake::WAITING))
+        .expression_attribute_values(":t", attr_s(&woken_at))
+        .send()
+        .await;
+    if ended.is_err() {
+        return false;
+    }
+    super::release_ticket_lock(state, team_id, &ticket_id).await;
+    match state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            info!(run_id, what, "Waiting run started again by itself");
+            true
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not queue the woken run");
+            // Back to waiting, so the next sweep starts it.
+            run_wake::put_back(
+                &state.dynamo,
+                &state.config.runs_table_name,
+                item,
+                woken.sri_attr(),
+                &woken_at,
+            )
+            .await;
+            false
+        }
+    }
+}
+
+/// Every run waiting on the usage limit whose team's limit now allows runs
+/// (raised, cleared, or reset by a new month) starts again. Returns how
+/// many started.
+pub async fn wake_limit_waits(state: &WorkerState) -> usize {
+    let filter = super::team_runs::Filter {
+        expr: "#s = :w",
+        names: vec![("#s", "status")],
+        values: vec![(":w", attr_s(run_wake::WAITING))],
+        projection: None,
+    };
+    let items = super::team_runs::matching(state, "Runs waiting on the usage limit", &filter).await;
+    let mut started = 0;
+    let mut full: HashSet<String> = HashSet::new();
+    for (team, runs) in limit_waits(&items) {
+        if super::check_budget_exceeded(state, &team).await.is_some() {
+            full.insert(team);
+            continue;
+        }
+        for item in runs {
+            if started >= MAX_WOKEN {
+                break;
+            }
+            if wake_item(state, item, "the team's usage limit allowed runs again").await {
+                started += 1;
+            }
+        }
+    }
+    if started > 0 || !full.is_empty() {
+        info!(
+            started,
+            still_over = full.len(),
+            "Runs waiting on the usage limit read"
+        );
+    }
+    started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(team: &str, id: &str, status: &str, handback: &str, source: &str) -> Item {
+        let wait = WaitingOn {
+            action: "Raise or clear the team's usage limit in Settings".into(),
+            handback: handback.into(),
+            ..Default::default()
+        };
+        HashMap::from([
+            ("team_id".into(), attr_s(team)),
+            ("run_id".into(), attr_s(id)),
+            ("status".into(), attr_s(status)),
+            ("repo".into(), attr_s("acme/bookstore-web")),
+            ("ticket_id".into(), attr_s("WEB-7")),
+            ("ticket_source".into(), attr_s(source)),
+            ("ticket_body".into(), attr_s("Show the cover image")),
+            ("current_pass".into(), attr_s("implement")),
+            (common::run_wait::FIELD_WAITING_ON.into(), wait.to_attr()),
+        ])
+    }
+
+    #[test]
+    fn only_runs_waiting_on_the_limit_are_read_by_team() {
+        let items = vec![
+            run("T1", "01A", "needs_input", "usage_limit", "jira"),
+            run("T1", "01B", "needs_input", "product_decision", "jira"),
+            run("T2", "01C", "needs_input", "usage_limit", "github"),
+            run("T2", "01D", "completed", "usage_limit", "github"),
+        ];
+        let by_team = limit_waits(&items);
+        let ids = |t: &str| -> Vec<&str> { by_team[t].iter().map(|i| s(i, "run_id")).collect() };
+        assert_eq!(ids("T1"), vec!["01A"]);
+        assert_eq!(ids("T2"), vec!["01C"]);
+    }
+
+    #[test]
+    fn a_woken_run_starts_as_retry_would() {
+        let t = retry_ticket(&run("T1", "01A", "needs_input", "usage_limit", "jira")).unwrap();
+        assert_eq!(t.ticket_id, "WEB-7");
+        assert_eq!(t.resume_from.as_deref(), Some("01A"));
+        assert!(
+            t.repo_owner.is_empty(),
+            "a Jira ticket picks its repo again"
+        );
+        assert_eq!(t.body, "Show the cover image");
+        let g = retry_ticket(&run("T1", "01B", "needs_input", "usage_limit", "github")).unwrap();
+        assert_eq!(
+            (g.repo_owner.as_str(), g.repo_name.as_str()),
+            ("acme", "bookstore-web")
+        );
+        assert!(g.body.is_empty(), "GitHub reads the issue again");
+    }
+}

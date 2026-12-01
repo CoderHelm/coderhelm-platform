@@ -878,6 +878,41 @@ pub fn blocking(f: &PrFacts, plan: &PlanResult) -> Vec<String> {
     out
 }
 
+/// The run page's note for a fix round on the check's items: what each item
+/// is, in a person's words (its first sentence), never the instructions the
+/// coding model gets for it (which name CoderHelm's own tools and arguments:
+/// "Put it back with `restore_file` (omit `from_ref`)", "say why in your
+/// Evidence"). Those stay in [`fix_feedback`].
+pub fn fixing_note(lines: &[String]) -> String {
+    let items: Vec<String> = lines.iter().map(|l| person_line(l)).collect();
+    let n = items.len();
+    common::rendered::clip(
+        &format!(
+            "Tests and scope check found {}; CoderHelm is fixing {} now. {}",
+            if n == 1 {
+                "1 item".to_string()
+            } else {
+                format!("{n} items")
+            },
+            if n == 1 { "it" } else { "them" },
+            items.join(" ")
+        ),
+        700,
+    )
+}
+
+/// One blocking line as a person reads it: its first sentence, which says
+/// what is wrong; what follows is the model's instruction.
+pub fn person_line(line: &str) -> String {
+    let first = line
+        .split(". ")
+        .next()
+        .unwrap_or(line)
+        .trim()
+        .trim_end_matches('.');
+    format!("{first}.")
+}
+
 /// The fix round's instructions.
 pub fn fix_feedback(lines: &[String]) -> String {
     format!(
@@ -1952,17 +1987,7 @@ async fn check_and_fix(
         };
         w.ledger.update(|l| l.habits.start_fix(licence));
         w.save_ledger().await;
-        super::add_progress_note(
-            w.state,
-            &w.msg.team_id,
-            w.run_id,
-            &format!(
-                "Tests and scope check found {} item(s), fixing: {}",
-                blocking.len(),
-                common::truncate_str(&blocking.join(" "), 600)
-            ),
-        )
-        .await;
+        super::add_progress_note(w.state, &w.msg.team_id, w.run_id, &fixing_note(&blocking)).await;
         let _ = super::update_pass(w.state, &w.msg.team_id, w.run_id, "implement").await;
         let fixed = super::implement::run(
             w.state,

@@ -1740,6 +1740,7 @@ pub async fn implement_result(
         outside_plan: Vec::new(),
         refused: Vec::new(),
         owed: Vec::new(),
+        description_rebuild: false,
         evidence: super::proof::RunEvidence {
             notes: run.report_md(),
             checks: run

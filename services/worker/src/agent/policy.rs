@@ -605,6 +605,52 @@ pub fn claim_stop(run_id: &str) -> Option<Stop> {
         .flatten()
 }
 
+/// Keeps the work a loop stopped for an unanswered approval on its run
+/// (`run_recovery::FIELD_RESUME_MESSAGE`), as the same run: the answer
+/// sends it again (`gateway::routes::run_wake::approval_answered`), and the
+/// one-time grant, kept for that run, lets the call through.
+pub async fn keep_for_answer(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    raw: &serde_json::Value,
+) {
+    if run_id.is_empty() {
+        return;
+    }
+    let again = resume_as_same_run(raw, run_id);
+    let Ok(body) = serde_json::to_string(&again) else {
+        return;
+    };
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key(
+            "team_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(team_id.to_string()),
+        )
+        .key(
+            "run_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(run_id.to_string()),
+        )
+        .update_expression("SET #m = :m")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#m", common::run_recovery::FIELD_RESUME_MESSAGE)
+        .expression_attribute_values(":m", aws_sdk_dynamodb::types::AttributeValue::S(body))
+        .send()
+        .await;
+}
+
+/// `raw` sent again as the same run: a ticket message continues `run_id`.
+pub fn resume_as_same_run(raw: &serde_json::Value, run_id: &str) -> serde_json::Value {
+    let mut again = raw.clone();
+    if again.get("type").and_then(|t| t.as_str()) == Some("ticket") {
+        again["continuation_run_id"] = serde_json::json!(run_id);
+    }
+    again
+}
+
 /// Ends a run a loop stopped: queued (agents paused; it resumes when the
 /// pause ends) or waiting for input (an approval nobody answered), with the
 /// note on the run. Never overwrites a run a person cancelled or closed.
@@ -668,7 +714,7 @@ async fn write_run_stop(
             .needs_input(
                 run_id,
                 &WaitingOn::fixed(
-                    "Answer the approval request this run is waiting on, then press Retry",
+                    common::run_wake::APPROVAL_ACTION,
                     &stop.note(),
                     "",
                 ),
