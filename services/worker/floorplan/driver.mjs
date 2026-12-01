@@ -36,6 +36,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { prepare as prepareFlows, STORE as FLOWS_STORE } from './coderhelm/flows.mjs';
+import { guardYaml } from './coderhelm/yaml-guard.mjs';
 
 const HERE = process.cwd();
 const SKILL = path.join(HERE, 'fp', 'skills', 'floorplan');
@@ -53,6 +54,11 @@ const PART = Number(process.env.CODERHELM_OUT_PART) || 4 * 1024 * 1024;
 function git(cwd, args) {
   return spawnSync('git', ['-c', 'safe.directory=*', '-c', 'user.email=map@coderhelm.invalid', '-c', 'user.name=App map', ...args], { cwd, env, encoding: 'utf8' });
 }
+
+// YAML that Floorplan's reader can't read within a time limit, or that is over the size cap, is
+// moved out of the snapshot before anything lists files (coderhelm/yaml-guard.mjs); the build
+// says which files it left out.
+const leftOut = await guardYaml(ROOT, SKILL, { aside: path.join(HERE, 'left-out') });
 
 // Floorplan lists files with git; the worker's snapshots have no .git, so
 // each repository gets one commit of exactly what was sent.
@@ -81,7 +87,7 @@ function run(script, ...args) {
   return { code: r.status, ...json };
 }
 
-const result = { schema: 'coderhelm/app-map-run@1', floorplan: fs.readFileSync(path.join(HERE, 'fp', 'VERSION'), 'utf8').trim() };
+const result = { schema: 'coderhelm/app-map-run@1', floorplan: fs.readFileSync(path.join(HERE, 'fp', 'VERSION'), 'utf8').trim(), leftOut };
 const arch = path.join(MAP, 'architecture.json');
 const haveMap = fs.existsSync(path.join(MAP, 'graph.json'));
 result.status = run('status.mjs');

@@ -387,6 +387,17 @@ pub struct JiraCommentMessage {
     pub context_hash: String,
     #[serde(default)]
     pub action: Option<Box<WorkerMessage>>,
+    /// The ticket's run waits on a person and a comment answers its wait
+    /// (`run_wake::wakes`): the comment resumes it, whatever its words,
+    /// unless it only reports status or says the work is done elsewhere.
+    /// `None` from a gateway that didn't say: a `needs_input` or `failed`
+    /// run is then taken as waiting for the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes: Option<bool>,
+    /// What the waiting run asked for (its wait's action), so the comment
+    /// is read as the answer to it.
+    #[serde(default)]
+    pub waiting_for: String,
 }
 
 /// A lesson job (gateway on a closed PR, or the feedback pass on a comment).

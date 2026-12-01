@@ -111,6 +111,9 @@ def connect(ip, port):
 
 def tls(sock, host):
     ctx = ssl.create_default_context()
+    # Python's default already refuses TLS 1.0 and 1.1; said here so no
+    # OpenSSL build or policy can lower it.
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         return ctx.wrap_socket(sock, server_hostname=host)
     except ssl.SSLCertVerificationError as e:

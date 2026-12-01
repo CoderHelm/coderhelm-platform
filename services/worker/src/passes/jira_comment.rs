@@ -16,6 +16,11 @@
 //!
 //! Every comment read is kept on the ticket's record, so the next plan sees
 //! what people wrote.
+//!
+//! A comment on a run that waits on a person is that person's answer
+//! (`common::run_wake`): it resumes the run, whatever words it uses, unless
+//! it only reports status or says the work is done elsewhere. A question
+//! back is read by the resumed run, which asks again only if it must.
 
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
@@ -54,26 +59,37 @@ fn action_kind(a: Option<&WorkerMessage>) -> ActionKind {
     }
 }
 
+/// Whether the comment answers a run that waits for it: the gateway says so
+/// for a run that waits on a person (`common::run_wake::wakes`); a message
+/// that doesn't say takes a `needs_input` or `failed` run as waiting.
+pub fn waits_for_answer(resumes: Option<bool>, run_status: &str) -> bool {
+    resumes.unwrap_or(matches!(run_status, "needs_input" | "failed"))
+}
+
 /// Whether a comment that starts a run is a person's direction for it: it
-/// asks for the work, or it answers CoderHelm's own question on a waiting
-/// run (whatever words it uses).
-pub fn is_direction(intent: Option<Intent>, run_status: &str) -> bool {
-    let waiting_for_answer = matches!(
-        run_status,
-        "needs_input" | "needs_outside_change" | "failed"
-    );
+/// asks for the work, or it answers a waiting run (whatever words it uses).
+pub fn is_direction(intent: Option<Intent>, waiting: bool, run_status: &str) -> bool {
+    let waiting_for_answer = waiting || run_status == "needs_outside_change";
     match intent {
         Some(Intent::NewRequirement) => true,
-        None | Some(Intent::Other) => waiting_for_answer,
+        None | Some(Intent::Other | Intent::Question) => waiting_for_answer,
         _ => false,
     }
 }
 
-/// The decision. `intent` is `None` when the model couldn't read the comment:
-/// feedback on an open PR (which reads it again) and an answer to
-/// CoderHelm's own question still go ahead; nothing else starts a run.
+/// The decision for a run with `run_status` (see [`decide_waiting`]).
+#[cfg(test)]
 pub fn decide(intent: Option<Intent>, run_status: &str, action: ActionKind) -> Act {
-    let waiting_for_answer = matches!(run_status, "needs_input" | "failed");
+    decide_waiting(intent, waits_for_answer(None, run_status), action)
+}
+
+/// The decision. `intent` is `None` when the model couldn't read the comment:
+/// feedback on an open PR (which reads it again) and an answer to a waiting
+/// run still go ahead; nothing else starts a run. `waiting`: the run waits
+/// for this person's answer, so any reply but a status report or "done
+/// elsewhere" resumes it.
+pub fn decide_waiting(intent: Option<Intent>, waiting: bool, action: ActionKind) -> Act {
+    let waiting_for_answer = waiting;
     match (intent, action) {
         (_, ActionKind::None) => match intent {
             Some(Intent::FixElsewhereInfo) => Act::Elsewhere {
@@ -85,6 +101,9 @@ pub fn decide(intent: Option<Intent>, run_status: &str, action: ActionKind) -> A
         (None, ActionKind::Run) if waiting_for_answer => Act::Dispatch,
         (None, ActionKind::Run) => Act::Nothing,
         (Some(Intent::NewRequirement), _) => Act::Dispatch,
+        (Some(Intent::Question | Intent::Other), ActionKind::Run) if waiting_for_answer => {
+            Act::Dispatch
+        }
         (Some(Intent::Question), ActionKind::Feedback) => Act::Dispatch,
         (Some(Intent::Question), _) => Act::Nothing,
         (Some(Intent::FixElsewhereInfo), kind) => Act::Elsewhere {
@@ -96,8 +115,9 @@ pub fn decide(intent: Option<Intent>, run_status: &str, action: ActionKind) -> A
 
 pub const SYSTEM: &str = "You read one comment a person wrote on a ticket that an automated \
      coding agent (CoderHelm) already worked on, and say what the comment is. \
-     new_requirement: it asks for new or different work in the code, or answers the agent's \
-     question with details it needs to do the work. \
+     new_requirement: it asks for new or different work in the code, answers the agent's \
+     question with details it needs to do the work, or says the person did what the agent was \
+     waiting for (granted access, added a credential, restored a branch, made the decision). \
      fix_elsewhere_info: it says the issue was fixed, or belongs, somewhere other than the code \
      (a setting or data in another system, a manual change), or that it is resolved or no longer \
      needed. \
@@ -120,7 +140,15 @@ pub fn schema() -> serde_json::Value {
 }
 
 pub fn prompt(msg: &JiraCommentMessage) -> String {
+    let waiting_for;
     let state = match msg.run_status.as_str() {
+        "needs_input" if !msg.waiting_for.trim().is_empty() => {
+            waiting_for = format!(
+                "CoderHelm's run is waiting on a person for this: {}",
+                common::truncate_str(msg.waiting_for.trim(), 600)
+            );
+            waiting_for.as_str()
+        }
         "needs_input" => "CoderHelm asked a question on the ticket and is waiting for an answer.",
         "failed" => "CoderHelm's last run on the ticket failed.",
         "needs_outside_change" => {
@@ -365,7 +393,8 @@ pub async fn run(
     let mut usage = TokenUsage::default();
     let intent = classify(state, &provider, &msg, &mut usage).await;
     let kind = action_kind(msg.action.as_deref());
-    let act = decide(intent, &msg.run_status, kind);
+    let waiting = waits_for_answer(msg.resumes, &msg.run_status);
+    let act = decide_waiting(intent, waiting, kind);
     info!(
         ticket_id = %msg.ticket_id,
         run_status = %msg.run_status,
@@ -379,7 +408,7 @@ pub async fn run(
         intent: intent.unwrap_or(Intent::Other),
         at: chrono::Utc::now().to_rfc3339(),
     };
-    let direction = is_direction(intent, &msg.run_status)
+    let direction = is_direction(intent, waiting, &msg.run_status)
         .then(|| format!("{}: {}", note.author, common::truncate_str(&note.text, 600)));
     match act {
         Act::Dispatch => {
@@ -488,8 +517,9 @@ mod tests {
                 decide(Some(Intent::StatusOnly), "completed", kind),
                 Act::Nothing
             );
+            assert_eq!(decide(Some(Intent::Other), "completed", kind), Act::Nothing);
             assert_eq!(
-                decide(Some(Intent::Other), "needs_input", kind),
+                decide(Some(Intent::StatusOnly), "needs_input", kind),
                 Act::Nothing
             );
         }
@@ -548,15 +578,59 @@ mod direction_tests {
 
     #[test]
     fn an_answer_to_a_waiting_run_is_a_direction() {
-        assert!(is_direction(Some(Intent::NewRequirement), "completed"));
+        assert!(is_direction(
+            Some(Intent::NewRequirement),
+            false,
+            "completed"
+        ));
         assert!(
-            is_direction(None, "needs_input"),
+            is_direction(None, true, "needs_input"),
             "unread answer to our question"
         );
-        assert!(is_direction(Some(Intent::Other), "needs_outside_change"));
-        assert!(!is_direction(None, "completed"));
-        assert!(!is_direction(Some(Intent::Question), "needs_input"));
-        assert!(!is_direction(Some(Intent::StatusOnly), "needs_input"));
-        assert!(!is_direction(Some(Intent::FixElsewhereInfo), "needs_input"));
+        assert!(is_direction(
+            Some(Intent::Other),
+            false,
+            "needs_outside_change"
+        ));
+        assert!(!is_direction(None, false, "completed"));
+        assert!(is_direction(Some(Intent::Question), true, "needs_input"));
+        assert!(!is_direction(Some(Intent::StatusOnly), true, "needs_input"));
+        assert!(!is_direction(
+            Some(Intent::FixElsewhereInfo),
+            true,
+            "needs_input"
+        ));
+    }
+
+    /// A run waiting on a person: the person's reply resumes it, whatever
+    /// its words ("done, access granted", "use the second reading", a
+    /// question back). A wait a comment can't answer (the usage limit, an
+    /// approval) isn't resumed by one.
+    #[test]
+    fn a_reply_to_a_waiting_run_resumes_it() {
+        for intent in [
+            None,
+            Some(Intent::NewRequirement),
+            Some(Intent::Other),
+            Some(Intent::Question),
+        ] {
+            assert_eq!(
+                decide_waiting(intent, true, ActionKind::Run),
+                Act::Dispatch,
+                "{intent:?}"
+            );
+        }
+        assert_eq!(
+            decide_waiting(Some(Intent::StatusOnly), true, ActionKind::Run),
+            Act::Nothing
+        );
+        assert!(waits_for_answer(Some(true), "needs_input"));
+        assert!(!waits_for_answer(Some(false), "needs_input"));
+        assert!(waits_for_answer(None, "needs_input"));
+        assert!(!waits_for_answer(None, "completed"));
+        assert_eq!(
+            decide_waiting(Some(Intent::Other), false, ActionKind::Run),
+            Act::Nothing
+        );
     }
 }

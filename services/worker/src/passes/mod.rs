@@ -1479,6 +1479,7 @@ pub(crate) mod run_files;
 pub mod run_guard;
 pub(crate) mod run_lists;
 pub mod run_map;
+pub mod run_wake;
 pub(crate) mod scope_ledger;
 mod security;
 pub mod security_fixes;
@@ -4620,6 +4621,7 @@ false,
             outside_plan: Vec::new(),
             refused: Vec::new(),
             owed: Vec::new(),
+            description_rebuild: false,
             // The first attempt's lookups weren't kept; the proof check's
             // fix round can make them again.
             evidence: proof::RunEvidence {
@@ -8426,6 +8428,7 @@ async fn run_repo_pipeline(
             outside_plan: Vec::new(),
             refused: Vec::new(),
             owed: Vec::new(),
+            description_rebuild: false,
             evidence: proof::RunEvidence {
                 ci_gates: checks::kinds_from(&ci_commands),
                 ci_commands,
@@ -10380,7 +10383,7 @@ fn wait_on_ticket(
         questions,
         None,
         WaitingOn::fixed(
-            "Add the missing detail to the ticket, then press Retry",
+            "Add the missing detail to the ticket, or write it in a comment there; the run continues by itself when the ticket changes or the comment arrives",
             what,
             &ticket,
         ),
@@ -10405,6 +10408,18 @@ async fn mark_run_needs_input(
     // question or blocker when it names one, else what this stop asks for
     // (a question about the ticket, a decision, access, a pull request
     // someone else holds).
+    // An alert run has no ticket thread: its wait says what to do first,
+    // then Retry on the run page (`run_wake::for_alert`).
+    let alerted;
+    let wait = if matches!(msg.source, TicketSource::Alert) {
+        alerted = WaitingOn {
+            action: common::run_wake::for_alert(&wait.action),
+            ..wait.clone()
+        };
+        &alerted
+    } else {
+        wait
+    };
     let hand_back = supervisor::HandBack::of_judged(judged).unwrap_or_else(|| {
         supervisor::HandBack::new(asked_for, &wait.line())
             .unwrap_or(supervisor::HandBack::of(asked_for))
@@ -10486,7 +10501,11 @@ pub(crate) async fn mark_run_stopped_by_guard(
             .expression_attribute_names("#s", "status")
             .needs_input(
                 run_id,
-                &WaitingOn::fixed("Give CoderHelm what it needs, then press Retry", reason, ""),
+                &WaitingOn::fixed(
+                    "Give CoderHelm what the reason below names, then say so in a comment on the ticket; the run continues by itself when the comment arrives",
+                    reason,
+                    "",
+                ),
                 &hand_back,
             )
             .expression_attribute_values(":em", attr_s(reason))
@@ -10550,7 +10569,7 @@ async fn stop_run_repo_not_enabled(
         }
     }
     let wait = WaitingOn::fixed(
-        "Turn the repository on for runs in CoderHelm, then press Retry",
+        "Turn the repository on for runs in CoderHelm's Repositories page; the run continues by itself once it is on",
         message,
         "",
     );
@@ -11151,6 +11170,7 @@ async fn end_with(
         only_from: None,
         extra,
         add: usage_adds(&delta),
+        alert: matches!(msg.source, TicketSource::Alert),
     };
     // The ending is decided once (`common::run_fail::update`): only an
     // error the self-heal sweep resumes is parked as `failed` with its

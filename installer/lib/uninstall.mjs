@@ -23,6 +23,9 @@
 import { leaveHybrid, registration, DEFAULT_HOSTED_URL, signRequest } from "./hybrid.mjs";
 import { Runner } from "./runner.mjs";
 
+/** `s` matched literally inside a RegExp. */
+const reEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 export const INSTALL_TAG = "coderhelm:install";
 /** The tag the updater puts on a certificate it requests (lambda/updater). */
 export const UPDATER_CERT_TAG = "coderhelm";
@@ -71,7 +74,7 @@ function ourAfter(scope, text, lead) {
 
 /** The install guide's Launch Stack names: coderhelm-<stage> and coderhelm-<stage>-<n>. */
 export function isLaunchName(scope, name) {
-  return name === scope.prefix || new RegExp(`^${scope.prefix.replace(/-/g, "\\-")}-\\d{1,3}$`).test(name);
+  return name === scope.prefix || new RegExp(`^${reEscape(scope.prefix)}-\\d{1,3}$`).test(name);
 }
 
 const tagOf = (tags, key) => (tags ?? []).find((t) => (t.Key ?? t.key) === key)?.Value ?? (tags ?? []).find((t) => (t.Key ?? t.key) === key)?.value;
@@ -174,7 +177,7 @@ export async function discover(ctx, base, { mode = "keep", installStatus = "", o
 
   // Buckets, by exact name.
   const buckets = (await aws.read("s3api", "list-buckets", []))?.Buckets ?? [];
-  const assetRe = new RegExp(`^${P.replace(/-/g, "\\-")}-assets-([0-9a-f]{8})-${A}$`);
+  const assetRe = new RegExp(`^${reEscape(P)}-assets-([0-9a-f]{8})-${A}$`);
   for (const b of buckets) {
     const m = b.Name.match(assetRe);
     if (!m) continue;
@@ -261,7 +264,7 @@ export async function discover(ctx, base, { mode = "keep", installStatus = "", o
   }
 
   // IAM (global): the boundaries and roles of this region's Launch Stacks, and roles tagged for the install.
-  const boundaryRe = new RegExp(`^${P.replace(/-/g, "\\-")}-boundary-([0-9a-f]{8})$`);
+  const boundaryRe = new RegExp(`^${reEscape(P)}-boundary-([0-9a-f]{8})$`);
   for (const pol of policies) {
     const m = pol.PolicyName.match(boundaryRe);
     if (m && ids.has(m[1])) inv.boundaries.push({ name: pol.PolicyName, arn: pol.Arn, id: m[1] });

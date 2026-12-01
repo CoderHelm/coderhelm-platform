@@ -5169,6 +5169,9 @@ async fn run_fix_round(
                 warn!(run_id = %msg.run_id, "A fix round handed the description to a person; rebuilding it from the branch");
                 r.evidence.notes = account;
             }
+            // The round asked for the description through its tool, or
+            // handed it to a person: either way it is rebuilt now.
+            let rebuild_description = handed_off || r.description_rebuild;
             *refused = std::mem::take(&mut r.refused);
             let outside_plan = std::mem::take(&mut r.outside_plan);
             // What this round was asked and looked up reaches the next one.
@@ -5224,7 +5227,7 @@ async fn run_fix_round(
                         )
                         .await;
                     }
-                    if files > 0 || handed_off {
+                    if files > 0 || rebuild_description {
                         let _ = super::description::head_moved(
                             &super::description::Moved {
                                 state,
@@ -5259,7 +5262,7 @@ async fn run_fix_round(
                 }
                 super::round::Landed::Nothing => {
                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                    if handed_off {
+                    if rebuild_description {
                         let _ = super::description::head_moved(
                             &super::description::Moved {
                                 state,

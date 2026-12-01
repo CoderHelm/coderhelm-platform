@@ -295,6 +295,14 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         if let Some(step) = &admitted.step {
             passes::github_admission::release(&state, step).await;
         }
+        // A loop stopped for an approval nobody answered yet: keep the work
+        // on the run (as the same run, so the one-time grant applies) for
+        // the answer to send again (`gateway::routes::run_wake`).
+        if let (Some((common::agent_policy::Stop::TimedOut { .. }, run_id)), Some((team, _, _))) =
+            (&stopped, &work)
+        {
+            agent::policy::keep_for_answer(&state, team, run_id, &raw).await;
+        }
         // A loop stopped because agents were paused mid-run: keep the work
         // (as the same run) to pick up again when the pause ends.
         if let (Some((common::agent_policy::Stop::Paused { .. }, run_id)), Some((team, label, _))) =

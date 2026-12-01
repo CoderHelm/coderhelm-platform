@@ -5,11 +5,15 @@
 //! corrections for a person to make. The description stayed wrong.
 //!
 //! The description is CoderHelm's: after every push it is rebuilt from the
-//! branch (`worker::passes::description`). A round has no tool that writes
-//! it and needs none, so the round is told that ([`ROUND_NOTE`]) and its
-//! account is checked ([`handoffs`]): a sentence that says the description
-//! can't be edited, or leaves an edit of it to a person, is taken out
-//! ([`scrub`]) and the rebuild runs, whether or not the round pushed code.
+//! branch (`worker::passes::description`). Every fix round has the
+//! `update_pr_description` tool, with the guard of the description writer:
+//! a round CoderHelm started asks for the rebuild through it, and a
+//! person's round has their wording applied. The round is told so
+//! ([`ROUND_NOTE`]) and its account is checked ([`handoffs`]): a sentence
+//! that says the description can't be edited, or leaves an edit of it to a
+//! person ("someone needs to paste in the replacement sections"), is taken
+//! out ([`scrub`]) and the rebuild runs, whether or not the round pushed
+//! code.
 //!
 //! The check is narrow on purpose. It reads one sentence at a time and needs
 //! both the description as the thing edited and either an inability or a
@@ -21,12 +25,13 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 /// What every fix round is told about the description.
-pub const ROUND_NOTE: &str = "The pull request's description is kept by CoderHelm: right after \
+pub const ROUND_NOTE: &str = "The pull request's description is kept by CoderHelm: after \
     this round it is rebuilt from the branch as it stands (the versions the lockfile resolves, \
-    the counts, the changes, the verification and the open items). You have no tool that writes \
-    it and need none. When a finding says the description is wrong, fix what is wrong in the \
-    code if anything is, and say in your account which statement was wrong; never write that \
-    you cannot edit the description, and never leave an edit of it to a person.";
+    the counts, the changes, the verification and the open items). When a finding says the \
+    description is wrong, fix what is wrong in the code if anything is, then call \
+    `update_pr_description` with which statement is wrong: CoderHelm rebuilds the description \
+    from the branch when the round ends. Never write that you cannot edit the description, and \
+    never leave an edit of it to a person.";
 
 /// What replaces a handed-off edit in a round's account.
 pub const REBUILT: &str =
@@ -40,6 +45,9 @@ const EDIT: &str = r"(?:edit|update|change|modify|rewrite|fix|correct|amend|touc
 const EDITED: &str =
     r"(?:edited|updated|changed|modified|rewritten|fixed|corrected|amended|adjusted|revised)";
 const CANNOT: &str = r"(?:can't|cannot|can not|couldn't|could not|won't be able to|am unable to|was unable to|unable to|am not able to|not able to|have no way to|no way to|don't have (?:a |the |any )?(?:way|tool|tools|access|permission|permissions|ability) to|do not have (?:a |the |any )?(?:way|tool|tools|access|permission|permissions|ability) to|have no (?:tool|tools|access|permission|ability) to|lack (?:a |the )?(?:tool|tools|access|permission|ability) to)";
+/// "I have no tool that edits the PR description": the tool named by what it
+/// does, not "to edit".
+const NO_TOOL_THAT: &str = r"(?:have no|don't have (?:a|any)|do not have (?:a|any)|there is no|there's no|lack (?:a|any)) (?:tool|tools|way) (?:that|which|to) (?:edits?|updates?|changes?|writes?|rewrites?|modif(?:y|ies))";
 const PERSON: &str = r"(?:you|someone|somebody|a person|a human|a maintainer|the maintainer|the author|a reviewer|the reviewer|the team|a teammate)";
 
 fn patterns() -> &'static [Regex] {
@@ -58,6 +66,10 @@ fn patterns() -> &'static [Regex] {
             r"(?i)\b(?:description|pr body|pull request body)\b[^.;!?]{0,60}?\b(?:needs?|requires?|will need|still needs?) (?:a |to be )?(?:manual|manually|hand|human)".to_string(),
             // "The description must be updated by hand."
             format!(r"(?i)\b(?:description|pr body|pull request body)\b[^.;!?]{{0,60}}?\b{EDITED} (?:by hand|manually|by a person|by someone|by a maintainer|by the author)"),
+            // "I have no tool that edits the PR description."
+            format!(r"(?i)\b{NO_TOOL_THAT}\s+(?:{OBJECT}|{IN_OBJECT})"),
+            // "Someone needs to paste in the replacement sections below."
+            format!(r"(?i)\b{PERSON}(?:'ll| will| would| should| must| may| can)?(?: need to| needs to| have to| has to)?\s+(?:please\s+)?(?:manually\s+)?(?:paste|copy)\b[^.;!?]{{0,40}}?\b(?:section|sections|text|replacement|description|body)"),
             // "I left the description corrections for you."
             format!(r"(?i)\b(?:left|leave|leaving)\b[^.;!?]{{0,50}}?\b(?:description|pr body|pull request body)\b[^.;!?]{{0,50}}?\b(?:for|to) {PERSON}"),
         ]
@@ -156,6 +168,8 @@ mod tests {
             "I left the description corrections for the author.",
             "Someone should fix the headline in the PR body.",
             "I can\u{2019}t edit the PR description from here.",
+            "I have no tool that edits the PR description, so someone needs to paste in the replacement sections below.",
+            "Someone needs to paste in the replacement sections below.",
         ] {
             assert_eq!(handoffs(s), vec![s.to_string()], "{s}");
         }

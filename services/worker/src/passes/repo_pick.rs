@@ -43,33 +43,57 @@ pub fn pin_state(pin: &str, repos: &[TeamRepo]) -> PinState {
     }
 }
 
+/// The ticket names a repository that is connected but not on for runs: the
+/// run waits, and goes on by itself once the repository is turned on
+/// (`run_wake`, from the Repositories switch).
 pub fn not_enabled_message(repo: &str) -> String {
     format!(
         "This ticket is for {repo}, which isn't turned on for CoderHelm runs. \
-         Turn it on in Repositories and re-run."
+         Turn it on in CoderHelm's Repositories page; the run continues by itself once it is on."
     )
 }
 
+/// The ticket names a repository CoderHelm's GitHub app can't reach: the run
+/// waits, and goes on by itself once GitHub reports the access.
 pub fn not_connected_message(repo: &str) -> String {
     format!(
-        "This ticket is for {repo}, which isn't connected to CoderHelm. \
-         Connect it in Repositories and re-run."
+        "This ticket is for {repo}, which isn't connected to CoderHelm. Give the CoderHelm \
+         GitHub app access to it on GitHub (Settings, Installed GitHub Apps, CoderHelm, \
+         Repository access); the run continues by itself once GitHub reports the access."
     )
+}
+
+/// The longest "why that repo" a note quotes.
+pub const MAX_PICK_WHY_CHARS: usize = 300;
+
+/// What a ticket writes to name its repository: a line the repo pick reads
+/// first ([`ticket_named_repo`]).
+pub fn repo_line(repo: &str) -> String {
+    format!("`Repo: {repo}`")
 }
 
 /// Note appended when the plan finds nothing to change in a repo CoderHelm
 /// picked itself, so the reader can tell a wrong-repo pick from a done ticket.
+/// It names the one place a person sets the repository: a `Repo:` line in
+/// the ticket's description, which the pick reads first. Editing the ticket
+/// starts a new run by itself (the ticket's content changed).
 pub fn no_changes_repo_note(repo: &str, why: &str) -> String {
-    let why = why.trim();
+    let why = common::rendered::clip(why.trim(), MAX_PICK_WHY_CHARS);
+    let set = format!(
+        "If the work belongs in a different repository, add a line {} to the ticket's \
+         description; CoderHelm starts a new run there by itself when the ticket changes.",
+        repo_line("owner/name")
+    );
     if why.is_empty() {
-        format!(
-            "CoderHelm picked {repo} for this ticket and looked there. \
-             If the work belongs in a different repo, set the repo and re-run."
-        )
+        format!("CoderHelm picked {repo} for this ticket and looked there. {set}")
     } else {
+        let why = if why.ends_with(['.', '!', '?', '…']) {
+            why
+        } else {
+            format!("{why}.")
+        };
         format!(
-            "CoderHelm picked {repo} for this ticket and looked there. Why that repo: {why} \
-             If the work belongs in a different repo, set the repo and re-run."
+            "CoderHelm picked {repo} for this ticket and looked there. Why that repo: {why} {set}"
         )
     }
 }
@@ -420,7 +444,8 @@ mod tests {
         assert_eq!(
             not_enabled_message("Acme/handbook-docs"),
             "This ticket is for Acme/handbook-docs, which isn't turned on for CoderHelm runs. \
-             Turn it on in Repositories and re-run."
+             Turn it on in CoderHelm's Repositories page; the run continues by itself once it is \
+             on."
         );
     }
 
@@ -569,7 +594,49 @@ mod tests {
         let n = no_changes_repo_note("Acme/api", "the ticket is about the billing endpoint.");
         assert!(n.contains("Acme/api"));
         assert!(n.contains("billing endpoint"));
-        assert!(n.contains("re-run"));
+        assert!(
+            n.contains("add a line `Repo: owner/name` to the ticket's description"),
+            "{n}"
+        );
+        assert!(n.contains("starts a new run there by itself"), "{n}");
+        assert_eq!(common::rendered::person_text(&n), None, "{n}");
+        // The line the note names is the one the pick reads.
+        let repos = vec![TeamRepo {
+            full_name: "Acme/web".into(),
+            enabled: true,
+        }];
+        assert_eq!(
+            ticket_named_repo(
+                "Fix the footer",
+                "Repo: Acme/web\nThe footer is off.",
+                &repos
+            ),
+            Some("Acme/web".to_string())
+        );
+    }
+
+    /// A long "why" is cut at a word, never mid-word, and the note still
+    /// ends with where to set the repository.
+    #[test]
+    fn a_long_pick_reason_is_cut_at_a_word() {
+        let why = "The ticket asks for a change to the storefront's search results page, which \
+                   lives in the web repository's search components and the shared product card \
+                   that renders each result with its price, cover image and the stock badge for \
+                   bookstore titles, so the web repository fits the Next.js components the ticket \
+                   names better than the api repository does";
+        let n = no_changes_repo_note("Acme/web", why);
+        let quoted = n
+            .split("Why that repo: ")
+            .nth(1)
+            .and_then(|r| r.split(" If the work").next())
+            .unwrap();
+        assert!(quoted.ends_with('…'), "{quoted}");
+        let kept = quoted.trim_end_matches('…');
+        assert!(
+            why[kept.len()..].starts_with(' '),
+            "cut inside a word: {quoted}"
+        );
+        assert!(quoted.chars().count() <= MAX_PICK_WHY_CHARS + 1, "{quoted}");
     }
 
     fn run(

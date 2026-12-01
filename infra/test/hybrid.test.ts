@@ -105,7 +105,7 @@ test("every record CoderHelm serves in the zone is reserved (a new one must be a
     for (const r of Object.values(t.findResources("AWS::Route53::RecordSet"))) {
       const p = (r as any).Properties;
       const name = String(typeof p.Name === "string" ? p.Name : str(p.Name)).replace(/\.$/, "");
-      if (!name.endsWith("coderhelm.com")) continue;
+      if (name !== "coderhelm.com" && !name.endsWith(".coderhelm.com")) continue;
       seen++;
       const label = name.slice(0, -"coderhelm.com".length).replace(/\.$/, "");
       if (label === "*") continue; // the fallback wildcard

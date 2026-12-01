@@ -807,6 +807,7 @@ async fn process_jira_payload(
                         ..Default::default()
                     },
                 ))),
+                ..Default::default()
             });
             let result = send_to_queue(state, &state.config.ticket_queue_url, &message).await;
             let repo_display = format!("{}/{}", pr.repo_owner, pr.repo_name);
@@ -1430,6 +1431,10 @@ async fn handle_jira_comment(
     let expected_keys = super::trigger_gate::expected_attachment_keys(team_id, ticket_key, payload);
     let context_hash = common::ticket_context_hash(&fresh_title, &fresh_body, &expected_keys);
 
+    // A run that waits on a person: this comment is the answer, and the run
+    // it starts takes up the waiting run's plan and branch, as Retry does
+    // (`run_wake`).
+    let (resumes, waiting_for) = super::run_wake::comment_wakes(run_item);
     // What the comment would start if it asks for work: feedback on the
     // run's PR while that PR is open, otherwise a run with the comment as
     // added context. The worker reads the comment first and decides.
@@ -1479,6 +1484,11 @@ async fn handle_jira_comment(
                     .unwrap_or_default()
             },
             ticket_type: common::messages::ticket_type_of_jira(issue),
+            resume_from: if resumes {
+                super::run_wake::resumed_from(run_item)
+            } else {
+                None
+            },
             ..Default::default()
         })
     };
@@ -1497,6 +1507,8 @@ async fn handle_jira_comment(
         comment: comment_body.to_string(),
         context_hash,
         action: Some(Box::new(action)),
+        resumes: Some(resumes),
+        waiting_for,
     });
     info!(
         team_id,

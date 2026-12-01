@@ -110,7 +110,7 @@ export function detect(root, { maxFiles = 40000 } = {}) {
         const single = /S\.(document|editor)\(\)[\s\S]{0,120}\.documentId\(/.test(chain) || /S\.defaultDocument\(/.test(chain);
         if (m[1] === 'documentTypeListItems') {
           // one item per document type, minus a literal filter list when one is visible
-          const filt = /\.filter\(/.test(tail.slice(0, 300)) ? [...s.matchAll(/\[\s*((?:["'][\w.-]+["']\s*,?\s*)+)\]/g)].flatMap((x) => [...x[1].matchAll(/["']([\w.-]+)["']/g)].map((y) => y[1])) : [];
+          const filt = /\.filter\(/.test(tail.slice(0, 300)) ? [...s.matchAll(/\[\s*((?:["'][\w.-]+["']\s*(?:,\s*)?)+)\]/g)].flatMap((x) => [...x[1].matchAll(/["']([\w.-]+)["']/g)].map((y) => y[1])) : [];
           for (const k of pageKinds) if (!filt.includes(k.name)) desk.push({ title: k.title || k.name, type: k.name, route: `/structure/${k.name}`, file: f, line: L(m.index), group: parentOf(m.index), expandedFrom: 'S.documentTypeListItems()' });
           continue;
         }

@@ -291,11 +291,13 @@ export async function migrate(ctx, opts) {
   }
 
   // 4. The update to the release, checked before it runs.
-  const params = nativeParameters(cfg).map((p) => `ParameterKey=${p.ParameterKey},ParameterValue=${p.ParameterValue.replace(/,/g, "\\,")}`);
+  // As JSON, so a value holding a comma or a backslash reaches CloudFormation as written
+  // (the CLI's shorthand would read them as separators and escapes).
+  const params = JSON.stringify(nativeParameters(cfg));
   log(`Preparing the update to ${templateUrl}`);
   const existing = await aws.read("cloudformation", "describe-change-set", ["--change-set-name", "coderhelm-migrate-update", "--stack-name", prefix]);
   if (existing?.ChangeSetId) await aws.write("cloudformation", "delete-change-set", ["--change-set-name", existing.ChangeSetId]);
-  const up = await runChangeSet(ctx, aws, prefix, ["--change-set-name", "coderhelm-migrate-update", "--change-set-type", "UPDATE", "--template-url", templateUrl, "--include-nested-stacks", "--capabilities", ...CAPABILITIES, "--parameters", ...params], "update");
+  const up = await runChangeSet(ctx, aws, prefix, ["--change-set-name", "coderhelm-migrate-update", "--change-set-type", "UPDATE", "--template-url", templateUrl, "--include-nested-stacks", "--capabilities", ...CAPABILITIES, "--parameters", params], "update");
   // What CloudFormation fetched is the template checked above.
   const fetched = (await aws.read("cloudformation", "get-template", ["--stack-name", prefix, "--change-set-name", up.id, "--template-stage", "Original"]))?.TemplateBody;
   if (shaOf(typeof fetched === "string" ? JSON.parse(fetched) : fetched) !== shaOf(release)) {

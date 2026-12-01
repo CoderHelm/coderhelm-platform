@@ -12,6 +12,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFloorplan } from './coderhelm/lib/fp.mjs';
+import { escapeRe } from './coderhelm/lib/text.mjs';
+import { yaml } from './coderhelm/lib/fp.mjs';
+import { guardYaml, YAML_MAX_BYTES } from './coderhelm/yaml-guard.mjs';
 import { findServices } from './coderhelm/externals.mjs';
 import { findCalls } from './coderhelm/calls.mjs';
 import * as infra from './coderhelm/infra/join.mjs';
@@ -26,7 +29,8 @@ import * as ANDROID from './coderhelm/screens/android.mjs';
 import * as IOS from './coderhelm/screens/ios.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-await loadFloorplan(path.resolve(HERE, '../../../vendor/floorplan/skills/floorplan'));
+const SKILL = path.resolve(HERE, '../../../vendor/floorplan/skills/floorplan');
+await loadFloorplan(SKILL);
 
 /** A folder holding `files` ({path: text}). */
 function tree(files) {
@@ -128,6 +132,44 @@ test('CloudFormation, SAM, Serverless and CDK: functions, their sources and thei
   assert.ok(o.edges.some((e) => e.via === 's3_notification' && e.a === 's3:sam/template.yaml:Uploads' && e.b === 'sam/template.yaml:Thumb'));
   assert.ok(o.edges.some((e) => e.via === 'api_integration' && e.b === 'sls/serverless.yml:list' && e.label === 'get notes'));
   assert.ok(o.edges.some((e) => e.via === 'event_source_mapping' && e.b === 'cdk/lib/stack.ts:Worker'));
+});
+
+test('detectors read hostile code in linear time, and names are matched literally', () => {
+  // Each pattern below once backtracked exponentially: 26 repeats took about 40 seconds.
+  const many = (s, n) => Array(n).fill(s).join('');
+  const root = tree({
+    'cdk/lib/stack.ts': "import * as targets from 'aws-cdk-lib/aws-events-targets';\nnew targets.LambdaFunction(" + many('this.', 26) + ");\n",
+    'studio/sanity.config.ts': "import { defineConfig } from 'sanity';\nimport { structureTool } from 'sanity/structure';\nexport default defineConfig({ plugins: [structureTool()] });\n",
+    'studio/schemas/post.ts': "export default { name: 'post', title: 'Post', type: 'document', fields: [] };\n",
+    'studio/structure.ts': "export const s = (S) => S.list().items([\n  ...S.documentTypeListItems().filter((i) => ![\"-\"" + many(' "-"', 26) + ".includes(i.getId())),\n]);\n",
+  });
+  const t0 = Date.now();
+  infra.analyse(path.join(root, 'cdk'));
+  SANITY.detect(path.join(root, 'studio'));
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  const name = 'a.b$c(d)[e]\\f*+?^{}|';
+  assert.ok(new RegExp(`^${escapeRe(name)}$`).test(name));
+  assert.ok(!new RegExp(`^${escapeRe('a.b')}$`).test('axb'));
+});
+
+test('YAML the vendored reader can\'t read within the time limit, or over the size cap, is left out of the snapshot', async () => {
+  // A line the vendored reader's anchor pattern backtracks exponentially on: alone it would run
+  // for hours. The guard stops it at the time limit and moves only that file aside.
+  const root = tree({
+    'shop-api/serverless.yml': 'service: shop\nprovider:\n  name: aws\nfunctions: ' + Array(40).fill('&a').join('') + ' x\n',
+    'shop-api/template.yaml': 'Resources:\n  Bucket:\n    Type: AWS::S3::Bucket\n',
+    'shop-api/big.yml': 'a: ' + 'x'.repeat(2000) + '\n',
+    'shop-web/node_modules/pkg/ci.yml': 'functions: ' + Array(40).fill('&a').join('') + ' x\n',
+  });
+  const aside = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-aside-'));
+  const t0 = Date.now();
+  const left = await guardYaml(root, SKILL, { aside, timeMs: 1500, maxBytes: 1024 });
+  assert.ok(Date.now() - t0 < 10000, `took ${Date.now() - t0} ms`);
+  assert.deepEqual(left, [{ file: 'shop-api/big.yml', why: 'size' }, { file: 'shop-api/serverless.yml', why: 'time' }]);
+  assert.ok(!fs.existsSync(path.join(root, 'shop-api/serverless.yml')) && fs.existsSync(path.join(aside, 'shop-api/serverless.yml')));
+  assert.ok(fs.existsSync(path.join(root, 'shop-api/template.yaml')), 'a file that reads in time stays');
+  assert.ok(fs.existsSync(path.join(root, 'shop-web/node_modules/pkg/ci.yml')), 'dependency folders are not read');
+  assert.equal(yaml('a: ' + 'x'.repeat(YAML_MAX_BYTES)), null, 'the detectors never read past the cap either');
 });
 
 test('webhooks are named from the vendor beside the hook word; data links join ETL writes to ORM entities', () => {
