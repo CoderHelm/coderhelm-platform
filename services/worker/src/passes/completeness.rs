@@ -541,10 +541,21 @@ pub fn merge_order_section(prs: &[Sibling], this: usize) -> String {
         return String::new();
     }
     let (start, end) = Section::MergeOrder.markers();
-    let mut out = format!("{start}\n## Merge order\n");
+    let mut out = format!(
+        "{start}\n## Merge order\nThis pull request is part {} of {} of the ticket's change; merge them in this order.\n",
+        this + 1,
+        prs.len()
+    );
     for (i, p) in prs.iter().enumerate() {
         let me = if i == this { " (this PR)" } else { "" };
-        out.push_str(&format!("{}. {}#{}{me}\n", i + 1, p.repo, p.number));
+        out.push_str(&format!(
+            "{}. {}#{} (part {} of {}){me}\n",
+            i + 1,
+            p.repo,
+            p.number,
+            i + 1,
+            prs.len()
+        ));
     }
     out.push_str(end);
     out
@@ -1181,9 +1192,14 @@ mod tests {
             },
         ];
         let first = merge_order_section(&prs, 0);
-        assert!(first.contains("## Merge order\n1. acme/infra#12 (this PR)\n2. acme/pipeline#34\n"));
+        assert!(first.contains("## Merge order\nThis pull request is part 1 of 2 of the ticket's change; merge them in this order.\n1. acme/infra#12 (part 1 of 2) (this PR)\n2. acme/pipeline#34 (part 2 of 2)\n"), "{first}");
         let second = merge_order_section(&prs, 1);
-        assert!(second.contains("1. acme/infra#12\n2. acme/pipeline#34 (this PR)\n"));
+        assert!(
+            second.contains(
+                "1. acme/infra#12 (part 1 of 2)\n2. acme/pipeline#34 (part 2 of 2) (this PR)\n"
+            ),
+            "{second}"
+        );
         assert_eq!(merge_order_section(&prs[..1], 0), "");
 
         // Set into a description that has one already: replaced, in place.
@@ -1196,7 +1212,7 @@ mod tests {
         let again = assemble(&rest, &owned);
         assert_eq!(again.matches("## Merge order").count(), 1);
         assert!(again.contains("(this PR)\n<!-- /coderhelm:merge-order -->"));
-        assert!(again.contains("acme/pipeline#34 (this PR)"));
+        assert!(again.contains("acme/pipeline#34 (part 2 of 2) (this PR)"));
     }
 
     #[test]

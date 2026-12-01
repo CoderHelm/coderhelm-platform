@@ -26,6 +26,11 @@ static DANGLING: LazyLock<Regex> = LazyLock::new(|| {
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{[a-z_][a-z0-9_]*\}").expect("regex"));
 
+/// A list item whose name rendered as nothing: an icon, then straight to
+/// the dash ("- 💬 — An acceptance line"), or an empty bold label.
+static EMPTY_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[-*]\s+[^\w\s`]{1,3}\s+[—–]\s|\*\*\s*\*\*").expect("regex"));
+
 /// Space before punctuation: a value that rendered as nothing.
 static SPACE_BEFORE_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\s]\s+[,.;:!?)]").expect("regex"));
@@ -78,6 +83,9 @@ pub fn empty_slot(text: &str) -> Option<String> {
         }
         if body.contains("``") {
             return Some(format!("an empty code span: {body}"));
+        }
+        if EMPTY_NAME.is_match(body) {
+            return Some(format!("a name left empty: {body}"));
         }
         if let Some(m) = PLACEHOLDER.find(body) {
             return Some(format!("a placeholder left in ({}): {body}", m.as_str()));
@@ -345,6 +353,26 @@ mod tests {
             "Tests and scope check found 1 item; CoderHelm is fixing it now. `package.json` was changed and is no task of the plan.",
             "Nothing to do: CoderHelm starts it again by itself at 14:30 UTC.",
             "An AWS admin in account 111122223333 deletes the stack CoderHelmLogReaderUpdate in CloudFormation and creates it again with this page's one-click update.",
+        ] {
+            assert_eq!(person_text(ok), None, "{ok}");
+        }
+    }
+
+    /// A review's "Additional findings" once listed a finding with no file
+    /// as "💬 `` — An acceptance line…": the place rendered as nothing.
+    #[test]
+    fn a_finding_whose_place_or_name_rendered_as_nothing_is_caught() {
+        for bad in [
+            "- 💬 `` — An acceptance line the change doesn't deliver",
+            "- 🛑 — An acceptance line the change doesn't deliver",
+            "🛑 **** (correctness)",
+        ] {
+            assert!(person_text(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "- 💬 An acceptance line the change doesn't deliver",
+            "- 🛑 `modules/stock_sync/main.tf:169` — An acceptance line the change doesn't deliver",
+            "- [x] 2.1 Write the sync handler — done",
         ] {
             assert_eq!(person_text(ok), None, "{ok}");
         }
