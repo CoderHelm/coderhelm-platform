@@ -184,9 +184,9 @@ fn every_fix_round_can_have_the_description_rebuilt() {
     // The live sentence is caught and the description rebuilt.
     let live = "I've corrected the docs. I have no tool that edits the PR description, so \
                 someone needs to paste in the replacement sections below.";
-    let (account, handed_off) = crate::passes::description::round_account(live);
+    let (round_summary, handed_off) = crate::passes::description::round_account(live);
     assert!(handed_off);
-    assert!(!account.contains("paste"), "{account}");
+    assert!(!round_summary.contains("paste"));
     assert!(person_text(live).is_some());
 }
 
@@ -234,11 +234,8 @@ fn the_updater_waits_out_aws_and_names_one_admin_action() {
         "111122223333",
         "us-east-1",
     );
-    assert!(
-        fix.starts_with("An AWS admin in account 111122223333"),
-        "{fix}"
-    );
-    assert_eq!(person_text(&fix), None, "{fix}");
+    assert!(fix.starts_with("An AWS admin in account 111122223333"));
+    assert_eq!(person_text(&fix), None);
     // The API's own example no longer hands the ready mark to a person.
     assert!(!API.contains("Mark it ready once"));
 }

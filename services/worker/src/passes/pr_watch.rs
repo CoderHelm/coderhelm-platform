@@ -995,7 +995,11 @@ async fn prove_owed(
     // rate goes in as `measured` (`routes::repeat_count`).
     let repeat = routes::repeat_count(
         routes::repeat_asked(&items.join(" "), common::e2e::test_package::REPEAT_RUNS),
-        None,
+        common::e2e::fix_evidence::measured_repeats(
+            super::test_fix::load(state, &c.team_id, &c.run_id)
+                .await
+                .and_then(|ev| ev.ci_rate()),
+        ),
     );
     let target = super::ci_repro::Target {
         team_id: &c.team_id,

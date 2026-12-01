@@ -624,6 +624,17 @@ pub struct QuarantineBody {
     on: bool,
     #[serde(default)]
     reason: Option<String>,
+    /// Who gets the test out of quarantine; the test's owner, else the
+    /// person quarantining it.
+    #[serde(default)]
+    owner: Option<String>,
+    /// The ticket tracking the fix.
+    #[serde(default)]
+    ticket: Option<String>,
+    /// Days until the quarantine expires (`fix_evidence::QUARANTINE_DAYS`
+    /// by default).
+    #[serde(default)]
+    days: Option<i64>,
 }
 
 fn event(from: &str, to: &str, reason: String, actor: &str) -> StateEvent {
@@ -657,6 +668,26 @@ pub async fn quarantine(
     if body.on {
         can_quarantine(&r).map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
         if !r.quarantined {
+            // A quarantine has terms: an owner, a reason, a ticket and an
+            // expiry, shown on the Tests page.
+            let owner = body
+                .owner
+                .clone()
+                .filter(|o| !o.trim().is_empty())
+                .or_else(|| r.owner.clone())
+                .unwrap_or_else(|| claims.email.clone());
+            let why = reason.clone().unwrap_or_else(|| {
+                format!("Quarantined by {} with no reason given.", claims.email)
+            });
+            let terms = common::e2e::fix_evidence::QuarantineTerms::new(
+                &owner,
+                &why,
+                body.ticket.as_deref().unwrap_or(""),
+                chrono::Utc::now(),
+                body.days,
+            )
+            .map_err(|why| fail(StatusCode::BAD_REQUEST, &why))?;
+            r.care.quarantine_terms = Some(terms);
             quarantine::enter(&mut r, chrono::Utc::now(), &claims.email);
             let from = r.health.as_str().to_string();
             r.events.push(event(
@@ -670,6 +701,7 @@ pub async fn quarantine(
         r.quarantined = false;
         r.quarantined_since = None;
         r.quarantined_by = None;
+        r.care.quarantine_terms = None;
         let to = r.health.as_str().to_string();
         r.events.push(event(
             "quarantined",
@@ -710,6 +742,7 @@ pub async fn pin(
         r.quarantined = false;
         r.quarantined_since = None;
         r.quarantined_by = None;
+        r.care.quarantine_terms = None;
         let to = r.health.as_str().to_string();
         r.events.push(event(
             "quarantined",

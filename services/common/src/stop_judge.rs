@@ -30,8 +30,10 @@
 //! One call on the strongest configured model at high effort, structured
 //! output ([`judge`]). An answer that breaks the rules above is asked again
 //! once, with the schema and what was wrong; a second bad answer falls back
-//! deterministically ([`fallback`]): proceed for reversible work, never to
-//! asking a person.
+//! deterministically ([`fallback`]): never to asking a person, and never
+//! to a weaker verdict than the step proposed (a proposed request for
+//! changes stands; other reversible work proceeds), worded as CoderHelm's
+//! own failure.
 //!
 //! The only way to get a [`Judged`] is from [`judge`], and the code that asks
 //! a person, sets `needs_input`, requests changes or starts another loop takes
@@ -917,29 +919,43 @@ pub fn validate(p: &Picture, v: &Value) -> Result<Verdict, String> {
     }
 }
 
-/// The answer when the model gave none that keeps the rules. Never an ask:
-/// reversible work proceeds; work that can't be undone holds on the step's
-/// own reason.
-pub fn fallback(p: &Picture, why: &str) -> Verdict {
-    if p.reversible {
-        Verdict::Proceed {
-            assumption: format!(
-                "the stop judge had no usable answer ({}), so the work went ahead as planned \
-                 instead of stopping on: {}",
-                crate::truncate_str(why.trim(), 200),
-                crate::truncate_str(p.reason.trim(), 300)
-            ),
-        }
-    } else {
+/// How a decision the judge couldn't make reads: CoderHelm's own failure,
+/// never the work's or the person's.
+pub const JUDGE_FAILED: &str =
+    "CoderHelm's stop judge failed on this decision; that is CoderHelm's problem to fix, \
+     not this change's";
+
+/// The answer when the model gave none that keeps the rules. Never an ask,
+/// and never a weaker verdict than the step proposed:
+///
+/// - a proposed request for changes ([`Kind::Block`]) stands as the review
+///   proposed it. The judge exists to lift a block on the whole picture; a
+///   judge that failed has lifted nothing, so the review is not turned into
+///   an approval by an outage;
+/// - other reversible work proceeds, as it would have without the judge;
+/// - work that can't be undone holds on the step's own reason.
+///
+/// What failed (an API error, say) is kept in [`Source::Fallback`], logged
+/// once and recorded with the decision; it never reaches the words a person
+/// reads, which say only that CoderHelm's judge failed ([`JUDGE_FAILED`]).
+pub fn fallback(p: &Picture) -> Verdict {
+    if p.kind() == Kind::Block || !p.reversible {
         Verdict::Hold(Hold {
             blocker: format!(
-                "{} (the step can't be undone and the stop judge had no usable answer)",
+                "{} ({JUDGE_FAILED}, so the step's own decision stands)",
                 crate::truncate_str(p.reason.trim(), 300)
             ),
             evidence: Vec::new(),
             category: None,
             location: String::new(),
         })
+    } else {
+        Verdict::Proceed {
+            assumption: format!(
+                "the work went ahead as planned instead of stopping on: {} ({JUDGE_FAILED})",
+                crate::truncate_str(p.reason.trim(), 300)
+            ),
+        }
     }
 }
 
@@ -1090,14 +1106,14 @@ pub async fn judge<M: JudgeModel>(model: &M, picture: Picture) -> Judged {
             match checked {
                 Ok(verdict) => make(verdict, Source::ModelReasked, replies),
                 Err(e) => make(
-                    fallback(&picture, &e),
+                    fallback(&picture),
                     Source::Fallback(format!("{problem}; then {e}")),
                     replies,
                 ),
             }
         }
         Err(e) => make(
-            fallback(&picture, &e),
+            fallback(&picture),
             Source::Fallback(format!("{problem}; then no answer: {e}")),
             replies,
         ),
@@ -1289,6 +1305,39 @@ mod tests {
         let j = run(judge(&m, p));
         assert!(j.hold().is_some());
         assert!(j.question().is_none());
+    }
+
+    #[test]
+    fn a_failed_judge_never_turns_a_request_for_changes_into_an_approval() {
+        let api_400 = || {
+            Err(
+                "Anthropic API error (400): invalid_request_error: a sampling value the model \
+                 rejects"
+                    .to_string(),
+            )
+        };
+        let m = Recorded::new(vec![api_400(), api_400()]);
+        let j = run(judge(&m, picture(Kind::Block)));
+        // The review's own verdict stands: a hold the chokepoint lets post.
+        assert!(j.hold().is_some(), "{:?}", j.verdict());
+        assert!(!j.proceeds());
+        assert!(j.assumption().is_none());
+        // Reported once, as CoderHelm's own failure: the API error is in the
+        // source (logged and recorded), never in the words a person reads.
+        let Source::Fallback(why) = j.source() else {
+            panic!("{:?}", j.source());
+        };
+        assert!(why.contains("Anthropic API error (400)"));
+        let words = j.hold_words().unwrap();
+        assert!(words.contains(JUDGE_FAILED), "{words}");
+        assert!(!words.contains("API error"), "{words}");
+        // Other reversible work proceeds, worded the same way.
+        let m = Recorded::new(vec![api_400(), api_400()]);
+        let j = run(judge(&m, picture(Kind::Stop)));
+        let a = j.assumption().unwrap();
+        assert!(a.contains(JUDGE_FAILED), "{a}");
+        assert!(!a.contains("API error"), "{a}");
+        assert_eq!(j.open_item().unwrap().matches(JUDGE_FAILED).count(), 1);
     }
 
     #[test]

@@ -1014,14 +1014,10 @@ mod tests {
         assert_eq!(p.code, "stack_failed");
         assert!(p.message.contains("cannot be found"));
         // One action for an AWS admin, never "press Update again".
-        assert!(
-            p.fix.starts_with("An AWS admin in account 111122223333"),
-            "{}",
-            p.fix
-        );
-        assert!(p.fix.contains("deletes the stack"), "{}", p.fix);
-        assert!(!p.fix.to_lowercase().contains("press update"), "{}", p.fix);
-        assert_eq!(crate::rendered::person_text(&p.fix), None, "{}", p.fix);
+        assert!(p.fix.starts_with("An AWS admin in account 111122223333"));
+        assert!(p.fix.contains("deletes the stack"));
+        assert!(!p.fix.to_lowercase().contains("press update"));
+        assert_eq!(crate::rendered::person_text(&p.fix), None);
         for status in ["UPDATE_ROLLBACK_COMPLETE", "UPDATE_ROLLBACK_FAILED"] {
             let f = stack_failed_fix(
                 status,
@@ -1029,8 +1025,8 @@ mod tests {
                 "111122223333",
                 "us-east-1",
             );
-            assert!(!f.contains("deletes"), "{f}");
-            assert_eq!(crate::rendered::person_text(&f), None, "{f}");
+            assert!(!f.contains("deletes"));
+            assert_eq!(crate::rendered::person_text(&f), None);
         }
         // A rollback still running: no update, no delete, only a wait.
         for status in [
@@ -1044,9 +1040,9 @@ mod tests {
                 "111122223333",
                 "us-east-1",
             );
-            assert!(!f.contains("deletes") && !f.contains("update again"), "{f}");
-            assert!(f.contains("checks again by itself"), "{f}");
-            assert_eq!(crate::rendered::person_text(&f), None, "{f}");
+            assert!(!f.contains("deletes") && !f.contains("update again"));
+            assert!(f.contains("checks again by itself"));
+            assert_eq!(crate::rendered::person_text(&f), None);
         }
         c.update_stack = UpdateStack::NotFound;
         assert!(c.problem(false).is_none());
