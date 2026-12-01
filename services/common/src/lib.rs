@@ -31,6 +31,7 @@ pub mod code_map;
 /// run's upload, silently resurrecting deleted memories).
 pub mod memlock;
 pub mod model_access;
+pub mod model_caps;
 pub mod model_ids;
 /// Non-functional checklists a plan answers when its change reaches
 /// infrastructure, performance, data, security or observability.
@@ -445,22 +446,17 @@ pub fn stateless_s2s_token_mode_from(v: Option<&str>) -> Option<&'static str> {
 }
 
 /// True for Claude models that think on every request (Opus 5.x, Sonnet 5.x,
-/// Fable, Mythos). They reject non-default sampling params, `budget_tokens` and
-/// disabled thinking, lead responses with `thinking` blocks that must be echoed
-/// back unchanged, and default to effort "medium"/"high" per model — so callers
-/// set effort explicitly and never send `temperature`. Judged on the
-/// canonical id ([`usage::normalize_model`]), so a Bedrock id
+/// Fable, Mythos). They lead responses with `thinking` blocks that must be
+/// echoed back unchanged, reject `budget_tokens` and disabled thinking, and
+/// default to effort "medium"/"high" per model, so callers set effort
+/// explicitly. Read from the one model table ([`model_caps`]), which also
+/// says which sampling parameters a model takes: a separate question (Opus
+/// 4.7 and 4.8 aren't always thinking and still reject `temperature`).
+/// Judged on the canonical id ([`usage::normalize_model`]), so a Bedrock id
 /// (`us.anthropic.claude-opus-5-5`, `global.…`, `anthropic.…-v1:0`) is the
 /// same model as its Anthropic API id.
 pub fn is_always_thinking_model(model_id: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "claude-opus-5",
-        "claude-sonnet-5",
-        "claude-fable-",
-        "claude-mythos-",
-    ];
-    let id = usage::normalize_model(model_id);
-    PREFIXES.iter().any(|p| id.starts_with(p))
+    model_caps::caps(model_id).always_thinking
 }
 
 use sha2::{Digest, Sha256};
