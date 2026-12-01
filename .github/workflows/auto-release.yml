@@ -150,7 +150,7 @@ jobs:
     outputs:
       reports: ${{ steps.read.outputs.reports }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-evidence
           role-duration-seconds: 900
@@ -378,7 +378,7 @@ jobs:
           if exists "$TAG"; then echo "::error::$TAG exists already; a release tag is never re-cut or moved"; exit 1; fi
           printf 'coderhelm-release-tag v1\nrepository %s\ntag %s\ncommit %s\n' "$GITHUB_REPOSITORY" "$TAG" "$COMMIT" > "$RUNNER_TEMP/$TAG.release-tag"
           cat "$RUNNER_TEMP"/*.release-tag
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.4.1
       - name: Sign the statements
@@ -418,7 +418,7 @@ jobs:
       - id: app
         name: The release-tag App's token
         if: vars.RELEASE_TAG_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_TAG_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_TAG_APP_KEY }}
@@ -579,7 +579,7 @@ jobs:
           done
           [ "$conclusion" = success ] || { echo "::error::the Release run on $TAG ended: $conclusion"; exit 1; }
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.4.1
       # The published release, downloaded from GitHub, checks out as an
@@ -614,7 +614,7 @@ jobs:
           sparse-checkout-cone-mode: false
       # Same roles and same writes as release.yml's maintainer path: templates
       # are created once and never replaced, the pointers only move forward.
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-publisher
           role-duration-seconds: 900
@@ -648,7 +648,7 @@ jobs:
           bash .github/scripts/publish-once.sh "$L"
           curl --proto =https -fsSL "https://$PUBLIC_BUCKET.s3.amazonaws.com/launch/$TAG/coderhelm.json" | cmp -s - "$d/coderhelm.json" \
             || { echo "::error::the template in S3 is not the signed coderhelm.json"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-latest
           role-duration-seconds: 900
