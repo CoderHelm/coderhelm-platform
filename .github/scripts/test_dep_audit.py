@@ -64,6 +64,13 @@ class NpmTest(unittest.TestCase):
         self.assertEqual(len(a.npm_findings(report)), 3)
         self.assertEqual({f[2] for f in a.npm_findings(report, {"next", "react"})}, {"next"})
 
+    def test_an_audit_that_did_not_run_fails(self):
+        with self.assertRaises(SystemExit):
+            a.npm_report({"error": {"code": "ENOAUDIT", "summary": "unreachable"}}, "x")
+        with self.assertRaises(SystemExit):
+            a.npm_report({}, "x")
+        self.assertEqual(a.npm_report({"metadata": {}}, "x"), {"metadata": {}})
+
     def test_an_ignored_advisory_passes(self):
         found = a.npm_findings(self.REPORT)
         self.assertEqual(a.failing(found, {"GHSA-aaaa-bbbb-cccc"}, a.FAILING_NPM), [])

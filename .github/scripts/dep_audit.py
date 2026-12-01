@@ -121,10 +121,18 @@ def _json(cmd, cwd):
         raise SystemExit(f"{' '.join(cmd)} in {cwd} printed no report (exit {p.returncode})")
 
 
+def npm_report(report, where):
+    """`report`, or exit when npm printed an error instead of an audit (the
+    registry unreachable, say): an audit that didn't run never passes."""
+    if "error" in report or not ("vulnerabilities" in report or "metadata" in report):
+        raise SystemExit(f"npm audit in {where} did not run: {json.dumps(report.get('error', report))[:500]}")
+    return report
+
+
 def audit_npm(directory):
     d = ROOT / directory
     if (d / "package-lock.json").exists():
-        return npm_findings(_json(["npm", "audit", "--json"], d))
+        return npm_findings(npm_report(_json(["npm", "audit", "--json"], d), directory))
     with tempfile.TemporaryDirectory() as tmp:
         shutil.copy(d / "package.json", tmp)
         manifest = json.loads((d / "package.json").read_text())
@@ -140,7 +148,7 @@ def audit_npm(directory):
         if p.returncode:
             sys.stderr.write(p.stdout + p.stderr)
             raise SystemExit(f"could not resolve {directory}/package.json into a lockfile")
-        return npm_findings(_json(["npm", "audit", "--json"], tmp), named)
+        return npm_findings(npm_report(_json(["npm", "audit", "--json"], tmp), directory), named)
 
 
 def main(argv):
