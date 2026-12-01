@@ -21,7 +21,8 @@
 //! with the waiting run's plan and branch when its plan wasn't what stopped
 //! it, and the waiting run marked as superseded by the new one. Only a run
 //! still waiting is woken (a conditional write), so two events never start
-//! two runs.
+//! two runs. A run whose new run couldn't be queued is put back to waiting
+//! (`common::run_wake::put_back`), so a later event or a Retry starts it.
 
 use std::collections::HashMap;
 
@@ -163,24 +164,53 @@ pub async fn wake_team(
     started
 }
 
-/// Starts the waiting run `item` again: its ticket, as a person's Retry
-/// would, after the run is marked superseded (only while it still waits).
+/// Starts the waiting run `item` again as a person's Retry would, after the
+/// run is marked superseded (only while it still waits): a security fix
+/// run as a new request for its unit's findings as they stand now (the
+/// Retry's own decision, `security::retry_event`), any other run as its
+/// ticket again. When the new run can't be queued, the waiting run is put
+/// back to waiting (`common::run_wake::put_back`).
 async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> bool {
     let run_id = text(item, "run_id").to_string();
-    let mut ticket =
-        match super::api::retry_message_as(state, team_id, "CoderHelm".to_string(), None, item)
+    let ticket_id = text(item, "ticket_id").to_string();
+    let start = match super::security::retry_event(state, team_id, &ticket_id, "CoderHelm").await {
+        Some(event) => Start::Security(event),
+        None => {
+            let mut ticket = match super::api::retry_message_as(
+                state,
+                team_id,
+                "CoderHelm".to_string(),
+                None,
+                item,
+            )
             .await
-        {
-            Ok(t) => t,
-            Err(_) => {
-                warn!(
-                    run_id,
-                    "A waiting run's ticket couldn't be read to start it again"
-                );
-                return false;
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    warn!(
+                        run_id,
+                        "A waiting run's ticket couldn't be read to start it again"
+                    );
+                    return false;
+                }
+            };
+            ticket.resume_from = resumed_from(item);
+            match serde_json::to_string(&WorkerMessage::Ticket(ticket)) {
+                Ok(b) => Start::Ticket(b),
+                Err(e) => {
+                    warn!(run_id, error = %e, "Could not serialize the woken run's ticket");
+                    return false;
+                }
             }
-        };
-    ticket.resume_from = resumed_from(item);
+        }
+    };
+    let woken = common::run_ending::gate(
+        &run_id,
+        &common::run_ending::superseded(&format!(
+            "the run CoderHelm started by itself when {what}"
+        )),
+    );
+    let woken_at = chrono::Utc::now().to_rfc3339();
     // Only a run still waiting: a second event, or a person's Retry
     // meanwhile, already started it.
     let ended = state
@@ -192,48 +222,57 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
         .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
         .condition_expression("#status = :waiting")
         .expression_attribute_names("#status", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                &run_id,
-                &common::run_ending::superseded(&format!(
-                    "the run CoderHelm started by itself when {what}"
-                )),
-            ),
-        )
+        .run_status(":s", &woken)
         .expression_attribute_values(":waiting", AttributeValue::S(run_wake::WAITING.into()))
-        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":t", AttributeValue::S(woken_at.clone()))
         .send()
         .await;
     if ended.is_err() {
         info!(run_id, "Waiting run already moved on — not started again");
         return false;
     }
-    super::api::delete_ticket_lock(state, team_id, &ticket.ticket_id).await;
-    let body = match serde_json::to_string(&WorkerMessage::Ticket(ticket)) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(run_id, error = %e, "Could not serialize the woken run's ticket");
-            return false;
+    let queued = match start {
+        Start::Security(event) => super::security::queue_retry(state, event).await.is_ok(),
+        Start::Ticket(body) => {
+            super::api::delete_ticket_lock(state, team_id, &ticket_id).await;
+            match state
+                .sqs
+                .send_message()
+                .queue_url(&state.config.ticket_queue_url)
+                .message_body(body)
+                .send()
+                .await
+            {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(run_id, error = %e, "Could not queue the woken run's ticket");
+                    false
+                }
+            }
         }
     };
-    match state
-        .sqs
-        .send_message()
-        .queue_url(&state.config.ticket_queue_url)
-        .message_body(body)
-        .send()
-        .await
-    {
-        Ok(_) => {
-            info!(run_id, what, "Waiting run started again by itself");
-            true
-        }
-        Err(e) => {
-            warn!(run_id, error = %e, "Could not queue the woken run's ticket");
-            false
-        }
+    if queued {
+        info!(run_id, what, "Waiting run started again by itself");
+        return true;
     }
+    // Back to waiting, so the next event or a Retry starts it.
+    run_wake::put_back(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        item,
+        woken.sri_attr(),
+        &woken_at,
+    )
+    .await;
+    false
+}
+
+/// What a woken run is started again with.
+enum Start {
+    /// A security fix run's new request for its unit's findings.
+    Security(crate::models::SecurityEventMessage),
+    /// The ticket message, serialized for the queue.
+    Ticket(String),
 }
 
 /// A run of the team by id.

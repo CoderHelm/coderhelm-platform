@@ -177,7 +177,8 @@ pub fn is_command(how: &str) -> bool {
 /// what to run; the unblock is what lets CoderHelm run it.
 pub fn one_way(unblock: &str) -> String {
     let t = one_line(unblock);
-    let low = t.to_lowercase();
+    // ASCII-only, so an offset found here is a char boundary in `t`.
+    let low = t.to_ascii_lowercase();
     let cut = [
         ", or run the command yourself",
         " or run the command yourself",
