@@ -991,7 +991,12 @@ async fn prove_owed(
         return Performed::Settled;
     }
     let tests = owed_tests(state, c, &items).await;
-    let repeat = routes::repeat_asked(&items.join(" "), common::e2e::test_package::REPEAT_RUNS);
+    // The review's count; a count measured from the test's own failure
+    // rate goes in as `measured` (`routes::repeat_count`).
+    let repeat = routes::repeat_count(
+        routes::repeat_asked(&items.join(" "), common::e2e::test_package::REPEAT_RUNS),
+        None,
+    );
     let target = super::ci_repro::Target {
         team_id: &c.team_id,
         run_id: &c.run_id,
