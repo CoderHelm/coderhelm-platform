@@ -109,8 +109,14 @@ pub struct HandBack {
 
 impl HandBack {
     /// `None` without a need: a hand-back says exactly what is needed.
+    /// `None` too when the need names a limit CoderHelm owns (its sandbox,
+    /// allowlist, budgets, tools, CI usage, labels, tests or reads,
+    /// `person_only::own_subject`): that is never a person's.
     pub fn new(why: HumanOnly, need: &str) -> Option<HandBack> {
         let n = need.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !n.is_empty() && typed(why) && crate::person_only::of_human_only(why, &n).is_err() {
+            return None;
+        }
         (!n.is_empty()).then(|| HandBack {
             why,
             need: crate::truncate_str(&n, 600).to_string(),
@@ -170,6 +176,21 @@ impl HandBack {
     }
 }
 
+/// Reasons whose need is something a person is asked for (and so goes
+/// through `person_only`). The others record what already happened (a
+/// person's action, the usage limit, another holder) or are the recovery
+/// ladder's own end (`Unrepaired`).
+fn typed(why: HumanOnly) -> bool {
+    matches!(
+        why,
+        HumanOnly::Credential
+            | HumanOnly::MissingAccess
+            | HumanOnly::ProductDecision
+            | HumanOnly::AmbiguousTicket
+            | HumanOnly::Approval
+    )
+}
+
 /// Reads a reason on the list from words a run, a check or the judge wrote.
 /// `None` when they name none, which is the case for every stall, red
 /// check, tool error, time limit or budget, and for a read the team's
@@ -177,6 +198,11 @@ impl HandBack {
 /// (`aws_role_reads`), asked once for the whole install, never a run's wait.
 pub fn human_only_in(text: &str) -> Option<HumanOnly> {
     if crate::aws_role_reads::is_install_grant(text) {
+        return None;
+    }
+    // Words about CoderHelm's own limits name no reason, whatever else they
+    // say ("grant access ... to CoderHelm's sandbox allowlist").
+    if crate::person_only::own_subject(text).is_some() {
         return None;
     }
     let t = text.to_lowercase();
@@ -271,6 +297,18 @@ mod tests {
             human_only_in("It needs the API key for the payments sandbox"),
             Some(HumanOnly::Credential)
         );
+    }
+
+    #[test]
+    fn coderhelms_own_limits_are_never_a_hand_back() {
+        for t in [
+            "Grant access: add staging.acme-books.example to CoderHelm's sandbox network allowlist",
+            "No access to the preview from the sandbox: net::ERR_TUNNEL_CONNECTION_FAILED",
+            "The e2e workflow has no repeat input; run the test 20 times yourself",
+        ] {
+            assert_eq!(human_only_in(t), None, "{t}");
+            assert!(HandBack::new(HumanOnly::MissingAccess, t).is_none(), "{t}");
+        }
     }
 
     #[test]
