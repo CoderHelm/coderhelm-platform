@@ -50,7 +50,7 @@ sha2 = { version = "0.10", features = ["oid"] }
 # for HMAC, on digest 0.10).
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 sha1_rsa = { package = "sha1", version = "0.11", features = ["oid"] }
-sha1 = { version = "0.10", features = ["oid"] }
+sha1 = { version = "0.11", features = ["oid"] }
 x509-cert = "0.2"
 hex = "0.4"
 base64 = "0.22"
