@@ -20,7 +20,7 @@
 //
 // detect(root, { routes }) -> { dispatchers: [{ file, route, base, screens: [...], sections: [...] }] }
 import path from 'node:path';
-import { listFiles, read, stripComments, closeOf, objectEntries, lineIndex, makeResolver, isTest } from '../lib/text.mjs';
+import { listFiles, read, stripComments, closeOf, objectEntries, lineIndex, makeResolver, isTest, escapeRe } from '../lib/text.mjs';
 
 const P = path.posix;
 const CODE = /\.(tsx?|jsx?|mjs|cjs|vue|astro|svelte|mdx)$/;
@@ -140,7 +140,7 @@ export function detect(root, { routes = [], maxDepth = 3, maxFiles = 40000 } = {
     let out = null;
     const own = name === 'default'
       ? /\bexport\s+default\s+(?:async\s+)?(?:function|class)?\s*([A-Za-z_$][\w$]*)?/.exec(s)
-      : new RegExp(`(?:^|[^\\w$.])(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function\\s*\\*?\\s*|class\\s+|const\\s+|let\\s+|var\\s+)${name.replace(/\$/g, '\\$')}\\b`).exec(s);
+      : new RegExp(`(?:^|[^\\w$.])(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function\\s*\\*?\\s*|class\\s+|const\\s+|let\\s+|var\\s+)${escapeRe(name)}\\b`).exec(s);
     if (own) {
       const at = own.index + Math.max(0, own[0].search(/(?:export|default|async|function|class|const|let|var)\b/));
       // `const X = dynamic(() => import('./x'))`, `lazy(() => import('./x'))`, `export default X`
@@ -263,7 +263,7 @@ export function detect(root, { routes = [], maxDepth = 3, maxFiles = 40000 } = {
         if (ents.length < 3 && !isMap) { if (comps.length < 2) continue; }
         if (comps.length < Math.max(2, ents.length * 0.7)) continue;
         const after = s.slice(span[1], span[1] + 160);
-        const used = new RegExp(`\\b${name.replace(/\$/g, '\\$')}\\s*(?:\\?\\.)?(?:\\[([^\\]]{1,120})\\]|\\.get\\(([^)]{1,120})\\))`).exec(s);
+        const used = new RegExp(`\\b${escapeRe(name)}\\s*(?:\\?\\.)?(?:\\[([^\\]]{1,120})\\]|\\.get\\(([^)]{1,120})\\))`).exec(s);
         const typed = /^\s*[\])]*\s*\}?\s*(satisfies|as)\s+(?:Record|Partial<Record|\{\s*\[)/.test(after) || /Record<\s*[\w.]*(Type|Kind)/.test(m[0]);
         if (!used && !typed) continue;
         const keyExpr = (used?.[1] || used?.[2] || '').replace(/\s+as\s+.*$/s, '');
@@ -403,7 +403,7 @@ export function detect(root, { routes = [], maxDepth = 3, maxFiles = 40000 } = {
       if (pc > po) {
         const params = text.slice(po + 1, pc), body = text.slice(pc + 1);
         const bound = [...params.matchAll(/(?:^|[{,(]\s*)(?:[\w$]+\s*:\s*)?([A-Za-z_$][\w$]*)\s*(?=[,})=]|$)/g)].map((m) => m[1]).filter((n) => !n.startsWith('_'));
-        x.stub = !/<[A-Z]/.test(body) && !/\b(?:createElement|h)\(\s*[A-Z]/.test(body) && !bound.some((n) => new RegExp(`\\b${n.replace(/\$/g, '\\$')}\\b`).test(body));
+        x.stub = !/<[A-Z]/.test(body) && !/\b(?:createElement|h)\(\s*[A-Z]/.test(body) && !bound.some((n) => new RegExp(`\\b${escapeRe(n)}\\b`).test(body));
       }
     }
     // two types with the same URL pattern and renderer are one screen; two different screens never share a URL

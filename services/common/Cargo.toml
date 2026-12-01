@@ -43,7 +43,7 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["default-ht
 ring = "0.17"
 zeroize = "1"
 base64 = "0.22"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 # mcp_remote: PKCE verifiers and OAuth state values
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -86,7 +86,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 # live::tools: tool definitions written as YAML in a repo
 serde_yaml = "0.9"
 # e2e: JUnit XML test reports
-quick-xml = "0.37"
+quick-xml = "0.41"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a", "http-1x"] }
 # waf_logs: a web ACL's log objects (gzip JSON lines) read straight from its bucket
 flate2 = "1"

@@ -382,7 +382,7 @@
           "secret": {
             "description": "`whsec_` and 32 random bytes in base64. Verify signatures with it.",
             "examples": [
-              "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD7vS8nSUIQ2c="
+              "whsec_example_current_secret"
             ],
             "type": "string"
           }
@@ -3902,7 +3902,7 @@
           "secret": {
             "description": "The new secret. Requests are signed with it from now on.",
             "examples": [
-              "whsec_k0q8vX2mZp5Rr3t1YbN6cH9dLwE4fJ7aS1uG0iT2oQs="
+              "whsec_example_rotated_secret"
             ],
             "type": "string"
           }
@@ -6368,7 +6368,7 @@
           "secret": {
             "description": "The current secret.",
             "examples": [
-              "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD7vS8nSUIQ2c="
+              "whsec_example_current_secret"
             ],
             "type": "string"
           }

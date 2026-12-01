@@ -377,7 +377,12 @@ fn docx(bytes: &[u8]) -> Result<Extracted, String> {
                 _ => {}
             },
             Ok(Event::Text(t)) if in_text => {
-                if let Ok(s) = t.unescape() {
+                if let Ok(s) = t.decode() {
+                    para.push_str(&s);
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_text => {
+                if let Some(s) = crate::xml_text::reference(&r) {
                     para.push_str(&s);
                 }
             }
@@ -464,7 +469,12 @@ fn shared_strings(xml: &str) -> Vec<String> {
                 _ => {}
             },
             Ok(Event::Text(t)) if in_t => {
-                if let Ok(s) = t.unescape() {
+                if let Ok(s) = t.decode() {
+                    cur.push_str(&s);
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_t => {
+                if let Some(s) = crate::xml_text::reference(&r) {
                     cur.push_str(&s);
                 }
             }
@@ -539,7 +549,12 @@ fn sheet_rows(xml: &str, shared: &[String]) -> Vec<String> {
                 _ => {}
             },
             Ok(Event::Text(t)) if in_value => {
-                if let Ok(s) = t.unescape() {
+                if let Ok(s) = t.decode() {
+                    cell.push_str(&s);
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_value => {
+                if let Some(s) = crate::xml_text::reference(&r) {
                     cell.push_str(&s);
                 }
             }

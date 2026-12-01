@@ -423,6 +423,7 @@ pub mod unsubscribe;
 pub mod usage;
 pub mod web_domains;
 pub mod work_usage;
+pub mod xml_text;
 
 /// GitHub's per-request override for the installation-token format, sent on
 /// `POST /app/installations/{id}/access_tokens`. GitHub is moving installation

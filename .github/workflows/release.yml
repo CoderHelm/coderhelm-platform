@@ -249,6 +249,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: lts/*
+          # A release reads and writes no cache: what it ships is built here,
+          # from this tag and the dashboard commit it names.
+          package-manager-cache: false
 
       # ── MCP proxy ──────────────────────────────────────────────────
       - name: Build the MCP proxy
