@@ -1,20 +1,32 @@
-//! How much of a pull request a push needs reviewed. One PR was reviewed four
-//! times in a day, each a full review ending in the same approval, because
-//! every push started from scratch. Once CoderHelm approved a commit, a later
-//! push is reviewed from that commit: only what changed since. A push that
-//! changed no code or data since then (docs, comments, whitespace) isn't
-//! reviewed at all; the approval stands. A push after a request for changes
-//! still gets a full review, so the whole change is checked again.
+//! How much of a pull request a push needs reviewed, and what a re-review is
+//! told about the commits since the previous one.
+//!
+//! Every review judges the whole pull request: its merge-base diff with the
+//! base branch (base...head), every file, every commit, against its stated
+//! purpose and its ticket. A re-review once read only the hunks changed
+//! since CoderHelm's previous review: its overview described only the newest
+//! commit, its findings sat only on the newest lines, and an approval could
+//! rest on the newest commits alone. Now what changed since the previous
+//! review is a highlight ([`since_last_review_section`]), never the scope.
+//!
+//! A push that leaves the pull request's own change as it was reviewed in
+//! full (merges of the base branch, a rebase onto it), or after an approval
+//! changes no code or data (docs, comments, whitespace), isn't reviewed
+//! again: that full review's verdict is carried (`review_pr::carry_approval`).
+//! What keeps a re-review's cost down is not a narrower scope but reuse: a
+//! part of a review read in parts whose files are byte for byte the ones an
+//! earlier review of the pull request read is not read again
+//! (`common::review_parts::Checkpoint::reuse_unchanged`).
 //!
 //! What a pull request changes is always its merge-base diff with the base
 //! branch, never the diff from a commit CoderHelm reviewed. A pull request
 //! once had the base branch merged in after an approval; the diff from the
 //! approved commit then carried another pull request's file (already on the
 //! base branch, not in this one's change), and the review called it an
-//! unrelated change. A re-review covers only the files whose own change
-//! moved ([`own_files_moved`], [`own_part_of`]), and a finding that calls a
-//! file the pull request doesn't change unrelated or out of scope is
-//! dropped ([`drop_outside_claims`]).
+//! unrelated change. The files named as changed since the previous review
+//! are only those whose own change moved ([`own_files_moved`]), and a
+//! finding that calls a file the pull request doesn't change unrelated or
+//! out of scope is dropped ([`drop_outside_claims`]).
 
 use serde_json::Value;
 
@@ -23,10 +35,12 @@ use super::review_sweep::ReviewRecord;
 /// The webhook trigger of a review started by a push.
 pub const TRIGGER_PUSH: &str = "synchronize";
 
-/// The commit a push's review starts from: the head of CoderHelm's latest
-/// review, when that review approved an earlier commit. `None` means a full
-/// review: not a push, a person's question, no earlier review, or the latest
-/// review asked for changes or questions (a full re-review checks it all).
+/// The commit CoderHelm approved in its latest review, when a push moved
+/// the head past it. The push is still reviewed in full; this commit decides
+/// only whether the approval can be carried unreviewed (nothing but docs,
+/// comments or whitespace changed, or only the base branch came in) and what
+/// the "Since the last review" highlight names. `None`: not a push, a
+/// person's question, no earlier review, or the latest review didn't approve.
 pub fn approved_base(
     trigger: &str,
     is_question: bool,
@@ -43,12 +57,12 @@ pub fn approved_base(
         .then(|| latest.head_sha.clone())
 }
 
-/// The commit a push's re-review starts from when CoderHelm's latest review
-/// of an earlier commit did not approve (it asked for changes, or left
-/// questions): that review's head. The push is then reviewed from there,
-/// only the hunks changed since plus the status of the earlier findings,
-/// instead of the whole PR again. `None` for anything but a push, for a
-/// person's question, a forced full review, the same head, or no earlier
+/// The commit of CoderHelm's latest review of an earlier commit when that
+/// review did not approve (it asked for changes, or left questions). The
+/// push is still reviewed in full; this commit decides only whether the
+/// verdict can be carried (only the base branch came in) and what the
+/// "Since the last review" highlight names. `None` for anything but a push,
+/// a person's question, a forced full review, the same head, or no earlier
 /// review. An approved latest review is [`approved_base`]'s.
 pub fn reviewed_base(
     trigger: &str,
@@ -67,21 +81,100 @@ pub fn reviewed_base(
         .then(|| latest.head_sha.clone())
 }
 
-/// The note a hunks-only re-review's diff starts with.
-pub fn since_review_note(reviewed: &str) -> String {
-    let short = &reviewed[..reviewed.len().min(7)];
+/// What changed since CoderHelm's previous review of an earlier commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinceLastReview {
+    /// The commit that review read.
+    pub reviewed: String,
+    /// That review approved.
+    pub approved: bool,
+    /// The files whose own change moved since ([`own_files_moved`]).
+    pub moved: Vec<String>,
+    /// Every commit since only brings in the base branch.
+    pub only_base: bool,
+}
+
+/// The words every re-review is held to, whatever changed since.
+pub const WHOLE_PR_PASS: &str = "This is a highlight, never the scope. Review the WHOLE pull \
+     request again: every file in the diff below, every commit, against its title, its \
+     description and its ticket, exactly as a first review would. Write the overview for the \
+     whole pull request, never only for these commits. Check every earlier finding against the \
+     code at this head: one still true stays open, one the code now fixes is reported fixed. \
+     The verdict is on the whole pull request: never approve on the strength of the newest \
+     commits alone.";
+
+/// The "Since the last review" section a re-review's prompt carries: which
+/// files moved since the commit CoderHelm reviewed, as a highlight, and
+/// [`WHOLE_PR_PASS`]. Empty for a first review.
+pub fn since_last_review_section(since: Option<&SinceLastReview>) -> String {
+    let Some(s) = since else {
+        return String::new();
+    };
+    let short = &s.reviewed[..s.reviewed.len().min(7)];
+    let verdict = if s.approved {
+        "approved it"
+    } else {
+        "did not approve it"
+    };
+    let what = if s.only_base {
+        "Every commit since only brings in the base branch: the pull request's own change is \
+         the one reviewed then."
+            .to_string()
+    } else if s.moved.is_empty() {
+        "The pull request's own change moved since then; the files are in the diff below."
+            .to_string()
+    } else {
+        let shown = 30;
+        let mut list: Vec<String> = s
+            .moved
+            .iter()
+            .take(shown)
+            .map(|f| format!("`{f}`"))
+            .collect();
+        if s.moved.len() > shown {
+            list.push(format!("and {} more", s.moved.len() - shown));
+        }
+        format!(
+            "Since then the pull request's own change moved in: {}.",
+            list.join(", ")
+        )
+    };
     format!(
-        "(CoderHelm reviewed {short} earlier and did not approve it. This review covers only \
-         what changed since {short}, plus the status of each earlier finding listed under \
-         \"Earlier review threads\"; the rest of the PR was reviewed at {short}. A full review \
-         of the whole PR runs before any approval.)"
+        "\n## Since the last review\nCoderHelm reviewed `{short}` earlier and {verdict}. {what} \
+         {WHOLE_PR_PASS}\n"
     )
 }
 
-/// A hunks-only re-review that would approve doesn't post: the whole PR is
-/// reviewed first, so an approval always rests on a full review.
-pub fn needs_full_before_approval(since_review: bool, verdict: &str) -> bool {
-    since_review && verdict == "APPROVE"
+/// The pull request's commits, oldest first, one headline each, from its
+/// base...head compare: what the overview describes together.
+pub fn commits_section(compare: &Value) -> String {
+    let Some(commits) = compare["commits"].as_array().filter(|c| !c.is_empty()) else {
+        return String::new();
+    };
+    let shown = 40;
+    let mut s = String::from(
+        "\n## The pull request's commits (oldest first)\nThe overview says what all of them do \
+         together, as one change; it never narrates only the newest one.\n",
+    );
+    for c in commits.iter().take(shown) {
+        let sha = c["sha"].as_str().unwrap_or("");
+        let headline = c["commit"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        s.push_str(&format!(
+            "- `{}` {}\n",
+            &sha[..sha.len().min(7)],
+            common::truncate_str(headline, 120)
+        ));
+    }
+    if commits.len() > shown {
+        s.push_str(&format!("- and {} more\n", commits.len() - shown));
+    }
+    s
 }
 
 /// CoderHelm's own PR, a push made by CoderHelm, while the run that owns
@@ -145,6 +238,7 @@ pub fn touches_code(since: &Value) -> bool {
 }
 
 /// Paths that changed code or data in `since`, for the log.
+#[cfg(test)]
 pub fn code_files(since: &Value) -> Vec<String> {
     since["files"]
         .as_array()
@@ -199,6 +293,7 @@ fn own_file_change(f: &Value) -> (Option<String>, String, Option<Vec<String>>) {
 }
 
 /// The paths a compare lists.
+#[cfg(test)]
 pub fn compare_paths(compare: &Value) -> Vec<String> {
     compare["files"]
         .as_array()
@@ -234,29 +329,6 @@ pub fn own_files_moved(at_review: &Value, now: &Value) -> Vec<String> {
             out.push(name);
         }
     }
-    out
-}
-
-/// The part of `since` (the compare from a reviewed commit to the head)
-/// that is the pull request's own: only the files in `moved`
-/// ([`own_files_moved`]). Everything a merge of the base branch brought in
-/// is left out. The compare keeps its status and commits.
-pub fn own_part_of(since: &Value, moved: &[String]) -> Value {
-    let mut out = since.clone();
-    let kept: Vec<Value> = since["files"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|f| {
-                    f["filename"]
-                        .as_str()
-                        .is_some_and(|n| moved.iter().any(|m| m == n))
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    out["files"] = Value::Array(kept);
     out
 }
 
@@ -707,14 +779,45 @@ mod tests {
             None
         );
         assert_eq!(reviewed_base(TRIGGER_PUSH, false, false, &[], "ddd"), None);
-        assert!(since_review_note("ccc1234567").contains("only what changed since ccc1234"));
     }
 
     #[test]
-    fn an_approval_always_rests_on_a_full_review() {
-        assert!(needs_full_before_approval(true, "APPROVE"));
-        assert!(!needs_full_before_approval(true, "REQUEST_CHANGES"));
-        assert!(!needs_full_before_approval(false, "APPROVE"));
+    fn what_changed_since_is_a_highlight_and_the_pass_stays_whole() {
+        assert_eq!(since_last_review_section(None), "");
+        let s = since_last_review_section(Some(&SinceLastReview {
+            reviewed: "ccc1234567".into(),
+            approved: false,
+            moved: vec!["src/shelf.rs".into()],
+            only_base: false,
+        }));
+        assert!(s.contains("## Since the last review"), "{s}");
+        assert!(
+            s.contains("`ccc1234`") && s.contains("`src/shelf.rs`"),
+            "{s}"
+        );
+        assert!(s.contains(WHOLE_PR_PASS));
+        assert!(!s.contains("covers only"), "{s}");
+        let base = since_last_review_section(Some(&SinceLastReview {
+            reviewed: "aaa1234567".into(),
+            approved: true,
+            moved: Vec::new(),
+            only_base: true,
+        }));
+        assert!(base.contains("only brings in the base branch") && base.contains(WHOLE_PR_PASS));
+    }
+
+    #[test]
+    fn the_commits_section_lists_every_commit_oldest_first() {
+        let compare = json!({"commits": [
+            {"sha": "1111111aaaa", "commit": {"message": "Add the shelf filter\n\nbody"}},
+            {"sha": "2222222bbbb", "commit": {"message": "Name the filter's tests"}},
+        ]});
+        let s = commits_section(&compare);
+        let one = s.find("`1111111` Add the shelf filter").unwrap();
+        let two = s.find("`2222222` Name the filter's tests").unwrap();
+        assert!(one < two, "{s}");
+        assert!(!s.contains("body"));
+        assert_eq!(commits_section(&json!({})), "");
     }
 
     #[test]
@@ -772,51 +875,16 @@ mod tests {
         assert_eq!(head_commit_login(&commits, "zzz"), None);
     }
 
-    /// Cost budget: a re-review after a request for changes reads only the
-    /// hunks changed since, so what it sends is a small part of a full
-    /// review's diff. A typical fix push touches one hunk of a 12-file PR.
-    #[test]
-    fn a_hunks_only_re_review_sends_a_fraction_of_the_full_diff() {
-        let hunk = |i: usize| {
-            let mut p = format!("@@ -1,40 +1,40 @@ fn handler_{i}()\n");
-            for l in 0..40 {
-                p.push_str(&format!("-    let value_{l} = old_call_{i}({l});\n"));
-                p.push_str(&format!("+    let value_{l} = new_call_{i}({l}, &ctx);\n"));
-            }
-            p
-        };
-        let full = json!({"status": "ahead", "files": (0..12)
-            .map(|i| file(&format!("src/h{i}.rs"), "modified", Some(&hunk(i))))
-            .collect::<Vec<_>>()});
-        let fix = json!({"status": "ahead", "files": [file(
-            "src/h3.rs",
-            "modified",
-            Some("@@ -7,1 +7,1 @@ fn handler_3()\n-    let value_6 = new_call_3(6, &ctx);\n+    let value_6 = new_call_3(6, &ctx)?;"),
-        )]});
-        let format = crate::passes::review_agent::format_diff;
-        let full_diff = format(&full, 40_000);
-        let since = format!("{}\n{}", since_review_note("ccc1234"), format(&fix, 40_000));
-        // Under a tenth of the full review's diff.
-        assert!(
-            since.len() * 10 < full_diff.len(),
-            "hunks-only {} vs full {}",
-            since.len(),
-            full_diff.len()
-        );
-    }
-
     /// The reviewer uses all of it: its own pushes wait during the run's
-    /// loop, a push after a non-approving review is reviewed from that
-    /// review, and that review never approves without a full one.
+    /// loop, and a push after any earlier review is reviewed in full, with
+    /// what changed since as a highlight.
     #[test]
     fn the_reviewer_wires_the_scopes_in() {
         let src = include_str!("review_pr.rs");
         assert!(src.contains("own_loop_hold(state, &github, &msg, &head_sha).await"));
         assert!(src.contains("super::review_scope::reviewed_base("));
-        assert!(src.contains(
-            "super::review_scope::needs_full_before_approval(since_review.is_some(), verdict)"
-        ));
-        assert!(src.contains("full.full_review = true;"));
+        assert!(src.contains("super::review_scope::since_last_review_section("));
+        assert!(src.contains("super::review_scope::commits_section(&compare)"));
         assert!(include_str!("resume.rs").contains("super::review_pr::review_on_handoff("));
     }
 }

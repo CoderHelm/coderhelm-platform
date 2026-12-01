@@ -2990,24 +2990,20 @@ async fn run_once(
         .open_check(state, &github, &msg, &head_sha, &files_read)
         .await;
 
-    // A push after CoderHelm approved an earlier commit is reviewed from that
-    // commit: only what changed since. One that changed no code or data, or
-    // left the PR's own change as approved (merges of the base branch, or a
-    // rebase onto it), is not reviewed at all and the approval stands. A
-    // push after a review that didn't approve is reviewed from that review's
-    // commit too: only the hunks changed since, with the earlier findings'
-    // status; it never approves without a full review first.
-    let mut review_diff = diff.clone();
-    // What the review reads, for a review read in parts: the note on top of
-    // the diff, and the compare its parts take their files from.
-    let mut diff_prefix = String::new();
-    let mut diff_compare = compare.clone();
+    // Every review judges the whole pull request: its base...head diff,
+    // every file and every commit (`review_scope`). A push after CoderHelm
+    // approved an earlier commit that changed no code or data, or left the
+    // PR's own change as approved (merges of the base branch, or a rebase
+    // onto it), is not reviewed at all and that full review's approval
+    // stands. Any other push is reviewed in full, with what moved since the
+    // previous review named as a highlight, never as the scope.
+    let review_diff = diff.clone();
     // The PR's own change is the one CoderHelm reviewed: every commit since
     // brought in only the base branch (merges of work already merged there,
     // or a rebase onto it).
     let mut own_change_unchanged = false;
-    // The commit a hunks-only re-review starts from.
-    let mut since_review: Option<String> = None;
+    // What changed since CoderHelm's previous review: the highlight.
+    let mut since_last: Option<super::review_scope::SinceLastReview> = None;
     let unconfirmed_in_body = review_agent::unconfirmed_external_facts(pr_body, &[]);
     if let Some(approved) = super::review_scope::approved_base(
         &msg.trigger,
@@ -3119,33 +3115,32 @@ async fn run_once(
                     };
                     return Ok(Outcome::Skipped { reason });
                 } else if own_change_unchanged {
-                    // Reviewed again only to triage the facts the description
-                    // marks unconfirmed: the change itself is the approved one.
-                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, "Only the base branch came in since the approval — re-checking the PR's unconfirmed facts");
-                    diff_prefix = format!(
-                        "(CoderHelm approved {short} earlier. Every commit since only brings in \
-                         the base branch: the PR's own change below is the one approved. Review \
-                         nothing new in it; triage the facts the description marks \
-                         unconfirmed.)\n"
-                    );
-                    review_diff = format!("{diff_prefix}{diff}");
-                } else if let (true, Some(at_approval)) = (ahead, at_approval.as_ref()) {
-                    // Only the PR's own change since the approval: a merge of
-                    // the base branch brings in files this PR doesn't change.
-                    let moved = super::review_scope::own_files_moved(at_approval, &compare);
-                    let own = super::review_scope::own_part_of(&since, &moved);
-                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, files = ?super::review_scope::code_files(&own), left_out = ?super::review_scope::compare_paths(&since).len().saturating_sub(super::review_scope::compare_paths(&own).len()), "Reviewing only the PR's own change since the approval");
-                    diff_prefix = format!(
-                        "(CoderHelm approved {short} earlier. This review covers only what the \
-                         PR's own change (its diff with the merge base) changed since then; the \
-                         rest of the PR was reviewed and approved. Files the base branch \
-                         brought in are not this PR's change and are left out.)\n"
-                    );
-                    review_diff =
-                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
-                    diff_compare = own;
+                    // Reviewed again (the description marks facts
+                    // unconfirmed): the whole pull request, with the note
+                    // that its own change is the one approved.
+                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, "Only the base branch came in since the approval — the whole PR reviewed again for its unconfirmed facts");
+                    since_last = Some(super::review_scope::SinceLastReview {
+                        reviewed: approved.clone(),
+                        approved: true,
+                        moved: Vec::new(),
+                        only_base: true,
+                    });
                 } else {
-                    info!(pr = msg.pr_number, approved = %approved, "Approved commit isn't an ancestor of the head (rebased), or its change couldn't be read, and the change differs — full review");
+                    // The whole pull request is reviewed; the files whose
+                    // own change moved since the approval are named as a
+                    // highlight. A merge of the base branch brings in files
+                    // this PR doesn't change: they are not named.
+                    let moved = match (ahead, at_approval.as_ref()) {
+                        (true, Some(at)) => super::review_scope::own_files_moved(at, &compare),
+                        _ => Vec::new(),
+                    };
+                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, moved = ?moved, "Push after an approval — the whole PR reviewed again, what moved since highlighted");
+                    since_last = Some(super::review_scope::SinceLastReview {
+                        reviewed: approved.clone(),
+                        approved: true,
+                        moved,
+                        only_base: false,
+                    });
                 }
             }
             Err(e) => {
@@ -3226,35 +3221,19 @@ async fn run_once(
                 ),
             });
         }
-        if !own_change_unchanged {
-            match github
-                .get_diff(&msg.repo_owner, &msg.repo_name, &reviewed, &head_sha)
-                .await
-            {
-                Ok(since) if super::review_scope::builds_on(&since) && at_review.is_some() => {
-                    // Only the PR's own change since that review: a merge of
-                    // the base branch brings in files this PR doesn't change.
-                    let moved = super::review_scope::own_files_moved(
-                        at_review.as_ref().unwrap_or(&serde_json::Value::Null),
-                        &compare,
-                    );
-                    let own = super::review_scope::own_part_of(&since, &moved);
-                    info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, files = ?super::review_scope::code_files(&own), "Reviewing only the hunks of the PR's own change since the previous review");
-                    diff_prefix =
-                        format!("{}\n", super::review_scope::since_review_note(&reviewed));
-                    review_diff =
-                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
-                    diff_compare = own;
-                    since_review = Some(reviewed.clone());
-                }
-                Ok(_) => {
-                    info!(pr = msg.pr_number, reviewed = %reviewed, "Reviewed commit isn't an ancestor of the head (rebased) — full review");
-                }
-                Err(e) => {
-                    warn!(pr = msg.pr_number, error = %e, "Could not read the diff since the previous review — full review");
-                }
-            }
-        }
+        // The whole pull request is reviewed again; the files whose own
+        // change moved since that review are named as a highlight.
+        let moved = match at_review.as_ref() {
+            Some(at) if !own_change_unchanged => super::review_scope::own_files_moved(at, &compare),
+            _ => Vec::new(),
+        };
+        info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, moved = ?moved, "Push after a review that didn't approve — the whole PR reviewed again, what moved since highlighted");
+        since_last = Some(super::review_scope::SinceLastReview {
+            reviewed: reviewed.clone(),
+            approved: false,
+            moved,
+            only_base: own_change_unchanged,
+        });
     }
     // Fold this team's past 👎 feedback into the prompt so the reviewer learns and
     // stops repeating rejected comment styles ("leave comments to learn").
@@ -3613,8 +3592,12 @@ async fn run_once(
     let review_round = super::review_policy::round(&records, &head_sha);
     let history_context =
         super::review_policy::prompt_section(same_head_before.as_ref(), &review_round);
+    // What changed since the previous review is a highlight; the PR's
+    // commits, all of them, are what the overview describes.
+    let since_context = super::review_scope::since_last_review_section(since_last.as_ref());
+    let commits_context = super::review_scope::commits_section(&compare);
     let prior_context = format!(
-        "{prior_context}{label_context}{tests_context}{reconcile_context}{history_context}"
+        "{prior_context}{label_context}{tests_context}{reconcile_context}{history_context}{commits_context}{since_context}"
     );
 
     // Repository history through the GitHub App: no setup.
@@ -3743,12 +3726,26 @@ async fn run_once(
     // that fits one pass is read in one, as always; a larger one in parts,
     // across as many invocations as it needs, from the checkpoint the job
     // carries. One review and one verdict come out of it either way.
-    let part_files = common::review_parts::Changed::from_compare(&diff_compare);
+    let part_files = common::review_parts::Changed::from_compare(&compare);
     let mut checkpoint = common::review_parts::resume_or_plan(
         msg.review_checkpoint.as_ref(),
         &head_sha,
         &part_files,
     );
+    // A part whose files are byte for byte the ones an earlier review of
+    // this pull request read takes that reading's answers instead of being
+    // read again: the cost of a re-review comes down without narrowing it.
+    // The earlier findings' status is always read fresh at this head.
+    let reused = checkpoint
+        .reuse_unchanged(
+            &PartAnswers { state, msg: &msg },
+            &common::review_parts::file_contents(&compare),
+            &part_answers_salt(title, pr_body),
+        )
+        .await;
+    if reused > 0 {
+        info!(pr = msg.pr_number, head = %head_sha, reused, parts = checkpoint.total(), "Parts of unchanged files taken from an earlier reading of this pull request");
+    }
     if !checkpoint.whole() {
         info!(pr = msg.pr_number, head = %head_sha, parts = checkpoint.total(), done = checkpoint.done(), step = checkpoint.steps, "Review read in parts");
     }
@@ -3763,8 +3760,8 @@ async fn run_once(
             title,
             pr_body,
             whole_diff: &review_diff,
-            diff_prefix: &diff_prefix,
-            diff_compare: &diff_compare,
+            diff_prefix: "",
+            diff_compare: &compare,
             files: &part_files,
             instructions_block: &instructions_block,
             graphs: &graphs,
@@ -4405,9 +4402,10 @@ async fn run_once(
     } else {
         Vec::new()
     };
-    // A hunks-only re-review reports the earlier findings by status, not as
-    // findings again: those still open that hold the merge stay listed.
-    if self_authored && since_review.is_some() {
+    // Earlier findings are reported by status, not as findings again: those
+    // still open that hold the merge stay listed, whatever commit added the
+    // code they are about.
+    if self_authored {
         for t in prior_threads
             .iter()
             .filter(|t| !fixed_threads.iter().any(|f| f.id == t.id))
@@ -4563,40 +4561,6 @@ async fn run_once(
         review_judged = Some(judged);
     }
     let verdict = final_verdict.event();
-    // A hunks-only re-review never approves: the whole PR is reviewed first.
-    if super::review_scope::needs_full_before_approval(since_review.is_some(), verdict) {
-        let mut full = msg.clone();
-        full.full_review = true;
-        full.dedup_key = format!("full#{head_sha}");
-        // Its model calls are already on the team's counters (per call).
-        if enqueue_review(state, &full, 0).await {
-            info!(pr = msg.pr_number, head = %head_sha, "Hunks-only re-review found nothing holding the merge — full review queued before approving");
-            live_job
-                .hand_off_check(
-                    state,
-                    &msg,
-                    &full.dedup_key,
-                    chrono::Utc::now().timestamp(),
-                    &format!(
-                        "Reviewing the whole pull request at {} before approving",
-                        common::review_check::short(&head_sha)
-                    ),
-                    "The changes since the previous review settle what it found; the whole \
-                     pull request is reviewed again before it is approved, in this check.",
-                )
-                .await;
-            live_job.settle(NotReviewed::FullReviewFollows { head: &head_sha });
-            return Ok(Outcome::Skipped {
-                reason: "The changes since the previous review settle what it found; the whole \
-                         pull request is reviewed again before it is approved."
-                    .into(),
-            });
-        }
-        warn!(
-            pr = msg.pr_number,
-            "Could not queue the full review — posting this one"
-        );
-    }
     // The description this review leaves: CoderHelm's own PR gets its open
     // findings written into it.
     // Late notes ride along with a round that has work that holds; on their
@@ -6087,6 +6051,17 @@ pub(crate) fn part_diff(
         "{prefix}{}\n{}",
         common::review_parts::part_note(ck, index),
         review_agent::format_diff(&compare_of(compare, files), 40_000)
+    )
+}
+
+/// What a part's reading rests on besides its files, for reusing it on a
+/// later head (`review_parts::Part::content_key`): the reviewer build (a
+/// changed reviewer reads everything again) and the pull request's title and
+/// description (its stated purpose).
+pub(crate) fn part_answers_salt(title: &str, pr_body: &str) -> String {
+    format!(
+        "{}\n{title}\n{pr_body}",
+        super::review_build::REVIEWER_BUILD
     )
 }
 
@@ -7643,7 +7618,7 @@ pub(crate) fn settled_by_answer_or_person(t: &crate::clients::github::BotReviewT
 
 /// Earlier threads the model reported fixed or answered. Indices that are out
 /// of range or duplicated are ignored; anything else stays open.
-fn settled_prior_threads<'a>(
+pub(crate) fn settled_prior_threads<'a>(
     prior: &[&'a crate::clients::github::BotReviewThread],
     statuses: &[review_agent::PriorStatus],
 ) -> Vec<&'a crate::clients::github::BotReviewThread> {

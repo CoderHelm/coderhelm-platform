@@ -559,8 +559,9 @@ pub const RAISE_EARLY_LESSON: &str =
 pub const RAISE_EARLY_LESSON_ID: &str = "raiseblockersearly";
 
 /// What the reviewer is told about this review's place in the PR's history:
-/// its own earlier verdict on this same commit, and from round 2 on that new
-/// blockers belong only on lines changed since the previous round.
+/// its own earlier verdict on this same commit, and from round 2 on that the
+/// whole pull request is read again, with new blockers on lines unchanged
+/// since the previous round reported as notes.
 pub fn prompt_section(same_head_before: Option<&ReviewRecord>, round: &Round) -> String {
     let mut s = String::new();
     if let Some(prev) = same_head_before {
@@ -579,11 +580,14 @@ pub fn prompt_section(same_head_before: Option<&ReviewRecord>, round: &Round) ->
             .map(|h| format!(" (`{}`)", &h[..h.len().min(7)]))
             .unwrap_or_default();
         s.push_str(&format!(
-            "\n## Review round {}\nEvery blocking finding belongs in the first review of the \
-             code it is about. Block only on lines changed since your previous review{prev}, or on \
-             something a person's reply since made relevant (set `prompted_by_reply`: true). \
-             Anything else you notice now on code you already reviewed is a note: it won't hold \
-             the merge.\n",
+            "\n## Review round {}\nRead the whole pull request again, exactly as in the first \
+             round: every file, every commit, the overview of the whole change, and every \
+             earlier finding checked against the code at this head. Every blocking finding \
+             belongs in the first review of the code it is about: a new defect on lines \
+             unchanged since your previous review{prev} is still reported, as a note that won't \
+             hold the merge, unless a person's reply since made it relevant (set \
+             `prompted_by_reply`: true). An earlier finding still true at this head keeps \
+             holding whatever commit added its code.\n",
             round.number
         ));
     }
@@ -1181,6 +1185,8 @@ mod tests {
         assert!(s.contains("change_of_mind"));
         assert!(s.contains("Review round 3"));
         assert!(s.contains("`abcdef1`"));
+        assert!(s.contains("Read the whole pull request again"));
+        assert!(!s.contains("Block only on lines changed"));
     }
 
     #[test]
