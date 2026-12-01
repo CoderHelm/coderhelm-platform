@@ -267,13 +267,31 @@ pub fn plan(
     out
 }
 
-/// A file only people read: no type-check, build or test reads it.
+/// A file only people read: no type-check, build or test reads it. A `.txt`
+/// is prose only by a name people give prose (a readme, a changelog, a
+/// license): any other `.txt` may be read by a build (`requirements.txt`,
+/// `constraints.txt`, `CMakeLists.txt`) and is checked as usual.
 pub(crate) fn prose(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    [".md", ".markdown", ".txt", ".rst", ".adoc"]
+    if [".md", ".markdown", ".rst", ".adoc"]
         .iter()
         .any(|e| name.ends_with(e))
-        || name == "license"
+    {
+        return true;
+    }
+    let stem = name.strip_suffix(".txt").unwrap_or(&name);
+    [
+        "readme",
+        "changelog",
+        "changes",
+        "license",
+        "licence",
+        "notice",
+        "authors",
+        "contributors",
+        "copying",
+    ]
+    .contains(&stem)
 }
 
 /// Adds `step` unless the same command is already planned; its index.

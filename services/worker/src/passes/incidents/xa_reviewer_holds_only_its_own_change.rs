@@ -38,7 +38,7 @@ use crate::passes::review_pr::carry_origin;
 use crate::passes::review_probe;
 use crate::passes::review_rules;
 use crate::passes::review_sweep::{self, ReviewRecord};
-use crate::passes::review_verify::{judge, plan, Outcome, STEP_MARK};
+use crate::passes::review_verify::{judge, plan, prose, Outcome, STEP_MARK};
 
 const SPEC: &str = "console/e2e/settings.spec.ts";
 
@@ -181,6 +181,17 @@ fn a_blocker_holds_only_on_a_line_the_pull_request_adds_or_changes() {
     let mut kept = vec![required_at(SPEC, 4), required_at(SPEC, 2)];
     review_policy::anchor_on_the_change(&mut kept, &changed);
     assert_eq!(decide_verdict(&kept, 0, &[], false), "APPROVE");
+    // A compare whose file list may be cut short changes nothing either: a
+    // changed file past the cap would read as untouched.
+    assert_eq!(review_policy::pr_changed_lines(&compare()), changed);
+    let files: Vec<serde_json::Value> = (0..review_policy::COMPARE_FILE_CAP)
+        .map(|i| serde_json::json!({ "filename": format!("console/src/gen/f{i}.ts"), "patch": "@@ -1,1 +1,2 @@\n a\n+b\n" }))
+        .collect();
+    let capped = review_policy::pr_changed_lines(&serde_json::json!({ "files": files }));
+    assert!(capped.is_empty());
+    let mut f = vec![required_at("console/src/past-the-cap.ts", 7)];
+    assert_eq!(review_policy::anchor_on_the_change(&mut f, &capped), 0);
+    assert!(f[0].holds_merge());
     // A diff that couldn't be read changes nothing.
     let mut f = vec![required_at(SPEC, 4)];
     assert_eq!(
@@ -240,6 +251,26 @@ fn verification_runs_in_each_owning_package_and_a_missing_script_never_fails() {
     // The readme starts nothing at the root, and the spec is CI's.
     assert!(!cmds.iter().any(|c| c.starts_with("cd '.'")));
     assert!(p.left_out.iter().any(|l| l.contains(SPEC)));
+
+    // Prose starts nothing; a file a build reads is never taken for prose.
+    for p in [
+        "README.md",
+        "docs/guide.mdx.md",
+        "LICENSE",
+        "CHANGELOG.txt",
+        "notes/adr.rst",
+    ] {
+        assert!(prose(p), "{p}");
+    }
+    for p in [
+        "requirements.txt",
+        "api/requirements-dev.txt",
+        "api/constraints.txt",
+        "CMakeLists.txt",
+        "site/content/guide.mdx",
+    ] {
+        assert!(!prose(p), "{p}");
+    }
 
     // A step that stops on a missing script is CoderHelm's, never a hold.
     let out = format!(
@@ -389,7 +420,10 @@ fn the_sweep_reviews_another_builds_held_merge_after_the_deploy() {
 #[test]
 fn the_pipeline_calls_each_rule_where_it_decides() {
     let review = include_str!("../review_pr.rs");
-    assert!(review.contains("review_policy::anchor_on_the_change("));
+    assert!(
+        review.contains("review_policy::anchor_on_the_change(")
+            && review.contains("review_policy::pr_changed_lines(&compare)")
+    );
     assert!(review.contains("review_probe::of_the_change("));
     assert!(review.contains("review_build::latest_other_build(&records)"));
     assert!(review.contains("review_build::other_build(&o.build)"));

@@ -4321,7 +4321,7 @@ async fn run_once(
     // or changes; one on a line it keeps is a note.
     let off_change = super::review_policy::anchor_on_the_change(
         &mut findings,
-        &super::review_policy::changed_lines(&compare),
+        &super::review_policy::pr_changed_lines(&compare),
     );
     if off_change > 0 {
         info!(

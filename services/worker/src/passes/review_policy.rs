@@ -392,6 +392,22 @@ fn on_changed_lines(f: &Finding, changed: &HashMap<String, HashSet<u64>>) -> boo
     near(lines, f.line, f.end_line.unwrap_or(f.line).max(f.line))
 }
 
+/// How many files GitHub's compare lists at most: a list this long may be
+/// cut short, so a file the pull request changes can be missing from it.
+pub const COMPARE_FILE_CAP: usize = 300;
+
+/// The pull request's changed lines for [`anchor_on_the_change`], from its
+/// base...head compare: empty (rule 5 changes nothing) when the compare's
+/// file list may be cut short, since a changed file missing from it would
+/// read as one the pull request doesn't touch.
+pub fn pr_changed_lines(compare: &serde_json::Value) -> HashMap<String, HashSet<u64>> {
+    let listed = compare["files"].as_array().map_or(0, |a| a.len());
+    if listed >= COMPARE_FILE_CAP {
+        return HashMap::new();
+    }
+    changed_lines(compare)
+}
+
 /// [`anchor_on_the_change`]'s note.
 pub const OFF_CHANGE_NOTE: &str =
     "On a line this pull request doesn't add or change, so a note, not a block.";
