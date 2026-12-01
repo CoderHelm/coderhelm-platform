@@ -1,4 +1,4 @@
-# xd. `xd_test_fix_from_evidence`
+# xe. `xe_test_fix_from_evidence`
 
 **What happened:** Runs that fixed a team's failing end-to-end tests guessed. Most fix pull requests were opened on a cause the run itself called inferred and not reproduced, and several only added messages for the next failure. Waits went into page objects for causes outside the test. A test failing every run was filed as flaky, and runs the sandbox's network refused were counted as the test failing. One failure got a run per test and another weeks later, a merged fix whose test failed again was never looked at, and every proof was twenty runs whatever the test's failure rate.
 

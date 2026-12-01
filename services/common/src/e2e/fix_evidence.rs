@@ -226,6 +226,47 @@ impl RunResult {
     }
 }
 
+/// One CI run of a test as a watch reads it, the way [`history_measure`]
+/// counts the history: a run that failed as a whole (`bad_run`: runner or
+/// network trouble) or in which the test never ran (no attempt, or every
+/// attempt skipped or interrupted) never reached the page, so it neither
+/// reopens a fix nor counts towards holding it.
+pub fn watch_result(attempts: &[super::model::Attempt], bad_run: bool) -> RunResult {
+    use super::model::AttemptStatus;
+    if bad_run {
+        return RunResult::NotReached {
+            why: "the run failed as a whole (runner or network trouble)".into(),
+        };
+    }
+    let ran: Vec<_> = attempts
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.status,
+                AttemptStatus::Skipped | AttemptStatus::Interrupted
+            )
+        })
+        .collect();
+    if ran.is_empty() {
+        return RunResult::NotReached {
+            why: "the test didn't run (skipped, interrupted or absent)".into(),
+        };
+    }
+    if !ran.iter().any(|a| a.status.is_failure()) {
+        return RunResult::Passed;
+    }
+    match ran
+        .iter()
+        .filter(|a| a.status.is_failure())
+        .find_map(|a| a.error.as_ref().map(|e| e.message.as_str()))
+    {
+        Some(e) => RunResult::failed(e),
+        None => RunResult::Failed {
+            error: "failed with no error text in the report".into(),
+        },
+    }
+}
+
 /// Counted runs. Runs that never reached the page are kept apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Measure {
@@ -278,6 +319,24 @@ impl Measure {
         }
         s
     }
+}
+
+impl From<super::proof_routes::Tally> for Measure {
+    /// A repeat proof's routes as counts: routes that never reached the
+    /// page are kept apart, never failures.
+    fn from(t: super::proof_routes::Tally) -> Measure {
+        Measure {
+            passed: t.passed,
+            failed: t.failed,
+            not_reached: t.not_reached,
+        }
+    }
+}
+
+/// The repeat count a proof's routes run (`proof_routes::repeat_count`):
+/// the one measured from the failure rate before the fix, when there is one.
+pub fn measured_repeats(rate: Option<f64>) -> Option<u32> {
+    rate.map(|r| repeats_for(r, CONFIDENCE).runs)
 }
 
 /// Fewest counted runs a "fails every time" verdict needs.
@@ -1704,6 +1763,29 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[test]
+    fn a_proofs_routes_feed_the_evidence_and_its_count() {
+        use crate::e2e::proof_routes::{repeat_count, Tally};
+        let m = Measure::from(Tally {
+            passed: 20,
+            failed: 0,
+            not_reached: 2,
+        });
+        assert_eq!((m.counted(), m.not_reached), (20, 2));
+        // A test failing one run in five needs more than the review's count.
+        let measured = measured_repeats(Some(0.2));
+        assert_eq!(
+            repeat_count(10, measured),
+            repeats_for(0.2, CONFIDENCE).runs
+        );
+        assert_eq!(repeat_count(10, measured_repeats(None)), 10);
+        // Routes that never reached the page never make a proof fail.
+        assert!(!matches!(
+            proof(Some(0.2), &m, ("abc", "abc"), ("", "")),
+            ProofVerdict::Fails { .. }
+        ));
+    }
+
     fn file(path: &str, patch: &str) -> (String, String, String) {
         (path.into(), "modified".into(), patch.into())
     }
@@ -2109,6 +2191,67 @@ mod tests {
             }
         }
         assert_eq!(Watch::new("r", "t", "s", "", Some(0.001)).need, MAX_WATCH);
+    }
+
+    #[test]
+    fn a_watch_never_counts_a_bad_run_or_a_test_that_did_not_run() {
+        use crate::e2e::model::{Attempt, AttemptError, AttemptStatus};
+        let at = |status: AttemptStatus, error: Option<&str>| Attempt {
+            retry: 0,
+            status,
+            duration_ms: 10,
+            error: error.map(|m| AttemptError {
+                message: m.into(),
+                signature: String::new(),
+                selector: None,
+            }),
+            trace_url: None,
+            video_url: None,
+            screenshot_url: None,
+        };
+        let failed = [at(AttemptStatus::Failed, Some("Received: \"0 items\""))];
+        let passed = [at(AttemptStatus::Passed, None)];
+        let skipped = [at(AttemptStatus::Skipped, None)];
+        // A run that failed as a whole: never a failure of the test.
+        assert!(matches!(
+            watch_result(&failed, true),
+            RunResult::NotReached { .. }
+        ));
+        assert!(matches!(
+            watch_result(&passed, true),
+            RunResult::NotReached { .. }
+        ));
+        // A test that didn't run: never a pass towards holding the fix.
+        for none in [
+            &skipped[..],
+            &[],
+            &[at(AttemptStatus::Interrupted, None)][..],
+        ] {
+            assert!(matches!(
+                watch_result(none, false),
+                RunResult::NotReached { .. }
+            ));
+        }
+        assert_eq!(watch_result(&passed, false), RunResult::Passed);
+        assert!(matches!(
+            watch_result(&failed, false),
+            RunResult::Failed { .. }
+        ));
+        assert!(matches!(
+            watch_result(&[at(AttemptStatus::TimedOut, None)], false),
+            RunResult::Failed { .. }
+        ));
+        // Fed to the watch: neither reopens nor counts.
+        let mut w = Watch::new("run-1", "t", "abc1234", "", Some(0.3));
+        assert_eq!(
+            w.observe(1, "abc1234", &watch_result(&failed, true)),
+            WatchStep::Ignored
+        );
+        assert_eq!(
+            w.observe(2, "abc1234", &watch_result(&skipped, false)),
+            WatchStep::Ignored
+        );
+        assert_eq!(w.passes, 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! xd. A bookstore team's end-to-end suite kept failing, and the runs that
+//! xe. A bookstore team's end-to-end suite kept failing, and the runs that
 //! fixed its tests guessed. Most fix pull requests were opened on a cause
 //! the run itself called "inferred, not reproduced"; several only added
 //! messages so the next failure would say more. Waits went into page

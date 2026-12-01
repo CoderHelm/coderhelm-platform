@@ -1678,7 +1678,7 @@ async fn follow_fix(
         Some("merged")
             if msg.head_branch == msg.default_branch && msg.event != "workflow_dispatch" =>
         {
-            watch_merged(state, msg, r, t).await;
+            watch_merged(state, msg, r, t, run.bad_run).await;
         }
         _ => {}
     }
@@ -1714,26 +1714,23 @@ fn start_watch(r: &mut TestRecord, pr: &Value, merged_at: &str) {
     r.care.watch = Some(w);
 }
 
-/// One default-branch run of a test whose fix merged.
-async fn watch_merged(state: &WorkerState, msg: &TestIngest, r: &mut TestRecord, t: &ParsedTest) {
+/// One default-branch run of a test whose fix merged. `bad_run`: the whole
+/// run failed (runner or network trouble); it, and a run in which the test
+/// didn't run, are never counted (`fix_evidence::watch_result`).
+async fn watch_merged(
+    state: &WorkerState,
+    msg: &TestIngest,
+    r: &mut TestRecord,
+    t: &ParsedTest,
+    bad_run: bool,
+) {
     let Some(mut w) = r.care.watch.clone() else {
         return;
     };
     if msg.started_at.as_str() < w.merged_at.as_str() {
         return;
     }
-    let failure = t
-        .attempts
-        .iter()
-        .filter(|a| a.status.is_failure())
-        .find_map(|a| a.error.as_ref().map(|e| e.message.clone()));
-    let result = match (t.attempts.iter().any(|a| a.status.is_failure()), failure) {
-        (false, _) => fix_evidence::RunResult::Passed,
-        (true, Some(e)) => fix_evidence::RunResult::failed(&e),
-        (true, None) => fix_evidence::RunResult::Failed {
-            error: "failed with no error text in the report".into(),
-        },
-    };
+    let result = fix_evidence::watch_result(&t.attempts, bad_run);
     match w.observe(msg.run_id, &msg.head_sha, &result) {
         fix_evidence::WatchStep::Held => {
             r.events.push(event(

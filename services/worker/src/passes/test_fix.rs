@@ -3101,6 +3101,10 @@ pub async fn ready_gate(
     // reached), never handed to a person.
     let mut routes_note = String::new();
     if repeat_ok.is_none() && g.ci_workflow.is_empty() && !g.run_id.is_empty() {
+        let rate = load(state, team_id, &g.run_id)
+            .await
+            .and_then(|ev| ev.ci_rate());
+        let measured = fix_evidence::measured_repeats(rate);
         let tests = if g.tests.is_empty() {
             g.specs.clone()
         } else {
@@ -3119,13 +3123,20 @@ pub async fn ready_gate(
                 head: &sha,
             },
             &tests,
-            common::e2e::proof_routes::repeat_count(test_package::REPEAT_RUNS, None),
+            common::e2e::proof_routes::repeat_count(test_package::REPEAT_RUNS, measured),
         )
         .await;
+        // Judged by the evidence's own rule: only runs that reached the page
+        // count, and enough of them for the measured rate.
+        let after = fix_evidence::Measure::from(plan.tally());
         repeat_ok = match plan.verdict() {
-            common::e2e::proof_routes::Verdict::Proven { .. } => Some(true),
-            common::e2e::proof_routes::Verdict::Disproven { .. } => Some(false),
-            _ => None,
+            common::e2e::proof_routes::Verdict::Pending
+            | common::e2e::proof_routes::Verdict::Open => None,
+            _ => match fix_evidence::proof(rate, &after, (&plan.head, &sha), ("", "")) {
+                v if v.holds() => Some(true),
+                fix_evidence::ProofVerdict::Fails { .. } => Some(false),
+                _ => None,
+            },
         };
         routes_note = plan.account();
     }
