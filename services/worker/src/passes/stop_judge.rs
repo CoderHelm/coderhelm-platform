@@ -190,8 +190,19 @@ async fn keep(
     judged: &Judged,
 ) {
     let rec = Record::new(subject, judged, picture, head_sha);
+    // The one report of a judge that failed: CoderHelm's own problem, with
+    // what failed. The words a person reads say only that it failed
+    // (`common::stop_judge::JUDGE_FAILED`), and the step's verdict was not
+    // weakened for it (`common::stop_judge::fallback`).
     if let judge::Source::Fallback(why) = judged.source() {
-        warn!(team_id, step = judged.step(), why = %why, "Stop judge fell back");
+        warn!(
+            team_id,
+            step = judged.step(),
+            kind = judged.kind().as_str(),
+            verdict = judged.verdict().as_str(),
+            why = %why,
+            "CoderHelm's stop judge failed; the step's own decision stands"
+        );
     }
     info!(
         team_id,

@@ -52,6 +52,20 @@ class ModelRequest(unittest.TestCase):
         self.assertEqual(body["temperature"], 0.1)
         self.assertNotIn("output_config", body)
 
+    def test_no_model_in_the_table_is_sent_a_sampling_value_it_rejects(self):
+        for row in h.MODEL_CAPS:
+            base = row["prefix"] + ("5" if row["prefix"].endswith("-") else "")
+            for model_id in (base, f"us.anthropic.{base}", f"global.anthropic.{base}-v1:0"):
+                mod = load_handler(model_id)
+                body = mod.build_request_body("p")
+                for param in ("temperature", "top_p", "top_k"):
+                    self.assertEqual(param in body, param in row["sampling"] and param == "temperature", (model_id, param))
+
+    def test_models_that_think_only_when_asked_still_get_no_temperature(self):
+        for model_id in ("claude-opus-4-8", "claude-opus-4-7", "claude-haiku-5-5", "claude-newmodel-1"):
+            body = load_handler(model_id).build_request_body("p")
+            self.assertNotIn("temperature", body, model_id)
+
     def test_text_skips_thinking_blocks(self):
         resp = {"content": [{"type": "thinking", "thinking": "..."}, {"type": "text", "text": "[]"}]}
         self.assertEqual(h.response_text(resp), "[]")

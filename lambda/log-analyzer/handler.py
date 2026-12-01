@@ -603,10 +603,46 @@ def run_insights_query(cw_logs, log_groups, query_string, start=None, end=None):
     return attribution.run_query(cw_logs, log_groups, query_string, start, end)
 
 
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_caps.json")) as _f:
+    # What each model accepts (a byte-for-byte copy of
+    # services/common/model_caps.json, kept so by a Rust test).
+    MODEL_CAPS = json.load(_f)["models"]
+
+
+def canonical_model(model_id):
+    """The model's own id, without a Bedrock region, vendor, version or date
+    (mirrors common::usage::normalize_model)."""
+    m = model_id.strip().lower().split("[", 1)[0].split("@", 1)[0]
+    for p in ("global.", "us.", "eu.", "apac.", "jp.", "au."):
+        if m.startswith(p):
+            m = m[len(p):]
+    if m.startswith("anthropic."):
+        m = m[len("anthropic."):]
+    m = m.split("-v1", 1)[0].split(":", 1)[0]
+    head, _, tail = m.rpartition("-")
+    if head and len(tail) == 8 and tail.isdigit():
+        m = head
+    return m
+
+
+def model_caps(model_id):
+    """The table row for the model (mirrors common::model_caps::caps): the
+    longest prefix that ends at a word. A model the table doesn't know gets
+    no sampling and the legacy request shape."""
+    m = canonical_model(model_id)
+    best = None
+    for row in MODEL_CAPS:
+        p = row["prefix"]
+        if m.startswith(p) and (p.endswith("-") or len(m) == len(p) or m[len(p)] == "-"):
+            if best is None or len(p) > len(best["prefix"]):
+                best = row
+    return best or {"prefix": "", "always_thinking": False, "sampling": []}
+
+
 def is_always_thinking_model(model_id):
-    """Claude models that think on every request reject `temperature` and lead
-    their response with thinking blocks (mirrors common::is_always_thinking_model)."""
-    return model_id.startswith(("claude-opus-5", "claude-sonnet-5", "claude-fable-", "claude-mythos-"))
+    """Claude models that think on every request lead their response with
+    thinking blocks and take an explicit effort."""
+    return model_caps(model_id)["always_thinking"]
 
 
 def build_request_body(prompt):
@@ -619,6 +655,9 @@ def build_request_body(prompt):
         body["output_config"] = {"effort": "medium"}
     else:
         body["max_tokens"] = 4096
+    # Sent only where the model takes it: Opus 4.7 and 4.8, Haiku 5.5 and
+    # every always-thinking model answer a non-default value with a 400.
+    if "temperature" in model_caps(MODEL_ID)["sampling"]:
         body["temperature"] = 0.1
     return body
 

@@ -16,8 +16,9 @@
 //!   existing one in the same file (or another changed file). Extend the
 //!   existing one.
 //! - **Twin helpers in one change** ([`Kind::Twin`]): two new top-level
-//!   helpers in the same diff whose names parallel each other, or whose
-//!   signatures and bodies nearly match ([`twin_helpers`]). The parallel
+//!   helpers in the same diff whose bodies are copies of each other, read
+//!   from the bodies and signatures, never from the names; a helper and one
+//!   it calls are never twins ([`twin_helpers`]). The parallel
 //!   check above compares a new definition with the code that was already
 //!   there, so three near-identical helpers added together passed it: one
 //!   change could add `slugToIds`, `dedupeTagsBySlug` and
@@ -628,42 +629,159 @@ pub fn shape_similarity(a: &str, b: &str) -> f64 {
     a.intersection(&b).count() as f64 / a.union(&b).count() as f64
 }
 
-/// A definition's signature shape: its first line up to the body, with
-/// generic parameters dropped (`<T extends {...}>`).
-fn signature(body: &str) -> String {
-    let first = body.lines().next().unwrap_or("");
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in first.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+/// Whether `body` names `name` as a word: a call (`name(`, `.name(`,
+/// `::name(`) or the function passed as a value.
+fn names(body: &str, name: &str) -> bool {
+    let bytes = body.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut from = 0;
+    while let Some(i) = body[from..].find(name) {
+        let at = from + i;
+        let end = at + name.len();
+        let before = at == 0 || !is_word(bytes[at - 1]);
+        let after = end >= bytes.len() || !is_word(bytes[end]);
+        if before && after {
+            return true;
         }
+        from = end;
     }
-    let s = shape(&out);
-    let start = s.iter().position(|t| t == "(").unwrap_or(s.len());
-    s[start..].join(" ")
+    false
 }
 
-/// Whether two new helpers are twins: names that parallel each other
-/// ([`parallels`]); or the same signature shape and bodies at least half
-/// alike; or bodies at least seven tenths alike. Bodies of fewer than
-/// three lines are too short to compare.
+/// A body without its first line (the definition, which names itself).
+fn after_definition(body: &str) -> &str {
+    body.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+}
+
+/// Whether two new helpers are twins: copies of one body, read from the
+/// bodies and signatures alone. Bodies at least seven tenths alike; or at
+/// least four tenths alike with the same signature (the same inputs and
+/// output, parameter and return types kept), the same steps under other
+/// names. Never from names, or from being added in the same change: two
+/// helpers named alike that take other inputs and do other things are two
+/// helpers. Never a helper and one it calls (a wrapper is not a copy).
+/// Bodies of fewer than three lines are too short to compare.
 pub fn twins(a: &Def, a_body: &str, b: &Def, b_body: &str) -> bool {
     if a.kind != DefKind::Function || b.kind != DefKind::Function || a.name == b.name {
         return false;
     }
-    if parallels(a, b) {
-        return true;
+    if names(after_definition(a_body), &b.name) || names(after_definition(b_body), &a.name) {
+        return false;
     }
     let lines = |s: &str| s.lines().filter(|l| !l.trim().is_empty()).count();
     if lines(a_body) < 3 || lines(b_body) < 3 {
         return false;
     }
     let sim = shape_similarity(a_body, b_body);
-    sim >= 0.7 || (sim >= 0.5 && signature(a_body) == signature(b_body))
+    sim >= 0.7 || (sim >= 0.4 && same_signature(&typed_signature(a_body), &typed_signature(b_body)))
+}
+
+/// A definition's signature with its types: from its generic parameters
+/// and parameter list (over as many lines as they take) to its body, with
+/// the type names kept and the parameter names (a name before `:`) dropped.
+/// A generic parameter reads `?`. So `(rows: Row[])` and `(codes: Code[])`
+/// differ, `(items: Item[])` and `(rows: Item[])` don't.
+fn typed_signature(body: &str) -> Vec<String> {
+    let text: String = body.lines().collect::<Vec<_>>().join(" ");
+    let Some(open) = text.find('(') else {
+        return Vec::new();
+    };
+    // Generic parameters: `<T extends {...}, U>` before the parameters.
+    let mut generics: Vec<String> = Vec::new();
+    if let (Some(lt), Some(gt)) = (text[..open].find('<'), text[..open].rfind('>')) {
+        if lt < gt {
+            let mut depth = 0;
+            let mut piece = String::new();
+            for c in text[lt + 1..gt].chars().chain([',']) {
+                match c {
+                    '<' | '{' | '(' | '[' => depth += 1,
+                    '>' | '}' | ')' | ']' => depth -= 1,
+                    ',' if depth == 0 => {
+                        if let Some(n) = ident(piece.trim()) {
+                            generics.push(n);
+                        } else if let Some(n) = piece.split_whitespace().next() {
+                            generics.push(n.to_string());
+                        }
+                        piece.clear();
+                        continue;
+                    }
+                    _ => {}
+                }
+                piece.push(c);
+            }
+        }
+    }
+    // The parameters to their closing parenthesis, then the return type to
+    // where the body starts.
+    let chars: Vec<char> = text[open..].chars().collect();
+    let mut depth = 0;
+    let mut end = chars.len();
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rest: String = chars[end..].iter().collect();
+    let ret_end = ["{", "=>", "where "]
+        .iter()
+        .filter_map(|m| rest.find(m))
+        .min()
+        .unwrap_or(rest.len().min(120));
+    let sig: Vec<char> = chars[..end]
+        .iter()
+        .copied()
+        .chain(rest[..ret_end].chars())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < sig.len() {
+        let c = sig[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            let s = i;
+            while i < sig.len()
+                && (sig[i].is_ascii_alphanumeric() || sig[i] == '_' || sig[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = sig[s..i].iter().collect();
+            let mut j = i;
+            while j < sig.len() && sig[j] == ' ' {
+                j += 1;
+            }
+            let param = sig.get(j) == Some(&':') && sig.get(j + 1) != Some(&':');
+            if !param {
+                out.push(if generics.contains(&word) {
+                    "?".to_string()
+                } else {
+                    word
+                });
+            }
+            continue;
+        }
+        out.push(c.to_string());
+        i += 1;
+    }
+    out
+}
+
+/// Whether two typed signatures take and give the same things: token by
+/// token, a generic parameter (`?`) standing for any one type.
+fn same_signature(a: &[String], b: &[String]) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| x == y || x == "?" || y == "?")
 }
 
 /// A new helper of a diff with its body.
@@ -1755,6 +1873,25 @@ mod tests {
         // Two unrelated helpers are not.
         let c = "export const priceLabel = (cents: number): string => {\n  const dollars = Math.floor(cents / 100);\n  return `$${dollars}`;\n};";
         assert!(!twins(&def("uniqueRows"), a, &def("priceLabel"), c));
+        // Names alike, other inputs and other work: not twins.
+        let rows = "export const rowsOfTheShelf = (shelf: Shelf): Row[] => {\n  const out: Row[] = [];\n  for (const b of shelf.books) out.push({ id: b.id });\n  return out;\n};";
+        let label = "export const rowsOfTheShelfLabel = (count: number, name: string): string => {\n  const n = count === 1 ? 'book' : 'books';\n  return `${name}: ${count} ${n}`;\n};";
+        assert!(!twins(
+            &def("rowsOfTheShelf"),
+            rows,
+            &def("rowsOfTheShelfLabel"),
+            label
+        ));
+        // A helper and the one it calls: never twins, however alike.
+        let inner = "export const firstPerCode = (codes: Code[]): Code[] => {\n  const seen = new Set<string>();\n  return codes.filter((c) => {\n    if (seen.has(c.code)) return false;\n    seen.add(c.code);\n    return true;\n  });\n};";
+        let outer = "export const firstPerCodeSorted = (codes: Code[]): Code[] => {\n  const seen = new Set<string>();\n  return firstPerCode(codes).filter((c) => {\n    if (seen.has(c.code)) return false;\n    seen.add(c.code);\n    return true;\n  });\n};";
+        assert!(shape_similarity(inner, outer) >= 0.7);
+        assert!(!twins(
+            &def("firstPerCode"),
+            inner,
+            &def("firstPerCodeSorted"),
+            outer
+        ));
         // A helper added next to an existing one is the parallel check's,
         // not reported twice.
         let one = "@@ -1,2 +1,4 @@\n export const slugToId = (all: Item[], slug: string) => {\n+export const slugToIds = (all: Item[], slug: string): string[] =>\n+  all.filter((s) => s.slug === slug).map((s) => s.id);\n";

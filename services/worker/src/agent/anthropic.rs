@@ -107,21 +107,61 @@ struct MessagesRequest {
     /// used: tools stay declared (the history has tool calls) but can't be called.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
-    /// Sent only where the model takes it: always-thinking models refuse any
-    /// sampling value but the default (see [`deterministic_temperature`]).
+    /// Sampling: set through [`apply_sampling`], and sent only where the
+    /// model takes it ([`request_body`] drops the rest, whoever set them).
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
 }
 
-/// Temperature 0 for a call that should answer the same way every time, on
-/// models that accept it. Always-thinking models (Opus 5.x, Sonnet 5.x,
-/// Fable) return a 400 for any non-default sampling value, so they get none
-/// and their answer is held steady by the checks after it instead.
-fn deterministic_temperature(model_id: &str) -> Option<f32> {
-    match ModelFamily::of(model_id) {
-        ModelFamily::Legacy => Some(0.0),
-        ModelFamily::AlwaysThinking => None,
+/// The sampling a call would like. What the model takes of it is the model
+/// table's to say (`common::model_caps`), never the caller's.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SamplingWish {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+}
+
+/// Temperature 0 for a call that should answer the same way every time.
+/// Models that refuse a non-default sampling value (the 5.x models, Fable,
+/// Opus 4.7 and 4.8) get none, and their answer is held steady by the checks
+/// after it instead.
+const DETERMINISTIC: SamplingWish = SamplingWish {
+    temperature: Some(0.0),
+    top_p: None,
+    top_k: None,
+};
+
+/// Sets the request's sampling to what it wishes and the model takes.
+fn apply_sampling(request: &mut MessagesRequest, wish: SamplingWish) {
+    use common::model_caps::Sampling;
+    let caps = common::model_caps::caps(&request.model);
+    request.temperature = wish
+        .temperature
+        .filter(|_| caps.accepts(Sampling::Temperature));
+    request.top_p = wish.top_p.filter(|_| caps.accepts(Sampling::TopP));
+    request.top_k = wish.top_k.filter(|_| caps.accepts(Sampling::TopK));
+}
+
+/// The JSON body of a request: what it holds, less any sampling parameter
+/// the model doesn't take (`common::model_caps`). Both the Anthropic API and
+/// the Bedrock path serialize through here, so a field set directly can't
+/// reach a model that answers it with a 400.
+fn request_body(request: &MessagesRequest) -> Result<Value, serde_json::Error> {
+    let mut body = serde_json::to_value(request)?;
+    let caps = common::model_caps::caps(&request.model);
+    if let Some(o) = body.as_object_mut() {
+        for s in common::model_caps::Sampling::ALL {
+            if !caps.accepts(s) {
+                o.remove(s.as_str());
+            }
+        }
     }
+    Ok(body)
 }
 
 /// How a model must be called. `AlwaysThinking` models (Opus 5.x, Sonnet 5.x,
@@ -454,6 +494,8 @@ pub async fn converse_simple(
         fallbacks: None,
         tool_choice: None,
         temperature: None,
+        top_p: None,
+        top_k: None,
     };
     apply_model_family(&mut request, None, false);
 
@@ -488,6 +530,8 @@ pub async fn probe(
         fallbacks: None,
         tool_choice: None,
         temperature: None,
+        top_p: None,
+        top_k: None,
     };
     send_request(client, &request, usage).await.map(|_| ())
 }
@@ -639,9 +683,11 @@ fn json_request(
         fallbacks: None,
         tool_choice: None,
         temperature: None,
+        top_p: None,
+        top_k: None,
     };
     apply_model_family(&mut request, Some(effort), false);
-    request.temperature = deterministic_temperature(model_id);
+    apply_sampling(&mut request, DETERMINISTIC);
     if constrained {
         request.output_config = Some(json_output_config(request.output_config.take(), schema));
     }
@@ -664,7 +710,7 @@ pub(crate) fn json_request_body(
     effort: &str,
     max_tokens: i32,
 ) -> String {
-    serde_json::to_string(&json_request(
+    let request = json_request(
         model_id,
         system,
         shared,
@@ -673,8 +719,8 @@ pub(crate) fn json_request_body(
         constrained,
         effort,
         max_tokens,
-    ))
-    .expect("a request serializes")
+    );
+    serde_json::to_string(&request).expect("a request serializes")
 }
 
 /// The JSON object in an answer: from its first `{` to its last `}`, so a
@@ -1381,6 +1427,8 @@ fn tool_loop_request(
         fallbacks: None,
         tool_choice: answer_now.then(|| json!({"type": "none"})),
         temperature: None,
+        top_p: None,
+        top_k: None,
     };
     apply_model_family(&mut request, effort, true);
     request
@@ -1433,7 +1481,7 @@ async fn send_request(
     if let Some(bedrock) = &client.bedrock {
         return send_bedrock(client, bedrock, request, usage).await;
     }
-    let mut body = serde_json::to_value(request)?;
+    let mut body = request_body(request)?;
     body["stream"] = json!(true);
     let body = serde_json::to_vec(&body)?;
     let url = client
@@ -1470,7 +1518,7 @@ async fn send_request(
 /// in the URL instead of the body, Bedrock's version marker, and the betas
 /// Bedrock needs (prompt caching needs none there).
 fn bedrock_body(request: &MessagesRequest) -> Result<Value, serde_json::Error> {
-    let mut body = serde_json::to_value(request)?;
+    let mut body = request_body(request)?;
     if let Some(o) = body.as_object_mut() {
         o.remove("model");
         // Bedrock has no server-side refusal fallback: it refuses the
@@ -1747,6 +1795,8 @@ mod tests {
             fallbacks: None,
             tool_choice: None,
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
         };
         let body = super::bedrock_body(&request).unwrap();
         assert!(body.get("model").is_none());
@@ -1859,37 +1909,100 @@ mod tests {
             fallbacks: None,
             tool_choice: None,
             temperature: None,
+            top_p: None,
+            top_k: None,
         }
     }
 
+    /// Every way a model id reaches a request: as the team saved it, and as
+    /// Bedrock names it.
+    fn ids_of(prefix: &str) -> Vec<String> {
+        let base = if prefix.ends_with('-') {
+            format!("{prefix}5")
+        } else {
+            prefix.to_string()
+        };
+        vec![
+            base.clone(),
+            format!("{base}-5"),
+            format!("us.anthropic.{base}"),
+            format!("global.anthropic.{base}-v1:0"),
+            format!("{base}[1m]"),
+        ]
+    }
+
     #[test]
-    fn structured_answers_ask_for_temperature_zero_only_where_the_model_takes_it() {
-        assert_eq!(deterministic_temperature("claude-haiku-4-5"), Some(0.0));
-        assert_eq!(deterministic_temperature("claude-sonnet-4-6"), Some(0.0));
-        assert_eq!(deterministic_temperature("claude-sonnet-5-5"), None);
-        assert_eq!(deterministic_temperature("claude-opus-5-5"), None);
-        // Bedrock ids of the same models (the live evals' 400).
-        assert_eq!(
-            deterministic_temperature("us.anthropic.claude-opus-5-5"),
-            None
+    fn no_model_in_the_table_is_sent_a_sampling_value_it_rejects() {
+        use common::model_caps::{caps, table, Sampling};
+        let all = SamplingWish {
+            temperature: Some(0.0),
+            top_p: Some(0.9),
+            top_k: Some(5),
+        };
+        for row in table() {
+            for id in ids_of(&row.prefix) {
+                let c = caps(&id);
+                // Through the builder: what the model takes of the wish.
+                let mut r = request(&id);
+                apply_sampling(&mut r, all);
+                // Set directly, past the builder: the body still drops it.
+                let mut direct = request(&id);
+                direct.temperature = Some(0.0);
+                direct.top_p = Some(0.9);
+                direct.top_k = Some(5);
+                for body in [
+                    request_body(&r).unwrap(),
+                    request_body(&direct).unwrap(),
+                    bedrock_body(&r).unwrap(),
+                    bedrock_body(&direct).unwrap(),
+                ] {
+                    for s in Sampling::ALL {
+                        assert_eq!(
+                            body.get(s.as_str()).is_some(),
+                            c.accepts(s),
+                            "{id}: {}",
+                            s.as_str()
+                        );
+                    }
+                }
+            }
+        }
+        // The stop judge's model when a team picks Opus 4.8: no temperature.
+        let j = json_request(
+            "claude-opus-4-8",
+            "s",
+            "",
+            "u",
+            &json!({}),
+            true,
+            "high",
+            100,
         );
-        assert_eq!(
-            deterministic_temperature("global.anthropic.claude-sonnet-5-5"),
-            None
+        assert!(request_body(&j).unwrap().get("temperature").is_none());
+        // A model that takes it still gets temperature 0.
+        let j = json_request(
+            "claude-haiku-4-5",
+            "s",
+            "",
+            "u",
+            &json!({}),
+            true,
+            "high",
+            100,
         );
-        assert_eq!(
-            deterministic_temperature("us.anthropic.claude-haiku-4-5-20251001-v1:0"),
-            Some(0.0)
+        assert_eq!(request_body(&j).unwrap()["temperature"], 0.0);
+        // A model the table doesn't know gets none.
+        let j = json_request(
+            "claude-newmodel-9",
+            "s",
+            "",
+            "u",
+            &json!({}),
+            true,
+            "high",
+            100,
         );
-        let mut r = request("claude-haiku-4-5");
-        r.temperature = deterministic_temperature(&r.model);
-        assert_eq!(serde_json::to_value(&r).unwrap()["temperature"], 0.0);
-        let mut r = request("claude-sonnet-5-5");
-        r.temperature = deterministic_temperature(&r.model);
-        assert!(serde_json::to_value(&r)
-            .unwrap()
-            .get("temperature")
-            .is_none());
+        assert!(request_body(&j).unwrap().get("temperature").is_none());
     }
 
     #[test]
