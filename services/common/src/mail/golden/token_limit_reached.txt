@@ -3,7 +3,7 @@ Subject: Acme CoderHelm: monthly token limit reached, new work waits
 
 Monthly token limit reached, new work waits
 
-Your team reached its monthly new tokens limit for October 2026. New work waits until an admin raises the limit or the month ends.
+Your team reached its monthly new tokens limit for October 2026. Runs pause with their work kept and go on by themselves when the month turns or an admin raises the limit.
 
 Used: 10.0M
 Limit: 10M

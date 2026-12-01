@@ -310,7 +310,15 @@ pub const EVENTS: &[EventType] = &[
         name: "run.needs_input",
         group: "Runs",
         summary: "A run is waiting for a person",
-        description: "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question.",
+        description: "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question. Sent only for a wait a person ends: a run paused on the token limit sends `run.paused` instead.",
+        fields: RUN_FIELDS,
+        feature: None,
+    },
+    EventType {
+        name: "run.paused",
+        group: "Runs",
+        summary: "A run paused on the token limit",
+        description: "The team's monthly token limit stopped the run, or left too little room for a new one. It waits with its work kept and goes on by itself when the month turns or an admin raises the limit; nobody needs to act. `status` is `needs_input` and `error` holds the pause line with when it resumes.",
         fields: RUN_FIELDS,
         feature: None,
     },
@@ -500,6 +508,11 @@ pub fn example_data(name: &str) -> Value {
             "needs_input",
             false,
             Some("Should the limit apply per API key or per team?"),
+        ),
+        "run.paused" => run_example(
+            "needs_input",
+            false,
+            Some("Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit."),
         ),
         "pull_request.opened" => json!({
             "run_id": EXAMPLE_RUN_ID,

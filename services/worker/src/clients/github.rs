@@ -766,6 +766,45 @@ impl BranchStart {
     }
 }
 
+/// The highest `-N` a run tries for a branch of its own next to a
+/// teammate's.
+pub const MAX_ALTERNATE_BRANCH: u32 = 20;
+
+/// The `n`th branch next to `branch` (`coderhelm/acme-12-2`).
+pub fn alternate_branch(branch: &str, n: u32) -> String {
+    format!("{branch}-{n}")
+}
+
+/// A teammate's branch the run left as it is, and the one it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBranch {
+    /// The ticket's branch, with the teammate's commits on it.
+    pub left: String,
+    /// Who made those commits.
+    pub who: Vec<String>,
+    /// The branch the run works on instead.
+    pub used: String,
+    /// The run is the first to take `used` (it didn't exist yet): the line
+    /// is said once, never again at each step.
+    pub first: bool,
+}
+
+impl LeftBranch {
+    /// The one line the run page and the ticket say.
+    pub fn line(&self) -> String {
+        let whose = if self.who.is_empty() {
+            "a teammate's".to_string()
+        } else {
+            format!("{}'s", self.who.join(" and "))
+        };
+        format!(
+            "`{}` holds {whose} commits with no pull request, so it was left as it is; this run \
+             works on `{}`.",
+            self.left, self.used
+        )
+    }
+}
+
 /// What a run may do with its existing branch before it starts work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResetDecision {
@@ -2981,6 +3020,74 @@ impl GitHubClient {
             .and_then(|v| v.as_str())
             .ok_or("Missing sha in create branch response")?;
         Ok((new_sha.to_string(), BranchStart::Created))
+    }
+
+    /// Who holds `branch` when it carries commits CoderHelm didn't make and
+    /// no open pull request (their names); `None` when it is free: missing,
+    /// with an open pull request, or only CoderHelm's own commits.
+    async fn held_by_others(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.ref_exists(owner, repo, branch).await? {
+            return Ok(None);
+        }
+        if self
+            .find_open_pr_for_branch(owner, repo, branch)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let ahead = self.compare_commits(owner, repo, base, branch, 250).await?;
+        let complete = ahead.len() < 250;
+        Ok(match reset_decision(false, &ahead, complete) {
+            ResetDecision::NotOurs(who) => Some(who),
+            _ => None,
+        })
+    }
+
+    /// The branch a run starts on in place of `branch` when a teammate's
+    /// work is on it (commits CoderHelm didn't make, no open pull request):
+    /// the first of `<branch>-2`, `<branch>-3`, ... that is free or
+    /// CoderHelm's own, so every step of the run lands on the same one.
+    /// The teammate's branch is never touched. `Ok(None)`: `branch` itself
+    /// is free.
+    pub async fn branch_clear_of_others(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<LeftBranch>, Box<dyn std::error::Error + Send + Sync>> {
+        let base = if base.trim().is_empty() {
+            self.get_default_branch(owner, repo).await?
+        } else {
+            base.to_string()
+        };
+        let Some(who) = self.held_by_others(owner, repo, branch, &base).await? else {
+            return Ok(None);
+        };
+        for n in 2..=MAX_ALTERNATE_BRANCH {
+            let alt = alternate_branch(branch, n);
+            if self
+                .held_by_others(owner, repo, &alt, &base)
+                .await?
+                .is_none()
+            {
+                let first = !self.ref_exists(owner, repo, &alt).await?;
+                return Ok(Some(LeftBranch {
+                    left: branch.to_string(),
+                    who,
+                    used: alt,
+                    first,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     // ─── Merge ───────────────────────────────────────────────────

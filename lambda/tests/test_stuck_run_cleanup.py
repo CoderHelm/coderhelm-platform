@@ -490,6 +490,22 @@ class WaitingOnAPerson(unittest.TestCase):
         self.assertIn("attribute_not_exists(#r)", updates[0]["ConditionExpression"])
         self.assertEqual(sent[0]["why"], "reminder")
 
+    def test_a_run_paused_on_the_token_limit_gets_no_reminder(self):
+        # It waits on nobody: it resumes by itself when the month turns or
+        # the limit is raised.
+        wait = sweep.json.dumps({
+            "action": "Paused: this month's token limit is used up (40.3M of 40M).",
+            "since": "2026-11-01T00:00:00+00:00",
+            "handback": "usage_limit",
+            "pause": {"kind": "token_limit", "limit": "new tokens", "used": 40300000,
+                      "max": 40000000, "resumes_at": "2026-12-01T00:00:00+00:00"},
+        })
+        run = {"team_id": "T", "run_id": "R", "status": "needs_input", "waiting_on": wait}
+        self.assertFalse(sweep.reminder_due(run, self.NOW + sweep.timedelta(days=5)))
+        out, updates, sent = self._sweep([run])
+        self.assertEqual(out["waiting_reminded"], 0)
+        self.assertEqual(sent, [])
+
     def test_a_run_with_questions_and_a_fresh_wait_is_left_alone(self):
         run = {
             "team_id": "T",

@@ -295,10 +295,12 @@ pub fn warning_sk(month: &str, kind: LimitKind, level: u8) -> String {
     }
 }
 
-/// The warning level a limit has crossed: 100, 80, or none.
+/// The warning level a limit has crossed: 100, 95, 80, or none. Each is
+/// sent once a month ([`warning_sk`]).
 pub fn warning_level(u: &LimitUse) -> Option<u8> {
     match u.pct() {
         p if p >= 100 => Some(100),
+        p if p >= 95 => Some(95),
         p if p >= 80 => Some(80),
         _ => None,
     }
@@ -617,7 +619,9 @@ mod tests {
         };
         assert_eq!(warning_level(&u(79, 100)), None);
         assert_eq!(warning_level(&u(80, 100)), Some(80));
-        assert_eq!(warning_level(&u(99, 100)), Some(80));
+        assert_eq!(warning_level(&u(94, 100)), Some(80));
+        assert_eq!(warning_level(&u(95, 100)), Some(95));
+        assert_eq!(warning_level(&u(99, 100)), Some(95));
         assert_eq!(warning_level(&u(100, 100)), Some(100));
         assert_eq!(warning_level(&u(500, 100)), Some(100));
         assert_eq!(

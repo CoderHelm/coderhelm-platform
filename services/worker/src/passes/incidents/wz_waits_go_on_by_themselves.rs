@@ -26,7 +26,7 @@
 
 use common::handback::HumanOnly;
 use common::rendered::person_text;
-use common::run_recovery::{person_action, unknown_stop, Classified, Kind};
+use common::run_recovery::{own_problem_line, person_action, Classified, Kind};
 
 const RUN_RECOVERY: &str = include_str!("../../../../common/src/run_recovery.rs");
 const RUN_FAIL: &str = include_str!("../../../../common/src/run_fail.rs");
@@ -65,13 +65,10 @@ fn a_wait_says_the_run_goes_on_by_itself() {
         plain: "The frobnicator answered something nobody expected.".into(),
         signature: "s".into(),
     };
-    let n = unknown_stop(&odd, 1);
-    assert!(!n.action.contains("put it right"), "{}", n.action);
-    assert!(
-        n.action.contains("the run continues by itself"),
-        "{}",
-        n.action
-    );
+    // An error nobody classified is CoderHelm's own: never a person's step.
+    let line = own_problem_line(&odd);
+    assert!(!line.contains("put it right"), "{line}");
+    assert!(line.contains("goes on by itself"), "{line}");
     for src in [RUN_RECOVERY, RUN_FAIL] {
         assert!(!src.contains("then press Retry\""));
         assert!(!src.contains("put it right, then"));

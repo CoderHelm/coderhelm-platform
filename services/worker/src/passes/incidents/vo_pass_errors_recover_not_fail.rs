@@ -10,8 +10,8 @@
 //! checkpoint (no second plan, no repeated ticket or pull request), the
 //! same error again with no progress takes the next strategy, and only a
 //! person's step stops a run, as "needs you" in plain words. An error
-//! nobody classified is tried once more, then stops as "needs you", never
-//! as failed. Failed runs CoderHelm now gets past are resumed by the
+//! nobody classified is CoderHelm's own problem: tried again with longer
+//! waits, then parked for the self-heal sweep (`xg`). Failed runs CoderHelm now gets past are resumed by the
 //! self-heal sweep, on deploy and every 15 minutes, once per run per
 //! deploy.
 
@@ -61,32 +61,33 @@ async fn a_deleted_base_branch_moves_to_the_default_and_finishes() {
     assert!(w.prs.values().all(|base| base == "trunk"));
 }
 
+/// An error nobody classified is CoderHelm's own problem (`xg`): tried
+/// again with longer waits, then parked for the self-heal sweep with an
+/// internal alert. It never stops the run for a person.
 #[tokio::test]
-async fn an_unclassified_error_is_tried_once_then_needs_you_never_failed() {
+async fn an_unclassified_error_is_retried_then_parked_never_a_persons() {
     let odd = "The frobnicator returned an answer nobody expected";
     let mut w = World::new("acme", "site", &["site"], "tk-5");
-    w.faults.push_back(Fault::Unclassified(odd.into()));
-    w.faults.push_back(Fault::Unclassified(odd.into()));
-    assert!(!w.run_to_end(6).await);
-    let n = w.stopped.clone().expect("stopped for a person");
-    assert_eq!(n.why, common::handback::HumanOnly::Unrepaired);
-    assert!(
-        n.action.contains("the run continues by itself"),
-        "{}",
-        n.action
-    );
-    assert!(n.detail.contains("tried again once"));
+    for _ in 0..4 {
+        w.faults.push_back(Fault::Unclassified(odd.into()));
+    }
+    assert!(!w.run_to_end(8).await);
+    assert!(w.stopped.is_none(), "never a person's: {:?}", w.stopped);
+    assert!(w.parked);
     assert_eq!(rr::classify(odd).kind, Kind::Unknown);
-    // The one failed-status write never writes it as failed.
-    assert_ne!(
-        common::run_fail::status_of(&common::run_fail::RunFailure {
+    // The one ending write parks it for the self-heal sweep.
+    let u = common::run_fail::update(
+        "R1",
+        &common::run_fail::RunFailure {
             cause: common::run_fail::Cause::Error(odd),
             ..Default::default()
-        }),
-        common::run_status::FAILED
+        },
+        "now",
     );
-    // Tried once more first: one retry, then the stop.
-    assert_eq!(w.steps, 2);
+    assert_eq!(u.status, common::run_status::FAILED);
+    assert!(u.resumable);
+    // Three tries with longer waits, then parked.
+    assert_eq!(w.steps, 4);
     // Once it gets past it, the next error starts its own count.
     let mut w = World::new("acme", "site", &["site"], "tk-6");
     w.faults.push_back(Fault::Unclassified(odd.into()));
@@ -107,7 +108,7 @@ fn the_orchestrator_recovers_before_anything_is_marked_failed() {
     let person = arm.find("recover::stop_for_person(").expect("needs you");
     assert!(recover < fail && recover < person);
     // Every failed write for an error reads the error first: an
-    // unclassified one waits on a person. A stop the pass knew the reason
+    // unclassified one is parked as CoderHelm's own problem. A stop the pass knew the reason
     // for is typed and never read by the classifier (`vv`).
     let fail_fn = fn_src(src, "pub(crate) async fn fail_run(");
     assert!(fail_fn.contains("common::run_fail::Cause::Error(error_msg)"));

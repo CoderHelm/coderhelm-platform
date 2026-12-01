@@ -594,13 +594,11 @@ async fn handle_issue_event(
         ..Default::default()
     });
 
-    // Check usage limits before dispatching
-    if let Some(reason) = check_run_budget(state, team_id).await {
-        let owner = repo["owner"]["login"].as_str().unwrap_or("");
-        let name = repo["name"].as_str().unwrap_or("");
-        let number = issue["number"].as_u64().unwrap_or(0);
-        post_limit_comment(state, installation_id, owner, name, number, &reason).await;
-        return Ok(StatusCode::OK);
+    // At the token limit the issue still starts: the worker pauses its run
+    // at the start, typed, and it goes on by itself when the month turns or
+    // the limit is raised (`token_room`). An issue is never dropped.
+    if check_run_budget(state, team_id).await.is_some() {
+        info!(team_id, "Token limit reached: the run starts paused");
     }
 
     // Trigger gate: block while a run is in flight; on a completed latest
@@ -1688,13 +1686,11 @@ async fn handle_issue_comment(
         ..Default::default()
     });
 
-    // Check usage limits before dispatching
-    if let Some(reason) = check_run_budget(state, team_id).await {
-        let owner = repo["owner"]["login"].as_str().unwrap_or("");
-        let name = repo["name"].as_str().unwrap_or("");
-        let number = issue["number"].as_u64().unwrap_or(0);
-        post_limit_comment(state, installation_id, owner, name, number, &reason).await;
-        return Ok(StatusCode::OK);
+    // At the token limit the issue still starts: the worker pauses its run
+    // at the start, typed, and it goes on by itself when the month turns or
+    // the limit is raised (`token_room`). An issue is never dropped.
+    if check_run_budget(state, team_id).await.is_some() {
+        info!(team_id, "Token limit reached: the run starts paused");
     }
 
     // Explicit human command: skip the content-hash check but still block

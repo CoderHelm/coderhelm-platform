@@ -413,6 +413,9 @@ pub mod ticket_decisions;
 pub mod ticket_state;
 /// A team's monthly token limits: new tokens, cache read, cache write.
 pub mod token_limits;
+/// A run the token limit refuses is paused and resumes by itself; new runs
+/// wait for room; runs in progress come first (`token_room::plan_wakes`).
+pub mod token_room;
 /// Whether a tool works right now: one failure, one diagnosis, one report.
 pub mod tool_health;
 /// Every tool an agent can be given, with its risk (read, write, consequential).
