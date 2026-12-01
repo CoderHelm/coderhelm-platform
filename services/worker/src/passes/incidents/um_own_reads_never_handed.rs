@@ -58,5 +58,7 @@ fn the_plan_and_the_review_ledger_keep_reads_as_coderhelms() {
     let plan = include_str!("../outside_work.rs");
     assert!(plan.contains("names_own_read(&t)"));
     let ledger = include_str!("../own_review_ledger.rs");
-    assert!(ledger.contains("tooling::names_own_read(&what)"));
+    // Read through the one hand-off parser, which counts reads as
+    // CoderHelm's own (`person_only::own_subject`).
+    assert!(ledger.contains("common::person_only::parse(&code, &what)"));
 }
