@@ -279,6 +279,37 @@ class Busy(unittest.TestCase):
         row = next(h for h in r["history"] if h["id"] == hid)
         self.assertEqual((row["status"], row["reason"]), ("preparing", "AWS is busy, retrying (attempt 1)"))
 
+    def test_a_busy_stack_waits_and_the_update_starts_by_itself(self):
+        # "AWS is still working on the install's stack; press Update again
+        # once it has finished": now a wait, tried again by itself.
+        self.cfn.stack_status = "UPDATE_IN_PROGRESS"
+        r = u.handle({"action": "update_now", "version": "v1.1.0", "actor": ADMIN}, ROLE_ENV, self.store, NOW,
+                     fetch=lambda repo: [], probe=lambda env, p: {"results": []})
+        self.assertEqual(r["request"]["status"], "waiting")
+        self.assertTrue(no_press(r["request"]["waiting_for"]))
+        later = NOW + u.BUSY_LIMIT + timedelta(minutes=1)
+        req = u.follow_request(self.store, ROLE_ENV, later)
+        row = self.store.get(req["failed_id"])
+        self.assertIn("still working on the install's stack", row["summary"])
+        self.assertTrue(row["fix"].startswith("Nothing to do: CoderHelm starts it again by itself"), row["fix"])
+        self.assertTrue(no_press(row["reason"]))
+        self.cfn.stack_status = "UPDATE_COMPLETE"
+        req = u.follow_request(self.store, ROLE_ENV, later + u.BUSY_RETRY_AFTER)
+        self.assertEqual(req["status"], "started")
+
+    def test_an_update_rolled_back_for_throttling_starts_again_by_itself(self):
+        hid = self.prepared()
+        later = NOW + timedelta(minutes=20)
+        u.native_finish(self.store, ROLE_ENV, later, hid, "rolled_back",
+                        "Resource handler returned message: Rate exceeded (Service: Lambda, Status Code: 429)")
+        row = self.store.get(hid)
+        at = later + u.BUSY_RETRY_AFTER
+        self.assertEqual(row["retry_at"], at.isoformat())
+        self.assertEqual(row["fix"], f"Nothing to do: CoderHelm starts it again by itself at {at.strftime('%H:%M')} UTC.")
+        self.assertTrue(no_press(row["reason"]))
+        req = self.store.get("UPDATE_REQUEST")
+        self.assertEqual((req["status"], req["version"], req["failed_id"]), ("waiting", "v1.1.0", hid))
+
     def test_no_throttling_message_hands_the_retry_to_a_person(self):
         raw = "ClientError: An error occurred (Throttling) when calling the DescribeChangeSet operation: Rate exceeded"
         for phase in (u.PREPARE, u.ROLLED_BACK):

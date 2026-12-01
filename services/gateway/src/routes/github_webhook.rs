@@ -428,6 +428,20 @@ async fn route(
         let team = resolve_team_by_installation(state, installation_id)
             .await
             .unwrap_or_default();
+        // Access granted on GitHub: the runs that waited for it go on by
+        // themselves (`run_wake`).
+        if let Some(added) = super::run_wake::access_granted(event_type, payload) {
+            if !team.is_empty() && r.is_ok() {
+                super::run_wake::wake_team(
+                    state,
+                    &team,
+                    common::run_wake::Wake::Access,
+                    &added,
+                    "GitHub reported the access granted",
+                )
+                .await;
+            }
+        }
         d.target = team.clone();
         return (r, team);
     }

@@ -875,13 +875,8 @@ fn pick_reason(response: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect();
     lines.pop();
-    let joined = lines.join(" ");
-    let capped = common::truncate_str(&joined, 400);
-    if capped.len() < joined.len() {
-        format!("{capped}…")
-    } else {
-        capped.to_string()
-    }
+    // Cut at a word ("fits the Next.js compon…" was cut mid-word).
+    common::rendered::clip(&lines.join(" "), 400)
 }
 
 /// Scan the response from the LAST line upward for a line that names one of
