@@ -91,7 +91,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["default-htt
 # waf_logs: a web ACL's log objects (gzip JSON lines) read straight from its bucket
 flate2 = "1"
 lopdf = { version = "0.46", default-features = false }
-yaml-rust2 = "0.10"
+yaml-rust2 = "0.13"
 
 [dev-dependencies]
 # model_retry: a local fake server in the tests; test-util: paused clocks
