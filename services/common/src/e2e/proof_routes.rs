@@ -280,6 +280,46 @@ impl Plan {
     }
 }
 
+/// Most repeat runs one proof asks for.
+pub const MAX_REPEAT: u32 = 300;
+
+/// How many runs the proof asks for: the count measured from the test's
+/// own failure rate when the run has one (`e2e::fix_evidence`'s
+/// `repeats_for`, which floors and caps it), else what the review asked
+/// (`asked`). The one place the plan's count is chosen, so the measured
+/// count and the routes never disagree.
+pub fn repeat_count(asked: u32, measured: Option<u32>) -> u32 {
+    measured.unwrap_or(asked).clamp(1, MAX_REPEAT)
+}
+
+/// The plan's runs as counts for the test's evidence: runs that passed or
+/// failed on the page, and routes that never reached it (refused by the
+/// network, no address, no start script), which are never failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub passed: u32,
+    pub failed: u32,
+    pub not_reached: u32,
+}
+
+impl Plan {
+    pub fn tally(&self) -> Tally {
+        let mut t = Tally::default();
+        for a in &self.attempts {
+            match &a.outcome {
+                Outcome::Passed { runs } => t.passed += runs,
+                Outcome::Failed { passed, failed, .. } => {
+                    t.passed += passed;
+                    t.failed += failed;
+                }
+                Outcome::Unavailable { .. } => t.not_reached += 1,
+                Outcome::Started { .. } => {}
+            }
+        }
+        t
+    }
+}
+
 /// A sandbox route's output as an outcome: refused by the network or never
 /// started is the route being unavailable; counts are a result.
 pub fn outcome_of(output: &str, repeat: u32) -> Outcome {
@@ -862,6 +902,31 @@ mod tests {
         );
         let pre = local_prelude(&local_app(pkg, None).unwrap(), "npm").unwrap();
         assert!(pre.contains("npm run 'dev'") && pre.contains("127.0.0.1:4000"));
+    }
+
+    #[test]
+    fn the_measured_count_wins_and_routes_that_never_reached_the_page_are_not_failures() {
+        assert_eq!(repeat_count(20, None), 20);
+        assert_eq!(repeat_count(20, Some(45)), 45);
+        assert_eq!(repeat_count(20, Some(5000)), MAX_REPEAT);
+        let mut p = Plan::new("abc1234def", &[TEST.to_string()], 20);
+        p.record(
+            Route::Preview,
+            outcome_of(
+                "CODERHELM_EGRESS_BLOCKED pr-7.preview-web.acme-books.example\n  20 failed\n",
+                20,
+            ),
+            "t",
+        );
+        p.record(Route::Staging, outcome_of("  20 passed (40s)\n", 20), "t");
+        assert_eq!(
+            p.tally(),
+            Tally {
+                passed: 20,
+                failed: 0,
+                not_reached: 1
+            }
+        );
     }
 
     #[test]

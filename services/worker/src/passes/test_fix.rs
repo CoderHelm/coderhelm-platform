@@ -2919,7 +2919,7 @@ pub async fn ready_gate(
                 head: &sha,
             },
             &tests,
-            test_package::REPEAT_RUNS,
+            common::e2e::proof_routes::repeat_count(test_package::REPEAT_RUNS, None),
         )
         .await;
         repeat_ok = match plan.verdict() {
