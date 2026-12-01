@@ -707,3 +707,10 @@ test("stillThere: only AWS's not-found answer counts as gone", async () => {
   assert.equal(await un.stillThere({}, `arn:aws:cognito-idp:${R}:${A}:userpool/gone`), true, "no way to ask: stays");
   assert.ok(seen.includes("apigatewayv2 get-stage --api-id abc --stage-name $default"));
 });
+
+test("a Launch Stack name is matched literally, never as a pattern", () => {
+  const scope = { prefix: "coderhelm-a.b", siblings: [] };
+  assert.equal(un.isLaunchName(scope, "coderhelm-a.b"), true);
+  assert.equal(un.isLaunchName(scope, "coderhelm-a.b-2"), true);
+  assert.equal(un.isLaunchName(scope, "coderhelm-axb-2"), false);
+});

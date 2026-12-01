@@ -260,7 +260,7 @@ pub struct UpdateEndpointBody {
 pub struct CreatedEndpoint {
     pub endpoint: WebhookEndpoint,
     /// `whsec_` and 32 random bytes in base64. Verify signatures with it.
-    #[schema(example = "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD7vS8nSUIQ2c=")]
+    #[schema(example = "whsec_example_current_secret")]
     pub secret: String,
 }
 
@@ -268,7 +268,7 @@ pub struct CreatedEndpoint {
 #[derive(Serialize, ToSchema)]
 pub struct SecretView {
     /// The current secret.
-    #[schema(example = "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD7vS8nSUIQ2c=")]
+    #[schema(example = "whsec_example_current_secret")]
     pub secret: String,
     /// While the previous secret still signs too, when it stops.
     #[schema(nullable, example = json!(null))]
@@ -289,7 +289,7 @@ pub struct RotateBody {
 #[derive(Serialize, ToSchema)]
 pub struct RotatedSecret {
     /// The new secret. Requests are signed with it from now on.
-    #[schema(example = "whsec_k0q8vX2mZp5Rr3t1YbN6cH9dLwE4fJ7aS1uG0iT2oQs=")]
+    #[schema(example = "whsec_example_rotated_secret")]
     pub secret: String,
     /// Until then, requests carry a second signature made with the old one.
     #[schema(nullable, example = "2026-10-27T09:00:00Z")]

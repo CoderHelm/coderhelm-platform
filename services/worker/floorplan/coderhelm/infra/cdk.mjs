@@ -3,7 +3,7 @@
 // (`const fn = new ...`, `this.fn = new ...`); a reference from another file falls back to its
 // last property name (`props.resizeFunction`), which is marked inferred.
 import path from 'node:path';
-import { walk, read, lineIndex, isTest } from '../lib/text.mjs';
+import { walk, read, lineIndex, isTest, escapeRe } from '../lib/text.mjs';
 import { edge } from './edge.mjs';
 
 const P = path.posix;
@@ -85,7 +85,7 @@ export function analyse(root) {
     }
   }
   const unitOf = (rel, expr) => {
-    const m = /^(?:this\.|props\.|\w+\.)*([A-Za-z_$][\w$]*)$/.exec((expr || '').trim());
+    const m = /^(?:\w+\.)*([A-Za-z_$][\w$]*)$/.exec((expr || '').trim());
     if (!m) return [null, null];
     const id = var2unit.get(`${rel}|${m[1]}`);
     if (id && lambdas.has(id)) return [id, 'exact'];
@@ -134,7 +134,7 @@ export function analyse(root) {
       for (const vm of t.matchAll(/(?:const|let)\s+(\w+)\s*(?::\s*\w+)?\s*=\s*(?:new\s+[\w.]*(HttpOrigin|RestApiOrigin|FunctionUrlOrigin)\(|[\w.]*FunctionUrlOrigin\.withOriginAccessControl\()\s*`?\$?\{?([\w.]+)/g)) {
         if (!new RegExp(`\\b${vm[1]}\\b`).test(a) && !a.includes('origin')) continue;
         const ref = vm[3].split('.')[0];
-        const am = new RegExp(`(?:const|let|this\\.)\\s*${ref.replace(/\$/g, '\\$')}\\s*(?::\\s*\\w+)?\\s*=\\s*new\\s+[\\w.]*LambdaRestApi\\(`).exec(t);
+        const am = new RegExp(`(?:const|let|this\\.)\\s*${escapeRe(ref)}\\s*(?::\\s*\\w+)?\\s*=\\s*new\\s+[\\w.]*LambdaRestApi\\(`).exec(t);
         const [u] = am ? unitOf(rel, prop(args(t, am.index + am[0].length), 'handler')) : unitOf(rel, ref);
         if (u) for (const d of dom) edges.push(edge('domain:' + d, u, 'http', 'cloudfront_origin', 'inferred', 0.7, at(m.index)));
       }

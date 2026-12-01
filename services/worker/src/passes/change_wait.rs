@@ -262,6 +262,11 @@ pub async fn check_all(state: &WorkerState, team: Option<&str>) -> Checked {
             None => {}
         }
     }
+    // Runs that stopped because their change closed: reopened, they wait
+    // for it again; merged, they go on (the 15-minute sweep reads them).
+    if team.is_none() {
+        out.resumed += check_closed(state).await;
+    }
     info!(
         waiting = out.waiting,
         resumed = out.resumed,
@@ -269,6 +274,114 @@ pub async fn check_all(state: &WorkerState, team: Option<&str>) -> Checked {
         "Waiting runs checked"
     );
     out
+}
+
+/// Every run that stopped because the change it waited for closed: when
+/// that change is reopened the run waits for it again, and when it merged
+/// the run goes on. Returns how many went back.
+async fn check_closed(state: &WorkerState) -> usize {
+    let filter = super::team_runs::Filter {
+        expr: "#s = :n AND attribute_exists(#w)",
+        names: vec![("#s", "status"), ("#w", cw::FIELD)],
+        values: vec![(":n", attr_s(common::run_wake::WAITING))],
+        projection: None,
+    };
+    let items = super::team_runs::matching(state, "Runs whose change closed", &filter).await;
+    let mut back = 0;
+    for item in items {
+        if s(&item, "status") != common::run_status::NEEDS_INPUT {
+            continue;
+        }
+        // Only a run whose wait is the closed change's stop: a run that went
+        // on after its change merged keeps the field, and a later wait of
+        // another kind is that wait's to end.
+        let wait = common::run_wait::WaitingOn::of_item(&item).unwrap_or_default();
+        if !cw::waits_on_close(&wait.action) {
+            continue;
+        }
+        let Some(dep) = Dependency::from_json(s(&item, cw::FIELD)) else {
+            continue;
+        };
+        let Some((o, r)) = dep.repo.split_once('/') else {
+            continue;
+        };
+        if dep.pr == 0 {
+            continue;
+        }
+        let Ok(gh) = GitHubClient::new(
+            &state.secrets.github_app_id,
+            &state.secrets.github_private_key,
+            n(&item, "installation_id"),
+            &state.http,
+        ) else {
+            continue;
+        };
+        let pr = gh.get_pull_request(o, r, dep.pr).await.ok();
+        let moved = cw::after_close(pr.as_ref().map(|p| {
+            (
+                p["state"].as_str().unwrap_or("closed"),
+                p["merged"].as_bool().unwrap_or(false),
+            )
+        }));
+        let Some(moved) = moved else {
+            continue;
+        };
+        let team_id = s(&item, "team_id");
+        let run_id = s(&item, "run_id");
+        let line = cw::note(&dep);
+        // Back to waiting, only while it still waits on a person.
+        let res = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", attr_s(team_id))
+            .key("run_id", attr_s(run_id))
+            .update_expression(
+                "SET #s = :s, status_run_id = :sri, error_message = :em, current_pass = :cp, \
+                 updated_at = :t REMOVE waiting_on",
+            )
+            .condition_expression("#s = :n")
+            .expression_attribute_names("#s", "status")
+            .expression_attribute_values(":s", attr_s(AWAITING_CHANGE))
+            .expression_attribute_values(
+                ":sri",
+                common::run_ending::working(common::run_ending::Working::AwaitingChange, run_id)
+                    .sri_attr(),
+            )
+            .expression_attribute_values(":n", attr_s(common::run_wake::WAITING))
+            .expression_attribute_values(":em", attr_s(&line))
+            .expression_attribute_values(":cp", attr_s("waiting"))
+            .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+            .send()
+            .await;
+        if res.is_err() {
+            continue;
+        }
+        add_progress_note(
+            state,
+            team_id,
+            run_id,
+            &match moved {
+                cw::AfterClose::Reopened => {
+                    format!(
+                        "{} was reopened: the run waits for it to merge again",
+                        dep.label()
+                    )
+                }
+                cw::AfterClose::Merged => {
+                    format!("{} merged after all: the run goes on", dep.label())
+                }
+            },
+        )
+        .await;
+        back += 1;
+        if moved == cw::AfterClose::Merged {
+            if let Some(now) = record(state, team_id, run_id).await {
+                check_one(state, &now).await;
+            }
+        }
+    }
+    back
 }
 
 /// `Some(true)`: resumed; `Some(false)`: stopped for a person; `None`:
@@ -344,10 +457,7 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             let needs = common::run_recovery::NeedsYou {
                 kind: common::run_recovery::Kind::NeedsPerson,
                 why: common::handback::HumanOnly::ProductDecision,
-                action: format!(
-                    "Reopen and merge {}, or change this ticket, then press Retry",
-                    dep.label()
-                ),
+                action: cw::closed_action(&dep),
                 detail: reason,
             };
             super::recover::stop_for_person(

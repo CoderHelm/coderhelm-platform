@@ -931,6 +931,8 @@ pub async fn decide(
     )
     .await
     .map_err(decide_error)?;
+    // The run that waited for this answer goes on by itself (`run_wake`).
+    super::run_wake::approval_answered(&state, &claims.team_id, &a.run_id, &a.id).await;
     Ok(Json(json!({ "approval": a })))
 }
 
@@ -1282,14 +1284,17 @@ pub async fn link_answer(
     )
     .await
     {
-        Ok(_) => page(
-            StatusCode::OK,
-            "Approval recorded",
-            &format!(
+        Ok(a) => {
+            super::run_wake::approval_answered(&state, &c.team_id, &a.run_id, &a.id).await;
+            page(
+                StatusCode::OK,
+                "Approval recorded",
+                &format!(
                 "<h1>{}</h1><p>The agent carries on with your answer. You can close this page.</p>",
                 if approve { "Approved once." } else { "Denied." }
             ),
-        ),
+            )
+        }
         Err(e) => page(
             StatusCode::CONFLICT,
             "Approval",

@@ -10,6 +10,9 @@ export const SKIP_DIR = /^(node_modules|\.git|\.next|dist|build|Pods|DerivedData
 export const TEST_PATH = /(^|\/)(__tests__|__mocks__|tests?|spec|e2e|cypress|playwright|fixtures?|mocks?|stories)(\/|$)|\.(test|spec|e2e|stories|mock)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(py|go)$/i;
 export const isTest = (p) => TEST_PATH.test(p);
 
+/** `s` matched literally inside a RegExp: every character a pattern reads specially is escaped. */
+export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // Each detector reads files only until its deadline; past it, read() answers null and the
 // detector finishes with what it has (the map notes which detector ran out of time).
 let deadline = Infinity;

@@ -706,11 +706,18 @@ class StuckRollback(StuckBase):
         u.native_poll(self.store, self.env, base.NOW)
         self.assertEqual(len(self.sent), 1, "told once")
 
-    def test_an_update_while_stuck_is_refused_in_words(self):
+    def test_an_update_while_stuck_waits_and_starts_by_itself(self):
+        # Not a refusal that asks for another press: the update waits like
+        # one AWS throttled, and starts by itself once the rollback is done.
         self.release(json.loads(base.TEMPLATE))
         u.fetch_template = lambda url, opener=None: json.dumps(json.loads(base.TEMPLATE)).encode()
-        with self.assertRaisesRegex(ValueError, "still stuck"):
+        with self.assertRaises(u.AwsBusy) as busy:
             u.begin(self.store, self.env, base.NOW, "v1.1.0", "owner@example.org", "update")
+        self.assertIn("earlier update's rollback", busy.exception.cause)
+        self.assertNotIn("press update", busy.exception.cause.lower())
+        # Its failure record, if AWS stays busy past the bound, asks nothing.
+        d = u.explain_failure(busy.exception.cause, "v1.1.0", "v1.0.0", u.PREPARE, retry_at=base.NOW)
+        self.assertTrue(d["fix"].startswith("Nothing to do: CoderHelm starts it again by itself"), d["fix"])
 
     def test_an_update_whose_rollback_stops_ends_rolled_back_once_recovered(self):
         self.release(json.loads(base.TEMPLATE))

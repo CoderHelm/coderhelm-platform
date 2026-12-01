@@ -832,7 +832,16 @@ async fn handle_notification(
                 episodes::post_cleared(&posting, &route.team_id, old).await;
             }
             let opens_episode = matches!(decision, Some(Decision::Opened | Decision::Reopened(_)));
-            let decided = decide(state, msg, route, rule, &alert, &tid).await;
+            // The alert fired again while its run waits on a person: that
+            // run goes on (`run_wake`), and no second run starts.
+            let decided = if route.enabled
+                && super::run_wake::alert_delivery(state, &route.team_id, &tid, false).await
+            {
+                info!(topic = %msg.topic_arn, ticket = %tid, "Alert fired again: its waiting run goes on");
+                Ok(Outcome::RunStarted)
+            } else {
+                decide(state, msg, route, rule, &alert, &tid).await
+            };
             if decided.is_err() && opens_episode {
                 // SNS retries this delivery: let it open the episode again.
                 forget_episode(
@@ -848,6 +857,8 @@ async fn handle_notification(
         }
         Plan::Recover => {
             let fp = alert.recovers.as_deref().unwrap_or_default();
+            // Its run waiting on a person has nothing left to fix.
+            super::run_wake::alert_delivery(state, &route.team_id, &ticket_id(fp), true).await;
             let opened = alert_notify::close_open_alert(
                 &state.dynamo,
                 &state.config.settings_table_name,
