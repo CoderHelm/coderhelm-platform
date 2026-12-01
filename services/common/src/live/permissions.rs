@@ -424,7 +424,13 @@ pub fn stack_failed_fix(status: &str, stack: &str, account: &str, region: &str) 
     } else {
         format!("account {account} ({region})")
     };
-    if status == "UPDATE_ROLLBACK_FAILED" {
+    if status.ends_with("_IN_PROGRESS") {
+        // A rollback still running takes no update or delete yet.
+        format!(
+            "AWS is still rolling back the stack {stack} in {at} ({status}); nothing to do until \
+             it finishes. This page checks again by itself."
+        )
+    } else if status == "UPDATE_ROLLBACK_FAILED" {
         format!(
             "An AWS admin in {at} continues the rollback of the stack {stack} (CloudFormation, \
              Stack actions, Continue update rollback). This page checks again by itself once the \
@@ -1024,6 +1030,22 @@ mod tests {
                 "us-east-1",
             );
             assert!(!f.contains("deletes"), "{f}");
+            assert_eq!(crate::rendered::person_text(&f), None, "{f}");
+        }
+        // A rollback still running: no update, no delete, only a wait.
+        for status in [
+            "UPDATE_ROLLBACK_IN_PROGRESS",
+            "ROLLBACK_IN_PROGRESS",
+            "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+        ] {
+            let f = stack_failed_fix(
+                status,
+                "CoderHelmLogReaderUpdate",
+                "111122223333",
+                "us-east-1",
+            );
+            assert!(!f.contains("deletes") && !f.contains("update again"), "{f}");
+            assert!(f.contains("checks again by itself"), "{f}");
             assert_eq!(crate::rendered::person_text(&f), None, "{f}");
         }
         c.update_stack = UpdateStack::NotFound;

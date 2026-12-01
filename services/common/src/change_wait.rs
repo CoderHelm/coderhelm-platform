@@ -276,10 +276,22 @@ pub fn after_close(pr: Option<(&str, bool)>) -> Option<AfterClose> {
 /// itself).
 pub fn closed_action(dep: &Dependency) -> String {
     format!(
-        "Reopen {} on GitHub, or change this ticket; the run goes back to waiting for its merge \
-         by itself once it is reopened, and a change to the ticket starts a new run by itself",
+        "Reopen {} {CLOSED_ASK} the run goes back to waiting for its merge by itself once it is \
+         reopened, and a change to the ticket starts a new run by itself",
         dep.label()
     )
+}
+
+/// The words of [`closed_action`] after the change's label.
+const CLOSED_ASK: &str = "on GitHub, or change this ticket;";
+
+/// Whether a run's wait, by its action, is the stop [`closed_action`]
+/// wrote: its change closed without merging. A run keeps the change it
+/// waited on after it went on, so a later wait of another kind (a question,
+/// an approval, a person's own stop) is never read as the change closing.
+pub fn waits_on_close(action: &str) -> bool {
+    let a = action.split_whitespace().collect::<Vec<_>>().join(" ");
+    a.starts_with("Reopen ") && a.contains(CLOSED_ASK)
 }
 
 /// The reason a run stops when its dependency closed without merging.
@@ -314,6 +326,31 @@ mod after_close_tests {
         let a = closed_action(&Dependency::default());
         assert!(!a.contains("press Retry"), "{a}");
         assert_eq!(crate::rendered::person_text(&a), None, "{a}");
+    }
+
+    #[test]
+    fn only_the_closed_change_stop_is_read_as_its_change_closing() {
+        let dep = Dependency {
+            ticket: "WEB-7".into(),
+            repo: "acme/bookstore-web".into(),
+            pr: 12,
+            ..Default::default()
+        };
+        assert!(waits_on_close(&closed_action(&dep)));
+        assert!(waits_on_close(&closed_action(&Dependency::default())));
+        // As the wait stores it: one line, cut to its limit.
+        let stored: String = closed_action(&dep).chars().take(200).collect();
+        assert!(waits_on_close(&stored), "{stored}");
+        for other in [
+            "Write the product decision in a comment on the ticket; the run continues by itself \
+             when the comment arrives",
+            crate::run_wake::APPROVAL_ACTION,
+            "Decide whether the run goes on: press Retry on the run in CoderHelm to start it \
+             again, or leave it stopped",
+            "",
+        ] {
+            assert!(!waits_on_close(other), "{other}");
+        }
     }
 }
 

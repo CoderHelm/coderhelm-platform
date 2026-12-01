@@ -292,6 +292,13 @@ async fn check_closed(state: &WorkerState) -> usize {
         if s(&item, "status") != common::run_status::NEEDS_INPUT {
             continue;
         }
+        // Only a run whose wait is the closed change's stop: a run that went
+        // on after its change merged keeps the field, and a later wait of
+        // another kind is that wait's to end.
+        let wait = common::run_wait::WaitingOn::of_item(&item).unwrap_or_default();
+        if !cw::waits_on_close(&wait.action) {
+            continue;
+        }
         let Some(dep) = Dependency::from_json(s(&item, cw::FIELD)) else {
             continue;
         };

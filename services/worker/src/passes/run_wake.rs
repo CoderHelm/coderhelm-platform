@@ -7,7 +7,9 @@
 //! run of a team whose limit allows runs again, the way Retry does: the
 //! ticket again, taking up the waiting run's plan and branch, with the
 //! waiting run marked superseded by one conditional write (only while it
-//! still waits), so two sweeps never start two runs.
+//! still waits), so two sweeps never start two runs. A run whose new run
+//! couldn't be queued is put back to waiting (`run_wake::put_back`), so the
+//! next sweep starts it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -99,6 +101,17 @@ pub async fn wake_item(state: &WorkerState, item: &Item, what: &str) -> bool {
     let Some(ticket) = retry_ticket(item) else {
         return false;
     };
+    let ticket_id = ticket.ticket_id.clone();
+    let Ok(body) = serde_json::to_string(&WorkerMessage::Ticket(ticket)) else {
+        return false;
+    };
+    let woken = common::run_ending::gate(
+        run_id,
+        &common::run_ending::superseded(&format!(
+            "the run CoderHelm started by itself when {what}"
+        )),
+    );
+    let woken_at = chrono::Utc::now().to_rfc3339();
     let ended = state
         .dynamo
         .update_item()
@@ -108,26 +121,15 @@ pub async fn wake_item(state: &WorkerState, item: &Item, what: &str) -> bool {
         .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
         .condition_expression("#s = :waiting")
         .expression_attribute_names("#s", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                run_id,
-                &common::run_ending::superseded(&format!(
-                    "the run CoderHelm started by itself when {what}"
-                )),
-            ),
-        )
+        .run_status(":s", &woken)
         .expression_attribute_values(":waiting", attr_s(run_wake::WAITING))
-        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":t", attr_s(&woken_at))
         .send()
         .await;
     if ended.is_err() {
         return false;
     }
-    super::release_ticket_lock(state, team_id, &ticket.ticket_id).await;
-    let Ok(body) = serde_json::to_string(&WorkerMessage::Ticket(ticket)) else {
-        return false;
-    };
+    super::release_ticket_lock(state, team_id, &ticket_id).await;
     match state
         .sqs
         .send_message()
@@ -142,6 +144,15 @@ pub async fn wake_item(state: &WorkerState, item: &Item, what: &str) -> bool {
         }
         Err(e) => {
             warn!(run_id, error = %e, "Could not queue the woken run");
+            // Back to waiting, so the next sweep starts it.
+            run_wake::put_back(
+                &state.dynamo,
+                &state.config.runs_table_name,
+                item,
+                woken.sri_attr(),
+                &woken_at,
+            )
+            .await;
             false
         }
     }

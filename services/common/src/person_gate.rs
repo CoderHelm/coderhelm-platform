@@ -514,7 +514,8 @@ fn asks_testing(a: &Ask) -> bool {
 /// CoderHelm adds labels itself through the issues API, whatever workflow a
 /// label starts (a preview deploy, an end-to-end run): a label that starts
 /// a deploy needs no deploy permission. Only a label that releases to
-/// production stays the team's call.
+/// production stays the team's call: one whose item names production, a
+/// release or a publish in any word (`deploy-prod`, `release`, `prod`).
 pub fn adds_labels(a: &Ask) -> bool {
     let t = one_line(&a.text).to_lowercase();
     let t = t
@@ -533,7 +534,15 @@ pub fn adds_labels(a: &Ask) -> bool {
     ]
     .iter()
     .any(|p| t.starts_with(p))
-        && !t.contains("production")
+        && !releases(t)
+}
+
+/// Whether a label item's words name a release to production: a word (split
+/// on anything but letters and digits) that is or starts with `prod`, or
+/// one that names a release or a publish.
+fn releases(t: &str) -> bool {
+    t.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.starts_with("prod") || w.starts_with("release") || w.starts_with("publish"))
 }
 
 /// Whether the item's action is a deploy: its words start with one, or the
@@ -1910,6 +1919,30 @@ mod tests {
             "list the paid plans in the table",
         ] {
             assert!(!paid_action(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_releases_to_production_stays_the_teams_call() {
+        let ask = |t: &str| Ask {
+            text: t.into(),
+            ..Default::default()
+        };
+        for t in [
+            "Add the label `deploy-preview` to start the preview",
+            "Add label e2e-run",
+            "Before merging: add the PR label `needs-qa`",
+        ] {
+            assert!(adds_labels(&ask(t)), "{t}");
+        }
+        for t in [
+            "Add label deploy-prod",
+            "Add the `release` label",
+            "Add the label CI:DEPLOY_PRODUCTION",
+            "After merging: apply the label publish-npm",
+            "Add the label to ship to production",
+        ] {
+            assert!(!adds_labels(&ask(t)), "{t}");
         }
     }
 }

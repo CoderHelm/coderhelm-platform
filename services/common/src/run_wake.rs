@@ -22,8 +22,18 @@
 //!
 //! Every wait names one of these in its action ([`CONTINUES`]), so what a
 //! person reads is what happens. Only a decision a person makes about the
-//! run itself (an approval its policy asks for) waits for that decision,
-//! where it is made.
+//! run itself (an approval its policy asks for, or a person's own stop or
+//! draft of it) waits for that decision, where it is made: a comment never
+//! restarts a run a person stopped.
+//!
+//! A wake marks the waiting run superseded before it queues the new run. If
+//! the queue refuses, [`put_back`] writes the run back to waiting (only
+//! while it still holds that wake's write), so the next event, sweep or
+//! Retry finds it again instead of a superseded run with no successor.
+
+use std::collections::HashMap;
+
+use aws_sdk_dynamodb::types::AttributeValue;
 
 use crate::handback::HumanOnly;
 
@@ -62,12 +72,16 @@ pub const WAITING: &str = "needs_input";
 
 /// Whether `wake` starts a run that waits on a person for `why` (the wait's
 /// `handback`; `None` when the wait names none). A comment answers every
-/// wait but the two a comment can't settle: the usage limit (only the
-/// setting lifts it) and an approval the team's policy asks for (answered
-/// where the policy asks).
+/// wait but the three a comment can't settle: the usage limit (only the
+/// setting lifts it), an approval the team's policy asks for (answered
+/// where the policy asks), and a person's own action on the run (a stop, a
+/// PR put back to draft: only that person's Retry or ready undoes it).
 pub fn wakes(why: Option<HumanOnly>, wake: Wake) -> bool {
     match wake {
-        Wake::Comment => !matches!(why, Some(HumanOnly::UsageLimit | HumanOnly::Approval)),
+        Wake::Comment => !matches!(
+            why,
+            Some(HumanOnly::UsageLimit | HumanOnly::Approval | HumanOnly::PersonAction)
+        ),
         Wake::Access => matches!(why, Some(HumanOnly::MissingAccess | HumanOnly::Credential)),
         Wake::Limit => why == Some(HumanOnly::UsageLimit),
         Wake::Approval => why == Some(HumanOnly::Approval),
@@ -151,6 +165,91 @@ pub fn access_reaches(repo: &str, wait_text: &str, added: &[String]) -> bool {
     })
 }
 
+/// The write that undoes a wake whose new run couldn't be queued: the run
+/// `item` (as read before the wake) goes back to waiting with the status
+/// key ([`crate::run_ending::restored_sri`]) and ending it had, only while it still holds the wake's own write
+/// (`woken_sri`, the status key it set, and `woken_at`, its `updated_at`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PutBack {
+    pub update: String,
+    pub condition: &'static str,
+    pub values: Vec<(&'static str, AttributeValue)>,
+}
+
+/// [`PutBack`] for `item` after a wake that wrote `woken_sri` at `woken_at`.
+pub fn put_back_write(
+    item: &HashMap<String, AttributeValue>,
+    woken_sri: AttributeValue,
+    woken_at: &str,
+) -> PutBack {
+    let run_id = item
+        .get("run_id")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("");
+    // Only a waiting run is woken, so its key was the waiting one.
+    let mut values = vec![
+        (":waiting", AttributeValue::S(WAITING.into())),
+        (":sri", crate::run_ending::restored_sri(WAITING, run_id)),
+        (":woken_sri", woken_sri),
+        (":woken_at", AttributeValue::S(woken_at.into())),
+        (":now", AttributeValue::S(chrono::Utc::now().to_rfc3339())),
+    ];
+    let ending = crate::run_ending::FIELD_ENDING;
+    let update = match item.get(ending) {
+        Some(e) => {
+            values.push((":ending", e.clone()));
+            format!(
+                "SET #s = :waiting, status_run_id = :sri, updated_at = :now, {ending} = :ending"
+            )
+        }
+        None => {
+            format!("SET #s = :waiting, status_run_id = :sri, updated_at = :now REMOVE {ending}")
+        }
+    };
+    PutBack {
+        update,
+        condition: "status_run_id = :woken_sri AND updated_at = :woken_at",
+        values,
+    }
+}
+
+/// Puts the woken run `item` back to waiting after its new run couldn't be
+/// queued ([`put_back_write`]). Returns whether it was put back; `false`
+/// when something else moved it meanwhile (a Retry, another wake).
+pub async fn put_back(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    item: &HashMap<String, AttributeValue>,
+    woken_sri: AttributeValue,
+    woken_at: &str,
+) -> bool {
+    let key = |k: &str| {
+        item.get(k)
+            .cloned()
+            .unwrap_or_else(|| AttributeValue::S(String::new()))
+    };
+    let w = put_back_write(item, woken_sri, woken_at);
+    let mut req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("team_id", key("team_id"))
+        .key("run_id", key("run_id"))
+        .update_expression(w.update)
+        .condition_expression(w.condition)
+        .expression_attribute_names("#s", "status");
+    for (k, v) in w.values {
+        req = req.expression_attribute_values(k, v);
+    }
+    match req.send().await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "A woken run couldn't be put back to waiting");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,7 +262,6 @@ mod tests {
             HumanOnly::Credential,
             HumanOnly::MissingAccess,
             HumanOnly::HeldByAnother,
-            HumanOnly::PersonAction,
             HumanOnly::Unrepaired,
         ] {
             assert!(wakes(Some(why), Wake::Comment), "{why:?}");
@@ -171,6 +269,58 @@ mod tests {
         assert!(wakes(None, Wake::Comment));
         assert!(!wakes(Some(HumanOnly::UsageLimit), Wake::Comment));
         assert!(!wakes(Some(HumanOnly::Approval), Wake::Comment));
+    }
+
+    #[test]
+    fn a_comment_never_restarts_a_run_a_person_stopped_or_drafted() {
+        assert!(!wakes(Some(HumanOnly::PersonAction), Wake::Comment));
+        assert!(!wakes_run("needs_input", "person_action", Wake::Comment));
+        assert_eq!(alert_wake("needs_input", "person_action", false), None);
+        assert_eq!(
+            alert_wake("needs_input", "person_action", true),
+            Some(AlertWake::Close)
+        );
+    }
+
+    #[test]
+    fn a_wake_whose_run_was_not_queued_goes_back_to_waiting() {
+        let s = |v: &str| AttributeValue::S(v.into());
+        let ending = AttributeValue::M(HashMap::from([("kind".to_string(), s("waiting"))]));
+        let item = HashMap::from([
+            ("team_id".to_string(), s("T1")),
+            ("run_id".to_string(), s("01A")),
+            ("status".to_string(), s("needs_input")),
+            ("status_run_id".to_string(), s("needs_input#01A")),
+            (crate::run_ending::FIELD_ENDING.to_string(), ending.clone()),
+        ]);
+        let w = put_back_write(&item, s("superseded#01A"), "2026-03-02T10:00:00Z");
+        let val = |k: &str| {
+            w.values
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(val(":waiting"), Some(s(WAITING)));
+        assert_eq!(val(":sri"), Some(s("needs_input#01A")), "the key it had");
+        assert_eq!(val(":ending"), Some(ending), "the ending it had");
+        assert_eq!(val(":woken_sri"), Some(s("superseded#01A")));
+        assert!(w
+            .update
+            .starts_with("SET #s = :waiting, status_run_id = :sri"));
+        // Only the wake's own write is undone: a Retry or another wake that
+        // moved the run meanwhile wrote another key or time.
+        assert!(w.condition.contains("status_run_id = :woken_sri"));
+        assert!(w.condition.contains("updated_at = :woken_at"));
+
+        let mut bare = item.clone();
+        bare.remove(crate::run_ending::FIELD_ENDING);
+        bare.remove("status_run_id");
+        let w = put_back_write(&bare, s("superseded#01A"), "t");
+        assert!(w.update.ends_with("REMOVE run_ending"), "{}", w.update);
+        assert!(w
+            .values
+            .iter()
+            .any(|(n, v)| *n == ":sri" && *v == s("needs_input#01A")));
     }
 
     #[test]
