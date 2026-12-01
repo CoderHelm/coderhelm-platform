@@ -1746,6 +1746,13 @@ async fn write_down(
         "Settle: the open items"
     );
     super::person_gate::record_counts(w.state, &w.msg.team_id, w.run_id, &settled.counts).await;
+    // The team's hand-offs by reason, and CoderHelm's own problems the open
+    // items named (each an internal alert): `own_problems`.
+    let gated = person_gate::gate(
+        settled.open.iter().map(ask_of).collect(),
+        &person_gate::Context::default(),
+    );
+    super::own_problems::record_handoffs(w.state, &w.msg.team_id, w.run_id, &gated).await;
     if !settled.closed.is_empty() || !settled.dropped.is_empty() {
         super::add_progress_note(
             w.state,

@@ -1382,6 +1382,7 @@ pub mod outcome;
 pub mod outcome_learning;
 pub mod outside_exec;
 pub mod outside_work;
+pub(crate) mod own_problems;
 pub mod own_review;
 pub mod own_review_ledger;
 pub mod ownership;
@@ -1442,6 +1443,7 @@ pub mod review_configs;
 pub mod review_discipline;
 #[cfg(test)]
 mod review_eval;
+pub(crate) mod review_feasible;
 pub(crate) mod review_fingerprint;
 pub mod review_fix;
 pub mod review_labels;
@@ -9891,6 +9893,15 @@ async fn report_also_outside(
     // over: the hand-off analytics read these.
     if let Some(c) = decision.outside_change.as_ref() {
         person_gate::record_counts(state, &msg.team_id, run_id, &outside_work::counts(c)).await;
+        // The team's hand-offs by reason, and CoderHelm's own problems the
+        // steps named (each an internal alert): `own_problems`.
+        let mut asks: Vec<common::person_gate::Ask> = outside_work::steps_now(c, true)
+            .iter()
+            .map(|s| s.ask())
+            .collect();
+        asks.extend(outside_work::person_checks(c).iter().map(|s| s.ask()));
+        let gated = common::person_gate::gate(asks, &common::person_gate::Context::default());
+        own_problems::record_handoffs(state, &msg.team_id, run_id, &gated).await;
     }
     // The ticket gets only what a person must do; with nothing for anyone
     // the comment says nothing (the conversation layer drops it from the

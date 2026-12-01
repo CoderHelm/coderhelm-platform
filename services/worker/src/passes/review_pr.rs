@@ -4267,6 +4267,22 @@ async fn run_once(
         for m in &made {
             info!(pr = msg.pr_number, file = %m.file, title = %m.title, why = %m.why, "A finding that would hold the merge made a note");
         }
+        // On CoderHelm's own pull request a block is only what some route it
+        // has can satisfy (`review_feasible`).
+        if let Some(run_id) = &own_run {
+            let avail = super::review_feasible::Available {
+                sandbox: !state.config.sandbox_bucket_name.is_empty(),
+                ci: true,
+            };
+            let (made, gaps) = super::review_feasible::apply(&mut findings, &avail);
+            for (title, why) in &made {
+                info!(pr = msg.pr_number, title = %title, why = %why, "A block no route satisfies made a note");
+            }
+            for g in &gaps {
+                super::own_problems::alert(state, &msg.team_id, run_id, "review_infeasible", g)
+                    .await;
+            }
+        }
     }
     info!(
         pr = msg.pr_number,
