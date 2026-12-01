@@ -105,7 +105,7 @@ pub fn of_the_change(gaps: Vec<Unprobed>, files: &[(String, String, String)]) ->
                 .filter(|m| written.contains(m))
                 .cloned()
                 .collect();
-            (!missing.is_empty()).then(|| Unprobed { missing, ..gap })
+            (!missing.is_empty()).then_some(Unprobed { missing, ..gap })
         })
         .collect()
 }

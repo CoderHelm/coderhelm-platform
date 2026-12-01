@@ -1457,6 +1457,9 @@ pub mod review_rules;
 pub mod review_scope;
 pub(crate) mod review_session;
 pub mod review_severity;
+// Compiled by `build.rs` for the stamp; here only for its tests.
+#[cfg(test)]
+mod review_stamp;
 pub mod review_sweep;
 pub mod review_thread_reply;
 pub mod review_tidy;

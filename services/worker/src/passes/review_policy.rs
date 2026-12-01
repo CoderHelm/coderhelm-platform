@@ -151,7 +151,7 @@ pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewReco
     }
     match review_of_head(records, head) {
         // An older reviewer build's verdict doesn't stand for this build.
-        Some(r) if super::review_build::predates(r.reviewer_build) => Start::Review,
+        Some(r) if super::review_build::other_build(&r.reviewer_build) => Start::Review,
         Some(r) => match &r.fingerprint {
             Some(f) if f.description != description => Start::DescriptionChanged,
             _ => Start::ReturnExisting {
@@ -850,7 +850,7 @@ mod tests {
             fingerprint: None,
             holding: Vec::new(),
             posted_body: String::new(),
-            reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
+            reviewer_build: crate::passes::review_build::REVIEWER_BUILD.into(),
         }
     }
 

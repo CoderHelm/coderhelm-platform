@@ -61,7 +61,7 @@ fn records() -> Vec<ReviewRecord> {
         created_at: "2030-03-05T15:00:00Z".into(),
         body: "Validates the date of birth.".into(),
         posted_body: full_review(),
-        reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
+        reviewer_build: crate::passes::review_build::REVIEWER_BUILD.into(),
         ..Default::default()
     }]
 }
@@ -211,7 +211,7 @@ fn a_second_merge_rests_on_the_same_review() {
         head_sha: B.into(),
         body: first.clone(),
         posted_body: first,
-        reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
+        reviewer_build: crate::passes::review_build::REVIEWER_BUILD.into(),
         ..Default::default()
     }];
     stored.extend(records());

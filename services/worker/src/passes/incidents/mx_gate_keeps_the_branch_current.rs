@@ -247,7 +247,7 @@ fn the_gate_queues_the_review_of_its_own_base_merge_and_the_approval_carries() {
         created_at: "2030-03-12T14:29:00Z".into(),
         body: "Looks right.".into(),
         posted_body: "**Approved.** What was checked: the schedule's window.".into(),
-        reviewer_build: crate::passes::review_build::REVIEWER_BUILD,
+        reviewer_build: crate::passes::review_build::REVIEWER_BUILD.into(),
         ..Default::default()
     }];
     assert_eq!(

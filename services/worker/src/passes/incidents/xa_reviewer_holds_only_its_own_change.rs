@@ -19,10 +19,11 @@
 //! or the selectors on lines it adds. Verification runs in the package that
 //! owns each changed file, prose starts nothing, and a missing script is
 //! never the change's failure. Every review is stamped with the reviewer
-//! build that wrote it (`review_build`); a carry has the build of the full
-//! review behind it. A verdict from an older build is never carried, never
+//! build that wrote it (`review_build`, a hash of the reviewer's sources
+//! made at build time by `review_stamp`); a carry has the build of the full
+//! review behind it. A verdict from an other build is never carried, never
 //! returned as already reviewed, and never held against a new review of the
-//! same commit; a standing request for changes from an older build is
+//! same commit; a standing request for changes from an other build is
 //! reviewed again by the sweep after the deploy, with nobody asking.
 
 use std::collections::HashMap;
@@ -249,7 +250,7 @@ fn verification_runs_in_each_owning_package_and_a_missing_script_never_fails() {
     assert!(!v.blocks());
 }
 
-fn rec(head: &str, verdict: &str, posted_as: &str, at: &str, build: u32) -> ReviewRecord {
+fn rec(head: &str, verdict: &str, posted_as: &str, at: &str, build: &str) -> ReviewRecord {
     ReviewRecord {
         verdict: verdict.into(),
         posted_as: posted_as.into(),
@@ -258,7 +259,7 @@ fn rec(head: &str, verdict: &str, posted_as: &str, at: &str, build: u32) -> Revi
         body: "Changes requested: three required items.".into(),
         posted_body: "Changes requested: three required items.".into(),
         holding: s(&["Test ids `code-host.test` doesn't have"]),
-        reviewer_build: build,
+        reviewer_build: build.into(),
         ..Default::default()
     }
 }
@@ -267,7 +268,7 @@ const FULL: &str = "1111111aaaaaaa";
 const MERGED: &str = "2222222bbbbbbb";
 
 /// The stored records of the incident's shape, newest first: a full
-/// request for changes by an older build, then its carry to a head that
+/// request for changes by an other build, then its carry to a head that
 /// only merged the base branch in.
 fn incident_records() -> Vec<ReviewRecord> {
     let mut carry = rec(
@@ -275,7 +276,7 @@ fn incident_records() -> Vec<ReviewRecord> {
         "REQUEST_CHANGES",
         "COMMENT",
         "2026-03-04T15:08:50Z",
-        0,
+        "",
     );
     carry.body = format!("<!-- coderhelm:carries {FULL} -->\nChanges requested on `2222222`.");
     carry.posted_body = carry.body.clone();
@@ -286,20 +287,20 @@ fn incident_records() -> Vec<ReviewRecord> {
             "REQUEST_CHANGES",
             "REQUEST_CHANGES",
             "2026-03-02T23:06:52Z",
-            0,
+            "",
         ),
     ]
 }
 
 #[test]
-fn a_verdict_an_older_build_wrote_is_reviewed_again_never_carried() {
+fn a_verdict_another_build_wrote_is_reviewed_again_never_carried() {
     let records = incident_records();
     // The carry rests on the full review and has its build, not a newer one.
     let origin = carry_origin(&records, MERGED).expect("origin");
     assert_eq!(origin.sha, FULL);
-    assert!(review_build::predates(origin.build));
-    assert!(review_build::latest_predates(&records));
-    assert_eq!(review_build::carried_build(origin.build), 0);
+    assert!(review_build::other_build(&origin.build));
+    assert!(review_build::latest_other_build(&records));
+    assert_eq!(review_build::carried_build(&origin.build), "");
 
     // A push or label event on the same head reviews it, instead of
     // returning the old verdict.
@@ -332,17 +333,17 @@ fn a_verdict_an_older_build_wrote_is_reviewed_again_never_carried() {
             REVIEWER_BUILD,
         ),
     );
-    assert!(!review_build::latest_predates(&fresh));
+    assert!(!review_build::latest_other_build(&fresh));
     assert!(matches!(
         review_policy::start("push", MERGED, "", &fresh),
         Start::ReturnExisting { .. }
     ));
     let origin = carry_origin(&fresh, MERGED).expect("origin");
-    assert!(!review_build::predates(origin.build));
+    assert!(!review_build::other_build(&origin.build));
 }
 
 #[test]
-fn the_sweep_reviews_an_old_builds_held_merge_after_the_deploy() {
+fn the_sweep_reviews_another_builds_held_merge_after_the_deploy() {
     let now: chrono::DateTime<chrono::Utc> = "2026-03-05T12:00:00Z".parse().unwrap();
     let records = incident_records();
     // Nothing failed: it is the build that makes it due, at once.
@@ -369,8 +370,19 @@ fn the_sweep_reviews_an_old_builds_held_merge_after_the_deploy() {
         ),
     );
     assert_eq!(review_sweep::again(&fresh, None, MERGED, now), None);
-    // An approval by an older build holds nothing: not swept.
-    let approved = vec![rec(FULL, "APPROVE", "APPROVE", "2026-03-02T23:06:52Z", 0)];
+    // An approval by an other build holds nothing: not swept.
+    // A few per team per sweep; a review that didn't finish is never held back.
+    assert!((0..review_sweep::STALE_PER_TEAM)
+        .all(|n| review_sweep::may_send(review_sweep::OLDER_BUILD, n)));
+    assert!(!review_sweep::may_send(
+        review_sweep::OLDER_BUILD,
+        review_sweep::STALE_PER_TEAM
+    ));
+    assert!(review_sweep::may_send(
+        "the standing review is one that didn't finish",
+        99
+    ));
+    let approved = vec![rec(FULL, "APPROVE", "APPROVE", "2026-03-02T23:06:52Z", "")];
     assert_eq!(review_sweep::again(&approved, None, FULL, now), None);
 }
 
@@ -379,11 +391,14 @@ fn the_pipeline_calls_each_rule_where_it_decides() {
     let review = include_str!("../review_pr.rs");
     assert!(review.contains("review_policy::anchor_on_the_change("));
     assert!(review.contains("review_probe::of_the_change("));
-    assert!(review.contains("review_build::latest_predates(&records)"));
-    assert!(review.contains("review_build::predates(o.build)"));
+    assert!(review.contains("review_build::latest_other_build(&records)"));
+    assert!(review.contains("review_build::other_build(&o.build)"));
     assert!(review.contains("Changed::Reviewer"));
-    assert!(review.contains("super::review_build::carried_build(carry.origin.build)"));
+    assert!(review.contains("super::review_build::carried_build(&carry.origin.build)"));
     let sweep = include_str!("../review_sweep.rs");
     assert!(sweep.contains("again(&records, note.as_ref(), head, now)"));
     assert!(sweep.contains("msg.full_review = true"));
+    assert!(sweep.contains("if !may_send(why, *stale_sent)"));
+    // The stamp is made at build time from the reviewer's sources.
+    assert!(include_str!("../../../build.rs").contains("review_stamp::stamp_of(&root)"));
 }
