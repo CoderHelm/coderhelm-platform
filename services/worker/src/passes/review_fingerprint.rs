@@ -34,6 +34,8 @@ pub enum Changed {
     People,
     /// The earlier review stored no fingerprint.
     NoRecord,
+    /// An older reviewer build wrote the earlier review (`review_build`).
+    Reviewer,
 }
 
 impl Changed {
@@ -45,6 +47,7 @@ impl Changed {
             Changed::Results => "the CI or plan results",
             Changed::People => "what people wrote",
             Changed::NoRecord => "my earlier review has no record of what it read",
+            Changed::Reviewer => "the reviewer itself (an older build wrote my earlier review)",
         }
     }
 }

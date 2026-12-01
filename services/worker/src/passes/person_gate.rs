@@ -399,6 +399,58 @@ mod tests {
         );
     }
 
+    /// A hand-off to a person is a typed `person_only::PersonOnly`: every
+    /// place that builds one, or reads one a model wrote, goes through that
+    /// module. A new builder that doesn't fails here.
+    #[test]
+    fn every_hand_off_is_typed_and_none_is_coderhelms_own() {
+        // The gate's items: one constructor, built from a typed hand-off.
+        let pg = src("../common/src/person_gate.rs");
+        let pg = code(&pg);
+        let literals = pg.matches("HumanItem {").count()
+            - pg.matches("pub struct HumanItem {").count()
+            - pg.matches("impl HumanItem {").count();
+        assert_eq!(literals, 1, "a HumanItem is built outside `human_item`");
+        assert!(body_of(pg, "fn human_item(").contains("person_only::of_reason("));
+        // Hand-backs.
+        let hb = src("../common/src/handback.rs");
+        assert!(body_of(code(&hb), "pub fn new(").contains("person_only::of_human_only("));
+        assert!(body_of(code(&hb), "pub fn human_only_in(").contains("person_only::own_subject("));
+        // Every file that reads a model's `NEEDS A PERSON` line, writes the
+        // catch-all reason into a step, or counts hand-offs goes through it.
+        // (Rendering an item the gate already typed is not a builder.)
+        const BUILDERS: &[&str] = &[
+            "NEEDS_A_PERSON)",
+            "reason: \"outside_reach\"",
+            "handoff_human",
+        ];
+        const TYPED_ELSEWHERE: &[&str] = &[
+            // Defines the reasons and maps them through `human_item`.
+            "person_gate.rs",
+            "handback.rs",
+            "person_only.rs",
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rs_files(&root.join("src"), &mut files);
+        rs_files(&root.join("../common/src"), &mut files);
+        for f in files {
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            if TYPED_ELSEWHERE.contains(&name.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            let body = code(&text);
+            if BUILDERS.iter().any(|b| body.contains(b)) {
+                assert!(
+                    body.contains("person_only::") || body.contains("own_problems::"),
+                    "{} builds or reads a hand-off without `person_only`",
+                    f.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_standard_is_in_front_of_every_model_that_writes_for_people() {
         for rel in [

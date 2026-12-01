@@ -1397,6 +1397,7 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
         }
         report.looked_at += 1;
         let act = look(state, &clients[&c.installation_id], &c).await;
+        super::own_problems::check(state, &c).await;
         if act != Act::Nothing {
             report
                 .acted
