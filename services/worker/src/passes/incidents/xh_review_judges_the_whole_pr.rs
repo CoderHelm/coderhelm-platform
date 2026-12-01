@@ -313,14 +313,14 @@ async fn unchanged_parts_are_reused_and_one_part_is_always_read_fresh() {
         json!({"files": files})
     };
     let store = MemoryAnswers::default();
-    let salt = "build\nAdd gift wrap\n";
+    let basis = "build\nAdd gift wrap\n";
     let at_c3 = compare("s3");
     let files = Changed::from_compare(&at_c3);
     let mut first = Checkpoint::new(C3, plan(&files));
     assert!(first.total() > 1);
     assert_eq!(
         first
-            .reuse_unchanged(&store, &file_contents(&at_c3), salt)
+            .reuse_unchanged(&store, &file_contents(&at_c3), basis)
             .await,
         0
     );
@@ -335,7 +335,7 @@ async fn unchanged_parts_are_reused_and_one_part_is_always_read_fresh() {
     let at_c4 = compare("s4");
     let mut second = Checkpoint::new(C4, plan(&Changed::from_compare(&at_c4)));
     let reused = second
-        .reuse_unchanged(&store, &file_contents(&at_c4), salt)
+        .reuse_unchanged(&store, &file_contents(&at_c4), basis)
         .await;
     assert_eq!(reused, second.total() - 1);
     let shelf_part = second
@@ -349,7 +349,7 @@ async fn unchanged_parts_are_reused_and_one_part_is_always_read_fresh() {
     // Nothing changed at all: one part is still read fresh at the head.
     let mut same = Checkpoint::new(C4, plan(&Changed::from_compare(&at_c3)));
     let n = same
-        .reuse_unchanged(&store, &file_contents(&at_c3), salt)
+        .reuse_unchanged(&store, &file_contents(&at_c3), basis)
         .await;
     assert_eq!(n, same.total() - 1);
     // Another reviewer build reads everything again.

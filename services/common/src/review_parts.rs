@@ -33,7 +33,7 @@
 //! down is reuse, never a narrower scope. A part's answers are also kept by
 //! what it read ([`Part::content_key`]: each file's blob sha and patch, the
 //! part's depth, and the reviewer build and pull request text the caller
-//! salts it with). A later review of the same pull request whose part reads
+//! adds to the key). A later review of the same pull request whose part reads
 //! byte for byte the same files takes those answers instead of reading them
 //! again ([`Checkpoint::reuse_unchanged`]), without the earlier findings'
 //! status: at least one part is always read fresh, and it checks every
@@ -302,17 +302,17 @@ impl Part {
     }
 
     /// The key of what this part reads, whatever the head: its depth, each
-    /// file's path and content ([`file_contents`]) and `salt` (the reviewer
+    /// file's path and content ([`file_contents`]) and `basis` (the reviewer
     /// build and the pull request's own text). `None` when a file's content
     /// isn't known.
     pub fn content_key(
         &self,
         contents: &std::collections::HashMap<String, String>,
-        salt: &str,
+        basis: &str,
     ) -> Option<String> {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(salt.as_bytes());
+        h.update(basis.as_bytes());
         h.update(format!("\n{:?}\n", self.depth));
         for f in &self.files {
             h.update(f.as_bytes());
@@ -523,13 +523,13 @@ impl Checkpoint {
         &mut self,
         store: &dyn AnswerStore,
         contents: &std::collections::HashMap<String, String>,
-        salt: &str,
+        basis: &str,
     ) -> usize {
         if self.whole() {
             return 0;
         }
         for p in &mut self.parts {
-            p.content = p.content_key(contents, salt);
+            p.content = p.content_key(contents, basis);
         }
         let mut found: Vec<(usize, Vec<Value>)> = Vec::new();
         for (i, p) in self.parts.iter().enumerate() {

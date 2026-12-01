@@ -3740,7 +3740,7 @@ async fn run_once(
         .reuse_unchanged(
             &PartAnswers { state, msg: &msg },
             &common::review_parts::file_contents(&compare),
-            &part_answers_salt(title, pr_body),
+            &part_answers_basis(title, pr_body),
         )
         .await;
     if reused > 0 {
@@ -6058,7 +6058,7 @@ pub(crate) fn part_diff(
 /// later head (`review_parts::Part::content_key`): the reviewer build (a
 /// changed reviewer reads everything again) and the pull request's title and
 /// description (its stated purpose).
-pub(crate) fn part_answers_salt(title: &str, pr_body: &str) -> String {
+pub(crate) fn part_answers_basis(title: &str, pr_body: &str) -> String {
     format!(
         "{}\n{title}\n{pr_body}",
         super::review_build::REVIEWER_BUILD
