@@ -246,7 +246,9 @@ pub fn plan(
 ) -> Plan {
     let lines = workflow_lines(workflows);
     let mut packages: BTreeMap<String, (&'static str, Vec<String>)> = BTreeMap::new();
-    for f in changed {
+    // Prose no check reads (a readme, a changelog) starts nothing: a root
+    // readme never runs the root package's checks.
+    for f in changed.iter().filter(|f| !prose(f)) {
         if let Some((dir, manifest)) = package_of(tree, f) {
             packages
                 .entry(dir)
@@ -263,6 +265,33 @@ pub fn plan(
         }
     }
     out
+}
+
+/// A file only people read: no type-check, build or test reads it. A `.txt`
+/// is prose only by a name people give prose (a readme, a changelog, a
+/// license): any other `.txt` may be read by a build (`requirements.txt`,
+/// `constraints.txt`, `CMakeLists.txt`) and is checked as usual.
+pub(crate) fn prose(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if [".md", ".markdown", ".rst", ".adoc"]
+        .iter()
+        .any(|e| name.ends_with(e))
+    {
+        return true;
+    }
+    let stem = name.strip_suffix(".txt").unwrap_or(&name);
+    [
+        "readme",
+        "changelog",
+        "changes",
+        "license",
+        "licence",
+        "notice",
+        "authors",
+        "contributors",
+        "copying",
+    ]
+    .contains(&stem)
 }
 
 /// Adds `step` unless the same command is already planned; its index.

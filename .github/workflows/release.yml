@@ -103,7 +103,7 @@ jobs:
       # a maintainer's SSH signature (with a key pinned in main's copy of
       # selfhost/maintainers.json, not the tag's) when the tag has one, or
       # else the release attestation auto-release.yml on main put in it.
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.4.1
       - id: path
@@ -430,7 +430,7 @@ jobs:
       # Keyless signature of the checksums: installs and updates check it was
       # made by exactly this workflow on this tag, and logged in Rekor. The
       # cosign version matches the one the update build verifies with.
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.4.1
       - name: Sign the checksums
@@ -514,7 +514,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/publish-once.sh
           sparse-checkout-cone-mode: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         if: needs.check.outputs.path == 'maintainer'
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-publisher
@@ -567,7 +567,7 @@ jobs:
           (cd "$d" && sha256sum -c SHA256SUMS)
           curl --proto =https -fsSL "https://$PUBLIC_BUCKET.s3.amazonaws.com/launch/$TAG/coderhelm.json" | cmp -s - "$d/coderhelm.json" \
             || { echo "::error::the template in S3 is not the signed coderhelm.json"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         if: ${{ needs.check.outputs.path == 'maintainer' && !contains(needs.check.outputs.tag, '-') }}
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-latest

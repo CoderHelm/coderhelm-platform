@@ -510,11 +510,12 @@ impl Ledger {
                     Some((code, rest.get(1).map(|w| w.to_string()).unwrap_or_default()))
                 })
             {
-                if common::stop_rules::tooling::names_own_tooling(&what)
-                    || common::stop_rules::tooling::names_own_read(&what)
-                {
-                    // "Add the hosts to CoderHelm's sandbox allowlist": its
-                    // own setup, a block the next round removes.
+                // The one parser for a written hand-off (`person_only`):
+                // "add the hosts to CoderHelm's sandbox allowlist", "run it
+                // 20 times yourself", "a CI change outside this ticket" make
+                // no hand-off.
+                if common::person_only::parse(&code, &what).is_err() {
+                    // CoderHelm's own setup, a block the next round removes.
                     if !blocked.contains(&Blocker::Tooling) {
                         blocked.push(Blocker::Tooling);
                     }
@@ -1021,6 +1022,24 @@ pub async fn record_round_end(
     let mut l = load(state, team_id, run_id).await;
     l.end_round(blocked, account);
     save(state, team_id, run_id, &l).await;
+    // A hand-off the round wrote about CoderHelm's own limits is its own
+    // problem: an internal alert and one run-page line (`person_only`).
+    for p in own_problems_in(account) {
+        super::own_problems::record(state, team_id, run_id, &p).await;
+    }
+}
+
+/// The `NEEDS A PERSON` lines of a round's account that name no reason only
+/// a person has (`person_only::parse`): CoderHelm's own problems.
+pub fn own_problems_in(account: &str) -> Vec<common::person_only::OwnProblem> {
+    marked(account, NEEDS_A_PERSON)
+        .into_iter()
+        .filter_map(|(_, rest)| {
+            let code = rest.first().copied().unwrap_or("");
+            let what = rest.get(1).copied().unwrap_or(code);
+            common::person_only::parse(code, what).err()
+        })
+        .collect()
 }
 
 /// The ticket, the comments people wrote on it and the plan's cause, from
