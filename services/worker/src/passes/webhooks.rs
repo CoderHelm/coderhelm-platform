@@ -67,8 +67,9 @@ pub fn run_data(item: &HashMap<String, AttributeValue>, status: &str, app: &str)
         // Waiting on a person: what for, by name (its question or action).
         "error": match status {
             "failed" => error,
+            // A pause says its one line, with when it resumes.
             "needs_input" => common::run_wait::WaitingOn::of_item(item)
-                .map(|w| w.line())
+                .map(|w| w.pause.as_ref().map(|p| p.line.clone()).unwrap_or_else(|| w.line()))
                 .or(error),
             _ => None,
         },
@@ -89,12 +90,24 @@ pub fn run_event_for(status: &str) -> Option<&'static str> {
     }
 }
 
+/// The event for a run's record and the status just written: a run paused
+/// on the token limit (its wait carries a pause) is `run.paused`, never
+/// `run.needs_input`, which stays for waits a person ends.
+pub fn run_event_of(item: &HashMap<String, AttributeValue>, status: &str) -> Option<&'static str> {
+    let paused = status == "needs_input"
+        && common::run_wait::WaitingOn::of_item(item).is_some_and(|w| w.pause.is_some());
+    if paused {
+        return Some("run.paused");
+    }
+    run_event_for(status)
+}
+
 /// Emits a `run.*` event for a run, read back from its record so every run
 /// event carries the same fields. `status` is what the work just wrote.
 pub async fn emit_run(state: &WorkerState, team_id: &str, run_id: &str, status: &str) {
     // The run's plan task follows its status (`common::plan_state`).
     super::plan_sync::on_run(state, team_id, run_id).await;
-    let Some(event_type) = run_event_for(status) else {
+    if run_event_for(status).is_none() {
         return;
     };
     if state.config.webhook_queue_url.is_empty() {
@@ -117,6 +130,9 @@ pub async fn emit_run(state: &WorkerState, team_id: &str, run_id: &str, status: 
     let mut item = item;
     item.entry("run_id".into())
         .or_insert_with(|| AttributeValue::S(run_id.into()));
+    let Some(event_type) = run_event_of(&item, status) else {
+        return;
+    };
     let shown = if status == "success" {
         "completed"
     } else {
@@ -576,6 +592,53 @@ mod tests {
                 let in_enum = p["enum"].as_array().is_none_or(|e| e.contains(x));
                 ok && in_enum
             })
+    }
+
+    /// A run paused on the token limit sends `run.paused` with its one line;
+    /// `run.needs_input` stays for waits a person ends.
+    #[test]
+    fn a_pause_sends_run_paused_and_a_persons_wait_needs_input() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T21:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let p = common::token_room::Pause::limit_reached(
+            &common::token_room::Refusal {
+                limit: "new tokens".into(),
+                used: 40_300_000,
+                max: 40_000_000,
+            },
+            now,
+        );
+        let mut paused = item(&[("run_id", "01JBPAUSE"), ("title", "Show the cover image")]);
+        paused.insert(
+            common::run_wait::FIELD_WAITING_ON.into(),
+            common::run_wait::WaitingOn {
+                action: p.line.clone(),
+                detail: p.line.clone(),
+                handback: "usage_limit".into(),
+                pause: Some(p.clone()),
+                ..Default::default()
+            }
+            .to_attr(),
+        );
+        assert_eq!(run_event_of(&paused, "needs_input"), Some("run.paused"));
+        let d = run_data(&paused, "needs_input", "https://app.example.com");
+        assert!(conforms(&schema("run.paused"), &d), "{d}");
+        assert_eq!(d["error"], p.line.as_str());
+        // A person's wait keeps the old event.
+        let mut asked = item(&[("run_id", "01JBASK")]);
+        asked.insert(
+            common::run_wait::FIELD_WAITING_ON.into(),
+            common::run_wait::WaitingOn::review_pr(
+                318,
+                "https://github.com/example-org/api/pull/318",
+                "a check is open",
+            )
+            .unwrap()
+            .to_attr(),
+        );
+        assert_eq!(run_event_of(&asked, "needs_input"), Some("run.needs_input"));
+        assert_eq!(run_event_of(&paused, "completed"), Some("run.completed"));
     }
 
     #[test]

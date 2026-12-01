@@ -794,6 +794,10 @@ pub struct RunSummary {
     /// above and what started it. Show this instead of an internal
     /// `ticket_id` such as `E2E-FIX-…`.
     pub trigger: run_trigger::RunTrigger,
+    /// A `needs_input` run paused on the team's monthly token limit: it
+    /// resumes by itself (`resumes_at`), so show it as paused, never as
+    /// waiting for an answer. Null for every other run.
+    pub pause: Option<RunPause>,
 }
 
 /// A page of runs.
@@ -933,6 +937,7 @@ pub async fn list_runs(
             duration_s: num_of(item, "duration_s"),
             current_pass: str_of(item, "current_pass"),
             created_at: str_of(item, "created_at"),
+            pause: pause_of(item),
         })
         .collect();
 
@@ -984,6 +989,48 @@ pub struct RunWaitingOn {
     /// When the wait started (RFC 3339).
     #[schema(example = "2026-10-22T14:15:25Z")]
     pub since: Option<String>,
+    /// The run waits on the team's monthly token limit and resumes by
+    /// itself: shown as paused, never as a person's step. Null for every
+    /// other wait.
+    pub pause: Option<RunPause>,
+}
+
+/// A run paused on the team's monthly token limit. It resumes by itself
+/// when the month turns (`resumes_at`) or as soon as an admin raises the
+/// limit.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RunPause {
+    /// `token_limit`: a model call was refused, the run keeps its work and
+    /// goes on from where it stopped. `token_room`: a new run waits because
+    /// what is left is less than a run like it takes.
+    #[schema(example = "token_limit")]
+    pub kind: String,
+    /// The limit's name.
+    #[schema(example = "new tokens")]
+    pub limit: String,
+    /// This month's count of that limit.
+    #[schema(example = 40300000)]
+    pub used: u64,
+    /// The limit.
+    #[schema(example = 40000000)]
+    pub max: u64,
+    /// For `token_room`: what is left for new runs.
+    #[schema(example = 0)]
+    pub room: u64,
+    /// For `token_room`: what a run like this takes.
+    #[schema(example = 0)]
+    pub need: u64,
+    /// When the month turns and it resumes by itself (RFC 3339, UTC).
+    #[schema(example = "2026-12-01T00:00:00+00:00")]
+    pub resumes_at: String,
+    /// The one line, with the time in UTC.
+    #[schema(
+        example = "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit."
+    )]
+    pub line: String,
+    /// Where an admin raises the limit.
+    #[schema(example = "/settings/budget")]
+    pub settings_path: String,
 }
 
 /// Why a finished run's pull request is still a draft, with what to do
@@ -1211,6 +1258,39 @@ pub(crate) fn merge_standing_of(item: &run_search::Item) -> Option<RunMergeStand
     })
 }
 
+/// The pause of a run waiting on the token limit, for the run page and the
+/// list: only while the run still waits.
+pub(crate) fn pause_of(item: &run_search::Item) -> Option<RunPause> {
+    let waiting = item
+        .get("status")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        == Some(common::run_status::NEEDS_INPUT);
+    waiting
+        .then(|| common::run_wait::WaitingOn::of_item(item))
+        .flatten()
+        .and_then(|w| w.pause)
+        .map(run_pause)
+}
+
+fn run_pause(p: common::token_room::Pause) -> RunPause {
+    RunPause {
+        kind: match p.kind {
+            common::token_room::PauseKind::TokenLimit => "token_limit",
+            common::token_room::PauseKind::TokenRoom => "token_room",
+        }
+        .to_string(),
+        limit: p.limit,
+        used: p.used,
+        max: p.max,
+        room: p.room,
+        need: p.need,
+        resumes_at: p.resumes_at,
+        line: p.line,
+        settings_path: p.settings_path,
+    }
+}
+
 pub(crate) fn waiting_on_of(item: &run_search::Item) -> Option<RunWaitingOn> {
     let w = common::run_wait::WaitingOn::of_item(item)?;
     Some(RunWaitingOn {
@@ -1218,6 +1298,7 @@ pub(crate) fn waiting_on_of(item: &run_search::Item) -> Option<RunWaitingOn> {
         detail: w.detail,
         url: Some(w.url).filter(|u| !u.is_empty()),
         since: Some(w.since).filter(|s| !s.is_empty()),
+        pause: w.pause.map(run_pause),
     })
 }
 
@@ -6028,12 +6109,24 @@ pub async fn update_budget(
 }
 
 /// The limits were saved: when they now allow runs, the runs that waited
-/// for the limit go on by themselves (`run_wake`).
+/// for the limit go on by themselves (`run_wake`). Runs paused on the token
+/// limit are resumed in place by the worker's limit wake, runs half way
+/// first: the sweep is sent now rather than at its next 15-minute tick.
 async fn wake_after_limit(state: &AppState, team_id: &str) {
     if super::github_webhook::check_run_budget(state, team_id)
         .await
         .is_none()
     {
+        if let Err(e) = state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(serde_json::json!({ "type": "self_heal_sweep" }).to_string())
+            .send()
+            .await
+        {
+            warn!(team_id, error = %e, "The limit's wake couldn't be sent; the 15-minute sweep starts the paused runs");
+        }
         super::run_wake::wake_team(
             state,
             team_id,
@@ -6201,6 +6294,14 @@ pub struct UsageLimit {
     /// What it counts so far this month.
     #[schema(example = 4310227)]
     pub used: u64,
+    /// The warning level it has crossed: 0, 80, 95 or 100 (percent). The
+    /// dashboard warns admins at 80 and 95, once each a month.
+    #[schema(example = 80)]
+    pub warn_level: u8,
+    /// When it runs out at this month's pace (RFC 3339), when that falls
+    /// before the month turns. Null otherwise.
+    #[schema(example = "2026-11-26T14:00:00+00:00")]
+    pub projected_at: Option<String>,
 }
 
 /// The team's token usage this month.
@@ -6293,12 +6394,20 @@ pub fn usage_body(
             .then(a.model.cmp(&b.model))
     });
     let uses = limits.uses(&t);
+    // The pace is this month's: a past month has no day left to run out.
+    let now = chrono::Utc::now();
+    let this_month = now.format("%Y-%m").to_string() == month;
     let limit_rows: Vec<UsageLimit> = uses
         .iter()
         .map(|u| UsageLimit {
             kind: u.kind.key().to_string(),
             max: u.max,
             used: u.used,
+            warn_level: common::token_limits::warning_level(u).unwrap_or(0),
+            projected_at: this_month
+                .then(|| common::token_room::projected_out(u.used, u.max, now))
+                .flatten()
+                .map(|t| t.to_rfc3339()),
         })
         .collect();
     let (max_tokens, counted, counts_cache) = uses
@@ -7508,7 +7617,13 @@ mod tests {
         assert_eq!(off["limits_legacy"], true);
         assert_eq!(
             off["limits"],
-            json!([{ "kind": "new_tokens", "max": 200_000_000u64, "used": 1_120_000u64 }])
+            json!([{
+                "kind": "new_tokens",
+                "max": 200_000_000u64,
+                "used": 1_120_000u64,
+                "warn_level": 0,
+                "projected_at": null,
+            }])
         );
         assert_eq!(off["features"][0]["feature"], "run");
         assert_eq!(off["features"][0]["total_tokens"], 71_320_000u64);
@@ -7543,11 +7658,56 @@ mod tests {
         assert_eq!(
             body["limits"],
             json!([
-                { "kind": "new_tokens", "max": 5_000_000u64, "used": 1_120_000u64 },
-                { "kind": "cache_write", "max": 9_000_000u64, "used": 8_800_000u64 },
+                {
+                    "kind": "new_tokens", "max": 5_000_000u64, "used": 1_120_000u64,
+                    "warn_level": 0, "projected_at": null,
+                },
+                {
+                    "kind": "cache_write", "max": 9_000_000u64, "used": 8_800_000u64,
+                    "warn_level": 95, "projected_at": null,
+                },
             ])
         );
         assert_eq!(body["new_tokens"], 1_120_000u64);
+    }
+
+    /// The runs list carries a paused run's pause, so it reads as paused,
+    /// never as waiting for an answer; and only while it still waits.
+    #[test]
+    fn a_paused_run_carries_its_pause_in_the_list() {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        assert!(super::run_search::LIST_ATTRS.contains(&"waiting_on"));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T21:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let p = common::token_room::Pause::limit_reached(
+            &common::token_room::Refusal {
+                limit: "new tokens".into(),
+                used: 40_300_000,
+                max: 40_000_000,
+            },
+            now,
+        );
+        let wait = common::run_wait::WaitingOn {
+            action: p.line.clone(),
+            handback: "usage_limit".into(),
+            pause: Some(p),
+            ..Default::default()
+        };
+        let mut item: std::collections::HashMap<String, A> =
+            [("run_id", "01BOOK"), ("status", "needs_input")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), A::S(v.to_string())))
+                .collect();
+        item.insert(common::run_wait::FIELD_WAITING_ON.into(), wait.to_attr());
+        let got = super::pause_of(&item).expect("paused");
+        assert_eq!(got.kind, "token_limit");
+        assert_eq!(got.resumes_at, "2026-12-01T00:00:00+00:00");
+        item.insert("status".into(), A::S("running".into()));
+        assert!(
+            super::pause_of(&item).is_none(),
+            "resumed: no longer paused"
+        );
     }
 
     #[test]

@@ -64,7 +64,7 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
         (
             "token_warning",
             "token_warning",
-            json!({"limit_name": "new tokens", "month": "October 2026", "used": "8.1M", "limit": "10M", "pct": 81, "link": format!("{APP}/settings/usage/")}),
+            json!({"limit_name": "new tokens", "month": "October 2026", "used": "8.1M", "limit": "10M", "pct": 81, "pace": "At this month's pace the limit runs out on Oct 27, 14:00 UTC. Runs that reach it pause and go on by themselves when the month turns or an admin raises the limit.", "link": format!("{APP}/settings/usage/")}),
             Some("Acme"),
         ),
         (

@@ -61,6 +61,11 @@ pub struct WaitingOn {
     /// (`handback::HumanOnly::code`), set by [`NeedsInput::needs_input`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub handback: String,
+    /// A wait on the team's token limit, typed (`token_room::Pause`): the
+    /// run resumes by itself when the month turns or the limit is raised,
+    /// and the run page shows it as paused, never as a person's step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<crate::token_room::Pause>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -92,6 +97,7 @@ impl WaitingOn {
             questions: 0,
             since: now(),
             handback: String::new(),
+            pause: None,
         })
     }
 
@@ -105,6 +111,7 @@ impl WaitingOn {
             questions: 0,
             since: now(),
             handback: String::new(),
+            pause: None,
         }
     }
 
