@@ -859,21 +859,17 @@ async fn process_jira_payload(
         super::trigger_gate::TicketGate::Enqueue => {}
     }
 
-    // Check token budget before processing
-    if let Some(_reason) = super::github_webhook::check_run_budget(state, team_id).await {
-        info!(team_id, "Jira webhook skipped — token limit reached");
-        log_jira_event(
-            state,
-            started,
+    // At the token limit the ticket still starts: the worker pauses its run
+    // at the start, typed, and it goes on by itself when the month turns or
+    // the limit is raised (`token_room`). A ticket is never dropped.
+    if super::github_webhook::check_run_budget(state, team_id)
+        .await
+        .is_some()
+    {
+        info!(
             team_id,
-            event_type,
-            ticket_key,
-            &title,
-            "token_limit",
-            None,
-        )
-        .await;
-        return Ok(StatusCode::OK);
+            ticket_key, "Token limit reached: the run starts paused"
+        );
     }
 
     // Atomic dedup: write a short-lived lock to prevent duplicate SQS sends

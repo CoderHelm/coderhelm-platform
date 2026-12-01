@@ -13,9 +13,14 @@
 //! - [`Kind::NeedsPerson`]: something only a person has (the human-only
 //!   list in [`crate::handback`]). Only this kind may stop a run, and then
 //!   as "needs you", naming what the person does.
-//! - [`Kind::Unknown`]: anything else. It is treated as repairable but
-//!   unknown: tried again once, then the run stops as "needs you" with the
-//!   error said in plain words.
+//! - [`Kind::TokenLimit`]: a model call the team's monthly token limit
+//!   refused (`token_room::refusal`). The run pauses with its checkpoint
+//!   kept and resumes by itself when the month turns or the limit is
+//!   raised; it never waits on a person ([`usage_limit`]).
+//! - [`Kind::Unknown`]: anything else. It is CoderHelm's own problem: tried
+//!   again with longer waits each time, then parked for the self-heal sweep
+//!   with an internal alert for CoderHelm's maintainers and one plain line
+//!   on the run page. It never stops the run for a person.
 //!
 //! The same error met again without progress takes the next repair
 //! strategy, never the same one twice ([`next`]); the attempts are kept on
@@ -39,8 +44,9 @@ pub const FIELD_RESUME_MESSAGE: &str = "resume_message";
 
 /// Tries of a transient error with no progress before the run stops.
 pub const MAX_TRANSIENT_TRIES: usize = 5;
-/// Tries of an error nobody classified before the run stops.
-pub const MAX_UNKNOWN_TRIES: usize = 1;
+/// Tries of an error nobody classified, with longer waits each time, before
+/// the run is parked for the self-heal sweep.
+pub const MAX_UNKNOWN_TRIES: usize = 3;
 /// The longest backoff (SQS takes up to 900 seconds).
 pub const MAX_BACKOFF_SECS: u32 = 600;
 
@@ -51,6 +57,8 @@ pub enum Kind {
     Transient,
     Repairable,
     NeedsPerson,
+    /// The team's monthly token limit refused a model call: a pause.
+    TokenLimit,
     Unknown,
 }
 
@@ -60,15 +68,25 @@ impl Kind {
             Kind::Transient => "transient",
             Kind::Repairable => "repairable",
             Kind::NeedsPerson => "needs_person",
+            Kind::TokenLimit => "token_limit",
             Kind::Unknown => "unknown",
         }
     }
 
-    /// Whether a run that stopped on this kind is resumed by the self-heal
-    /// sweep (and so may be parked as failed): only what CoderHelm can get
-    /// past by itself.
+    /// Whether CoderHelm gets past this kind by itself: the self-heal
+    /// sweep resumes a run that stopped on it.
     pub fn resumable(self) -> bool {
         matches!(self, Kind::Transient | Kind::Repairable)
+    }
+
+    /// Whether a run that stopped on this kind is parked as `failed` for
+    /// the self-heal sweep: what CoderHelm gets past by itself, and an error
+    /// of its own nobody classified (its maintainers are alerted, and a
+    /// release may fix it; the sweep resumes it only when this release
+    /// parked it: [`FIELD_ERROR_KIND`] is `unknown`). A token limit pause
+    /// is woken by the limit, never parked.
+    pub fn parks(self) -> bool {
+        self.resumable() || self == Kind::Unknown
     }
 }
 
@@ -285,6 +303,12 @@ pub fn classify(text: &str) -> Classified {
     };
     if raw.is_empty() {
         return mk(Kind::Unknown, None, None);
+    }
+
+    // The team's monthly token limit refused a model call, in either
+    // wording: a pause that resumes by itself, never a person's step.
+    if crate::token_room::refusal(raw).is_some() {
+        return mk(Kind::TokenLimit, None, Some(HumanOnly::UsageLimit));
     }
 
     // Only a person has it.
@@ -725,6 +749,9 @@ pub enum Next {
     Repair { repair: Repair, strategy: Strategy },
     /// Stop as "needs you".
     NeedsYou(NeedsYou),
+    /// CoderHelm's own problem, tried again with no luck: the run is parked
+    /// for the self-heal sweep, with an internal alert ([`own_problem_line`]).
+    Park,
 }
 
 /// A run stopped for a person: what they do, and why, in plain words.
@@ -741,6 +768,9 @@ pub struct NeedsYou {
     /// stop was decided (kept as the run's `error_kind`, never read again
     /// from the words).
     pub kind: Kind,
+    /// A wait on the token limit, typed: the run resumes by itself
+    /// (`token_room`). `None` for every other wait.
+    pub pause: Option<crate::token_room::Pause>,
 }
 
 /// The backoff before try `n` (0-based) of a transient error.
@@ -757,6 +787,7 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
         Kind::Transient => {
             if repeats >= MAX_TRANSIENT_TRIES {
                 Next::NeedsYou(NeedsYou {
+                    pause: None,
                     kind: c.kind,
                     why: HumanOnly::Unrepaired,
                     action: crate::run_wake::by_comment(
@@ -789,49 +820,67 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
                 None => Next::NeedsYou(unrepaired(c, &repair, repeats)),
             }
         }
+        Kind::TokenLimit => Next::NeedsYou(usage_limit(&c.plain)),
         Kind::Unknown => {
             if repeats >= MAX_UNKNOWN_TRIES {
-                Next::NeedsYou(unknown_stop(c, repeats))
+                Next::Park
             } else {
                 Next::Retry {
-                    delay_secs: backoff_secs(0),
+                    delay_secs: backoff_secs(repeats),
                 }
             }
         }
     }
 }
 
-/// The stop for an error nobody classified. `retries`: the retries the
-/// ledger holds for it. "Tried again" is said only for those: a stop that
-/// made none says so, never a retry that didn't happen.
-pub fn unknown_stop(c: &Classified, retries: usize) -> NeedsYou {
-    let tried = match retries {
-        0 => "and stopped without trying again".to_string(),
-        1 => "tried again once, and met it again".to_string(),
-        n => format!("tried again {n} times, and met it each time"),
-    };
-    NeedsYou {
-        kind: c.kind,
-        why: HumanOnly::Unrepaired,
-        action: unrepaired_action(),
-        detail: format!(
-            "CoderHelm met an error it doesn't know how to repair, {tried}: {}",
-            c.plain
-        ),
+/// The one plain line for an error nobody classified: CoderHelm's own
+/// problem (`person_only::OwnProblem`), with what happens next. Never a
+/// person's step: its maintainers get an internal alert and the run goes on
+/// by itself.
+pub fn own_problem_line(c: &Classified) -> String {
+    format!(
+        "{} This is a problem of CoderHelm's own: its maintainers were alerted, and the run \
+         goes on by itself from its checkpoint.",
+        c.plain
+    )
+}
+
+/// The wait for the team's token limit: a typed pause ([`crate::token_room::Pause`])
+/// read from the refusal's own words, at `now`. The run resumes by itself
+/// when the month turns or an admin raises the limit; nobody is asked to do
+/// anything.
+pub fn usage_limit_at(reason: &str, now: chrono::DateTime<chrono::Utc>) -> NeedsYou {
+    match crate::token_room::refusal(reason) {
+        Some(r) => paused(crate::token_room::Pause::limit_reached(&r, now)),
+        None => {
+            let c = Classified {
+                kind: Kind::NeedsPerson,
+                repair: None,
+                person: Some(HumanOnly::UsageLimit),
+                plain: plain_words(reason.trim(), Kind::NeedsPerson, None, None),
+                signature: signature(reason, None),
+            };
+            needs_person(&c)
+        }
     }
 }
 
-/// The wait for the team's usage limit: what a person does, and the limit's
-/// own words. The one ending every run at the limit takes.
+/// [`usage_limit_at`] now. The one ending every run at the limit takes.
 pub fn usage_limit(reason: &str) -> NeedsYou {
-    let c = Classified {
-        kind: Kind::NeedsPerson,
-        repair: None,
-        person: Some(HumanOnly::UsageLimit),
-        plain: plain_words(reason.trim(), Kind::NeedsPerson, None, None),
-        signature: signature(reason, None),
-    };
-    needs_person(&c)
+    usage_limit_at(reason, chrono::Utc::now())
+}
+
+/// The wait for a typed pause on the token limit (a refused call, or a new
+/// run with too little room left): its one line is both what the run page
+/// says and why.
+pub fn paused(p: crate::token_room::Pause) -> NeedsYou {
+    NeedsYou {
+        kind: Kind::TokenLimit,
+        why: HumanOnly::UsageLimit,
+        action: p.line.clone(),
+        detail: p.line.clone(),
+        pause: Some(p),
+    }
 }
 
 /// The action for an error CoderHelm couldn't get past by itself: the one
@@ -880,6 +929,7 @@ fn needs_person(c: &Classified) -> NeedsYou {
         why,
         action: person_action(why),
         detail: c.plain.clone(),
+        pause: None,
     }
 }
 
@@ -926,6 +976,7 @@ fn unrepaired(c: &Classified, repair: &Repair, tried: usize) -> NeedsYou {
             c.plain,
             if tried == 1 { "" } else { "s" }
         ),
+        pause: None,
     }
 }
 
@@ -935,13 +986,12 @@ fn unrepaired(c: &Classified, repair: &Repair, tried: usize) -> NeedsYou {
 /// error nobody classified never ends a run as `failed`.
 pub fn ending(reason: &str) -> Ending {
     let c = classify(reason);
-    if c.kind.resumable() {
+    if c.kind.parks() {
         Ending::Parked(c)
     } else {
-        // No ledger here: nothing was tried again.
         let needs = match c.kind {
-            Kind::NeedsPerson => needs_person(&c),
-            _ => unknown_stop(&c, 0),
+            Kind::TokenLimit => usage_limit(reason),
+            _ => needs_person(&c),
         };
         Ending::NeedsYou(c, needs)
     }
@@ -1042,7 +1092,7 @@ mod tests {
                     assert!(!n.detail.contains("api.github.com"));
                     break;
                 }
-                Next::Retry { .. } => panic!("a repairable error is repaired"),
+                Next::Retry { .. } | Next::Park => panic!("a repairable error is repaired"),
             }
         }
         assert_eq!(
@@ -1078,48 +1128,75 @@ mod tests {
         assert!(delays.iter().all(|d| *d <= MAX_BACKOFF_SECS));
     }
 
+    /// An error nobody classified is CoderHelm's own: tried again with
+    /// longer waits, then parked for the self-heal sweep. It never stops the
+    /// run for a person.
     #[test]
-    fn an_unclassified_error_is_retried_once_then_needs_you_never_failed() {
+    fn an_unclassified_error_is_retried_with_backoff_then_parked_never_a_person() {
         let c = classify("Something nobody has seen before: frobnicator returned 7");
         assert_eq!(c.kind, Kind::Unknown);
         let mut l = Ledger::default();
-        assert!(matches!(next(&c, &l, "m"), Next::Retry { .. }));
-        l.record(&c, "retry", "m", "t");
-        match next(&c, &l, "m") {
-            Next::NeedsYou(n) => {
-                assert_eq!(n.why, HumanOnly::Unrepaired);
-                assert!(n.detail.contains("frobnicator returned"));
+        let mut delays = Vec::new();
+        loop {
+            match next(&c, &l, "m") {
+                Next::Retry { delay_secs } => {
+                    delays.push(delay_secs);
+                    l.record(&c, "retry", "m", "t");
+                }
+                Next::Park => break,
+                other => panic!("an unknown error never waits on a person: {other:?}"),
             }
-            other => panic!("{other:?}"),
         }
+        assert_eq!(delays, vec![30, 60, 120]);
         assert!(matches!(
             ending("Something nobody has seen before"),
-            Ending::NeedsYou(..)
+            Ending::Parked(..)
         ));
+        let line = own_problem_line(&c);
+        assert!(line.contains("frobnicator returned"), "{line}");
+        assert_eq!(crate::rendered::person_text(&line), None, "{line}");
+        assert!(!line.contains("doesn't know how to repair"), "{line}");
     }
 
-    /// "Tried again" is written only when the ledger holds a retry.
+    /// A model call the token limit refused, in either wording, is a typed
+    /// pause: never an unknown error, never a person's step.
     #[test]
-    fn tried_again_is_said_only_for_a_recorded_retry() {
-        let c = classify("Something nobody has seen before: frobnicator returned 7");
-        match ending("Something nobody has seen before: frobnicator returned 7") {
-            Ending::NeedsYou(_, n) => {
-                assert!(!n.detail.contains("tried again"), "{}", n.detail);
-                assert!(n.detail.contains("without trying again"), "{}", n.detail);
-            }
-            other => panic!("{other:?}"),
+    fn a_token_limit_refusal_is_a_pause() {
+        for reason in [
+            "Monthly new tokens limit reached (40.3M of 40M). New model calls are stopped until \
+             the month turns or an admin raises the limit in Settings, Token Limit.",
+            "Implement failed: Monthly cache write tokens limit reached (8.8M of 8M). New model \
+             calls are stopped.",
+            "Monthly token limit exceeded (5 / 4 tokens). Increase your limit in Settings under \
+             Token Limit.",
+        ] {
+            let c = classify(reason);
+            assert_eq!(c.kind, Kind::TokenLimit, "{reason}");
+            assert!(!c.kind.parks(), "{reason}");
+            let n = match next(&c, &Ledger::default(), "m") {
+                Next::NeedsYou(n) => n,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(n.why, HumanOnly::UsageLimit);
+            let p = n.pause.clone().expect("typed");
+            assert_eq!(n.action, p.line);
+            assert!(n.action.starts_with("Paused: this month's"), "{}", n.action);
+            assert!(!n.action.contains("Retry"), "{}", n.action);
+            assert!(matches!(ending(reason), Ending::NeedsYou(_, ref e) if e.pause.is_some()));
         }
-        let mut l = Ledger::default();
-        l.record(&c, "retry", "m", "t");
-        match next(&c, &l, "m") {
-            Next::NeedsYou(n) => assert!(n.detail.contains("tried again once"), "{}", n.detail),
-            other => panic!("{other:?}"),
-        }
-        let n = usage_limit(
-            "Monthly new tokens limit reached (5M of 4M). New model calls are stopped.",
+        let at = chrono::DateTime::parse_from_rfc3339("2026-11-30T21:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let n = usage_limit_at(
+            "Monthly new tokens limit reached (40.3M of 40M). New model calls are stopped.",
+            at,
         );
-        assert_eq!(n.why, HumanOnly::UsageLimit);
-        assert!(n.action.contains("usage limit"));
+        assert_eq!(n.kind, Kind::TokenLimit);
+        assert_eq!(
+            n.action,
+            "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on \
+             Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit."
+        );
     }
 
     #[test]

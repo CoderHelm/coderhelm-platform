@@ -295,7 +295,13 @@ def wait_since(run):
 
 
 def reminder_due(run, now):
-    """One reminder, WAIT_REMIND_AFTER_HOURS into the wait (run_wait::reminder_due)."""
+    """One reminder, WAIT_REMIND_AFTER_HOURS into the wait (run_wait::reminder_due).
+    A run paused on the team's token limit (its wait carries a `pause`) waits
+    on nobody: it resumes by itself when the month turns or the limit is
+    raised, so it gets no reminder."""
+    wait = _json(run.get(WAITING_ON_FIELD)) or {}
+    if isinstance(wait, dict) and wait.get("pause"):
+        return False
     since = wait_since(run)
     if since is None or now - since < timedelta(hours=WAIT_REMIND_AFTER_HOURS):
         return False

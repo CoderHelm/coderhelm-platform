@@ -439,6 +439,23 @@ export class ApiStack extends cdk.Stack {
       ],
     });
 
+    // The month's turn: the token limit's counters start again at 00:00 UTC
+    // on the 1st, and runs paused on the limit (or waiting for room) go on
+    // then, not at the next 15-minute tick. Sent at 00:00 and again at 00:01
+    // in case the first lands before the new month's counters are read.
+    new events.Rule(this, "TokenMonthTurnSchedule", {
+      ruleName: `${prefix}-token-month-turn`,
+      description: "Resume runs paused on the token limit when the month turns",
+      schedule: events.Schedule.cron({ minute: "0,1", hour: "0", day: "1" }),
+      targets: [
+        new targets.SqsQueue(this.ticketQueue, {
+          message: events.RuleTargetInput.fromObject({
+            type: "self_heal_sweep",
+          }),
+        }),
+      ],
+    });
+
     // Paused agent work: every 5 min, send again the work kept while a
     // team's agents were paused once the pause has ended (an until-time
     // passing needs nobody to click anything). Does nothing when no team is

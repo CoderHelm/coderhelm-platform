@@ -5553,6 +5553,94 @@
         },
         "type": "object"
       },
+      "RunPause": {
+        "description": "A run paused on the team's monthly token limit. It resumes by itself\nwhen the month turns (`resumes_at`) or as soon as an admin raises the\nlimit.",
+        "properties": {
+          "kind": {
+            "description": "`token_limit`: a model call was refused, the run keeps its work and\ngoes on from where it stopped. `token_room`: a new run waits because\nwhat is left is less than a run like it takes.",
+            "examples": [
+              "token_limit"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "The limit's name.",
+            "examples": [
+              "new tokens"
+            ],
+            "type": "string"
+          },
+          "line": {
+            "description": "The one line, with the time in UTC.",
+            "examples": [
+              "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit."
+            ],
+            "type": "string"
+          },
+          "max": {
+            "description": "The limit.",
+            "examples": [
+              40000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "need": {
+            "description": "For `token_room`: what a run like this takes.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resumes_at": {
+            "description": "When the month turns and it resumes by itself (RFC 3339, UTC).",
+            "examples": [
+              "2026-12-01T00:00:00+00:00"
+            ],
+            "type": "string"
+          },
+          "room": {
+            "description": "For `token_room`: what is left for new runs.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings_path": {
+            "description": "Where an admin raises the limit.",
+            "examples": [
+              "/settings/budget"
+            ],
+            "type": "string"
+          },
+          "used": {
+            "description": "This month's count of that limit.",
+            "examples": [
+              40300000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "limit",
+          "used",
+          "max",
+          "room",
+          "need",
+          "resumes_at",
+          "line",
+          "settings_path"
+        ],
+        "type": "object"
+      },
       "RunPrReview": {
         "description": "CoderHelm's latest review verdict on the run's pull request.",
         "properties": {
@@ -6289,6 +6377,17 @@
               "Open on the pull request: the link check couldn't reach /pricing. Push a fix or comment on it, and CoderHelm picks it up from there."
             ],
             "type": "string"
+          },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPause",
+                "description": "The run waits on the team's monthly token limit and resumes by\nitself: shown as paused, never as a person's step. Null for every\nother wait."
+              }
+            ]
           },
           "since": {
             "description": "When the wait started (RFC 3339).",
@@ -7257,6 +7356,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "projected_at": {
+            "description": "When it runs out at this month's pace (RFC 3339), when that falls\nbefore the month turns. Null otherwise.",
+            "examples": [
+              "2026-11-26T14:00:00+00:00"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "used": {
             "description": "What it counts so far this month.",
             "examples": [
@@ -7265,12 +7374,22 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "warn_level": {
+            "description": "The warning level it has crossed: 0, 80, 95 or 100 (percent). The\ndashboard warns admins at 80 and 95, once each a month.",
+            "examples": [
+              80
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "kind",
           "max",
-          "used"
+          "used",
+          "warn_level"
         ],
         "type": "object"
       },

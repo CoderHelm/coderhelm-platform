@@ -92,7 +92,11 @@ pub fn woken<'a>(runs: &'a [Item], wake: Wake, added: &[String]) -> Vec<&'a Item
     runs.iter()
         .filter(|i| {
             let wait = WaitingOn::of_item(i).unwrap_or_default();
+            // A run waiting on the token limit goes on in place, from its
+            // checkpoint, by the worker's limit wake (`token_room`): never
+            // superseded by a new run here.
             run_wake::wakes_run(text(i, "status"), &wait.handback, wake)
+                && !(wake == Wake::Limit && common::token_room::waits_on_limit(i))
                 && (wake != Wake::Access
                     || run_wake::access_reaches(
                         text(i, "repo"),
@@ -548,7 +552,9 @@ mod tests {
         };
         assert_eq!(ids(woken(&runs, Wake::Access, &added)), vec!["01A"]);
         assert_eq!(ids(woken(&runs, Wake::Access, &[])), vec!["01A", "01B"]);
-        assert_eq!(ids(woken(&runs, Wake::Limit, &[])), vec!["01D"]);
+        // A wait on the token limit goes on in place, from its checkpoint,
+        // by the worker's limit wake: it is never superseded here.
+        assert!(ids(woken(&runs, Wake::Limit, &[])).is_empty());
     }
 
     #[test]
