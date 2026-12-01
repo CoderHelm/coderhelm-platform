@@ -19,6 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "src/passes/review_stamp.rs"]
+mod review_stamp;
+
 /// The incident cases: every `<name>.rs` in the incidents folder except
 /// `mod.rs` and the shared `fixture.rs`, by name.
 fn incident_cases(dir: &Path) -> Vec<String> {
@@ -169,6 +172,13 @@ fn main() {
         fnv(&mut hash, &[0]);
     }
     println!("cargo:rustc-env=CODERHELM_CHECKS_VERSION={hash:016x}");
+    // The reviewer build: a hash of the sources that decide a verdict
+    // (`passes::review_stamp`), so a verdict an earlier reviewer wrote is
+    // reviewed again with no number to remember.
+    println!(
+        "cargo:rustc-env=CODERHELM_REVIEWER_BUILD={}",
+        review_stamp::stamp_of(&root)
+    );
     write_incidents(&root);
     write_floorplan(&root);
 }

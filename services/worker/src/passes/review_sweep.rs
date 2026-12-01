@@ -44,6 +44,9 @@ pub struct ReviewRecord {
     /// The review as posted, without the rating footer (empty on a record
     /// older than it): a carried approval carries it to a new head.
     pub posted_body: String,
+    /// The reviewer build that wrote the verdict (`review_build`); empty on
+    /// a record older than the stamp. A carry has its full review's build.
+    pub reviewer_build: String,
 }
 
 impl ReviewRecord {
@@ -130,6 +133,7 @@ fn record_from_item(i: &HashMap<String, AttributeValue>) -> ReviewRecord {
         fingerprint: serde_json::from_str(&s_of(i, "fingerprint")).ok(),
         holding: serde_json::from_str(&s_of(i, "holding")).unwrap_or_default(),
         posted_body: s_of(i, "posted_body"),
+        reviewer_build: s_of(i, "reviewer_build"),
     }
 }
 
@@ -243,6 +247,51 @@ pub fn stuck(
         .then_some("every retry of the review of this head failed")
 }
 
+/// Why the sweep reviews a PR whose standing request for changes another
+/// reviewer build wrote (`review_build::stale_hold`).
+pub const OLDER_BUILD: &str =
+    "another reviewer build wrote the standing request for changes, so it is reviewed again";
+
+/// How many pull requests of one team a sweep sends for review again because
+/// another reviewer build wrote their standing request for changes. The
+/// sweep runs every 15 minutes, so a team's backlog after a reviewer change
+/// is worked through a few at a time, never all at once.
+pub const STALE_PER_TEAM: usize = 3;
+
+/// Whether this sweep may send one more of the team's pull requests, given
+/// how many it already sent for `why`. A review that didn't finish is always
+/// sent; one for another build only within [`STALE_PER_TEAM`].
+pub fn may_send(why: &str, sent_for_team: usize) -> bool {
+    why != OLDER_BUILD || sent_for_team < STALE_PER_TEAM
+}
+
+/// Why the sweep sends a PR's head for review again, or None: a review that
+/// didn't finish ([`stuck`]), or a request for changes another reviewer
+/// build left standing. That one needs no wait: the build that wrote it has
+/// been replaced by the deploy the sweep runs on.
+pub fn again(
+    records: &[ReviewRecord],
+    note: Option<&FailureNote>,
+    current_head: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    stuck(records, note, current_head, now)
+        .or_else(|| super::review_build::stale_hold(records).map(|_| OLDER_BUILD))
+}
+
+/// The sweep's once-per-head claim. A verdict another build left is claimed
+/// per build, so a later build's fix reviews it again.
+pub fn sweep_claim(repo: &str, pr: u64, head: &str, why: &str) -> String {
+    if why == OLDER_BUILD {
+        format!(
+            "REVIEWSWEEP#{repo}#{pr:0>6}#{head}#build{}",
+            super::review_build::REVIEWER_BUILD
+        )
+    } else {
+        format!("REVIEWSWEEP#{repo}#{pr:0>6}#{head}")
+    }
+}
+
 /// What one sweep did.
 #[derive(Debug, Default)]
 pub struct SweepReport {
@@ -303,6 +352,8 @@ pub async fn run(
         ..Default::default()
     };
     let mut installs: HashMap<String, Option<u64>> = HashMap::new();
+    // Per team: reviews sent this sweep for another reviewer build.
+    let mut stale_sent: HashMap<String, usize> = HashMap::new();
     let mut held = super::review_reminder::BrokerHeld::default();
     // Asked before each repository: a sweep never spends the runs' share
     // of GitHub's budget, and says so once per installation.
@@ -324,7 +375,8 @@ pub async fn run(
         if held.skip(iid) || !budget.allows(state, iid, 1).await {
             continue;
         }
-        if let Err(e) = sweep_repo(state, &r, iid, now, &mut report).await {
+        let sent = stale_sent.entry(r.team_id.clone()).or_default();
+        if let Err(e) = sweep_repo(state, &r, iid, now, &mut report, sent).await {
             warn!(repo = %r.repo, error = %e, "Stuck-review sweep failed for repo");
         }
     }
@@ -338,6 +390,7 @@ async fn sweep_repo(
     installation_id: u64,
     now: chrono::DateTime<chrono::Utc>,
     report: &mut SweepReport,
+    stale_sent: &mut usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (owner, name) = r.repo.split_once('/').ok_or("bad repo slug")?;
     let github = GitHubClient::new(
@@ -413,16 +466,26 @@ async fn sweep_repo(
             }
         }
         let note = failure_note(state, &r.team_id, &r.repo, number).await;
-        let Some(why) = stuck(&records, note.as_ref(), head, now) else {
+        let Some(why) = again(&records, note.as_ref(), head, now) else {
             continue;
         };
-        // Once per head: a review that keeps failing isn't re-run every tick.
-        let claim = format!("REVIEWSWEEP#{}#{number:0>6}#{head}", r.repo);
+        // A few per team per sweep: the rest wait for the next one.
+        if !may_send(why, *stale_sent) {
+            continue;
+        }
+        // Once per head: a review that keeps failing isn't re-run every tick,
+        // and a verdict an older build left is reviewed once per build.
+        let claim = sweep_claim(&r.repo, number, head, why);
         if !super::review_pr::claim_once_ttl(state, &r.team_id, &claim, SWEEP_CLAIM_TTL_SECS).await
         {
             continue;
         }
-        let msg = sweep_message(r, installation_id, owner, name, number, head);
+        let mut msg = sweep_message(r, installation_id, owner, name, number, head);
+        if why == OLDER_BUILD {
+            msg.full_review = true;
+            msg.dedup_key = format!("sweep#{head}#build{}", super::review_build::REVIEWER_BUILD);
+            *stale_sent += 1;
+        }
         if super::review_pr::enqueue_review(state, &msg, 0).await {
             super::review_pr::note_queued(state, &msg, 0).await;
             let line = format!("{}#{number}@{}: {why}", r.repo, &head[..head.len().min(7)]);
@@ -488,6 +551,7 @@ mod tests {
             fingerprint: None,
             holding: Vec::new(),
             posted_body: String::new(),
+            reviewer_build: crate::passes::review_build::REVIEWER_BUILD.into(),
         }
     }
 
