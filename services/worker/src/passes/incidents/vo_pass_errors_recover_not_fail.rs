@@ -70,7 +70,11 @@ async fn an_unclassified_error_is_tried_once_then_needs_you_never_failed() {
     assert!(!w.run_to_end(6).await);
     let n = w.stopped.clone().expect("stopped for a person");
     assert_eq!(n.why, common::handback::HumanOnly::Unrepaired);
-    assert!(n.action.contains("press Retry"));
+    assert!(
+        n.action.contains("the run continues by itself"),
+        "{}",
+        n.action
+    );
     assert!(n.detail.contains("tried again once"));
     assert_eq!(rr::classify(odd).kind, Kind::Unknown);
     // The one failed-status write never writes it as failed.

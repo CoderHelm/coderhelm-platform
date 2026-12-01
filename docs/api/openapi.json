@@ -6286,7 +6286,7 @@
           "detail": {
             "description": "Why, or what is still open. May be empty.",
             "examples": [
-              "Open on the pull request: the link check couldn't reach /pricing. Mark it ready once that is dealt with, push a fix or comment on it, and CoderHelm picks it up from there."
+              "Open on the pull request: the link check couldn't reach /pricing. Push a fix or comment on it, and CoderHelm picks it up from there."
             ],
             "type": "string"
           },

@@ -119,6 +119,10 @@ pub struct ImplementResult {
     /// counts as cut short, and the round continues in a fresh step that
     /// runs them first ([`owed_first`]).
     pub owed: Vec<String>,
+    /// A fix round asked for the pull request's description to be rebuilt
+    /// (`update_pr_description`): the round's caller rebuilds it from the
+    /// branch, whether or not the round pushed code.
+    pub description_rebuild: bool,
 }
 
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
@@ -717,6 +721,14 @@ pub async fn run(
     );
     tools.push(super::github_history::tool());
     full_system.push_str(super::github_history::prompt_line());
+    // A fix round on the pull request has the same description tool a
+    // person's comment round has, with the same guard: a round CoderHelm
+    // started (no person's wording) gets the description rebuilt from the
+    // branch, never an edit a person has to paste in.
+    let description = review_feedback.map(|_| {
+        tools.push(super::feedback::update_description_tool());
+        super::feedback::DescriptionRequests::for_round(false, false)
+    });
     // The code graph: exact structural lookups so the coder (and CI fixes,
     // which run through here) KNOWS who calls what it's changing. A repo
     // without a graph yet gets its first build queued here.
@@ -939,6 +951,7 @@ pub async fn run(
         team_id: &msg.team_id,
         script_repos,
         script_runs: std::sync::atomic::AtomicUsize::new(0),
+        description,
     };
 
     // Attach the ticket's design mockups as images — the implementer must SEE
@@ -1376,6 +1389,10 @@ pub async fn run(
     // A file this round (or the rounds before it) changed and then put
     // back leaves no commit of its own on the pull request.
     super::round::fold_churn(github, &msg.repo_owner, &msg.repo_name, branch).await;
+    let description_rebuild = executor
+        .description
+        .as_ref()
+        .is_some_and(|d| d.wants_rebuild());
     // How much the build explored before its first write, and whether it
     // started from the code map: kept on the run to compare runs with and
     // without one.
@@ -1409,6 +1426,7 @@ pub async fn run(
             // Run by the settle stage, after the coder.
             audits: Vec::new(),
         },
+        description_rebuild,
     })
 }
 
@@ -4250,6 +4268,9 @@ struct CombinedWriteToolExecutor<'a> {
     script_repos: Vec<String>,
     /// Skill scripts this pass ran.
     script_runs: std::sync::atomic::AtomicUsize,
+    /// What a fix round asked of the pull request's description (`None`
+    /// outside a fix round: there is no description to change yet).
+    description: Option<super::feedback::DescriptionRequests>,
 }
 
 #[async_trait::async_trait]
@@ -4261,6 +4282,13 @@ impl<'a> ToolExecutor for CombinedWriteToolExecutor<'a> {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         // Every call counts toward the exploration before the first write.
         self.write_executor.explore.counter.call();
+        if name == "update_pr_description" {
+            if let Some(d) = &self.description {
+                return Ok(serde_json::json!(
+                    d.ask(input["change"].as_str().unwrap_or(""))
+                ));
+            }
+        }
         if name == "bash" {
             if let Some(out) = self.bash_with_tools(input).await? {
                 return Ok(out);

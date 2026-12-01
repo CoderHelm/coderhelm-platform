@@ -2605,8 +2605,10 @@ fn suite_passed(evidence: &[String]) -> bool {
         .is_some_and(|l| l.starts_with("Full test suite passed"))
 }
 
-/// The tool a person's comment reaches the PR description through.
-fn update_description_tool() -> ToolDefinition {
+/// The tool a person's comment reaches the PR description through. A fix
+/// round CoderHelm started itself has it too (`implement`): there it asks
+/// for the description to be rebuilt from the branch.
+pub(crate) fn update_description_tool() -> ToolDefinition {
     ToolDefinition {
         name: "update_pr_description".to_string(),
         description: "Change this pull request's description as the person asked (remove a \
@@ -2632,7 +2634,7 @@ fn update_description_tool() -> ToolDefinition {
 
 /// What people asked to change in the PR description this round, and
 /// whether the person who asked may have it changed.
-struct DescriptionRequests {
+pub(crate) struct DescriptionRequests {
     allowed: bool,
     /// A person triggered the round (false: CoderHelm's own review or a
     /// follow-up it sent itself).
@@ -2648,7 +2650,7 @@ impl DescriptionRequests {
         Self::for_round(allowed, true)
     }
 
-    fn for_round(allowed: bool, person: bool) -> Self {
+    pub(crate) fn for_round(allowed: bool, person: bool) -> Self {
         Self {
             allowed,
             person,
@@ -2659,12 +2661,12 @@ impl DescriptionRequests {
 
     /// The round asked for a rebuild from the branch (no person's words to
     /// apply).
-    fn wants_rebuild(&self) -> bool {
+    pub(crate) fn wants_rebuild(&self) -> bool {
         self.rebuild.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records one request and says what happens with it.
-    fn ask(&self, change: &str) -> String {
+    pub(crate) fn ask(&self, change: &str) -> String {
         let change = change.split_whitespace().collect::<Vec<_>>().join(" ");
         if change.is_empty() {
             return "Say what to change in the description.".to_string();
@@ -4837,7 +4839,9 @@ mod description_request_tests {
             .contains("never answer that you cannot edit the description"));
         // The round's instructions and the tool are in every round.
         let src = include_str!("feedback.rs");
-        let run = &src[..src.find("\nfn update_description_tool()").unwrap()];
+        let run = &src[..src
+            .find("\npub(crate) fn update_description_tool()")
+            .unwrap()];
         assert!(run.contains("tools.push(update_description_tool());\n    let mut full_system"));
         assert!(run.contains("common::description_handoff::ROUND_NOTE"));
     }

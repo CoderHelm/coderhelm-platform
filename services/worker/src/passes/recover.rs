@@ -590,6 +590,7 @@ pub async fn stop_for_person(
         only_from: None,
         extra: vec![("duration_s", attr_n(duration))],
         add: super::usage_adds(&delta),
+        alert: matches!(msg.source, crate::models::TicketSource::Alert),
     };
     match common::run_fail::fail_run(
         &state.dynamo,
@@ -660,6 +661,8 @@ pub struct SweepReport {
     pub skipped: usize,
     /// Runs waiting on CI with nothing set to look again, picked back up.
     pub redriven: usize,
+    /// Runs waiting on the usage limit started again once it allowed runs.
+    pub woken: usize,
 }
 
 /// The first start of each release (its code version) sends one self-heal
@@ -851,6 +854,9 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     super::change_wait::check_all(state, None).await;
     // Runs waiting on CI with no check left to look at them again.
     report.redriven = super::resume::redrive_parked_waits(state).await;
+    // Runs waiting on the usage limit: started again once it allows runs
+    // (raised, cleared, or a new month).
+    report.woken = super::run_wake::wake_limit_waits(state).await;
     info!(
         failed = report.failed,
         waiting = report.waiting,
@@ -858,6 +864,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
         handed = report.handed,
         skipped = report.skipped,
         redriven = report.redriven,
+        woken = report.woken,
         "Self-heal sweep done"
     );
     report

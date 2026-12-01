@@ -295,16 +295,18 @@ fn where_when(pr: &MergedPr) -> String {
     format!("{into}{on}")
 }
 
-/// How a person runs the ticket anyway.
+/// How a person runs the ticket anyway. A reply that asks for work starts
+/// the run by itself (the worker reads it: `jira_comment`), with the merge
+/// check off for that merge.
 fn how(source: &TicketSource) -> &'static str {
     match source {
         TicketSource::Jira => {
-            "press Retry on this run in CoderHelm, or reply on the ticket with what is still to \
-             do"
+            "reply on the ticket with what is still to do (a reply that asks for work starts the \
+             run by itself), or press Retry on this run in CoderHelm"
         }
         _ => {
-            "press Retry on this run in CoderHelm, or mention @coderhelm on the issue with what \
-             is still to do"
+            "mention @coderhelm on the issue with what is still to do (that comment starts the \
+             run by itself), or press Retry on this run in CoderHelm"
         }
     }
 }
@@ -432,15 +434,17 @@ pub fn replace_note(instructions: &str, carried: Option<&str>, fresh: Option<&st
     with_note(&base, fresh)
 }
 
-/// What the run's wait asks for.
+/// What the run's wait asks for: a reply is the answer, and the waiting
+/// run goes on by itself when it arrives (`run_wake`).
 pub fn wait_action(source: &TicketSource) -> &'static str {
     match source {
         TicketSource::Jira => {
-            "Press Retry to run the ticket anyway, or reply on the ticket with what is still to do"
+            "Reply on the ticket with what is still to do, or that it should be built anyway; the \
+             run continues by itself when the reply arrives"
         }
         _ => {
-            "Press Retry to run the issue anyway, or mention @coderhelm on the issue with what is \
-             still to do"
+            "Comment on the issue with what is still to do, or that it should be built anyway; \
+             the run continues by itself when the comment arrives"
         }
     }
 }
@@ -774,7 +778,10 @@ mod tests {
             "{jira}"
         );
         assert!(jira.contains("press Retry on this run"), "{jira}");
-        assert!(jira.contains("reply on the ticket"), "{jira}");
+        assert!(
+            jira.contains("reply on the ticket with what is still to do (a reply that asks for work starts the run by itself)"),
+            "{jira}"
+        );
         assert!(!jira.contains("reopen"), "{jira}");
         let bare = MergedPr {
             base: String::new(),
@@ -820,7 +827,12 @@ mod tests {
         let part = partial_note(&both, "They add the index.", &["the CSV export".into()]);
         assert!(part.contains("acme/app#30 merged into `develop` on 2026-11-10, after acme/app#12, and together they already do part of this ticket: They add the index."), "{part}");
         assert!(part.contains("adds to acme/app#30."), "{part}");
-        assert!(wait_action(&TicketSource::Github).contains("mention @coderhelm"));
-        assert!(wait_action(&TicketSource::Jira).contains("reply on the ticket"));
+        assert!(wait_action(&TicketSource::Github).contains("Comment on the issue"));
+        assert!(wait_action(&TicketSource::Jira).starts_with("Reply on the ticket"));
+        for s in [TicketSource::Jira, TicketSource::Github] {
+            let a = wait_action(&s);
+            assert!(a.contains("the run continues by itself"), "{a}");
+            assert_eq!(crate::rendered::person_text(a), None, "{a}");
+        }
     }
 }

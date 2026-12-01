@@ -382,6 +382,8 @@ pub mod run_round;
 pub mod run_status;
 /// What a run waiting on a person is waiting for: never nothing.
 pub mod run_wait;
+/// A run that waits on a person goes on by itself when the input arrives.
+pub mod run_wake;
 /// Proof that a repository builds and starts after its dependencies change:
 /// what to run (found in its CI and manifests), the sandbox script, and what
 /// the bumps are blamed for.
