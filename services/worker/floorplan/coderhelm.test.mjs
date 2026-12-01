@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFloorplan } from './coderhelm/lib/fp.mjs';
+import { escapeRe } from './coderhelm/lib/text.mjs';
 import { findServices } from './coderhelm/externals.mjs';
 import { findCalls } from './coderhelm/calls.mjs';
 import * as infra from './coderhelm/infra/join.mjs';
@@ -128,6 +129,24 @@ test('CloudFormation, SAM, Serverless and CDK: functions, their sources and thei
   assert.ok(o.edges.some((e) => e.via === 's3_notification' && e.a === 's3:sam/template.yaml:Uploads' && e.b === 'sam/template.yaml:Thumb'));
   assert.ok(o.edges.some((e) => e.via === 'api_integration' && e.b === 'sls/serverless.yml:list' && e.label === 'get notes'));
   assert.ok(o.edges.some((e) => e.via === 'event_source_mapping' && e.b === 'cdk/lib/stack.ts:Worker'));
+});
+
+test('detectors read hostile code in linear time, and names are matched literally', () => {
+  // Each pattern below once backtracked exponentially: 26 repeats took about 40 seconds.
+  const many = (s, n) => Array(n).fill(s).join('');
+  const root = tree({
+    'cdk/lib/stack.ts': "import * as targets from 'aws-cdk-lib/aws-events-targets';\nnew targets.LambdaFunction(" + many('this.', 26) + ");\n",
+    'studio/sanity.config.ts': "import { defineConfig } from 'sanity';\nimport { structureTool } from 'sanity/structure';\nexport default defineConfig({ plugins: [structureTool()] });\n",
+    'studio/schemas/post.ts': "export default { name: 'post', title: 'Post', type: 'document', fields: [] };\n",
+    'studio/structure.ts': "export const s = (S) => S.list().items([\n  ...S.documentTypeListItems().filter((i) => ![\"-\"" + many(' "-"', 26) + ".includes(i.getId())),\n]);\n",
+  });
+  const t0 = Date.now();
+  infra.analyse(path.join(root, 'cdk'));
+  SANITY.detect(path.join(root, 'studio'));
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  const name = 'a.b$c(d)[e]\\f*+?^{}|';
+  assert.ok(new RegExp(`^${escapeRe(name)}$`).test(name));
+  assert.ok(!new RegExp(`^${escapeRe('a.b')}$`).test('axb'));
 });
 
 test('webhooks are named from the vendor beside the hook word; data links join ETL writes to ORM entities', () => {

@@ -9,7 +9,7 @@
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -147,8 +147,10 @@ pub fn verify_with_key(
         .map_err(|e| format!("signature encoding: {e}"))?;
     let sig = Signature::try_from(sig_bytes.as_slice()).map_err(|e| format!("signature: {e}"))?;
     let ok = match version {
-        "1" => VerifyingKey::<sha1::Sha1>::new(key.clone()).verify(canonical.as_bytes(), &sig),
-        "2" => VerifyingKey::<sha2::Sha256>::new(key.clone()).verify(canonical.as_bytes(), &sig),
+        "1" => VerifyingKey::<sha1_rsa::Sha1>::new(key.clone()).verify(canonical.as_bytes(), &sig),
+        "2" => {
+            VerifyingKey::<rsa::sha2::Sha256>::new(key.clone()).verify(canonical.as_bytes(), &sig)
+        }
         other => return Err(format!("unsupported SignatureVersion {other}")),
     };
     ok.map_err(|_| "signature does not match".to_string())
@@ -242,21 +244,21 @@ mod tests {
     #[test]
     fn signatures_verify_and_tampering_fails() {
         use base64::Engine;
-        let mut rng = rand08::thread_rng();
-        let private = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let mut rng = crypto_common::getrandom::SysRng;
+        let private = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
         let public = private.to_public_key();
         let m = msg("Notification");
         let canonical = canonical_string(&m).unwrap();
         for (version, sig) in [
             (
                 "1",
-                SigningKey::<sha1::Sha1>::new(private.clone())
+                SigningKey::<sha1_rsa::Sha1>::new(private.clone())
                     .sign(canonical.as_bytes())
                     .to_vec(),
             ),
             (
                 "2",
-                SigningKey::<sha2::Sha256>::new(private.clone())
+                SigningKey::<rsa::sha2::Sha256>::new(private.clone())
                     .sign(canonical.as_bytes())
                     .to_vec(),
             ),

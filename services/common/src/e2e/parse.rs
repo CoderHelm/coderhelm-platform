@@ -305,7 +305,11 @@ fn attr(e: &BytesStart, name: &str) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == name.as_bytes())
-        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+        .and_then(|a| {
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
+        })
 }
 
 #[derive(Default)]
@@ -461,7 +465,14 @@ pub fn parse_junit(xml: &str) -> Result<Vec<ParsedTest>, String> {
             },
             Event::Text(t) => {
                 if let Some(m) = mark.as_mut() {
-                    if let Ok(s) = t.unescape() {
+                    if let Ok(s) = t.decode() {
+                        m.2.push_str(&s);
+                    }
+                }
+            }
+            Event::GeneralRef(r) => {
+                if let Some(m) = mark.as_mut() {
+                    if let Some(s) = crate::xml_text::reference(&r) {
                         m.2.push_str(&s);
                     }
                 }

@@ -69,6 +69,13 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts -p test_brand_spelling.py
           python3 .github/scripts/brand_spelling.py
+      # No tracked file holds a whole webhook signing secret (whsec_ and
+      # base64), which secret scanning reads as a leaked one; examples are
+      # whsec_example_... (.github/scripts/secret_literals.py).
+      - name: Secret-looking literals
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_secret_literals.py
+          python3 .github/scripts/secret_literals.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"

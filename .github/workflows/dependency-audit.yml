@@ -1,0 +1,77 @@
+name: Dependency audit
+
+# Fails on a known advisory in what the repository depends on: npm (high or
+# critical), Rust crates and the lambdas' Python requirements (any
+# vulnerability). Runs on every pull request and push to main, and every
+# Monday, since an advisory can be published against code nobody changed.
+# An advisory that does not apply goes in .github/audit-ignore.json with its
+# reason and an expiry (.github/scripts/dep_audit.py).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: dependency-audit-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    name: Audit (npm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: The audit's own tests
+        run: python3 -m unittest discover -s .github/scripts -p test_dep_audit.py
+      # Every directory with a package.json and dependencies; the floorplan
+      # fixtures have no lockfile and are held to the versions they name.
+      - name: npm audit
+        run: |
+          python3 .github/scripts/dep_audit.py npm \
+            infra coderhelm-jira coderhelm-jira/resources/admin lambda/mcp-proxy \
+            services/worker/floorplan/fixtures/gallery/gallery-web \
+            services/worker/floorplan/fixtures/harbor/harbor-api \
+            services/worker/floorplan/fixtures/harbor/harbor-mobile \
+            services/worker/floorplan/fixtures/harbor/harbor-web \
+            services/worker/floorplan/fixtures/library/library-web
+
+  cargo:
+    name: Audit (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-audit@0.23.0
+      - name: cargo audit
+        run: python3 .github/scripts/dep_audit.py cargo services
+
+  pip:
+    name: Audit (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: pip-audit
+        run: |
+          pip install --quiet pip-audit==2.10.1
+          python3 .github/scripts/dep_audit.py pip lambda/log-analyzer/requirements.txt

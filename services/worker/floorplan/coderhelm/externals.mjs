@@ -219,7 +219,7 @@ export function findServices(root, repos, { scan = null, own = [] } = {}) {
     const lines = t.split('\n');
     for (const m of t.matchAll(HOST_RE)) {
       const h = m[1].toLowerCase();
-      if (h.includes('{') || h.includes('$') || NOT_SERVICE_HOST.test(h) || ownDomains.has(registrable(h)) || h.endsWith('.internal') || h.endsWith('amazonaws.com')) continue;
+      if (h.includes('{') || h.includes('$') || NOT_SERVICE_HOST.test(h) || ownDomains.has(registrable(h)) || h.endsWith('.internal') || h === 'amazonaws.com' || h.endsWith('.amazonaws.com')) continue;
       const ln = L(m.index);
       const line = lines[ln - 1] || '';
       if (/^\s*(\/\/|#|\*|\/\*)/.test(line) || line.includes('href=') || line.includes('$schema')) continue;

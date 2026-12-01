@@ -1,6 +1,8 @@
-# Keeps the SHA-pinned GitHub Actions current: each update is a PR that moves
-# the commit SHA and its "# vX.Y.Z" comment together, and goes through CI
-# and review like any change.
+# Every manifest in the repository, so a security alert on any of them comes
+# with a pull request, and versions stay current. Each update is a PR that
+# goes through CI and review like any change; groups keep it to about one PR
+# per ecosystem a week. Actions stay SHA-pinned: an update moves the commit
+# SHA and its "# vX.Y.Z" comment together.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,3 +14,74 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "ci"
+
+  # The Rust services (one workspace, one lockfile).
+  - package-ecosystem: cargo
+    directory: /services
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps"
+
+  # What ships: the self-host installer, the CDK app, the Jira app and its
+  # admin page, the MCP proxy.
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /installer
+      - /infra
+      - /coderhelm-jira
+      - /coderhelm-jira/resources/admin
+      - /lambda/mcp-proxy
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps"
+
+  # The made-up apps the app map's tests read (services/worker/floorplan/
+  # fixtures). They are read as text, never installed, so they get security
+  # updates only: no version-update PRs (limit 0), one grouped PR per alert
+  # batch.
+  - package-ecosystem: npm
+    directories:
+      - /services/worker/floorplan/fixtures/gallery/gallery-web
+      - /services/worker/floorplan/fixtures/harbor/harbor-api
+      - /services/worker/floorplan/fixtures/harbor/harbor-mobile
+      - /services/worker/floorplan/fixtures/harbor/harbor-web
+      - /services/worker/floorplan/fixtures/library/library-web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      fixtures-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
+
+  # The log analyzer lambda's Python requirements.
+  - package-ecosystem: pip
+    directory: /lambda/log-analyzer
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps"

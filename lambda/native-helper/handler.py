@@ -948,15 +948,15 @@ def handle(event, context=None):
         if mode == "delete" and props.get("KeyAliasPrefix") and not keep_data(props, stack=stack):
             keys, more = schedule_keys(props["KeyAliasPrefix"])
             problems += more
-        secret = ""
+        secret_note = ""
         if mode == "delete" and not keep_data(props, stack=stack) and props.get("SecretId"):
             try:
-                secret = " and the install's secret" if delete_secret(props["SecretId"]) else ""
+                secret_note = " and the install's secret" if delete_secret(props["SecretId"]) else ""
             except Exception as e:
                 problems.append(f"secret: {e}")
         if mode == "delete" and not problems:
             delete_switch_parameter(props.get("DeleteSwitch"))
-        msg = f"deleted {len(certs)} certificates and {len(groups)} log groups{secret}"
+        msg = f"deleted {len(certs)} certificates and {len(groups)} log groups{secret_note}"
         if records:
             msg += "; DNS records you can remove: " + "; ".join(records)
         if problems:
