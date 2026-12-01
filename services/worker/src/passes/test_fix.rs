@@ -2501,9 +2501,10 @@ pub enum Hold {
     /// them on the draft is waiting forever, so the ready decision marks it
     /// ready, says it is still being proven, and keeps checking.
     RunsWhenReady(Vec<String>),
-    /// The checks that test it were skipped and CoderHelm can't start them
-    /// (a label it may not add, a reason the workflow doesn't show): a
-    /// person does `todo`, never an endless wait.
+    /// The checks that test it were skipped and nothing CoderHelm may do
+    /// starts them (a label the team's rules don't let it add, a permission
+    /// its app lacks, a workflow with no trigger it can use): `todo` names
+    /// exactly what is missing, once, never an endless wait.
     Untriggered { what: String, todo: String },
     /// Marked ready to be proven, and the checks that test it fail on its
     /// head (named here): a person (or a pushed fix) deals with it.
@@ -2563,15 +2564,19 @@ pub fn decide(
             standing.why_not()
         ));
     }
-    if !standing.skipped.is_empty() {
+    // A check that runs only on an event this pull request's proof never
+    // has (`closed`, a push to another branch) is no proof of its head.
+    let pending: Vec<String> = standing
+        .skipped
+        .iter()
+        .filter(|n| !skipped.other_event.contains(n))
+        .cloned()
+        .collect();
+    if !pending.is_empty() {
         // A skipped check nothing explained is one CoderHelm can't start.
         let mut skipped = skipped.clone();
-        for n in &standing.skipped {
-            let known = skipped.draft_gated.contains(n)
-                || skipped.draft_no_start.contains(n)
-                || skipped.unknown.contains(n)
-                || skipped.label_gated.iter().any(|g| &g.check == n);
-            if !known {
+        for n in &pending {
+            if !skipped.knows(n) {
                 skipped.unknown.push(n.clone());
             }
         }
@@ -2580,21 +2585,34 @@ pub fn decide(
         if draft && !skipped.draft_gated.is_empty() {
             return Hold::RunsWhenReady(skipped.draft_gated.clone());
         }
-        // Skipped for a reason CoderHelm can't act on: one plain action.
-        if let Some(todo) = skipped.action() {
-            return Hold::Untriggered {
-                what: format!(
-                    "the checks that test it were skipped on its head commit: {}",
-                    names(&standing.skipped)
-                ),
-                todo,
-            };
+        // CoderHelm started them itself (a label added, the workflow started
+        // by hand): their results are waited for, never a hold.
+        let mut started: Vec<String> = skipped.started.clone();
+        started.extend(skipped.dispatchable.iter().map(|d| d.check.clone()));
+        started.retain(|c| pending.contains(c));
+        if !started.is_empty() {
+            return Hold::Wait(format!(
+                "CoderHelm started {} on its head commit and waits for their results",
+                names(&started)
+            ));
+        }
+        // Nothing CoderHelm may do starts them: exactly what is missing.
+        if skipped.needs_a_person() {
+            if let Some(todo) = skipped.action() {
+                return Hold::Untriggered {
+                    what: format!(
+                        "the checks that test it were skipped on its head commit: {}",
+                        names(&pending)
+                    ),
+                    todo,
+                };
+            }
         }
         // Draft-gated on a pull request just marked ready: they start now
         // (a wait the ready decision bounds).
         return Hold::Wait(format!(
             "{} start now that it is marked ready",
-            names(&standing.skipped)
+            names(&pending)
         ));
     }
     match repeat_ok {
@@ -2743,7 +2761,7 @@ pub async fn ready_gate(
             match github.add_labels(owner, repo, pr_number, &add).await {
                 Ok(_) => {
                     info!(pr_number, labels = ?add, "Added the labels that run the skipped test checks");
-                    skipped.labels_added(&add);
+                    skipped.labels_started(&add);
                 }
                 Err(e) => {
                     warn!(pr_number, error = %e, "Could not add the labels that run the skipped test checks")
@@ -2752,6 +2770,58 @@ pub async fn ready_gate(
         }
         // The hold names real labels, not patterns.
         skipped.resolve_labels(&repo_labels, &named);
+    }
+    // The checks a label CoderHelm put on this head runs are on their way,
+    // even while the run the label started hasn't reported yet.
+    let ours_here: Vec<String> = g
+        .labeled
+        .iter()
+        .filter_map(|k| k.strip_prefix(&format!("v2:{sha}:")).map(str::to_string))
+        .collect();
+    skipped.started_by_labels(&rows, &ours_here);
+    // Checks whose workflow can be started by hand: CoderHelm starts each
+    // workflow once per head, and a refusal names what is missing (the
+    // permission an admin grants), never "can't tell".
+    let mut workflows: Vec<String> = skipped
+        .dispatchable
+        .iter()
+        .map(|d| d.workflow.clone())
+        .filter(|w| !w.is_empty())
+        .collect();
+    workflows.sort();
+    workflows.dedup();
+    for wf in workflows {
+        let done = format!("dispatch:{sha}:{wf}");
+        let refused_key = format!("dispatch-refused:{sha}:{wf}\t");
+        if g.reruns.contains(&done) {
+            skipped.dispatched(&wf, Ok(()));
+            continue;
+        }
+        if let Some(why) = g
+            .reruns
+            .iter()
+            .find_map(|k| k.strip_prefix(&refused_key).map(str::to_string))
+        {
+            skipped.dispatched(&wf, Err(why));
+            continue;
+        }
+        let file = wf.rsplit('/').next().unwrap_or(&wf).to_string();
+        match github
+            .dispatch_workflow(owner, repo, &file, &head_ref, &json!({}))
+            .await
+        {
+            Ok(()) => {
+                info!(pr_number, workflow = %wf, "Started the workflow of the skipped test checks by hand");
+                g.reruns.push(done);
+                skipped.dispatched(&wf, Ok(()));
+            }
+            Err(e) => {
+                let why = workflow_gate::dispatch_refusal(&e.to_string());
+                warn!(pr_number, workflow = %wf, error = %e, "Could not start the workflow of the skipped test checks");
+                g.reruns.push(format!("{refused_key}{why}"));
+                skipped.dispatched(&wf, Err(why));
+            }
+        }
     }
 
     // A skipped or neutral test check whose workflow shows no draft or
@@ -2825,6 +2895,40 @@ pub async fn ready_gate(
             }
         }
     }
+    // No repeat input to start on CI: the proof goes along its routes (the
+    // sandbox against the preview, staging, the app started in the
+    // sandbox, then the workflow started or re-run until the count is
+    // reached), never handed to a person.
+    let mut routes_note = String::new();
+    if repeat_ok.is_none() && g.ci_workflow.is_empty() && !g.run_id.is_empty() {
+        let tests = if g.tests.is_empty() {
+            g.specs.clone()
+        } else {
+            g.tests.clone()
+        };
+        let plan = super::proof_routes::advance(
+            state,
+            github,
+            super::ci_repro::Target {
+                team_id,
+                run_id: &g.run_id,
+                owner,
+                repo,
+                pr: pr_number,
+                branch: &head_ref,
+                head: &sha,
+            },
+            &tests,
+            common::e2e::proof_routes::repeat_count(test_package::REPEAT_RUNS, None),
+        )
+        .await;
+        repeat_ok = match plan.verdict() {
+            common::e2e::proof_routes::Verdict::Proven { .. } => Some(true),
+            common::e2e::proof_routes::Verdict::Disproven { .. } => Some(false),
+            _ => None,
+        };
+        routes_note = plan.account();
+    }
 
     let mut hold = decide(&refused, &standing, &skipped, draft, repeat_ok);
     if let Hold::RunsWhenReady(gated) = &hold {
@@ -2840,17 +2944,14 @@ pub async fn ready_gate(
         .await;
     }
     if let Hold::Wait(why) | Hold::Refused(why) = hold.clone() {
-        let no_repeat = repeat_ok.is_none() && g.ci_workflow.is_empty();
         if g.noted != sha {
             g.noted = sha.clone();
-            let how = if no_repeat {
-                format!(
-                    " No repeat run could start: the end-to-end workflow has no `workflow_dispatch` input for repeats and no test address is set in Tests settings. Run the affected test about {} times (Playwright: `--repeat-each={}`) and mark this ready yourself, or add a `repeat_each` input so CoderHelm can.",
-                    test_package::REPEAT_RUNS,
-                    test_package::REPEAT_RUNS
-                )
-            } else {
+            // Where the repeat proof stands, route by route: CoderHelm's own
+            // work, never a person's step.
+            let how = if routes_note.is_empty() {
                 String::new()
+            } else {
+                format!("\n\n{routes_note}")
             };
             let _ = crate::passes::conversation::github(
                 github,
@@ -3431,7 +3532,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            matches!(decide(&[], &skipped, Some(true)), Hold::Untriggered { what, todo } if what.contains("skipped on its head commit") && todo.contains("Start `deploy-preview`"))
+            matches!(decide(&[], &skipped, Some(true)), Hold::Untriggered { what, todo } if what.contains("skipped on its head commit") && todo.contains("`deploy-preview`") && !todo.contains("mark it ready"))
         );
         let finding = fix_guard::Finding {
             path: "e2e/a.spec.ts".into(),

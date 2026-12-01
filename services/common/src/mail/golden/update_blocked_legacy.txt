@@ -1,6 +1,8 @@
 From: "helm.example.org CoderHelm" <notifications@notify.coderhelm.com>
 Subject: helm.example.org CoderHelm: update to v0.8.0 needs your OK
 
+Update to v0.8.0 needs your OK
+
 This install won't update to v0.8.0 until someone fixes what the update check found. Nothing has changed yet.
 
 Install: helm.example.org
@@ -14,6 +16,5 @@ From a terminal, see what fails and how to fix it:
 
 Open Update readiness: https://helm.example.org/settings/system/
 
-
-
-Sent through CoderHelm's mail service for the self-hosted CoderHelm install at helm.example.org. Links in this email go only to that install. Questions about it go to the install's admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

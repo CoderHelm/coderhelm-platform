@@ -29,10 +29,13 @@ struct Cached {
     at: i64,
 }
 
-/// Version 2: gates read per job, labels as patterns. Version 1 records
-/// took a prefix test for a label name and are never read.
+/// Version 3: gates with the workflow's own triggers (its `on:` events, a
+/// manual start, the events a job's `if:` asks for). Version 2 records
+/// lack them, so a check they sort is "unknown" when its trigger is right
+/// there; version 1 records took a prefix test for a label name. Neither
+/// is read.
 fn cache_sk(owner: &str, repo: &str) -> String {
-    format!("WORKFLOW_GATES2#{owner}/{repo}")
+    format!("WORKFLOW_GATES3#{owner}/{repo}")
 }
 
 async fn load_cache(
@@ -133,10 +136,16 @@ pub async fn gates(
         };
         let gate = match path {
             Some(p) => match cache.get(&p) {
-                Some(c) if now - c.at < CACHE_SECS => Some(c.gate.clone()),
+                Some(c) if now - c.at < CACHE_SECS => Some(WorkflowGate {
+                    path: p.clone(),
+                    ..c.gate.clone()
+                }),
                 _ => match gh.read_file(owner, repo, &p, head_ref).await {
                     Ok(text) => {
-                        let gate = workflow_gate::read(&text);
+                        let gate = WorkflowGate {
+                            path: p.clone(),
+                            ..workflow_gate::read(&text)
+                        };
                         cache.insert(
                             p.clone(),
                             Cached {

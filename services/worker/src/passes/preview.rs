@@ -113,8 +113,12 @@ pub fn settled(st: &State, head: &str) -> bool {
         && st.checks.iter().any(|c| {
             c.outcome == Outcome::Failed && (c.no_jobs || pv::is_covering(&deploy, &c.name))
         });
+    // "Not needed" from an older reading is read again: it called a change
+    // to the end-to-end tests themselves a change with no page.
+    let current = st.stage != Stage::NotNeeded || st.reader >= pv::READER;
     st.head == head
         && !rerunnable
+        && current
         && matches!(
             st.stage,
             Stage::NotNeeded | Stage::Checked | Stage::Blocked | Stage::Failed
@@ -378,6 +382,20 @@ pub fn settle(st: &mut State, from_checks: Option<Stage>, answer: &Answer, now: 
     }
 }
 
+/// Why a change to the end-to-end suite's own files is checked by its
+/// checks.
+fn tests_why(tests: &[String]) -> String {
+    format!(
+        "the change is to the end-to-end tests ({}): running them on this head is its proof",
+        tests
+            .iter()
+            .take(3)
+            .map(|t| format!("`{t}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// Where a change with no page a person sees stands: the deploy label's
 /// checks (`from_checks`) are the whole check, under [`settle`]'s wait
 /// budget. Passed checks end it checked (a label left off keeps its why);
@@ -634,6 +652,7 @@ pub async fn advance(
         labels_added: same_head
             .map(|s| s.labels_added.clone())
             .unwrap_or_default(),
+        reader: pv::READER,
         ..Default::default()
     };
     // The CI jobs that test the changed paths, for every change: "How to
@@ -650,13 +669,10 @@ pub async fn advance(
     let deploy_labels = super::deploy_label::labels(state, p.team_id, p.owner, p.repo).await;
     let deploy_covers = common::deploy_label::covers(&wfs, &deploy_labels);
     let visible = changed.iter().any(|c| pv::is_user_visible(c));
-    if !visible && deploy_covers.is_empty() {
-        st.why = "the change has no page a person sees".into();
-        save(state, p, &st).await;
-        return Some(st);
-    }
-    let on_pr = super::skipped_checks::labels_of(pr);
-    let tree: Vec<String> = if visible {
+    // A change to the end-to-end suite's own tests (a spec, a page object)
+    // is proven only by running them: it needs the suite's checks like a
+    // page does, never "not needed".
+    let tree: Vec<String> = if visible || changed.iter().any(|c| pv::may_be_test(c)) {
         gh.get_tree(p.owner, p.repo, &head)
             .await
             .map(|t| t.into_iter().map(|e| e.path).collect())
@@ -664,12 +680,25 @@ pub async fn advance(
     } else {
         Vec::new()
     };
-    let mut plan = if visible {
-        let suite = pv::e2e_suite(&tree);
+    let suite = pv::e2e_suite(&tree);
+    let tests = pv::e2e_proof_paths(&changed, suite.as_ref());
+    if !visible && tests.is_empty() && deploy_covers.is_empty() {
+        st.why = "the change has no page a person sees".into();
+        save(state, p, &st).await;
+        return Some(st);
+    }
+    let on_pr = super::skipped_checks::labels_of(pr);
+    let mut plan = if visible || !tests.is_empty() {
         let need = pv::e2e_need(&changed, suite.as_ref());
         if let pv::E2eNeed::Required { covered, .. } = &need {
             st.e2e_required = true;
             st.e2e_covered = *covered;
+        }
+        if !tests.is_empty() {
+            // The change is the suite's own: its checks on this head are
+            // its proof, and the change itself is the spec.
+            st.e2e_required = true;
+            st.e2e_covered = true;
         }
         st.how_to_check = pv::how_to_check(&changed, suite.as_ref(), &pv::unit_cmd(&tree));
         let areas = map_areas(gh, p.owner, p.repo, &head, &tree, &changed).await;
@@ -852,9 +881,22 @@ pub async fn advance(
         from_checks = Some(stage);
     }
     if !visible {
-        // No page to find or capture: the deploy label's checks are the
-        // whole check, under the same wait budget.
+        // No page to find or capture: the deploy label's checks (and, for a
+        // change to the tests, the suite's) are the whole check, under the
+        // same wait budget.
+        if !tests.is_empty() && st.why.trim().is_empty() {
+            st.why = tests_why(&tests);
+        }
         settle_backend(&mut st, from_checks, &now);
+        if !tests.is_empty() && st.stage == Stage::NotNeeded {
+            // Nothing of the repository's runs the suite on a pull request:
+            // said, never "not needed".
+            st.stage = Stage::Blocked;
+            st.why = format!(
+                "{}, and no workflow of the repository runs its end-to-end checks on a pull request",
+                tests_why(&tests)
+            );
+        }
         save(state, p, &st).await;
         return Some(st);
     }

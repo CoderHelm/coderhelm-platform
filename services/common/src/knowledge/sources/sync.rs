@@ -40,6 +40,13 @@
 //! see what it will cost ([`super::LARGE_SYNC_ITEMS`]), and every embedding
 //! counts against the team's monthly token limit ([`Ctx::token_room`]).
 //!
+//! No stop waits for a person. A whole sync that stopped for a passing
+//! reason tries again by itself after a backoff ([`super::next_sync`]); one
+//! the token limit stopped looks for room every
+//! [`super::BUDGET_RECHECK_SECS`] without listing anything while there is
+//! none, so it goes on as soon as the month starts again, the limit is
+//! raised or usage frees up; any other stop is tried again on schedule.
+//!
 //! Every embedding goes through the [`Embedder`] given (Titan, metered on
 //! the team's usage in production). A source big enough keeps a search pack
 //! ([`crate::knowledge::pack`]), updated at the end of each run.
@@ -163,14 +170,41 @@ fn rfc3339(secs: i64) -> String {
         .to_rfc3339()
 }
 
-/// What a source shows when the team's monthly token limit stopped it.
-pub fn budget_error() -> SourceError {
+/// What a source shows when the team's monthly token limit stopped it at
+/// `now`: why, and when it goes on by itself (the first of next month, or
+/// as soon as the limit is raised; it looks every
+/// [`super::BUDGET_RECHECK_SECS`]).
+pub fn budget_error(now: i64) -> SourceError {
+    let resumes = chrono::DateTime::from_timestamp(super::next_month_start(now), 0)
+        .unwrap_or_default()
+        .format("%B %-d");
     SourceError {
-        message: "Your team's monthly token limit is reached, so nothing more can be embedded this month.".into(),
-        fix: "Raise the monthly token limit in Settings, or wait for next month. What is already brought in stays searchable, and the sync continues from where it stopped.".into(),
+        message: "Your team's monthly token limit is reached, and so is the share of it kept for knowledge syncs.".into(),
+        fix: format!("Stopped because the monthly token limit is reached. Resumes by itself on {resumes}, or as soon as the limit is raised."),
         action: "budget".into(),
-        at: chrono::Utc::now().to_rfc3339(),
+        at: rfc3339(now),
     }
+}
+
+/// Fewer embedding tokens left than this is no room: one item's worth.
+const MIN_ROOM: u64 = limits::TOKENS_PER_ITEM;
+
+/// A source the token limit stopped, with still no room: nothing is listed
+/// or fetched, the stop is dated `now` and the next look is set
+/// ([`super::budget_recheck_at`]). Returns false (and changes nothing) when
+/// there is room now, or the source isn't stopped by the limit.
+async fn still_no_room(ctx: &Ctx<'_>, src: &Source, now: i64) -> bool {
+    let no_room = ctx.token_room.is_some_and(|left| left < MIN_ROOM);
+    if !no_room || !src.budget_stopped() {
+        return false;
+    }
+    let mut s = src.clone();
+    s.error = Some(budget_error(now));
+    s.last_sync_at = rfc3339(now);
+    s.next_sync_at = super::budget_recheck_at(now);
+    let _ = ctx.store.put_source(ctx.team, &s).await;
+    let _ = ctx.store.put_registry(ctx.team, &s).await;
+    true
 }
 
 /// Syncs the source `id` of base `kb_id`, unless another sync holds it (then
@@ -181,6 +215,12 @@ pub async fn run(ctx: &Ctx<'_>, kb_id: &str, id: &str) -> Outcome {
         return out;
     };
     let now = (ctx.now)();
+    // Stopped by the token limit and still no room: look again later
+    // without asking the provider for anything.
+    if src.lease_until <= now && still_no_room(ctx, &src, now).await {
+        out.over_budget = true;
+        return out;
+    }
     match ctx
         .store
         .take_lease(ctx.team, &src, now, now + LEASE_SECS)
@@ -319,10 +359,12 @@ async fn finish(ctx: &Ctx<'_>, kb_id: &str, id: &str, ran: &Source, r: &Outcome)
         s.progress = ran.progress.clone();
         s.next_sync_at = now + r.wait_secs;
     } else if r.over_budget {
+        // Looked at again soon, and at the latest when the month starts
+        // again: it goes on by itself as soon as there is room.
         s.status = Status::Error;
-        s.error = Some(budget_error());
+        s.error = Some(budget_error(now));
         s.progress = None;
-        s.next_sync_at = next_sync(&s, now, true);
+        s.next_sync_at = super::budget_recheck_at(now);
     } else {
         s.progress = None;
         match &r.error {
@@ -2051,6 +2093,83 @@ mod tests {
         let o = sync(&r).await;
         assert!(o.error.is_none() && !o.over_budget);
         assert_eq!(source(&r).items, 20);
+    }
+
+    #[tokio::test]
+    async fn a_budget_stop_looks_for_room_by_itself_and_resumes_with_nobody_pressing_anything() {
+        let r = rig();
+        for i in 0..20 {
+            r.provider.set(&format!("p{i:02}"), "1", "Twelve chars");
+        }
+        *r.room.lock().unwrap() = Some(5 * 8);
+        assert!(sync(&r).await.over_budget);
+        let now = r.clock.load(Ordering::SeqCst);
+        let s = source(&r);
+        let e = s.error.clone().unwrap();
+        assert!(e.fix.contains("Resumes by itself on"), "{}", e.fix);
+        assert!(
+            e.fix.contains("as soon as the limit is raised"),
+            "{}",
+            e.fix
+        );
+        // Due again soon: never parked until someone presses something.
+        assert!(s.next_sync_at > now && s.next_sync_at <= now + super::super::BUDGET_RECHECK_SECS);
+        assert_eq!(r.store.registry.lock().unwrap()["s1"].0, s.next_sync_at);
+        let have = s.items;
+
+        // Still no room: the look costs nothing at the provider and sets
+        // the next one.
+        *r.room.lock().unwrap() = Some(0);
+        r.clock.store(s.next_sync_at, Ordering::SeqCst);
+        let fetched = r.provider.fetches.load(Ordering::SeqCst);
+        let runs = r.store.runs.lock().unwrap().len();
+        let o = sync(&r).await;
+        assert!(o.over_budget && !o.ran);
+        assert_eq!(r.provider.fetches.load(Ordering::SeqCst), fetched);
+        assert_eq!(
+            r.store.runs.lock().unwrap().len(),
+            runs,
+            "no history line per look"
+        );
+        let looked = source(&r);
+        assert!(looked.next_sync_at > s.next_sync_at);
+        assert_eq!(looked.items, have);
+
+        // The month starts again, or the limit is raised: the next look
+        // brings the rest in.
+        *r.room.lock().unwrap() = Some(1_000_000);
+        r.clock.store(looked.next_sync_at, Ordering::SeqCst);
+        let o = sync(&r).await;
+        assert!(o.ran && !o.over_budget && o.error.is_none());
+        let done = source(&r);
+        assert_eq!((done.status, done.items), (Status::Ready, 20));
+        assert!(done.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_passing_stop_backs_off_and_is_always_due_again() {
+        let r = rig();
+        r.provider.set("a", "1", "Text.");
+        sync(&r).await;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            *r.provider.fail_list.lock().unwrap() =
+                Some(ConnectorError::Temporary("timed out".into()));
+            sync(&r).await;
+            let s = source(&r);
+            let now = r.clock.load(Ordering::SeqCst);
+            waits.push(s.next_sync_at - now);
+            assert_eq!(r.store.registry.lock().unwrap()["s1"].0, s.next_sync_at);
+            assert_eq!(s.retry_at(), Some(s.next_sync_at));
+            r.clock.store(s.next_sync_at, Ordering::SeqCst);
+        }
+        // A minute, then twice as long each stop in a row, up to the
+        // source's quarter interval.
+        assert_eq!(waits, [60, 120, 240, 480, 900, 900]);
+        *r.provider.fail_list.lock().unwrap() = None;
+        sync(&r).await;
+        let s = source(&r);
+        assert!(s.retrying.is_none() && s.retry_at().is_none());
     }
 
     #[tokio::test]

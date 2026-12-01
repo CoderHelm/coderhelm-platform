@@ -1622,6 +1622,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/tests/recommendations/:id/dismiss",
             post(routes::tests::dismiss_recommendation),
         )
+        .route(
+            "/tests/recommendations/dismiss",
+            post(routes::tests::dismiss_recommendations),
+        )
         .route("/tests/setup", get(routes::tests_setup::status))
         .route("/tests/setup/preview", post(routes::tests_setup::preview))
         .route("/tests/setup/pr", post(routes::tests_setup::open_pr))

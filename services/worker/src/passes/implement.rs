@@ -144,6 +144,15 @@ pub fn owed_first(feedback: &str, owed: &[String]) -> String {
     )
 }
 
+/// What a step left owed, in a person's words ("" when nothing): what a
+/// round that stops still had to run.
+pub fn owed_line(owed: &[String]) -> String {
+    owed.iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: &WorkerState,
@@ -362,6 +371,16 @@ pub async fn run(
     let sandbox = if !state.config.sandbox_bucket_name.is_empty()
         && !state.config.sandbox_project_name.is_empty()
     {
+        // Where the team's apps are served, from the default branch, so the
+        // sandbox's network reaches its own staging site and previews.
+        crate::agent::policy::learn_repo_hosts(
+            state,
+            github,
+            &msg.team_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+        )
+        .await;
         Some(
             crate::clients::sandbox::SandboxClient::new(
                 &state.codebuild,

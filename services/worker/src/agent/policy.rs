@@ -123,7 +123,137 @@ async fn own_hosts(state: &WorkerState, team: &str) -> Vec<String> {
                 .filter_map(|i| i.get("address").and_then(|v| v.as_s().ok()).cloned()),
         );
     }
-    common::agent_policy::sandbox::own_hosts(&domains, &addresses)
+    let mut own = common::agent_policy::sandbox::own_hosts(&domains, &addresses);
+    // The hosts the repositories' default branches name, each kept with its
+    // source when it falls under a verified domain
+    // (`agent_policy::repo_hosts`); the rest wait as suggestions in Settings.
+    let derived = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+        .expression_attribute_values(":pk", AttributeValue::S(team.to_string()))
+        .expression_attribute_values(
+            ":sk",
+            AttributeValue::S(common::agent_policy::repo_hosts::SK_PREFIX.into()),
+        )
+        .send()
+        .await;
+    if let Ok(o) = derived {
+        let derived: Vec<common::agent_policy::repo_hosts::Derived> = o
+            .items()
+            .iter()
+            .filter_map(|i| i.get("hosts").and_then(|v| v.as_s().ok()))
+            .filter_map(|j| {
+                serde_json::from_str::<common::agent_policy::repo_hosts::RepoHosts>(j).ok()
+            })
+            .flat_map(|r| r.derived)
+            .collect();
+        let (allowed, _) = common::agent_policy::repo_hosts::sort(&derived, &domains);
+        for a in allowed {
+            if !common::agent_policy::sandbox::domain_allowed(&own, &a.host) {
+                own.push(a.host.clone());
+            }
+            tracing::debug!(team, host = %a.host, source = %a.source, under = %a.under, "Sandbox reaches the team's own host");
+        }
+    }
+    own
+}
+
+/// Reads where the repository's apps are served from its default branch
+/// (end-to-end config, env templates, workflow environments, the default
+/// branch's deploys) and keeps it on the team's settings
+/// (`agent_policy::repo_hosts`). Never a pull request's head: a change could
+/// otherwise name a host for the sandbox to reach. Read again only when the
+/// default branch moved.
+pub async fn learn_repo_hosts(
+    state: &WorkerState,
+    github: &crate::clients::github::GitHubClient,
+    team: &str,
+    owner: &str,
+    repo: &str,
+) {
+    use common::agent_policy::repo_hosts::{self, RepoHosts};
+    let full = format!("{owner}/{repo}");
+    let Ok(branch) = github.get_default_branch(owner, repo).await else {
+        return;
+    };
+    let Ok(sha) = github.get_ref(owner, repo, &branch).await else {
+        return;
+    };
+    let sk = repo_hosts::settings_sk(&full);
+    let kept = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(team.to_string()))
+        .key("sk", AttributeValue::S(sk.clone()))
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item().cloned())
+        .and_then(|i| i.get("hosts").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|j| serde_json::from_str::<RepoHosts>(&j).ok());
+    if kept.as_ref().is_some_and(|k| k.sha == sha) {
+        return;
+    }
+    let Ok(tree) = github.get_tree(owner, repo, &sha).await else {
+        return;
+    };
+    let mut files: Vec<(String, String)> = Vec::new();
+    for p in tree
+        .iter()
+        .map(|e| e.path.as_str())
+        .filter(|p| !p.contains("node_modules/") && repo_hosts::reads(p))
+        .take(16)
+    {
+        if let Ok(text) = github.read_file(owner, repo, p, &sha).await {
+            files.push((p.to_string(), text));
+        }
+    }
+    let mut derived = repo_hosts::from_files(&files, &branch);
+    let deploys: Vec<(String, String)> = github
+        .deployments_with_statuses(owner, repo, &sha)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|(d, statuses)| {
+            let name = d["environment"].as_str().unwrap_or("deploy").to_string();
+            statuses
+                .iter()
+                .filter_map(|s| s["environment_url"].as_str())
+                .filter(|u| !u.is_empty())
+                .map(move |u| (u.to_string(), name.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for d in repo_hosts::from_deploys(&deploys) {
+        if !derived.iter().any(|x| x.domain == d.domain) {
+            derived.push(d);
+        }
+    }
+    let record = RepoHosts {
+        repo: full.clone(),
+        sha,
+        derived,
+        at: chrono::Utc::now().to_rfc3339(),
+    };
+    tracing::info!(team, repo = %full, hosts = record.derived.len(), "Read where the repository's apps are served from its default branch");
+    if let Err(e) = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(team.to_string()))
+        .item("sk", AttributeValue::S(sk))
+        .item(
+            "hosts",
+            AttributeValue::S(serde_json::to_string(&record).unwrap_or_default()),
+        )
+        .send()
+        .await
+    {
+        tracing::warn!(team, repo = %full, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Could not keep the repository's app hosts");
+    }
 }
 
 /// How long a run waits for an answer: until two minutes before its

@@ -576,6 +576,20 @@ async fn send_relay(
                 .map(|_| ())
                 .map_err(|e| err(&e.code, e.message))
         }
+        // A relay from before this template's newer parameters: the same
+        // email in the form it knows.
+        Err(e) if e.code == "unknown_param" => {
+            let older = templates::without_newer(t, &mail.params);
+            if older.len() == mail.params.len() {
+                return Err(err(&e.code, e.message));
+            }
+            let mut r = req(relay::new_request_id());
+            r.params = older;
+            call(r)
+                .await
+                .map(|_| ())
+                .map_err(|e| err(&e.code, e.message))
+        }
         Err(e) => Err(err(&e.code, e.message)),
     }
 }

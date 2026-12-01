@@ -106,8 +106,7 @@ fn line(text: &str, max: usize) -> String {
     if one.len() <= max {
         return one;
     }
-    let cut = crate::truncate_str(&one, max.saturating_sub('…'.len_utf8()));
-    format!("{}…", cut.trim_end())
+    crate::rendered::clip_bytes(&one, max)
 }
 
 /// Pure: what a file's row says when the model wrote nothing for it.

@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use super::ci_setup::{CiState, SetupPr};
 use super::model::{IngestOutcome, Recommendation, Run, Settings, TestRecord};
+use super::suggest::Change;
 
 /// Runs, run keys and PR triage expire after this.
 pub const RETENTION_DAYS: i64 = 120;
@@ -86,6 +87,12 @@ fn team_pk(team: &str) -> String {
 }
 
 /// Bucket key for a run's details.
+/// Bucket key for a repo's pages and journeys, as coverage last read them
+/// ([`super::suggest::Page`]).
+pub fn coverage_pages_key(team: &str, repo: &str) -> String {
+    format!("e2e/{}/{}/coverage-pages.json", sanitize(team), repo)
+}
+
 pub fn run_detail_key(team: &str, repo: &str, run_key: &str) -> String {
     format!("e2e/{}/{}/runs/{run_key}.json", sanitize(team), repo)
 }
@@ -773,6 +780,55 @@ impl<'a> Store<'a> {
             .iter()
             .filter_map(data::<Recommendation>)
             .filter(|r| repo.is_none_or(|x| r.repo == x))
+            .collect())
+    }
+
+    pub async fn delete_recommendation(&self, team: &str, id: &str) -> Result<(), String> {
+        self.dynamo
+            .delete_item()
+            .table_name(self.table)
+            .key("pk", s(&format!("T#{team}#RECS")))
+            .key("sk", s(id))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("e2e delete: {e}"))
+    }
+
+    // ── changes coverage reads ──────────────────────────────────────────
+
+    /// One pull request's changed app files, kept 90 days.
+    pub async fn put_change(&self, team: &str, repo: &str, c: &Change) -> Result<(), String> {
+        self.put(
+            &format!("T#{team}#COVCHG"),
+            &format!("{repo}#{:010}", c.pr),
+            c,
+            vec![("ttl", ttl(90))],
+        )
+        .await
+    }
+
+    pub async fn change(&self, team: &str, repo: &str, pr: u64) -> Result<Option<Change>, String> {
+        Ok(self
+            .get(&format!("T#{team}#COVCHG"), &format!("{repo}#{pr:010}"))
+            .await?
+            .and_then(|i| data(&i)))
+    }
+
+    /// A repo's kept changes, newest first.
+    pub async fn changes(&self, team: &str, repo: &str) -> Result<Vec<Change>, String> {
+        let (items, _) = self
+            .query_all(&format!("T#{team}#COVCHG"), true, None, None)
+            .await?;
+        let prefix = format!("{repo}#");
+        Ok(items
+            .iter()
+            .filter(|i| {
+                i.get("sk")
+                    .and_then(|v| v.as_s().ok())
+                    .is_some_and(|k| k.starts_with(&prefix))
+            })
+            .filter_map(data::<Change>)
             .collect())
     }
 

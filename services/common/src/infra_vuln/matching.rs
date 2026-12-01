@@ -1151,7 +1151,7 @@ fn update(r: &Resource, p: &Pending, feeds: &Feeds, out: &mut Vec<InfraFinding>)
             .map(str::to_string)
             .unwrap_or(decision.clone());
         decision = format!(
-            "CoderHelm applies this in AWS after one approval (apply-pending-maintenance-action, in the next maintenance window unless you pick now), non-production first, and checks the result on the next read. {why}"
+            "CoderHelm applies this in AWS after one approval, through AWS's own request for pending maintenance (in the next maintenance window unless you pick now), non-production first, and calls it applied only once a later read of the database no longer lists it. {why}"
         );
         apply = Some(apply_plan(m, &p));
     }
@@ -1209,11 +1209,8 @@ fn update(r: &Resource, p: &Pending, feeds: &Feeds, out: &mut Vec<InfraFinding>)
                 e.map(|e| e.file.as_str()).unwrap_or(l.file.as_str())
             )
         }
-        (FixKind::Apply, _) => format!(
-            "CoderHelm applies the {what} in AWS after your approval (`{}`)",
-            p.kind
-        ),
-        _ => format!("Apply the {what} in AWS (`{}`)", p.kind),
+        (FixKind::Apply, _) => format!("CoderHelm applies the {what} in AWS after your approval"),
+        _ => format!("Apply the {what} in AWS"),
     };
     let mut order = Vec::new();
     if !p.order_why.is_empty() {

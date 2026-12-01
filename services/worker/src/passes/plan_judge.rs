@@ -56,6 +56,16 @@ impl PlanFinding {
         }
     }
 
+    /// One line for a person: [`Self::line`] without the internal key
+    /// ("[cursor_readers]") only the planner reads.
+    pub fn shown(&self) -> String {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        match flat(&self.settle) {
+            s if s.is_empty() => flat(&self.detail),
+            s => format!("{} {s}", flat(&self.detail)),
+        }
+    }
+
     /// One line, as the planner is sent back with it and a report shows it.
     pub fn line(&self) -> String {
         let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
