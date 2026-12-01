@@ -2076,6 +2076,30 @@ async fn run_once(
                 "A repeat delivery of something CoderHelm already handled.",
             )
             .await;
+            // The repeat is dropped, never the merge: a gate the first
+            // delivery's arming left behind (it ran before the PR's head
+            // moved to the reviewed commit) is evaluated again when the
+            // gate allows.
+            let head = if msg.head_sha.is_empty() {
+                github
+                    .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
+                    .await
+                    .ok()
+                    .and_then(|p| p["head"]["sha"].as_str().map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                msg.head_sha.clone()
+            };
+            super::await_merge::wake_after_review(
+                state,
+                &msg.team_id,
+                msg.installation_id,
+                &msg.repo_owner,
+                &msg.repo_name,
+                msg.pr_number,
+                &head,
+            )
+            .await;
             live_job.not_posted("a repeat delivery of a job CoderHelm already handled");
             return Ok(DONE);
         }

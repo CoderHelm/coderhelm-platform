@@ -182,6 +182,7 @@ pub(crate) async fn apply(
         attempts: 0,
         chain_id: String::new(),
         error_retries: 0,
+        wake: String::new(),
     });
     match control {
         Control::Stop => {
