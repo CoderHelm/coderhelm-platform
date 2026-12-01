@@ -23,6 +23,7 @@ use common::e2e::model::{Removal, Run, Settings, StateEvent};
 use common::e2e::quarantine;
 use common::e2e::stats::impact;
 use common::e2e::store::Store;
+use common::e2e::suggest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -892,22 +893,74 @@ pub async fn coverage(
     let team = &claims.team_id;
     let repos = repos_of(&st, team, q(&params, "repo")).await?;
     let mut areas = Vec::new();
+    let mut summary = suggest::Summary::default();
+    let mut rebuilding = false;
     for r in &repos {
-        if let Some(c) = st
+        let c = st
             .coverage(team, r)
             .await
-            .map_err(|e| internal("e2e coverage", e))?
-        {
+            .map_err(|e| internal("e2e coverage", e))?;
+        let rules = c.as_ref().and_then(|c| c["rules"].as_u64()).unwrap_or(0);
+        if rules != suggest::RULES as u64 {
+            // Built by older rules: asked to be built again, once.
+            rebuilding = true;
+            let asked = c.as_ref().and_then(|c| c["queued_rules"].as_u64());
+            if asked != Some(suggest::RULES as u64) {
+                let mut rec = c.clone().unwrap_or_else(|| json!({}));
+                rec["queued_rules"] = json!(suggest::RULES);
+                let queued = queue(
+                    &state,
+                    WorkerMessage::TestAction(TestAction {
+                        team_id: team.clone(),
+                        repo: r.clone(),
+                        action: "coverage".into(),
+                        target_id: String::new(),
+                        actor: claims.email.clone(),
+                        setup: None,
+                    }),
+                    0,
+                )
+                .await;
+                match queued {
+                    Ok(_) => {
+                        let _ = st.put_coverage(team, r, &rec).await;
+                    }
+                    Err(e) => {
+                        warn!(repo = %r, error = %e, "Could not ask for coverage to be built again")
+                    }
+                }
+            }
+        }
+        if let Some(c) = c {
             areas.extend(c["areas"].as_array().cloned().unwrap_or_default());
+            if let Ok(s) = serde_json::from_value::<suggest::Summary>(c["summary"].clone()) {
+                summary.pages += s.pages;
+                summary.pages_covered += s.pages_covered;
+                summary.journeys += s.journeys;
+                summary.journeys_covered += s.journeys_covered;
+                summary.unplaced_files += s.unplaced_files;
+            }
         }
     }
-    let mut recs = st
+    let recs = st
         .recommendations(team, q(&params, "repo"))
         .await
         .map_err(|e| internal("e2e recs", e))?;
-    recs.retain(|r| r.status != "dismissed");
-    recs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(Json(json!({ "areas": areas, "recommendations": recs })))
+    let dismissed = recs
+        .iter()
+        .filter(|r| r.status == "dismissed" && r.rules >= suggest::RULES)
+        .count();
+    // Only suggestions built by the current rules: older ones are dropped
+    // when the repo is built again.
+    let recs = suggest::shown(recs);
+    summary.suggestions = recs.iter().filter(|r| r.status == "open").count() as u32;
+    Ok(Json(json!({
+        "areas": areas,
+        "summary": summary,
+        "recommendations": recs,
+        "dismissed": dismissed,
+        "rebuilding": rebuilding,
+    })))
 }
 
 pub async fn accept_recommendation(
@@ -968,7 +1021,7 @@ pub async fn dismiss_recommendation(
         .await
         .map_err(|e| internal("e2e rec", e))?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "That recommendation isn't here."))?;
-    rec.status = "dismissed".into();
+    suggest::dismiss(&mut rec);
     if let Some(reason) = body
         .and_then(|b| b.0.reason)
         .filter(|r| !r.trim().is_empty())
@@ -983,6 +1036,48 @@ pub async fn dismiss_recommendation(
         .await
         .map_err(|e| internal("e2e save rec", e))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DismissManyBody {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/// Dismisses several suggestions at once. Each stays dismissed until new
+/// evidence joins it.
+pub async fn dismiss_recommendations(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<DismissManyBody>,
+) -> Reply {
+    admin(&claims)?;
+    if body.ids.is_empty() || body.ids.len() > 200 {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Pick between 1 and 200 suggestions to dismiss.",
+        ));
+    }
+    let st = store(&state)?;
+    let mut dismissed = 0;
+    for id in &body.ids {
+        let Some(mut rec) = st
+            .recommendation(&claims.team_id, id)
+            .await
+            .map_err(|e| internal("e2e rec", e))?
+        else {
+            continue;
+        };
+        if rec.status != "open" {
+            continue;
+        }
+        suggest::dismiss(&mut rec);
+        st.put_recommendation(&claims.team_id, &rec)
+            .await
+            .map_err(|e| internal("e2e save rec", e))?;
+        dismissed += 1;
+    }
+    Ok(Json(json!({ "ok": true, "dismissed": dismissed })))
 }
 
 // ── CI calls signed with a GitHub Actions OIDC token ──────────────────────

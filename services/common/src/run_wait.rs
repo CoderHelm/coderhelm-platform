@@ -152,13 +152,38 @@ impl WaitingOn {
              CoderHelm picks it up from there."
                 .to_string()
         } else {
+            // An API error's JSON body is no reading for a person, and the
+            // pull request's draft state is CoderHelm's to change.
+            let open = crate::rendered::without_json(open);
             format!(
-                "Open on the pull request: {}. Mark it ready once that is dealt with, push a fix \
-                 or comment on it, and CoderHelm picks it up from there.",
-                one_line(open, MAX_DETAIL_CHARS - 160).trim_end_matches('.')
+                "Open on the pull request: {}. Push a fix or comment on it, and CoderHelm picks \
+                 it up from there.",
+                crate::rendered::clip(&one_line(&open, MAX_DETAIL_CHARS), MAX_DETAIL_CHARS - 120)
+                    .trim_end_matches('.')
             )
         };
         Self::action(&action, &detail, url)
+    }
+
+    /// The wait as sentences, for a note a person reads: the action, then
+    /// the detail, each ending in a full stop. Never "for: x: y: z" with
+    /// the parts run together.
+    pub fn sentences(&self) -> String {
+        let stop = |s: &str| {
+            let s = s.trim();
+            if s.is_empty() || s.ends_with(['.', '!', '?']) {
+                s.to_string()
+            } else {
+                format!("{s}.")
+            }
+        };
+        let action = stop(&self.action);
+        let detail = stop(&one_line(&self.detail, 600));
+        if detail.is_empty() {
+            action
+        } else {
+            format!("{action} {detail}")
+        }
     }
 
     /// The wait in one line, for a notification or a list.

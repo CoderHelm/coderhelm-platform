@@ -2895,6 +2895,40 @@ pub async fn ready_gate(
             }
         }
     }
+    // No repeat input to start on CI: the proof goes along its routes (the
+    // sandbox against the preview, staging, the app started in the
+    // sandbox, then the workflow started or re-run until the count is
+    // reached), never handed to a person.
+    let mut routes_note = String::new();
+    if repeat_ok.is_none() && g.ci_workflow.is_empty() && !g.run_id.is_empty() {
+        let tests = if g.tests.is_empty() {
+            g.specs.clone()
+        } else {
+            g.tests.clone()
+        };
+        let plan = super::proof_routes::advance(
+            state,
+            github,
+            super::ci_repro::Target {
+                team_id,
+                run_id: &g.run_id,
+                owner,
+                repo,
+                pr: pr_number,
+                branch: &head_ref,
+                head: &sha,
+            },
+            &tests,
+            common::e2e::proof_routes::repeat_count(test_package::REPEAT_RUNS, None),
+        )
+        .await;
+        repeat_ok = match plan.verdict() {
+            common::e2e::proof_routes::Verdict::Proven { .. } => Some(true),
+            common::e2e::proof_routes::Verdict::Disproven { .. } => Some(false),
+            _ => None,
+        };
+        routes_note = plan.account();
+    }
 
     let mut hold = decide(&refused, &standing, &skipped, draft, repeat_ok);
     if let Hold::RunsWhenReady(gated) = &hold {
@@ -2910,17 +2944,14 @@ pub async fn ready_gate(
         .await;
     }
     if let Hold::Wait(why) | Hold::Refused(why) = hold.clone() {
-        let no_repeat = repeat_ok.is_none() && g.ci_workflow.is_empty();
         if g.noted != sha {
             g.noted = sha.clone();
-            let how = if no_repeat {
-                format!(
-                    " No repeat run could start: the end-to-end workflow has no `workflow_dispatch` input for repeats and no test address is set in Tests settings. Run the affected test about {} times (Playwright: `--repeat-each={}`) and mark this ready yourself, or add a `repeat_each` input so CoderHelm can.",
-                    test_package::REPEAT_RUNS,
-                    test_package::REPEAT_RUNS
-                )
-            } else {
+            // Where the repeat proof stands, route by route: CoderHelm's own
+            // work, never a person's step.
+            let how = if routes_note.is_empty() {
                 String::new()
+            } else {
+                format!("\n\n{routes_note}")
             };
             let _ = crate::passes::conversation::github(
                 github,

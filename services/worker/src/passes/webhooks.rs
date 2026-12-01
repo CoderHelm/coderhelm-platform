@@ -157,13 +157,14 @@ pub async fn run_waiting(state: &WorkerState, msg: &common::messages::RunWaiting
         return;
     }
     let what = common::run_wait::WaitingOn::of_item(&item)
-        .map(|w| w.line())
-        .unwrap_or_else(|| "its questions on the run page".to_string());
+        .map(|w| w.sentences())
+        .unwrap_or_else(|| "Answer its questions on the run page.".to_string());
+    // Both openings are matched by the stuck-run sweep (`SWEEP_NOTES`).
     let note = if msg.why == "named" {
-        format!("This run was waiting with nothing asked; it now waits for: {what}")
+        format!("This run was waiting with nothing asked. It now waits for this: {what}")
     } else {
         format!(
-            "Reminder: still waiting after {} hours for: {what}",
+            "Reminder: still waiting after {} hours. {what}",
             common::run_wait::REMIND_AFTER_HOURS
         )
     };

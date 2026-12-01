@@ -1403,6 +1403,7 @@ mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
 mod proof;
+pub(crate) mod proof_routes;
 mod push_checks;
 pub mod quarantine;
 pub mod quarantine_work;
@@ -10926,6 +10927,15 @@ pub(crate) async fn add_progress_note(
     run_id: &str,
     message: &str,
 ) {
+    // A note is read by people: "1 lookup", "3 files", never "file(s)". A
+    // tool call's trace keeps the model's own words.
+    let written;
+    let message = if message.starts_with("Tool:") || !message.contains("(s)") {
+        message
+    } else {
+        written = common::comment_style::fix_plurals(message);
+        written.as_str()
+    };
     run_lists::append_note(
         &run_lists::Target {
             dynamo: &state.dynamo,
