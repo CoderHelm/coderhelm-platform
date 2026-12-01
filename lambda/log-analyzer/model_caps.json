@@ -1,0 +1,19 @@
+{
+  "about": "What each Claude model accepts in a Messages request, read by common::model_caps and copied byte for byte to lambda/log-analyzer/model_caps.json (a Rust test compares them). A model id matches the longest prefix here that ends at a word (`claude-opus-5` matches `claude-opus-5-5`, never `claude-opus-50`) after its Bedrock region, vendor, version and date are stripped. `sampling` lists the sampling parameters the model takes at a non-default value (on anthropic-version 2023-06-01); every other one is never sent. `always_thinking` models think on every request: adaptive thinking, an explicit effort, thinking blocks echoed back. A model not listed gets no sampling parameter and the legacy request shape.",
+  "models": [
+    { "prefix": "claude-fable-", "always_thinking": true, "sampling": [] },
+    { "prefix": "claude-mythos-", "always_thinking": true, "sampling": [] },
+    { "prefix": "claude-opus-5", "always_thinking": true, "sampling": [] },
+    { "prefix": "claude-sonnet-5", "always_thinking": true, "sampling": [] },
+    { "prefix": "claude-haiku-5", "always_thinking": false, "sampling": [] },
+    { "prefix": "claude-opus-4-8", "always_thinking": false, "sampling": [] },
+    { "prefix": "claude-opus-4-7", "always_thinking": false, "sampling": [] },
+    { "prefix": "claude-opus-4-6", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-sonnet-4-6", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-opus-4-5", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-sonnet-4-5", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-haiku-4-5", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-opus-4-1", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] },
+    { "prefix": "claude-3", "always_thinking": false, "sampling": ["temperature", "top_p", "top_k"] }
+  ]
+}

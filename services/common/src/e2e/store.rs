@@ -666,6 +666,10 @@ impl<'a> Store<'a> {
 
     /// Saves a test's record and its summary together.
     pub async fn put_record(&self, team: &str, r: &TestRecord) -> Result<(), String> {
+        // Every quarantine carries its terms, whoever quarantined the test.
+        let mut r = r.clone();
+        super::fix_evidence::keep_terms(&mut r, chrono::Utc::now());
+        let r = &r;
         self.put(&format!("T#{team}#TEST#{}", r.id), "RECORD", r, vec![])
             .await?;
         let summary = super::stats::summary(r, chrono::Utc::now());

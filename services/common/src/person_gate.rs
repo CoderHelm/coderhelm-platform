@@ -237,6 +237,10 @@ pub enum Work {
     Command(String),
     /// Its own step, as written (a query to run, a list to post).
     Own(String),
+    /// A limit CoderHelm owns that a writer tried to hand a person
+    /// (`person_only`): CoderHelm takes another route, its maintainers get
+    /// an internal alert, and the run page says so in one line.
+    Problem(crate::person_only::OwnProblem),
 }
 
 impl Work {
@@ -251,6 +255,7 @@ impl Work {
             ),
             Work::Command(c) => format!("ran `{c}` in its sandbox"),
             Work::Own(w) => w.clone(),
+            Work::Problem(p) => p.line(),
         }
     }
 }
@@ -287,6 +292,9 @@ impl Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HumanItem {
     reason: Reason,
+    /// The typed hand-off it stands for (`person_only`): a `HumanItem`
+    /// exists only for one.
+    person: crate::person_only::PersonOnly,
     action: String,
     who: String,
     why_not: String,
@@ -297,6 +305,9 @@ pub struct HumanItem {
 impl HumanItem {
     pub fn reason(&self) -> Reason {
         self.reason
+    }
+    pub fn person(&self) -> &crate::person_only::PersonOnly {
+        &self.person
     }
     pub fn action(&self) -> &str {
         &self.action
@@ -823,7 +834,7 @@ fn reason_named(t: &str) -> Option<Reason> {
 /// A step that spends real money: "paid" before an action a customer
 /// takes (a paid checkout, registration, booking, order), or a purchase
 /// made for real. No sandbox or test card stands in for one.
-fn paid_action(t: &str) -> bool {
+pub(crate) fn paid_action(t: &str) -> bool {
     const ACTIONS: &[&str] = &[
         "checkout",
         "registration",
@@ -1010,16 +1021,14 @@ pub fn decide(a: &Ask, ctx: &Context) -> Outcome {
             return deploy_item(a, &t, ctx);
         }
         return match reason_in(&cause) {
-            Some(reason @ (Reason::Grant | Reason::Credential | Reason::Approval)) => {
-                Outcome::Human(HumanItem {
-                    reason,
-                    action: first_nonempty(&a.how, &a.text),
-                    who: who_for(reason, &a.owner),
-                    why_not: first_nonempty(&a.why_not, reason.label()),
-                    options: Vec::new(),
-                    recommendation: String::new(),
-                })
-            }
+            Some(reason @ (Reason::Grant | Reason::Credential | Reason::Approval)) => human(
+                reason,
+                first_nonempty(&a.how, &a.text),
+                who_for(reason, &a.owner),
+                first_nonempty(&a.why_not, reason.label()),
+                Vec::new(),
+                String::new(),
+            ),
             _ => Outcome::Do(Work::Own(one_line(&a.text))),
         };
     }
@@ -1043,14 +1052,14 @@ pub fn decide(a: &Ask, ctx: &Context) -> Outcome {
     }
     // 2. A listed reason the item itself names.
     if let Some(reason) = reason_in(&t) {
-        return Outcome::Human(HumanItem {
+        return human(
             reason,
-            action: first_nonempty(&a.how, &a.text),
-            who: who_for(reason, &a.owner),
-            why_not: first_nonempty(&a.why_not, reason.label()),
-            options: Vec::new(),
-            recommendation: String::new(),
-        });
+            first_nonempty(&a.how, &a.text),
+            who_for(reason, &a.owner),
+            first_nonempty(&a.why_not, reason.label()),
+            Vec::new(),
+            String::new(),
+        );
     }
     // 3. A choice: settled by a source, else decided, else (hard to
     // reverse, nothing settles it) one yes/no on the recommendation.
@@ -1085,14 +1094,14 @@ pub fn decide(a: &Ask, ctx: &Context) -> Outcome {
             if options.is_empty() {
                 options = vec![rec.clone(), "leaving it out".to_string()];
             }
-            return Outcome::Human(HumanItem {
-                reason: Reason::Irreversible,
-                action: format!("Yes or no: {}", trim_end(&strip_question_marks(&a.text))),
-                who: who_for(Reason::Irreversible, &a.owner),
-                why_not: Reason::Irreversible.label().to_string(),
+            return human(
+                Reason::Irreversible,
+                format!("Yes or no: {}", trim_end(&strip_question_marks(&a.text))),
+                who_for(Reason::Irreversible, &a.owner),
+                Reason::Irreversible.label().to_string(),
                 options,
-                recommendation: rec,
-            });
+                rec,
+            );
         }
         let chose = first_nonempty(&recommendation_of(a), &a.text);
         return Outcome::Decided(Decision {
@@ -1143,14 +1152,14 @@ fn deploy_item(a: &Ask, t: &str, ctx: &Context) -> Outcome {
         }
         (m, _) => sentence_start(m),
     };
-    Outcome::Human(HumanItem {
+    human(
         reason,
         action,
-        who: who_for(reason, &a.owner),
-        why_not: first_nonempty(&a.why_not, reason.label()),
-        options: Vec::new(),
-        recommendation: String::new(),
-    })
+        who_for(reason, &a.owner),
+        first_nonempty(&a.why_not, reason.label()),
+        Vec::new(),
+        String::new(),
+    )
 }
 
 impl Ask {
@@ -1197,14 +1206,55 @@ pub fn for_reason(why: HumanOnly, a: &Ask) -> Option<HumanItem> {
         HumanOnly::Approval => Reason::Approval,
         _ => return None,
     };
-    Some(HumanItem {
+    human_item(
         reason,
-        action: first_nonempty(&a.how, &a.text),
-        who: who_for(reason, &a.owner),
-        why_not: first_nonempty(&a.why_not, reason.label()),
-        options: Vec::new(),
-        recommendation: String::new(),
+        first_nonempty(&a.how, &a.text),
+        who_for(reason, &a.owner),
+        first_nonempty(&a.why_not, reason.label()),
+        Vec::new(),
+        String::new(),
+    )
+    .ok()
+}
+
+/// The one way a [`HumanItem`] is made: from a typed hand-off
+/// (`person_only::of_reason`) for its reason and words. Words about
+/// CoderHelm's own limits (its sandbox, allowlist, budgets, tools, CI
+/// usage, labels, tests, reads) make no hand-off: they are its own problem.
+fn human_item(
+    reason: Reason,
+    action: String,
+    who: String,
+    why_not: String,
+    options: Vec<String>,
+    recommendation: String,
+) -> Result<HumanItem, crate::person_only::OwnProblem> {
+    let person = crate::person_only::of_reason(reason, &format!("{action}. {why_not}"))?;
+    Ok(HumanItem {
+        reason,
+        person,
+        action,
+        who,
+        why_not,
+        options,
+        recommendation,
     })
+}
+
+/// [`human_item`] as the gate's outcome: an item for a person, or
+/// CoderHelm's own problem ([`Work::Problem`]).
+fn human(
+    reason: Reason,
+    action: String,
+    who: String,
+    why_not: String,
+    options: Vec<String>,
+    recommendation: String,
+) -> Outcome {
+    match human_item(reason, action, who, why_not, options, recommendation) {
+        Ok(h) => Outcome::Human(h),
+        Err(p) => Outcome::Do(Work::Problem(p)),
+    }
 }
 
 /// The stable key of an item's decision: its kind and topic, or its
@@ -1254,6 +1304,18 @@ impl Gated {
             .iter()
             .filter_map(|(_, o)| match o {
                 Outcome::Human(h) => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CoderHelm's own problems a writer tried to hand a person
+    /// (`person_only`): each is an internal alert and one run-page line.
+    pub fn problems(&self) -> Vec<&crate::person_only::OwnProblem> {
+        self.items
+            .iter()
+            .filter_map(|(_, o)| match o {
+                Outcome::Do(Work::Problem(p)) => Some(p),
                 _ => None,
             })
             .collect()
