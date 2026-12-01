@@ -1,17 +1,26 @@
 # Every manifest in the repository, so a security alert on any of them comes
-# with a pull request, and versions stay current. Each update is a PR that
-# goes through CI and review like any change; groups keep it to about one PR
-# per ecosystem a week. Actions stay SHA-pinned: an update moves the commit
-# SHA and its "# vX.Y.Z" comment together.
+# with a pull request, and versions stay current. Actions stay SHA-pinned: an
+# update moves the commit SHA and its "# vX.Y.Z" comment together.
+#
+# At most one weekly pull request per ecosystem for minor and patch updates,
+# and one for major updates, each covering every directory. Security updates
+# come in their own group as alerts arrive. Each pull request carries the
+# review label, so CoderHelm reviews it like any other change.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
+    labels: ["dependencies", "github_actions", "ch-review"]
     groups:
-      actions:
+      actions-minor:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      actions-major:
+        patterns: ["*"]
+        update-types: ["major"]
     commit-message:
       prefix: "ci"
 
@@ -20,11 +29,15 @@ updates:
     directory: /services
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    labels: ["dependencies", "ch-review"]
     groups:
       cargo-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      cargo-major:
+        patterns: ["*"]
+        update-types: ["major"]
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -43,11 +56,15 @@ updates:
       - /lambda/mcp-proxy
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    labels: ["dependencies", "javascript", "ch-review"]
     groups:
       npm-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      npm-major:
+        patterns: ["*"]
+        update-types: ["major"]
       npm-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -56,8 +73,8 @@ updates:
 
   # The made-up apps the app map's tests read (services/worker/floorplan/
   # fixtures). They are read as text, never installed, so they get security
-  # updates only: no version-update PRs (limit 0), one grouped PR per alert
-  # batch.
+  # updates only: no version-update pull requests (limit 0), one grouped pull
+  # request per batch of alerts.
   - package-ecosystem: npm
     directories:
       - /services/worker/floorplan/fixtures/gallery/gallery-web
@@ -68,6 +85,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
+    labels: ["dependencies", "javascript", "ch-review"]
     groups:
       fixtures-security:
         applies-to: security-updates
@@ -80,8 +98,17 @@ updates:
     directory: /lambda/log-analyzer
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
+    labels: ["dependencies", "ch-review"]
     groups:
-      python:
+      pip-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      pip-major:
+        patterns: ["*"]
+        update-types: ["major"]
+      pip-security:
+        applies-to: security-updates
         patterns: ["*"]
     commit-message:
       prefix: "deps"

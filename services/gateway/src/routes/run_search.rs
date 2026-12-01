@@ -34,6 +34,9 @@ pub const LIST_ATTRS: &[&str] = &[
     "duration_s",
     "current_pass",
     "created_at",
+    // A run paused on the token limit shows as paused, never as a person's
+    // step (`RunSummary::pause`).
+    "waiting_on",
     // How the run started (see `run_trigger`).
     "issue_number",
     "sender",

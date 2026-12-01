@@ -276,6 +276,9 @@ const RUN_ATTRS: &[&str] = &[
     "pr_number",
     "pr_numbers",
     "created_at",
+    // A paused run reads as paused in the palette, never as waiting for an
+    // answer.
+    "waiting_on",
 ];
 
 fn match_runs(rows: &[Item], q: &str, limit: usize) -> Vec<Value> {
@@ -292,6 +295,7 @@ fn match_runs(rows: &[Item], q: &str, limit: usize) -> Vec<Value> {
                 "repo": s(it, "repo"),
                 "status": s(it, "status"),
                 "created_at": s(it, "created_at"),
+                "pause": super::api::pause_of(it),
             })
         })
         .collect()

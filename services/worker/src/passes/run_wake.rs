@@ -42,12 +42,17 @@ fn n(item: &Item, k: &str) -> u64 {
 /// Most waiting runs one sweep starts again.
 const MAX_WOKEN: usize = 50;
 
-/// The runs in `items` that wait on the usage limit, by team.
+/// The runs in `items` that wait on the usage limit, by team: a wait on
+/// the limit, a typed pause on the token limit, or a run an older release
+/// stopped on a refused call as an unknown error (its stored words name
+/// the refusal: `token_room::is_token_wait`).
 pub fn limit_waits(items: &[Item]) -> HashMap<String, Vec<&Item>> {
     let mut out: HashMap<String, Vec<&Item>> = HashMap::new();
     for i in items {
         let wait = WaitingOn::of_item(i).unwrap_or_default();
-        if run_wake::wakes_run(s(i, "status"), &wait.handback, Wake::Limit) {
+        if run_wake::wakes_run(s(i, "status"), &wait.handback, Wake::Limit)
+            || super::token_room::is_token_wait(i)
+        {
             out.entry(s(i, "team_id").to_string()).or_default().push(i);
         }
     }
@@ -172,6 +177,17 @@ pub async fn wake_limit_waits(state: &WorkerState) -> usize {
     let mut started = 0;
     let mut full: HashSet<String> = HashSet::new();
     for (team, runs) in limit_waits(&items) {
+        // Runs waiting on the token limit resume in place, from their
+        // checkpoint: runs paused half way first, then new runs while room
+        // is left (`token_room::wake_team`).
+        let (token, other): (Vec<&Item>, Vec<&Item>) = runs
+            .into_iter()
+            .partition(|i| super::token_room::is_token_wait(i));
+        started += super::token_room::wake_team(state, &team, &token).await;
+        if other.is_empty() {
+            continue;
+        }
+        let runs = other;
         if super::check_budget_exceeded(state, &team).await.is_some() {
             full.insert(team);
             continue;
