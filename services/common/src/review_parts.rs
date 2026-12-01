@@ -28,6 +28,16 @@
 //! Time is never a failure: only a real error is, and the job retries that
 //! with backoff, resuming from its checkpoint, before it says once, as its
 //! own problem, that the review didn't finish.
+//!
+//! Every review reads the whole pull request; what keeps a re-review's cost
+//! down is reuse, never a narrower scope. A part's answers are also kept by
+//! what it read ([`Part::content_key`]: each file's blob sha and patch, the
+//! part's depth, and the reviewer build and pull request text the caller
+//! adds to the key). A later review of the same pull request whose part reads
+//! byte for byte the same files takes those answers instead of reading them
+//! again ([`Checkpoint::reuse_unchanged`]), without the earlier findings'
+//! status: at least one part is always read fresh, and it checks every
+//! earlier finding at the new head.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -227,6 +237,42 @@ pub struct Part {
     /// what the queue message carries in their place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Kept>,
+    /// The key of what this part reads ([`Part::content_key`]), when every
+    /// file has a blob sha: its answers are kept under it too, for a later
+    /// review of the same files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Its answers came from an earlier review of the same files
+    /// ([`Checkpoint::reuse_unchanged`]), not from a reading at this head.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reused: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// What each changed file of a compare is at its head: its blob sha and a
+/// hash of its patch (a file the same at the head but against another base
+/// reads differently), by path. A file without a blob sha is left out, and
+/// a part holding one is never reused.
+pub fn file_contents(compare: &Value) -> std::collections::HashMap<String, String> {
+    use sha2::{Digest, Sha256};
+    compare["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|f| {
+            let path = f["filename"].as_str()?;
+            let blob = f["sha"].as_str().filter(|b| !b.is_empty())?;
+            let patch = Sha256::digest(f["patch"].as_str().unwrap_or("").as_bytes());
+            Some((
+                path.to_string(),
+                format!("{blob}:{}", &hex::encode(patch)[..16]),
+            ))
+        })
+        .collect()
 }
 
 /// A finished part's answers in the [`AnswerStore`]: the key and how many
@@ -250,7 +296,31 @@ impl Part {
             stalls: 0,
             answers: None,
             kept: None,
+            content: None,
+            reused: false,
         }
+    }
+
+    /// The key of what this part reads, whatever the head: its depth, each
+    /// file's path and content ([`file_contents`]) and `basis` (the reviewer
+    /// build and the pull request's own text). `None` when a file's content
+    /// isn't known.
+    pub fn content_key(
+        &self,
+        contents: &std::collections::HashMap<String, String>,
+        basis: &str,
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(basis.as_bytes());
+        h.update(format!("\n{:?}\n", self.depth));
+        for f in &self.files {
+            h.update(f.as_bytes());
+            h.update(b"=");
+            h.update(contents.get(f)?.as_bytes());
+            h.update(b"\n");
+        }
+        Some(format!("content#{}", &hex::encode(h.finalize())[..32]))
     }
 
     /// Read: its answers are here, or kept in the store.
@@ -428,11 +498,77 @@ impl Checkpoint {
         };
         let key = p.store_key(&head);
         store.put(&key, answers).await?;
+        // A reading at this head is kept by what it read too, for a later
+        // review of the same files; a reused one is already there.
+        if let (Some(content), false) = (p.content.as_ref(), p.reused) {
+            if let Err(e) = store.put(content, answers).await {
+                tracing::warn!(key = %content, error = %e, "A part's answers couldn't be kept by content; a later review reads those files again");
+            }
+        }
         p.kept = Some(Kept {
             key,
             answers: answers.len(),
         });
         Ok(())
+    }
+
+    /// Before reading: give every part its content key ([`Part::content_key`])
+    /// and take, for each part not read yet whose files an earlier review of
+    /// the pull request read byte for byte, that reading's answers, without
+    /// the earlier findings' status (`prior`, `change_of_mind`), which only a
+    /// reading at this head can give. A review in one part is always read,
+    /// and at least one part of every review is read fresh at this head. How
+    /// many parts were taken.
+    pub async fn reuse_unchanged(
+        &mut self,
+        store: &dyn AnswerStore,
+        contents: &std::collections::HashMap<String, String>,
+        basis: &str,
+    ) -> usize {
+        if self.whole() {
+            return 0;
+        }
+        for p in &mut self.parts {
+            p.content = p.content_key(contents, basis);
+        }
+        let mut found: Vec<(usize, Vec<Value>)> = Vec::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let (false, Some(key)) = (p.done(), p.content.as_ref()) else {
+                continue;
+            };
+            match store.get(key).await {
+                Ok(Some(a)) if !a.is_empty() => found.push((i, a)),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(key = %key, error = %e, "An earlier reading of a part couldn't be read; the part is read again");
+                }
+            }
+        }
+        // One part at least is a reading at this head.
+        let fresh = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !p.reused && !found.iter().any(|(j, _)| j == i))
+            .count();
+        if fresh == 0 {
+            found.pop();
+        }
+        let n = found.len();
+        for (i, mut answers) in found {
+            for a in &mut answers {
+                if let Some(o) = a.as_object_mut() {
+                    o.remove("prior");
+                    o.remove("change_of_mind");
+                }
+            }
+            self.parts[i].answers = Some(answers);
+            self.parts[i].reused = true;
+            if let Err(e) = self.keep(i, store).await {
+                tracing::warn!(part = i, error = %e, "A reused part couldn't be kept for the next step; it is read again there");
+            }
+        }
+        n
     }
 
     /// Bring back the answers of every part read in an earlier invocation.

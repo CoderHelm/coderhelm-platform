@@ -19,9 +19,10 @@
 //!   script and the run handed it back, though a stub of the cloud command
 //!   on PATH and a fixture of its answer were all it needed.
 //!
-//! Guarantee: a re-review covers only the pull request's own change since
-//! the reviewed commit (`review_scope::own_files_moved`, `own_part_of`), and
-//! a finding calling a file outside the merge-base diff unrelated is dropped
+//! Guarantee: a re-review reads the pull request's merge-base diff, and the
+//! files it names as changed since the reviewed commit are only the pull
+//! request's own (`review_scope::own_files_moved`), and a finding calling a
+//! file outside the merge-base diff unrelated is dropped
 //! (`drop_outside_claims`). A passing end-to-end run whose report shows the
 //! ids is a probe record (`e2e_reads::passing_run`,
 //! `review_probe::from_report`), and what is still unobserved the reviewer
@@ -65,23 +66,25 @@ const EMBED_AT_APPROVAL: &str =
 const EMBED_NOW: &str = "@@ -22,1 +22,0 @@\n-<a href={src}>{popoutText}</a>";
 
 #[test]
-fn a_re_review_after_a_base_merge_covers_only_the_prs_own_change() {
+fn a_re_review_after_a_base_merge_names_only_the_prs_own_change() {
     let at_approval = json!({"status": "ahead", "files": own(EMBED_AT_APPROVAL)});
     let now = json!({"status": "ahead", "files": own(EMBED_NOW)});
-    // From the approved commit to the head: the PR's own fix, and the
-    // mini-cart the base branch brought in with the merge.
-    let since = json!({"status": "ahead", "files": [
-        file("apps/storefront/src/checkout/PayFrame.tsx", "@@ -22,1 +22,1 @@\n-<iframe height=\"640\" />\n+<iframe />"),
-        file("apps/storefront/src/cart/MiniCart.tsx", "@@ -14,1 +14,2 @@\n <Header>\n+<span className=\"sr-only\">Your cart</span>"),
-    ]});
+    // The mini-cart the base branch brought in with the merge is in neither
+    // merge-base compare: it is never named as the PR's change since.
     assert!(!review_scope::same_own_change(&at_approval, &now));
     let moved = review_scope::own_files_moved(&at_approval, &now);
     assert_eq!(moved, vec!["apps/storefront/src/checkout/PayFrame.tsx"]);
-    let reviewed = review_scope::own_part_of(&since, &moved);
-    let paths = review_scope::compare_paths(&reviewed);
-    assert_eq!(paths, vec!["apps/storefront/src/checkout/PayFrame.tsx"]);
-    assert!(!paths.iter().any(|p| p.ends_with("MiniCart.tsx")));
-    assert_eq!(reviewed["status"], "ahead");
+    let since = review_scope::since_last_review_section(Some(&review_scope::SinceLastReview {
+        reviewed: "fed9876543".into(),
+        approved: true,
+        moved,
+        only_base: false,
+    }));
+    assert!(since.contains("PayFrame.tsx") && !since.contains("MiniCart.tsx"));
+    // The review reads the whole merge-base diff, all three files.
+    let diff = crate::passes::review_agent::format_diff(&now, 40_000);
+    assert!(diff.contains("PayFrame.test.tsx") && diff.contains("gift-card.spec.ts"));
+    assert!(!diff.contains("MiniCart.tsx"));
 
     // And a finding that calls the mini-cart this PR's unrelated change is
     // dropped; one about a caller the change breaks is kept.
@@ -112,7 +115,7 @@ fn a_re_review_after_a_base_merge_covers_only_the_prs_own_change() {
 fn the_reviewer_wires_the_merge_base_scope_in_both_re_review_paths() {
     let src = include_str!("../review_pr.rs");
     assert_eq!(
-        src.matches("review_scope::own_part_of(&since, &moved)")
+        src.matches("review_scope::own_files_moved(at, &compare)")
             .count(),
         2
     );

@@ -86,9 +86,6 @@ pub(crate) enum NotReviewed<'a> {
     UnchangedSinceApproval { approved: &'a str },
     /// Nothing of the PR's own change moved since CoderHelm's last review.
     UnchangedSinceReview { reviewed: &'a str, verdict: &'a str },
-    /// A hunks-only re-review settled its findings; the full review
-    /// follows (the check goes to it when it can).
-    FullReviewFollows { head: &'a str },
     /// A person's comment was answered and the commit has no verdict to show
     /// again (with one, the check goes back to it, see `close_restoring`).
     Answered { head: &'a str },
@@ -150,13 +147,6 @@ pub(crate) fn not_reviewed(why: NotReviewed<'_>) -> (&'static str, String) {
             format!(
                 "No change to review since the last review at {}; earlier verdict stands",
                 rc::short(reviewed)
-            ),
-        ),
-        NotReviewed::FullReviewFollows { head } => (
-            "neutral",
-            format!(
-                "Changes since the last review settle its findings; a full review of {} follows",
-                rc::short(head)
             ),
         ),
         NotReviewed::Answered { head } => (
@@ -527,12 +517,6 @@ mod tests {
                 "success",
                 "No change to review since the last review at 56458a8; earlier verdict stands",
             ),
-            (
-                FullReviewFollows { head: HEAD },
-                "neutral",
-                "Changes since the last review settle its findings; a full review of 9fceb02 \
-                 follows",
-            ),
         ];
         for (why, conclusion, title) in cases {
             let (c, t) = not_reviewed(why);
@@ -676,7 +660,7 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Review didn't finish: model API 529 overloaded; trying again at "));
-        // The retry takes it; its hunks-only review hands it to the full one.
+        // The retry takes it, and hands it on to another job of the same head.
         assert_eq!(
             rc::start(&gh, &target(), &retry_key, "Reviewing", "pr-page").await,
             Some(id)
