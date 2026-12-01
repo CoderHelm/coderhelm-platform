@@ -363,6 +363,7 @@ pub const HANDLED_EVENTS: &[&str] = &[
     "push",
     "check_run",
     "check_suite",
+    "status",
     "repository",
     "workflow_run",
     "dependabot_alert",
@@ -526,6 +527,7 @@ async fn route_event(
         "push" => handle_push(state, payload, installation_id, team_id).await,
         "check_run" => handle_check_run(state, payload, installation_id, team_id).await,
         "check_suite" => handle_check_suite(state, payload, installation_id, team_id).await,
+        "status" => handle_status(state, payload, installation_id, team_id).await,
         "repository" => handle_repository_event(state, payload, installation_id, team_id).await,
         "workflow_run" => handle_workflow_run(state, payload, installation_id, team_id).await,
         // Log-only events — acknowledge but no action needed
@@ -2867,6 +2869,7 @@ async fn handle_pr_review(
                 attempts: 0,
                 chain_id: String::new(),
                 error_retries: 0,
+                wake: String::new(),
             });
             // A lost arming is a lost merge: a failed enqueue fails the
             // delivery so GitHub shows it and can redeliver.
@@ -3081,6 +3084,7 @@ async fn rearm_gate(
         attempts: 0,
         chain_id: String::new(),
         error_retries: 0,
+        wake: String::new(),
     });
     send_to_queue(state, &state.config.ticket_queue_url, &message)
         .await
@@ -3088,36 +3092,292 @@ async fn rearm_gate(
 }
 
 async fn handle_check_run(
-    _state: &AppState,
+    state: &AppState,
     payload: &Value,
-    _installation_id: u64,
+    installation_id: u64,
     team_id: &str,
 ) -> Result<StatusCode, StatusCode> {
     let action = payload["action"].as_str().unwrap_or("");
     if action != "completed" {
         return Ok(StatusCode::OK);
     }
+    let run = &payload["check_run"];
+    // Any app's check finishing on a PR's head (a code scanner that ends
+    // long after CoderHelm approved, another app's checks) re-evaluates that
+    // PR's merge gate.
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        &payload["repository"],
+        &run["pull_requests"],
+        run["head_sha"].as_str().unwrap_or(""),
+        "check run completed",
+    )
+    .await?;
 
-    let conclusion = payload["check_run"]["conclusion"].as_str().unwrap_or("");
-    if conclusion != "failure" {
+    // Individual check_run failures are not acted on directly: the
+    // workflow_run completion handles the aggregate CI result, and decides
+    // there whether the branch is CoderHelm's.
+    if run["conclusion"].as_str() == Some("failure") {
+        debug!(
+            team_id,
+            branch = run["check_suite"]["head_branch"].as_str().unwrap_or(""),
+            check_name = run["name"].as_str().unwrap_or("unknown"),
+            "check_run failed — will be handled by workflow_run completion"
+        );
+    }
+    Ok(StatusCode::OK)
+}
+
+/// CI finished on `head_sha` for these pull requests (the event's own
+/// `pull_requests`, which GitHub fills with the open PRs whose head is that
+/// commit): wake each one's merge gate when it allows
+/// (`common::merge_gate::wake_on_ci`). Cheap: one record read per PR, the
+/// verdict read only when the gate waits for it, one claim per head and
+/// window. A failed read or enqueue is a 500 so GitHub shows the delivery
+/// failed and it can be redelivered.
+async fn wake_gates_on_ci(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    repo: &Value,
+    prs: &Value,
+    head_sha: &str,
+    reason: &str,
+) -> Result<(), StatusCode> {
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    for pr in prs.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        // A PR whose head moved since this run started is not woken for it.
+        let pr_head = pr["head"]["sha"].as_str().unwrap_or(head_sha);
+        if pr_head != head_sha {
+            continue;
+        }
+        wake_gate_on_ci(
+            state,
+            team_id,
+            installation_id,
+            owner,
+            name,
+            pr["number"].as_u64().unwrap_or(0),
+            head_sha,
+            reason,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// One PR's gate: [`wake_gates_on_ci`].
+#[allow(clippy::too_many_arguments)]
+async fn wake_gate_on_ci(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    pr_number: u64,
+    head_sha: &str,
+    reason: &str,
+) -> Result<(), StatusCode> {
+    if owner.is_empty() || name.is_empty() {
+        return Ok(());
+    }
+    let table = &state.config.settings_table_name;
+    let target = merge_gate::wake_on_ci(
+        &state.dynamo,
+        table,
+        team_id,
+        owner,
+        name,
+        pr_number,
+        head_sha,
+    )
+    .await
+    .map_err(|e| {
+        error!(owner, name, pr_number, error = %e, "Could not read the merge gate for a CI wake");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let Some(target) = target else {
+        return Ok(());
+    };
+    info!(
+        owner,
+        name,
+        pr_number,
+        head = head_sha,
+        reason,
+        "CI finished — waking the merge gate"
+    );
+    let message = WorkerMessage::AwaitMerge(AwaitMergeMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        pr_number,
+        head_sha: head_sha.to_string(),
+        base_branch: target.base_branch,
+        self_authored: target.self_authored,
+        attempts: 0,
+        chain_id: String::new(),
+        error_retries: 0,
+        wake: merge_gate::WAKE_CI.to_string(),
+    });
+    let sent = send_to_queue_after(
+        state,
+        &state.config.ticket_queue_url,
+        &message,
+        merge_gate::WAKE_DELAY_SECS,
+    )
+    .await;
+    if sent.is_err() {
+        // The window is free again, so a redelivery wakes it.
+        common::claim::release(
+            &state.dynamo,
+            table,
+            team_id,
+            &merge_gate::wake_claim_sk(owner, name, pr_number, head_sha),
+        )
+        .await;
+    }
+    sent.map(|_| ())
+}
+
+/// A commit status finished (an external CI posting `success`, `failure`
+/// or `error`). The event names no pull request, so the PRs are found from
+/// the repo's open gate records: one bound to this commit is woken at once;
+/// only when gates are open on the repo for other commits is GitHub asked
+/// which open PRs have this commit as their head.
+async fn handle_status(
+    state: &AppState,
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+) -> Result<StatusCode, StatusCode> {
+    let st = payload["state"].as_str().unwrap_or("");
+    if st == "pending" {
         return Ok(StatusCode::OK);
     }
-
-    let branch = payload["check_run"]["check_suite"]["head_branch"]
-        .as_str()
-        .unwrap_or("");
-
-    // Individual check_run failures are logged but NOT acted on directly.
-    // The workflow_run completion event handles the aggregate CI result, and
-    // decides there whether the branch is CoderHelm's (a team's branch
-    // pattern can be anything, so no prefix check here).
-    let check_name = payload["check_run"]["name"].as_str().unwrap_or("unknown");
-    debug!(
-        team_id,
-        branch, check_name, "check_run failed — will be handled by workflow_run completion"
-    );
-
+    let sha = payload["sha"].as_str().unwrap_or("");
+    let repo = &payload["repository"];
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    if sha.is_empty() || owner.is_empty() || name.is_empty() {
+        return Ok(StatusCode::OK);
+    }
+    let open = open_gates(state, team_id, owner, name).await?;
+    if open.is_empty() {
+        return Ok(StatusCode::OK);
+    }
+    let mut prs: Vec<u64> = open
+        .iter()
+        .filter(|(_, head)| head == sha)
+        .map(|(pr, _)| *pr)
+        .collect();
+    if prs.is_empty() {
+        let token =
+            match crate::auth::github_app::get_installation_token(state, installation_id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(owner, name, error = %e, "Commit status: no installation token");
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            };
+        let (code, list) = super::merge_control::gh_get(
+            state,
+            &token,
+            &format!("https://api.github.com/repos/{owner}/{name}/commits/{sha}/pulls"),
+        )
+        .await
+        .map_err(|e| {
+            warn!(owner, name, error = %e, "Commit status: could not read the commit's PRs");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if code >= 300 {
+            warn!(
+                owner,
+                name, code, "Commit status: the commit's PRs were refused"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        prs = prs_headed_at(&list, sha);
+    }
+    for pr in prs {
+        wake_gate_on_ci(
+            state,
+            team_id,
+            installation_id,
+            owner,
+            name,
+            pr,
+            sha,
+            "commit status finished",
+        )
+        .await?;
+    }
     Ok(StatusCode::OK)
+}
+
+/// Pure: the open pull requests in GitHub's list for a commit whose head is
+/// that commit.
+pub(crate) fn prs_headed_at(list: &Value, sha: &str) -> Vec<u64> {
+    list.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|p| p["state"].as_str() == Some("open") && p["head"]["sha"].as_str() == Some(sha))
+        .filter_map(|p| p["number"].as_u64())
+        .collect()
+}
+
+/// The repo's gate records that are still open (not merged, closed or
+/// stopped), as (PR number, bound head).
+async fn open_gates(
+    state: &AppState,
+    team_id: &str,
+    owner: &str,
+    name: &str,
+) -> Result<Vec<(u64, String)>, StatusCode> {
+    let prefix = format!("{}{owner}/{name}#", merge_gate::SK_PREFIX);
+    let mut out = Vec::new();
+    let mut start = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.settings_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+            .filter_expression("attribute_not_exists(stopped_by) AND NOT (#st IN (:m, :c, :s))")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":pk", attr_s(team_id))
+            .expression_attribute_values(":sk", attr_s(&prefix))
+            .expression_attribute_values(":m", attr_s(merge_gate::STATE_MERGED))
+            .expression_attribute_values(":c", attr_s(merge_gate::STATE_CLOSED))
+            .expression_attribute_values(":s", attr_s(merge_gate::STATE_STOPPED))
+            .projection_expression("sk, head_sha")
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .map_err(|e| {
+                error!(owner, name, error = %e, "Could not read the repo's merge gates");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        for it in page.items() {
+            let sk = it.get("sk").and_then(|v| v.as_s().ok());
+            let head = it.get("head_sha").and_then(|v| v.as_s().ok());
+            if let (Some((_, _, pr)), Some(head)) =
+                (sk.and_then(|s| merge_gate::parse_record_sk(s)), head)
+            {
+                out.push((pr, head.clone()));
+            }
+        }
+        match page.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 async fn handle_installation(
@@ -3356,30 +3616,26 @@ async fn handle_check_suite(
     let conclusion = suite["conclusion"].as_str().unwrap_or("");
     let head_sha = suite["head_sha"].as_str().unwrap_or("");
 
-    // CI finished on a PR's head: wake that PR's merge gate if it is waiting
-    // on (or was stopped by) CI, on any branch. The gate re-reads every check
-    // itself, so a flaky job re-run to green, or a deploy slower than the
-    // gate's poll window, still merges.
+    // CI finished on a PR's head, from any app: wake that PR's merge gate
+    // when it allows (`merge_gate::ci_wake`), on any branch. The gate re-reads
+    // every check itself, so a flaky job re-run to green, or a check slower
+    // than the gate's poll window, still merges.
     let repo = &payload["repository"];
-    let owner = repo["owner"]["login"].as_str().unwrap_or("");
-    let name = repo["name"].as_str().unwrap_or("");
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        repo,
+        &suite["pull_requests"],
+        head_sha,
+        "check suite completed",
+    )
+    .await?;
     for pr in suite["pull_requests"]
         .as_array()
         .map(|a| a.as_slice())
         .unwrap_or(&[])
     {
-        rearm_gate(
-            state,
-            team_id,
-            installation_id,
-            owner,
-            name,
-            pr["number"].as_u64().unwrap_or(0),
-            head_sha,
-            merge_gate::wakes_on_ci,
-            "check suite completed",
-        )
-        .await?;
         // A thread of CoderHelm's about a failing check settles once the
         // head's checks pass.
         if let Some(reason) = tidy_reason("check_suite", action, false) {
@@ -3503,6 +3759,18 @@ async fn handle_workflow_run(
     let wf = &payload["workflow_run"];
     let branch = wf["head_branch"].as_str().unwrap_or("");
     let repo = &payload["repository"];
+    // A workflow finishing on any PR's head, CoderHelm's branch or not,
+    // re-evaluates that PR's merge gate.
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        repo,
+        &wf["pull_requests"],
+        wf["head_sha"].as_str().unwrap_or(""),
+        "workflow run completed",
+    )
+    .await?;
     let repo_owner = repo["owner"]["login"].as_str().unwrap_or("");
     let repo_name = repo["name"].as_str().unwrap_or("");
     if !is_own_branch(state, team_id, repo_owner, repo_name, branch).await {
@@ -6454,5 +6722,24 @@ mod every_pr_trigger_tests {
             let e = event(action, "a-person", false, &[]);
             assert!(!pr_event_asks_review(&every, action, &e), "{action}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ci_wake_tests {
+    use super::prs_headed_at;
+    use serde_json::json;
+
+    /// A commit status names no PR: only the open PRs whose head is that
+    /// commit are woken, never a merged one or one that moved past it.
+    #[test]
+    fn a_status_wakes_only_open_prs_headed_at_its_commit() {
+        let list = json!([
+            {"number": 7, "state": "open", "head": {"sha": "c0ffee1"}},
+            {"number": 8, "state": "closed", "head": {"sha": "c0ffee1"}},
+            {"number": 9, "state": "open", "head": {"sha": "beef222"}},
+        ]);
+        assert_eq!(prs_headed_at(&list, "c0ffee1"), vec![7]);
+        assert!(prs_headed_at(&json!({"message": "Not Found"}), "c0ffee1").is_empty());
     }
 }

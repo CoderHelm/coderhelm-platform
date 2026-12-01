@@ -878,6 +878,12 @@ pub struct AwaitMergeMessage {
     /// They are retried on their own schedule and never end the gate.
     #[serde(default)]
     pub error_retries: u32,
+    /// Non-empty on a wake (`common::merge_gate::WAKE_*`): CI finished on
+    /// the head, the sweep found it approved and green, or a repeat review
+    /// delivery. A wake starts a chain only on the PR's current head and
+    /// never while a chain is polling that head.
+    #[serde(default)]
+    pub wake: String,
 }
 
 /// One tick of a pull request's release steps. The steps themselves live in
