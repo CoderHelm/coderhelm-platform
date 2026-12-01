@@ -118,6 +118,14 @@ const HANDOFFS: &[(&str, &str)] = &[
     ),
     ("put it right", "names no one action"),
     (
+        "doesn't know how to repair",
+        "an error is typed: CoderHelm's own problem goes on by itself, never a person's step",
+    ),
+    (
+        "an error it doesn't know",
+        "an error is typed: CoderHelm's own problem goes on by itself, never a person's step",
+    ),
+    (
         "press update again",
         "the updater tries again by itself, or names an AWS admin's one action",
     ),

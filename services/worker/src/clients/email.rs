@@ -13,6 +13,9 @@ pub enum EmailEvent {
         used_tokens: String,
         limit_tokens: String,
         usage_pct: u8,
+        /// When the limit runs out at this month's pace, and that paused
+        /// runs go on by themselves (`token_room::pace_line`).
+        pace: String,
     },
     TokenLimitReached {
         month: String,
@@ -55,6 +58,7 @@ pub async fn send_notification(
             used_tokens,
             limit_tokens,
             usage_pct,
+            pace,
         } => (
             "token-warning",
             "email_token_warning",
@@ -64,6 +68,7 @@ pub async fn send_notification(
                 "used_tokens": used_tokens,
                 "limit_tokens": limit_tokens,
                 "usage_pct": usage_pct,
+                "pace": pace,
             })
             .to_string(),
         ),
@@ -117,11 +122,12 @@ pub async fn send_notification(
             used_tokens,
             limit_tokens,
             usage_pct,
+            pace,
         } => (
             "token_warning",
             relay_params(json!({
                 "month": month, "limit_name": limit_name, "used": used_tokens,
-                "limit": limit_tokens, "pct": usage_pct, "link": usage_link,
+                "limit": limit_tokens, "pct": usage_pct, "pace": pace, "link": usage_link,
             })),
         ),
         EmailEvent::TokenLimitReached {
