@@ -76,8 +76,15 @@ const SECRET_PREFIXES: &[&str] = &[
     "eyJ",
 ];
 
+/// Plain words that follow "token" in CoderHelm's own sentences ("this
+/// month's token limit is used up"): never a credential, so never redacted.
+const PLAIN_AFTER_TOKEN: &[&str] = &[
+    "limit", "limits", "room", "usage", "budget", "count", "counts",
+];
+
 /// One text value with anything that looks like a credential replaced by
-/// `[redacted]`: tokens by their prefix, the word after `Bearer`/`token`,
+/// `[redacted]`: tokens by their prefix, the word after `Bearer`/`token`
+/// (unless it is a plain word such as "limit"),
 /// `user:password@` in addresses, `key=value` pairs whose key names a
 /// secret, and whole private-key blocks. Long text is cut.
 pub fn scrub_text(s: &str) -> String {
@@ -111,7 +118,8 @@ pub fn scrub_text(s: &str) -> String {
         let token = SECRET_PREFIXES
             .iter()
             .any(|p| bare.starts_with(p) && bare.len() >= p.len() + 8);
-        if redact_next || token || secretish_kv || creds_in_url {
+        let plain = PLAIN_AFTER_TOKEN.contains(&lower.as_str());
+        if (redact_next && !plain) || token || secretish_kv || creds_in_url {
             out.push("[redacted]".into());
         } else {
             out.push(word.to_string());
@@ -379,6 +387,13 @@ mod tests {
             .unwrap()
             .starts_with("git push failed: remote: Invalid token [redacted]"));
         assert!(e.data["long"].as_str().unwrap().chars().count() <= MAX_TEXT + 1);
+        // A pause line keeps its words: "token limit" is no credential.
+        let line = "Paused: this month's token limit is used up (40.3M of 40M).";
+        assert_eq!(scrub_text(line), line);
+        assert_eq!(
+            scrub_text("Invalid token abc123def456"),
+            "Invalid token [redacted]"
+        );
         // Catalog examples pass through unchanged: real data isn't damaged.
         for t in catalog::EVENTS {
             let ex = catalog::example_data(t.name);

@@ -794,6 +794,10 @@ pub struct RunSummary {
     /// above and what started it. Show this instead of an internal
     /// `ticket_id` such as `E2E-FIX-…`.
     pub trigger: run_trigger::RunTrigger,
+    /// A `needs_input` run paused on the team's monthly token limit: it
+    /// resumes by itself (`resumes_at`), so show it as paused, never as
+    /// waiting for an answer. Null for every other run.
+    pub pause: Option<RunPause>,
 }
 
 /// A page of runs.
@@ -933,6 +937,7 @@ pub async fn list_runs(
             duration_s: num_of(item, "duration_s"),
             current_pass: str_of(item, "current_pass"),
             created_at: str_of(item, "created_at"),
+            pause: pause_of(item),
         })
         .collect();
 
@@ -1253,6 +1258,39 @@ pub(crate) fn merge_standing_of(item: &run_search::Item) -> Option<RunMergeStand
     })
 }
 
+/// The pause of a run waiting on the token limit, for the run page and the
+/// list: only while the run still waits.
+pub(crate) fn pause_of(item: &run_search::Item) -> Option<RunPause> {
+    let waiting = item
+        .get("status")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        == Some(common::run_status::NEEDS_INPUT);
+    waiting
+        .then(|| common::run_wait::WaitingOn::of_item(item))
+        .flatten()
+        .and_then(|w| w.pause)
+        .map(run_pause)
+}
+
+fn run_pause(p: common::token_room::Pause) -> RunPause {
+    RunPause {
+        kind: match p.kind {
+            common::token_room::PauseKind::TokenLimit => "token_limit",
+            common::token_room::PauseKind::TokenRoom => "token_room",
+        }
+        .to_string(),
+        limit: p.limit,
+        used: p.used,
+        max: p.max,
+        room: p.room,
+        need: p.need,
+        resumes_at: p.resumes_at,
+        line: p.line,
+        settings_path: p.settings_path,
+    }
+}
+
 pub(crate) fn waiting_on_of(item: &run_search::Item) -> Option<RunWaitingOn> {
     let w = common::run_wait::WaitingOn::of_item(item)?;
     Some(RunWaitingOn {
@@ -1260,21 +1298,7 @@ pub(crate) fn waiting_on_of(item: &run_search::Item) -> Option<RunWaitingOn> {
         detail: w.detail,
         url: Some(w.url).filter(|u| !u.is_empty()),
         since: Some(w.since).filter(|s| !s.is_empty()),
-        pause: w.pause.map(|p| RunPause {
-            kind: match p.kind {
-                common::token_room::PauseKind::TokenLimit => "token_limit",
-                common::token_room::PauseKind::TokenRoom => "token_room",
-            }
-            .to_string(),
-            limit: p.limit,
-            used: p.used,
-            max: p.max,
-            room: p.room,
-            need: p.need,
-            resumes_at: p.resumes_at,
-            line: p.line,
-            settings_path: p.settings_path,
-        }),
+        pause: w.pause.map(run_pause),
     })
 }
 
@@ -7645,6 +7669,45 @@ mod tests {
             ])
         );
         assert_eq!(body["new_tokens"], 1_120_000u64);
+    }
+
+    /// The runs list carries a paused run's pause, so it reads as paused,
+    /// never as waiting for an answer; and only while it still waits.
+    #[test]
+    fn a_paused_run_carries_its_pause_in_the_list() {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        assert!(super::run_search::LIST_ATTRS.contains(&"waiting_on"));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T21:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let p = common::token_room::Pause::limit_reached(
+            &common::token_room::Refusal {
+                limit: "new tokens".into(),
+                used: 40_300_000,
+                max: 40_000_000,
+            },
+            now,
+        );
+        let wait = common::run_wait::WaitingOn {
+            action: p.line.clone(),
+            handback: "usage_limit".into(),
+            pause: Some(p),
+            ..Default::default()
+        };
+        let mut item: std::collections::HashMap<String, A> =
+            [("run_id", "01BOOK"), ("status", "needs_input")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), A::S(v.to_string())))
+                .collect();
+        item.insert(common::run_wait::FIELD_WAITING_ON.into(), wait.to_attr());
+        let got = super::pause_of(&item).expect("paused");
+        assert_eq!(got.kind, "token_limit");
+        assert_eq!(got.resumes_at, "2026-12-01T00:00:00+00:00");
+        item.insert("status".into(), A::S("running".into()));
+        assert!(
+            super::pause_of(&item).is_none(),
+            "resumed: no longer paused"
+        );
     }
 
     #[test]

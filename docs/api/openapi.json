@@ -5967,6 +5967,17 @@
               "null"
             ]
           },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPause",
+                "description": "A `needs_input` run paused on the team's monthly token limit: it\nresumes by itself (`resumes_at`), so show it as paused, never as\nwaiting for an answer. Null for every other run."
+              }
+            ]
+          },
           "pr_number": {
             "description": "That pull request's number.",
             "examples": [
@@ -14632,7 +14643,7 @@
     },
     "run.needs_input": {
       "post": {
-        "description": "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question. Sent as `POST` to each endpoint subscribed to `run.needs_input` (or to every event).",
+        "description": "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question. Sent only for a wait a person ends: a run paused on the token limit sends `run.paused` instead. Sent as `POST` to each endpoint subscribed to `run.needs_input` (or to every event).",
         "operationId": "event.run.needs_input",
         "parameters": [
           {
@@ -14849,6 +14860,230 @@
         },
         "security": [],
         "summary": "A run is waiting for a person",
+        "tags": [
+          "Events: Runs"
+        ]
+      }
+    },
+    "run.paused": {
+      "post": {
+        "description": "The team's monthly token limit stopped the run, or left too little room for a new one. It waits with its work kept and goes on by itself when the month turns or an admin raises the limit; nobody needs to act. `status` is `needs_input` and `error` holds the pause line with when it resumes. Sent as `POST` to each endpoint subscribed to `run.paused` (or to every event).",
+        "operationId": "event.run.paused",
+        "parameters": [
+          {
+            "description": "The event id (`evt_…`). The same on every retry: use it to skip an event you already handled.",
+            "example": "evt_01JBEVNT8M1N4P7Q0R3S6T9V2W",
+            "in": "header",
+            "name": "webhook-id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix seconds when this attempt was sent. Refuse a request more than 5 minutes off.",
+            "example": "1792420307",
+            "in": "header",
+            "name": "webhook-timestamp",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Space-separated `v1,<base64>` signatures: HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<raw body>` keyed with the endpoint's secret (the bytes after `whsec_`, base64-decoded). Two while a rotated secret still signs; accept the request when any matches.",
+            "example": "v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=",
+            "in": "header",
+            "name": "webhook-signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "event": {
+                  "value": {
+                    "api_version": "2026-10-26",
+                    "created_at": "2026-10-26T14:31:47.512Z",
+                    "data": {
+                      "branch": null,
+                      "created_at": "2026-10-26T14:02:11.000Z",
+                      "error": "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit.",
+                      "pr_number": null,
+                      "pr_url": null,
+                      "repo": "example-org/api",
+                      "run_id": "01JBRUN7Q2X9M3V6T8W1K4HZ5C",
+                      "source": "jira",
+                      "status": "needs_input",
+                      "ticket_id": "ENG-142",
+                      "title": "Add rate limiting to the export endpoint",
+                      "updated_at": "2026-10-26T14:31:47.000Z",
+                      "url": "https://coderhelm.example.com/runs/detail/?id=01JBRUN7Q2X9M3V6T8W1K4HZ5C"
+                    },
+                    "id": "evt_01JBEVNT8M1N4P7Q0R3S6T9V2W",
+                    "team_id": "TEAM#7c1f0e2a",
+                    "type": "run.paused"
+                  }
+                }
+              },
+              "schema": {
+                "properties": {
+                  "api_version": {
+                    "const": "2026-10-26",
+                    "description": "The version of this event's shape.",
+                    "type": "string"
+                  },
+                  "created_at": {
+                    "description": "When it happened.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "data": {
+                    "properties": {
+                      "branch": {
+                        "description": "The branch CoderHelm works on.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "created_at": {
+                        "description": "When the run started.",
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "error": {
+                        "description": "Why the run failed or what it needs, in plain words.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "pr_number": {
+                        "description": "The pull request CoderHelm opened, once there is one.",
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "pr_url": {
+                        "description": "The pull request's address on GitHub.",
+                        "format": "uri",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "repo": {
+                        "description": "`owner/name` of the repository the run works in.",
+                        "type": "string"
+                      },
+                      "run_id": {
+                        "description": "The run's id. `GET /api/runs/{run_id}` returns the whole run.",
+                        "type": "string"
+                      },
+                      "source": {
+                        "description": "Where the work came from: `github`, `jira` or `alert` today; more may be added.",
+                        "type": "string"
+                      },
+                      "status": {
+                        "description": "The run's status when the event happened.",
+                        "enum": [
+                          "running",
+                          "awaiting_ci",
+                          "needs_input",
+                          "needs_outside_change",
+                          "covered_by_pr",
+                          "no_change",
+                          "completed",
+                          "merged",
+                          "failed",
+                          "cancelled",
+                          "closed"
+                        ],
+                        "type": "string"
+                      },
+                      "ticket_id": {
+                        "description": "The ticket's key or number at its source (empty for a task without one).",
+                        "type": "string"
+                      },
+                      "title": {
+                        "description": "The ticket or task title.",
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "description": "When the run last changed.",
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "url": {
+                        "description": "The run in the CoderHelm dashboard.",
+                        "format": "uri",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "run_id",
+                      "status",
+                      "title",
+                      "repo",
+                      "source",
+                      "ticket_id",
+                      "pr_number",
+                      "pr_url",
+                      "branch",
+                      "error",
+                      "url",
+                      "created_at",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "id": {
+                    "description": "The event's id (`evt_` and a ULID). The same on every retry and every endpoint: use it to ignore an event you already handled. Also sent as the `webhook-id` header.",
+                    "type": "string"
+                  },
+                  "team_id": {
+                    "description": "The CoderHelm team it belongs to (as `GET /api/me` returns it).",
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "run.paused",
+                    "description": "The event type.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "type",
+                  "created_at",
+                  "team_id",
+                  "api_version",
+                  "data"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Received. Answer within 10 seconds; do the work afterwards."
+          },
+          "410": {
+            "description": "Gone: the delivery is final (not retried). Any 4xx other than 408 and 429 is final."
+          },
+          "5XX": {
+            "description": "Retried with backoff for about a day, as are timeouts, 408 and 429."
+          }
+        },
+        "security": [],
+        "summary": "A run paused on the token limit",
         "tags": [
           "Events: Runs"
         ]
