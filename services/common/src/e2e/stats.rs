@@ -135,6 +135,16 @@ pub fn summary(r: &TestRecord, now: DateTime<Utc>) -> Value {
         "release": r.care.release,
         "removal": r.care.removal,
         "removed": super::quarantine::is_removed(r),
+        // Owner, reason, ticket and expiry of the quarantine; `null` when
+        // none were set.
+        "quarantine_terms": r.care.quarantine_terms.as_ref().map(|t| t.summary(now)),
+        // A merged fix being watched: clean runs needed and seen.
+        "watch": r.care.watch.as_ref().map(|w| json!({
+            "run_id": w.run_id,
+            "need": w.need,
+            "passes": w.passes,
+            "held": w.held_at.is_some(),
+        })),
     })
 }
 

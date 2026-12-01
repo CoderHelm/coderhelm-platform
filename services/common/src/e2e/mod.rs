@@ -17,6 +17,10 @@
 //! - [`report_source`] is where a team keeps each repository's reports.
 //! - [`failure`] reads the real error and the page state at the failure.
 //! - [`flake`] counts passes and failures across the reports kept.
+//! - [`fix_evidence`] holds a fix to the evidence: reproduced first, one
+//!   class from a closed set that decides where the fix goes, banned fixes
+//!   read from the diff, a repeat count sized by the failure rate, one run
+//!   per failure, a watch after merge, and quarantine with terms.
 //! - [`fix_guard`] refuses waits without evidence and helpers that walk
 //!   every row.
 //! - [`test_package`] checks test code in its own package and repeats the
@@ -48,6 +52,7 @@ pub mod coverage;
 pub mod detect;
 pub mod failure;
 pub mod failure_read;
+pub mod fix_evidence;
 pub mod fix_guard;
 pub mod fix_ticket;
 pub mod flake;
