@@ -334,6 +334,16 @@ async fn a_review_after_the_label_takes_it_off_from_the_webhook_and_the_sweep() 
     let ready = json!({"action": "ready_for_review", "sender": {"login": "lena", "type": "User"},
         "repository": {"full_name": "acme/shop"}, "pull_request": {"number": 3, "labels": []}});
     assert!(stale::webhook_activity("pull_request", &ready).is_some());
+    // A new title is activity the sweep reads too (`renamed`); a body edit
+    // leaves no timeline event, so it never takes the label off.
+    let retitled = json!({"action": "edited", "changes": {"title": {"from": "Menu"}},
+        "sender": {"login": "lena", "type": "User"},
+        "repository": {"full_name": "acme/shop"}, "pull_request": {"number": 3, "labels": []}});
+    assert!(stale::webhook_activity("pull_request", &retitled).is_some());
+    let body_only = json!({"action": "edited", "changes": {"body": {"from": "x"}},
+        "sender": {"login": "lena", "type": "User"},
+        "repository": {"full_name": "acme/shop"}, "pull_request": {"number": 3, "labels": []}});
+    assert!(stale::webhook_activity("pull_request", &body_only).is_none());
     let own = json!({"action": "created", "sender": {"login": "coderhelm[bot]", "type": "Bot"},
         "repository": {"full_name": "acme/shop"}, "issue": {"number": 3, "pull_request": {}, "labels": []}});
     assert!(stale::webhook_activity("issue_comment", &own).is_none());
@@ -398,7 +408,9 @@ async fn preview_only_never_adds_but_still_takes_its_own_label_off() {
 async fn removal_is_idempotent_and_a_failure_is_coderhelms_own_alert() {
     let mut gone = Repo {
         pulls: vec![pr(7, &["stale"], HEAD_AT_MARK)],
-        remove_fails: Some("404 Label does not exist"),
+        remove_fails: Some(
+            "HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/shop/issues/7/labels/stale): {\"message\":\"Label does not exist\"}",
+        ),
         ..Default::default()
     };
     gone.timelines.insert(7, vec![ours("2026-11-10T00:00:00Z")]);
@@ -410,7 +422,7 @@ async fn removal_is_idempotent_and_a_failure_is_coderhelms_own_alert() {
     let broken = Repo {
         pulls: gone.pulls.clone(),
         timelines: gone.timelines.clone(),
-        remove_fails: Some("500 Internal Server Error"),
+        remove_fails: Some("HTTP status server error (500 Internal Server Error) for url (https://api.github.com/repos/acme/shop/issues/7/labels/stale)"),
         ..Default::default()
     };
     assert!(matches!(
@@ -418,6 +430,21 @@ async fn removal_is_idempotent_and_a_failure_is_coderhelms_own_alert() {
         Unstale::Failed(_)
     ));
     assert_eq!(broken.own.lock().unwrap().len(), 1);
+    // A failure on a pull request numbered 404 (its URL and body carry the
+    // digits) is still a failure, never a label already gone.
+    let mut numbered = Repo {
+        pulls: vec![pr(404, &["stale"], HEAD_AT_MARK)],
+        remove_fails: Some("HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/acme/shop/issues/404/labels/stale): {\"message\":\"Resource not accessible by integration\"}"),
+        ..Default::default()
+    };
+    numbered
+        .timelines
+        .insert(404, vec![ours("2026-11-10T00:00:00Z")]);
+    assert!(matches!(
+        on_activity(&numbered, &StaleConfig::default(), 404, "a comment").await,
+        Unstale::Failed(_)
+    ));
+    assert_eq!(numbered.own.lock().unwrap().len(), 1);
     // No label on it: nothing to do.
     let clean = Repo {
         pulls: vec![pr(8, &[], HEAD_AT_MARK)],

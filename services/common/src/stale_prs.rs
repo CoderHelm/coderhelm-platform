@@ -333,7 +333,16 @@ pub struct Activity {
 /// The newest activity from `pr` (the pull request) and its `timeline`
 /// (GitHub's issue timeline, oldest first). The pull request being opened
 /// is the floor. `label` is the stale label: adding it is never activity.
-pub fn last_activity(pr: &Value, timeline: &[Value], label: &str) -> Activity {
+/// `marked_at`, when the label is on: a push since the warning counts, read
+/// by the head the warning recorded ([`head_when_warned`]). Commits pushed
+/// after the label but made before it carry older dates than the label, so
+/// their dates alone never un-staled it.
+pub fn last_activity(
+    pr: &Value,
+    timeline: &[Value],
+    label: &str,
+    marked_at: Option<DateTime<Utc>>,
+) -> Activity {
     let mut best = Activity {
         at: time(&pr["created_at"]).unwrap_or(DateTime::<Utc>::MIN_UTC),
         what: "opened".to_string(),
@@ -411,7 +420,18 @@ pub fn last_activity(pr: &Value, timeline: &[Value], label: &str) -> Activity {
             _ => {}
         }
     }
-    best
+    let (Some(at), Some(warned)) = (marked_at, head_when_warned(timeline)) else {
+        return best;
+    };
+    let head = pr["head"]["sha"].as_str().unwrap_or("");
+    if head.is_empty() || head.starts_with(&warned) || best.at > at {
+        return best;
+    }
+    Activity {
+        at: at + Duration::seconds(1),
+        what: "new commits pushed".to_string(),
+        by: String::new(),
+    }
 }
 
 /// The head CoderHelm's newest stale warning was posted at, from its
@@ -441,32 +461,6 @@ pub fn head_when_warned(timeline: &[Value]) -> Option<String> {
         .next_back()
 }
 
-/// The newest activity ([`last_activity`]) for a marked pull request,
-/// counting a push since the warning: the head moved from the one the
-/// warning recorded. Commits pushed after the label but made before it
-/// carry older dates than the label, so their dates alone never un-staled
-/// it.
-pub fn last_activity_since_mark(
-    pr: &Value,
-    timeline: &[Value],
-    label: &str,
-    marked_at: Option<DateTime<Utc>>,
-) -> Activity {
-    let last = last_activity(pr, timeline, label);
-    let (Some(at), Some(warned)) = (marked_at, head_when_warned(timeline)) else {
-        return last;
-    };
-    let head = pr["head"]["sha"].as_str().unwrap_or("");
-    if head.is_empty() || head.starts_with(&warned) || last.at > at {
-        return last;
-    }
-    Activity {
-        at: at + Duration::seconds(1),
-        what: "new commits pushed".to_string(),
-        by: String::new(),
-    }
-}
-
 /// A webhook event that is activity on a pull request, read from GitHub's
 /// payload: its repository, number, labels, and what happened. Activity by
 /// a person, and CoderHelm's own pushes (work on the branch); never
@@ -489,9 +483,13 @@ pub fn webhook_activity(event: &str, payload: &Value) -> Option<WebhookActivity>
         ("pull_request", "synchronize") if person || is_own(login) => {
             (&payload["pull_request"], "new commits pushed")
         }
-        ("pull_request", "ready_for_review" | "reopened" | "converted_to_draft" | "edited")
-            if person =>
-        {
+        ("pull_request", "ready_for_review" | "reopened" | "converted_to_draft") if person => {
+            (&payload["pull_request"], "an update")
+        }
+        // A new title only: the sweep reads it as `renamed`. A body or base
+        // edit leaves no timeline event, so the sweep would put the label
+        // straight back.
+        ("pull_request", "edited") if person && payload["changes"]["title"].is_object() => {
             (&payload["pull_request"], "an update")
         }
         ("pull_request_review", "submitted") if person => (&payload["pull_request"], "a review"),
@@ -884,7 +882,7 @@ mod tests {
             json!({"event": "reviewed", "user": bot("coderhelm[bot]"), "submitted_at": "2026-10-03T00:00:00Z"}),
             json!({"event": "committed", "author": {"name": "dependabot[bot]", "email": "49699333+dependabot[bot]@users.noreply.github.com", "date": "2026-10-04T00:00:00Z"}, "committer": {"date": "2026-10-04T00:00:00Z"}}),
         ];
-        let a = last_activity(&pr(), &tl, "stale");
+        let a = last_activity(&pr(), &tl, "stale", None);
         assert_eq!(a.at, t("2026-09-05T00:00:00Z"));
         assert_eq!(a.what, "a comment");
         assert_eq!(a.by, "ana");
@@ -894,19 +892,22 @@ mod tests {
     fn commits_reviews_and_review_comments_count() {
         let commit = json!({"event": "committed", "author": {"name": "Ana", "email": "ana@example.com", "date": "2026-09-10T00:00:00Z"}, "committer": {"date": "2026-09-11T00:00:00Z"}});
         assert_eq!(
-            last_activity(&pr(), &[commit], "stale").at,
+            last_activity(&pr(), &[commit], "stale", None).at,
             t("2026-09-11T00:00:00Z")
         );
         // CoderHelm's commits are work on the branch.
         let own = json!({"event": "committed", "author": {"name": "coderhelm[bot]", "email": "1+coderhelm[bot]@users.noreply.github.com"}, "committer": {"date": "2026-09-12T00:00:00Z"}});
-        assert_eq!(last_activity(&pr(), &[own], "stale").what, "a commit");
+        assert_eq!(last_activity(&pr(), &[own], "stale", None).what, "a commit");
         let review = json!({"event": "reviewed", "user": person("bo"), "submitted_at": "2026-09-13T00:00:00Z"});
-        assert_eq!(last_activity(&pr(), &[review], "stale").what, "a review");
+        assert_eq!(
+            last_activity(&pr(), &[review], "stale", None).what,
+            "a review"
+        );
         let line = json!({"event": "line-commented", "comments": [
             {"user": person("bo"), "created_at": "2026-09-14T00:00:00Z"},
             {"user": bot("coderhelm[bot]"), "created_at": "2026-09-20T00:00:00Z"}
         ]});
-        let a = last_activity(&pr(), &[line], "stale");
+        let a = last_activity(&pr(), &[line], "stale", None);
         assert_eq!(
             (a.at, a.what.as_str()),
             (t("2026-09-14T00:00:00Z"), "a review comment")
@@ -915,12 +916,12 @@ mod tests {
         let tl = vec![
             json!({"event": "labeled", "actor": person("bo"), "label": {"name": "Stale"}, "created_at": "2026-09-15T00:00:00Z"}),
         ];
-        assert_eq!(last_activity(&pr(), &tl, "stale").what, "opened");
+        assert_eq!(last_activity(&pr(), &tl, "stale", None).what, "opened");
         let tl = vec![
             json!({"event": "unlabeled", "actor": person("bo"), "label": {"name": "stale"}, "created_at": "2026-09-16T00:00:00Z"}),
         ];
         assert_eq!(
-            last_activity(&pr(), &tl, "stale").what,
+            last_activity(&pr(), &tl, "stale", None).what,
             "the stale label removed"
         );
     }

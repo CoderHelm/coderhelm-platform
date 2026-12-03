@@ -280,7 +280,7 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
             // the grace period starts now.
             stale::marked(&timeline, &cfg.label).unwrap_or((inp.now, false))
         });
-        let last = stale::last_activity_since_mark(pr, &timeline, &cfg.label, marked.map(|m| m.0));
+        let last = stale::last_activity(pr, &timeline, &cfg.label, marked.map(|m| m.0));
         let author = pr["user"]["login"].as_str().unwrap_or("");
         let base_exempt = stale::Exemption {
             cfg,
@@ -460,10 +460,11 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
     Ok(out)
 }
 
-/// Takes the label off, once: a label already gone (GitHub's 404) is done.
+/// Takes the label off, once: a label already gone (GitHub's 404 status,
+/// never a 404 anywhere else in the error's URL or body) is done.
 async fn unlabel(env: &dyn Env, pr: u64, label: &str) -> Result<(), Error> {
     match env.remove_label(pr, label).await {
-        Err(e) if !is_rate_limit(&e) && e.to_string().contains("404") => Ok(()),
+        Err(e) if !is_rate_limit(&e) && crate::clients::github::is_not_found(&*e) => Ok(()),
         r => r,
     }
 }

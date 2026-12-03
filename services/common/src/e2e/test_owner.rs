@@ -77,6 +77,39 @@ pub fn configs_for(tree: &[String], file: &str) -> Vec<String> {
     }
 }
 
+/// The index just past the `close` that matches the `open` at the start of
+/// `src`, skipping brackets inside quoted strings (a glob's `[jt]` class)
+/// and nested pairs. `None` when it never closes.
+fn closing(src: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in src.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The string literals of `key`'s value in a config's source: one string,
 /// or each string of an array. A `path.join(__dirname, 'tests')` gives its
 /// last literal. `None` when the config doesn't name the key.
@@ -102,13 +135,13 @@ fn literals(src: &str, key: &str) -> Option<Vec<String>> {
         let value = rest[1..].trim_start();
         // The value up to the end of its array, call or line.
         let end = if value.starts_with('[') {
-            value.find(']').map(|i| i + 1)
+            closing(value, '[', ']')
         } else if let Some(open) = value.find('(').filter(|o| {
             value[..*o]
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
         }) {
-            value[open..].find(')').map(|i| open + i + 1)
+            closing(&value[open..], '(', ')').map(|i| open + i)
         } else {
             value.find([',', '\n', '}'])
         }
@@ -525,6 +558,25 @@ mod tests {
             literals("{ testDir: './specs' }", "testDir"),
             Some(vec!["./specs".into()])
         );
+        // A glob's character class closes no array.
+        assert_eq!(
+            literals(
+                "{ testMatch: ['**/*.e2e.[jt]s', 'flows/*.[jt]sx'], retries: 1 }",
+                "testMatch"
+            ),
+            Some(vec!["**/*.e2e.[jt]s".into(), "flows/*.[jt]sx".into()])
+        );
+        assert_eq!(
+            literals("{ testIgnore: ['**/*.skip.[jt]s'] }", "testIgnore"),
+            Some(vec!["**/*.skip.[jt]s".into()])
+        );
+        assert_eq!(
+            literals(
+                "{ testDir: path.join(__dirname, 'e2e (smoke)') }",
+                "testDir"
+            ),
+            Some(vec!["e2e (smoke)".into()])
+        );
     }
 
     /// An invented end-to-end package: Playwright specs under `tests/`,
@@ -595,6 +647,23 @@ mod tests {
         let (tree, texts) = files(&[("web/package.json", "{}"), ("web/a.test.ts", "")]);
         let read = |p: &str| texts.get(p).cloned();
         assert_eq!(owner(&tree, "web/a.test.ts", &read), None);
+    }
+
+    #[test]
+    fn a_test_match_with_a_character_class_claims_its_specs() {
+        let (tree, texts) = files(&[
+            ("qa/package.json", "{}"),
+            (
+                "qa/playwright.config.ts",
+                "export default { testMatch: ['**/*.e2e.[jt]s'] };",
+            ),
+            ("qa/checkout.e2e.ts", ""),
+        ]);
+        let read = |p: &str| texts.get(p).cloned();
+        assert_eq!(
+            owner(&tree, "qa/checkout.e2e.ts", &read),
+            Some(Owner::EndToEnd(Runner::Playwright))
+        );
     }
 
     #[test]

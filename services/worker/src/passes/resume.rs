@@ -3056,8 +3056,9 @@ pub async fn run(
         }
         // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
         // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
-        // churning the PR and hand it to a human — this fires long before the
-        // coarse cycle cap above.
+        // churning the PR and end on CoderHelm's own typed stop with what
+        // fails (`hand_off_red_ci`); this fires long before the coarse cycle
+        // cap above.
         let (idle, stalled) =
             check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text).await;
         if stalled {
@@ -6940,11 +6941,10 @@ fn collect_review_feedback(events: &[RunEvent]) -> String {
         .join("\n\n---\n\n")
 }
 
-/// Compare the current failure against the stored one, persist the update, and
-/// return true if the run has STALLED (same failure repeating → halt). The pure
-/// decision (`stall_decision` / `ci_failure_signature`) is unit-tested.
-/// Records this cycle's failure against the last one: the cycles in a row
-/// without progress, and whether that many stops the loop.
+/// Records this cycle's failure against the last one and returns the cycles
+/// in a row without progress, and whether that many stops the loop (the same
+/// failure came back). The pure decision (`stall_decision` /
+/// `ci_failure_signature`) is unit-tested.
 async fn check_and_record_stall(
     state: &WorkerState,
     team_id: &str,
