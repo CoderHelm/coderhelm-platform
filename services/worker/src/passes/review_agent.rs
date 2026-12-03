@@ -2648,16 +2648,23 @@ pub fn to_postable(
                 body,
             });
         } else {
-            let loc = if f.line > 0 {
-                format!("`{}:{}`", f.file, f.line)
-            } else {
-                format!("`{}`", f.file)
+            // A finding on no file (a ticket's acceptance line, the whole
+            // change) has no place to name: never an empty `` in its place.
+            let file = f.file.trim();
+            let loc = match (file, f.line) {
+                ("", _) => String::new(),
+                (file, 0) => format!("`{file}` — "),
+                (file, line) => format!("`{file}:{line}` — "),
+            };
+            let title = match f.title.trim() {
+                "" => label.trim().trim_end_matches(':').to_string(),
+                t => t.to_string(),
             };
             unanchored.push_str(&format!(
-                "- {} {} — {}{}\n",
+                "- {} {}{}{}\n",
                 emoji,
                 loc,
-                f.title,
+                title,
                 if holds {
                     ""
                 } else {

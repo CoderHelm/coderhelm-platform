@@ -267,7 +267,7 @@ fn the_run_page_says_what_it_waits_on_in_one_line() {
     });
     assert_eq!(
         line,
-        "Waiting on: an approving review from a person on #42 (this repo requires one before CoderHelm merges). Ready for review: checks passed, preview checked."
+        "Needs 1 approval from a person (repo rule) on #42. Ready for review: checks passed, preview checked."
     );
 }
 

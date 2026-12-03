@@ -118,9 +118,7 @@ fn the_page_names_the_one_true_reason_and_asks_a_person_only_for_the_teams_rule(
         },
     );
     assert_eq!(key.code, "needs_person_approval");
-    assert!(key
-        .text
-        .contains("requires an approving review from a person"));
+    assert!(key.text.contains("requires 1 approval from a person"));
     // The repository's own branch rules: said as that, with GitHub's page.
     let rules = merge_standing::decide(
         &repo,

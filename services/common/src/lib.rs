@@ -244,6 +244,9 @@ pub mod paged;
 pub mod placeholders;
 /// Which waiting plan tasks a merged run releases.
 pub mod plan_dependents;
+/// A run's plan, repository by repository: what each part built and what
+/// the run still owes before it finishes.
+pub mod plan_repos;
 pub mod plan_state;
 pub mod plan_sync;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
@@ -282,6 +285,9 @@ pub mod run_prs;
 /// Scope decided once at plan time, held in every round and in the
 /// description.
 pub mod scope_ledger;
+/// A pull request never ships a placeholder in place of what its ticket
+/// asks for: the diff check before it is offered for review.
+pub mod stub_check;
 pub mod waiting_line;
 // review_stats: time-ordered review records for analytics
 /// A run waiting for another ticket's change to merge, and what it does
