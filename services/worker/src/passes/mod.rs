@@ -1370,6 +1370,7 @@ mod log_fix_checks;
 mod log_fix_eval;
 pub mod log_look;
 pub mod minimal_change;
+pub mod mode_repair;
 pub mod model_check;
 #[cfg(test)]
 mod model_route_eval;

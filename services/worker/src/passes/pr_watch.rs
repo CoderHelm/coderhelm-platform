@@ -1274,7 +1274,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     act
 }
 
-fn client(state: &WorkerState, installation_id: u64) -> Option<GitHubClient> {
+pub(crate) fn client(state: &WorkerState, installation_id: u64) -> Option<GitHubClient> {
     GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
@@ -1338,6 +1338,9 @@ pub struct SweepReport {
     /// green at its head, with no event that re-evaluated it
     /// (`await_merge::sweep_stalled`).
     pub merges_woken: Vec<String>,
+    /// `owner/repo#pr` for each pull request whose file modes, dropped by
+    /// an earlier CoderHelm commit, were put back (`mode_repair`).
+    pub modes_restored: Vec<String>,
 }
 
 /// The sweep's scan: finished runs with a pull request, changed inside the
@@ -1416,6 +1419,9 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
     // green that no event re-evaluated is woken once for its head.
     report.merges_woken = super::await_merge::sweep_stalled(state, &mut budget, &mut clients).await;
     report.caught_up = catch_up(state, &mut budget, &mut clients).await;
+    // Open pull requests whose executables or links an earlier CoderHelm
+    // commit turned into plain files get their modes back, once each.
+    report.modes_restored = super::mode_repair::sweep(state, &mut budget, &mut clients).await;
     report.skipped_installations = budget.skipped();
     report.retry_in = budget.retry_in();
     report

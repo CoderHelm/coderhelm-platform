@@ -609,8 +609,16 @@ async fn resolve<R: Repo, M: Merger>(
         repo.put_blob(m.as_bytes())
     })
     .await?;
+    // Its mode as git merges it: a side that left the mode alone takes the
+    // other side's (an executable stays executable).
+    let mode = crate::clients::git_mode::merged(
+        base.as_ref().map(|b| b.mode.as_str()),
+        Some(o.mode.as_str()),
+        Some(t.mode.as_str()),
+    )
+    .unwrap_or_else(|| o.mode.clone());
     Ok(Some(GitEntry {
-        mode: o.mode.clone(),
+        mode,
         kind: "blob".to_string(),
         sha,
     }))
@@ -969,11 +977,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn blob(sha: &str) -> GitEntry {
-        GitEntry {
-            mode: "100644".into(),
-            kind: "blob".into(),
-            sha: sha.into(),
-        }
+        crate::clients::git_mode::new_file(sha)
     }
 
     /// A repository in memory: commits hold whole trees (path to entry),

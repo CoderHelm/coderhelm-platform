@@ -1158,14 +1158,8 @@ pub async fn keep_on_ref(
     let mut entries: Vec<(String, Option<GitEntry>)> = Vec::new();
     for (path, bytes) in files {
         let sha = gh.put_blob(owner, repo, bytes).await?;
-        entries.push((
-            path.clone(),
-            Some(GitEntry {
-                mode: "100644".into(),
-                kind: "blob".into(),
-                sha,
-            }),
-        ));
+        // A new image with no source: a plain file.
+        entries.push((path.clone(), Some(crate::clients::git_mode::new_file(sha))));
     }
     let mut last: Box<dyn std::error::Error + Send + Sync> = "nothing was tried".into();
     for _ in 0..REF_TRIES {
