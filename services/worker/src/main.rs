@@ -873,6 +873,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 passes::security_fixes::on_event(&state, &msg).await;
             }
         }
+        models::WorkerMessage::StalePrsPreview(msg) if msg.pr != 0 => {
+            info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, "Stale PR activity");
+            passes::stale_prs::activity(&state, &msg).await;
+        }
         models::WorkerMessage::StalePrsPreview(msg) => {
             info!(team_id = %msg.team_id, repo = %msg.repo, "Stale PR preview");
             passes::stale_prs::preview(&state, &msg).await;

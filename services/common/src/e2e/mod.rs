@@ -70,6 +70,7 @@ pub mod signature;
 pub mod stats;
 pub mod store;
 pub mod suggest;
+pub mod test_owner;
 pub mod test_package;
 pub mod triage;
 pub mod workflow_gate;
