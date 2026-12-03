@@ -128,14 +128,23 @@ impl PlanRepos {
     }
 
     /// The plan read from a task list with `## owner/name` sections, one
-    /// part per section in order; `None` for a single-repository plan.
+    /// part per section in order; `None` for a single-repository plan. A
+    /// section is a repository only under the plan repository's owner (a
+    /// run reaches the repositories of one installation): `## src/api` is a
+    /// folder heading, never a part.
     pub fn of_tasks(plan_repo: &str, tasks_md: &str) -> Option<PlanRepos> {
+        let owner = plan_repo.split_once('/').map(|(o, _)| o);
         let mut parts: Vec<Part> = Vec::new();
         for line in tasks_md.lines() {
             if let Some(h) = line.strip_prefix("## ") {
                 let h = h.trim();
                 if h.split_once('/').is_some_and(|(o, n)| {
-                    !o.is_empty() && !n.is_empty() && !n.contains(' ') && !o.contains(' ')
+                    !o.is_empty()
+                        && !n.is_empty()
+                        && !n.contains(' ')
+                        && !o.contains(' ')
+                        && !n.contains('/')
+                        && owner.is_none_or(|w| w.eq_ignore_ascii_case(o))
                 }) {
                     parts.push(Part {
                         repo: h.to_string(),
@@ -302,6 +311,12 @@ mod tests {
     #[test]
     fn a_single_repo_plan_is_none() {
         assert!(PlanRepos::of_tasks("acme/web", "- [ ] 1.1 Fix the cart\n").is_none());
+        // Folder headings in a one-repository task list are not parts.
+        assert!(PlanRepos::of_tasks(
+            "acme/web",
+            "## src/api\n- [ ] 1.1 Cart route\n## docs/site\n- [ ] 2.1 Cart page\n"
+        )
+        .is_none());
         assert!(PlanRepos::from_json("{\"plan_repo\":\"a/b\",\"parts\":[]}").is_none());
     }
 }

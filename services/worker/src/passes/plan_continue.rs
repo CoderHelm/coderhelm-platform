@@ -149,6 +149,7 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, plan: &Pla
 
 /// Claims one continuation: the run goes back to running, once per
 /// decider. False when another decision took it, or the bound is reached.
+/// A claim whose step can't be queued is put back ([`release`]).
 async fn claim(state: &WorkerState, item: &HashMap<String, AttributeValue>) -> bool {
     let team_id = s(item, "team_id");
     let run_id = s(item, "run_id");
@@ -193,6 +194,137 @@ async fn claim(state: &WorkerState, item: &HashMap<String, AttributeValue>) -> b
     }
 }
 
+/// What a claim changed, as the record had it before: the update that puts
+/// it back (the status and its index key, the pass, the wait and its
+/// reminder, and the continuation it counted) and its values. Pure: the
+/// tests read it.
+pub fn release_update(
+    item: &HashMap<String, AttributeValue>,
+) -> (String, Vec<(&'static str, AttributeValue)>) {
+    let run_id = s(item, "run_id");
+    let was = s(item, "status");
+    let mut set = vec![
+        "#s = :was",
+        "status_run_id = :was_sri",
+        "#c = #c - :one",
+        "updated_at = :t",
+    ];
+    let mut remove = Vec::new();
+    let mut values = vec![
+        (":was", attr_s(was)),
+        (":was_sri", common::run_ending::restored_sri(was, run_id)),
+        (":one", attr_n(1)),
+        (":t", attr_s(&chrono::Utc::now().to_rfc3339())),
+    ];
+    for (field, set_expr, key) in [
+        ("current_pass", "current_pass = :was_cp", ":was_cp"),
+        ("waiting_on", "waiting_on = :was_wo", ":was_wo"),
+        ("wait_reminded_at", "wait_reminded_at = :was_wr", ":was_wr"),
+    ] {
+        match item.get(field) {
+            Some(v) => {
+                set.push(set_expr);
+                values.push((key, v.clone()));
+            }
+            // The claim wrote the pass; the record had none.
+            None if field == "current_pass" => remove.push(field),
+            None => {}
+        }
+    }
+    let mut expr = format!("SET {}", set.join(", "));
+    if !remove.is_empty() {
+        expr.push_str(&format!(" REMOVE {}", remove.join(", ")));
+    }
+    (expr, values)
+}
+
+/// Puts back a claim whose step couldn't be queued: the run is never left
+/// running with no step (the sweep reads a running run as building), and
+/// the continuation isn't spent. Only the claim this decider made is put
+/// back: the run must still be running on it.
+async fn release(state: &WorkerState, item: &HashMap<String, AttributeValue>) {
+    let team_id = s(item, "team_id");
+    let run_id = s(item, "run_id");
+    let (expr, values) = release_update(item);
+    let mut req = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(expr)
+        .condition_expression("#s = :run AND status_run_id = :claimed AND #c > :zero")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#c", CONTINUES_FIELD)
+        .expression_attribute_values(":run", attr_s(common::run_status::RUNNING))
+        .expression_attribute_values(
+            ":claimed",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":zero", attr_n(0));
+    for (k, v) in values {
+        req = req.expression_attribute_values(k, v);
+    }
+    if let Err(e) = req.send().await {
+        warn!(run_id, error = %e, "Could not put back the claim on the rest of the plan");
+    }
+}
+
+/// The run's continuations are spent and its plan still owes a repository
+/// it isn't building: it stops with a typed reason instead of waiting
+/// forever behind the end gate. Pure: the sweep and the tests read it.
+pub fn spent(item: &HashMap<String, AttributeValue>, plan: &PlanRepos) -> bool {
+    use common::run_status as st;
+    let status = s(item, "status");
+    matches!(plan.next(), Next::Build(_))
+        && n(item, CONTINUES_FIELD) >= u64::from(MAX_CONTINUES)
+        && !st::ended_by_person(status)
+        && ![
+            st::MERGED,
+            st::RETRIED,
+            st::ARCHIVED,
+            st::FAILED,
+            st::RUNNING,
+            st::QUEUED,
+            st::PENDING,
+        ]
+        .contains(&status)
+}
+
+/// Ends a run whose plan can't be built in its continuations: a typed stop
+/// (never gated on the plan), naming the repositories it still owes.
+async fn stop_spent(state: &WorkerState, item: &HashMap<String, AttributeValue>, plan: &PlanRepos) {
+    let run_id = s(item, "run_id").to_string();
+    let Some((msg, _)) = super::recheck::message_of(item) else {
+        warn!(
+            run_id,
+            "The run's plan can't be built and its record can't be stopped from here"
+        );
+        return;
+    };
+    let owed = plan.owed().join(" and ");
+    let why = format!(
+        "The plan still has tasks in {owed}, and {MAX_CONTINUES} steps couldn't build them"
+    );
+    warn!(run_id, owed = %owed, "The plan's continuations are spent: the run stops");
+    super::stop_run(
+        state,
+        &msg,
+        &run_id,
+        &why,
+        common::run_ending::Stopped {
+            reason: common::run_ending::Stop::Guard { why: why.clone() },
+            tried: common::run_ending::Tried {
+                steps: vec![format!("{MAX_CONTINUES} steps building {owed}")],
+                ..Default::default()
+            },
+        },
+        &crate::models::TokenUsage::default(),
+        0,
+    )
+    .await;
+}
+
 /// Starts the step that builds what the plan owes, from the plan the run
 /// already has. True when it is queued.
 async fn start(
@@ -232,8 +364,9 @@ async fn start(
     if !super::send_ticket_after(state, &next, steps::STEP_DELAY_SECS as u64).await {
         warn!(
             run_id,
-            "The step that builds the rest of the plan couldn't be queued"
+            "The step that builds the rest of the plan couldn't be queued: the claim is put back"
         );
+        release(state, item).await;
         return false;
     }
     steps::mark_queued(state, &msg.team_id, &run_id, step).await;
@@ -303,6 +436,9 @@ async fn continue_item(
     }
     if wants_continue(item, &plan) && start(state, item, &plan, why).await {
         return Owed::Building;
+    }
+    if spent(item, &plan) {
+        stop_spent(state, item, &plan).await;
     }
     Owed::Nothing
 }
@@ -426,8 +562,49 @@ mod tests {
         // A run a person closed, or one past its bound, is never resumed.
         let closed = item("closed", &plan, &[("acme/bookstore-infra", 41)]);
         assert!(!wants_continue(&closed, &of_item(&closed).unwrap()));
-        let mut spent = stuck.clone();
-        spent.insert(CONTINUES_FIELD.into(), attr_n(u64::from(MAX_CONTINUES)));
-        assert!(!wants_continue(&spent, &read));
+        let mut used = stuck.clone();
+        used.insert(CONTINUES_FIELD.into(), attr_n(u64::from(MAX_CONTINUES)));
+        assert!(!wants_continue(&used, &read));
+        // Past its bound it stops with a typed reason, once: never while a
+        // step is on it, and never again once failed.
+        assert!(spent(&used, &read));
+        assert!(!spent(&stuck, &read));
+        for status in ["running", "queued", "failed", "closed"] {
+            let mut other = used.clone();
+            other.insert("status".into(), attr_s(status));
+            assert!(!spent(&other, &read), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_claim_whose_step_isnt_queued_is_put_back_as_the_record_had_it() {
+        let plan = PlanRepos::of_tasks("acme/bookstore-api", TASKS).unwrap();
+        let mut waiting = item("needs_input", &plan, &[("acme/bookstore-infra", 41)]);
+        waiting.insert("waiting_on".into(), attr_s("a person's answer"));
+        waiting.insert("current_pass".into(), attr_s("review"));
+        let (expr, values) = release_update(&waiting);
+        assert!(expr.starts_with("SET #s = :was, status_run_id = :was_sri, #c = #c - :one"));
+        assert!(expr.contains("waiting_on = :was_wo"));
+        assert!(expr.contains("current_pass = :was_cp"));
+        assert!(!expr.contains("REMOVE"));
+        let v: HashMap<_, _> = values.into_iter().collect();
+        assert_eq!(v[":was"], attr_s("needs_input"));
+        assert_eq!(v[":was_sri"], attr_s("needs_input#R1"));
+        assert_eq!(v[":was_wo"], attr_s("a person's answer"));
+        assert_eq!(v[":was_cp"], attr_s("review"));
+        // A record without a pass gets none back; no wait is invented.
+        let done = item("completed", &plan, &[("acme/bookstore-infra", 41)]);
+        let (expr, values) = release_update(&done);
+        assert!(expr.ends_with(" REMOVE current_pass"), "{expr}");
+        assert!(!expr.contains("waiting_on"));
+        assert!(values
+            .iter()
+            .any(|(k, v)| *k == ":was" && *v == attr_s("completed")));
+        // The release runs on the failed send, before `start` says false.
+        let src = include_str!("plan_continue.rs");
+        let send = src.find("if !super::send_ticket_after(").unwrap();
+        let back = src[send..].find("release(state, item).await;").unwrap();
+        let no = src[send..].find("return false;").unwrap();
+        assert!(back < no);
     }
 }

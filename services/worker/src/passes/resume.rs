@@ -4365,8 +4365,10 @@ pub async fn run(
         } else {
             // Own review findings, by the supervisor's rule: another round
             // while the rounds make progress (up to twice the cap), a round
-            // without progress changes approach, and when the rounds end
-            // what is open is deferred and the run finishes.
+            // without progress changes approach. When the rounds end, a
+            // finding with a typed person-only reason is deferred; anything
+            // else is CoderHelm's own limit (`end_on_own_limit`), alerted
+            // and never deferred.
             // Each finding is tracked on its own (`own_review_ledger`): a
             // round a tool or a guard blocked is not a stall, a stalled
             // finding climbs its own ladder, a finding the ticket rules out
@@ -9635,7 +9637,8 @@ async fn wait_on_person(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The supervisor's rule: only a need on the human-only list waits on a
     // person. Everything else the run finishes: its pull request carries
-    // what is left, deferred and named, and the run is completed; or, when
+    // what is left, named, and the run is completed (its own review's
+    // leftovers are held by `own_review_completion` first); or, when
     // its own checks are still red after every fix and revert
     // (`hand_off_red_ci`), it failed with exactly what fails.
     let red = red_ci_blocks_completion(state, &msg.team_id, run_id).await;
@@ -9682,8 +9685,9 @@ async fn wait_on_person(
         // every approach it ends naming what its review still asks for.
         if pr_number > 0 {
             match Box::pin(own_review_completion(state, msg, run_id, pr_number, branch)).await {
-                // Defer: CoderHelm's notes were listed and the pull request
-                // marked ready (`own_review_completion`); the run completes.
+                // Its review doesn't ask for changes on the head, and every
+                // deferred finding has a typed person-only reason
+                // (`own_review_completion`): the run completes.
                 super::own_review_ledger::Completion::Complete => {}
                 super::own_review_ledger::Completion::Continue(_) => return Ok(()),
                 super::own_review_ledger::Completion::Hold(open) => {

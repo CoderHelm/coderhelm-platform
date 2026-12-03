@@ -7,13 +7,15 @@
 //! (`modules/<name>/placeholder/index.js`): the change looked complete in
 //! the repository it was in, and the real code was nowhere.
 //!
-//! [`stubs`] reads a pull request's diff (each changed file and its patch)
-//! and names every place that stands in for real code: a file under a
-//! `placeholder` or `stub` folder or named so, an added handler whose body
-//! is empty, `throw new Error("not implemented")` and its kin in other
+//! [`stubs`] reads a pull request's diff (each changed file, its status and
+//! its patch) and names every place that stands in for real code: a file
+//! the diff adds under a `placeholder` folder or named so, an added handler
+//! whose body is empty, `throw new Error("not implemented")` and its kin in other
 //! languages, and a `TODO` that says the implementation is still to come.
 //! Tests, fixtures, mocks and documents are not read: a stub there is the
-//! test's own. The ready decision (`ready::decide`) never offers a pull
+//! test's own. A file the diff removes ships nothing, and a file it only
+//! changes is read by the lines it adds, never by its path. The ready
+//! decision (`ready::decide`) never offers a pull
 //! request for review while this finds anything; CoderHelm's coder replaces
 //! each one, or, when the real code belongs to another repository of the
 //! same plan, that repository is built first and the pull requests are
@@ -22,6 +24,35 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+/// One file a pull request changes, as GitHub lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Changed {
+    pub path: String,
+    /// GitHub's status: `added`, `removed`, `modified`, `renamed`,
+    /// `copied`, `changed` or `unchanged`.
+    pub status: String,
+    /// The unified patch; empty when GitHub leaves it out (binary or too
+    /// large).
+    pub patch: String,
+}
+
+impl Changed {
+    /// One entry of GitHub's pull request files listing.
+    pub fn of_github(f: &serde_json::Value) -> Option<Changed> {
+        Some(Changed {
+            path: f["filename"].as_str()?.to_string(),
+            status: f["status"].as_str().unwrap_or("").to_string(),
+            patch: f["patch"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    /// The file is new at its path in this diff: added, or renamed or
+    /// copied into it.
+    fn new_at_path(&self) -> bool {
+        matches!(self.status.as_str(), "added" | "renamed" | "copied")
+    }
+}
 
 /// One place that stands in for real code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +107,10 @@ static EMPTY_HANDLER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("regex")
 });
 
+/// A Python entry point by the names a function runtime calls: a no-op
+/// hook such as `error_handler` or an abstract method is real code.
 static PY_HANDLER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(async\s+)?def\s+\w*handler\w*\s*\(").expect("regex"));
+    LazyLock::new(|| Regex::new(r"^\s*(async\s+)?def\s+(lambda_)?handler\s*\(").expect("regex"));
 
 /// A path a stub belongs in: tests, fixtures, mocks, documents.
 fn not_read(path: &str) -> bool {
@@ -108,8 +141,9 @@ fn not_read(path: &str) -> bool {
             .any(|x| name.ends_with(x))
 }
 
-/// A file that is itself a placeholder: under a `placeholder` or `stub`
-/// folder, or named so.
+/// A file that is itself a placeholder: under a `placeholder` folder, or
+/// named so. A `stub` or `stubs` folder is not read by its name: generated
+/// RPC stubs are real code.
 fn placeholder_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let segs: Vec<&str> = p.split('/').collect();
@@ -119,19 +153,21 @@ fn placeholder_path(path: &str) -> bool {
         .map(|n| n.split('.').next().unwrap_or(n))
         .unwrap_or("");
     dirs.iter()
-        .any(|d| matches!(*d, "placeholder" | "placeholders" | "stub" | "stubs"))
-        || matches!(stem, "placeholder" | "stub")
+        .any(|d| matches!(*d, "placeholder" | "placeholders"))
+        || stem == "placeholder"
 }
 
-/// Every place in the diff (`(path, patch)` per changed file) that stands
-/// in for real code. See the module comment.
-pub fn stubs(files: &[(String, String)]) -> Vec<Stub> {
+/// Every place in the diff (one [`Changed`] per file) that stands in for
+/// real code. See the module comment.
+pub fn stubs(files: &[Changed]) -> Vec<Stub> {
     let mut out = Vec::new();
-    for (path, patch) in files {
-        if not_read(path) {
+    for file in files {
+        let (path, patch) = (&file.path, &file.patch);
+        // A removed file ships nothing, whatever its path was.
+        if file.status == "removed" || not_read(path) {
             continue;
         }
-        if placeholder_path(path) {
+        if file.new_at_path() && placeholder_path(path) {
             out.push(Stub {
                 path: path.clone(),
                 line: 0,
@@ -210,14 +246,18 @@ pub fn stubs(files: &[(String, String)]) -> Vec<Stub> {
 mod tests {
     use super::*;
 
-    fn f(path: &str, added: &[&str]) -> (String, String) {
+    fn f(path: &str, added: &[&str]) -> Changed {
         let mut patch = format!("@@ -0,0 +1,{} @@\n", added.len());
         for a in added {
             patch.push('+');
             patch.push_str(a);
             patch.push('\n');
         }
-        (path.to_string(), patch)
+        Changed {
+            path: path.to_string(),
+            status: "added".into(),
+            patch,
+        }
     }
 
     #[test]
@@ -307,5 +347,66 @@ mod tests {
             f("docs/sync.md", &["TODO: implement the retries section"]),
         ]);
         assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn a_removed_placeholder_or_a_changed_file_in_its_folder_is_not_a_stub() {
+        // The fix for a shipped placeholder removes it and adds the real
+        // code: the listing still names the removed path.
+        let removed = Changed {
+            path: "modules/stock_sync/placeholder/index.js".into(),
+            status: "removed".into(),
+            patch: "@@ -1,1 +0,0 @@\n-exports.handler = async () => ({ statusCode: 200 });\n"
+                .into(),
+        };
+        let real = f(
+            "modules/stock_sync/index.js",
+            &["exports.handler = async (event) => syncStock(event.date);"],
+        );
+        // A file already under such a folder, changed only by real lines.
+        let changed = Changed {
+            path: "vendor/placeholder/config.js".into(),
+            status: "modified".into(),
+            patch: "@@ -3,1 +3,1 @@\n-const RETRIES = 2;\n+const RETRIES = 3;\n".into(),
+        };
+        assert!(stubs(&[removed, real, changed]).is_empty());
+        // A file renamed into a placeholder folder is new at its path.
+        let moved = Changed {
+            path: "modules/stock_sync/placeholder/index.js".into(),
+            status: "renamed".into(),
+            patch: String::new(),
+        };
+        assert_eq!(stubs(&[moved]).len(), 1);
+    }
+
+    #[test]
+    fn generated_stubs_and_no_op_hooks_are_real_code() {
+        let s = stubs(&[
+            f(
+                "src/rpc/stubs/inventory_pb2_grpc.py",
+                &["class InventoryStub(object):", "    pass"],
+            ),
+            f(
+                "src/app/hooks.py",
+                &["def error_handler(request, exc):", "    pass"],
+            ),
+            f(
+                "src/app/base.py",
+                &["    def handle_handler(self, event):", "        ..."],
+            ),
+        ]);
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn the_github_listing_carries_the_status() {
+        let v = serde_json::json!({
+            "filename": "modules/stock_sync/placeholder/index.js",
+            "status": "removed",
+            "patch": "@@ -1 +0,0 @@\n-x\n"
+        });
+        let c = Changed::of_github(&v).unwrap();
+        assert_eq!(c.status, "removed");
+        assert!(stubs(&[c]).is_empty());
     }
 }

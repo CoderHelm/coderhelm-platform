@@ -192,6 +192,9 @@ pub struct Facts {
     /// Places the diff ships a placeholder or stub in place of real code
     /// (`common::stub_check`), one line each.
     pub stubs: Vec<String>,
+    /// The diff couldn't be listed to look for placeholders: the draft
+    /// waits for the next read, never offered unread.
+    pub diff_unread: bool,
     /// Repositories of the run's plan still owed (`common::plan_repos`):
     /// the pull requests are offered for review together, once each part
     /// is built and linked.
@@ -215,6 +218,12 @@ pub fn offer_blocked(f: &Facts) -> Option<String> {
             "it ships a placeholder in place of code the ticket needs, and CoderHelm replaces it first: {}",
             f.stubs.join("; ")
         ));
+    }
+    if f.diff_unread {
+        return Some(
+            "its changed files couldn't be read to check it ships no placeholder; CoderHelm reads them again on the next pass"
+                .into(),
+        );
     }
     None
 }
@@ -1338,11 +1347,23 @@ async fn offer_checks(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
             return;
         }
     }
-    let files = ctx
+    // Every changed file with its status (a removed placeholder ships
+    // nothing), every page of them.
+    let files: Vec<common::stub_check::Changed> = match ctx
         .github
-        .list_pull_files(ctx.owner, ctx.repo, ctx.pr)
+        .list_pull_files_all(ctx.owner, ctx.repo, ctx.pr)
         .await
-        .unwrap_or_default();
+    {
+        Ok(v) => v
+            .iter()
+            .filter_map(common::stub_check::Changed::of_github)
+            .collect(),
+        Err(e) => {
+            warn!(pr = ctx.pr, error = %e, "Could not list the pull request's files to look for placeholders: it waits for the next read");
+            f.diff_unread = true;
+            return;
+        }
+    };
     f.stubs = common::stub_check::stubs(&files)
         .iter()
         .map(common::stub_check::Stub::line)

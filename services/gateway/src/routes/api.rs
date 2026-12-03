@@ -1599,9 +1599,9 @@ pub struct Run {
     #[schema(example = json!(null))]
     pub own_review: Option<super::run_facts::RunOwnReview>,
     /// What the run's pull request waits on, in one plain line, and
-    /// whether it is ready for review: "Waiting on: an approving review from
-    /// a person on #12 (this repo requires one before CoderHelm merges).
-    /// Ready for review: checks passed, preview checked." Built from
+    /// whether it is ready for review: "Needs 1 approval from a person
+    /// (repo rule) on #12. Ready for review: checks passed, preview
+    /// checked." Built from
     /// `merge_standing`, `draft_hold` and `preview`. Null before the run
     /// has a pull request.
     #[schema(example = json!(null))]

@@ -167,11 +167,13 @@ fn an_own_review_block_whose_fix_is_in_the_other_repo_is_built_there_not_deferre
 
 #[test]
 fn a_placeholder_is_never_offered_for_review() {
-    let files = vec![(
-        "modules/stock_sync/placeholder/index.js".to_string(),
-        "@@ -0,0 +1,3 @@\n+exports.handler = async (event) => {\n+  return { ok: true };\n+};\n"
-            .to_string(),
-    )];
+    let files = vec![common::stub_check::Changed {
+        path: "modules/stock_sync/placeholder/index.js".to_string(),
+        status: "added".to_string(),
+        patch:
+            "@@ -0,0 +1,3 @@\n+exports.handler = async (event) => {\n+  return { ok: true };\n+};\n"
+                .to_string(),
+    }];
     let stubs: Vec<String> = common::stub_check::stubs(&files)
         .iter()
         .map(common::stub_check::Stub::line)
@@ -188,6 +190,31 @@ fn a_placeholder_is_never_offered_for_review() {
         ..Default::default()
     };
     assert!(matches!(ready::decide(&f), Decision::Wait { .. }));
+    // The fix removes the placeholder and adds the real code: the listing
+    // still names the removed path, and it is no longer a stub.
+    let fixed = vec![
+        common::stub_check::Changed {
+            path: "modules/stock_sync/placeholder/index.js".to_string(),
+            status: "removed".to_string(),
+            patch: "@@ -1,3 +0,0 @@\n-exports.handler = async (event) => {\n-  return { ok: true };\n-};\n"
+                .to_string(),
+        },
+        common::stub_check::Changed {
+            path: "modules/stock_sync/index.js".to_string(),
+            status: "added".to_string(),
+            patch: "@@ -0,0 +1 @@\n+exports.handler = async (event) => syncStock(event.date);\n"
+                .to_string(),
+        },
+    ];
+    assert!(common::stub_check::stubs(&fixed).is_empty());
+    // A diff that couldn't be listed is never offered unread.
+    let unread = Facts {
+        stubs: Vec::new(),
+        diff_unread: true,
+        ..f.clone()
+    };
+    assert!(ready::offer_blocked(&unread).is_some());
+    assert!(matches!(ready::decide(&unread), Decision::Wait { .. }));
     // The mechanical check sits right before GitHub's ready-for-review, in
     // the one place that asks for it.
     let src = include_str!("../ready.rs");
