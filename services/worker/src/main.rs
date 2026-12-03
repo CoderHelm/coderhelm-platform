@@ -466,18 +466,26 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
     match message {
         models::WorkerMessage::Ticket(msg) => {
             info!(team_id = %msg.team_id, ticket_id = %msg.ticket_id, "Starting ticket run");
+            let started = passes::plan_continue::step_began();
+            let team_id = msg.team_id.clone();
             if let Err(e) = passes::orchestrate_ticket(&state, msg).await {
                 // Already handled there: the run is failed with this reason
                 // and the ticket told (a test holds orchestrate_ticket to it).
                 error!(error = %common::run_fail::error_text(&*e), "Ticket run failed");
             }
+            // An ending the end gate refused while the plan owes a
+            // repository leaves the run running with no step: the owed
+            // step is queued now (`plan_continue::after_step`).
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
         }
         models::WorkerMessage::Feedback(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Processing feedback");
             let team_id = msg.team_id.clone();
             let run_id = msg.run_id.clone();
             let retry_msg = msg.clone();
+            let started = passes::plan_continue::step_began();
             let round = passes::feedback::run(&state, msg).await;
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
             // What people wrote on the ticket while the round worked is
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
@@ -653,7 +661,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Resuming run from webhook event");
             let (team_id, run_id) = (msg.team_id.clone(), msg.run_id.clone());
             let waiting = msg.clone();
+            let started = passes::plan_continue::step_began();
             let resumed = passes::resume::run(&state, msg).await;
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = resumed {
                 // GitHub refusing for a while (its hourly limit, a 5xx, no

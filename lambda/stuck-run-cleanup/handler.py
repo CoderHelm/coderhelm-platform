@@ -91,6 +91,14 @@ STEP_QUEUED_FIELD = "step_queued_at"
 MAX_STEP_QUEUED_HOURS = int(os.environ.get("MAX_STEP_QUEUED_HOURS", "6"))
 ROUND_SWEEP_GRACE_SECONDS = 300
 
+# A run whose plan still owes a repository (services/common/src/plan_repos.rs,
+# `plan_owed`) and that sits in "running" with no step is the worker's own
+# plan sweep's to restart (services/worker/src/passes/plan_continue.rs,
+# ORPHAN_LEASE_SECS, 20 minutes): this sweep leaves it alone for longer, and
+# still ends it past this if the worker never did. A test there reads it.
+PLAN_OWED_FIELD = "plan_owed"
+MAX_PLAN_ORPHAN_MINUTES = 60
+
 # The absolute ceiling of a run. Mirrors services/worker/src/passes/run_ceiling.rs
 # (a test there reads these lines). The worker refuses a run over it at its one
 # entry point and at every model call; this reads the same counts from outside
@@ -492,6 +500,21 @@ def step_queued(run, now):
     return now < queued + timedelta(hours=MAX_STEP_QUEUED_HOURS)
 
 
+def plan_owed_wait(run, now):
+    """True while a "running" run that owes a repository of its plan is the
+    worker's plan sweep's to restart, not this sweep's to end."""
+    try:
+        owed = int(run.get(PLAN_OWED_FIELD) or 0)
+    except (TypeError, ValueError):
+        owed = 0
+    if owed <= 0:
+        return False
+    updated = _parse_time(run.get("updated_at") or run.get("created_at"))
+    if updated is None:
+        return False
+    return now < updated + timedelta(minutes=MAX_PLAN_ORPHAN_MINUTES)
+
+
 def over_ceiling(run):
     """(code, what) when the run is over its ceiling, else None."""
     def num(name):
@@ -733,7 +756,7 @@ def handler(event, context):
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
-            "step_queued_at, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, "
+            "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             + ", ".join(WAIT_FIELDS)
         ),
@@ -770,6 +793,10 @@ def handler(event, context):
                 continue
             if status == "running" and step_queued(item, now):
                 # Its next step is queued and hasn't started.
+                continue
+            if status == "running" and plan_owed_wait(item, now):
+                # Its plan owes a repository: the worker's plan sweep
+                # queues that step first.
                 continue
             if updated and updated < cutoff:
                 stuck_runs.append(item)
