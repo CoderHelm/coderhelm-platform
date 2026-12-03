@@ -1275,6 +1275,77 @@ pub struct ReviewSession {
     /// Null while it runs, when it ended without one, and on older sessions.
     #[schema(example = "REVIEW#acme/web#000318#2026-10-22T14:20:05+00:00")]
     pub review_sk: Option<String>,
+    /// The checks the review ran on the change in a sandbox, once they ran.
+    /// Null while it runs, when it ran none, and on older sessions.
+    pub verification: Option<SessionVerification>,
+    /// What the review's model calls cost, in US dollars. Null on sessions
+    /// from before it was kept.
+    #[schema(example = 0.84)]
+    pub cost_usd: Option<f64>,
+    /// This session read one part of a large pull request and the review
+    /// goes on in a new session; the verdict comes with the last part.
+    #[schema(example = false)]
+    pub goes_on: bool,
+}
+
+/// The review's verification run: each command it ran on the change, and
+/// what it left to the pull request's CI.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SessionVerification {
+    /// `passed`, `failed` (a check the change made fail; it holds the
+    /// merge), `incomplete` (some of it couldn't run: CoderHelm's own
+    /// problem, never a hold) or `off` (the repository's reviews don't run
+    /// checks).
+    #[schema(example = "incomplete")]
+    pub outcome: String,
+    /// Each command the review ran, in order.
+    pub checks: Vec<SessionCheck>,
+    /// Why the run as a whole couldn't run; empty when it ran.
+    #[schema(example = "")]
+    pub note: String,
+    /// What wasn't run here, and why.
+    #[schema(example = json!(["`e2e/login.spec.ts`: end-to-end tests run against a preview, so the pull request's CI result stands for them"]))]
+    pub left_out: Vec<String>,
+}
+
+/// One command of the verification run.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SessionCheck {
+    /// `install`, `check` or `test`.
+    #[schema(example = "test")]
+    pub kind: String,
+    /// The package's folder, `.` for the root.
+    #[schema(example = ".")]
+    pub dir: String,
+    /// The command, as it ran in the package's folder.
+    #[schema(example = "npx vitest run src/auth/limits.test.ts")]
+    pub cmd: String,
+    /// `passed`, `failed`, `couldnt_run` or `skipped`.
+    #[schema(example = "passed")]
+    pub result: String,
+    /// Why it failed or couldn't run; empty when it passed.
+    #[schema(example = "")]
+    pub why: String,
+}
+
+/// Pure: the verification run a session holds, as the API returns it.
+fn verification_of(item: &HashMap<String, AttributeValue>) -> Option<SessionVerification> {
+    common::review_session::verification_of(item).map(|v| SessionVerification {
+        outcome: v.outcome,
+        checks: v
+            .checks
+            .into_iter()
+            .map(|c| SessionCheck {
+                kind: c.kind,
+                dir: c.dir,
+                cmd: c.cmd,
+                result: c.result,
+                why: c.why,
+            })
+            .collect(),
+        note: v.note,
+        left_out: v.left_out,
+    })
 }
 
 /// Pure: the session in `item` as `team_id` sees it. `None` for a record
@@ -1329,6 +1400,9 @@ fn session_of(
         activity_dropped: common::review_session::activity_dropped(item),
         overview: overview_of(item),
         review_sk: common::review_session::review_sk_of(item),
+        verification: verification_of(item),
+        cost_usd: common::review_session::cost_usd_of(item),
+        goes_on: common::review_session::goes_on_of(item),
     })
 }
 
@@ -1777,6 +1851,51 @@ mod tests {
         .unwrap();
         assert!(s.as_object().unwrap().contains_key("review_sk"));
         assert!(s["review_sk"].is_null());
+    }
+
+    #[test]
+    fn a_session_returns_its_checks_its_cost_and_whether_it_goes_on() {
+        use common::review_session as rs;
+        let old = serde_json::to_value(
+            session_of(&session_item("t", "done", 2_000), "t", 9_999).unwrap(),
+        )
+        .unwrap();
+        // Older sessions: null, never missing, and not a part.
+        assert!(old["verification"].is_null());
+        assert!(old["cost_usd"].is_null());
+        assert_eq!(old["goes_on"], false);
+
+        let mut it = session_item("t", "done", 2_000);
+        it.insert(
+            rs::VERIFICATION.into(),
+            rs::verification_value(&rs::VerificationRecord {
+                outcome: rs::VERIFY_INCOMPLETE.into(),
+                checks: vec![rs::CheckRun {
+                    kind: "test".into(),
+                    dir: ".".into(),
+                    cmd: "npx vitest run a.test.ts".into(),
+                    result: rs::CHECK_COULDNT_RUN.into(),
+                    why: "the test runner isn't installed".into(),
+                }],
+                note: String::new(),
+                left_out: vec!["e2e/a.spec.ts: runs against a preview".into()],
+            }),
+        );
+        it.insert(rs::COST_MICRO_USD.into(), attr_n(840_000));
+        it.insert(rs::GOES_ON.into(), AttributeValue::Bool(true));
+        let s = serde_json::to_value(session_of(&it, "t", 9_999).unwrap()).unwrap();
+        assert_eq!(s["verification"]["outcome"], "incomplete");
+        assert_eq!(s["verification"]["checks"][0]["result"], "couldnt_run");
+        assert_eq!(
+            s["verification"]["checks"][0]["cmd"],
+            "npx vitest run a.test.ts"
+        );
+        assert_eq!(
+            s["verification"]["left_out"][0],
+            "e2e/a.spec.ts: runs against a preview"
+        );
+        assert_eq!(s["cost_usd"], 0.84);
+        assert_eq!(s["goes_on"], true);
     }
 
     #[test]

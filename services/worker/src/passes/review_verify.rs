@@ -606,6 +606,8 @@ pub struct Verification {
     pub outcome: Outcome,
     /// The review's Verification section.
     pub md: String,
+    /// The same run as data, for the review's session page.
+    pub record: common::review_session::VerificationRecord,
 }
 
 impl Verification {
@@ -627,7 +629,46 @@ impl Verification {
         Self {
             outcome: Outcome::Incomplete,
             md,
+            record: common::review_session::VerificationRecord {
+                outcome: Outcome::Incomplete.word().to_string(),
+                checks: Vec::new(),
+                note: why.trim().trim_end_matches('.').to_string(),
+                left_out: left_out.to_vec(),
+            },
         }
+    }
+}
+
+impl Outcome {
+    /// The outcome's word on the session record: `passed`, `failed` or
+    /// `incomplete`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Outcome::Passed => common::review_session::VERIFY_PASSED,
+            Outcome::Failed => common::review_session::VERIFY_FAILED,
+            Outcome::Incomplete => common::review_session::VERIFY_INCOMPLETE,
+        }
+    }
+}
+
+/// One step's result as the session page shows it.
+fn check_run(step: &Step, read: &StepRead) -> common::review_session::CheckRun {
+    use common::review_session as rs;
+    let (result, why) = match read {
+        StepRead::Passed => (rs::CHECK_PASSED, String::new()),
+        StepRead::Failed(code) => (rs::CHECK_FAILED, format!("it exited with code {code}")),
+        StepRead::Own(why) => (rs::CHECK_COULDNT_RUN, why.clone()),
+        StepRead::Skipped => (
+            rs::CHECK_SKIPPED,
+            "its install didn't finish, so it didn't run".to_string(),
+        ),
+    };
+    rs::CheckRun {
+        kind: step.kind.word().to_string(),
+        dir: step.dir.clone(),
+        cmd: step.cmd.clone(),
+        result: result.to_string(),
+        why,
     }
 }
 
@@ -693,8 +734,11 @@ pub fn judge(plan: &Plan, changed: &[String], output: &str) -> Verification {
     let mut passed: Vec<&Step> = Vec::new();
     let mut failed: Vec<(&Step, i32, String)> = Vec::new();
     let mut own: Vec<(&Step, String)> = Vec::new();
+    let mut checks = Vec::new();
     for (step, (code, text)) in plan.steps.iter().zip(&results) {
-        match read_step(step.kind, &step.deps, *code, text, changed) {
+        let read = read_step(step.kind, &step.deps, *code, text, changed);
+        checks.push(check_run(step, &read));
+        match read {
             StepRead::Passed => passed.push(step),
             StepRead::Own(why) => own.push((step, why)),
             StepRead::Skipped => {}
@@ -745,7 +789,17 @@ pub fn judge(plan: &Plan, changed: &[String], output: &str) -> Verification {
         }
     }
     notes(&mut md, &plan.left_out);
-    Verification { outcome, md }
+    let record = common::review_session::VerificationRecord {
+        outcome: outcome.word().to_string(),
+        checks,
+        note: String::new(),
+        left_out: plan.left_out.clone(),
+    };
+    Verification {
+        outcome,
+        md,
+        record,
+    }
 }
 
 #[cfg(test)]
