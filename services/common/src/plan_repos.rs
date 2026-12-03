@@ -274,7 +274,8 @@ mod tests {
         match p.next() {
             Next::Person(who) => {
                 assert_eq!(who.code(), "grant");
-                assert!(who.line().contains("acme/bookstore-api"), "{}", who.line());
+                // The hand-off's words stay out of the test's own output.
+                assert!(who.line().contains("acme/bookstore-api"));
             }
             other => panic!("{other:?}"),
         }
