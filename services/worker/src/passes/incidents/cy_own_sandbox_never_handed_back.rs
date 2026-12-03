@@ -135,6 +135,7 @@ fn playwrights_browsers_come_through_the_proxys_mirror_and_are_kept() {
         lint: false,
         runner: Some(common::e2e::test_package::Runner::Playwright),
         files: Vec::new(),
+        workspace_root: false,
     };
     let repeat =
         common::e2e::test_package::repeat_cmd(&pkg, &["tests/a.spec.ts".into()], 20, None).unwrap();

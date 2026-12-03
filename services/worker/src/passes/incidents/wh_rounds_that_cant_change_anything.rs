@@ -191,10 +191,18 @@ fn the_ci_loop_reads_the_ticket_before_it_claims_a_round_and_never_retries_a_no_
     let read = src
         .find("common::red_reach::before_round(&red, &readings)")
         .expect("read before the round");
-    let claim = src[read..]
-        .find("claim_auto_fix_slot(")
-        .expect("the claim after it");
-    assert!(claim < 2500, "read right before the fix budget is claimed");
+    // The cycle's budget starts with its progress check (the stall
+    // record), then the claim: both after the read.
+    let budget = src[read..]
+        .find("check_and_record_stall(state")
+        .expect("the progress check after it");
+    assert!(budget < 2500, "read right before the fix budget is claimed");
+    assert!(
+        src[read + budget..]
+            .find("claim_auto_fix_slot")
+            .expect("the claim")
+            < 2000
+    );
     // Every round is asked for the typed verdict.
     assert!(src.contains("feedback.push_str(common::red_reach::ASK);"));
     assert_eq!(src.matches("+ common::red_reach::ASK").count(), 2);

@@ -59,6 +59,8 @@ const MAX_PLAN: usize = 200;
 #[async_trait::async_trait]
 pub trait Env: Send + Sync {
     async fn open_pulls(&self) -> Result<Vec<Value>, Error>;
+    /// One pull request as GitHub has it now.
+    async fn pull(&self, pr: u64) -> Result<Value, Error>;
     async fn timeline(&self, pr: u64) -> Result<Vec<Value>, Error>;
     /// Why CoderHelm's own work holds this pull request, if it does.
     async fn held(&self, pr: &Value) -> Option<String>;
@@ -77,6 +79,9 @@ pub trait Env: Send + Sync {
     fn budget_low(&self) -> bool;
     /// The pause between writes.
     async fn pause(&self);
+    /// CoderHelm's own problem with this pull request's label: an internal
+    /// alert for its maintainers, never a to-do for the team.
+    async fn own_problem(&self, pr: u64, text: &str);
 }
 
 /// One logged action.
@@ -100,6 +105,11 @@ pub struct Inputs {
     pub cursor: usize,
     /// Change things on GitHub (false: a dry run or a preview).
     pub act: bool,
+    /// Take CoderHelm's own label off a pull request that is active again,
+    /// even in a dry run: the label is CoderHelm's to tidy, and a team that
+    /// went back to "Preview only" after labels went on still gets them off.
+    /// Only the dashboard's preview changes nothing at all.
+    pub tidy: bool,
 }
 
 /// What one repository's sweep did and found.
@@ -258,13 +268,19 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
             continue;
         }
         let labels = labels_of(pr);
-        let label_on = labels.iter().any(|l| l.eq_ignore_ascii_case(&cfg.label));
-        let last = stale::last_activity(pr, &timeline, &cfg.label);
+        // The label as the pull request spells it: GitHub's names keep the
+        // case they were made with.
+        let on_pr = labels
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(&cfg.label))
+            .cloned();
+        let label_on = on_pr.is_some();
         let marked = label_on.then(|| {
             // A label with no `labeled` event read (the record is gone):
             // the grace period starts now.
             stale::marked(&timeline, &cfg.label).unwrap_or((inp.now, false))
         });
+        let last = stale::last_activity_since_mark(pr, &timeline, &cfg.label, marked.map(|m| m.0));
         let author = pr["user"]["login"].as_str().unwrap_or("");
         let base_exempt = stale::Exemption {
             cfg,
@@ -341,7 +357,8 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
                     }
                 }
                 env.pause().await;
-                if let Err(e) = env.comment(number, &cfg.warn_comment()).await {
+                let head = pr["head"]["sha"].as_str().unwrap_or("");
+                if let Err(e) = env.comment(number, &cfg.warn_comment_at(head)).await {
                     warn!(pr = number, error = %e, "stale PRs: the warning comment failed");
                 }
                 env.pause().await;
@@ -351,11 +368,12 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
                     .push(item(pr, "wait", "marked stale", &last, Some(closes_at)));
             }
             Plan::Unmark { why } => {
-                if !inp.act {
+                if !inp.act && !inp.tidy {
                     out.items.push(item(pr, "unmark", why, &last, None));
                     continue;
                 }
-                match env.remove_label(number, &cfg.label).await {
+                let name = on_pr.as_deref().unwrap_or(&cfg.label);
+                match unlabel(env, number, name).await {
                     Ok(()) => {
                         env.pause().await;
                         out.unstaled += 1;
@@ -366,7 +384,11 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
                         break;
                     }
                     Err(e) => {
-                        warn!(pr = number, error = %e, "stale PRs: could not take the label off")
+                        env.own_problem(
+                            number,
+                            &format!("the stale label couldn't be taken off ({why}): {e}"),
+                        )
+                        .await;
                     }
                 }
             }
@@ -438,6 +460,74 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
     Ok(out)
 }
 
+/// Takes the label off, once: a label already gone (GitHub's 404) is done.
+async fn unlabel(env: &dyn Env, pr: u64, label: &str) -> Result<(), Error> {
+    match env.remove_label(pr, label).await {
+        Err(e) if !is_rate_limit(&e) && e.to_string().contains("404") => Ok(()),
+        r => r,
+    }
+}
+
+/// What a pull request's activity did to its stale label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unstale {
+    /// CoderHelm's label came off.
+    Removed,
+    /// Nothing to take off: no stale label, or a person's.
+    Left(String),
+    /// Taking it off failed: CoderHelm's own problem, alerted.
+    Failed(String),
+}
+
+/// Activity on one pull request, from its webhook (a push, a review, a
+/// comment, ready for review): CoderHelm's stale label comes off at once,
+/// in every mode, read from the pull request as it is now. A person's
+/// label stays theirs. The hourly sweep is the backstop for an event that
+/// never arrived.
+pub async fn on_activity(env: &dyn Env, cfg: &StaleConfig, number: u64, what: &str) -> Unstale {
+    let pr = match env.pull(number).await {
+        Ok(p) => p,
+        Err(e) => {
+            let text =
+                format!("the pull request couldn't be read to take the stale label off: {e}");
+            env.own_problem(number, &text).await;
+            return Unstale::Failed(text);
+        }
+    };
+    if pr["state"].as_str().is_some_and(|s| s != "open") {
+        return Unstale::Left("not open".into());
+    }
+    let Some(name) = labels_of(&pr)
+        .into_iter()
+        .find(|l| l.eq_ignore_ascii_case(&cfg.label))
+    else {
+        return Unstale::Left("no stale label".into());
+    };
+    let timeline = match env.timeline(number).await {
+        Ok(t) => t,
+        Err(e) => {
+            let text = format!("the timeline couldn't be read to take the stale label off: {e}");
+            env.own_problem(number, &text).await;
+            return Unstale::Failed(text);
+        }
+    };
+    if !stale::unmark_on_activity(stale::marked(&timeline, &cfg.label)) {
+        return Unstale::Left("a person put the label on".into());
+    }
+    let why = format!("{what} after it was marked");
+    match unlabel(env, number, &name).await {
+        Ok(()) => {
+            env.log(entry(&pr, Action::Unstaled, &why)).await;
+            Unstale::Removed
+        }
+        Err(e) => {
+            let text = format!("the stale label couldn't be taken off ({why}): {e}");
+            env.own_problem(number, &text).await;
+            Unstale::Failed(text)
+        }
+    }
+}
+
 // ── The real environment ────────────────────────────────────────────
 
 struct Live<'a> {
@@ -459,6 +549,12 @@ impl Env for Live<'_> {
     async fn open_pulls(&self) -> Result<Vec<Value>, Error> {
         self.github
             .list_open_pulls_all(self.owner, self.name, MAX_PAGES)
+            .await
+    }
+
+    async fn pull(&self, pr: u64) -> Result<Value, Error> {
+        self.github
+            .get_pull_request(self.owner, self.name, pr)
             .await
     }
 
@@ -537,6 +633,17 @@ impl Env for Live<'_> {
 
     async fn pause(&self) {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+
+    async fn own_problem(&self, pr: u64, text: &str) {
+        super::own_problems::alert(
+            self.state,
+            self.team_id,
+            "",
+            "stale_label",
+            &format!("{}#{pr}: {text}", self.repo()),
+        )
+        .await;
     }
 }
 
@@ -983,6 +1090,62 @@ pub async fn preview(state: &WorkerState, msg: &StalePrsPreviewMessage) {
     }
 }
 
+/// A pull request's activity from its webhook: CoderHelm's stale label
+/// comes off now ([`on_activity`]), whatever the team's mode.
+pub async fn activity(state: &WorkerState, msg: &StalePrsPreviewMessage) {
+    let cfg = team_settings(state, &msg.team_id).await.for_repo(&msg.repo);
+    let Some((owner, name)) = msg.repo.split_once('/') else {
+        return;
+    };
+    let Some(iid) = super::review_reminder::team_installation_id(state, &msg.team_id).await else {
+        super::own_problems::alert(
+            state,
+            &msg.team_id,
+            "",
+            "stale_label",
+            &format!(
+                "{}#{}: no GitHub installation to take the stale label off",
+                msg.repo, msg.pr
+            ),
+        )
+        .await;
+        return;
+    };
+    let github = match GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        iid,
+        &state.http,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            super::own_problems::alert(
+                state,
+                &msg.team_id,
+                "",
+                "stale_label",
+                &format!("{}#{}: GitHub client: {e}", msg.repo, msg.pr),
+            )
+            .await;
+            return;
+        }
+    };
+    let env = Live {
+        state,
+        github,
+        team_id: &msg.team_id,
+        owner,
+        name,
+    };
+    let what = if msg.activity.is_empty() {
+        "activity"
+    } else {
+        msg.activity.as_str()
+    };
+    let r = on_activity(&env, &cfg, msg.pr, what).await;
+    info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, result = ?r, "stale PRs: activity read");
+}
+
 async fn sweep_one(
     state: &WorkerState,
     team_id: &str,
@@ -1007,6 +1170,7 @@ async fn sweep_one(
     };
     let inputs = Inputs {
         act: cfg.enabled && !cfg.dry_run && !preview,
+        tidy: !preview,
         kept_open: kept_open(state, team_id, repo).await,
         cursor: if preview {
             0
@@ -1067,6 +1231,13 @@ mod tests {
         async fn open_pulls(&self) -> Result<Vec<Value>, Error> {
             Ok(self.pulls.clone())
         }
+        async fn pull(&self, pr: u64) -> Result<Value, Error> {
+            self.pulls
+                .iter()
+                .find(|p| p["number"].as_u64() == Some(pr))
+                .cloned()
+                .ok_or_else(|| "404 Not Found".into())
+        }
         async fn timeline(&self, pr: u64) -> Result<Vec<Value>, Error> {
             let mut n = self.reads.lock().unwrap();
             *n += 1;
@@ -1107,6 +1278,12 @@ mod tests {
             self.budget_low
         }
         async fn pause(&self) {}
+        async fn own_problem(&self, pr: u64, _text: &str) {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("own problem #{pr}"));
+        }
     }
 
     fn now() -> DateTime<Utc> {
@@ -1138,6 +1315,7 @@ mod tests {
             kept_open: HashMap::new(),
             cursor: 0,
             act,
+            tidy: act,
         }
     }
 

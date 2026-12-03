@@ -3054,11 +3054,53 @@ pub async fn run(
                 .await;
             }
         }
-        let over_cycle = cycle >= MAX_CI_FIX_CYCLES;
+        // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
+        // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
+        // churning the PR and hand it to a human — this fires long before the
+        // coarse cycle cap above.
+        let (idle, stalled) =
+            check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text).await;
+        if stalled {
+            warn!(
+                run_id = msg.run_id,
+                "CI fixes stalled on the same failure — the PR stays a draft with what fails"
+            );
+            return hand_off_red_ci(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &PrRef {
+                    owner: &repo_owner,
+                    repo: &repo_name,
+                    branch: &branch,
+                    number: pr_number,
+                    url: &pr_url,
+                },
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+                super::GaveUp::Stalled,
+                &excerpt_line,
+                &["the same failure came back after each fix".to_string()],
+                "CoderHelm's fixes kept meeting the same failure after it tried another route: CoderHelm's own dead end, and its maintainers were alerted. CI's result stands on this branch.",
+            )
+            .await;
+        }
+
+        // Another cycle while the fixes make progress (`run_round`'s rule):
+        // past the usual count only while the last cycle changed what fails.
+        let over_cycle = !run_round::ci_cycle_goes_on(cycle as u32, MAX_CI_FIX_CYCLES as u32, idle);
         // Atomically claim a shared auto-fix slot (skipped when the cycle cap has
         // already tripped, so we don't consume a slot on the way out).
-        let claimed =
-            !over_cycle && super::claim_auto_fix_slot(state, &msg.team_id, &msg.run_id).await;
+        let claimed = !over_cycle
+            && super::claim_auto_fix_slot_upto(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                run_round::ci_push_cap(super::MAX_AUTO_FIX_PUSHES, idle),
+            )
+            .await;
         if over_cycle || !claimed {
             warn!(
                 run_id = msg.run_id,
@@ -3082,39 +3124,7 @@ pub async fn run(
                 super::GaveUp::Budget,
                 &excerpt_line,
                 &[format!("{cycle} fix cycle(s) on this pull request")],
-                "CoderHelm's fix budget for this run is spent: fix the failing check on this branch, or re-run it if it isn't the change's.",
-            )
-            .await;
-        }
-
-        // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
-        // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
-        // churning the PR and hand it to a human — this fires long before the
-        // coarse cycle cap above.
-        if check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text).await {
-            warn!(
-                run_id = msg.run_id,
-                "CI fixes stalled on the same failure — the PR stays a draft with what fails"
-            );
-            return hand_off_red_ci(
-                state,
-                &msg,
-                &ticket_msg,
-                &github,
-                &PrRef {
-                    owner: &repo_owner,
-                    repo: &repo_name,
-                    branch: &branch,
-                    number: pr_number,
-                    url: &pr_url,
-                },
-                &usage,
-                wall_clock_secs(created_at, &start),
-                &events,
-                super::GaveUp::Stalled,
-                &excerpt_line,
-                &["the same failure came back after each fix".to_string()],
-                "A person looks at the failing check: CoderHelm's fixes keep meeting the same failure.",
+                "CoderHelm's fix cycles for this run are spent after its fixes stopped making progress: CoderHelm's own limit, and its maintainers were alerted. CI's result stands on this branch.",
             )
             .await;
         }
@@ -3129,7 +3139,12 @@ pub async fn run(
             &failing_wf,
         );
         let ledger = super::push_checks::load_ledger(state, &msg.team_id, &msg.run_id).await;
-        if let Some(stop) = ledger.stop(&failing_keys) {
+        // Only when the last cycle made no progress elsewhere: while other
+        // failures change, the loop goes on by its next route.
+        if let Some(stop) = ledger
+            .stop(&failing_keys)
+            .filter(|_| run_round::test_cap_stops(idle))
+        {
             let error = evidence
                 .as_ref()
                 .map(|e| e.error.clone())
@@ -3813,7 +3828,7 @@ pub async fn run(
                                 &excerpt_line,
                                 &tried,
                                 &format!(
-                                    "The fix lives in this repository, but {why_here}: a person reads the failing check's report (its test name and error are above) and fixes it on this branch.",
+                                    "The fix lives in this repository, but {why_here}, and the lockfile repair was its other route: CoderHelm's own dead end, and its maintainers were alerted. The failing check's report (its test name and error) is above.",
                                 ),
                             )
                             .await;
@@ -4008,7 +4023,7 @@ pub async fn run(
                 super::GaveUp::NoProgress,
                 &excerpt_line,
                 &["fixes stopped changing the code (same files, same bytes)".to_string()],
-                "A person looks at the failing check: CoderHelm's fixes stopped changing the code.",
+                "CoderHelm's fixes stopped changing the code after it tried another route: CoderHelm's own dead end, and its maintainers were alerted. CI's result stands on this branch.",
             )
             .await;
         }
@@ -6928,12 +6943,14 @@ fn collect_review_feedback(events: &[RunEvent]) -> String {
 /// Compare the current failure against the stored one, persist the update, and
 /// return true if the run has STALLED (same failure repeating → halt). The pure
 /// decision (`stall_decision` / `ci_failure_signature`) is unit-tested.
+/// Records this cycle's failure against the last one: the cycles in a row
+/// without progress, and whether that many stops the loop.
 async fn check_and_record_stall(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     failure_text: &str,
-) -> bool {
+) -> (u32, bool) {
     let current_sig = ci_failure_signature(failure_text);
     let item = state
         .dynamo
@@ -6976,7 +6993,7 @@ async fn check_and_record_stall(
         .expression_attribute_values(":c", attr_n(new_stall as u64))
         .send()
         .await;
-    halt
+    (new_stall, halt)
 }
 
 /// After a fix lands: decide whether it moved the code at all (tree before
@@ -8806,6 +8823,11 @@ async fn hand_off_red_ci(
         super::CiOutcome::HandedOff(why),
     )
     .await;
+    // A loop that ends on its own count, a dead end or its own fault is
+    // CoderHelm's own problem, typed and alerted: never a person's to-do.
+    if let Some(p) = why.own_problem(needed) {
+        super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+    }
     mark_events_processed(state, &msg.run_id, events).await;
     let checks = failing_workflows(events);
     if red_ci_ending(&ticket_msg.ticket_id) == RedCiEnding::NoteAndReady {

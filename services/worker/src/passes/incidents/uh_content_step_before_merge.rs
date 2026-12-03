@@ -111,10 +111,18 @@ fn the_ci_loop_reads_the_gap_before_it_claims_a_fix_round() {
     let read = src
         .find("content_verdict(state, &msg.team_id")
         .expect("read");
-    let claim = src[read..]
-        .find("claim_auto_fix_slot(")
-        .expect("the claim after it");
-    assert!(claim < 4000, "read right before the fix budget is claimed");
+    // The cycle's budget starts with its progress check (the stall
+    // record), then the claim: both after the read.
+    let budget = src[read..]
+        .find("check_and_record_stall(state")
+        .expect("the progress check after it");
+    assert!(budget < 4000, "read right before the fix budget is claimed");
+    assert!(
+        src[read + budget..]
+            .find("claim_auto_fix_slot")
+            .expect("the claim")
+            < 2000
+    );
     let finish = fn_src(src, "\nasync fn finish_awaits_content(");
     assert!(finish.contains("GaveUp::AwaitsContent"));
     assert!(finish.contains("mark_pr_ready("));

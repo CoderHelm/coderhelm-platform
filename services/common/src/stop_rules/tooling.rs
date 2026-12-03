@@ -853,6 +853,7 @@ mod tests {
             lint: true,
             runner: None,
             files: vec![],
+            workspace_root: false,
         }
     }
 
@@ -900,6 +901,7 @@ mod tests {
             &p,
             test_package::check_steps(&TestPackage {
                 files: vec!["tests/a.spec.ts".into()],
+                workspace_root: false,
                 ..p.clone()
             })
             .unwrap(),
@@ -1127,6 +1129,7 @@ mod tests {
             &pkg("e2e", Manager::Pnpm, Some("pnpm-lock.yaml")),
             test_package::check_steps(&TestPackage {
                 files: vec!["tests/a.spec.ts".into()],
+                workspace_root: false,
                 ..pkg("e2e", Manager::Pnpm, Some("pnpm-lock.yaml"))
             })
             .unwrap(),
