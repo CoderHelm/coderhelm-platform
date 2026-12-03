@@ -131,8 +131,50 @@ pub async fn with_run_allowance<F: std::future::Future>(
     RUN_ALLOWANCE.scope(allowance, fut).await
 }
 
-/// A model call's cost, against the current allowance.
+/// What one piece of work's model calls cost, whatever allowance holds
+/// them: a review job reads it when it ends, for its session page.
+#[derive(Default)]
+pub struct SpendTally {
+    /// Millionths of a dollar.
+    micro: std::sync::atomic::AtomicU64,
+}
+
+impl SpendTally {
+    /// Dollars spent so far.
+    pub fn usd(&self) -> f64 {
+        self.micro.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+tokio::task_local! {
+    static SPEND_TALLY: std::sync::Arc<SpendTally>;
+}
+
+/// Dollars the current tally counted since this was last asked, and zero
+/// outside one: a review job adds it to its session as it ends.
+pub fn take_spend_tally() -> f64 {
+    SPEND_TALLY
+        .try_with(|t| t.micro.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
+        .unwrap_or(0.0)
+}
+
+/// Runs `fut` with what its model calls cost added to `tally`.
+pub async fn with_spend_tally<F: std::future::Future>(
+    tally: std::sync::Arc<SpendTally>,
+    fut: F,
+) -> F::Output {
+    SPEND_TALLY.scope(tally, fut).await
+}
+
+/// A model call's cost, against the current allowance (and the current
+/// tally, when there is one).
 pub fn note_run_spend(cost_usd: f64) {
+    let _ = SPEND_TALLY.try_with(|t| {
+        t.micro.fetch_add(
+            (cost_usd.max(0.0) * 1e6) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
     let _ = RUN_ALLOWANCE.try_with(|a| {
         let micro = (cost_usd.max(0.0) * 1e6) as u64;
         a.left
@@ -1492,6 +1534,26 @@ pub fn counts_cache_enabled(team_setting: Option<bool>, env_default: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_tally_counts_what_its_work_spent_inside_any_allowance() {
+        let tally = std::sync::Arc::new(SpendTally::default());
+        with_spend_tally(tally.clone(), async {
+            note_run_spend(0.25);
+            let allowance = std::sync::Arc::new(RunAllowance::new(10.0));
+            with_run_allowance(allowance, async { note_run_spend(0.5) }).await;
+            note_run_spend(-1.0);
+            assert!((take_spend_tally() - 0.75).abs() < 1e-9);
+            assert_eq!(take_spend_tally(), 0.0);
+            note_run_spend(0.75);
+        })
+        .await;
+        assert_eq!(take_spend_tally(), 0.0);
+        assert!((tally.usd() - 0.75).abs() < 1e-9, "{}", tally.usd());
+        // Spend outside it isn't its own.
+        note_run_spend(3.0);
+        assert!((tally.usd() - 0.75).abs() < 1e-9);
+    }
     use serde_json::json;
 
     /// A store whose first `conflicts` writes lose a transaction race.
