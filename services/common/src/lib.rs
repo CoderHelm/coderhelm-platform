@@ -39,9 +39,15 @@ pub mod nfr_check;
 /// Each acceptance criterion traced to the code, the tests and the proof.
 pub mod trace;
 
+/// How a person addresses CoderHelm in a GitHub comment (every name and
+/// the links GitHub makes of them), and what the comment asks.
+pub mod address;
 /// Expiring once-only claims (dedup markers, leases) on the settings table.
 /// Shared so every claim compares its expiry the same way.
 pub mod claim;
+/// A person's command acknowledged at once (👀) and again when it is
+/// answered (🚀); a refused one gets one short reply.
+pub mod review_ack;
 // The customer details guard: public pull request text carries no install's
 // identifiers, read from CoderHelm's own records and kept in memory only.
 pub mod customer_guard;

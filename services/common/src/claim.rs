@@ -87,6 +87,29 @@ pub async fn extend(dynamo: &DynamoClient, table: &str, pk: &str, sk: &str, ttl_
         .await;
 }
 
+/// When the live claim `(pk, sk)` was taken (RFC 3339), if one is held.
+pub async fn claimed_at(dynamo: &DynamoClient, table: &str, pk: &str, sk: &str) -> Option<String> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(pk.to_string()))
+        .key("sk", AttributeValue::S(sk.to_string()))
+        .send()
+        .await
+        .ok()?;
+    let item = out.item()?;
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let live = item
+        .get("ttl")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|ttl| ttl >= now);
+    if !live {
+        return None;
+    }
+    item.get("claimed_at").and_then(|v| v.as_s().ok()).cloned()
+}
+
 /// Drop a claim so the same action can run again. Best-effort.
 pub async fn release(dynamo: &DynamoClient, table: &str, pk: &str, sk: &str) {
     let _ = dynamo

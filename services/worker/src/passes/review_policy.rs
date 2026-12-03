@@ -112,6 +112,22 @@ pub fn deferred_ask(msg: &crate::models::ReviewMessage) -> Option<crate::models:
     Some(next)
 }
 
+/// Whether the review holding `head`'s per-commit claim is still to post:
+/// the claim was taken after the newest finished review of `head` (or there
+/// is none). A claim older than that review belongs to the review that
+/// finished; it only keeps the window shut. A claim time that can't be read
+/// counts as running when no review of `head` finished, as before.
+pub fn claim_still_running(claimed_at: Option<&str>, records: &[ReviewRecord], head: &str) -> bool {
+    let Some(last) = review_of_head(records, head) else {
+        return true;
+    };
+    let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    match (claimed_at.and_then(parse), parse(&last.created_at)) {
+        (Some(claimed), Some(finished)) => claimed > finished,
+        _ => false,
+    }
+}
+
 /// CoderHelm's finished review of `head`, if it has one (newest first).
 pub fn review_of_head<'a>(records: &'a [ReviewRecord], head: &str) -> Option<&'a ReviewRecord> {
     records.iter().find(|r| {
