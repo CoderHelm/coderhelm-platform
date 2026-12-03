@@ -4151,14 +4151,17 @@ impl<'a> WriteToolExecutor<'a> {
                     })
                     .collect();
                 let paths: Vec<String> = o.changed.iter().map(|(p, _)| p.clone()).collect();
+                // A new file the build left executable is committed executable.
+                let sources = crate::clients::git_mode::archive_sources(&o.executable);
                 match self
                     .github
-                    .batch_write(
+                    .batch_write_from(
                         &self.owner,
                         &self.repo,
                         &self.branch,
                         &self.commit_message("chore: regenerate generated files (codegen)"),
                         &ops,
+                        &sources,
                     )
                     .await
                 {
