@@ -4463,7 +4463,7 @@ impl GitHubClient {
         );
         match self.get(&url).await {
             Ok(v) => Ok(Some(v)),
-            Err(e) if e.to_string().contains("404") => Ok(None),
+            Err(e) if is_not_found(&*e) => Ok(None),
             Err(e) => Err(e),
         }
     }

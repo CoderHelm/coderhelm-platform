@@ -9551,6 +9551,29 @@ pub(crate) enum GaveUp {
 }
 
 impl GaveUp {
+    /// The ending as CoderHelm's own problem, typed: its fix count, a dead
+    /// end (the same failure, fixes that change nothing) or its own fault.
+    /// `None` for an ending a reason outside CoderHelm owns (the base, an
+    /// unrelated test, content, a change outside the repository, a
+    /// permission): those are typed where they are read.
+    pub(crate) fn own_problem(self, text: &str) -> Option<common::person_only::OwnProblem> {
+        use common::person_only::{OwnProblem, OwnSubject};
+        let subject = match self {
+            GaveUp::Budget => OwnSubject::Budget,
+            GaveUp::Stalled | GaveUp::NoChange | GaveUp::NoProgress => OwnSubject::Unnamed,
+            GaveUp::FixError => OwnSubject::Tooling,
+            GaveUp::RedOnBase
+            | GaveUp::UnrelatedTest
+            | GaveUp::AwaitsContent
+            | GaveUp::NeedsOutside
+            | GaveUp::NeedsPermission => return None,
+        };
+        Some(OwnProblem {
+            subject,
+            text: format!("CI fix loop ended ({}): {text}", self.as_str()),
+        })
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             GaveUp::Budget => "budget",

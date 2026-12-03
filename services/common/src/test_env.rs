@@ -455,7 +455,8 @@ fn safe_path(p: &str) -> bool {
 /// place CoderHelm narrows a runner: pytest and `python -m unittest` take
 /// the path, Vitest and Jest take it as a filter (they print "no test files
 /// found" when it matches nothing, never a pass), `go test` takes the
-/// file's package, `cargo test` an integration test's target. A runner's
+/// file's package, `cargo test` an integration test's target, `node --test`
+/// the file in place of its paths. A runner's
 /// own flags after it are dropped with the rest of the line.
 pub fn narrow(cmd: &str, file: &str) -> Option<String> {
     if !safe_path(file) {
@@ -485,6 +486,17 @@ pub fn narrow(cmd: &str, file: &str) -> Option<String> {
         }
         if base == "jest" {
             return Some(format!("{} {file}", prefix(i)));
+        }
+        // Node's own runner: `node [--import tsx] --test [paths]` takes the
+        // file in place of its paths, its flags before `--test` kept.
+        if base == "node" || base == "tsx" {
+            let stop = low[i + 1..]
+                .iter()
+                .position(|w| matches!(w.as_str(), "&&" | ";" | "||" | "|"))
+                .map_or(low.len(), |p| i + 1 + p);
+            if let Some(t) = low[i + 1..stop].iter().position(|w| w == "--test") {
+                return Some(format!("{} {file}", prefix(i + 1 + t)));
+            }
         }
         if w == "go" && low.get(i + 1).is_some_and(|n| n == "test") && file.ends_with("_test.go") {
             let dir = file.rsplit_once('/').map_or(".", |(d, _)| d);
@@ -695,6 +707,14 @@ pub fn script_files(env: Option<&TestEnv>, tree: &[String], files: &[String]) ->
             add(join(&d, "package.json"));
         }
     }
+    // The runner configs that say who runs each file
+    // (`e2e::test_owner`), and the root manifest a workspace is read from.
+    for f in files {
+        for c in crate::e2e::test_owner::configs_for(tree, f) {
+            add(c);
+        }
+    }
+    add("package.json".to_string());
     for p in tree
         .iter()
         .filter(|p| p.ends_with("/package.json") && !p.contains("node_modules/"))
@@ -721,8 +741,19 @@ pub fn package_test_command(
     } else {
         file.strip_prefix(&format!("{dir}/"))?
     };
-    for script in ["test:unit", "test:run", "test"] {
-        let Some(body) = v["scripts"][script].as_str() else {
+    // The usual names first, then any other script whose runner takes one
+    // file (an end-to-end package's `unit` script beside its `test`).
+    let mut names: Vec<String> = ["test:unit", "test:run", "test"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(o) = v["scripts"].as_object() {
+        let mut rest: Vec<&String> = o.keys().filter(|k| !names.contains(k)).collect();
+        rest.sort();
+        names.extend(rest.into_iter().cloned());
+    }
+    for script in &names {
+        let Some(body) = v["scripts"][script.as_str()].as_str() else {
             continue;
         };
         let (at, body) =

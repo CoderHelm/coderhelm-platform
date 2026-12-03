@@ -734,12 +734,20 @@ pub struct CustomerGuardMessage {
     pub attempt: u32,
 }
 
-/// One repository's stale pull request preview (`common::stale_prs`).
+/// One repository's stale pull request preview (`common::stale_prs`), or,
+/// with `pr`, activity on one of its pull requests that takes CoderHelm's
+/// stale label off at once (`worker::passes::stale_prs::on_activity`).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct StalePrsPreviewMessage {
     pub team_id: String,
     /// `owner/name`.
     pub repo: String,
+    /// The pull request that saw activity (0: the repository's preview).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pr: u64,
+    /// What the activity was, in plain words ("a review").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
 }
 
 /// One repo of a Setup run to analyze.
