@@ -721,6 +721,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 looked_at = watch.looked_at,
                 acted = ?watch.acted,
                 descriptions_rebuilt = ?watch.caught_up,
+                merges_woken = ?watch.merges_woken,
                 "Pull request watch sweep done"
             );
             // A sweep GitHub's budget skipped looks again once the budget

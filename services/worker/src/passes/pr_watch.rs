@@ -1385,6 +1385,10 @@ pub struct SweepReport {
     /// `owner/repo#pr` for each description the catch-up rebuilt by this
     /// writer (`description::WRITER`).
     pub caught_up: Vec<String>,
+    /// `owner/repo#pr` for each merge gate the backstop woke: approved and
+    /// green at its head, with no event that re-evaluated it
+    /// (`await_merge::sweep_stalled`).
+    pub merges_woken: Vec<String>,
 }
 
 /// The sweep's scan: finished runs with a pull request, changed inside the
@@ -1459,6 +1463,9 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
                 .push(format!("{}/{}#{}: {act:?}", c.owner, c.repo, c.pr));
         }
     }
+    // Every pull request's merge gate, a run's or not: one approved and
+    // green that no event re-evaluated is woken once for its head.
+    report.merges_woken = super::await_merge::sweep_stalled(state, &mut budget, &mut clients).await;
     report.caught_up = catch_up(state, &mut budget, &mut clients).await;
     report.skipped_installations = budget.skipped();
     report.retry_in = budget.retry_in();

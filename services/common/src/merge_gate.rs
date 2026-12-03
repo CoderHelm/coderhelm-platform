@@ -107,6 +107,207 @@ pub fn wakes_on_review(state: &str) -> bool {
     )
 }
 
+// ─── Waking on CI from any app, and the sweep ───────────────────────────────
+
+/// Why an arming is a wake (`AwaitMergeMessage::wake`): CI finished on the
+/// head, the sweep found the PR approved and green, or a repeat delivery of
+/// a review CoderHelm already did.
+pub const WAKE_CI: &str = "ci";
+pub const WAKE_SWEEP: &str = "sweep";
+pub const WAKE_REVIEW: &str = "review";
+
+/// One wake collapses every CI completion on a head inside this window
+/// (dozens of check runs finish together), so two events at once evaluate
+/// the gate once.
+pub const WAKE_WINDOW_SECS: u64 = 30;
+/// A wake reaches the worker this long after its claim, never sooner than
+/// the window closes: it reads every completion the window collapsed.
+pub const WAKE_DELAY_SECS: i32 = 30;
+/// A gate still bound to a head and polling it (its state written within
+/// this long) reads CI on its own: a wake for that head adds nothing.
+pub const LIVE_CHAIN_SECS: i64 = 270;
+/// The sweep looks only at a gate nothing has touched for this long: longer
+/// than any poll or people re-check delay, so a live chain is never in it.
+pub const SWEEP_IDLE_SECS: i64 = 20 * 60;
+/// The sweep wakes a head once in this long (the gate record's lifetime):
+/// it never loops on a PR the gate then declines.
+pub const SWEEP_CLAIM_SECS: u64 = 30 * 86_400;
+/// How long one merge attempt on a head holds off another tick's.
+pub const MERGE_CLAIM_SECS: u64 = 120;
+
+/// Claim of one wake window for a head.
+pub fn wake_claim_sk(owner: &str, repo: &str, pr: u64, head: &str) -> String {
+    format!("MERGEGATEWAKE#{owner}/{repo}#{pr:06}#{head}")
+}
+
+/// Claim of the sweep's one wake for a head.
+pub fn sweep_claim_sk(owner: &str, repo: &str, pr: u64, head: &str) -> String {
+    format!("MERGEGATESWEPT#{owner}/{repo}#{pr:06}#{head}")
+}
+
+/// Claim of one merge attempt on a head.
+pub fn merge_claim_sk(owner: &str, repo: &str, pr: u64, head: &str) -> String {
+    format!("MERGEGATEMERGE#{owner}/{repo}#{pr:06}#{head}")
+}
+
+/// Pure: `owner`, `repo` and the PR number of a gate record's sort key.
+pub fn parse_record_sk(sk: &str) -> Option<(String, String, u64)> {
+    let rest = sk.strip_prefix(SK_PREFIX)?;
+    let (repo, pr) = rest.rsplit_once('#')?;
+    let (owner, name) = repo.split_once('/')?;
+    let pr: u64 = pr.parse().ok()?;
+    (!owner.is_empty() && !name.is_empty() && pr > 0).then(|| (owner.into(), name.into(), pr))
+}
+
+/// What a CI completion on `event_head` does to a PR's gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiWake {
+    /// The gate waits on CI for this head: wake it.
+    Wake,
+    /// Wake it only when CoderHelm's verdict for this head is APPROVE: the
+    /// gate was left waiting for that approval, or bound to another head
+    /// (its review's arming ran before the head moved to it, or a repeat
+    /// delivery of the review dropped the arming).
+    IfApproved,
+    /// Never: finished, stopped by a person, or a conflict CI can't clear.
+    Leave,
+}
+
+/// Pure: a completed check run, check suite, commit status or workflow run
+/// on `event_head`, from any app, against the PR's gate record. Waking is
+/// only ever a re-evaluation: the gate itself merges only on CoderHelm's
+/// approval of the exact head and every check passed.
+pub fn ci_wake(record_state: &str, record_head: &str, stopped: bool, event_head: &str) -> CiWake {
+    if event_head.is_empty()
+        || stopped
+        || matches!(record_state, STATE_MERGED | STATE_CLOSED | STATE_STOPPED)
+    {
+        return CiWake::Leave;
+    }
+    if record_head == event_head {
+        if wakes_on_ci(record_state) {
+            return CiWake::Wake;
+        }
+        if record_state == STATE_CONFLICT {
+            return CiWake::Leave;
+        }
+    }
+    CiWake::IfApproved
+}
+
+/// Pure: may a wake start a new chain? Not while a chain on the same head
+/// is polling CI: it reads the completion on its own next poll.
+pub fn wake_starts(record_state: &str, record_head: &str, msg_head: &str, idle_secs: i64) -> bool {
+    !(record_state == STATE_WAITING_CI && record_head == msg_head && idle_secs < LIVE_CHAIN_SECS)
+}
+
+/// Pure: does the sweep look at this gate record? Every gate still open and
+/// idle; a person's stop, a conflict and a finished PR are left as they are.
+pub fn sweep_looks(record_state: &str, stopped: bool, idle_secs: i64) -> bool {
+    !stopped
+        && !matches!(
+            record_state,
+            STATE_MERGED | STATE_CLOSED | STATE_STOPPED | STATE_CONFLICT
+        )
+        && idle_secs >= SWEEP_IDLE_SECS
+}
+
+/// Pure: does the sweep wake the gate on the PR's current head? Only an
+/// open PR that CoderHelm approved at that head and whose every check passed.
+pub fn sweep_wakes(open: bool, verdict_at_head: Option<&str>, ci_green: bool) -> bool {
+    open && verdict_at_head == Some("APPROVE") && ci_green
+}
+
+/// Epoch seconds a gate record was last touched: its arming or its last
+/// state write, whichever is later.
+pub fn last_touched(item: &HashMap<String, AttributeValue>) -> i64 {
+    let armed = item
+        .get("armed_at")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<i64>().ok())
+        .unwrap_or(0);
+    let updated = item
+        .get("updated_at")
+        .and_then(|v| v.as_s().ok())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or(0);
+    armed.max(updated)
+}
+
+/// What a wake is sent with, from the gate record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTarget {
+    pub base_branch: String,
+    pub self_authored: bool,
+}
+
+/// CI finished on `head` for this PR (any app's check run, check suite,
+/// commit status or workflow run): should the gate be woken? Reads the
+/// gate record (no record: auto-merge never armed, nothing to do), applies
+/// [`ci_wake`], reads CoderHelm's verdict when that depends on it, and takes
+/// the head's wake window ([`wake_claim_sk`]), so a burst of completions
+/// wakes it once. `Some` = send one wake, [`WAKE_DELAY_SECS`] from now.
+#[allow(clippy::too_many_arguments)]
+pub async fn wake_on_ci(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Option<WakeTarget>, BoxError> {
+    if pr == 0 || head.is_empty() {
+        return Ok(None);
+    }
+    let item = read(dynamo, table, team_id, &record_sk(owner, repo, pr)).await?;
+    if item.is_empty() {
+        return Ok(None);
+    }
+    let text = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    match ci_wake(
+        &state_of(&item),
+        &text("head_sha"),
+        stopped(&item).is_some(),
+        head,
+    ) {
+        CiWake::Leave => return Ok(None),
+        CiWake::Wake => {}
+        CiWake::IfApproved => {
+            let verdict =
+                bot_verdict_at_head(dynamo, table, team_id, owner, repo, pr, head).await?;
+            if verdict.as_deref() != Some("APPROVE") {
+                return Ok(None);
+            }
+        }
+    }
+    let claim = crate::claim::claim(
+        dynamo,
+        table,
+        team_id,
+        &wake_claim_sk(owner, repo, pr, head),
+        WAKE_WINDOW_SECS,
+    )
+    .await;
+    if !claim.won_or_failed_open() {
+        return Ok(None);
+    }
+    Ok(Some(WakeTarget {
+        base_branch: text("base_branch"),
+        self_authored: item
+            .get("self_authored")
+            .and_then(|v| v.as_bool().ok())
+            .copied()
+            .unwrap_or(false),
+    }))
+}
+
 /// Icons of the status comment's checklist lines (done, waiting, blocked).
 pub const ICON_DONE: &str = "✅";
 pub const ICON_WAITING: &str = "⏳";
