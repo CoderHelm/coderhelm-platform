@@ -2030,16 +2030,17 @@ pub(crate) fn base_merge_line(base: &str, outcome: &BaseMerge) -> (Mark, String)
         BaseMerge::Unresolved { files } if !files.is_empty() => (
             Mark::Blocked,
             format!(
-                "Merge conflict with `{base}` that needs a person's call: {}. Nothing was pushed; \
-                 the review of the commit that resolves it starts auto-merge again",
+                "Merge conflict with `{base}` in {} that the automatic merge couldn't settle. \
+                 Nothing was pushed; the review of the commit that resolves it starts auto-merge \
+                 again",
                 code_list(files)
             ),
         ),
         BaseMerge::Unresolved { .. } => (
             Mark::Blocked,
             format!(
-                "Merge conflict with `{base}` that needs a person's call. Nothing was pushed; \
-                 the review of the commit that resolves it starts auto-merge again"
+                "Merge conflict with `{base}` that the automatic merge couldn't settle. Nothing \
+                 was pushed; the review of the commit that resolves it starts auto-merge again"
             ),
         ),
         BaseMerge::CannotPush => (
