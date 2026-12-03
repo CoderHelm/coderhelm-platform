@@ -1,4 +1,4 @@
-//! xl. The owner commented `@CoderHelm re-review` on a person's pull
+//! xm. The owner commented `@CoderHelm re-review` on a person's pull
 //! request and nothing visibly happened. He asked again, pasting the
 //! mention, and GitHub's editor had turned it into the link it rendered:
 //! `https://github.com/CoderHelm re-review`. That comment wasn't read as
