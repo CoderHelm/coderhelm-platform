@@ -267,7 +267,11 @@ fn method<'a>(src: &'a str, head: &str) -> &'a str {
 fn every_writer_reads_the_mode_it_writes() {
     let gh = include_str!("../../clients/github.rs");
     let fn_src = method;
-    let batch = fn_src(gh, "pub async fn batch_write(");
+    let plain = fn_src(gh, "pub async fn batch_write(");
+    assert!(
+        plain.contains(".batch_write_from(owner, repo, branch, message, files, &HashMap::new())")
+    );
+    let batch = fn_src(gh, "pub async fn batch_write_from(");
     assert!(batch.contains(".entries_at(owner, repo, &branch_sha, &write_paths)"));
     assert!(batch.contains("git_mode::overlay("));
     assert!(batch.contains("git_mode::with_trailer("));
@@ -462,4 +466,72 @@ fn the_repair_is_claimed_capped_and_never_forced() {
     assert!(!one.contains("move_with_lease"));
     assert!(!one.contains("move_scratch_ref"));
     assert_eq!(mode_repair::WINDOW_DAYS, 30);
+}
+
+/// A codegen build's archive with Unix modes: `(path, text, mode)`.
+fn archive(files: &[(&str, &str, u32)]) -> Vec<u8> {
+    use std::io::Write;
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut ar = tar::Builder::new(gz);
+    for (path, data, mode) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(*mode);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        ar.append_data(&mut h, format!("./{path}"), data.as_bytes())
+            .unwrap();
+    }
+    let mut out = ar.into_inner().unwrap().finish().unwrap();
+    out.flush().unwrap();
+    out
+}
+
+/// A codegen build writes a new executable script next to a plain file:
+/// the archive's executable bit reaches the commit, so the new script is
+/// executable; a plain file stays plain, and a path already on the branch
+/// keeps the branch's mode whatever the archive says.
+#[test]
+fn a_new_file_a_build_left_executable_is_committed_executable() {
+    use crate::clients::sandbox;
+    let bytes = archive(&[
+        ("bin/generate-client.sh", "#!/bin/sh\necho ok\n", 0o755),
+        ("src/gen/types.ts", "export type Id = string;\n", 0o644),
+        ("scripts/lint.sh", "#!/bin/sh\n", 0o644),
+    ]);
+    let captured = sandbox::read_archive(&bytes).unwrap();
+    assert_eq!(captured.files.len(), 3);
+    assert_eq!(
+        captured.executable,
+        vec!["bin/generate-client.sh".to_string()]
+    );
+
+    // The branch already has `scripts/lint.sh` executable.
+    let on_branch = tree(&[("scripts/lint.sh", entry(EXECUTABLE, "s0"))]);
+    let sources = git_mode::archive_sources(&captured.executable);
+    let writes = vec![
+        ("bin/generate-client.sh".to_string(), Some("g1".to_string())),
+        ("src/gen/types.ts".to_string(), Some("t1".to_string())),
+        ("scripts/lint.sh".to_string(), Some("s1".to_string())),
+    ];
+    let changes = git_mode::overlay(&writes, &on_branch, &sources).unwrap();
+    assert_eq!(changes[0].1, Some(entry(EXECUTABLE, "g1")));
+    assert_eq!(changes[1].1, Some(entry(FILE, "t1")));
+    assert_eq!(changes[2].1, Some(entry(EXECUTABLE, "s1")));
+
+    // Every commit of a build's output passes the archive's modes on.
+    let implement = include_str!("../implement.rs");
+    assert!(implement.contains("git_mode::archive_sources(&o.executable)"));
+    assert!(implement.contains(".batch_write_from("));
+    let generators = include_str!("../generators.rs");
+    assert_eq!(
+        generators
+            .matches("git_mode::archive_sources(&o.executable)")
+            .count(),
+        2
+    );
+    assert_eq!(generators.matches(".batch_write_from(").count(), 2);
+    let sandbox_src = include_str!("../../clients/sandbox.rs");
+    assert!(sandbox_src.contains("executable: captured.executable,"));
+    assert!(sandbox_src.contains("executable: retry.executable,"));
 }

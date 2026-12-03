@@ -4000,7 +4000,8 @@ impl GitHubClient {
 
     // ─── Batch write (atomic multi-file commit) ─────────────────
 
-    /// Atomic multi-file commit via git trees API.
+    /// Atomic multi-file commit via git trees API: each path keeps its mode,
+    /// and a new one is a plain file ([`Self::batch_write_from`]).
     pub async fn batch_write(
         &self,
         owner: &str,
@@ -4008,6 +4009,21 @@ impl GitHubClient {
         branch: &str,
         message: &str,
         files: &[FileOp],
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.batch_write_from(owner, repo, branch, message, files, &HashMap::new())
+            .await
+    }
+
+    /// [`Self::batch_write`] where a new path takes the mode of its entry
+    /// in `sources` (a file a sandbox build left executable).
+    pub async fn batch_write_from(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        message: &str,
+        files: &[FileOp],
+        sources: &HashMap<String, GitEntry>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // A person's lines on the branch stay theirs: what of this write
         // would undo one is not committed (`hold_for_people`).
@@ -4098,7 +4114,7 @@ impl GitHubClient {
             let existing = self
                 .entries_at(owner, repo, &branch_sha, &write_paths)
                 .await?;
-            let changes = git_mode::overlay(&blobs, &existing, &HashMap::new())?;
+            let changes = git_mode::overlay(&blobs, &existing, sources)?;
             let modes = git_mode::changes(|p| existing.get(p), &changes);
             let blob_entries = changes
                 .iter()

@@ -64,6 +64,26 @@ pub fn new_file(sha: impl Into<String>) -> GitEntry {
     }
 }
 
+/// The source entries of files a sandbox build wrote: each path its archive
+/// marks executable is the source of an executable file, so a new one is
+/// committed executable ([`for_content`]). A path already in the tree keeps
+/// its own mode.
+pub fn archive_sources(executable: &[String]) -> HashMap<String, GitEntry> {
+    executable
+        .iter()
+        .map(|p| {
+            (
+                p.clone(),
+                GitEntry {
+                    mode: EXECUTABLE.to_string(),
+                    kind: "blob".to_string(),
+                    sha: String::new(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// The entry text written at `path` is committed as: the path's mode in the
 /// tree the write is based on (`existing`), else the mode of the file it
 /// was copied from (`source`), else a plain file. `Err` (the refusal the
