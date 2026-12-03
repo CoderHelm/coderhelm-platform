@@ -683,6 +683,8 @@ pub struct SweepReport {
     pub redriven: usize,
     /// Runs waiting on the usage limit started again once it allowed runs.
     pub woken: usize,
+    /// Runs that went on to build the rest of their plan.
+    pub plans: usize,
 }
 
 /// The first start of each release (its code version) sends one self-heal
@@ -885,6 +887,9 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     // Runs waiting on the usage limit: started again once it allows runs
     // (raised, cleared, or a new month).
     report.woken = super::run_wake::wake_limit_waits(state).await;
+    // Runs whose plan still owes a repository (and finished runs from
+    // before the record kept the plan): each builds what it owes.
+    report.plans = super::plan_continue::sweep(state).await;
     info!(
         failed = report.failed,
         waiting = report.waiting,
@@ -893,6 +898,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
         skipped = report.skipped,
         redriven = report.redriven,
         woken = report.woken,
+        plans = report.plans,
         "Self-heal sweep done"
     );
     report

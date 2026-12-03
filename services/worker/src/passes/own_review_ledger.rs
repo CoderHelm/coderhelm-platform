@@ -701,6 +701,7 @@ impl Ledger {
     /// Records `items` as CoderHelm's notes ([`Settled::Noted`]): its own
     /// rounds left them open for `why`. The pull request lists them and goes
     /// ready; the review no longer holds the draft on them.
+    #[cfg(test)]
     pub fn note(&mut self, items: &[String], why: &str) {
         for item in items {
             if self.find_mut(item).is_none() {
@@ -796,6 +797,7 @@ fn round_ending(blocked: &[Blocker]) -> RoundEnding {
 /// The deferred note for findings CoderHelm's own rounds left open (`why`):
 /// listed on the pull request, which is marked ready. Never a person's
 /// to-do: it says what CoderHelm did and what is left.
+#[cfg(test)]
 pub fn note_lines(items: &[String], why: &str) -> Vec<String> {
     items
         .iter()
@@ -869,6 +871,7 @@ pub fn instruction(approach: &Approach, focus: &[String]) -> String {
 
 /// The deferred lines for the pull request: each item with its person-gate
 /// reason, and each item the ticket rules out with its words.
+#[cfg(test)]
 pub fn settled_lines(
     deferred: &[(String, String)],
     by_ticket: &[(String, String)],
@@ -890,6 +893,65 @@ pub fn settled_lines(
         .collect()
 }
 
+/// What a settle comes to under the rule that only a typed person-only
+/// reason defers (`common::person_only::PersonOnly`, from the person gate's
+/// code and words). `Ok`: the lines to list, every deferral typed (the ones
+/// the ticket rules out are settled, not deferred). `Err`: CoderHelm's own
+/// lines: a finding whose words name no reason only a person has, or that
+/// CoderHelm's rounds left open (a note). Those are never deferred and never
+/// a person's: the run keeps its review open as its own limit and its
+/// maintainers are alerted.
+pub fn typed_settle(
+    ledger: &Ledger,
+    deferred: &[(String, String)],
+    by_ticket: &[(String, String)],
+    noted: &[(String, String)],
+) -> Result<Vec<String>, Vec<String>> {
+    let mut lines = Vec::new();
+    let mut own = Vec::new();
+    for (item, words) in deferred {
+        match ledger.person_of(item) {
+            Some(Ok(p)) => lines.push(format!("{item}: needs a person ({})", p.line())),
+            Some(Err(o)) => own.push(format!("{item}: {}", o.line())),
+            None => own.push(format!(
+                "{item}: CoderHelm's own to finish, no reason only a person has ({words})"
+            )),
+        }
+    }
+    for (item, why) in noted {
+        own.push(format!(
+            "{item}: CoderHelm's own to finish, left open after its rounds ({why})"
+        ));
+    }
+    if !own.is_empty() {
+        return Err(own);
+    }
+    lines.extend(
+        by_ticket
+            .iter()
+            .map(|(i, q)| format!("{i}: not done, the ticket rules it out (\"{q}\")")),
+    );
+    Ok(lines)
+}
+
+impl Ledger {
+    /// The typed hand-off for `item`'s person-gate reason, when its track
+    /// claims one: `Err` when the words name CoderHelm's own limit.
+    pub fn person_of(
+        &self,
+        item: &str,
+    ) -> Option<Result<common::person_only::PersonOnly, common::person_only::OwnProblem>> {
+        let t = self.findings.iter().find(|t| same_finding(&t.item, item))?;
+        let (code, what) = match &t.settled {
+            Some(Settled::Deferred { reason, what }) => (reason.as_str(), what.as_str()),
+            _ if !t.person_reason.is_empty() => (t.person_reason.as_str(), t.person_what.as_str()),
+            _ => return None,
+        };
+        let what = if what.trim().is_empty() { item } else { what };
+        Some(common::person_only::parse(code, what))
+    }
+}
+
 /// What the completion guard decides for a run about to be marked
 /// completed with its pull request, from its own review's latest verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -899,13 +961,11 @@ pub enum Completion {
     /// Its review still asks for changes on the head: the run goes back to
     /// its checks and its review, not to "completed".
     Continue(String),
-    /// It asked for changes on the head after every approach CoderHelm
-    /// has: CoderHelm's own limit, never a person's to-do. What is open is
-    /// listed on the pull request as a deferred note with this, and the
-    /// pull request is marked ready.
-    Defer(String),
-    /// A deferred finding has no reason only a person can give: never
-    /// "completed" on it.
+    /// Never "completed": a deferred finding has no reason only a person
+    /// can give, or its review still asks for changes after every approach
+    /// CoderHelm has. CoderHelm's own limit, never a person's to-do and
+    /// never deferred: the run stops naming what its review still asks for
+    /// (`Stop::ReviewOpen`), and its maintainers are alerted.
     Hold(String),
 }
 
@@ -928,18 +988,24 @@ pub fn completion(verdict: Option<(&str, &str)>, head: &str, ledger: &Ledger) ->
     if !changes {
         return Completion::Complete;
     }
-    // What the review still asks for is CoderHelm's own notes, listed on the
-    // ready pull request: nothing more to do, and nothing approved over.
-    let noted = ledger
+    let short = head.get(..7).unwrap_or(head);
+    // What the review still asks for is only CoderHelm's own notes: never
+    // "completed" over it, and never deferred (only a person-only reason
+    // defers).
+    let noted: Vec<&Track> = ledger
         .findings
         .iter()
-        .any(|t| matches!(t.settled, Some(Settled::Noted { .. })));
-    if noted && ledger.findings.iter().all(|t| t.settled.is_some()) {
-        return Completion::Complete;
+        .filter(|t| matches!(t.settled, Some(Settled::Noted { .. })))
+        .collect();
+    if !noted.is_empty() && ledger.findings.iter().all(|t| t.settled.is_some()) {
+        return Completion::Hold(format!(
+            "CoderHelm's review still asks for changes on `{short}` on what its own rounds left \
+             open: {}",
+            names(&noted)
+        ));
     }
-    let short = head.get(..7).unwrap_or(head);
     if ledger.continues >= MAX_CONTINUES {
-        return Completion::Defer(format!(
+        return Completion::Hold(format!(
             "CoderHelm's review still asks for changes on `{short}` after the run went back to \
              its checks {} times",
             ledger.continues
@@ -950,7 +1016,7 @@ pub fn completion(verdict: Option<(&str, &str)>, head: &str, ledger: &Ledger) ->
         .iter()
         .find(|t| t.settled.is_none() && Ledger::exhausted(t) && t.person_reason.is_empty())
     {
-        return Completion::Defer(format!(
+        return Completion::Hold(format!(
             "CoderHelm's review still asks for changes on `{short}` and every approach on this \
              finding was taken: {}",
             t.item
@@ -1196,10 +1262,11 @@ mod tests {
             Plan::Unfixed { why } => assert!(why.contains("every approach"), "{why}"),
             other => panic!("{other:?}"),
         }
-        // CoderHelm's own limit: listed as its note, never held for a person.
+        // CoderHelm's own limit: never deferred, never held for a person,
+        // never "completed": the run stops naming what its review asks.
         assert!(matches!(
             completion(Some(("REQUEST_CHANGES", "abcdef1234")), "abcdef1234", &l),
-            Completion::Defer(_)
+            Completion::Hold(_)
         ));
     }
 
@@ -1334,7 +1401,7 @@ mod tests {
         };
         assert!(matches!(
             completion(Some(("REQUEST_CHANGES", "h")), "h", &spent),
-            Completion::Defer(_)
+            Completion::Hold(_)
         ));
         let bad = Ledger {
             findings: vec![Track {

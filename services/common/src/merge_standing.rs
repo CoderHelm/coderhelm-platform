@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::person_only::PersonOnly;
+
 /// The run record's field holding the standing, as JSON.
 pub const FIELD: &str = "merge_standing";
 
@@ -47,6 +49,15 @@ pub struct Facts {
     /// GitHub reports the merge blocked by the branch's rules although the
     /// checks are green (`mergeable_state` = `blocked`).
     pub blocked_by_rules: bool,
+    /// Approving reviews from people the repository's rules require on the
+    /// branch ([`approvals_required`]); 0 when not known.
+    pub approvals_required: u32,
+    /// Repositories of the run's plan that still owe their tasks
+    /// (`plan_repos`): the run builds them before anything else.
+    pub plan_owed: Vec<String>,
+    /// The one reason a person is needed for the run's plan: a repository
+    /// CoderHelm can't write to (`plan_repos::Part::person_only`).
+    pub plan_person: Option<PersonOnly>,
 }
 
 /// One standing, as shown.
@@ -67,6 +78,51 @@ pub struct Standing {
     /// GitHub URL); empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub link: String,
+    /// The approving reviews from people the repository's rule requires,
+    /// for `needs_person_approval` and `repo_requires_person_review`; 0
+    /// when not known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub approvals: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// "1 approval", "2 approvals".
+pub fn approvals_words(n: u32) -> String {
+    let n = n.max(1);
+    if n == 1 {
+        "1 approval".into()
+    } else {
+        format!("{n} approvals")
+    }
+}
+
+/// The approving reviews the branch's rules require, from GitHub's rules
+/// for the branch (`GET /repos/{o}/{r}/rules/branches/{b}`) and its classic
+/// protection (`GET .../branches/{b}/protection`), the larger of the two.
+/// 0 when neither names a count.
+pub fn approvals_required(
+    rules: Option<&serde_json::Value>,
+    protection: Option<&serde_json::Value>,
+) -> u32 {
+    let from_rules = rules
+        .and_then(|r| r.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|r| r["type"].as_str() == Some("pull_request"))
+                .filter_map(|r| r["parameters"]["required_approving_review_count"].as_u64())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let from_protection = protection
+        .and_then(|p| {
+            p["required_pull_request_reviews"]["required_approving_review_count"].as_u64()
+        })
+        .unwrap_or(0);
+    from_rules.max(from_protection).min(u64::from(u32::MAX)) as u32
 }
 
 impl Standing {
@@ -77,7 +133,13 @@ impl Standing {
             next: next.to_string(),
             needs_person,
             link,
+            approvals: 0,
         }
+    }
+
+    fn with_approvals(mut self, n: u32) -> Standing {
+        self.approvals = n;
+        self
     }
 
     pub fn to_json(&self) -> String {
@@ -103,10 +165,52 @@ pub fn branch_rules_url(repo: &str) -> String {
     format!("https://github.com/{repo}/settings/branches")
 }
 
+/// GitHub's page where an organization's owner sets an app's repository
+/// access.
+pub fn app_access_url(repo: &str) -> String {
+    let owner = repo.split('/').next().unwrap_or(repo);
+    format!("https://github.com/organizations/{owner}/settings/installations")
+}
+
+impl Standing {
+    /// The typed hand-off this standing waits on (#930's
+    /// `person_only::PersonOnly`): the repository's approval rule, the
+    /// team's auto-merge rule, or a repository CoderHelm can't write to.
+    /// `None` for everything CoderHelm does itself. A standing names a
+    /// person (`needs_person`) only when this is `Some` ([`decide`]).
+    pub fn person_only(&self) -> Option<PersonOnly> {
+        use crate::person_only::{admit, Grantor, Want};
+        match self.code.as_str() {
+            "needs_person_approval" | "repo_requires_person_review" => admit(
+                Want::Approval,
+                &format!(
+                    "{} from a person, required by the repository's rule",
+                    approvals_words(self.approvals)
+                ),
+            )
+            .ok(),
+            "auto_merge_off" => admit(
+                Want::Approval,
+                "a person on the team merges it: the team's rule turns auto-merge off",
+            )
+            .ok(),
+            "plan_needs_access" => admit(Want::Grant(Grantor::OrgOwner), &self.text).ok(),
+            _ => None,
+        }
+    }
+}
+
 /// The standing of `repo`'s pull request, from the facts, first holder
 /// first. CoderHelm's own work (a review of the head, a fix round, checks)
-/// never asks for a person; only the team's own rules do.
+/// never asks for a person; only the team's own rules do, and only through
+/// the typed hand-off ([`Standing::person_only`]).
 pub fn decide(repo: &str, f: &Facts) -> Standing {
+    let mut s = decide_raw(repo, f);
+    s.needs_person = s.needs_person && s.person_only().is_some();
+    s
+}
+
+fn decide_raw(repo: &str, f: &Facts) -> Standing {
     let none = String::new;
     if f.merged {
         return Standing::new(
@@ -122,6 +226,24 @@ pub fn decide(repo: &str, f: &Facts) -> Standing {
             "closed",
             "The pull request was closed without merging.".into(),
             "Nothing further runs on it.",
+            false,
+            none(),
+        );
+    }
+    // The run's own plan comes first: a repository it still owes is built
+    // before anything about this pull request is asked of anyone.
+    if !f.plan_owed.is_empty() {
+        return Standing::new(
+            "building_plan",
+            format!(
+                "The plan still has tasks in {}: CoderHelm is building them.",
+                f.plan_owed
+                    .iter()
+                    .map(|r| format!("`{r}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+            "Its pull request opens linked to this one, with the order they merge in.",
             false,
             none(),
         );
@@ -170,15 +292,17 @@ pub fn decide(repo: &str, f: &Facts) -> Standing {
                         none(),
                     )
                 } else {
+                    // CoderHelm's own review is CoderHelm's to answer: a
+                    // fix round, or its review reading what its rounds
+                    // settled. Never a person's wait.
                     Standing::new(
                         "review_changes_requested",
                         format!(
-                            "CoderHelm's review asks for changes on `{}`; what it could not fix \
-                             is listed as deferred on the pull request.",
+                            "CoderHelm's review asks for changes on `{}`; CoderHelm takes them \
+                             in its next fix round.",
                             short(sha)
                         ),
-                        "CoderHelm does not merge over its own review; the deferred findings \
-                         say what each needs.",
+                        "The fix is pushed and its review reads the new head.",
                         false,
                         none(),
                     )
@@ -219,6 +343,16 @@ pub fn decide(repo: &str, f: &Facts) -> Standing {
             none(),
         );
     }
+    if let Some(p) = &f.plan_person {
+        return Standing::new(
+            "plan_needs_access",
+            format!("{}.", p.line().trim_end_matches('.')),
+            "Once it is granted, CoderHelm builds that part of the plan and links its pull \
+             request to this one.",
+            true,
+            app_access_url(repo),
+        );
+    }
     if !f.auto_merge {
         return Standing::new(
             "auto_merge_off",
@@ -229,26 +363,43 @@ pub fn decide(repo: &str, f: &Facts) -> Standing {
         );
     }
     if f.require_human_approval && !f.human_approved {
+        let n = f.approvals_required.max(1);
         return Standing::new(
             "needs_person_approval",
-            "This repo's auto-merge setting requires an approving review from a person before \
-             CoderHelm merges."
-                .into(),
+            format!(
+                "This repo's rule requires {} from a person before CoderHelm merges.",
+                approvals_words(n)
+            ),
             "Once a person approves this commit, CoderHelm merges it and follows the deploy.",
             true,
             settings_path(repo),
-        );
+        )
+        .with_approvals(n);
     }
     if f.blocked_by_rules {
-        return Standing::new(
-            "repo_requires_person_review",
-            "Your repo's branch rules block the merge: they require an approving review from a \
-             person (or another rule GitHub enforces on this branch)."
-                .into(),
-            "Once the branch's rules are met, CoderHelm merges it and follows the deploy.",
-            true,
-            branch_rules_url(repo),
-        );
+        return if f.approvals_required > 0 {
+            Standing::new(
+                "repo_requires_person_review",
+                format!(
+                    "Your repo's branch rules require {} from a person before the merge.",
+                    approvals_words(f.approvals_required)
+                ),
+                "Once a person approves this commit, CoderHelm merges it and follows the deploy.",
+                true,
+                branch_rules_url(repo),
+            )
+            .with_approvals(f.approvals_required)
+        } else {
+            Standing::new(
+                "repo_requires_person_review",
+                "Your repo's branch rules block the merge: they require an approving review from \
+                 a person (or another rule GitHub enforces on this branch)."
+                    .into(),
+                "Once the branch's rules are met, CoderHelm merges it and follows the deploy.",
+                true,
+                branch_rules_url(repo),
+            )
+        };
     }
     Standing::new(
         "merging",
@@ -313,7 +464,101 @@ mod tests {
         let s = decide("acme/shop", &f);
         assert_eq!(s.code, "review_changes_requested");
         assert!(!s.needs_person);
-        assert!(s.text.contains("deferred"));
+        assert!(!s.text.contains("deferred") && !s.text.contains("could not"));
+        assert!(s.text.contains("next fix round"), "{}", s.text);
+    }
+
+    #[test]
+    fn a_plan_that_still_owes_a_repo_is_built_before_anything_else() {
+        let mut f = clear();
+        f.own_verdict = Some(("REQUEST_CHANGES".into(), HEAD.into()));
+        f.require_human_approval = true;
+        f.plan_owed = vec!["acme/bookstore-api".into()];
+        let s = decide("acme/bookstore-infra", &f);
+        assert_eq!(s.code, "building_plan");
+        assert!(!s.needs_person);
+        assert!(s.text.contains("`acme/bookstore-api`"), "{}", s.text);
+        assert_eq!(crate::rendered::person_text(&s.text), None);
+    }
+
+    #[test]
+    fn a_repo_coderhelm_cannot_write_to_is_named_as_the_one_reason() {
+        let mut f = clear();
+        f.plan_person = Some(
+            crate::person_only::admit(
+                crate::person_only::Want::Grant(crate::person_only::Grantor::OrgOwner),
+                "Grant the CoderHelm GitHub app write access to acme/bookstore-api",
+            )
+            .unwrap(),
+        );
+        let s = decide("acme/bookstore-infra", &f);
+        assert_eq!(s.code, "plan_needs_access");
+        assert!(s.needs_person);
+        assert!(s.text.contains("acme/bookstore-api"), "{}", s.text);
+        assert_eq!(
+            s.link,
+            "https://github.com/organizations/acme/settings/installations"
+        );
+    }
+
+    /// The owner's rule: nothing says a person is needed without #930's
+    /// typed hand-off.
+    #[test]
+    fn a_person_is_named_only_through_the_typed_hand_off() {
+        let mut all = vec![clear()];
+        for i in 0..9 {
+            let mut f = clear();
+            match i {
+                0 => f.auto_merge = false,
+                1 => f.require_human_approval = true,
+                2 => f.blocked_by_rules = true,
+                3 => {
+                    f.blocked_by_rules = true;
+                    f.approvals_required = 2
+                }
+                4 => f.own_verdict = Some(("REQUEST_CHANGES".into(), HEAD.into())),
+                5 => f.plan_owed = vec!["acme/bookstore-api".into()],
+                6 => {
+                    f.plan_person = crate::person_only::admit(
+                        crate::person_only::Want::Grant(crate::person_only::Grantor::OrgOwner),
+                        "Grant the CoderHelm GitHub app write access to acme/bookstore-api",
+                    )
+                    .ok()
+                }
+                7 => f.draft = true,
+                _ => f.checks_running = true,
+            }
+            all.push(f);
+        }
+        for f in all {
+            let s = decide("acme/bookstore-infra", &f);
+            assert_eq!(s.needs_person, s.person_only().is_some(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_required_approvals_are_counted_from_the_branch_rules() {
+        let rules = serde_json::json!([
+            {"type": "required_status_checks", "parameters": {}},
+            {"type": "pull_request", "parameters": {"required_approving_review_count": 1}}
+        ]);
+        let classic = serde_json::json!({"required_pull_request_reviews": {"required_approving_review_count": 2}});
+        assert_eq!(approvals_required(Some(&rules), None), 1);
+        assert_eq!(approvals_required(Some(&rules), Some(&classic)), 2);
+        assert_eq!(approvals_required(None, None), 0);
+        let mut f = clear();
+        f.require_human_approval = true;
+        f.approvals_required = 1;
+        let s = decide("acme/bookstore-infra", &f);
+        assert_eq!(s.approvals, 1);
+        assert!(s.text.contains("1 approval from a person"), "{}", s.text);
+        let mut g = clear();
+        g.blocked_by_rules = true;
+        g.approvals_required = 2;
+        let s = decide("acme/bookstore-infra", &g);
+        assert_eq!(s.code, "repo_requires_person_review");
+        assert_eq!(s.approvals, 2);
+        assert!(s.text.contains("2 approvals from a person"), "{}", s.text);
     }
 
     #[test]
@@ -331,9 +576,12 @@ mod tests {
         let s = decide("acme/shop", &key);
         assert_eq!(s.code, "needs_person_approval");
         assert!(s.needs_person);
-        assert!(s
-            .text
-            .contains("requires an approving review from a person"));
+        assert!(
+            s.text.contains("requires 1 approval from a person"),
+            "{}",
+            s.text
+        );
+        assert_eq!(s.approvals, 1);
         key.human_approved = true;
         assert_eq!(decide("acme/shop", &key).code, "merging");
 

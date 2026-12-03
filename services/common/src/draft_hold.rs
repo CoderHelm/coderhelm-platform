@@ -234,7 +234,22 @@ impl DraftHold {
     /// anything else, and GitHub refusing to mark it ready, are CoderHelm's
     /// to finish.
     pub fn needs_person(&self) -> bool {
-        self.kind == Kind::Held && self.reasons.iter().any(|r| r.human_only().is_some())
+        self.person_only().is_some()
+    }
+
+    /// The typed hand-off a held pull request waits on
+    /// (`person_only::PersonOnly`, #930's one type for a person's to-do):
+    /// a reason on the human-only list whose words name nothing CoderHelm
+    /// owns. `None` for every other hold: it is CoderHelm's to finish.
+    pub fn person_only(&self) -> Option<crate::person_only::PersonOnly> {
+        if self.kind != Kind::Held {
+            return None;
+        }
+        self.reasons.iter().find_map(|r| {
+            let why = r.human_only()?;
+            let need = format!("{} {}", r.what, r.todo);
+            crate::person_only::of_human_only(why, need.trim()).ok()
+        })
     }
 
     fn pr_words(&self) -> String {

@@ -1390,6 +1390,7 @@ pub mod ownership;
 pub(crate) mod person_gate;
 mod plan;
 pub mod plan_chat;
+pub mod plan_continue;
 pub(crate) mod plan_coverage;
 pub mod plan_execute;
 mod plan_judge;
@@ -5596,6 +5597,26 @@ false,
             .await;
 
             let mut pr_results: Vec<RepoPrResult> = Vec::new();
+            // The plan, repository by repository: what each part built, and
+            // what the run still owes (`common::plan_repos`). Kept on the
+            // run, where the end gate reads it: the run never ends while it
+            // owes a repository CoderHelm can write to.
+            let mut plan_repos = common::plan_repos::PlanRepos {
+                plan_repo: format!("{}/{}", msg.repo_owner, msg.repo_name),
+                parts: plan_result
+                    .repo_tasks
+                    .iter()
+                    .map(|rt| {
+                        let (done, tasks) = common::plan_repos::count_tasks(&rt.tasks);
+                        common::plan_repos::Part {
+                            repo: format!("{}/{}", rt.owner, rt.name),
+                            tasks,
+                            done,
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+            };
 
             // Each repo's branch: the team's pattern plus `-{repo}`, or the
             // branch of the PR already open there for this ticket.
@@ -5680,6 +5701,15 @@ false,
                     if let Err(why) =
                         infra_repo::may_open_pr(state, &provider, &full, implement_deadline).await
                     {
+                        // The one reason a person is needed for this part:
+                        // the team's agent permissions, named
+                        // (`plan_repos::Part::person_only`).
+                        if let Some(part) = plan_repos.part_mut(&full) {
+                            part.no_access = format!(
+                                "Allow CoderHelm's coder to open a pull request in {full} in the team's agent permissions ({why})"
+                            );
+                            part.grantor = "team_admin".into();
+                        }
                         add_progress_note(
                             state,
                             &msg.team_id,
@@ -5756,17 +5786,62 @@ false,
                 }
             }
 
+            // A repository that didn't open its pull request (its plan check
+            // said unfinished, its step ran out, an error) is still owed:
+            // never "a failed repository" the run finishes without.
+            let plan_repos = plan_repos.with_prs(
+                pr_results
+                    .iter()
+                    .map(|p| (format!("{}/{}", p.repo.0, p.repo.1), p.pr_number))
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(|(r, n)| (r.as_str(), *n)),
+            );
+            plan_continue::record(state, &msg.team_id, run_id, &plan_repos).await;
+            if let common::plan_repos::Next::Build(owed) = plan_repos.next() {
+                let handoff = send_next_step(
+                    state,
+                    msg,
+                    run_id,
+                    &format!(
+                        "The plan still has tasks in {}: the next step builds them",
+                        owed.join(" and ")
+                    ),
+                    false,
+                    steps::STEP_DELAY_SECS,
+                )
+                .await;
+                if handoff.continued() {
+                    close_memory(state, agent_memory.take()).await;
+                    return Ok(());
+                }
+                // No step could be queued (the usage limit, the step
+                // ceiling): the run is never written as done or waiting
+                // while it owes them (`run_ending::PLAN_GATE`); the plan
+                // sweep starts it again (`plan_continue::sweep`).
+                warn!(run_id, owed = ?owed, "The plan still owes repositories and no step could be queued");
+            }
+
             if pr_results.is_empty() {
                 close_memory(state, agent_memory.take()).await;
                 return Err("Multi-repo pipeline produced no PRs".into());
             }
 
-            // Each PR names its siblings and the order they merge in (the
-            // plan's repository order).
-            let siblings: Vec<(String, String, u64)> = pr_results
+            // Each PR names its siblings, which part of the plan it is
+            // ("part 1 of 2") and the order they merge in (the plan's
+            // repository order), once every part has its pull request.
+            let mut siblings: Vec<(String, String, u64)> = pr_results
                 .iter()
                 .map(|p| (p.repo.0.clone(), p.repo.1.clone(), p.pr_number))
                 .collect();
+            let order = |o: &str, n: &str| {
+                plan_repos
+                    .parts
+                    .iter()
+                    .position(|p| p.repo.eq_ignore_ascii_case(&format!("{o}/{n}")))
+                    .unwrap_or(usize::MAX)
+            };
+            siblings.sort_by_key(|(o, n, _)| order(o, n));
             pr::link_siblings(&github, &siblings).await;
 
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
