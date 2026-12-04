@@ -206,10 +206,11 @@ fn what_is_left_after_every_approach_is_a_note_on_a_ready_pull_request() {
     let Plan::Unfixed { why } = l.decide(&open, 0.0, 200.0) else {
         panic!("every approach taken");
     };
-    // CoderHelm's limit: its note, never a hold on the run.
+    // CoderHelm's limit: never "completed" over it and never deferred; the
+    // run stops naming what its review asks (never a person's wait).
     assert!(matches!(
         ledger::completion(Some(("REQUEST_CHANGES", HEAD)), HEAD, &l),
-        Completion::Defer(_)
+        Completion::Hold(_)
     ));
     l.note(&open, &why);
     let Plan::Settle {
@@ -254,11 +255,13 @@ fn what_is_left_after_every_approach_is_a_note_on_a_ready_pull_request() {
         },
     );
     assert!(!findings[0].holds_merge());
-    // A completion on that verdict completes: nothing more to do.
-    assert_eq!(
+    // A "changes requested" verdict on the head never completes over
+    // CoderHelm's own notes (only a typed person-only reason defers; xj):
+    // the review reads the head again with them settled.
+    assert!(matches!(
         ledger::completion(Some(("REQUEST_CHANGES", HEAD)), HEAD, &l),
-        Completion::Complete
-    );
+        Completion::Hold(_)
+    ));
     // The pull request: the open-findings section goes, the note is listed,
     // and the ready decision marks it ready.
     let body = format!(
@@ -326,7 +329,9 @@ fn no_coderhelm_limit_holds_the_draft_for_a_person() {
     let ready_src = include_str!("../ready.rs");
     let fix = fn_src(ready_src, "\nasync fn fix_own_findings(");
     assert!(fix.contains("OwnRound::Later(why)") && fix.contains("f.own_fixing = true"));
-    // The in-run ending for findings left after every approach lists them
-    // and finishes, never waiting on a person.
-    assert!(resume.contains("note_own_findings(state, &msg.team_id, &msg.run_id, &own_open, &why)"));
+    // The in-run ending for findings left after every approach is
+    // CoderHelm's own limit through the supervisor's ending: never deferred,
+    // never a person's wait (xj).
+    assert!(resume.contains("end_on_own_limit("));
+    assert!(!resume.contains("note_own_findings("));
 }

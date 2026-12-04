@@ -65,6 +65,10 @@ pub struct TestPackage {
     pub runner: Option<Runner>,
     /// Changed files, relative to `dir`.
     pub files: Vec<String>,
+    /// The repository root that declares a workspace (`pnpm-workspace.yaml`
+    /// or a `workspaces` list): its install is the whole workspace's.
+    #[serde(default)]
+    pub workspace_root: bool,
 }
 
 const LOCKFILES: &[(&str, Manager)] = &[
@@ -231,6 +235,7 @@ pub fn packages_outside(
             lint: has_eslint(tree, &dir, &pj),
             runner: runner_of(&pj),
             files: vec![rel],
+            workspace_root: false,
         });
     }
     out
@@ -286,6 +291,9 @@ pub fn package_of(
         lint: has_eslint(tree, &dir, &pj),
         runner,
         files: vec![rel],
+        workspace_root: dir.is_empty()
+            && (tree.iter().any(|p| p == "pnpm-workspace.yaml")
+                || !workspace_globs(Some(&pj), None).is_empty()),
     })
 }
 
@@ -354,6 +362,12 @@ pub fn install_dir(p: &TestPackage) -> String {
 /// workspace was installed on its own (`cd apps/web && pnpm install
 /// --ignore-workspace --frozen-lockfile`): its folder has no lockfile, so
 /// pnpm stopped with `ERR_PNPM_NO_LOCKFILE` before any test.
+///
+/// The workspace's root installs the whole workspace too
+/// ([`TestPackage::workspace_root`]): a root `check-types` runs every
+/// member's (turbo or `pnpm -r`), and a root install that ignored the
+/// workspace left every member without its `node_modules`, so the review
+/// said its own verification "couldn't run".
 pub fn install_cmd(p: &TestPackage) -> String {
     format!("{}{}", ensure_manager(p.manager), install_only(p))
 }
@@ -375,6 +389,16 @@ fn install_only(p: &TestPackage) -> String {
             },
             Manager::Yarn => "yarn install --ignore-engines --frozen-lockfile".into(),
             Manager::Bun => "bun install --frozen-lockfile".into(),
+        };
+    }
+    if p.workspace_root {
+        let f = if frozen { " --frozen-lockfile" } else { "" };
+        return match p.manager {
+            Manager::Npm if frozen => "npm ci --no-audit --no-fund".into(),
+            Manager::Npm => "npm install --no-audit --no-fund".into(),
+            Manager::Pnpm => format!("pnpm install{f}"),
+            Manager::Yarn => format!("yarn install --ignore-engines{f}"),
+            Manager::Bun => format!("bun install{f}"),
         };
     }
     match p.manager {
@@ -763,6 +787,7 @@ mod tests {
             lint: false,
             runner: None,
             files: vec!["a.spec.ts".into()],
+            workspace_root: false,
         };
         assert_eq!(
             install_cmd(&p),
@@ -850,6 +875,7 @@ mod tests {
             lint: true,
             runner: Some(Runner::Playwright),
             files: vec![],
+            workspace_root: false,
         };
         let specs = vec!["tests/items.spec.ts".to_string()];
         let pw = repeat_cmd(&p, &specs, 20, Some("https://staging.example.com")).unwrap();

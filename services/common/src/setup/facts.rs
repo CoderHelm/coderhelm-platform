@@ -564,7 +564,7 @@ pub fn stale_effect(
         if exempt.is_some() {
             continue;
         }
-        let last = stale::last_activity(pr, timeline, &cfg.label);
+        let last = stale::last_activity(pr, timeline, &cfg.label, None);
         let mark_at = last.at + Duration::days(cfg.stale_days as i64);
         if mark_at > now {
             continue;

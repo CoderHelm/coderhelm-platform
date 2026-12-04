@@ -424,6 +424,9 @@ pub struct Candidate {
     pub owed_proofs: Vec<String>,
     /// The proof's plan for the head, as kept (`proof_routes`), "" when none.
     pub proof_plan: String,
+    /// The run's plan, repository by repository (`plan_repos`), when it
+    /// spans several.
+    pub plan: Option<common::plan_repos::PlanRepos>,
 }
 
 impl Candidate {
@@ -487,6 +490,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         draft_held: item.contains_key(common::draft_hold::FIELD),
         owed_proofs: super::own_review_ledger::of_item(item).owed_proofs(),
         proof_plan: s(common::e2e::proof_routes::FIELD),
+        plan: super::plan_continue::of_item(item),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -808,7 +812,15 @@ async fn perform(
             .await
             {
                 super::resume::OwnRound::Fixing => Performed::Started,
+                // CoderHelm's own limit: alerted, never deferred, never a
+                // person's. Nothing runs on it now; its review keeps asking
+                // and the next code version's look takes it again.
+                super::resume::OwnRound::Own(lines) => {
+                    info!(run_id = %c.run_id, open = lines.len(), "PR watch: CoderHelm's own limit on its review's findings; alerted, not deferred");
+                    Performed::NotStarted
+                }
                 super::resume::OwnRound::Defer(lines) => {
+                    let lines = lines.into_lines();
                     // Every finding left is settled with its own reason (a
                     // person-gate reason, or the ticket's words): listed on
                     // the pull request, and the head reviewed again so its
@@ -1105,9 +1117,37 @@ async fn standing(
     } else {
         false
     };
+    // The approvals the branch's rules require, read with the pull request
+    // (not on a look that kept the last one's reads).
+    let approvals_required =
+        if known_approval.is_none() && seen.open && (cfg.require_human_approval || seen.blocked) {
+            let rules = github
+                .branch_rules(&c.owner, &c.repo, &c.base_branch)
+                .await
+                .ok();
+            let classic = github
+                .branch_protection(&c.owner, &c.repo, &c.base_branch)
+                .await
+                .ok();
+            merge_standing::approvals_required(rules.as_ref(), classic.as_ref())
+        } else {
+            Standing::from_json(&c.standing).map_or(0, |s| s.approvals)
+        };
+    let (plan_owed, plan_person) = match &c.plan {
+        Some(p) => (
+            p.owed(),
+            p.parts
+                .iter()
+                .find_map(common::plan_repos::Part::person_only),
+        ),
+        None => (Vec::new(), None),
+    };
     let standing = merge_standing::decide(
         &format!("{}/{}", c.owner, c.repo),
         &merge_standing::Facts {
+            approvals_required,
+            plan_owed,
+            plan_person,
             merged: seen.merged,
             closed: !seen.open && !seen.merged,
             draft: seen.draft,
@@ -1228,6 +1268,17 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             }
         }
     }
+    // The run's own plan still owes a repository: it builds it before
+    // anything about this pull request is settled (`plan_continue`).
+    if act == Act::Nothing && c.plan.as_ref().is_some_and(|p| !p.owed().is_empty()) {
+        super::plan_continue::continue_if_owed(
+            state,
+            &c.team_id,
+            &c.run_id,
+            "its pull request waits for the rest of the plan",
+        )
+        .await;
+    }
     // Only work an act started now, or a run still in flight, is CoderHelm
     // working: a finished run whose findings were settled is never shown as
     // "a fix round is taking them".
@@ -1274,7 +1325,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     act
 }
 
-fn client(state: &WorkerState, installation_id: u64) -> Option<GitHubClient> {
+pub(crate) fn client(state: &WorkerState, installation_id: u64) -> Option<GitHubClient> {
     GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
@@ -1338,6 +1389,9 @@ pub struct SweepReport {
     /// green at its head, with no event that re-evaluated it
     /// (`await_merge::sweep_stalled`).
     pub merges_woken: Vec<String>,
+    /// `owner/repo#pr` for each pull request whose file modes, dropped by
+    /// an earlier CoderHelm commit, were put back (`mode_repair`).
+    pub modes_restored: Vec<String>,
 }
 
 /// The sweep's scan: finished runs with a pull request, changed inside the
@@ -1416,6 +1470,9 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
     // green that no event re-evaluated is woken once for its head.
     report.merges_woken = super::await_merge::sweep_stalled(state, &mut budget, &mut clients).await;
     report.caught_up = catch_up(state, &mut budget, &mut clients).await;
+    // Open pull requests whose executables or links an earlier CoderHelm
+    // commit turned into plain files get their modes back, once each.
+    report.modes_restored = super::mode_repair::sweep(state, &mut budget, &mut clients).await;
     report.skipped_installations = budget.skipped();
     report.retry_in = budget.retry_in();
     report

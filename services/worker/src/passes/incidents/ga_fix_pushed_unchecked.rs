@@ -206,7 +206,7 @@ fn a_test_red_after_two_pushed_fixes_stops_named_without_a_rollback() {
     assert!(text.contains("nothing was rolled back"));
     // The run had several attempts and a rollback; the stop now comes first.
     let src = include_str!("../resume.rs");
-    let stop_at = src.find("ledger.stop(&failing_keys)").unwrap();
+    let stop_at = src.find(".stop(&failing_keys)").unwrap();
     assert!(stop_at < src.find("// Implement fix").unwrap());
 }
 

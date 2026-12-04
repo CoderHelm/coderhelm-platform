@@ -4662,7 +4662,7 @@
             ]
           },
           "waiting_line": {
-            "description": "What the run's pull request waits on, in one plain line, and\nwhether it is ready for review: \"Waiting on: an approving review from\na person on #12 (this repo requires one before CoderHelm merges).\nReady for review: checks passed, preview checked.\" Built from\n`merge_standing`, `draft_hold` and `preview`. Null before the run\nhas a pull request.",
+            "description": "What the run's pull request waits on, in one plain line, and\nwhether it is ready for review: \"Needs 1 approval from a person\n(repo rule) on #12. Ready for review: checks passed, preview\nchecked.\" Built from\n`merge_standing`, `draft_hold` and `preview`. Null before the run\nhas a pull request.",
             "examples": [
               null
             ],
@@ -5189,6 +5189,13 @@
             ],
             "type": "string"
           },
+          "needs_person": {
+            "description": "A person must act: a reason only a person has (a typed hand-off).\nFalse for every hold CoderHelm settles itself.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
           "pr_number": {
             "description": "The pull request.",
             "examples": [
@@ -5227,7 +5234,8 @@
           "kind",
           "summary",
           "reasons",
-          "pr_number"
+          "pr_number",
+          "needs_person"
         ],
         "type": "object"
       },
@@ -5286,8 +5294,20 @@
       "RunMergeStanding": {
         "description": "Where a run's pull request stands on its way to merge.",
         "properties": {
+          "approvals": {
+            "description": "Approving reviews from people the repository's rule requires\n(`needs_person_approval`, `repo_requires_person_review`). Null when\nnot known.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "code": {
-            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review` or `merging`.",
+            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review`, `building_plan`, `plan_needs_access`\nor `merging`.",
             "examples": [
               "auto_merge_off"
             ],

@@ -94,6 +94,40 @@ pub fn section(criteria: &[String]) -> String {
     )
 }
 
+/// The prompt's section for a pull request that is one part of its
+/// ticket's change (a plan across repositories, `common::plan_repos`): an
+/// acceptance line another part delivers is met there, and a part not built
+/// yet is CoderHelm's to build, never a finding on this pull request. Empty
+/// for a single-repository change.
+pub fn parts_section(
+    this_repo: &str,
+    plan: &common::plan_repos::PlanRepos,
+    prs: &[common::run_prs::RunPr],
+) -> String {
+    let Some(label) = plan.part_label(this_repo) else {
+        return String::new();
+    };
+    let others: Vec<String> = plan
+        .parts
+        .iter()
+        .filter(|p| !p.repo.eq_ignore_ascii_case(this_repo))
+        .map(|p| {
+            let at = plan.part_label(&p.repo).unwrap_or_default();
+            match prs.iter().find(|r| r.repo.eq_ignore_ascii_case(&p.repo)) {
+                Some(r) => format!("- {}#{} ({at})", r.repo, r.pr_number),
+                None => format!("- {} ({at}, CoderHelm is building it)", p.repo),
+            }
+        })
+        .collect();
+    format!(
+        "\n\n## THIS PULL REQUEST IS ONE PART OF ITS TICKET\nIt is {label} of the ticket's change. \
+         The other parts:\n{}\nAn acceptance line another part delivers is met by that part: report \
+         it `met`: \"yes\" and name the part in `why`. A part of the plan not built yet is \
+         CoderHelm's to build, never a finding on this pull request.\n",
+        others.join("\n")
+    )
+}
+
 fn words(text: &str) -> Vec<String> {
     let mut w: Vec<String> = text
         .to_lowercase()
@@ -382,5 +416,28 @@ mod tests {
         let mut generated = hand.to_vec();
         generated.push(d("blocks/faq.yaml", "added", "@@ -0,0 +1 @@\n+name: faq\n"));
         assert!(hand_written_outputs(&[g], &generated).is_empty());
+    }
+
+    #[test]
+    fn a_part_of_a_two_repo_change_is_read_with_its_other_part() {
+        let plan = common::plan_repos::PlanRepos::of_tasks(
+            "acme/bookstore-api",
+            "## acme/bookstore-infra\n- [x] 1.1 Module\n## acme/bookstore-api\n- [ ] 2.1 Handler\n",
+        )
+        .unwrap();
+        let s = parts_section("acme/bookstore-infra", &plan, &[]);
+        assert!(s.contains("part 1 of 2"), "{s}");
+        assert!(
+            s.contains("acme/bookstore-api (part 2 of 2, CoderHelm is building it)"),
+            "{s}"
+        );
+        let pr = common::run_prs::RunPr {
+            repo: "acme/bookstore-api".into(),
+            pr_number: 12,
+            ..Default::default()
+        };
+        assert!(parts_section("acme/bookstore-infra", &plan, &[pr])
+            .contains("acme/bookstore-api#12 (part 2 of 2)"));
+        assert_eq!(parts_section("acme/other", &plan, &[]), "");
     }
 }

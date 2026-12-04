@@ -24,6 +24,7 @@ fn a_generator_build_without_time_needs_a_step_not_a_failure() {
         ran: false,
         passed: false,
         changed: Vec::new(),
+        executable: Vec::new(),
         dropped: Vec::new(),
         output: "codegen not run: not enough time left in this step for a sandbox build".into(),
     };

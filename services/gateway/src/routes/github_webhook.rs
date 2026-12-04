@@ -495,6 +495,8 @@ async fn dispatch(
         delivery_id,
     )
     .await;
+    // Activity on a pull request takes CoderHelm's stale label off now.
+    super::stale_prs::on_webhook(state, event_type, payload, team_id).await;
     // A plan task's pull request moved: its plan's state follows.
     if matches!(
         event_type,

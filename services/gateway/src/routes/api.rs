@@ -1057,6 +1057,10 @@ pub struct RunDraftHold {
     /// When it was first held for these reasons (RFC 3339).
     #[schema(example = "2026-11-06T22:17:25Z")]
     pub since: Option<String>,
+    /// A person must act: a reason only a person has (a typed hand-off).
+    /// False for every hold CoderHelm settles itself.
+    #[schema(example = true)]
+    pub needs_person: bool,
 }
 
 /// One reason a pull request stays a draft.
@@ -1091,6 +1095,7 @@ pub(crate) fn draft_hold_of(item: &run_search::Item) -> Option<RunDraftHold> {
             })
             .collect(),
         pr_number: h.pr_number,
+        needs_person: h.needs_person(),
         since: Some(h.since).filter(|s| !s.is_empty()),
     })
 }
@@ -1101,7 +1106,8 @@ pub struct RunMergeStanding {
     /// Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,
     /// `review_changes_requested`, `checks_running`, `checks_failing`,
     /// `conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,
-    /// `repo_requires_person_review` or `merging`.
+    /// `repo_requires_person_review`, `building_plan`, `plan_needs_access`
+    /// or `merging`.
     #[schema(example = "auto_merge_off")]
     pub code: String,
     /// What is true now, one sentence.
@@ -1121,6 +1127,11 @@ pub struct RunMergeStanding {
     /// or a GitHub URL. Null otherwise.
     #[schema(example = "/reviewer/config")]
     pub link: Option<String>,
+    /// Approving reviews from people the repository's rule requires
+    /// (`needs_person_approval`, `repo_requires_person_review`). Null when
+    /// not known.
+    #[schema(example = 1)]
+    pub approvals: Option<u32>,
 }
 
 /// One preview or end-to-end check on the head of the run's pull request.
@@ -1255,6 +1266,7 @@ pub(crate) fn merge_standing_of(item: &run_search::Item) -> Option<RunMergeStand
         next: s.next,
         needs_person: s.needs_person,
         link: Some(s.link).filter(|l| !l.is_empty()),
+        approvals: Some(s.approvals).filter(|n| *n > 0),
     })
 }
 
@@ -1587,9 +1599,9 @@ pub struct Run {
     #[schema(example = json!(null))]
     pub own_review: Option<super::run_facts::RunOwnReview>,
     /// What the run's pull request waits on, in one plain line, and
-    /// whether it is ready for review: "Waiting on: an approving review from
-    /// a person on #12 (this repo requires one before CoderHelm merges).
-    /// Ready for review: checks passed, preview checked." Built from
+    /// whether it is ready for review: "Needs 1 approval from a person
+    /// (repo rule) on #12. Ready for review: checks passed, preview
+    /// checked." Built from
     /// `merge_standing`, `draft_hold` and `preview`. Null before the run
     /// has a pull request.
     #[schema(example = json!(null))]

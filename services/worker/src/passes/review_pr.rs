@@ -3495,7 +3495,22 @@ async fn run_once(
     // The ticket's acceptance lines, which the reviewer reads one by one
     // against the diff (`review_acceptance`).
     let ticket_criteria = super::stop_judge::acceptance(&format!("{ticket_context}\n{pr_body}"));
-    let acceptance_context = super::review_acceptance::section(&ticket_criteria);
+    let acceptance_context = format!(
+        "{}{}",
+        super::review_acceptance::section(&ticket_criteria),
+        match &own_run {
+            Some(run_id) => {
+                parts_context(
+                    state,
+                    &msg.team_id,
+                    run_id,
+                    &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                )
+                .await
+            }
+            None => String::new(),
+        }
+    );
     let extra_context = format!(
         "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
     );
@@ -5874,11 +5889,11 @@ async fn claim_self_review_round(
 }
 
 /// The self-review rounds on CoderHelm's own PR ended by the supervisor's
-/// rule: what is open is deferred on the pull request with the reason
-/// (`own_review::defer_findings`, so it no longer holds the draft), the
-/// pull request says so once, and the ready decision takes it (the draft
-/// stays only while required checks are red). Never "a comment starts the
-/// next round".
+/// rule: what is open is CoderHelm's own limit, never deferred (only a
+/// typed person-only reason defers) and never a person's to-do. Its
+/// maintainers are alerted, the pull request says so once, and the ready
+/// decision keeps the draft as CoderHelm's wait. Never "a comment starts
+/// the next round".
 async fn end_self_review_rounds(
     state: &WorkerState,
     github: &GitHubClient,
@@ -5887,31 +5902,21 @@ async fn end_self_review_rounds(
     why: &str,
 ) {
     if !open.is_empty() {
-        match github
-            .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
-            .await
-        {
-            Ok(p) => {
-                let body = p["body"].as_str().unwrap_or("");
-                let now = super::own_review::defer_findings(body, open, why);
-                if now != body {
-                    if let Err(e) = crate::passes::description::save(
-                        github,
-                        &msg.repo_owner,
-                        &msg.repo_name,
-                        msg.pr_number,
-                        &now,
+        super::own_problems::alert_own_limit(
+            state,
+            &msg.team_id,
+            "",
+            &open
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}/{}#{}: {f} ({why})",
+                        msg.repo_owner, msg.repo_name, msg.pr_number
                     )
-                    .await
-                    {
-                        warn!(pr = msg.pr_number, error = %e, "Could not list the deferred findings on the pull request");
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(pr = msg.pr_number, error = %e, "Could not read the pull request to defer the findings")
-            }
-        }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await;
     }
     if claim_once(
         state,
@@ -5925,10 +5930,10 @@ async fn end_self_review_rounds(
     {
         let replier = super::conversation::Replier::new(state, &msg.team_id);
         let mut facts = review_facts(msg, "")
-            .state("the self-review rounds ended; the open findings are deferred")
+            .state("the self-review rounds ended; the open findings are CoderHelm's own to finish")
             .decision(why.to_string());
         for f in open {
-            facts = facts.decision(format!("Deferred: {f}"));
+            facts = facts.decision(format!("Still open, CoderHelm's to finish: {f}"));
         }
         let _ = Box::pin(crate::passes::conversation::reply_github(
             &replier,
@@ -5943,7 +5948,7 @@ async fn end_self_review_rounds(
     }
     info!(
         pr = msg.pr_number,
-        why, "Self-review rounds ended — open findings deferred"
+        why, "Self-review rounds ended: open findings are CoderHelm's own limit, alerted"
     );
     super::ready::request(state, msg).await;
 }
@@ -5960,9 +5965,9 @@ pub(crate) fn self_review_end_note(open: &[String], why: &str) -> String {
     }
     let list: Vec<String> = open.iter().map(|i| format!("- {i}")).collect();
     format!(
-        "CoderHelm finished its fix rounds on its own review of this pull request ({why}). These \
-         findings are deferred, listed under \"Deferred\" in the description with that reason:\n{}\n\n\
-         The ready decision takes it from here: the draft is held only while required checks fail.",
+        "CoderHelm's fix rounds on its own review of this pull request stopped ({why}). These \
+         findings are still open and still CoderHelm's to finish; its maintainers were alerted:\n{}\n\n\
+         The pull request stays a draft until they are fixed. Nothing is needed from you.",
         list.join("\n")
     )
 }
@@ -6605,15 +6610,21 @@ pub(crate) fn settle_own_findings(
         Settled::ByTicket { quote } => {
             format!("Not a change to make: the ticket says \"{quote}\".")
         }
-        Settled::Deferred { reason, what } => format!(
-            "A follow-up only a person can do ({reason}){}.",
-            if what.is_empty() {
-                String::new()
-            } else {
-                format!(": {what}")
-            }
-        ),
+        // Only through the typed hand-off (#930): see `untyped` below.
+        Settled::Deferred { .. } => String::new(),
         Settled::Fixed | Settled::Noted { .. } => String::new(),
+    };
+    // A deferral whose reason doesn't type as a person-only one is no
+    // deferral: the finding stays open and holds, CoderHelm's to finish.
+    let typed = |line: &str| match ledger.person_of(line) {
+        Some(Ok(p)) => Some(format!(
+            "A follow-up only a person can do: {}.",
+            p.line().trim_end_matches('.')
+        )),
+        _ => None,
+    };
+    let untyped = |line: &str| {
+        matches!(ledger.settled_item(line), Some(Settled::Deferred { .. })) && typed(line).is_none()
     };
     let mut settled = Vec::new();
     for f in findings.iter_mut() {
@@ -6633,11 +6644,21 @@ pub(crate) fn settle_own_findings(
                 settled.push(line);
                 continue;
             }
-            super::review_policy::demote(f, &why(s));
+            let note = match s {
+                Settled::Deferred { .. } => match typed(&line) {
+                    Some(n) => n,
+                    None => continue,
+                },
+                other => why(other),
+            };
+            super::review_policy::demote(f, &note);
             settled.push(line);
         }
     }
     own_open.retain(|o| {
+        if untyped(o) {
+            return true;
+        }
         let s = ledger.settled_item(o);
         // A settled or noted finding leaves the list that holds the draft,
         // and its thread holds the merge no more.
@@ -6721,6 +6742,28 @@ async fn run_ticket_id(state: &WorkerState, team_id: &str, run_id: &str) -> Stri
         .and_then(|o| o.item)
         .and_then(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
         .unwrap_or_default()
+}
+
+/// The run's other parts when its plan spans several repositories
+/// (`review_acceptance::parts_section`); empty otherwise.
+async fn parts_context(state: &WorkerState, team_id: &str, run_id: &str, repo: &str) -> String {
+    let Ok(Some(item)) = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .send()
+        .await
+        .map(|o| o.item)
+    else {
+        return String::new();
+    };
+    let Some(plan) = super::plan_continue::of_item(&item) else {
+        return String::new();
+    };
+    let prs = common::run_prs::from_item(&item);
+    super::review_acceptance::parts_section(repo, &plan, &prs)
 }
 
 /// Newest run for a PR, via the runs-table repo-index GSI. None if untracked.

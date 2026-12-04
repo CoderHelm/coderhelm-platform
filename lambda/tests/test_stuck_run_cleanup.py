@@ -220,6 +220,25 @@ class StepQueued(unittest.TestCase):
         self.assertFalse(sweep.step_queued({"updated_at": self.at(30)}, self.NOW))
 
 
+class PlanOwed(unittest.TestCase):
+    NOW = StepQueued.NOW
+
+    def at(self, minutes_ago):
+        return (self.NOW - sweep.timedelta(minutes=minutes_ago)).isoformat()
+
+    def test_a_run_owing_part_of_its_plan_is_the_workers_to_restart_first(self):
+        run = {"updated_at": self.at(30), "plan_owed": 1}
+        self.assertTrue(sweep.plan_owed_wait(run, self.NOW))
+
+    def test_past_the_longer_wait_it_is_swept_as_usual(self):
+        run = {"updated_at": self.at(61), "plan_owed": 1}
+        self.assertFalse(sweep.plan_owed_wait(run, self.NOW))
+
+    def test_nothing_owed_is_swept_as_usual(self):
+        self.assertFalse(sweep.plan_owed_wait({"updated_at": self.at(30)}, self.NOW))
+        self.assertFalse(sweep.plan_owed_wait({"updated_at": self.at(30), "plan_owed": 0}, self.NOW))
+
+
 class WaitingOnAPerson(unittest.TestCase):
     """A needs_input run never waits for nothing (services/common/src/run_wait.rs)."""
 
