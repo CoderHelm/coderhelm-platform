@@ -1346,50 +1346,54 @@ async fn run_in_sandbox(
         )
         .await
     {
-        Ok(o) => match read_outcome(o, cmd, || sandbox.has_time(w.deadline)) {
-            Read::Refused(f) => {
-                EgressBlocks::record(w.run_id, &f);
-                Ran::Blocked(f)
-            }
-            Read::Commit { changed, dropped } => {
-                EgressBlocks::clear(w.run_id);
-                if changed.is_empty() {
-                    return match dropped {
-                        Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
-                        None => Ran::Regenerated(Vec::new()),
-                    };
+        Ok(o) => {
+            // A new file the build left executable is committed executable.
+            let sources = crate::clients::git_mode::archive_sources(&o.executable);
+            match read_outcome(o, cmd, || sandbox.has_time(w.deadline)) {
+                Read::Refused(f) => {
+                    EgressBlocks::record(w.run_id, &f);
+                    Ran::Blocked(f)
                 }
-                let paths: Vec<String> = changed.iter().map(|(p, _)| p.clone()).collect();
-                let ops: Vec<FileOp> = changed
-                    .into_iter()
-                    .map(|(path, content)| FileOp::Write { path, content })
-                    .collect();
-                let conventions =
-                    super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;
-                let message = conventions.commit_message(
-                    &super::ticket_tokens(w.msg),
-                    &format!("Regenerate generated files ({})", g.name),
-                );
-                match w
-                    .github
-                    .batch_write(owner, name, w.branch, &message, &ops)
-                    .await
-                {
-                    Ok(_) => match dropped {
-                        Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
-                        None => Ran::Regenerated(paths),
-                    },
-                    Err(e) => Ran::Failed(
-                        format!("its output couldn't be committed ({e})"),
-                        String::new(),
-                    ),
+                Read::Commit { changed, dropped } => {
+                    EgressBlocks::clear(w.run_id);
+                    if changed.is_empty() {
+                        return match dropped {
+                            Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
+                            None => Ran::Regenerated(Vec::new()),
+                        };
+                    }
+                    let paths: Vec<String> = changed.iter().map(|(p, _)| p.clone()).collect();
+                    let ops: Vec<FileOp> = changed
+                        .into_iter()
+                        .map(|(path, content)| FileOp::Write { path, content })
+                        .collect();
+                    let conventions =
+                        super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;
+                    let message = conventions.commit_message(
+                        &super::ticket_tokens(w.msg),
+                        &format!("Regenerate generated files ({})", g.name),
+                    );
+                    match w
+                        .github
+                        .batch_write_from(owner, name, w.branch, &message, &ops, &sources)
+                        .await
+                    {
+                        Ok(_) => match dropped {
+                            Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
+                            None => Ran::Regenerated(paths),
+                        },
+                        Err(e) => Ran::Failed(
+                            format!("its output couldn't be committed ({e})"),
+                            String::new(),
+                        ),
+                    }
                 }
+                Read::Blocked(f) => Ran::Blocked(f),
+                Read::Failed(why, output) => Ran::Failed(why, output),
+                Read::OutOfTime => Ran::OutOfTime,
+                Read::NotRun(why) => Ran::NotRun(why),
             }
-            Read::Blocked(f) => Ran::Blocked(f),
-            Read::Failed(why, output) => Ran::Failed(why, output),
-            Read::OutOfTime => Ran::OutOfTime,
-            Read::NotRun(why) => Ran::NotRun(why),
-        },
+        }
         Err(e) => Ran::NotRun(e.to_string()),
     }
 }
@@ -2177,9 +2181,10 @@ pub(crate) async fn run_lock_repair(
         .into_iter()
         .map(|(path, content)| FileOp::Write { path, content })
         .collect();
+    let sources = crate::clients::git_mode::archive_sources(&o.executable);
     if let Err(e) = job
         .github
-        .batch_write(job.owner, job.repo, job.branch, job.message, &ops)
+        .batch_write_from(job.owner, job.repo, job.branch, job.message, &ops, &sources)
         .await
     {
         // Written in the sandbox, not on the branch: say so per lockfile.

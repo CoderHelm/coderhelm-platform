@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use aws_sdk_dynamodb::types::AttributeValue;
 use tracing::{info, warn};
 
 use crate::agent::provider::ModelProvider;
 use crate::agent::{llm, provider};
-use crate::clients::github::{FileOp, GitHubClient};
+use crate::clients::git_mode;
+use crate::clients::github::{GitEntry, GitHubClient};
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::checks::CiCommand;
 use crate::passes::plan::PlanResult;
@@ -1250,76 +1253,65 @@ pub async fn resolve_conflicts(
         "Identified conflicting files (changed on both sides)"
     );
 
-    let mut resolved_files: Vec<FileOp> = Vec::new();
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    // Every path is laid over the branch's tree as a whole entry, mode and
+    // all: a file taken from the base keeps the base's mode (an executable
+    // script stays executable, a symbolic link stays a link), and a merged
+    // file takes its mode as git merges it (`git_mode::merged`).
 
-    // For files only changed on base (not touched by branch), take the base version
-    for base_file in &base_changed {
-        let touched_by_branch = branch_files
-            .iter()
-            .any(|f| f.get("filename").and_then(|v| v.as_str()) == Some(base_file));
-        if !touched_by_branch {
-            // Only a 404 means base deleted the file. Any other failed read
-            // aborts the resolution: reading it as a deletion (or as empty
-            // content) would commit that loss into the branch.
-            match github
-                .read_file_if_exists(&msg.repo_owner, &msg.repo_name, base_file, &msg.base_branch)
-                .await?
-            {
-                Some(content) => {
-                    resolved_files.push(FileOp::Write {
-                        path: base_file.clone(),
-                        content,
-                    });
-                }
-                None => {
-                    resolved_files.push(FileOp::Delete {
-                        path: base_file.clone(),
-                    });
-                }
-            }
-        }
-    }
+    // For files only changed on base (not touched by branch), take the base
+    // version: its entry as it is on the base, or its removal. A failed read
+    // aborts the resolution instead of passing for a deletion.
+    let base_only: Vec<&str> = base_changed
+        .iter()
+        .filter(|base_file| {
+            !branch_files
+                .iter()
+                .any(|f| f.get("filename").and_then(|v| v.as_str()) == Some(base_file.as_str()))
+        })
+        .map(String::as_str)
+        .collect();
+    let on_base = github
+        .entries_at(owner, repo, &base_sha, &base_only)
+        .await?;
 
     // For files changed on BOTH sides, do 3-way merge with LLM
-    for file in &conflicting {
-        let path = match file.get("filename").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => continue,
-        };
-
+    let both: Vec<&str> = conflicting
+        .iter()
+        .filter_map(|f| f.get("filename").and_then(|v| v.as_str()))
+        .collect();
+    let ancestors = github
+        .entries_at(owner, repo, merge_base_sha, &both)
+        .await?;
+    let theirs = github.entries_at(owner, repo, &base_sha, &both).await?;
+    let ours = github.entries_at(owner, repo, &branch_sha, &both).await?;
+    let planned = merge_plan(&base_only, &on_base, &both, &ancestors, &ours, &theirs);
+    for path in &planned.kept_branch {
+        warn!(
+            branch,
+            path,
+            "Conflict on a path that isn't a text file on both sides; the branch's entry is kept"
+        );
+    }
+    let mut resolved = planned.take;
+    for m in planned.to_merge {
+        let (path, o, t, mode) = (m.path.as_str(), &m.ours, &m.theirs, m.mode);
         // Read all three versions: merge base, base branch (main), feature
-        // branch. None means the file is absent on that side; a failed read
-        // aborts instead of passing for a deletion.
-        let ancestor = github
-            .read_file_if_exists(&msg.repo_owner, &msg.repo_name, path, merge_base_sha)
-            .await?;
-        let main_content = github
-            .read_file_if_exists(&msg.repo_owner, &msg.repo_name, path, &msg.base_branch)
-            .await?;
-        let branch_content = github
-            .read_file_if_exists(&msg.repo_owner, &msg.repo_name, path, branch)
-            .await?;
-
-        // If either side deleted the file, prefer branch's decision
-        let (main_content, branch_content) = match (main_content, branch_content) {
-            (Some(m), Some(b)) if m == b => continue, // no actual conflict
-            (Some(m), Some(b)) => (m, b),
-            (None, Some(b)) => {
-                // Main deleted, branch still has it — keep branch version
-                resolved_files.push(FileOp::Write {
-                    path: path.to_string(),
-                    content: b,
-                });
-                continue;
-            }
-            (Some(_), None) => {
-                // Branch deleted, main still has it — keep branch's deletion
-                resolved_files.push(FileOp::Delete {
-                    path: path.to_string(),
-                });
-                continue;
-            }
-            (None, None) => continue,
+        // branch, by their blobs.
+        let text = |b: Vec<u8>| String::from_utf8(b).ok();
+        let (Some(main_content), Some(branch_content)) = (
+            text(github.blob_bytes(owner, repo, &t.sha).await?),
+            text(github.blob_bytes(owner, repo, &o.sha).await?),
+        ) else {
+            warn!(
+                branch,
+                path, "Conflict on a file that isn't text; the branch's version is kept"
+            );
+            continue;
+        };
+        let ancestor = match &m.ancestor {
+            Some(e) => text(github.blob_bytes(owner, repo, &e.sha).await?),
+            None => None,
         };
 
         let Some(merged_content) = merge_file(
@@ -1337,13 +1329,20 @@ pub async fn resolve_conflicts(
             return Ok(false);
         };
 
-        resolved_files.push(FileOp::Write {
-            path: path.to_string(),
-            content: merged_content,
-        });
+        let sha = github
+            .put_blob(owner, repo, merged_content.as_bytes())
+            .await?;
+        resolved.push((
+            path.to_string(),
+            Some(GitEntry {
+                mode,
+                kind: "blob".to_string(),
+                sha,
+            }),
+        ));
     }
 
-    if resolved_files.is_empty() && !conflicting.is_empty() {
+    if resolved.is_empty() && !conflicting.is_empty() {
         warn!(
             branch,
             "Conflict detected but no files to resolve — all files matched"
@@ -1363,14 +1362,14 @@ pub async fn resolve_conflicts(
 
     info!(
         branch,
-        resolved = resolved_files.len(),
+        resolved = resolved.len(),
         llm_resolved = conflicting.len(),
-        auto_resolved = resolved_files.len().saturating_sub(conflicting.len()),
+        auto_resolved = resolved.len().saturating_sub(conflicting.len()),
         "Creating merge commit"
     );
 
     // Create a proper merge commit with TWO parents — this tells Git the merge is done
-    github
+    let (_, modes) = github
         .create_merge_commit(
             &msg.repo_owner,
             &msg.repo_name,
@@ -1378,11 +1377,97 @@ pub async fn resolve_conflicts(
             &branch_sha,
             &base_sha,
             &merge_message,
-            &resolved_files,
+            &resolved,
         )
         .await?;
+    if let Some(line) = git_mode::note(&modes) {
+        info!(branch, changes = %line, "The merge of the base changed file modes, as the base did");
+    }
 
     Ok(true)
+}
+
+/// A path both sides changed whose two versions are text files: the model
+/// merges them, and the result is committed with `mode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToMerge {
+    pub path: String,
+    /// The common ancestor's version, when it is a file.
+    pub ancestor: Option<GitEntry>,
+    pub ours: GitEntry,
+    pub theirs: GitEntry,
+    /// The merged file's mode (`git_mode::merged`).
+    pub mode: String,
+}
+
+/// What resolving a conflicted merge of the base lays over the branch's
+/// tree, before the model merges anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergePlan {
+    /// Whole entries, mode and all (`None` removes the path).
+    pub take: Vec<(String, Option<GitEntry>)>,
+    /// Paths for the model.
+    pub to_merge: Vec<ToMerge>,
+    /// Paths where the branch's entry stands though both changed it: a
+    /// symbolic link or a submodule on one side is never merged as text.
+    pub kept_branch: Vec<String>,
+}
+
+/// The plan of a conflicted merge of the base into the branch, from the
+/// paths' entries: `base_only` are the paths only the base changed (their
+/// entries on the base in `on_base`), `both` the paths both changed (their
+/// entries at the common ancestor, on the branch and on the base). A path
+/// taken from the base keeps the base's mode; a path either side deleted
+/// keeps the branch's decision (its tree already holds it); a path whose
+/// content is the same on both sides takes only the merged mode.
+pub fn merge_plan(
+    base_only: &[&str],
+    on_base: &HashMap<String, GitEntry>,
+    both: &[&str],
+    ancestors: &HashMap<String, GitEntry>,
+    ours: &HashMap<String, GitEntry>,
+    theirs: &HashMap<String, GitEntry>,
+) -> MergePlan {
+    let mut out = MergePlan::default();
+    for path in base_only {
+        out.take
+            .push((path.to_string(), on_base.get(*path).cloned()));
+    }
+    let text_file = |e: &GitEntry| e.kind == "blob" && git_mode::is_file(&e.mode);
+    for path in both {
+        let a = ancestors.get(*path);
+        let (Some(o), Some(t)) = (ours.get(*path), theirs.get(*path)) else {
+            continue;
+        };
+        if o == t {
+            continue;
+        }
+        let mode = git_mode::merged(
+            a.map(|e| e.mode.as_str()),
+            Some(o.mode.as_str()),
+            Some(t.mode.as_str()),
+        )
+        .unwrap_or_else(|| o.mode.clone());
+        if o.sha == t.sha {
+            if mode != o.mode && git_mode::is_file(&mode) && text_file(o) {
+                out.take
+                    .push((path.to_string(), Some(GitEntry { mode, ..o.clone() })));
+            }
+            continue;
+        }
+        if !text_file(o) || !text_file(t) {
+            out.kept_branch.push(path.to_string());
+            continue;
+        }
+        out.to_merge.push(ToMerge {
+            path: path.to_string(),
+            ancestor: a.filter(|e| text_file(e)).cloned(),
+            ours: o.clone(),
+            theirs: t.clone(),
+            mode,
+        });
+    }
+    out
 }
 
 /// Merges two versions of `path` with the model, keeping both sides' work:

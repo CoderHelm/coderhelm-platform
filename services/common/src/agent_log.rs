@@ -132,6 +132,18 @@ impl ToolOutcome {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+    /// The outcome with lines the code under the tool added (a commit that
+    /// changed file modes) put first, so the summary's cap never cuts them.
+    pub fn with_remarks(self, remarks: &[String]) -> Self {
+        if remarks.is_empty() {
+            return self;
+        }
+        let mut parts: Vec<&str> = remarks.iter().map(String::as_str).collect();
+        if let Some(s) = self.summary.as_deref() {
+            parts.push(s);
+        }
+        Self::new(self.status, parts.join("; "))
+    }
 }
 
 /// A message the worker put into the conversation itself.
