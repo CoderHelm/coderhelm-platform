@@ -12,7 +12,7 @@
   "license": "FSL-1.1-ALv2",
   "type": "commonjs",
   "dependencies": {
-    "@forge/bridge": "^5.14.1",
+    "@forge/bridge": "^7.4.0",
     "@forge/react": "^11.13.1",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
