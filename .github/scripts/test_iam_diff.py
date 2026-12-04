@@ -61,6 +61,21 @@ class Diff(unittest.TestCase):
         self.assertIn("## Permission changes since v1.0.0", md)
         self.assertIn("dynamodb:PutItem", md)
 
+    def test_a_narrowed_or_moved_statement_is_no_change(self):
+        p = copy.deepcopy(POLICY)
+        p["Properties"]["PolicyDocument"]["Statement"][0]["Action"] = ["dynamodb:GetItem"]
+        self.assertEqual(self.run_diff(POLICY, p), [])
+        # The second statement moved to an overflow policy of the same role.
+        release(self.tmp / "old2", POLICY)
+        release(self.tmp / "new2", p)
+        t = json.loads((self.tmp / "new2" / "stacks" / "Worker.json").read_text())
+        moved = t["Resources"]["WorkerRoleDefaultPolicy"]["Properties"]["PolicyDocument"]["Statement"].pop()
+        t["Resources"]["WorkerRoleDefaultPolicy"]["Properties"]["PolicyDocument"]["Statement"][0]["Action"] = ["dynamodb:GetItem", "dynamodb:Query"]
+        t["Resources"]["WorkerRoleOverflowPolicy1"] = {"Type": "AWS::IAM::ManagedPolicy", "Properties": {
+            "Roles": [{"Ref": "WorkerRole"}], "PolicyDocument": {"Version": "2012-10-17", "Statement": [moved]}}}
+        (self.tmp / "new2" / "stacks" / "Worker.json").write_text(json.dumps(t))
+        self.assertEqual(iam_diff.diff(self.tmp / "old2", self.tmp / "new2"), [])
+
     def test_a_change_in_a_branch_no_value_takes_is_listed(self):
         p = copy.deepcopy(POLICY)
         p["Properties"]["PolicyDocument"]["Statement"][1]["Resource"]["Fn::If"][1] = "*"
