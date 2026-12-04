@@ -89,6 +89,48 @@ fn config_of(item: Option<&Item>) -> Option<StaleConfig> {
     item.and_then(|i| StaleConfig::from_json(&s(i, stale::ATTR_CONFIG)))
 }
 
+/// A webhook event that is activity on a pull request carrying the
+/// repository's stale label (`stale::webhook_activity`: a push, a review, a
+/// review comment, a comment, ready for review): the worker takes
+/// CoderHelm's label off now, in every mode, instead of waiting for the
+/// hourly sweep. Events on pull requests without the label cost nothing
+/// more than reading the payload.
+pub async fn on_webhook(state: &AppState, event: &str, payload: &Value, team_id: &str) {
+    let Some(a) = stale::webhook_activity(event, payload) else {
+        return;
+    };
+    if a.labels.is_empty() {
+        return;
+    }
+    let team = get(state, team_id, stale::TEAM_SK).await.ok().flatten();
+    let own = get(state, team_id, &stale::repo_sk(&a.repo))
+        .await
+        .ok()
+        .flatten();
+    let cfg = stale::effective(
+        config_of(team.as_ref()).as_ref(),
+        config_of(own.as_ref()).as_ref(),
+    );
+    if !a.labels.iter().any(|l| l.eq_ignore_ascii_case(&cfg.label)) {
+        return;
+    }
+    let msg = WorkerMessage::StalePrsPreview(StalePrsPreviewMessage {
+        team_id: team_id.to_string(),
+        repo: a.repo.clone(),
+        pr: a.pr,
+        activity: a.what.clone(),
+    });
+    match super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &msg).await {
+        Ok(_) => {
+            info!(team = %team_id, repo = %a.repo, pr = a.pr, what = %a.what, "Stale label: activity queued")
+        }
+        // The hourly sweep takes the label off if this never lands.
+        Err(e) => {
+            warn!(team = %team_id, repo = %a.repo, pr = a.pr, error = ?e, "Stale label: activity not queued")
+        }
+    }
+}
+
 /// GET /api/reviewer/stale/config?repo=owner/name
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
@@ -436,6 +478,7 @@ pub async fn preview(
     let msg = WorkerMessage::StalePrsPreview(StalePrsPreviewMessage {
         team_id: claims.team_id.clone(),
         repo: repo.clone(),
+        ..Default::default()
     });
     super::github_webhook::send_to_queue(&state, &state.config.ticket_queue_url, &msg).await?;
     info!(team = %claims.team_id, repo, "Stale PR preview queued");

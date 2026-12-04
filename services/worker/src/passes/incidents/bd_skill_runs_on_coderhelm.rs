@@ -290,6 +290,7 @@ fn the_script_run_keeps_its_files_as_outputs_and_never_its_token() {
                 ("report.html".into(), "<html></html>".into()),
             ],
             dropped: vec![],
+            executable: vec![],
         },
     );
     assert!(out.ran && out.exit_code == Some(0));
