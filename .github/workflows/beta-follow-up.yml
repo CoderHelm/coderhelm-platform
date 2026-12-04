@@ -1,0 +1,61 @@
+name: Beta follow-up
+
+# A beta that a deploy's run of auto-release.yml skipped because the newest
+# release was under BETA_GAP_HOURS old, released once the gap ends, so merged
+# work never waits for the nightly. That run records when the gap ends, a
+# minute past it (the "beta-due" artifact). Every 30 minutes this reads the
+# newest record (.github/scripts/auto_release.py follow-up) and, once it is
+# due, starts auto-release.yml on main in mode beta-after-deploy, exactly as
+# a deploy does. Nothing happens when there is no record, when it is not due
+# yet, when a newer deploy or the nightly already released its commit, or
+# while a run of auto-release.yml is queued or running (a new one would only
+# replace a queued one; the next check starts it). The run it starts plans
+# again with the gap, so it never cuts a second beta within it.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: beta-follow-up
+  cancel-in-progress: true
+
+jobs:
+  due:
+    name: Is a skipped beta due
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the planner script
+      actions: read # the skip record, and the runs of auto-release.yml
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/auto_release.py
+          sparse-checkout-cone-mode: false
+      - id: due
+        name: Read the newest skip record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/auto_release.py follow-up --repo "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT"
+
+  start:
+    name: Start the beta that waited
+    needs: due
+    if: success() && needs.due.outputs.due == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start auto-release.yml
+    steps:
+      - name: Start auto-release.yml after the gap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy
