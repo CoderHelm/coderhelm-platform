@@ -29,8 +29,13 @@ name: Auto release
 #                      install at most every two hours by default, and a
 #                      beta needs a post-update watch on a live install
 #                      before it can be promoted, so a burst of merges makes
-#                      one beta; the next deploy after the gap, or the
-#                      nightly, releases what waited.
+#                      one beta. A skip for the gap records when the gap
+#                      ends (the "beta-due" artifact, a minute past it), and
+#                      beta-follow-up.yml, every 30 minutes, starts this mode
+#                      again once that time has come, unless a newer deploy
+#                      or the nightly released the commit first. The run it
+#                      starts plans with the gap too, so no two betas are
+#                      ever cut within it.
 #   schedule 06:17     nightly: tonight's beta (once main's head is
 #                      deployed), the fallback when no deploy cut one.
 #   a beta's publish   the promotion, right after each beta is published (a
@@ -297,7 +302,16 @@ jobs:
             printf '%s' "$REPORTS" > "$RUNNER_TEMP/reports.json"
             args+=(--evidence "$RUNNER_TEMP/reports.json")
           fi
+          [ "$gap" != 0 ] && args+=(--due-file "$RUNNER_TEMP/beta-due/beta-due.json")
           python3 .github/scripts/auto_release.py plan "${args[@]}"
+      # A beta skipped for the gap: when it is due, for beta-follow-up.yml.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.due != ''
+        with:
+          name: beta-due
+          path: ${{ runner.temp }}/beta-due/beta-due.json
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.count != '0'
         with:

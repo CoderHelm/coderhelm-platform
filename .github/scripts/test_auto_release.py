@@ -468,6 +468,114 @@ class Wiring(unittest.TestCase):
         self.assertIn(ar.STABLE_END, text)
 
 
+class FollowUp(unittest.TestCase):
+    """A beta skipped for the gap is released once the gap ends (beta-follow-up.yml)."""
+
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+
+    def record(self, due_in_minutes=-5):
+        return {"commit": SHA, "skipped_at": "2026-12-04T11:18:00Z",
+                "due": ar._iso(self.now + timedelta(minutes=due_in_minutes))}
+
+    def run_plan(self, published):
+        d = tempfile.mkdtemp()
+        out, due = os.path.join(d, "out"), os.path.join(d, "due", "beta-due.json")
+        real_plan, real_published = ar.git_plan, ar._published
+        ar.git_plan = lambda repo, commit, channel, date: {"skip": False, "reason": "1 shipped file(s) changed", "tag": "v0.9.1-beta.%s" % date,
+                                                           "previous": "v0.9.0-beta.20261204", "prs": [], "stable_tag": "v0.9.1"}
+        ar._published = lambda repo: published
+        try:
+            rc = ar.main(["plan", "--repo", "o/r", "--mode", "beta", "--commit", SHA, "--min-gap-hours", "4", "--due-file", due,
+                          "--notes-dir", os.path.join(d, "notes"), "--github-output", out])
+        finally:
+            ar.git_plan, ar._published = real_plan, real_published
+        with open(out) as f:
+            outputs = dict(line.split("=", 1) for line in f.read().splitlines())
+        record = None
+        if os.path.exists(due):
+            with open(due) as f:
+                record = json.load(f)
+        return rc, outputs, record
+
+    def test_a_skip_for_the_gap_records_when_it_is_due(self):
+        last = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+        rc, outputs, record = self.run_plan([last, None])
+        self.assertEqual((rc, outputs["count"], outputs["releases"]), (0, "0", "[]"))
+        # Due a minute after the gap ends, for the commit it skipped.
+        want = ar._iso(last + timedelta(hours=4, minutes=1))
+        self.assertEqual((record["commit"], record["due"], outputs["due"]), (SHA, want, want))
+        self.assertIn("the follow-up at %s releases this" % want, outputs["summary"])
+
+    def test_a_beta_past_the_gap_records_nothing(self):
+        rc, outputs, record = self.run_plan([datetime.now(timezone.utc) - timedelta(hours=5)])
+        self.assertEqual((rc, outputs["count"]), (0, "1"))
+        self.assertIsNone(record)
+        self.assertNotIn("due", outputs)
+
+    def test_the_record_is_due_a_minute_past_the_gap(self):
+        last = self.now - timedelta(hours=3, minutes=42)
+        rec = ar.skip_record(SHA, [last, None], self.now, 4)
+        self.assertEqual(rec, {"commit": SHA, "skipped_at": "2026-12-04T15:00:00Z", "due": "2026-12-04T15:19:00Z"})
+        self.assertIsNone(ar.due_at([None], 4))
+
+    def test_a_due_skip_releases(self):
+        asked = []
+        r = ar.follow_up(self.record(), self.now, lambda c, since: asked.append((c, since)) or None)
+        self.assertTrue(r["due"], r["reason"])
+        self.assertEqual(asked, [(SHA, datetime(2026, 12, 4, 11, 18, tzinfo=timezone.utc))])
+
+    def test_an_already_released_skip_does_nothing(self):
+        r = ar.follow_up(self.record(), self.now, lambda c, since: "v0.9.1-beta.20261204")
+        self.assertFalse(r["due"])
+        self.assertIn("already released in v0.9.1-beta.20261204", r["reason"])
+
+    def test_what_is_not_due_waits(self):
+        never = lambda c, since: self.fail("not asked before the record is due")  # noqa: E731
+        r = ar.follow_up(self.record(due_in_minutes=10), self.now, never)
+        self.assertFalse(r["due"])
+        self.assertIn("waits for the gap", r["reason"])
+        self.assertFalse(ar.follow_up(None, self.now, never)["due"])
+        self.assertFalse(ar.follow_up({"commit": "x", "due": "soon"}, self.now, never)["due"])
+        # Long past its time: the nightly had its turn.
+        self.assertIn("left to the nightly", ar.follow_up(self.record(due_in_minutes=-25 * 60), self.now, never)["reason"])
+        # A run already queued or running plans again itself; a second would replace a queued one.
+        r = ar.follow_up(self.record(), self.now, lambda c, since: None, busy=True)
+        self.assertFalse(r["due"])
+        self.assertIn("queued or running", r["reason"])
+
+    def test_follow_up_writes_its_answer(self):
+        d = tempfile.mkdtemp()
+        rec, out = os.path.join(d, "rec.json"), os.path.join(d, "out")
+        with open(rec, "w") as f:
+            json.dump({"commit": SHA, "skipped_at": ar._iso(datetime.now(timezone.utc)),
+                       "due": ar._iso(datetime.now(timezone.utc) + timedelta(hours=1))}, f)
+        self.assertEqual(ar.main(["follow-up", "--repo", "o/r", "--record", rec, "--github-output", out]), 0)
+        with open(out) as f:
+            self.assertIn("due=false", f.read().splitlines())
+
+    def test_the_workflows(self):
+        text, doc = Wiring.load("beta-follow-up.yml")
+        on = doc.get("on", doc.get(True))
+        self.assertEqual([s["cron"] for s in on["schedule"]], ["7,37 * * * *"])
+        self.assertEqual(doc["permissions"], {})
+        self.assertEqual(doc["concurrency"]["group"], "beta-follow-up")
+        due, start = doc["jobs"]["due"], doc["jobs"]["start"]
+        self.assertEqual(due["permissions"], {"contents": "read", "actions": "read"})
+        self.assertIn("auto_release.py follow-up", due["steps"][-1]["run"])
+        self.assertEqual(start["permissions"], {"actions": "write"})
+        self.assertEqual(start["if"], "success() && needs.due.outputs.due == 'true'")
+        # The same run a deploy starts, so the gap holds: never two betas within it.
+        self.assertEqual(start["steps"][-1]["run"],
+                         'gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy')
+        _, auto = Wiring.load("auto-release.yml")
+        steps = auto["jobs"]["plan"]["steps"]
+        plan = next(s for s in steps if s.get("id") == "plan")["run"]
+        self.assertIn('[ "$gap" != 0 ] && args+=(--due-file "$RUNNER_TEMP/beta-due/beta-due.json")', plan)
+        up = next(s for s in steps if (s.get("with") or {}).get("name") == ar.DUE_ARTIFACT)
+        self.assertEqual(up["if"], "steps.plan.outputs.due != ''")
+        self.assertEqual(up["with"]["path"], "${{ runner.temp }}/beta-due/beta-due.json")
+
+
 class WithGit(unittest.TestCase):
     """The plan against a real repository (no GitHub: the PR lookup finds none)."""
 
