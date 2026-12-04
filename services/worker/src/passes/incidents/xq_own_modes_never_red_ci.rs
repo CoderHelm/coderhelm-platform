@@ -109,8 +109,8 @@ fn a_red_check_from_dropped_modes_is_fixed_by_a_mode_commit_not_handed_off() {
         restored,
         vec![
             (CLEANUP, EXECUTABLE, "a1"),
-            (SPEC, EXECUTABLE, "c1"),
             (STUB, EXECUTABLE, "b1"),
+            (SPEC, EXECUTABLE, "c1"),
         ]
     );
     // One commit, named, with nothing but modes in it.
@@ -136,8 +136,8 @@ fn a_red_check_from_dropped_modes_is_fixed_by_a_mode_commit_not_handed_off() {
     );
 
     // In the CI loop: a red check green on the base gets the diagnosis
-    // before the stall check spends a round or hands anything off, and the
-    // hand-off itself asks it first.
+    // before the content-gap read and the stall check spend anything, and
+    // the hand-off itself asks it first.
     let run = fn_src(RESUME, "pub async fn run(");
     let diag = run
         .find("mode_cause(")

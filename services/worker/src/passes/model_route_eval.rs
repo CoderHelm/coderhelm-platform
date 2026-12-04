@@ -770,6 +770,9 @@ impl MemRepo<'_> {
                 };
                 format!("Restored {path} to the base branch.")
             }
+            "set_mode" => {
+                format!("`{path}` already has that mode on the branch; nothing was committed.")
+            }
             "get_diff" => {
                 let mut out = vec![];
                 for (p, c) in files.iter() {

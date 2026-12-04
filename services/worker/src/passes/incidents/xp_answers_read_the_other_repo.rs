@@ -263,7 +263,8 @@ fn every_agent_context_reads_the_whole_installation() {
         }
         if std::fs::read_to_string(&f)
             .unwrap_or_default()
-            .contains("converse_tool_loop(")
+            .lines()
+            .any(|l| l.contains("converse_tool_loop(") && !l.contains("fn converse_tool_loop("))
         {
             stray.push(rel);
         }

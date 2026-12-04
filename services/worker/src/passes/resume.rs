@@ -2973,6 +2973,33 @@ pub async fn run(
                 repair.note()
             );
         }
+        // Red on a check that is green on the base: before any model round,
+        // the files the pull request changes are compared with the base, and
+        // a mode CoderHelm's own commits dropped is put back in one commit
+        // (`mode_repair::on_red`). A sandbox `chmod` never reached the
+        // commit, and a restore once wrote every file plain.
+        if failing_wf.iter().any(|c| !on_base.contains(c)) {
+            if let Some(done) = mode_cause(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &PrRef {
+                    owner: &repo_owner,
+                    repo: &repo_name,
+                    branch: &branch,
+                    number: pr_number,
+                    url: &pr_url,
+                },
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+            )
+            .await
+            {
+                return done;
+            }
+        }
         // A red check that names missing content, data or a migration is
         // read before any fix round, so it never spends the budget
         // (`common::content_gap`): a failing test that waits only on the
@@ -3052,33 +3079,6 @@ pub async fn run(
                     (&reach, &red, branch_head.as_deref().unwrap_or(""), true),
                 )
                 .await;
-            }
-        }
-        // Red on a check that is green on the base: before any model round,
-        // the files the pull request changes are compared with the base, and
-        // a mode CoderHelm's own commits dropped is put back in one commit
-        // (`mode_repair::on_red`). A sandbox `chmod` never reached the
-        // commit, and a restore once wrote every file plain.
-        if failing_wf.iter().any(|c| !on_base.contains(c)) {
-            if let Some(done) = mode_cause(
-                state,
-                &msg,
-                &ticket_msg,
-                &github,
-                &PrRef {
-                    owner: &repo_owner,
-                    repo: &repo_name,
-                    branch: &branch,
-                    number: pr_number,
-                    url: &pr_url,
-                },
-                &usage,
-                wall_clock_secs(created_at, &start),
-                &events,
-            )
-            .await
-            {
-                return done;
             }
         }
         // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes

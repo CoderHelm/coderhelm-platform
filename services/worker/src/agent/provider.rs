@@ -459,7 +459,7 @@ async fn converse_as(
                     opts.deadline,
                     opts.effort,
                     observer,
-                    log.as_deref_mut(),
+                    log,
                     form,
                 )
                 .await;

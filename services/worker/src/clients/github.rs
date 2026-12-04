@@ -3802,7 +3802,7 @@ impl GitHubClient {
             .map_err(fail)?;
         let message = git_mode::with_trailer(message, std::slice::from_ref(&change));
         let commit = self
-            .put_commit(owner, repo, &message, &tree, &[head.clone()])
+            .put_commit(owner, repo, &message, &tree, std::slice::from_ref(&head))
             .await
             .map_err(fail)?;
         if !self

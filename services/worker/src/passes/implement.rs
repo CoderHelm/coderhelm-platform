@@ -3095,7 +3095,7 @@ impl<'a> WriteToolExecutor<'a> {
                 self.task_tracker.mark_files_done(&[path]).await;
                 // The mode comes from the same ref as the bytes.
                 let mode = super::mode_repair::restore_mode(
-                    &self.github,
+                    self.github,
                     (&self.owner, &self.repo, &self.branch),
                     path,
                     from_ref,
@@ -3121,7 +3121,7 @@ impl<'a> WriteToolExecutor<'a> {
                 }
                 let message = self.commit_message(&format!("Set the mode of {path}"));
                 match super::mode_repair::set_mode_call(
-                    &self.github,
+                    self.github,
                     (&self.owner, &self.repo, &self.branch, &self.base_branch),
                     input,
                     &message,
