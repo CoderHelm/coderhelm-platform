@@ -325,6 +325,37 @@ pub struct Write {
 /// is not held.
 pub const PLAN_GATE: &str = "(attribute_not_exists(#plan_owed) OR #plan_owed = :plan_owed_none)";
 
+/// Runs this process asked a done or waiting ending for since the last
+/// [`take_gated`]: the step that asked reads, once it ends, whether the
+/// gate refused it (the run still running with nothing queued) and queues
+/// what the plan owes (`plan_continue::after_step`).
+static GATED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_gated(w: &Write) {
+    if let Some((_, run_id)) = w.sri.split_once('#') {
+        if !run_id.is_empty() {
+            if let Ok(mut g) = GATED.lock() {
+                // Only a worker step drains it: a process that never does
+                // (the gateway) keeps a bounded few.
+                if g.len() >= 256 {
+                    g.clear();
+                }
+                g.insert(run_id.to_string());
+            }
+        }
+    }
+}
+
+/// The runs a gated ending was asked for since the last call, and forgets
+/// them.
+pub fn take_gated() -> Vec<String> {
+    GATED
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g).into_iter().collect())
+        .unwrap_or_default()
+}
+
 impl Write {
     pub fn status(&self) -> &'static str {
         self.status
@@ -674,6 +705,7 @@ impl EndWrite for UpdateItemFluentBuilder {
             .expression_attribute_values(status_value, w.status_attr())
             .expression_attribute_values(":sri", w.sri_attr());
         if w.plan_gate {
+            note_gated(w);
             let cond = match b.get_condition_expression().clone() {
                 Some(c) if !c.trim().is_empty() => format!("({c}) AND {PLAN_GATE}"),
                 _ => PLAN_GATE.to_string(),
@@ -1168,6 +1200,25 @@ mod tests {
                 evidence: "the branch rule requires 1 approval from a person".into(),
             }),
         );
+        // A gated ending asked for is remembered for the step that asked.
+        let asked = gate(
+            "R-gated-note",
+            &delivered(
+                st::COMPLETED,
+                41,
+                "https://github.com/acme/bookstore-infra/pull/41",
+            ),
+        );
+        let _ = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri")
+            .run_status(":s", &asked);
+        let _ = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri")
+            .run_status(":s", &working(Working::Running, "R-not-gated-note"));
+        let taken = take_gated();
+        assert!(taken.contains(&"R-gated-note".to_string()), "{taken:?}");
+        assert!(!taken.contains(&"R-not-gated-note".to_string()));
+        assert!(!take_gated().contains(&"R-gated-note".to_string()));
         for w in [&done, &waiting] {
             assert!(w.plan_gated());
             let b = offline_update()
