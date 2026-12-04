@@ -503,6 +503,214 @@ pub fn session_id_of(item: &HashMap<String, AttributeValue>) -> Option<String> {
         .cloned()
 }
 
+// ---- The verification run and the model spend ---------------------------
+
+/// The verification run's outcome words: every step passed, one the change
+/// made fail, or some of it couldn't run (CoderHelm's own problem).
+pub const VERIFY_PASSED: &str = "passed";
+pub const VERIFY_FAILED: &str = "failed";
+pub const VERIFY_INCOMPLETE: &str = "incomplete";
+/// The repository's reviews don't run its checks (a setting).
+pub const VERIFY_OFF: &str = "off";
+
+/// One command's result words. `couldnt_run` is CoderHelm's own problem
+/// (a missing runner, the sandbox), never the change's; `skipped` didn't run
+/// because the install before it didn't finish.
+pub const CHECK_PASSED: &str = "passed";
+pub const CHECK_FAILED: &str = "failed";
+pub const CHECK_COULDNT_RUN: &str = "couldnt_run";
+pub const CHECK_SKIPPED: &str = "skipped";
+
+/// At most this many commands are kept; a run has a handful.
+pub const MAX_CHECKS: usize = 40;
+
+/// One command of the review's verification run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CheckRun {
+    /// `install`, `check` or `test`.
+    pub kind: String,
+    /// The package's folder, `.` for the root.
+    pub dir: String,
+    /// What ran.
+    pub cmd: String,
+    /// One of the `CHECK_*` words.
+    pub result: String,
+    /// Why it failed or couldn't run, in words; empty when it passed.
+    pub why: String,
+}
+
+/// The verification run of one review, as its session keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerificationRecord {
+    /// One of the `VERIFY_*` words.
+    pub outcome: String,
+    pub checks: Vec<CheckRun>,
+    /// Why the run as a whole couldn't run; empty when it ran.
+    pub note: String,
+    /// What wasn't run here, and why (an end-to-end spec runs against a
+    /// preview, so the pull request's CI stands for it).
+    pub left_out: Vec<String>,
+}
+
+/// Attribute holding the verification run.
+pub const VERIFICATION: &str = "verification";
+
+/// Pure: the record as a DynamoDB map, every text bounded.
+pub fn verification_value(v: &VerificationRecord) -> AttributeValue {
+    let checks = v
+        .checks
+        .iter()
+        .take(MAX_CHECKS)
+        .map(|c| {
+            AttributeValue::M(HashMap::from([
+                ("kind".to_string(), s(crate::truncate_str(&c.kind, 20))),
+                ("dir".to_string(), s(crate::truncate_str(&c.dir, 300))),
+                ("cmd".to_string(), s(crate::truncate_str(&c.cmd, 500))),
+                ("result".to_string(), s(crate::truncate_str(&c.result, 20))),
+                ("why".to_string(), s(crate::truncate_str(&c.why, 500))),
+            ]))
+        })
+        .collect();
+    let left_out = v
+        .left_out
+        .iter()
+        .take(MAX_CHECKS)
+        .map(|l| s(crate::truncate_str(l, 500)))
+        .collect();
+    AttributeValue::M(HashMap::from([
+        (
+            "outcome".to_string(),
+            s(crate::truncate_str(&v.outcome, 20)),
+        ),
+        ("checks".to_string(), AttributeValue::L(checks)),
+        ("note".to_string(), s(crate::truncate_str(&v.note, 500))),
+        ("left_out".to_string(), AttributeValue::L(left_out)),
+    ]))
+}
+
+/// Pure: the verification run a session holds; `None` before one ran and on
+/// older sessions.
+pub fn verification_of(item: &HashMap<String, AttributeValue>) -> Option<VerificationRecord> {
+    let m = item.get(VERIFICATION)?.as_m().ok()?;
+    let text = |m: &HashMap<String, AttributeValue>, k: &str| {
+        m.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let outcome = text(m, "outcome");
+    if outcome.is_empty() {
+        return None;
+    }
+    let checks = m
+        .get("checks")
+        .and_then(|v| v.as_l().ok())
+        .map(|l| {
+            l.iter()
+                .filter_map(|v| v.as_m().ok())
+                .map(|c| CheckRun {
+                    kind: text(c, "kind"),
+                    dir: text(c, "dir"),
+                    cmd: text(c, "cmd"),
+                    result: text(c, "result"),
+                    why: text(c, "why"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let left_out = m
+        .get("left_out")
+        .and_then(|v| v.as_l().ok())
+        .map(|l| l.iter().filter_map(|v| v.as_s().ok().cloned()).collect())
+        .unwrap_or_default();
+    Some(VerificationRecord {
+        outcome,
+        checks,
+        note: text(m, "note"),
+        left_out,
+    })
+}
+
+/// Record the verification run of `job`'s review.
+pub async fn note_verification(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    job: &str,
+    v: &VerificationRecord,
+) {
+    let update = "SET #verification = :v, #updated_at = :at";
+    let req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(team_id))
+        .key("sk", s(&record_sk(job)))
+        .update_expression(update)
+        .condition_expression(EXISTS)
+        .expression_attribute_values(":v", verification_value(v))
+        .expression_attribute_values(":at", s(&chrono::Utc::now().to_rfc3339()));
+    log_unless_missing(named(req, update).send().await.err(), job, "verification");
+}
+
+/// Attribute holding what the job's model calls cost, in millionths of a
+/// dollar (a whole number, so each invocation adds to it exactly).
+pub const COST_MICRO_USD: &str = "cost_micro_usd";
+
+/// Pure: millionths of a dollar for `usd`; nothing for no spend.
+pub fn micro_usd(usd: f64) -> Option<i64> {
+    let micro = (usd * 1e6).round();
+    (micro.is_finite() && micro >= 1.0).then_some(micro.min(9e15) as i64)
+}
+
+/// Add `usd` of model spend to `job`'s session.
+pub async fn add_cost(dynamo: &DynamoClient, table: &str, team_id: &str, job: &str, usd: f64) {
+    let Some(micro) = micro_usd(usd) else { return };
+    let update = "ADD #cost_micro_usd :c SET #updated_at = :at";
+    let req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(team_id))
+        .key("sk", s(&record_sk(job)))
+        .update_expression(update)
+        .condition_expression(EXISTS)
+        .expression_attribute_values(":c", n(micro))
+        .expression_attribute_values(":at", s(&chrono::Utc::now().to_rfc3339()));
+    log_unless_missing(named(req, update).send().await.err(), job, "cost");
+}
+
+/// Pure: what a session's model calls cost in dollars; `None` on sessions
+/// from before it was kept.
+pub fn cost_usd_of(item: &HashMap<String, AttributeValue>) -> Option<f64> {
+    item.get(COST_MICRO_USD)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<i64>().ok())
+        .map(|m| m.max(0) as f64 / 1e6)
+}
+
+/// Attribute set on a session whose job read one part of a large pull
+/// request and handed the rest to the next job (`review_parts`).
+pub const GOES_ON: &str = "goes_on";
+
+/// Mark `job`'s session as one part of a review that goes on in its next job.
+pub async fn note_goes_on(dynamo: &DynamoClient, table: &str, team_id: &str, job: &str) {
+    let update = "SET #goes_on = :t, #updated_at = :at";
+    let req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(team_id))
+        .key("sk", s(&record_sk(job)))
+        .update_expression(update)
+        .condition_expression(EXISTS)
+        .expression_attribute_values(":t", AttributeValue::Bool(true))
+        .expression_attribute_values(":at", s(&chrono::Utc::now().to_rfc3339()));
+    log_unless_missing(named(req, update).send().await.err(), job, "goes on");
+}
+
+/// Pure: the session read one part of the review and the next job goes on.
+pub fn goes_on_of(item: &HashMap<String, AttributeValue>) -> bool {
+    matches!(item.get(GOES_ON), Some(AttributeValue::Bool(true)))
+}
+
 /// A condition miss is a job that never opened a session (it stopped before
 /// real work); anything else is logged and dropped.
 fn log_unless_missing<E, R>(
@@ -558,6 +766,95 @@ pub fn steps_of(item: &HashMap<String, AttributeValue>) -> Vec<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_verification_run_reads_back_as_it_was_kept() {
+        let v = VerificationRecord {
+            outcome: VERIFY_INCOMPLETE.into(),
+            checks: vec![
+                CheckRun {
+                    kind: "check".into(),
+                    dir: ".".into(),
+                    cmd: "npx tsc --noEmit".into(),
+                    result: CHECK_PASSED.into(),
+                    why: String::new(),
+                },
+                CheckRun {
+                    kind: "test".into(),
+                    dir: "web".into(),
+                    cmd: "npx vitest run src/cart.test.ts".into(),
+                    result: CHECK_COULDNT_RUN.into(),
+                    why: "the test runner isn't installed in the package".into(),
+                },
+            ],
+            note: String::new(),
+            left_out: vec!["`e2e/cart.spec.ts`: end-to-end tests run against a preview".into()],
+        };
+        let item = HashMap::from([(VERIFICATION.to_string(), verification_value(&v))]);
+        assert_eq!(verification_of(&item), Some(v));
+        // Older sessions and a record without an outcome have none.
+        assert_eq!(verification_of(&HashMap::new()), None);
+        let blank = HashMap::from([(
+            VERIFICATION.to_string(),
+            verification_value(&VerificationRecord::default()),
+        )]);
+        assert_eq!(verification_of(&blank), None);
+    }
+
+    #[test]
+    fn the_verification_run_is_bounded() {
+        let many = VerificationRecord {
+            outcome: VERIFY_PASSED.into(),
+            checks: vec![
+                CheckRun {
+                    cmd: "x".repeat(2_000),
+                    result: CHECK_PASSED.into(),
+                    ..Default::default()
+                };
+                MAX_CHECKS + 5
+            ],
+            ..Default::default()
+        };
+        let item = HashMap::from([(VERIFICATION.to_string(), verification_value(&many))]);
+        let back = verification_of(&item).unwrap();
+        assert_eq!(back.checks.len(), MAX_CHECKS);
+        assert!(back.checks[0].cmd.len() <= 500);
+    }
+
+    #[test]
+    fn spend_is_kept_in_whole_millionths_and_read_as_dollars() {
+        assert_eq!(micro_usd(0.0), None);
+        assert_eq!(micro_usd(-1.0), None);
+        assert_eq!(micro_usd(f64::NAN), None);
+        assert_eq!(micro_usd(0.000_000_4), None);
+        assert_eq!(micro_usd(0.84), Some(840_000));
+        let item = HashMap::from([(COST_MICRO_USD.to_string(), n(840_000))]);
+        assert_eq!(cost_usd_of(&item), Some(0.84));
+        assert_eq!(cost_usd_of(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn a_session_read_in_parts_says_so() {
+        assert!(!goes_on_of(&HashMap::new()));
+        let item = HashMap::from([(GOES_ON.to_string(), AttributeValue::Bool(true))]);
+        assert!(goes_on_of(&item));
+    }
+
+    #[test]
+    fn the_new_updates_name_every_placeholder() {
+        for expr in [
+            "SET #verification = :v, #updated_at = :at",
+            "ADD #cost_micro_usd :c SET #updated_at = :at",
+            "SET #goes_on = :t, #updated_at = :at",
+        ] {
+            let names = placeholders(expr);
+            assert!(names.len() == 2, "{expr}: {names:?}");
+        }
+        assert_eq!(
+            placeholders("ADD #cost_micro_usd :c SET #updated_at = :at")[0],
+            COST_MICRO_USD
+        );
+    }
 
     #[test]
     fn keys_and_ids() {
