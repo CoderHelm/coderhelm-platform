@@ -1,4 +1,4 @@
-//! xo. A front-end fix's pull request also listed three shell scripts of
+//! xq. A front-end fix's pull request also listed three shell scripts of
 //! the repository's CI as files it changed (a cleanup script, a stub
 //! command its tests put on the path, and the test that runs it). Merging
 //! the base into the branch had dropped their executable bit, before file

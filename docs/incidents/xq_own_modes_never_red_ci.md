@@ -1,4 +1,4 @@
-# xo. `xo_own_modes_never_red_ci`
+# xq. `xq_own_modes_never_red_ci`
 
 **What happened:** A front-end fix's pull request also listed three shell scripts of the repository's CI as files it changed: a cleanup script, a stub command its tests put on the path, and the test that runs it. Merging the base into the branch had dropped their executable bit (before `xl`). The pull request's script tests failed while the base stayed green on them. The fix rounds ran `chmod +x` in the sandbox, called `restore_file` on the scripts several times, and deleted and wrote them again in a batch write. None of it reached the mode. After five rounds the run ended failed on red CI and was handed to a person, for a cause CoderHelm made itself.
 
