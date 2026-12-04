@@ -958,6 +958,14 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Rebuilding stacked pull requests failed: {e:?}");
             }
         }
+        models::WorkerMessage::StackMerged(msg) => {
+            if let Err(e) = passes::dead_base::after_merge(&state, &msg).await {
+                error!(
+                    pr = msg.pr_number,
+                    "Moving the pull requests stacked on a merged one failed: {e:?}"
+                );
+            }
+        }
         models::WorkerMessage::HealthCheck(msg) => {
             info!(team_id = %msg.team_id, pr = msg.pr_number, attempt = msg.attempts, "Post-merge health check");
             if let Err(e) = passes::health_check::run(&state, msg).await {

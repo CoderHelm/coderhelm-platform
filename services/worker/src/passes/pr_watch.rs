@@ -1392,6 +1392,10 @@ pub struct SweepReport {
     /// `owner/repo#pr` for each pull request whose file modes, dropped by
     /// an earlier CoderHelm commit, were put back (`mode_repair`).
     pub modes_restored: Vec<String>,
+    /// `owner/repo: what` for each repository where a pull request moved
+    /// off a merged branch or a lost merge got its landing pull request
+    /// (`dead_base::sweep`).
+    pub stacks_mended: Vec<String>,
 }
 
 /// The sweep's scan: finished runs with a pull request, changed inside the
@@ -1473,6 +1477,10 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
     // Open pull requests whose executables or links an earlier CoderHelm
     // commit turned into plain files get their modes back, once each.
     report.modes_restored = super::mode_repair::sweep(state, &mut budget, &mut clients).await;
+    // Pull requests still based on a branch that already merged move to its
+    // base, and a change merged into such a branch gets its landing pull
+    // request.
+    report.stacks_mended = super::dead_base::sweep(state, &mut budget, &mut clients).await;
     report.skipped_installations = budget.skipped();
     report.retry_in = budget.retry_in();
     report

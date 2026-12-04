@@ -2025,6 +2025,19 @@ async fn handle_pull_request(
     if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &check).await {
         warn!(error = ?e, "Could not ask waiting runs to read their dependency again");
     }
+    // A merge: the open pull requests based on its branch move to its base
+    // (the worker reads the pull request and the repository's setting).
+    if let Some(m) = stack_merged_message(payload, installation_id, team_id, merged) {
+        if let Err(e) = send_to_queue(
+            state,
+            &state.config.ticket_queue_url,
+            &WorkerMessage::StackMerged(m),
+        )
+        .await
+        {
+            warn!(error = ?e, "Could not ask to move the pull requests stacked on a merged one");
+        }
+    }
     // CoderHelm's review bodies on it become one line each, its resolved
     // threads hidden (any pull request it reviewed, not only its own).
     if let Some(reason) = tidy_reason("pull_request", action, merged) {
@@ -4546,6 +4559,32 @@ fn release_on_push(
         base_branch: branch.to_string(),
         merged_sha: after.to_string(),
         ..Default::default()
+    })
+}
+
+/// The worker's message for a merged pull request from this repository's
+/// own branch (a fork's branch has nothing stacked on it here).
+pub(crate) fn stack_merged_message(
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+    merged: bool,
+) -> Option<common::messages::StackMergedMessage> {
+    let pr = &payload["pull_request"];
+    let repo = &payload["repository"];
+    let same = pr["head"]["repo"]["full_name"].as_str().is_some()
+        && pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"];
+    let n = pr["number"].as_u64().unwrap_or(0);
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    (merged && same && n != 0 && !owner.is_empty() && !name.is_empty()).then(|| {
+        common::messages::StackMergedMessage {
+            team_id: team_id.to_string(),
+            installation_id,
+            repo_owner: owner.to_string(),
+            repo_name: name.to_string(),
+            pr_number: n,
+        }
     })
 }
 

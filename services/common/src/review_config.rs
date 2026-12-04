@@ -149,6 +149,7 @@ pub fn view(item: &Item) -> Value {
         "auto_merge": item_bool(item, "auto_merge", false),
         "merge_method": item_str(item, "merge_method", "squash"),
         "require_human_approval": item_bool(item, "require_human_approval", true),
+        "retarget_stacked": item_bool(item, "retarget_stacked", false),
         "auto_tag": item_bool(item, "auto_tag", false),
         "tag_mode": item_str(item, "tag_mode", "semver"),
         "tag_prefix": item_str(item, "tag_prefix", "v"),
@@ -302,6 +303,7 @@ pub fn build(
         "require_human_approval",
         flag("require_human_approval", true),
     );
+    put("retarget_stacked", flag("retarget_stacked", false));
     put("auto_tag", flag("auto_tag", false));
     put("tag_mode", s(tag_mode));
     put("tag_prefix", s(tag_prefix));
@@ -381,6 +383,7 @@ mod tests {
         let body = json!({
             "enabled": true, "label": "review-me", "trigger": "every_pr", "instructions": "Look at SQL.",
             "auto_merge": true, "merge_method": "rebase", "require_human_approval": false,
+            "retarget_stacked": true,
             "tag_mode": "date", "tag_prefix": "rel-", "tag_batch_minutes": 30,
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
             "health_log_groups": ["/aws/lambda/x"],
@@ -395,6 +398,7 @@ mod tests {
             "auto_merge",
             "merge_method",
             "require_human_approval",
+            "retarget_stacked",
             "tag_mode",
             "tag_prefix",
             "tag_batch_minutes",

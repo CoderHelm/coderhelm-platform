@@ -1531,6 +1531,36 @@ async fn evaluate(
         return Ok(Next::Stop);
     }
 
+    // A base that is a merged pull request's branch reaches nothing: the
+    // gate never merges there. It moves the pull request to the branch that
+    // one merged into, brings it in, and waits for the review there
+    // (`dead_base::gate`).
+    let stack = super::dead_base::GhRepo {
+        state,
+        github,
+        team_id: &msg.team_id,
+        installation_id: msg.installation_id,
+        owner,
+        repo,
+        cfg: &cfg,
+    };
+    if let super::dead_base::Gate::Moved { under, moved } =
+        super::dead_base::gate(&stack, &pr).await?
+    {
+        let line = super::dead_base::moved_line(&moved.from, under, &moved.to);
+        info!(pr = msg.pr_number, from = %moved.from, to = %moved.to, under, "await-merge: the base already merged — moved, not merged");
+        set_state(state, msg, STATE_HEAD_MOVED, &line).await;
+        let body = render_status(
+            &msg.head_sha,
+            &moved.to,
+            &[(Mark::Waiting, line)],
+            None,
+            Some(&control_url(state, msg, Control::Stop)),
+        );
+        publish_status(state, github, msg, record, &body).await;
+        return Ok(Next::Stop);
+    }
+
     let bot = bot_verdict_at_head(state, msg).await?;
     let (bot_verdict, bot_holding) = match bot {
         Some(b) => (Some(b.verdict), b.holding),
@@ -2722,6 +2752,34 @@ pub(crate) async fn sweep_stalled(
         info!(prs = ?woken, "Merge gate sweep: approved and green, woken");
     }
     woken
+}
+
+/// The repositories of one team's gate records (each armed in the
+/// records' life), with their installation: `(owner, repo, installation)`.
+pub(crate) async fn gated_repos(state: &WorkerState, team: &str) -> Vec<(String, String, u64)> {
+    let items = match gate_records(state, team).await {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(team_id = %team, error = %e, "Could not read the team's gates");
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<(String, String, u64)> = Vec::new();
+    for item in items {
+        let Some((owner, repo, _)) = common::merge_gate::parse_record_sk(&text(&item, "sk")) else {
+            continue;
+        };
+        let installation_id = num(&item, "installation_id").unwrap_or(0) as u64;
+        if installation_id == 0
+            || out
+                .iter()
+                .any(|(o, r, _)| o.eq_ignore_ascii_case(&owner) && r.eq_ignore_ascii_case(&repo))
+        {
+            continue;
+        }
+        out.push((owner, repo, installation_id));
+    }
+    out
 }
 
 /// One team's gate records, every page.
