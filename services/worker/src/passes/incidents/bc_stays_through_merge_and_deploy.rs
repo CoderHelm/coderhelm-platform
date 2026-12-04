@@ -42,11 +42,7 @@ fn approved() -> Seen {
 }
 
 fn entry(sha: &str) -> GitEntry {
-    GitEntry {
-        mode: "100644".into(),
-        kind: "blob".into(),
-        sha: sha.into(),
-    }
+    crate::clients::git_mode::new_file(sha)
 }
 
 fn tree(files: &[(&str, &str)]) -> HashMap<String, GitEntry> {

@@ -39,9 +39,15 @@ pub mod nfr_check;
 /// Each acceptance criterion traced to the code, the tests and the proof.
 pub mod trace;
 
+/// How a person addresses CoderHelm in a GitHub comment (every name and
+/// the links GitHub makes of them), and what the comment asks.
+pub mod address;
 /// Expiring once-only claims (dedup markers, leases) on the settings table.
 /// Shared so every claim compares its expiry the same way.
 pub mod claim;
+/// A person's command acknowledged at once (👀) and again when it is
+/// answered (🚀); a refused one gets one short reply.
+pub mod review_ack;
 // The customer details guard: public pull request text carries no install's
 // identifiers, read from CoderHelm's own records and kept in memory only.
 pub mod customer_guard;
@@ -244,6 +250,9 @@ pub mod paged;
 pub mod placeholders;
 /// Which waiting plan tasks a merged run releases.
 pub mod plan_dependents;
+/// A run's plan, repository by repository: what each part built and what
+/// the run still owes before it finishes.
+pub mod plan_repos;
 pub mod plan_state;
 pub mod plan_sync;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
@@ -282,6 +291,9 @@ pub mod run_prs;
 /// Scope decided once at plan time, held in every round and in the
 /// description.
 pub mod scope_ledger;
+/// A pull request never ships a placeholder in place of what its ticket
+/// asks for: the diff check before it is offered for review.
+pub mod stub_check;
 pub mod waiting_line;
 // review_stats: time-ordered review records for analytics
 /// A run waiting for another ticket's change to merge, and what it does
@@ -413,6 +425,9 @@ pub mod ticket_decisions;
 pub mod ticket_state;
 /// A team's monthly token limits: new tokens, cache read, cache write.
 pub mod token_limits;
+/// A run the token limit refuses is paused and resumes by itself; new runs
+/// wait for room; runs in progress come first (`token_room::plan_wakes`).
+pub mod token_room;
 /// Whether a tool works right now: one failure, one diagnosis, one report.
 pub mod tool_health;
 /// Every tool an agent can be given, with its risk (read, write, consequential).

@@ -55,6 +55,10 @@ pub struct OnApproveConfig {
     /// The repo reviews every person's pull request, labelled or not
     /// (`common::review_config::Trigger::EveryPr`): each is opted in.
     pub review_every_pr: bool,
+    /// When a person's pull request merges, CoderHelm also moves the open
+    /// pull requests stacked on its branch to its base (it always does for
+    /// its own, `dead_base::may_retarget`).
+    pub retarget_stacked: bool,
 }
 
 impl Default for OnApproveConfig {
@@ -71,6 +75,7 @@ impl Default for OnApproveConfig {
             deploy_label: String::new(),
             review_label: "ch-review".to_string(),
             review_every_pr: false,
+            retarget_stacked: false,
         }
     }
 }
@@ -167,6 +172,7 @@ impl OnApproveConfig {
             review_label,
             review_every_pr: common::review_config::Trigger::of(&item)
                 == common::review_config::Trigger::EveryPr,
+            retarget_stacked: get_bool("retarget_stacked", d.retarget_stacked),
         })
     }
 }

@@ -407,9 +407,10 @@ export class WorkerStack extends cdk.Stack {
           },
         },
         logging: { cloudWatch: { logGroup: sandboxLogGroup } },
-        // Playwright's browsers, kept on the build host between builds (the
-        // buildspec's `cache.paths`): an end-to-end run, page check or probe
-        // reuses the last download instead of fetching ~200 MB each time.
+        // Playwright's browsers and the package managers' downloads, kept on
+        // the build host between builds (the buildspec's `cache.paths`): an
+        // end-to-end run, page check or probe reuses the last browser
+        // download, and an install the last packages fetched.
         cache: codebuild.Cache.local(codebuild.LocalCacheMode.CUSTOM),
         // NO_SOURCE: the worker passes a presigned URL for the tarball + the
         // derived check command as env overrides. The buildspec fetches, extracts, runs the
@@ -532,7 +533,11 @@ export class WorkerStack extends cdk.Stack {
               ],
             },
           },
-          cache: { paths: ["/root/.cache/ms-playwright/**/*"] },
+          // The package managers' downloads too (`review_verify::PM_CACHE`):
+          // a workspace install fetches only what changed since the last build.
+          cache: {
+            paths: ["/root/.cache/ms-playwright/**/*", "/root/.cache/coderhelm-pm/**/*"],
+          },
         }),
       });
 

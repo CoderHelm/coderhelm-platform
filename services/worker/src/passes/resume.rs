@@ -3054,11 +3054,54 @@ pub async fn run(
                 .await;
             }
         }
-        let over_cycle = cycle >= MAX_CI_FIX_CYCLES;
+        // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
+        // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
+        // churning the PR and end on CoderHelm's own typed stop with what
+        // fails (`hand_off_red_ci`); this fires long before the coarse cycle
+        // cap above.
+        let (idle, stalled) =
+            check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text).await;
+        if stalled {
+            warn!(
+                run_id = msg.run_id,
+                "CI fixes stalled on the same failure — the PR stays a draft with what fails"
+            );
+            return hand_off_red_ci(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &PrRef {
+                    owner: &repo_owner,
+                    repo: &repo_name,
+                    branch: &branch,
+                    number: pr_number,
+                    url: &pr_url,
+                },
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+                super::GaveUp::Stalled,
+                &excerpt_line,
+                &["the same failure came back after each fix".to_string()],
+                "CoderHelm's fixes kept meeting the same failure after it tried another route: CoderHelm's own dead end, and its maintainers were alerted. CI's result stands on this branch.",
+            )
+            .await;
+        }
+
+        // Another cycle while the fixes make progress (`run_round`'s rule):
+        // past the usual count only while the last cycle changed what fails.
+        let over_cycle = !run_round::ci_cycle_goes_on(cycle as u32, MAX_CI_FIX_CYCLES as u32, idle);
         // Atomically claim a shared auto-fix slot (skipped when the cycle cap has
         // already tripped, so we don't consume a slot on the way out).
-        let claimed =
-            !over_cycle && super::claim_auto_fix_slot(state, &msg.team_id, &msg.run_id).await;
+        let claimed = !over_cycle
+            && super::claim_auto_fix_slot_upto(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                run_round::ci_push_cap(super::MAX_AUTO_FIX_PUSHES, idle),
+            )
+            .await;
         if over_cycle || !claimed {
             warn!(
                 run_id = msg.run_id,
@@ -3082,39 +3125,7 @@ pub async fn run(
                 super::GaveUp::Budget,
                 &excerpt_line,
                 &[format!("{cycle} fix cycle(s) on this pull request")],
-                "CoderHelm's fix budget for this run is spent: fix the failing check on this branch, or re-run it if it isn't the change's.",
-            )
-            .await;
-        }
-
-        // Halt-on-no-progress: if the SAME failure keeps recurring, the fixes
-        // aren't working (noop commits, placeholder stubs, wrong fixes). Stop
-        // churning the PR and hand it to a human — this fires long before the
-        // coarse cycle cap above.
-        if check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text).await {
-            warn!(
-                run_id = msg.run_id,
-                "CI fixes stalled on the same failure — the PR stays a draft with what fails"
-            );
-            return hand_off_red_ci(
-                state,
-                &msg,
-                &ticket_msg,
-                &github,
-                &PrRef {
-                    owner: &repo_owner,
-                    repo: &repo_name,
-                    branch: &branch,
-                    number: pr_number,
-                    url: &pr_url,
-                },
-                &usage,
-                wall_clock_secs(created_at, &start),
-                &events,
-                super::GaveUp::Stalled,
-                &excerpt_line,
-                &["the same failure came back after each fix".to_string()],
-                "A person looks at the failing check: CoderHelm's fixes keep meeting the same failure.",
+                "CoderHelm's fix cycles for this run are spent after its fixes stopped making progress: CoderHelm's own limit, and its maintainers were alerted. CI's result stands on this branch.",
             )
             .await;
         }
@@ -3129,7 +3140,12 @@ pub async fn run(
             &failing_wf,
         );
         let ledger = super::push_checks::load_ledger(state, &msg.team_id, &msg.run_id).await;
-        if let Some(stop) = ledger.stop(&failing_keys) {
+        // Only when the last cycle made no progress elsewhere: while other
+        // failures change, the loop goes on by its next route.
+        if let Some(stop) = ledger
+            .stop(&failing_keys)
+            .filter(|_| run_round::test_cap_stops(idle))
+        {
             let error = evidence
                 .as_ref()
                 .map(|e| e.error.clone())
@@ -3813,7 +3829,7 @@ pub async fn run(
                                 &excerpt_line,
                                 &tried,
                                 &format!(
-                                    "The fix lives in this repository, but {why_here}: a person reads the failing check's report (its test name and error are above) and fixes it on this branch.",
+                                    "The fix lives in this repository, but {why_here}, and the lockfile repair was its other route: CoderHelm's own dead end, and its maintainers were alerted. The failing check's report (its test name and error) is above.",
                                 ),
                             )
                             .await;
@@ -4008,7 +4024,7 @@ pub async fn run(
                 super::GaveUp::NoProgress,
                 &excerpt_line,
                 &["fixes stopped changing the code (same files, same bytes)".to_string()],
-                "A person looks at the failing check: CoderHelm's fixes stopped changing the code.",
+                "CoderHelm's fixes stopped changing the code after it tried another route: CoderHelm's own dead end, and its maintainers were alerted. CI's result stands on this branch.",
             )
             .await;
         }
@@ -4365,8 +4381,10 @@ pub async fn run(
         } else {
             // Own review findings, by the supervisor's rule: another round
             // while the rounds make progress (up to twice the cap), a round
-            // without progress changes approach, and when the rounds end
-            // what is open is deferred and the run finishes.
+            // without progress changes approach. When the rounds end, a
+            // finding with a typed person-only reason is deferred; anything
+            // else is CoderHelm's own limit (`end_on_own_limit`), alerted
+            // and never deferred.
             // Each finding is tracked on its own (`own_review_ledger`): a
             // round a tool or a guard blocked is not a stall, a stalled
             // finding climbs its own ladder, a finding the ticket rules out
@@ -4388,8 +4406,34 @@ pub async fn run(
                         by_ticket,
                         noted,
                     } => {
-                        let lines =
-                            super::own_review_ledger::settled_lines(&deferred, &by_ticket, &noted);
+                        // Only a typed person-only reason defers; anything
+                        // else is CoderHelm's own and keeps its review open.
+                        let ledger_now =
+                            super::own_review_ledger::load(state, &msg.team_id, &msg.run_id).await;
+                        let lines = match super::own_review_ledger::typed_settle(
+                            &ledger_now,
+                            &deferred,
+                            &by_ticket,
+                            &noted,
+                        ) {
+                            Ok(lines) => lines,
+                            Err(own) => {
+                                end_on_own_limit(
+                                    state,
+                                    &ticket_msg,
+                                    &msg.run_id,
+                                    &own,
+                                    &pr_url,
+                                    pr_number,
+                                    &branch,
+                                    &usage,
+                                    wall_clock_secs(created_at, &start),
+                                )
+                                .await?;
+                                mark_events_processed(state, &msg.run_id, &events).await;
+                                return Ok(());
+                            }
+                        };
                         finish_on_own_findings(
                             state,
                             &ticket_msg,
@@ -4409,19 +4453,16 @@ pub async fn run(
                     }
                     super::own_review_ledger::Plan::Unfixed { why } => {
                         // CoderHelm's own rounds took every approach they
-                        // have: its limit, never a person's to-do. What is
-                        // left is listed as its note and the pull request
-                        // goes ready for review.
-                        let lines =
-                            note_own_findings(state, &msg.team_id, &msg.run_id, &own_open, &why)
-                                .await;
-                        finish_on_own_findings(
+                        // have: its limit, never a person's to-do and never
+                        // deferred. The run stops naming what its review
+                        // still asks for; its maintainers are alerted.
+                        let own: Vec<String> =
+                            own_open.iter().map(|i| format!("{i}: {why}")).collect();
+                        end_on_own_limit(
                             state,
                             &ticket_msg,
-                            &github,
                             &msg.run_id,
-                            &lines,
-                            "CoderHelm's notes, each with what its rounds left",
+                            &own,
                             &pr_url,
                             pr_number,
                             &branch,
@@ -6925,15 +6966,16 @@ fn collect_review_feedback(events: &[RunEvent]) -> String {
         .join("\n\n---\n\n")
 }
 
-/// Compare the current failure against the stored one, persist the update, and
-/// return true if the run has STALLED (same failure repeating → halt). The pure
-/// decision (`stall_decision` / `ci_failure_signature`) is unit-tested.
+/// Records this cycle's failure against the last one and returns the cycles
+/// in a row without progress, and whether that many stops the loop (the same
+/// failure came back). The pure decision (`stall_decision` /
+/// `ci_failure_signature`) is unit-tested.
 async fn check_and_record_stall(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     failure_text: &str,
-) -> bool {
+) -> (u32, bool) {
     let current_sig = ci_failure_signature(failure_text);
     let item = state
         .dynamo
@@ -6976,7 +7018,7 @@ async fn check_and_record_stall(
         .expression_attribute_values(":c", attr_n(new_stall as u64))
         .send()
         .await;
-    halt
+    (new_stall, halt)
 }
 
 /// After a fix lands: decide whether it moved the code at all (tree before
@@ -7370,62 +7412,8 @@ async fn own_review_completion(
         &head,
         &l,
     );
-    let body = pr["body"].as_str().unwrap_or("");
     let why = match &said {
         Completion::Continue(why) => why.clone(),
-        // CoderHelm took every approach it has: what its review still asks
-        // for is listed as its note and the pull request goes ready for a
-        // person's review. Its own limit, never a person's to-do.
-        Completion::Defer(why) => {
-            let open: Vec<String> = {
-                let listed = super::own_review::listed(body);
-                if listed.is_empty() {
-                    l.findings
-                        .iter()
-                        .filter(|t| t.settled.is_none())
-                        .map(|t| t.item.clone())
-                        .collect()
-                } else {
-                    listed
-                }
-            };
-            let lines = note_own_findings(state, &msg.team_id, run_id, &open, why).await;
-            let now = super::own_review::defer_findings(
-                body,
-                &lines,
-                "CoderHelm's notes, each with what its rounds left",
-            );
-            if now != body {
-                if let Err(e) = crate::passes::description::save(
-                    &github,
-                    &msg.repo_owner,
-                    &msg.repo_name,
-                    pr_number,
-                    &now,
-                )
-                .await
-                {
-                    warn!(run_id, error = %e, "Could not list CoderHelm's notes on the pull request");
-                }
-            }
-            super::add_progress_note(
-                state,
-                &msg.team_id,
-                run_id,
-                &super::own_review::finish_reason(&lines, why),
-            )
-            .await;
-            mark_pr_ready(
-                state,
-                &msg.team_id,
-                &github,
-                &msg.repo_owner,
-                &msg.repo_name,
-                pr_number,
-            )
-            .await;
-            return Completion::Complete;
-        }
         _ => return said,
     };
     l.continues += 1;
@@ -7555,11 +7543,27 @@ pub(crate) enum OwnRound {
     /// still working): the next look takes them. Why, for the log. A wait,
     /// never a person's to-do.
     Later(String),
-    /// Every finding left is settled with its own reason
-    /// (`own_review_ledger`): a person-gate reason, the ticket's words, or
-    /// CoderHelm's note on what its own rounds left. The lines, each with
-    /// its reason, are listed as deferred and the pull request goes ready.
-    Defer(Vec<String>),
+    /// Every finding left is settled: each deferred one with a typed
+    /// person-only reason (`common::person_only::PersonOnly`), or ruled out
+    /// by the ticket's words. The lines are listed as deferred and the pull
+    /// request goes ready. Built only by [`typed_settle`]
+    /// (`own_review_ledger`): no other reason defers.
+    Defer(Deferred),
+    /// CoderHelm's own limit (its rounds, its budget, its record): never
+    /// deferred and never a person's. Its maintainers are alerted, the pull
+    /// request stays CoderHelm's to finish, and the review keeps asking.
+    Own(Vec<String>),
+}
+
+/// Lines a pull request lists as deferred, each with a typed person-only
+/// reason or the ticket's words: made only from the ledger's typed settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Deferred(Vec<String>);
+
+impl Deferred {
+    pub(crate) fn into_lines(self) -> Vec<String> {
+        self.0
+    }
 }
 
 /// The record fields that say what a finished run has left for a round on
@@ -7740,25 +7744,32 @@ pub(crate) const OWN_FIX_HEAD: &str = "own_fix_head";
 /// person has them; nothing queues another.
 pub(crate) const OWN_REVIEW_HANDED: &str = "own_review_handed";
 
-/// A finished run's PR is held on its own review's findings (`items`, on
-/// `head`): queues one review-fix round for them while the run has rounds
-/// left, once per head, under the same budgets as the run's own rounds, and
-/// says whether one is on its way. Never promises a round nothing queued.
-/// CoderHelm's own rounds left `items` open (`why`): recorded on the
-/// ledger as its notes, so the review no longer lists them as holding the
-/// draft, and returned as the lines the pull request lists. Never a
-/// person's to-do.
-async fn note_own_findings(
+/// The run ends on its own limit: its review still asks for `own`, every
+/// approach was taken, and none of it is a person's. Never "completed" and
+/// never deferred: an internal alert for CoderHelm's maintainers, and the
+/// supervisor's ending (`wait_for_review`), whose completion guard stops
+/// the run naming what its review still asks for (`Stop::ReviewOpen`).
+#[allow(clippy::too_many_arguments)]
+async fn end_on_own_limit(
     state: &WorkerState,
-    team_id: &str,
+    msg: &TicketMessage,
     run_id: &str,
-    items: &[String],
-    why: &str,
-) -> Vec<String> {
-    let mut l = super::own_review_ledger::load(state, team_id, run_id).await;
-    l.note(items, why);
-    super::own_review_ledger::save(state, team_id, run_id, &l).await;
-    super::own_review_ledger::note_lines(items, why)
+    own: &[String],
+    pr_url: &str,
+    pr_number: u64,
+    branch: &str,
+    usage: &TokenUsage,
+    duration: u64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    super::own_problems::alert_own_limit(state, &msg.team_id, run_id, own).await;
+    let reason = format!(
+        "CoderHelm's review still asks for changes its own rounds couldn't make:\n{}",
+        own.join("\n")
+    );
+    wait_for_review(
+        state, msg, run_id, &reason, pr_url, pr_number, branch, usage, duration,
+    )
+    .await
 }
 
 fn n_of(item: &std::collections::HashMap<String, AttributeValue>, k: &str) -> u64 {
@@ -7768,6 +7779,14 @@ fn n_of(item: &std::collections::HashMap<String, AttributeValue>, k: &str) -> u6
         .unwrap_or(0)
 }
 
+/// A finished run's PR is held on its own review's findings (`items`, on
+/// `head`): the run's own plan first (a repository it still owes is built),
+/// then one review-fix round for them while the run has rounds left, once
+/// per head, under the same budgets as the run's own rounds. Says whether
+/// one is on its way; never promises a round nothing queued. What
+/// CoderHelm's own rounds can't finish is its own limit ([`OwnRound::Own`]):
+/// alerted, never deferred and never a person's to-do. Only a typed
+/// person-only reason defers ([`OwnRound::Defer`]).
 pub(crate) async fn queue_own_review_round(
     state: &WorkerState,
     github: &GitHubClient,
@@ -7776,13 +7795,30 @@ pub(crate) async fn queue_own_review_round(
     head: &str,
     items: &[String],
 ) -> OwnRound {
-    // Every way out that isn't a round: CoderHelm's own limit, listed on
-    // the pull request as its note, never held for a person.
+    // Every way out that isn't a round: CoderHelm's own limit, never
+    // deferred and never held for a person. Its maintainers are alerted.
     let note = |why: String| async move {
-        OwnRound::Defer(note_own_findings(state, team_id, run_id, items, &why).await)
+        let lines: Vec<String> = items.iter().map(|i| format!("{i}: {why}")).collect();
+        super::own_problems::alert_own_limit(state, team_id, run_id, &lines).await;
+        OwnRound::Own(lines)
     };
     if run_id.is_empty() || items.is_empty() {
         return OwnRound::Later("no run or nothing listed".into());
+    }
+    // The run's own plan comes first: a finding its remaining tasks would
+    // satisfy is never deferred and never a person's. While the plan owes a
+    // repository CoderHelm can write to, the run builds it; the review reads
+    // the linked pull requests after.
+    match super::plan_continue::continue_if_owed(
+        state,
+        team_id,
+        run_id,
+        "its own review asks for changes the rest of the plan makes",
+    )
+    .await
+    {
+        super::plan_continue::Owed::Building => return OwnRound::Fixing,
+        super::plan_continue::Owed::Nothing => {}
     }
     let item = match state
         .dynamo
@@ -7865,9 +7901,15 @@ pub(crate) async fn queue_own_review_round(
             noted,
         } => {
             super::own_review_ledger::save(state, team_id, run_id, &ledger).await;
-            return OwnRound::Defer(super::own_review_ledger::settled_lines(
-                &deferred, &by_ticket, &noted,
-            ));
+            return match super::own_review_ledger::typed_settle(
+                &ledger, &deferred, &by_ticket, &noted,
+            ) {
+                Ok(lines) => OwnRound::Defer(Deferred(lines)),
+                Err(own) => {
+                    super::own_problems::alert_own_limit(state, team_id, run_id, &own).await;
+                    OwnRound::Own(own)
+                }
+            };
         }
         super::own_review_ledger::Plan::Unfixed { why } => {
             super::own_review_ledger::save(state, team_id, run_id, &ledger).await;
@@ -8806,6 +8848,11 @@ async fn hand_off_red_ci(
         super::CiOutcome::HandedOff(why),
     )
     .await;
+    // A loop that ends on its own count, a dead end or its own fault is
+    // CoderHelm's own problem, typed and alerted: never a person's to-do.
+    if let Some(p) = why.own_problem(needed) {
+        super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+    }
     mark_events_processed(state, &msg.run_id, events).await;
     let checks = failing_workflows(events);
     if red_ci_ending(&ticket_msg.ticket_id) == RedCiEnding::NoteAndReady {
@@ -9612,7 +9659,8 @@ async fn wait_on_person(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The supervisor's rule: only a need on the human-only list waits on a
     // person. Everything else the run finishes: its pull request carries
-    // what is left, deferred and named, and the run is completed; or, when
+    // what is left, named, and the run is completed (its own review's
+    // leftovers are held by `own_review_completion` first); or, when
     // its own checks are still red after every fix and revert
     // (`hand_off_red_ci`), it failed with exactly what fails.
     let red = red_ci_blocks_completion(state, &msg.team_id, run_id).await;
@@ -9659,10 +9707,10 @@ async fn wait_on_person(
         // every approach it ends naming what its review still asks for.
         if pr_number > 0 {
             match Box::pin(own_review_completion(state, msg, run_id, pr_number, branch)).await {
-                // Defer: CoderHelm's notes were listed and the pull request
-                // marked ready (`own_review_completion`); the run completes.
-                super::own_review_ledger::Completion::Complete
-                | super::own_review_ledger::Completion::Defer(_) => {}
+                // Its review doesn't ask for changes on the head, and every
+                // deferred finding has a typed person-only reason
+                // (`own_review_completion`): the run completes.
+                super::own_review_ledger::Completion::Complete => {}
                 super::own_review_ledger::Completion::Continue(_) => return Ok(()),
                 super::own_review_ledger::Completion::Hold(open) => {
                     let why = format!("{reason}\n{open}");
@@ -10056,9 +10104,11 @@ async fn complete_run_with_status(
     // the run goes on, or ends saying what is open (`wait_on_person`).
     if status == common::run_status::COMPLETED && pr_number > 0 {
         match Box::pin(own_review_completion(state, msg, run_id, pr_number, branch)).await {
-            super::own_review_ledger::Completion::Complete
-            | super::own_review_ledger::Completion::Defer(_) => {}
+            super::own_review_ledger::Completion::Complete => {}
             super::own_review_ledger::Completion::Continue(_) => return Ok(()),
+            // CoderHelm's own limit: through the supervisor's ending, which
+            // stops the run naming what its review asks (never a person's
+            // wait without a human-only reason, never deferred).
             super::own_review_ledger::Completion::Hold(why) => {
                 return wait_for_review(
                     state, msg, run_id, &why, pr_url, pr_number, branch, usage, duration,

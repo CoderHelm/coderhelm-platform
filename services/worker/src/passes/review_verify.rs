@@ -325,16 +325,33 @@ fn node_package(
     let mut deps = vec![join(dir, "package.json")];
     deps.extend(pkg.lockfile.clone());
     deps.push(join(&install_at, "package.json"));
-    let install = push(
-        out,
-        Step {
-            kind: Kind::Install,
-            dir: shown_dir(&install_at),
-            cmd: install,
-            needs: None,
-            deps,
-        },
-    );
+    // One install per folder: the workspace root's install covers every
+    // member, so a member planned after it reuses it (and its dependency
+    // files join it) instead of installing the workspace again.
+    let install = match out
+        .steps
+        .iter()
+        .position(|s| s.kind == Kind::Install && s.dir == shown_dir(&install_at))
+    {
+        Some(i) => {
+            for d in deps {
+                if !out.steps[i].deps.contains(&d) {
+                    out.steps[i].deps.push(d);
+                }
+            }
+            i
+        }
+        None => push(
+            out,
+            Step {
+                kind: Kind::Install,
+                dir: shown_dir(&install_at),
+                cmd: install,
+                needs: None,
+                deps,
+            },
+        ),
+    };
     let manifest = read(&join(dir, "package.json"));
     let scripts = scripts_of(manifest.as_deref());
     let check = if let Some((at, line)) = ci_typecheck(lines, dir, tree, read) {
@@ -462,13 +479,33 @@ fn header(n: usize) -> String {
     format!("--- verify step {n} output ---")
 }
 
+/// Where the package managers keep their downloads in the sandbox: the
+/// sandbox keeps this folder between builds (the buildspec's cache paths),
+/// so a workspace install fetches only what changed.
+pub const PM_CACHE: &str = "/root/.cache/coderhelm-pm";
+
+/// The line that points npm, pnpm and yarn at [`PM_CACHE`], unless the
+/// build already chose a place.
+pub fn cache_line() -> String {
+    format!(
+        "export npm_config_cache=\"${{npm_config_cache:-{PM_CACHE}/npm}}\" \
+         npm_config_store_dir=\"${{npm_config_store_dir:-{PM_CACHE}/pnpm-store}}\" \
+         YARN_CACHE_FOLDER=\"${{YARN_CACHE_FOLDER:-{PM_CACHE}/yarn}}\"\n"
+    )
+}
+
 /// One shell script for the sandbox: each step in order with its output in
 /// its own log, a step whose install failed skipped, the tail of each
 /// failing step under its own header, and one marker per step with its exit
-/// code. It exits non-zero when any step failed.
+/// code. It exits non-zero when any step failed. The installs use the
+/// sandbox's package cache ([`cache_line`]).
 pub fn script(steps: &[Step]) -> String {
     let per = 3_500 / steps.len().max(1);
-    let mut out = String::new();
+    let mut out = if steps.iter().any(|s| s.kind == Kind::Install) {
+        cache_line()
+    } else {
+        String::new()
+    };
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
         let run = format!("( {} ) > /tmp/ch-verify-{n}.log 2>&1; ch_v{n}=$?", s.cmd);
@@ -606,6 +643,8 @@ pub struct Verification {
     pub outcome: Outcome,
     /// The review's Verification section.
     pub md: String,
+    /// The same run as data, for the review's session page.
+    pub record: common::review_session::VerificationRecord,
 }
 
 impl Verification {
@@ -627,7 +666,46 @@ impl Verification {
         Self {
             outcome: Outcome::Incomplete,
             md,
+            record: common::review_session::VerificationRecord {
+                outcome: Outcome::Incomplete.word().to_string(),
+                checks: Vec::new(),
+                note: why.trim().trim_end_matches('.').to_string(),
+                left_out: left_out.to_vec(),
+            },
         }
+    }
+}
+
+impl Outcome {
+    /// The outcome's word on the session record: `passed`, `failed` or
+    /// `incomplete`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Outcome::Passed => common::review_session::VERIFY_PASSED,
+            Outcome::Failed => common::review_session::VERIFY_FAILED,
+            Outcome::Incomplete => common::review_session::VERIFY_INCOMPLETE,
+        }
+    }
+}
+
+/// One step's result as the session page shows it.
+fn check_run(step: &Step, read: &StepRead) -> common::review_session::CheckRun {
+    use common::review_session as rs;
+    let (result, why) = match read {
+        StepRead::Passed => (rs::CHECK_PASSED, String::new()),
+        StepRead::Failed(code) => (rs::CHECK_FAILED, format!("it exited with code {code}")),
+        StepRead::Own(why) => (rs::CHECK_COULDNT_RUN, why.clone()),
+        StepRead::Skipped => (
+            rs::CHECK_SKIPPED,
+            "its install didn't finish, so it didn't run".to_string(),
+        ),
+    };
+    rs::CheckRun {
+        kind: step.kind.word().to_string(),
+        dir: step.dir.clone(),
+        cmd: step.cmd.clone(),
+        result: result.to_string(),
+        why,
     }
 }
 
@@ -693,8 +771,11 @@ pub fn judge(plan: &Plan, changed: &[String], output: &str) -> Verification {
     let mut passed: Vec<&Step> = Vec::new();
     let mut failed: Vec<(&Step, i32, String)> = Vec::new();
     let mut own: Vec<(&Step, String)> = Vec::new();
+    let mut checks = Vec::new();
     for (step, (code, text)) in plan.steps.iter().zip(&results) {
-        match read_step(step.kind, &step.deps, *code, text, changed) {
+        let read = read_step(step.kind, &step.deps, *code, text, changed);
+        checks.push(check_run(step, &read));
+        match read {
             StepRead::Passed => passed.push(step),
             StepRead::Own(why) => own.push((step, why)),
             StepRead::Skipped => {}
@@ -745,7 +826,17 @@ pub fn judge(plan: &Plan, changed: &[String], output: &str) -> Verification {
         }
     }
     notes(&mut md, &plan.left_out);
-    Verification { outcome, md }
+    let record = common::review_session::VerificationRecord {
+        outcome: outcome.word().to_string(),
+        checks,
+        note: String::new(),
+        left_out: plan.left_out.clone(),
+    };
+    Verification {
+        outcome,
+        md,
+        record,
+    }
 }
 
 #[cfg(test)]
@@ -777,6 +868,128 @@ mod tests {
             ]
         );
         assert_eq!(p.steps[1].needs, Some(0));
+    }
+
+    /// An invented pnpm workspace: two apps, and an end-to-end package
+    /// whose `unit/` tests run under Vitest and `tests/` specs under
+    /// Playwright.
+    fn shop() -> (Vec<String>, std::collections::HashMap<String, String>) {
+        let files: &[(&str, &str)] = &[
+            (
+                "package.json",
+                r#"{"name":"shop","private":true,"scripts":{"check-types":"turbo run check-types"}}"#,
+            ),
+            ("pnpm-workspace.yaml", "packages:\n  - apps/*\n  - e2e\n"),
+            ("pnpm-lock.yaml", ""),
+            ("turbo.json", ""),
+            (
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"check-types":"tsc --noEmit"}}"#,
+            ),
+            ("apps/web/src/cart.ts", ""),
+            (
+                "apps/cms/package.json",
+                r#"{"name":"cms","scripts":{"check-types":"tsc --noEmit"}}"#,
+            ),
+            (
+                "e2e/package.json",
+                r#"{"name":"e2e","scripts":{"check-types":"tsc --noEmit","test":"playwright test","test:unit":"vitest run"},"devDependencies":{"@playwright/test":"1","vitest":"2"}}"#,
+            ),
+            (
+                "e2e/playwright.config.ts",
+                "export default defineConfig({\n  testDir: './tests',\n  use: { baseURL: process.env.BASE_URL },\n});\n",
+            ),
+            (
+                "e2e/vitest.config.ts",
+                "export default defineConfig({\n  test: { include: ['unit/**/*.test.ts'] },\n});\n",
+            ),
+            ("e2e/unit/cart-total.test.ts", ""),
+            ("e2e/unit/price-label.test.ts", ""),
+            ("e2e/tests/checkout/flow.spec.ts", ""),
+        ];
+        (
+            files.iter().map(|(p, _)| p.to_string()).collect(),
+            files
+                .iter()
+                .filter(|(_, t)| !t.is_empty())
+                .map(|(p, t)| (p.to_string(), t.to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_workspace_root_check_installs_the_whole_workspace_once() {
+        let (t, texts) = shop();
+        let changed: Vec<String> = ["turbo.json", "e2e/unit/cart-total.test.ts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = plan(&t, &changed, &[], &|f| texts.get(f).cloned());
+        let installs: Vec<&Step> = p.steps.iter().filter(|s| s.kind == Kind::Install).collect();
+        assert_eq!(installs.len(), 1, "{:#?}", p.steps);
+        assert_eq!(installs[0].dir, ".");
+        assert!(
+            installs[0].cmd.ends_with("pnpm install --frozen-lockfile"),
+            "{}",
+            installs[0].cmd
+        );
+        assert!(!installs[0].cmd.contains("--ignore-workspace"));
+        // Both packages' checks and the unit test hang on that one install.
+        assert!(p
+            .steps
+            .iter()
+            .all(|s| s.kind == Kind::Install || s.needs == Some(0)));
+        let cmds: Vec<&str> = p.steps.iter().map(|s| s.cmd.as_str()).collect();
+        assert!(cmds.contains(&"cd '.' && pnpm run check-types"), "{cmds:?}");
+        assert!(
+            cmds.contains(&"cd 'e2e' && pnpm run check-types"),
+            "{cmds:?}"
+        );
+        // The install's dependency files are the root's and the member's.
+        assert!(installs[0].deps.contains(&"e2e/package.json".to_string()));
+        assert!(installs[0].deps.contains(&"pnpm-lock.yaml".to_string()));
+        // The script points the install at the sandbox's package cache.
+        assert!(script(&p.steps).starts_with(&cache_line()));
+        // A root check that still prints a member's missing modules after
+        // the install passed is the run's own problem, said once.
+        let out = format!(
+            "{}\nweb:check-types: WARN Local package.json exists, but node_modules missing\n{STEP_MARK} 1 0\n{STEP_MARK} 2 1\n{STEP_MARK} 3 0\n{STEP_MARK} 4 0\n",
+            header(2)
+        );
+        let v = judge(&p, &changed, &out);
+        assert!(!v.blocks());
+    }
+
+    #[test]
+    fn unit_tests_in_the_e2e_folder_run_and_only_playwrights_specs_wait_for_a_preview() {
+        let (t, texts) = shop();
+        let changed: Vec<String> = [
+            "e2e/unit/cart-total.test.ts",
+            "e2e/unit/price-label.test.ts",
+            "e2e/tests/checkout/flow.spec.ts",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = plan(&t, &changed, &[], &|f| texts.get(f).cloned());
+        let tests: Vec<&str> = p
+            .steps
+            .iter()
+            .filter(|s| s.kind == Kind::Test)
+            .map(|s| s.cmd.as_str())
+            .collect();
+        assert_eq!(
+            tests,
+            [
+                "(cd e2e && npx --no-install vitest run unit/cart-total.test.ts)",
+                "(cd e2e && npx --no-install vitest run unit/price-label.test.ts)",
+            ]
+        );
+        assert_eq!(p.left_out.len(), 1, "{:?}", p.left_out);
+        assert!(
+            p.left_out[0].starts_with("`e2e/tests/checkout/flow.spec.ts` is an end-to-end spec")
+        );
+        assert!(!p.left_out.iter().any(|l| l.contains("unit/")));
     }
 
     #[test]

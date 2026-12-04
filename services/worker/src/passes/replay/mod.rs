@@ -466,18 +466,12 @@ fn run_review_settled(c: &Case, _: &Model) -> Result<(), String> {
 
 fn run_blocker_comment(c: &Case, _: &Model) -> Result<(), String> {
     use crate::passes::review_agent::VerdictChange;
-    use crate::passes::review_policy::{
-        answers_from_standing, standing_answer, verdict_stands_note,
-    };
+    use crate::passes::review_policy::verdict_stands_note;
     use crate::passes::review_verdict::{self as rv, Context, Decision, Input, StandingReview};
     let i = &c.input;
     let head = s(i, "head");
     let standing = s(i, "standing");
     let comment = s(i, "comment");
-    let holding = strings(&i["holding"]);
-    // Nothing the verdict rests on changed: only words.
-    let changed: Vec<crate::passes::review_fingerprint::Changed> = Vec::new();
-    let from_standing = answers_from_standing(s(i, "trigger"), &changed, true);
     let ctx = Context {
         standing: Some(StandingReview {
             verdict: standing.to_string(),
@@ -502,16 +496,12 @@ fn run_blocker_comment(c: &Case, _: &Model) -> Result<(), String> {
     if e["second_review"].as_bool() == Some(false) && matches!(d, Decision::Review) {
         return Err("a second paid review".into());
     }
-    if e["answered"].as_bool() == Some(true) && !from_standing && s(i, "trigger") != "reply" {
+    if e["answered"].as_bool() == Some(true) && s(i, "trigger") != "reply" {
         return Err("no answer".into());
     }
     // The answer is whole: fixed words from facts, never a person's words
     // spliced into a template.
-    let answer = if from_standing {
-        standing_answer(head, standing, &holding)
-    } else {
-        verdict_stands_note(head, standing)
-    };
+    let answer = verdict_stands_note(head, standing);
     if e["no_spliced_text"].as_bool() == Some(true) {
         let snippet: String = comment.chars().take(24).collect();
         if !snippet.trim().is_empty() && answer.contains(snippet.trim()) {

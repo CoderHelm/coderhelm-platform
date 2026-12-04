@@ -20,7 +20,12 @@
 //!   comment, label change, review request, draft change or reopen counts.
 //!   Other bots' commits, CI runs and pushes to the base branch don't.
 //! - A pull request with new activity after the warning, or whose stale
-//!   label a person removed, is un-staled: the label comes off on its own.
+//!   label a person removed, is un-staled: CoderHelm's label comes off at
+//!   once on the webhook ([`webhook_activity`]: a push, a review, a review
+//!   comment, a comment, ready for review), and in the sweep as a backstop,
+//!   in every mode but the dashboard's preview. A push counts by the head
+//!   the warning recorded ([`HEAD_MARK`]), whatever its commits' dates. A
+//!   label a person put on stays theirs.
 //! - Exempt: a label from [`StaleConfig::exempt_labels`], a draft (when
 //!   [`StaleConfig::exempt_drafts`]), an exempt author, a pull request kept
 //!   open from the dashboard or with `@coderhelm keep open`, one a CoderHelm
@@ -55,6 +60,10 @@ pub const LOG_TTL_DAYS: i64 = 90;
 /// Written into every comment CoderHelm posts for this, so its own comments
 /// are recognized.
 pub const MARKER: &str = "<!-- coderhelm:stale-pr -->";
+/// The warning comment's record of the head it was posted at
+/// (`<!-- coderhelm:stale-head <sha> -->`): a push of commits made earlier
+/// (their dates are older than the label) still moves the head.
+pub const HEAD_MARK: &str = "coderhelm:stale-head";
 
 pub fn repo_sk(repo: &str) -> String {
     format!("{REPO_PREFIX}{repo}")
@@ -231,6 +240,14 @@ impl StaleConfig {
         format!("{}\n\n{MARKER}", self.fill(&self.warn_message))
     }
 
+    /// The warning comment, recording the head it was posted at.
+    pub fn warn_comment_at(&self, head: &str) -> String {
+        if head.is_empty() || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return self.warn_comment();
+        }
+        format!("{}\n<!-- {HEAD_MARK} {head} -->", self.warn_comment())
+    }
+
     /// The closing comment, with its marker. `branch_deleted`: the branch
     /// went with it, and the comment says how to get it back.
     pub fn close_comment(&self, branch_deleted: bool) -> String {
@@ -316,7 +333,16 @@ pub struct Activity {
 /// The newest activity from `pr` (the pull request) and its `timeline`
 /// (GitHub's issue timeline, oldest first). The pull request being opened
 /// is the floor. `label` is the stale label: adding it is never activity.
-pub fn last_activity(pr: &Value, timeline: &[Value], label: &str) -> Activity {
+/// `marked_at`, when the label is on: a push since the warning counts, read
+/// by the head the warning recorded ([`head_when_warned`]). Commits pushed
+/// after the label but made before it carry older dates than the label, so
+/// their dates alone never un-staled it.
+pub fn last_activity(
+    pr: &Value,
+    timeline: &[Value],
+    label: &str,
+    marked_at: Option<DateTime<Utc>>,
+) -> Activity {
     let mut best = Activity {
         at: time(&pr["created_at"]).unwrap_or(DateTime::<Utc>::MIN_UTC),
         what: "opened".to_string(),
@@ -394,7 +420,108 @@ pub fn last_activity(pr: &Value, timeline: &[Value], label: &str) -> Activity {
             _ => {}
         }
     }
-    best
+    let (Some(at), Some(warned)) = (marked_at, head_when_warned(timeline)) else {
+        return best;
+    };
+    let head = pr["head"]["sha"].as_str().unwrap_or("");
+    if head.is_empty() || head.starts_with(&warned) || best.at > at {
+        return best;
+    }
+    Activity {
+        at: at + Duration::seconds(1),
+        what: "new commits pushed".to_string(),
+        by: String::new(),
+    }
+}
+
+/// The head CoderHelm's newest stale warning was posted at, from its
+/// marker in the timeline's comments.
+pub fn head_when_warned(timeline: &[Value]) -> Option<String> {
+    timeline
+        .iter()
+        .filter(|e| {
+            e["event"].as_str() == Some("commented")
+                && is_own(
+                    e["actor"]["login"]
+                        .as_str()
+                        .or(e["user"]["login"].as_str())
+                        .unwrap_or(""),
+                )
+        })
+        .filter_map(|e| {
+            let body = e["body"].as_str()?;
+            let at = body.find(HEAD_MARK)? + HEAD_MARK.len();
+            let sha: String = body[at..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            (!sha.is_empty()).then_some(sha)
+        })
+        .next_back()
+}
+
+/// A webhook event that is activity on a pull request, read from GitHub's
+/// payload: its repository, number, labels, and what happened. Activity by
+/// a person, and CoderHelm's own pushes (work on the branch); never
+/// CoderHelm's own comments (its warning would un-stale itself) and never
+/// another bot's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookActivity {
+    pub repo: String,
+    pub pr: u64,
+    pub labels: Vec<String>,
+    pub what: String,
+}
+
+pub fn webhook_activity(event: &str, payload: &Value) -> Option<WebhookActivity> {
+    let action = payload["action"].as_str().unwrap_or("");
+    let sender = &payload["sender"];
+    let login = sender["login"].as_str().unwrap_or("");
+    let person = by_person(sender);
+    let (item, what) = match (event, action) {
+        ("pull_request", "synchronize") if person || is_own(login) => {
+            (&payload["pull_request"], "new commits pushed")
+        }
+        ("pull_request", "ready_for_review" | "reopened" | "converted_to_draft") if person => {
+            (&payload["pull_request"], "an update")
+        }
+        // A new title only: the sweep reads it as `renamed`. A body or base
+        // edit leaves no timeline event, so the sweep would put the label
+        // straight back.
+        ("pull_request", "edited") if person && payload["changes"]["title"].is_object() => {
+            (&payload["pull_request"], "an update")
+        }
+        ("pull_request_review", "submitted") if person => (&payload["pull_request"], "a review"),
+        ("pull_request_review_comment", "created") if person => {
+            (&payload["pull_request"], "a review comment")
+        }
+        ("issue_comment", "created") if person && payload["issue"]["pull_request"].is_object() => {
+            (&payload["issue"], "a comment")
+        }
+        _ => return None,
+    };
+    let pr = item["number"].as_u64().filter(|n| *n > 0)?;
+    let repo = payload["repository"]["full_name"].as_str()?.to_string();
+    let labels = item["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(String::from))
+        .collect();
+    Some(WebhookActivity {
+        repo,
+        pr,
+        labels,
+        what: what.to_string(),
+    })
+}
+
+/// Whether activity that just happened takes the label off: CoderHelm put
+/// the label there. A label a person put on (or put back) stays theirs, and
+/// a label with no `labeled` event read is left alone.
+pub fn unmark_on_activity(marked: Option<(DateTime<Utc>, bool)>) -> bool {
+    marked.is_some_and(|(_, own)| own)
 }
 
 /// When the stale label went on (the newest `labeled` event for it) and
@@ -511,10 +638,21 @@ pub fn decide(cfg: &StaleConfig, f: &Facts) -> Plan {
         };
     }
     match f.marked {
-        Some((at, _)) => {
+        Some((at, own)) => {
             if f.last.at > at {
-                Plan::Unmark {
-                    why: format!("{} after it was marked", f.last.what),
+                if own {
+                    Plan::Unmark {
+                        why: format!("{} after it was marked", f.last.what),
+                    }
+                } else {
+                    // A person put the label on (or back): it stays theirs,
+                    // and the activity since keeps the pull request open.
+                    Plan::Leave {
+                        why: format!(
+                            "{} after a person labelled it; their label stays",
+                            f.last.what
+                        ),
+                    }
                 }
             } else {
                 let closes_at = at + Duration::days(cfg.close_days as i64);
@@ -744,7 +882,7 @@ mod tests {
             json!({"event": "reviewed", "user": bot("coderhelm[bot]"), "submitted_at": "2026-10-03T00:00:00Z"}),
             json!({"event": "committed", "author": {"name": "dependabot[bot]", "email": "49699333+dependabot[bot]@users.noreply.github.com", "date": "2026-10-04T00:00:00Z"}, "committer": {"date": "2026-10-04T00:00:00Z"}}),
         ];
-        let a = last_activity(&pr(), &tl, "stale");
+        let a = last_activity(&pr(), &tl, "stale", None);
         assert_eq!(a.at, t("2026-09-05T00:00:00Z"));
         assert_eq!(a.what, "a comment");
         assert_eq!(a.by, "ana");
@@ -754,19 +892,22 @@ mod tests {
     fn commits_reviews_and_review_comments_count() {
         let commit = json!({"event": "committed", "author": {"name": "Ana", "email": "ana@example.com", "date": "2026-09-10T00:00:00Z"}, "committer": {"date": "2026-09-11T00:00:00Z"}});
         assert_eq!(
-            last_activity(&pr(), &[commit], "stale").at,
+            last_activity(&pr(), &[commit], "stale", None).at,
             t("2026-09-11T00:00:00Z")
         );
         // CoderHelm's commits are work on the branch.
         let own = json!({"event": "committed", "author": {"name": "coderhelm[bot]", "email": "1+coderhelm[bot]@users.noreply.github.com"}, "committer": {"date": "2026-09-12T00:00:00Z"}});
-        assert_eq!(last_activity(&pr(), &[own], "stale").what, "a commit");
+        assert_eq!(last_activity(&pr(), &[own], "stale", None).what, "a commit");
         let review = json!({"event": "reviewed", "user": person("bo"), "submitted_at": "2026-09-13T00:00:00Z"});
-        assert_eq!(last_activity(&pr(), &[review], "stale").what, "a review");
+        assert_eq!(
+            last_activity(&pr(), &[review], "stale", None).what,
+            "a review"
+        );
         let line = json!({"event": "line-commented", "comments": [
             {"user": person("bo"), "created_at": "2026-09-14T00:00:00Z"},
             {"user": bot("coderhelm[bot]"), "created_at": "2026-09-20T00:00:00Z"}
         ]});
-        let a = last_activity(&pr(), &[line], "stale");
+        let a = last_activity(&pr(), &[line], "stale", None);
         assert_eq!(
             (a.at, a.what.as_str()),
             (t("2026-09-14T00:00:00Z"), "a review comment")
@@ -775,12 +916,12 @@ mod tests {
         let tl = vec![
             json!({"event": "labeled", "actor": person("bo"), "label": {"name": "Stale"}, "created_at": "2026-09-15T00:00:00Z"}),
         ];
-        assert_eq!(last_activity(&pr(), &tl, "stale").what, "opened");
+        assert_eq!(last_activity(&pr(), &tl, "stale", None).what, "opened");
         let tl = vec![
             json!({"event": "unlabeled", "actor": person("bo"), "label": {"name": "stale"}, "created_at": "2026-09-16T00:00:00Z"}),
         ];
         assert_eq!(
-            last_activity(&pr(), &tl, "stale").what,
+            last_activity(&pr(), &tl, "stale", None).what,
             "the stale label removed"
         );
     }

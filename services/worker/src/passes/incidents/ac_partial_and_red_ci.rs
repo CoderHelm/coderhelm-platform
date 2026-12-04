@@ -86,6 +86,10 @@ fn pull_requests_are_opened_and_marked_ready_in_one_place_each() {
     assert_eq!(
         opens,
         vec![
+            // The landing of a change CoderHelm merged into a branch that
+            // had already merged, not a run's: one per lost merge, claimed
+            // (`dead_base`).
+            "passes/dead_base.rs".to_string(),
             // The revert of a merged change whose deploy failed, not a
             // run's: opened ready with its evidence, never a draft or a
             // partial (`deploy_revert`).

@@ -310,6 +310,50 @@ pub struct Write {
     status: &'static str,
     sri: String,
     ending: Option<AttributeValue>,
+    /// A done or waiting ending: written only while the run's own plan owes
+    /// no repository ([`PLAN_GATE`]).
+    plan_gate: bool,
+}
+
+/// The condition every done or waiting ending is written under: the run's
+/// plan owes no repository CoderHelm can write to
+/// (`plan_repos::OWED_FIELD`, kept on the run by the multi-repository
+/// loop). A run whose plan still has tasks in such a repository can't be
+/// written as done, waiting or handed off: the write is refused, the run
+/// stays where it is, and the plan sweep builds what it owes
+/// (`plan_continue`). A stop (an error, a person cancelling or closing it)
+/// is not held.
+pub const PLAN_GATE: &str = "(attribute_not_exists(#plan_owed) OR #plan_owed = :plan_owed_none)";
+
+/// Runs this process asked a done or waiting ending for since the last
+/// [`take_gated`]: the step that asked reads, once it ends, whether the
+/// gate refused it (the run still running with nothing queued) and queues
+/// what the plan owes (`plan_continue::after_step`).
+static GATED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_gated(w: &Write) {
+    if let Some((_, run_id)) = w.sri.split_once('#') {
+        if !run_id.is_empty() {
+            if let Ok(mut g) = GATED.lock() {
+                // Only a worker step drains it: a process that never does
+                // (the gateway) keeps a bounded few.
+                if g.len() >= 256 {
+                    g.clear();
+                }
+                g.insert(run_id.to_string());
+            }
+        }
+    }
+}
+
+/// The runs a gated ending was asked for since the last call, and forgets
+/// them.
+pub fn take_gated() -> Vec<String> {
+    GATED
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g).into_iter().collect())
+        .unwrap_or_default()
 }
 
 impl Write {
@@ -330,6 +374,11 @@ impl Write {
     /// working status or a restored one.
     pub fn ending(&self) -> Option<&AttributeValue> {
         self.ending.as_ref()
+    }
+
+    /// Whether the write is held to [`PLAN_GATE`].
+    pub fn plan_gated(&self) -> bool {
+        self.plan_gate
     }
 
     /// Adds this write to an update built without a client: `status_value`
@@ -538,6 +587,7 @@ pub fn gate(run_id: &str, end: &RunEnd) -> Write {
         status,
         sri: format!("{status}#{run_id}"),
         ending: Some(AttributeValue::M(m)),
+        plan_gate: matches!(end, RunEnd::Done(_) | RunEnd::Waiting(_)),
     }
 }
 
@@ -547,6 +597,7 @@ pub fn working(w: Working, run_id: &str) -> Write {
         status: w.status(),
         sri: format!("{}#{run_id}", w.status()),
         ending: None,
+        plan_gate: false,
     }
 }
 
@@ -560,6 +611,7 @@ pub fn restored(status: &str, run_id: &str) -> Option<Write> {
         status,
         sri: format!("{status}#{run_id}"),
         ending: None,
+        plan_gate: false,
     })
 }
 
@@ -649,9 +701,20 @@ pub trait EndWrite {
 
 impl EndWrite for UpdateItemFluentBuilder {
     fn run_status(self, status_value: &str, w: &Write) -> Self {
-        let b = self
+        let mut b = self
             .expression_attribute_values(status_value, w.status_attr())
             .expression_attribute_values(":sri", w.sri_attr());
+        if w.plan_gate {
+            note_gated(w);
+            let cond = match b.get_condition_expression().clone() {
+                Some(c) if !c.trim().is_empty() => format!("({c}) AND {PLAN_GATE}"),
+                _ => PLAN_GATE.to_string(),
+            };
+            b = b
+                .condition_expression(cond)
+                .expression_attribute_names("#plan_owed", crate::plan_repos::OWED_FIELD)
+                .expression_attribute_values(":plan_owed_none", AttributeValue::N("0".into()));
+        }
         match &w.ending {
             Some(e) => {
                 let expr = b.get_update_expression().clone().unwrap_or_default();
@@ -1101,6 +1164,133 @@ mod tests {
                 &w[..w.len().min(80)]
             );
         }
+    }
+
+    fn offline_update() -> UpdateItemFluentBuilder {
+        let conf = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .build();
+        aws_sdk_dynamodb::Client::from_conf(conf)
+            .update_item()
+            .table_name("runs")
+    }
+
+    /// The owner's rule: a run never ends done, waiting or handed off while
+    /// its own plan has tasks in a repository it can write to. Every such
+    /// ending goes through `run_status` (the walk above), and `run_status`
+    /// holds it to the plan gate, on top of any condition the caller had.
+    #[test]
+    fn no_done_or_waiting_ending_is_written_while_the_plan_owes_a_repo() {
+        let done = gate(
+            "R1",
+            &delivered(
+                st::COMPLETED,
+                41,
+                "https://github.com/acme/bookstore-infra/pull/41",
+            ),
+        );
+        let waiting = gate(
+            "R1",
+            &RunEnd::Waiting(Waiting {
+                on: WaitOn::Person {
+                    who: "a repository admin".into(),
+                    action: "approve pull request #41".into(),
+                },
+                evidence: "the branch rule requires 1 approval from a person".into(),
+            }),
+        );
+        // A gated ending asked for is remembered for the step that asked.
+        let asked = gate(
+            "R-gated-note",
+            &delivered(
+                st::COMPLETED,
+                41,
+                "https://github.com/acme/bookstore-infra/pull/41",
+            ),
+        );
+        let _ = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri")
+            .run_status(":s", &asked);
+        let _ = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri")
+            .run_status(":s", &working(Working::Running, "R-not-gated-note"));
+        let taken = take_gated();
+        assert!(taken.contains(&"R-gated-note".to_string()), "{taken:?}");
+        assert!(!taken.contains(&"R-not-gated-note".to_string()));
+        assert!(!take_gated().contains(&"R-gated-note".to_string()));
+        for w in [&done, &waiting] {
+            assert!(w.plan_gated());
+            let b = offline_update()
+                .update_expression("SET #s = :s, status_run_id = :sri")
+                .condition_expression("#s = :was")
+                .run_status(":s", w);
+            let cond = b.get_condition_expression().clone().unwrap_or_default();
+            assert_eq!(cond, format!("(#s = :was) AND {PLAN_GATE}"));
+            assert_eq!(
+                b.get_expression_attribute_names()
+                    .as_ref()
+                    .and_then(|n| n.get("#plan_owed"))
+                    .map(String::as_str),
+                Some(crate::plan_repos::OWED_FIELD)
+            );
+            let alone = offline_update()
+                .update_expression("SET #s = :s")
+                .run_status(":s", w);
+            assert_eq!(alone.get_condition_expression().as_deref(), Some(PLAN_GATE));
+        }
+        // A stop is never held by the plan: an error or a person's cancel
+        // is written as it is.
+        let stopped = gate(
+            "R1",
+            &RunEnd::Stopped(Stopped {
+                reason: Stop::CancelledBy { who: "dana".into() },
+                tried: Tried::default(),
+            }),
+        );
+        assert!(!stopped.plan_gated());
+        assert!(!working(Working::Running, "R1").plan_gated());
+    }
+
+    /// The only ending writes that don't take `run_status` (and so the plan
+    /// gate) are these: a stop written into a hand-built expression, and a
+    /// new job record that has no plan. A new caller fails here until it is
+    /// read and either moved onto `run_status` or added with its reason.
+    #[test]
+    fn every_ending_path_outside_run_status_is_known() {
+        const KNOWN: &[(&str, &str)] = &[
+            ("common/src/run_fail.rs", "a failed run: a stop"),
+            (
+                "gateway/src/routes/run_close.rs",
+                "a person closing the run: a stop",
+            ),
+            (
+                "common/src/plugins/run.rs",
+                "a new plugin job record: no plan",
+            ),
+            (
+                "worker/src/passes/skill_schedule.rs",
+                "a new scheduled job record: no plan",
+            ),
+        ];
+        let mut bad = Vec::new();
+        for (path, text) in sources() {
+            let code = non_test(&text);
+            let uses = code.contains(".add_to(")
+                || code.contains("item_fields(")
+                || code.contains("EndPut");
+            if !uses {
+                continue;
+            }
+            let p = path.to_string_lossy().replace('\\', "/");
+            if !KNOWN.iter().any(|(k, _)| p.ends_with(k)) {
+                bad.push(p);
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "an ending written outside run_status (no plan gate): {bad:?}"
+        );
     }
 
     /// `.run_status(` is this module's: no other type may take the name and

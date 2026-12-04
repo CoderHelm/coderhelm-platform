@@ -10,11 +10,13 @@
 //!
 //! - [`Cause::Error`]: an error a pass raised, read by
 //!   `run_recovery::ending`. Only one CoderHelm gets past by itself
-//!   (transient, or a state it repairs) is written as `failed`, in plain
-//!   words with the raw error kept apart (`error_detail`): the self-heal
-//!   sweep resumes it from its checkpoint. Anything else stops the run as
-//!   "needs you" (`needs_input`, with what a person does and why), and no
-//!   run shows a raw HTTP dump.
+//!   (transient, a state it repairs, or an error of its own nobody
+//!   classified, said as that) is written as `failed`, in plain words with
+//!   the raw error kept apart (`error_detail`): the self-heal sweep resumes
+//!   it from its checkpoint. A refusal by the team's token limit waits on
+//!   the limit as a typed pause (`token_room`) and resumes by itself. Only
+//!   what a person has stops the run as "needs you" (`needs_input`, with
+//!   what they do and why), and no run shows a raw HTTP dump.
 //! - [`Cause::Stopped`]: a stop the pass knew the reason for (red checks,
 //!   its review still open, the run guard), typed. It is written as that
 //!   reason and never read again by the error classifier: red CI was read
@@ -190,37 +192,52 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
                     "",
                 )
             });
+        // A wait on the token limit carries its typed pause: the run page
+        // says when it resumes, and the limit's wake finds it.
+        let wait = crate::run_wait::WaitingOn {
+            pause: needs.pause.clone(),
+            ..wait
+        };
         let why = crate::handback::HandBack::new(needs.why, &needs.detail)
             .unwrap_or_else(|| crate::handback::HandBack::of(needs.why));
         crate::run_wait::needs_input_write(run_id, &wait, &why)
+    };
+    // What the ticket hears for a wait: a pause is its one line.
+    let said_of = |needs: &rr::NeedsYou| match &needs.pause {
+        Some(p) => p.line.clone(),
+        None => format!("{} {}.", needs.detail, action_of(needs)),
     };
     let (write, plain, kind, wait, resumable, said) = match &f.cause {
         // Only an error a pass raised is read by the classifier.
         Cause::Error(_) => match rr::ending(&raw) {
             Ending::Parked(c) => {
+                // An error nobody classified is CoderHelm's own: said as
+                // that, with what happens next, never as a person's step.
+                let plain = if c.kind == rr::Kind::Unknown {
+                    rr::own_problem_line(&c)
+                } else {
+                    c.plain.clone()
+                };
                 let w = re::gate(
                     run_id,
                     &RunEnd::Stopped(re::Stopped {
                         reason: re::Stop::Error {
                             kind: c.kind.code().to_string(),
-                            plain: c.plain.clone(),
+                            plain: plain.clone(),
                         },
                         tried: re::Tried::default(),
                     }),
                 );
-                let said = format!("{} CoderHelm resumes the run by itself.", c.plain);
-                (
-                    w,
-                    c.plain.clone(),
-                    c.kind.code().to_string(),
-                    None,
-                    true,
-                    said,
-                )
+                let said = if c.kind == rr::Kind::Unknown {
+                    plain.clone()
+                } else {
+                    format!("{} CoderHelm resumes the run by itself.", c.plain)
+                };
+                (w, plain, c.kind.code().to_string(), None, true, said)
             }
             Ending::NeedsYou(c, needs) => {
                 let (w, wo) = needs_you(&needs);
-                let said = format!("{} {}.", needs.detail, action_of(&needs));
+                let said = said_of(&needs);
                 (
                     w,
                     needs.detail.clone(),
@@ -234,7 +251,7 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
         Cause::NeedsYou { needs, .. } => {
             let kind = needs.kind;
             let (w, wo) = needs_you(needs);
-            let said = format!("{} {}.", needs.detail, action_of(needs));
+            let said = said_of(needs);
             (
                 w,
                 needs.detail.clone(),
@@ -418,30 +435,28 @@ mod tests {
         assert_eq!(u.names["#legacy"], "error");
     }
 
-    /// An error nobody classified, or one only a person can get past, never
-    /// ends a run as failed: it waits on a person, saying what to do.
+    /// An error nobody classified is CoderHelm's own: parked for the
+    /// self-heal sweep with one plain line, never a person's step and never
+    /// "an error it doesn't know how to repair".
     #[test]
-    fn an_unclassified_error_never_produces_status_failed() {
+    fn an_unclassified_error_is_coderhelms_own_never_a_persons() {
         for reason in [
             "  ",
             "boom",
             "Multi-repo pipeline produced no PRs",
             "HTTP status client error (422 Unprocessable Entity) for url (https://api.github.com/repos/o/r/pulls): {\"message\":\"Validation Failed\"}",
-            "Monthly token limit exceeded (5 / 4 tokens). Increase your limit in Settings under Token Limit.",
         ] {
             let u = update("R1", &RunFailure { cause: Cause::Error(reason), ..Default::default() }, "now");
-            assert_ne!(sv(&u, ":failed"), STATUS, "{reason}");
-            assert_eq!(sv(&u, ":failed"), crate::run_status::NEEDS_INPUT, "{reason}");
-            assert_eq!(sv(&u, ":sri"), "needs_input#R1");
-            assert!(u.expression.contains("#wo = :wo"));
-            assert_eq!(u.names["#wo"], crate::run_wait::FIELD_WAITING_ON);
-            let wait: crate::run_wait::WaitingOn =
-                serde_json::from_str(&sv(&u, ":wo")).unwrap();
-            assert!(!wait.action.is_empty() && !wait.handback.is_empty());
-            assert!(!sv(&u, ":err").contains("https://"), "{reason}");
-            assert!(!sv(&u, ":err").contains('{'), "{reason}");
-            assert_ne!(u.status, STATUS);
-            assert!(!u.resumable);
+            assert_eq!(u.status, STATUS, "{reason}");
+            assert!(u.resumable, "{reason}");
+            assert!(!u.expression.contains("#wo"), "nobody is waited on: {reason}");
+            for text in [sv(&u, ":err"), u.said.clone()] {
+                assert!(text.contains("problem of CoderHelm's own"), "{text}");
+                assert!(!text.contains("doesn't know how to repair"), "{text}");
+                assert!(!text.contains("https://"), "{text}");
+                assert!(!text.contains('{'), "{text}");
+                assert_eq!(crate::rendered::person_text(&text), None, "{text}");
+            }
         }
         let parked = update(
             "R1",
@@ -453,6 +468,30 @@ mod tests {
         );
         assert_eq!(parked.status, STATUS);
         assert!(parked.resumable);
+    }
+
+    /// A model call the token limit refused waits on the limit, typed: the
+    /// run's wait carries the pause, the page and the ticket say its one line.
+    #[test]
+    fn a_token_limit_refusal_waits_as_a_typed_pause() {
+        for reason in [
+            "Monthly new tokens limit reached (40.3M of 40M). New model calls are stopped until \
+             the month turns or an admin raises the limit in Settings, Token Limit.",
+            "Monthly token limit exceeded (5 / 4 tokens). Increase your limit in Settings under Token Limit.",
+        ] {
+            let u = update("R1", &RunFailure { cause: Cause::Error(reason), ..Default::default() }, "now");
+            assert_eq!(sv(&u, ":failed"), crate::run_status::NEEDS_INPUT, "{reason}");
+            assert_eq!(sv(&u, ":kind"), "token_limit");
+            assert!(!u.resumable);
+            let wait: crate::run_wait::WaitingOn = serde_json::from_str(&sv(&u, ":wo")).unwrap();
+            assert_eq!(wait.handback, "usage_limit");
+            let p = wait.pause.expect("typed pause");
+            assert_eq!(wait.action, p.line);
+            assert_eq!(u.said, p.line);
+            assert_eq!(sv(&u, ":err"), p.line);
+            assert!(p.line.starts_with("Paused: this month's token limit is used up"), "{}", p.line);
+            assert!(!u.said.contains("Retry") && !u.said.contains("doesn't know"), "{}", u.said);
+        }
     }
 
     /// A red CI ending is a typed stop: written as itself, never read by the

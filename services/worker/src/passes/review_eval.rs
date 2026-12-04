@@ -386,6 +386,7 @@ impl Sim {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            ack: None,
             review_checkpoint: None,
         }
     }

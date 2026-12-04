@@ -69,6 +69,34 @@ pub const MAX_STEPS: u32 = 12;
 /// Steps in a row that saved nothing new on the round's WIP branch: a
 /// round with this many is at a dead end and stops.
 pub const MAX_IDLE_STEPS: u32 = 2;
+/// Whether the CI fix loop takes another cycle, by the same rule as a
+/// round's steps: it goes on while its fixes make progress. Under `usual`
+/// cycles it always may; past them while the last cycle made progress
+/// (`idle` 0: the failure changed), up to twice `usual`. After
+/// [`MAX_IDLE_STEPS`] cycles in a row without progress it stops: a dead
+/// end, said as CoderHelm's own.
+pub fn ci_cycle_goes_on(cycle: u32, usual: u32, idle: u32) -> bool {
+    idle < MAX_IDLE_STEPS && (cycle < usual || (idle == 0 && cycle < usual.saturating_mul(2)))
+}
+
+/// The pushes the CI fix loop may claim now: the usual number, or twice it
+/// while the last cycle made progress ([`ci_cycle_goes_on`]).
+pub fn ci_push_cap(usual: u32, idle: u32) -> u32 {
+    if idle == 0 {
+        usual.saturating_mul(2)
+    } else {
+        usual
+    }
+}
+
+/// Whether one test still red after its pushed fixes stops the loop: only
+/// when the last cycle made no progress anywhere (`idle` above 0). While
+/// other failures change, the loop takes its next route instead of ending
+/// on one test's count.
+pub fn test_cap_stops(idle: u32) -> bool {
+    idle > 0
+}
+
 /// How long past a round's deadline the stuck-run sweep waits before it
 /// decides the worker is gone.
 pub const SWEEP_GRACE_SECS: u64 = 300;

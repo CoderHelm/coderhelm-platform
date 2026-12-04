@@ -466,18 +466,26 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
     match message {
         models::WorkerMessage::Ticket(msg) => {
             info!(team_id = %msg.team_id, ticket_id = %msg.ticket_id, "Starting ticket run");
+            let started = passes::plan_continue::step_began();
+            let team_id = msg.team_id.clone();
             if let Err(e) = passes::orchestrate_ticket(&state, msg).await {
                 // Already handled there: the run is failed with this reason
                 // and the ticket told (a test holds orchestrate_ticket to it).
                 error!(error = %common::run_fail::error_text(&*e), "Ticket run failed");
             }
+            // An ending the end gate refused while the plan owes a
+            // repository leaves the run running with no step: the owed
+            // step is queued now (`plan_continue::after_step`).
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
         }
         models::WorkerMessage::Feedback(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Processing feedback");
             let team_id = msg.team_id.clone();
             let run_id = msg.run_id.clone();
             let retry_msg = msg.clone();
+            let started = passes::plan_continue::step_began();
             let round = passes::feedback::run(&state, msg).await;
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
             // What people wrote on the ticket while the round worked is
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
@@ -653,7 +661,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Resuming run from webhook event");
             let (team_id, run_id) = (msg.team_id.clone(), msg.run_id.clone());
             let waiting = msg.clone();
+            let started = passes::plan_continue::step_began();
             let resumed = passes::resume::run(&state, msg).await;
+            passes::plan_continue::after_step(&state, &team_id, &started).await;
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = resumed {
                 // GitHub refusing for a while (its hourly limit, a 5xx, no
@@ -684,7 +694,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         }
         models::WorkerMessage::Review(msg) => {
             info!(team_id = %msg.team_id, repo = %format!("{}/{}", msg.repo_owner, msg.repo_name), pr = msg.pr_number, "Reviewing PR from label");
-            if let Err(e) = passes::review_pr::run(&state, msg).await {
+            // The job's model spend, for its session page.
+            let tally = std::sync::Arc::new(common::usage::SpendTally::default());
+            if let Err(e) =
+                common::usage::with_spend_tally(tally, passes::review_pr::run(&state, msg)).await
+            {
                 error!("Review failed: {e:?}");
             }
         }
@@ -721,6 +735,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 looked_at = watch.looked_at,
                 acted = ?watch.acted,
                 descriptions_rebuilt = ?watch.caught_up,
+                merges_woken = ?watch.merges_woken,
                 "Pull request watch sweep done"
             );
             // A sweep GitHub's budget skipped looks again once the budget
@@ -872,6 +887,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 passes::security_fixes::on_event(&state, &msg).await;
             }
         }
+        models::WorkerMessage::StalePrsPreview(msg) if msg.pr != 0 => {
+            info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, "Stale PR activity");
+            passes::stale_prs::activity(&state, &msg).await;
+        }
         models::WorkerMessage::StalePrsPreview(msg) => {
             info!(team_id = %msg.team_id, repo = %msg.repo, "Stale PR preview");
             passes::stale_prs::preview(&state, &msg).await;
@@ -951,6 +970,14 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, repo = %format!("{}/{}", msg.repo_owner, msg.repo_name), branch = %msg.branch, "Force push: rebuilding the pull requests stacked on it");
             if let Err(e) = passes::restack::after_forced_push(&state, msg).await {
                 error!("Rebuilding stacked pull requests failed: {e:?}");
+            }
+        }
+        models::WorkerMessage::StackMerged(msg) => {
+            if let Err(e) = passes::dead_base::after_merge(&state, &msg).await {
+                error!(
+                    pr = msg.pr_number,
+                    "Moving the pull requests stacked on a merged one failed: {e:?}"
+                );
             }
         }
         models::WorkerMessage::HealthCheck(msg) => {

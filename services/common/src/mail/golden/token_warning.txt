@@ -9,7 +9,9 @@ Used: 8.1M
 Limit: 10M
 Month: October 2026
 
-At 100% new work waits until an admin raises the limit in Settings, Usage, or the month ends. Work already running finishes.
+At this month's pace the limit runs out on Oct 27, 14:00 UTC. Runs that reach it pause and go on by themselves when the month turns or an admin raises the limit.
+
+To keep runs going now, an admin raises the limit in Settings, Usage.
 
 See usage: https://helm.example.org/settings/usage/
 

@@ -621,11 +621,7 @@ mod tests {
     use super::*;
 
     fn e(sha: &str) -> GitEntry {
-        GitEntry {
-            mode: "100644".to_string(),
-            kind: "blob".to_string(),
-            sha: sha.to_string(),
-        }
+        crate::clients::git_mode::new_file(sha)
     }
 
     fn tree(files: &[(&str, &str)]) -> HashMap<String, GitEntry> {

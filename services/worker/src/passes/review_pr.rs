@@ -968,6 +968,35 @@ impl LiveJob {
         self.session().opened = true;
     }
 
+    /// Add what the job's model calls cost since it last did to its session.
+    async fn add_cost(&self, state: &WorkerState, team_id: &str) {
+        common::review_session::add_cost(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team_id,
+            &self.id,
+            common::usage::take_spend_tally(),
+        )
+        .await;
+    }
+
+    /// The verification run, on the session page.
+    async fn verification(
+        &self,
+        state: &WorkerState,
+        msg: &ReviewMessage,
+        v: &common::review_session::VerificationRecord,
+    ) {
+        common::review_session::note_verification(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &msg.team_id,
+            &self.id,
+            v,
+        )
+        .await;
+    }
+
     /// One more step in the session. `detail` may be empty.
     async fn step(&self, state: &WorkerState, msg: &ReviewMessage, text: &str, detail: &str) {
         common::review_session::step(
@@ -1312,7 +1341,7 @@ impl LiveJob {
             Finished::Continuing { reason, .. } => (
                 rs::STATUS_DONE,
                 Some(*reason),
-                format!("This step's part is done; the review goes on: {reason}"),
+                format!("Read this part; the review goes on in its next part: {reason}"),
                 CheckEnd::Retrying { reason },
             ),
         };
@@ -1343,6 +1372,18 @@ impl LiveJob {
                 title,
                 reason,
             };
+        }
+        // What it cost, and that a review read in parts goes on, are on the
+        // session before it reads as ended.
+        self.add_cost(state, &msg.team_id).await;
+        if matches!(how, Finished::Continuing { .. }) {
+            rs::note_goes_on(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &msg.team_id,
+                &self.id,
+            )
+            .await;
         }
         rs::close(
             &state.dynamo,
@@ -1446,8 +1487,12 @@ pub async fn run(
         return Ok(());
     }
     let job = LiveJob::start();
+    let team_id = msg.team_id.clone();
     let mut reviewed_head = msg.head_sha.clone();
-    match run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await {
+    // What the job spends is added to its session as it ends (the caller
+    // holds the tally); what it spent after that, such as a reply posted
+    // after the review, is added here.
+    let out = match run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await {
         Ok(Outcome::Done { posted, .. }) => {
             job.finished(state, &msg, common::review_live::Finished::Done)
                 .await;
@@ -1509,7 +1554,9 @@ pub async fn run(
             review_failed(state, &carried, &reviewed_head, &e.to_string(), limit, &job).await;
             Ok(())
         }
-    }
+    };
+    job.add_cost(state, &team_id).await;
+    out
 }
 
 /// The job that goes on with a review read in parts: pinned to the head it
@@ -2076,9 +2123,52 @@ async fn run_once(
                 "A repeat delivery of something CoderHelm already handled.",
             )
             .await;
+            // The repeat is dropped, never the merge: a gate the first
+            // delivery's arming left behind (it ran before the PR's head
+            // moved to the reviewed commit) is evaluated again when the
+            // gate allows.
+            let head = if msg.head_sha.is_empty() {
+                github
+                    .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
+                    .await
+                    .ok()
+                    .and_then(|p| p["head"]["sha"].as_str().map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                msg.head_sha.clone()
+            };
+            super::await_merge::wake_after_review(
+                state,
+                &msg.team_id,
+                msg.installation_id,
+                &msg.repo_owner,
+                &msg.repo_name,
+                msg.pr_number,
+                &head,
+            )
+            .await;
             live_job.not_posted("a repeat delivery of a job CoderHelm already handled");
             return Ok(DONE);
         }
+    }
+
+    // A person's re-review ask that the running review already answered
+    // (its verdict swapped the ask's 👀 for 🚀) is done: one review for two
+    // quick asks, never zero. An ask it didn't answer goes on.
+    if !resuming_job(&msg) && collapsed_ask(state, &msg).await {
+        info!(pr = msg.pr_number, dedup_key = %msg.dedup_key, "Re-review ask answered by the review that was running when it came");
+        close_waiting_check(
+            state,
+            &github,
+            &msg,
+            "Answered by the review that was running",
+            "Another review of this commit was running when this was asked; its verdict is the \
+             answer.",
+        )
+        .await;
+        live_job
+            .not_posted("answered by the review of this commit that was running when it was asked");
+        return Ok(DONE);
     }
 
     // The commit's check, queued when the review was scheduled, shows the
@@ -2438,9 +2528,6 @@ async fn run_once(
 
     let self_authored = pr_author.contains("coderhelm");
     let standing = super::review_sweep::standing_review(&records);
-    // Where a re-review ask made in a thread is answered, if it is answered
-    // from the standing verdict.
-    let asked_in = msg.reply_to_comment_id;
 
     // What the person's comment asks for, read by a model in context: an
     // ask for another look or for the approval gets a formal review of the
@@ -2882,47 +2969,10 @@ async fn run_once(
     {
         changed_since.push(super::review_fingerprint::Changed::Reviewer);
     }
-    // A person asked again and nothing changed: the standing verdict is the
-    // answer, with no model review, and the threads stay as they are.
-    if super::review_policy::answers_from_standing(
-        &msg.trigger,
-        &changed_since,
-        review_before.is_some(),
-    ) {
-        if let Some(prev) = &review_before {
-            info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, verdict = %prev.verdict, "Re-review ask with nothing changed — answered from the standing verdict, no model review");
-            let answer =
-                super::review_policy::standing_answer(&head_sha, &prev.verdict, &prev.holding);
-            let mut asked = msg.clone();
-            asked.reply_to_comment_id = asked_in;
-            send_reply(
-                state,
-                &github,
-                &asked,
-                live_job,
-                &head_sha,
-                &answer,
-                "",
-                &[],
-                &usage,
-            )
-            .await?;
-            live_job
-                .step(
-                    state,
-                    &msg,
-                    "Nothing changed: answered from the standing verdict",
-                    "",
-                )
-                .await;
-            live_job.answered(
-                &head_sha,
-                "Nothing the verdict rests on changed since CoderHelm's last review of this \
-                 commit, so it answered from that verdict without reviewing again.",
-            );
-            return Ok(DONE);
-        }
-    }
+    // A person who asks for a re-review gets a fresh model review, even when
+    // nothing the verdict rests on changed: asking means they want a real
+    // second look. Automatic triggers on a reviewed commit return its verdict
+    // before any model work (`review_policy::start`).
 
     // A person's re-review ask and a push review of the same commit used to
     // run together and post opposite verdicts seconds apart. The ask takes
@@ -2944,11 +2994,24 @@ async fn run_once(
         )
         .await
         {
-            // Another review of this commit is still running. The person's
-            // ask is answered after it, with its own visible verdict: the
-            // ask waits and runs again (and runs anyway after the last wait).
+            // Another review of this commit is still running (its claim is
+            // newer than the last finished review of the commit). The
+            // person's ask is answered by it: the ask's 👀 waits for that
+            // verdict, and the ask looks again after it (and runs anyway
+            // after the last wait, so it is never left unanswered).
             common::claim::Claim::Held
-                if super::review_policy::review_of_head(&records, &head_sha).is_none() =>
+                if super::review_policy::claim_still_running(
+                    common::claim::claimed_at(
+                        &state.dynamo,
+                        &state.config.settings_table_name,
+                        &msg.team_id,
+                        &sk,
+                    )
+                    .await
+                    .as_deref(),
+                    &records,
+                    &head_sha,
+                ) =>
             {
                 if let Some(later) = super::review_policy::deferred_ask(&msg) {
                     if enqueue_review(state, &later, super::review_policy::ASK_WAIT_SECS).await {
@@ -2990,24 +3053,20 @@ async fn run_once(
         .open_check(state, &github, &msg, &head_sha, &files_read)
         .await;
 
-    // A push after CoderHelm approved an earlier commit is reviewed from that
-    // commit: only what changed since. One that changed no code or data, or
-    // left the PR's own change as approved (merges of the base branch, or a
-    // rebase onto it), is not reviewed at all and the approval stands. A
-    // push after a review that didn't approve is reviewed from that review's
-    // commit too: only the hunks changed since, with the earlier findings'
-    // status; it never approves without a full review first.
-    let mut review_diff = diff.clone();
-    // What the review reads, for a review read in parts: the note on top of
-    // the diff, and the compare its parts take their files from.
-    let mut diff_prefix = String::new();
-    let mut diff_compare = compare.clone();
+    // Every review judges the whole pull request: its base...head diff,
+    // every file and every commit (`review_scope`). A push after CoderHelm
+    // approved an earlier commit that changed no code or data, or left the
+    // PR's own change as approved (merges of the base branch, or a rebase
+    // onto it), is not reviewed at all and that full review's approval
+    // stands. Any other push is reviewed in full, with what moved since the
+    // previous review named as a highlight, never as the scope.
+    let review_diff = diff.clone();
     // The PR's own change is the one CoderHelm reviewed: every commit since
     // brought in only the base branch (merges of work already merged there,
     // or a rebase onto it).
     let mut own_change_unchanged = false;
-    // The commit a hunks-only re-review starts from.
-    let mut since_review: Option<String> = None;
+    // What changed since CoderHelm's previous review: the highlight.
+    let mut since_last: Option<super::review_scope::SinceLastReview> = None;
     let unconfirmed_in_body = review_agent::unconfirmed_external_facts(pr_body, &[]);
     if let Some(approved) = super::review_scope::approved_base(
         &msg.trigger,
@@ -3119,33 +3178,32 @@ async fn run_once(
                     };
                     return Ok(Outcome::Skipped { reason });
                 } else if own_change_unchanged {
-                    // Reviewed again only to triage the facts the description
-                    // marks unconfirmed: the change itself is the approved one.
-                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, "Only the base branch came in since the approval — re-checking the PR's unconfirmed facts");
-                    diff_prefix = format!(
-                        "(CoderHelm approved {short} earlier. Every commit since only brings in \
-                         the base branch: the PR's own change below is the one approved. Review \
-                         nothing new in it; triage the facts the description marks \
-                         unconfirmed.)\n"
-                    );
-                    review_diff = format!("{diff_prefix}{diff}");
-                } else if let (true, Some(at_approval)) = (ahead, at_approval.as_ref()) {
-                    // Only the PR's own change since the approval: a merge of
-                    // the base branch brings in files this PR doesn't change.
-                    let moved = super::review_scope::own_files_moved(at_approval, &compare);
-                    let own = super::review_scope::own_part_of(&since, &moved);
-                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, files = ?super::review_scope::code_files(&own), left_out = ?super::review_scope::compare_paths(&since).len().saturating_sub(super::review_scope::compare_paths(&own).len()), "Reviewing only the PR's own change since the approval");
-                    diff_prefix = format!(
-                        "(CoderHelm approved {short} earlier. This review covers only what the \
-                         PR's own change (its diff with the merge base) changed since then; the \
-                         rest of the PR was reviewed and approved. Files the base branch \
-                         brought in are not this PR's change and are left out.)\n"
-                    );
-                    review_diff =
-                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
-                    diff_compare = own;
+                    // Reviewed again (the description marks facts
+                    // unconfirmed): the whole pull request, with the note
+                    // that its own change is the one approved.
+                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, "Only the base branch came in since the approval — the whole PR reviewed again for its unconfirmed facts");
+                    since_last = Some(super::review_scope::SinceLastReview {
+                        reviewed: approved.clone(),
+                        approved: true,
+                        moved: Vec::new(),
+                        only_base: true,
+                    });
                 } else {
-                    info!(pr = msg.pr_number, approved = %approved, "Approved commit isn't an ancestor of the head (rebased), or its change couldn't be read, and the change differs — full review");
+                    // The whole pull request is reviewed; the files whose
+                    // own change moved since the approval are named as a
+                    // highlight. A merge of the base branch brings in files
+                    // this PR doesn't change: they are not named.
+                    let moved = match (ahead, at_approval.as_ref()) {
+                        (true, Some(at)) => super::review_scope::own_files_moved(at, &compare),
+                        _ => Vec::new(),
+                    };
+                    info!(pr = msg.pr_number, approved = %approved, head = %head_sha, moved = ?moved, "Push after an approval — the whole PR reviewed again, what moved since highlighted");
+                    since_last = Some(super::review_scope::SinceLastReview {
+                        reviewed: approved.clone(),
+                        approved: true,
+                        moved,
+                        only_base: false,
+                    });
                 }
             }
             Err(e) => {
@@ -3226,35 +3284,19 @@ async fn run_once(
                 ),
             });
         }
-        if !own_change_unchanged {
-            match github
-                .get_diff(&msg.repo_owner, &msg.repo_name, &reviewed, &head_sha)
-                .await
-            {
-                Ok(since) if super::review_scope::builds_on(&since) && at_review.is_some() => {
-                    // Only the PR's own change since that review: a merge of
-                    // the base branch brings in files this PR doesn't change.
-                    let moved = super::review_scope::own_files_moved(
-                        at_review.as_ref().unwrap_or(&serde_json::Value::Null),
-                        &compare,
-                    );
-                    let own = super::review_scope::own_part_of(&since, &moved);
-                    info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, files = ?super::review_scope::code_files(&own), "Reviewing only the hunks of the PR's own change since the previous review");
-                    diff_prefix =
-                        format!("{}\n", super::review_scope::since_review_note(&reviewed));
-                    review_diff =
-                        format!("{diff_prefix}{}", review_agent::format_diff(&own, 40_000));
-                    diff_compare = own;
-                    since_review = Some(reviewed.clone());
-                }
-                Ok(_) => {
-                    info!(pr = msg.pr_number, reviewed = %reviewed, "Reviewed commit isn't an ancestor of the head (rebased) — full review");
-                }
-                Err(e) => {
-                    warn!(pr = msg.pr_number, error = %e, "Could not read the diff since the previous review — full review");
-                }
-            }
-        }
+        // The whole pull request is reviewed again; the files whose own
+        // change moved since that review are named as a highlight.
+        let moved = match at_review.as_ref() {
+            Some(at) if !own_change_unchanged => super::review_scope::own_files_moved(at, &compare),
+            _ => Vec::new(),
+        };
+        info!(pr = msg.pr_number, reviewed = %reviewed, head = %head_sha, moved = ?moved, "Push after a review that didn't approve — the whole PR reviewed again, what moved since highlighted");
+        since_last = Some(super::review_scope::SinceLastReview {
+            reviewed: reviewed.clone(),
+            approved: false,
+            moved,
+            only_base: own_change_unchanged,
+        });
     }
     // Fold this team's past 👎 feedback into the prompt so the reviewer learns and
     // stops repeating rejected comment styles ("leave comments to learn").
@@ -3500,7 +3542,22 @@ async fn run_once(
     // The ticket's acceptance lines, which the reviewer reads one by one
     // against the diff (`review_acceptance`).
     let ticket_criteria = super::stop_judge::acceptance(&format!("{ticket_context}\n{pr_body}"));
-    let acceptance_context = super::review_acceptance::section(&ticket_criteria);
+    let acceptance_context = format!(
+        "{}{}",
+        super::review_acceptance::section(&ticket_criteria),
+        match &own_run {
+            Some(run_id) => {
+                parts_context(
+                    state,
+                    &msg.team_id,
+                    run_id,
+                    &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                )
+                .await
+            }
+            None => String::new(),
+        }
+    );
     let extra_context = format!(
         "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
     );
@@ -3613,8 +3670,12 @@ async fn run_once(
     let review_round = super::review_policy::round(&records, &head_sha);
     let history_context =
         super::review_policy::prompt_section(same_head_before.as_ref(), &review_round);
+    // What changed since the previous review is a highlight; the PR's
+    // commits, all of them, are what the overview describes.
+    let since_context = super::review_scope::since_last_review_section(since_last.as_ref());
+    let commits_context = super::review_scope::commits_section(&compare);
     let prior_context = format!(
-        "{prior_context}{label_context}{tests_context}{reconcile_context}{history_context}"
+        "{prior_context}{label_context}{tests_context}{reconcile_context}{history_context}{commits_context}{since_context}"
     );
 
     // Repository history through the GitHub App: no setup.
@@ -3743,12 +3804,26 @@ async fn run_once(
     // that fits one pass is read in one, as always; a larger one in parts,
     // across as many invocations as it needs, from the checkpoint the job
     // carries. One review and one verdict come out of it either way.
-    let part_files = common::review_parts::Changed::from_compare(&diff_compare);
+    let part_files = common::review_parts::Changed::from_compare(&compare);
     let mut checkpoint = common::review_parts::resume_or_plan(
         msg.review_checkpoint.as_ref(),
         &head_sha,
         &part_files,
     );
+    // A part whose files are byte for byte the ones an earlier review of
+    // this pull request read takes that reading's answers instead of being
+    // read again: the cost of a re-review comes down without narrowing it.
+    // The earlier findings' status is always read fresh at this head.
+    let reused = checkpoint
+        .reuse_unchanged(
+            &PartAnswers { state, msg: &msg },
+            &common::review_parts::file_contents(&compare),
+            &part_answers_basis(title, pr_body),
+        )
+        .await;
+    if reused > 0 {
+        info!(pr = msg.pr_number, head = %head_sha, reused, parts = checkpoint.total(), "Parts of unchanged files taken from an earlier reading of this pull request");
+    }
     if !checkpoint.whole() {
         info!(pr = msg.pr_number, head = %head_sha, parts = checkpoint.total(), done = checkpoint.done(), step = checkpoint.steps, "Review read in parts");
     }
@@ -3763,8 +3838,8 @@ async fn run_once(
             title,
             pr_body,
             whole_diff: &review_diff,
-            diff_prefix: &diff_prefix,
-            diff_compare: &diff_compare,
+            diff_prefix: "",
+            diff_compare: &compare,
             files: &part_files,
             instructions_block: &instructions_block,
             graphs: &graphs,
@@ -4322,8 +4397,16 @@ async fn run_once(
             // Only a check or test the change made fail holds the merge; a
             // run CoderHelm couldn't make is said once, as its own problem.
             verify_failed = v.blocks();
+            live_job.verification(state, &msg, &v.record).await;
             verify_md = v.md;
         }
+    } else {
+        // The session page says checks are off, not that none were found.
+        let off = common::review_session::VerificationRecord {
+            outcome: common::review_session::VERIFY_OFF.to_string(),
+            ..Default::default()
+        };
+        live_job.verification(state, &msg, &off).await;
     }
 
     // Verdict: always APPROVE or REQUEST_CHANGES. Changes are requested for
@@ -4405,9 +4488,10 @@ async fn run_once(
     } else {
         Vec::new()
     };
-    // A hunks-only re-review reports the earlier findings by status, not as
-    // findings again: those still open that hold the merge stay listed.
-    if self_authored && since_review.is_some() {
+    // Earlier findings are reported by status, not as findings again: those
+    // still open that hold the merge stay listed, whatever commit added the
+    // code they are about.
+    if self_authored {
         for t in prior_threads
             .iter()
             .filter(|t| !fixed_threads.iter().any(|f| f.id == t.id))
@@ -4563,40 +4647,6 @@ async fn run_once(
         review_judged = Some(judged);
     }
     let verdict = final_verdict.event();
-    // A hunks-only re-review never approves: the whole PR is reviewed first.
-    if super::review_scope::needs_full_before_approval(since_review.is_some(), verdict) {
-        let mut full = msg.clone();
-        full.full_review = true;
-        full.dedup_key = format!("full#{head_sha}");
-        // Its model calls are already on the team's counters (per call).
-        if enqueue_review(state, &full, 0).await {
-            info!(pr = msg.pr_number, head = %head_sha, "Hunks-only re-review found nothing holding the merge — full review queued before approving");
-            live_job
-                .hand_off_check(
-                    state,
-                    &msg,
-                    &full.dedup_key,
-                    chrono::Utc::now().timestamp(),
-                    &format!(
-                        "Reviewing the whole pull request at {} before approving",
-                        common::review_check::short(&head_sha)
-                    ),
-                    "The changes since the previous review settle what it found; the whole \
-                     pull request is reviewed again before it is approved, in this check.",
-                )
-                .await;
-            live_job.settle(NotReviewed::FullReviewFollows { head: &head_sha });
-            return Ok(Outcome::Skipped {
-                reason: "The changes since the previous review settle what it found; the whole \
-                         pull request is reviewed again before it is approved."
-                    .into(),
-            });
-        }
-        warn!(
-            pr = msg.pr_number,
-            "Could not queue the full review — posting this one"
-        );
-    }
     // The description this review leaves: CoderHelm's own PR gets its open
     // findings written into it.
     // Late notes ride along with a round that has work that holds; on their
@@ -5698,6 +5748,7 @@ pub async fn review_for_run(
         outstanding_work: None,
         description_hash: None,
         full_review: false,
+        ack: None,
         review_checkpoint: None,
     };
     let mut reviewed_head = head_sha.to_string();
@@ -5893,11 +5944,11 @@ async fn claim_self_review_round(
 }
 
 /// The self-review rounds on CoderHelm's own PR ended by the supervisor's
-/// rule: what is open is deferred on the pull request with the reason
-/// (`own_review::defer_findings`, so it no longer holds the draft), the
-/// pull request says so once, and the ready decision takes it (the draft
-/// stays only while required checks are red). Never "a comment starts the
-/// next round".
+/// rule: what is open is CoderHelm's own limit, never deferred (only a
+/// typed person-only reason defers) and never a person's to-do. Its
+/// maintainers are alerted, the pull request says so once, and the ready
+/// decision keeps the draft as CoderHelm's wait. Never "a comment starts
+/// the next round".
 async fn end_self_review_rounds(
     state: &WorkerState,
     github: &GitHubClient,
@@ -5906,31 +5957,21 @@ async fn end_self_review_rounds(
     why: &str,
 ) {
     if !open.is_empty() {
-        match github
-            .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
-            .await
-        {
-            Ok(p) => {
-                let body = p["body"].as_str().unwrap_or("");
-                let now = super::own_review::defer_findings(body, open, why);
-                if now != body {
-                    if let Err(e) = crate::passes::description::save(
-                        github,
-                        &msg.repo_owner,
-                        &msg.repo_name,
-                        msg.pr_number,
-                        &now,
+        super::own_problems::alert_own_limit(
+            state,
+            &msg.team_id,
+            "",
+            &open
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}/{}#{}: {f} ({why})",
+                        msg.repo_owner, msg.repo_name, msg.pr_number
                     )
-                    .await
-                    {
-                        warn!(pr = msg.pr_number, error = %e, "Could not list the deferred findings on the pull request");
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(pr = msg.pr_number, error = %e, "Could not read the pull request to defer the findings")
-            }
-        }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await;
     }
     if claim_once(
         state,
@@ -5944,10 +5985,10 @@ async fn end_self_review_rounds(
     {
         let replier = super::conversation::Replier::new(state, &msg.team_id);
         let mut facts = review_facts(msg, "")
-            .state("the self-review rounds ended; the open findings are deferred")
+            .state("the self-review rounds ended; the open findings are CoderHelm's own to finish")
             .decision(why.to_string());
         for f in open {
-            facts = facts.decision(format!("Deferred: {f}"));
+            facts = facts.decision(format!("Still open, CoderHelm's to finish: {f}"));
         }
         let _ = Box::pin(crate::passes::conversation::reply_github(
             &replier,
@@ -5962,7 +6003,7 @@ async fn end_self_review_rounds(
     }
     info!(
         pr = msg.pr_number,
-        why, "Self-review rounds ended — open findings deferred"
+        why, "Self-review rounds ended: open findings are CoderHelm's own limit, alerted"
     );
     super::ready::request(state, msg).await;
 }
@@ -5979,9 +6020,9 @@ pub(crate) fn self_review_end_note(open: &[String], why: &str) -> String {
     }
     let list: Vec<String> = open.iter().map(|i| format!("- {i}")).collect();
     format!(
-        "CoderHelm finished its fix rounds on its own review of this pull request ({why}). These \
-         findings are deferred, listed under \"Deferred\" in the description with that reason:\n{}\n\n\
-         The ready decision takes it from here: the draft is held only while required checks fail.",
+        "CoderHelm's fix rounds on its own review of this pull request stopped ({why}). These \
+         findings are still open and still CoderHelm's to finish; its maintainers were alerted:\n{}\n\n\
+         The pull request stays a draft until they are fixed. Nothing is needed from you.",
         list.join("\n")
     )
 }
@@ -6087,6 +6128,17 @@ pub(crate) fn part_diff(
         "{prefix}{}\n{}",
         common::review_parts::part_note(ck, index),
         review_agent::format_diff(&compare_of(compare, files), 40_000)
+    )
+}
+
+/// What a part's reading rests on besides its files, for reusing it on a
+/// later head (`review_parts::Part::content_key`): the reviewer build (a
+/// changed reviewer reads everything again) and the pull request's title and
+/// description (its stated purpose).
+pub(crate) fn part_answers_basis(title: &str, pr_body: &str) -> String {
+    format!(
+        "{}\n{title}\n{pr_body}",
+        super::review_build::REVIEWER_BUILD
     )
 }
 
@@ -6613,15 +6665,21 @@ pub(crate) fn settle_own_findings(
         Settled::ByTicket { quote } => {
             format!("Not a change to make: the ticket says \"{quote}\".")
         }
-        Settled::Deferred { reason, what } => format!(
-            "A follow-up only a person can do ({reason}){}.",
-            if what.is_empty() {
-                String::new()
-            } else {
-                format!(": {what}")
-            }
-        ),
+        // Only through the typed hand-off (#930): see `untyped` below.
+        Settled::Deferred { .. } => String::new(),
         Settled::Fixed | Settled::Noted { .. } => String::new(),
+    };
+    // A deferral whose reason doesn't type as a person-only one is no
+    // deferral: the finding stays open and holds, CoderHelm's to finish.
+    let typed = |line: &str| match ledger.person_of(line) {
+        Some(Ok(p)) => Some(format!(
+            "A follow-up only a person can do: {}.",
+            p.line().trim_end_matches('.')
+        )),
+        _ => None,
+    };
+    let untyped = |line: &str| {
+        matches!(ledger.settled_item(line), Some(Settled::Deferred { .. })) && typed(line).is_none()
     };
     let mut settled = Vec::new();
     for f in findings.iter_mut() {
@@ -6641,11 +6699,21 @@ pub(crate) fn settle_own_findings(
                 settled.push(line);
                 continue;
             }
-            super::review_policy::demote(f, &why(s));
+            let note = match s {
+                Settled::Deferred { .. } => match typed(&line) {
+                    Some(n) => n,
+                    None => continue,
+                },
+                other => why(other),
+            };
+            super::review_policy::demote(f, &note);
             settled.push(line);
         }
     }
     own_open.retain(|o| {
+        if untyped(o) {
+            return true;
+        }
         let s = ledger.settled_item(o);
         // A settled or noted finding leaves the list that holds the draft,
         // and its thread holds the merge no more.
@@ -6729,6 +6797,28 @@ async fn run_ticket_id(state: &WorkerState, team_id: &str, run_id: &str) -> Stri
         .and_then(|o| o.item)
         .and_then(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
         .unwrap_or_default()
+}
+
+/// The run's other parts when its plan spans several repositories
+/// (`review_acceptance::parts_section`); empty otherwise.
+async fn parts_context(state: &WorkerState, team_id: &str, run_id: &str, repo: &str) -> String {
+    let Ok(Some(item)) = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .send()
+        .await
+        .map(|o| o.item)
+    else {
+        return String::new();
+    };
+    let Some(plan) = super::plan_continue::of_item(&item) else {
+        return String::new();
+    };
+    let prs = common::run_prs::from_item(&item);
+    super::review_acceptance::parts_section(repo, &plan, &prs)
 }
 
 /// Newest run for a PR, via the runs-table repo-index GSI. None if untracked.
@@ -7248,7 +7338,101 @@ async fn store_review_record(
     {
         warn!(pr = msg.pr_number, error = %e, "Failed to count the reviewed PR (non-fatal)");
     }
+    // What was posted answers the person who asked: their 👀 becomes 🚀,
+    // and a posted verdict answers every re-review ask waiting on this
+    // commit (an identical review was running when they asked).
+    if counts.posted || msg.ack.is_some() {
+        settle_acks(state, msg, head_sha, counts.posted && verdict != "QUESTION").await;
+    }
     sk
+}
+
+/// The asks a stored review answers get 🚀 in place of 👀, each once
+/// (`common::review_ack::to_settle`). Best effort: a failure here never
+/// fails the review.
+async fn settle_acks(state: &WorkerState, msg: &ReviewMessage, head: &str, posted_verdict: bool) {
+    use common::review_ack as ra;
+    let table = &state.config.settings_table_name;
+    let waiting = ra::on_pr(
+        &state.dynamo,
+        table,
+        &msg.team_id,
+        &msg.repo_owner,
+        &msg.repo_name,
+        msg.pr_number,
+    )
+    .await;
+    let settle = ra::to_settle(
+        &msg.repo_owner,
+        &msg.repo_name,
+        msg.pr_number,
+        &waiting,
+        msg.ack.as_ref(),
+        head,
+        posted_verdict,
+    );
+    if settle.is_empty() {
+        return;
+    }
+    let github = match GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            warn!(pr = msg.pr_number, error = %e, "Could not answer the asks' reactions");
+            return;
+        }
+    };
+    for w in settle {
+        if ra::mark_answered(&state.dynamo, table, &msg.team_id, &w).await {
+            // The job's own ack knows the 👀 id even when its record doesn't.
+            let mut ack = w.ack.clone();
+            if ack.reaction_id.is_none() {
+                ack.reaction_id = msg
+                    .ack
+                    .as_ref()
+                    .filter(|o| o.comment_id == ack.comment_id && o.line == ack.line)
+                    .and_then(|o| o.reaction_id);
+            }
+            ra::swap(&github, &msg.repo_owner, &msg.repo_name, &ack).await;
+            info!(
+                pr = msg.pr_number,
+                head,
+                comment = ack.comment_id,
+                "Ask answered: 👀 swapped for 🚀"
+            );
+        }
+    }
+}
+
+/// A job going on from its checkpoint is the same review, never a second.
+fn resuming_job(msg: &ReviewMessage) -> bool {
+    msg.review_checkpoint.is_some()
+}
+
+/// A person's re-review ask that came while an identical review of the
+/// commit was running, and that review's verdict answered it: the ask's
+/// job ends without a second review (two quick asks, one review).
+async fn collapsed_ask(state: &WorkerState, msg: &ReviewMessage) -> bool {
+    use common::review_ack as ra;
+    let Some(own) = &msg.ack else {
+        return false;
+    };
+    if !own.rereview {
+        return false;
+    }
+    let sk = ra::ack_sk(&msg.repo_owner, &msg.repo_name, msg.pr_number, own);
+    let record = ra::get(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &sk,
+    )
+    .await;
+    ra::collapsed(own, record.as_ref())
 }
 
 /// Names the team standards a review was given in full on its record, for
@@ -7643,7 +7827,7 @@ pub(crate) fn settled_by_answer_or_person(t: &crate::clients::github::BotReviewT
 
 /// Earlier threads the model reported fixed or answered. Indices that are out
 /// of range or duplicated are ignored; anything else stays open.
-fn settled_prior_threads<'a>(
+pub(crate) fn settled_prior_threads<'a>(
     prior: &[&'a crate::clients::github::BotReviewThread],
     statuses: &[review_agent::PriorStatus],
 ) -> Vec<&'a crate::clients::github::BotReviewThread> {
@@ -8062,6 +8246,7 @@ mod superseded_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            ack: None,
             review_checkpoint: None,
         }
     }
@@ -8487,6 +8672,7 @@ mod failure_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            ack: None,
             review_checkpoint: None,
         }
     }
