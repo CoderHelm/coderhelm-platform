@@ -120,6 +120,11 @@ pub enum WorkerMessage {
     /// a time (`worker::passes::restack`).
     #[serde(rename = "restack")]
     Restack(RestackMessage),
+    /// A pull request merged: the open pull requests based on its branch
+    /// move to its base, and the branch goes when it is CoderHelm's
+    /// (`worker::passes::dead_base`).
+    #[serde(rename = "stack_merged")]
+    StackMerged(StackMergedMessage),
     /// Release notes for a release tag CoderHelm just cut (or a re-send from the
     /// dashboard): GitHub Release + Confluence changelog entry + IT email.
     #[serde(rename = "release_notes")]
@@ -513,6 +518,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::StackMerged(_)
             | WorkerMessage::LogAutofix
             | WorkerMessage::AwsPermissionsSweep
             | WorkerMessage::HybridNameCheck
@@ -595,6 +601,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::StackMerged(_)
             | WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
             | WorkerMessage::PluginSync(_)
@@ -1171,6 +1178,16 @@ pub struct MarkReadyMessage {
 
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
+}
+
+/// A pull request that merged, read again by the worker.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct StackMergedMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub pr_number: u64,
 }
 
 /// A force push to `branch` (from `before` to `after`).

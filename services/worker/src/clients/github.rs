@@ -6065,6 +6065,25 @@ impl GitHubClient {
         Ok(data.as_array().and_then(|arr| arr.first().cloned()))
     }
 
+    /// The closed pull requests whose head is `branch` of this repository,
+    /// merged or not, newest first (first page of 30).
+    pub async fn closed_pulls_from(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/pulls?state=closed&head={owner}:{branch}&per_page=30"
+        );
+        Ok(self
+            .get(&url)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// List the files changed between base and head (compare API). The
     /// endpoint returns at most 300 files in one response; callers treat a
     /// near-cap result as "too large to trust" and fall back to unscoped.
