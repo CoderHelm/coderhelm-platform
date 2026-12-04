@@ -667,122 +667,13 @@ async fn handle_issue_event(
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
 }
 
-/// A comment addressed to the reviewer: `@coderhelm …` anywhere outside
-/// quoted text and code (any case — GitHub autocompletes the display name,
-/// e.g. `@CoderHelm`), or `/coderhelm …` at the start. One parser for every
-/// surface: conversation comments, inline thread replies, review bodies.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ReviewerAsk {
-    /// The exact re-review command (`re-review`, `re review`, `rereview`,
-    /// `review`, `review again`, or the bare mention): a fast path that
-    /// skips the worker's model classification.
-    pub rereview: bool,
-    /// The mention alone, with no words. On CoderHelm's own PR with work
-    /// still held or unfinished it resumes that work; otherwise it is the
-    /// re-review command (see `common::held_work`).
-    pub bare: bool,
-    /// Anything else, as written. What it asks for (another look, the
-    /// approval, a question, a fix) is decided by the worker's model, never
-    /// by keywords here.
-    pub question: Option<String>,
-}
-
-/// The comment without quoted lines (`> …`), fenced code blocks and inline
-/// code: a mention someone quoted or pasted is not addressed to CoderHelm.
-pub(crate) fn addressed_text(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut in_fence = false;
-    for line in body.lines() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || t.starts_with('>') {
-            continue;
-        }
-        // Drop `inline code` spans (every other piece between backticks).
-        for (i, part) in line.split('`').enumerate() {
-            if i % 2 == 0 {
-                out.push_str(part);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// The exact re-review commands (after the mention is stripped).
-fn is_rereview_command(text: &str) -> bool {
-    let t = text
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .trim()
-        .to_lowercase();
-    matches!(
-        t.as_str(),
-        "" | "re-review" | "re review" | "rereview" | "review" | "review again"
-    )
-}
-
-pub(crate) fn parse_reviewer_ask(body: &str) -> Option<ReviewerAsk> {
-    const MENTION: &str = "@coderhelm";
-    const SLASH: &str = "/coderhelm";
-    // Addressed only when the mention is outside quotes and code.
-    let addressed = addressed_text(body).to_ascii_lowercase();
-    if !addressed.trim_start().starts_with(SLASH) && !addressed.contains(MENTION) {
-        return None;
-    }
-    // The ask as written, without the quoted lines it replies to.
-    let body: String = body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('>'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = body.trim();
-    // ASCII lowercasing keeps byte offsets identical to `body`.
-    let lower = body.to_ascii_lowercase();
-    // Strip every address token (and a trailing "[bot]") to recover the message.
-    let mut cleaned = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < body.len() {
-        if lower[i..].starts_with(MENTION) {
-            i += MENTION.len();
-            if lower[i..].starts_with("[bot]") {
-                i += "[bot]".len();
-            }
-            cleaned.push(' ');
-            continue;
-        }
-        let ch = body[i..].chars().next().unwrap_or(' ');
-        cleaned.push(ch);
-        i += ch.len_utf8();
-    }
-    let mut cleaned = cleaned.trim().to_string();
-    if cleaned.to_ascii_lowercase().starts_with(SLASH) {
-        cleaned = cleaned[SLASH.len()..].trim().to_string();
-    }
-    let rereview = is_rereview_command(&cleaned);
-    let bare = cleaned
-        .trim()
-        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
-        .is_empty();
-    Some(ReviewerAsk {
-        rereview,
-        bare,
-        question: if rereview { None } else { Some(cleaned) },
-    })
-}
-
-/// For an `edited` comment: the ask only when the edit added it (the old
-/// text had none), so an edit runs a command once and a typo fix to a
-/// comment that already asked doesn't ask again.
-pub(crate) fn ask_added_by_edit(old_body: &str, new_body: &str) -> Option<ReviewerAsk> {
-    if parse_reviewer_ask(old_body).is_some() {
-        return None;
-    }
-    parse_reviewer_ask(new_body)
-}
+/// A comment addressed to the reviewer, by any of CoderHelm's names or the
+/// link GitHub makes of them, outside quoted text and code, or
+/// `/coderhelm …` at the start. One parser for every surface: conversation
+/// comments, inline thread replies, review bodies (`common::address`).
+pub(crate) use common::address::{
+    addressed_text, ask_added_by_edit, parse_ask as parse_reviewer_ask, ReviewerAsk,
+};
 
 /// A CoderHelm account (the app's bot user), read from GitHub's structured
 /// user type and the app's login. A person whose login happens to contain
@@ -794,7 +685,7 @@ pub(crate) fn is_coderhelm_user(user: &Value) -> bool {
 }
 
 /// What a reply's words say, for telling two versions of a reply apart:
-/// the text without quoted lines and without any `@coderhelm` address,
+/// the text without quoted lines and without any address to CoderHelm,
 /// lower case, letters and digits only. Adding or removing a mention, a
 /// space or punctuation leaves it unchanged.
 pub(crate) fn reply_fingerprint(body: &str) -> String {
@@ -803,11 +694,10 @@ pub(crate) fn reply_fingerprint(body: &str) -> String {
         .lines()
         .filter(|l| !l.trim_start().starts_with('>'))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let text = common::address::strip_address(&text)
         .to_ascii_lowercase()
-        .replace("@coderhelm[bot]", " ")
-        .replace("@coderhelm", " ")
-        .replace("/coderhelm", " ");
+        .replace(common::address::SLASH, " ");
     let key: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
     hex::encode(&Sha256::digest(key.as_bytes())[..6])
 }
@@ -963,6 +853,20 @@ async fn handle_review_comment(
     )
     .await
     {
+        if ask.is_some() {
+            let line = common::review_ack::Ack::new(comment_id, true, false);
+            refuse(
+                state,
+                team_id,
+                installation_id,
+                owner,
+                name,
+                pr_number,
+                &line,
+                common::review_ack::Refusal::NoStanding,
+            )
+            .await;
+        }
         return ignored("the author has no standing in the repository or on the team");
     }
     if let Some(control) = ask
@@ -994,6 +898,20 @@ async fn handle_review_comment(
     }
     let cfg = load_review_config(state, team_id, owner, name).await?;
     if !cfg.enabled || cfg.killed || pr_number == 0 {
+        if ask.is_some() {
+            let line = common::review_ack::Ack::new(comment_id, true, false);
+            refuse(
+                state,
+                team_id,
+                installation_id,
+                owner,
+                name,
+                pr_number,
+                &line,
+                common::review_ack::Refusal::ReviewerOff,
+            )
+            .await;
+        }
         return ignored("review is off for this repo");
     }
     if let Some(reason) = check_run_budget(state, team_id).await {
@@ -1037,6 +955,11 @@ async fn handle_review_comment(
                 thread_root_id: Some(root),
                 mentioned: ask.is_some(),
                 requested_by: commenter.to_string(),
+                // A reply that addressed CoderHelm is a command: seen, then
+                // answered. One that didn't may not be for CoderHelm.
+                ack: ask
+                    .is_some()
+                    .then(|| common::review_ack::Ack::new(comment_id, true, false)),
                 ..Default::default()
             }
         }
@@ -1051,16 +974,9 @@ async fn handle_review_comment(
                 is_rereview = ask.rereview,
                 "Reviewer: thread reply: review job"
             );
+            let dedup_key = common::address::ask_key(comment_id, edited_at(payload));
             if ask.rereview {
-                record_rereview(
-                    state,
-                    team_id,
-                    owner,
-                    name,
-                    pr_number,
-                    &format!("reply#{comment_id}"),
-                )
-                .await;
+                record_rereview(state, team_id, owner, name, pr_number, &dedup_key).await;
             }
             ReviewMessage {
                 team_id: team_id.to_string(),
@@ -1070,9 +986,10 @@ async fn handle_review_comment(
                 pr_number,
                 head_sha: String::new(),
                 label: cfg.label,
+                ack: Some(common::review_ack::Ack::new(comment_id, true, ask.rereview)),
                 question: ask.question,
                 trigger: "reply".to_string(),
-                dedup_key: format!("reply#{comment_id}"),
+                dedup_key,
                 reply_to_comment_id: Some(comment_id),
                 mentioned: true,
                 requested_by: commenter.to_string(),
@@ -1321,8 +1238,12 @@ async fn handle_issue_comment(
     let body = payload["comment"]["body"].as_str().unwrap_or("");
     let commenter = payload["comment"]["user"]["login"].as_str().unwrap_or("");
 
-    // A comment addressed to the bot ("@CoderHelm …" in any case, or "/coderhelm …").
-    let ask = if commenter.contains("coderhelm") {
+    // A comment addressed to the bot (any of its names or the link GitHub
+    // makes of them, in any case, or "/coderhelm …"). Only CoderHelm's own
+    // account is CoderHelm: a person whose login contains the name is a
+    // person, and their command counts.
+    let from_coderhelm = is_coderhelm_user(&payload["comment"]["user"]);
+    let ask = if from_coderhelm {
         None
     } else {
         parse_reviewer_ask(body)
@@ -1384,11 +1305,8 @@ async fn handle_issue_comment(
             .as_str()
             .unwrap_or("")
             .contains("coderhelm")
-        && !commenter.contains("coderhelm");
-    let lower = body.to_ascii_lowercase();
-    let addressed = ask.is_some()
-        || lower.trim_start().starts_with("/coderhelm")
-        || lower.contains("@coderhelm");
+        && !from_coderhelm;
+    let addressed = ask.is_some();
     if !on_bot_pr && !addressed {
         // A person writing on an issue a run is working on is talking to
         // that run, mention or not (an answer to its questions).
@@ -1423,6 +1341,18 @@ async fn handle_issue_comment(
     )
     .await
     {
+        // A command from someone who may not ask is told why, once; other
+        // conversation on CoderHelm's PR is left alone.
+        if ask.is_some() {
+            refuse_comment(
+                state,
+                team_id,
+                installation_id,
+                payload,
+                common::review_ack::Refusal::NoStanding,
+            )
+            .await;
+        }
         return Ok(StatusCode::OK);
     }
 
@@ -1434,7 +1364,7 @@ async fn handle_issue_comment(
     // straight to the fix loop, as before.
     if payload["issue"]["pull_request"].is_object() {
         let pr_user = payload["issue"]["user"]["login"].as_str().unwrap_or("");
-        let bot_pr = pr_user.contains("coderhelm") && !commenter.contains("coderhelm");
+        let bot_pr = pr_user.contains("coderhelm") && !from_coderhelm;
         // Work a round left held or unfinished on CoderHelm's own PR comes
         // first (common::held_work): a bare mention resumes it, and words
         // are read by the model told about it. Only an explicit review
@@ -1470,6 +1400,7 @@ async fn handle_issue_comment(
             if let (common::held_work::MentionRoute::ResumeWork, Some((run_id, work))) =
                 (route, &outstanding)
             {
+                see_comment(state, installation_id, payload).await;
                 return resume_outstanding(state, payload, installation_id, team_id, run_id, work)
                     .await;
             }
@@ -1566,6 +1497,10 @@ async fn handle_issue_comment(
                 info!(team_id, "PR comment feedback skipped — token limit reached");
                 return Ok(StatusCode::OK);
             }
+            // A person's command is seen before its work is queued.
+            if ask.is_some() {
+                see_comment(state, installation_id, payload).await;
+            }
             return send_to_queue(state, &state.config.feedback_queue_url, &message).await;
         }
 
@@ -1597,18 +1532,12 @@ async fn handle_issue_comment(
                 // Idempotency key = this comment's id. A webhook GitHub delivers
                 // more than once (at-least-once) carries the SAME comment id, so
                 // the worker runs the review exactly once; a genuinely new
-                // `@coderhelm re-review` comment has a new id and re-runs.
+                // `@coderhelm re-review` comment has a new id and re-runs, and
+                // an edit that made the comment a command has its own key.
                 let comment_id = payload["comment"]["id"].as_u64().unwrap_or(0);
+                let dedup_key = common::address::ask_key(comment_id, edited_at(payload));
                 if is_rereview {
-                    record_rereview(
-                        state,
-                        team_id,
-                        owner,
-                        name,
-                        pr_number,
-                        &format!("reply#{comment_id}"),
-                    )
-                    .await;
+                    record_rereview(state, team_id, owner, name, pr_number, &dedup_key).await;
                 }
                 let message = ReviewMessage {
                     team_id: team_id.to_string(),
@@ -1620,10 +1549,13 @@ async fn handle_issue_comment(
                     label: cfg.label,
                     question,
                     trigger: "reply".to_string(),
-                    dedup_key: format!("reply#{comment_id}"),
+                    dedup_key,
                     reply_to_comment_id: None,
                     requested_by: commenter.to_string(),
                     outstanding_work: outstanding.as_ref().map(|(_, w)| w.note()),
+                    // Seen (👀) before it is queued, answered (🚀) when the
+                    // review posts.
+                    ack: Some(common::review_ack::Ack::new(comment_id, false, is_rereview)),
                     ..Default::default()
                 };
                 return send_review_job(state, message, "", 0).await;
@@ -1632,18 +1564,23 @@ async fn handle_issue_comment(
                     owner,
                     name,
                     pr_number,
-                    "Reviewer: @coderhelm reply ignored — review is off for this repo"
+                    "Reviewer: @coderhelm reply refused — review is off for this repo"
                 );
+                refuse_comment(
+                    state,
+                    team_id,
+                    installation_id,
+                    payload,
+                    common::review_ack::Refusal::ReviewerOff,
+                )
+                .await;
             }
             return Ok(StatusCode::OK);
         }
     }
 
-    // Trigger on `/coderhelm` slash command or @coderhelm mention (issues or non-bot PRs)
-    let lower_body = body.to_ascii_lowercase();
-    let is_slash = lower_body.trim_start().starts_with("/coderhelm");
-    let is_mention = lower_body.contains("@coderhelm");
-    if !is_slash && !is_mention {
+    // Trigger on a comment addressed to CoderHelm (issues or non-bot PRs).
+    if ask.is_none() {
         return Ok(StatusCode::OK);
     }
 
@@ -1726,7 +1663,162 @@ async fn handle_issue_comment(
         return Ok(StatusCode::OK);
     }
 
+    // A person's command is seen before its run is queued.
+    see_comment(state, installation_id, payload).await;
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
+}
+
+/// When GitHub stamped an `edited` comment's edit (`None` for a new one).
+fn edited_at(payload: &Value) -> Option<&str> {
+    (payload["action"].as_str() == Some("edited"))
+        .then(|| payload["comment"]["updated_at"].as_str())
+        .flatten()
+}
+
+/// How long acknowledging a command may hold its webhook up.
+const ACK_BUDGET_SECS: u64 = 4;
+
+/// The installation's reaction calls; `None` without a token.
+async fn reaction_calls(
+    state: &AppState,
+    installation_id: u64,
+) -> Option<common::review_ack::TokenReactions<'_>> {
+    match crate::auth::github_app::get_installation_token(state, installation_id).await {
+        Ok(token) => Some(common::review_ack::TokenReactions {
+            http: &state.http,
+            token,
+        }),
+        Err(e) => {
+            warn!(installation_id, error = %e, "No installation token to acknowledge a command");
+            None
+        }
+    }
+}
+
+/// 👀 on a person's accepted command, before its work is queued; the ack
+/// carries the reaction's id so the answer can swap it. Bounded, so a slow
+/// GitHub never holds the webhook up, and never stops the work.
+pub(crate) async fn acknowledge(
+    state: &AppState,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    ack: &mut common::review_ack::Ack,
+) {
+    if ack.comment_id == 0 || owner.is_empty() || name.is_empty() {
+        return;
+    }
+    let Some(calls) = reaction_calls(state, installation_id).await else {
+        return;
+    };
+    let seen = tokio::time::timeout(
+        std::time::Duration::from_secs(ACK_BUDGET_SECS),
+        common::review_ack::see(&calls, owner, name, ack),
+    )
+    .await;
+    if seen.is_err() {
+        warn!(
+            owner,
+            name,
+            comment = ack.comment_id,
+            "Acknowledging the command took too long; its work goes on"
+        );
+    }
+}
+
+/// 👀 on the conversation comment of `payload`: a command whose work is not
+/// a review (a run, a fix round).
+async fn see_comment(state: &AppState, installation_id: u64, payload: &Value) {
+    let repo = &payload["repository"];
+    let mut ack =
+        common::review_ack::Ack::new(payload["comment"]["id"].as_u64().unwrap_or(0), false, false);
+    acknowledge(
+        state,
+        installation_id,
+        repo["owner"]["login"].as_str().unwrap_or(""),
+        repo["name"].as_str().unwrap_or(""),
+        &mut ack,
+    )
+    .await;
+}
+
+/// The one short reply to a refused command, said once per comment (a
+/// repeat delivery or an edit doesn't say it again), in the pull request's
+/// or issue's conversation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refuse(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    number: u64,
+    ack: &common::review_ack::Ack,
+    why: common::review_ack::Refusal,
+) {
+    use common::review_ack as ra;
+    if ack.comment_id == 0 || number == 0 || owner.is_empty() || name.is_empty() {
+        return;
+    }
+    let once = common::claim::claim(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        &ra::refusal_sk(owner, name, ack),
+        ra::REFUSAL_TTL_SECS,
+    )
+    .await;
+    if once == common::claim::Claim::Held {
+        return;
+    }
+    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(owner, name, number, error = %e, "No installation token to answer a refused command");
+            return;
+        }
+    };
+    let line = ra::refusal_line(why);
+    info!(owner, name, number, comment = ack.comment_id, why = ?why, "Command refused: said why");
+    // Through the conversation layer, as every reply to a person is.
+    let facts = common::reply_compose::Facts::default()
+        .github_pr(&format!("{owner}/{name}"), number, "", "open")
+        .gate(format!(
+            "A person's command to CoderHelm was refused: {line}"
+        ));
+    let say = common::conversation::Say::reply_all("command-refused", line.to_string());
+    if let Err(e) = Box::pin(super::conversation::reply_github(
+        state, team_id, &token, owner, name, number, say, &facts,
+    ))
+    .await
+    {
+        warn!(owner, name, number, error = %e, "Could not answer a refused command");
+    }
+}
+
+/// [`refuse`] for the conversation comment of an `issue_comment` payload.
+async fn refuse_comment(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    payload: &Value,
+    why: common::review_ack::Refusal,
+) {
+    let repo = &payload["repository"];
+    let ack =
+        common::review_ack::Ack::new(payload["comment"]["id"].as_u64().unwrap_or(0), false, false);
+    refuse(
+        state,
+        team_id,
+        installation_id,
+        repo["owner"]["login"].as_str().unwrap_or(""),
+        repo["name"].as_str().unwrap_or(""),
+        payload["issue"]["number"].as_u64().unwrap_or(0),
+        &ack,
+        why,
+    )
+    .await;
 }
 
 /// What an `@coderhelm` / `/coderhelm` command on a GitHub issue carries
@@ -4923,12 +5015,28 @@ pub(crate) fn pr_event_asks_review(cfg: &ReviewConfig, action: &str, payload: &V
 /// head is read. The job's own `head_sha` is left as the trigger set it (empty
 /// means the worker resolves the head when it starts). A reply that may not be
 /// for CoderHelm shows nothing here: see `review_check::shows_when_sent`.
+///
+/// A person's command (`message.ack`) is seen first: 👀 on their comment
+/// before anything else, and the ask recorded as waiting on the commit, so
+/// the review that answers it (this one, or an identical one already
+/// running) swaps it for 🚀 (`common::review_ack`).
 pub(crate) async fn send_review_job(
     state: &AppState,
     mut message: ReviewMessage,
     head: &str,
     delay_secs: i32,
 ) -> Result<StatusCode, StatusCode> {
+    if let Some(mut ack) = message.ack.take() {
+        acknowledge(
+            state,
+            message.installation_id,
+            &message.repo_owner,
+            &message.repo_name,
+            &mut ack,
+        )
+        .await;
+        message.ack = Some(ack);
+    }
     let mut shown: Option<(common::review_check::TokenCalls<'_>, String)> = None;
     if common::review_check::shows_when_sent(&message.trigger, message.mentioned) {
         if let Some(calls) = review_check_calls(state, message.installation_id).await {
@@ -4950,6 +5058,24 @@ pub(crate) async fn send_review_job(
     }
     if let Some((_, head)) = &shown {
         message.check_head = head.clone();
+    }
+    if let Some(ack) = &message.ack {
+        let asked_on = if message.check_head.is_empty() {
+            head
+        } else {
+            &message.check_head
+        };
+        common::review_ack::register(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &message.team_id,
+            &message.repo_owner,
+            &message.repo_name,
+            message.pr_number,
+            ack,
+            asked_on,
+        )
+        .await;
     }
     let sent = send_to_queue_after(
         state,

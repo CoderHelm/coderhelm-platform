@@ -294,11 +294,21 @@ struct Probe<'a> {
     families: Vec<fam::Family>,
 }
 
+/// What a probe's build wrote: the manifests and lockfiles, and which of
+/// them it left executable (committed as such when new).
+#[derive(Default)]
+struct Written {
+    files: Vec<(String, String)>,
+    executable: Vec<String>,
+}
+
 /// One probe's result and the manifests and lockfiles it wrote.
 #[derive(Default)]
 struct Probed {
     result: ProbeResult,
     files: Vec<(String, String)>,
+    /// The paths of `files` the build left executable.
+    executable: Vec<String>,
     /// Packages whose parent was raised instead of an override, and that
     /// the lockfile the probe wrote still installs below the fixed version.
     parent_unmoved: Vec<String>,
@@ -389,6 +399,11 @@ impl Probe<'_> {
             .into_iter()
             .filter(|(p, _)| df::commit_path(p))
             .collect();
+        let executable: Vec<String> = o
+            .executable
+            .into_iter()
+            .filter(|p| files.iter().any(|(f, _)| f == p))
+            .collect();
         let tail = common::tail_str(&o.output, 3000).to_string();
         let mut result = ProbeResult {
             ran,
@@ -419,6 +434,7 @@ impl Probe<'_> {
         Probed {
             result,
             files,
+            executable,
             parent_unmoved,
         }
     }
@@ -903,7 +919,7 @@ pub async fn drive(
     if run.base_failing.is_none() && run.applied.is_empty() {
         clean_slate(w).await;
     }
-    let mut files: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    let mut files: HashMap<usize, Written> = HashMap::new();
     loop {
         crate::passes::check_cancelled(state, &msg.team_id, w.run_id).await?;
         let action = run.next_action();
@@ -965,7 +981,7 @@ pub async fn drive(
                 )
                 .await;
                 let mut results = vec![];
-                let mut keyed: HashMap<Vec<usize>, Vec<(String, String)>> = HashMap::new();
+                let mut keyed: HashMap<Vec<usize>, Written> = HashMap::new();
                 // A parent raised instead of an override that did not move
                 // its package: the override is written after all, and the
                 // set is probed again with it.
@@ -975,7 +991,13 @@ pub async fn drive(
                         unmoved.extend(o.parent_unmoved);
                         continue;
                     }
-                    keyed.insert(ids, o.files);
+                    keyed.insert(
+                        ids,
+                        Written {
+                            files: o.files,
+                            executable: o.executable,
+                        },
+                    );
                     results.push((*g, o.result));
                 }
                 for b in run.plan.bumps.iter_mut() {
@@ -1016,14 +1038,17 @@ pub async fn drive(
                     .map(|&i| run.plan.bumps[i].package.clone())
                     .collect();
                 let captured = files.remove(&g).unwrap_or_default();
-                if captured.is_empty() {
+                if captured.files.is_empty() {
                     // Green and nothing to write: the manifests and the
                     // lockfile already say these versions.
                     let head = run.head.clone();
                     run.on_commit(g, &head);
                     continue;
                 }
+                // A new file the build left executable is committed executable.
+                let sources = crate::clients::git_mode::archive_sources(&captured.executable);
                 let ops: Vec<FileOp> = captured
+                    .files
                     .into_iter()
                     .map(|(path, content)| FileOp::Write { path, content })
                     .collect();
@@ -1040,7 +1065,7 @@ pub async fn drive(
                 .await;
                 match w
                     .github
-                    .batch_write(owner, name, w.branch, &message, &ops)
+                    .batch_write_from(owner, name, w.branch, &message, &ops, &sources)
                     .await
                 {
                     Ok(_) => {
@@ -1459,9 +1484,10 @@ async fn code_fix(
         &format!("fix(deps): {} {} to {}", b.package, b.from, b.to),
     )
     .await;
+    let sources = crate::clients::git_mode::archive_sources(&applied.executable);
     if let Err(e) = w
         .github
-        .batch_write(owner, name, w.branch, &message, &ops)
+        .batch_write_from(owner, name, w.branch, &message, &ops, &sources)
         .await
     {
         return CodeFixed::Failed {

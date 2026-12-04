@@ -9,8 +9,9 @@
 //!    kind) so two jobs can't both post ([`verdict_claim_sk`]).
 //! 2. Verdict stability: a repeat review on an identical fingerprint (see
 //!    `review_fingerprint`: everything the verdict rests on, never the commit
-//!    alone) doesn't flip on model noise, and a person's re-review ask there
-//!    gets the standing verdict without a model review ([`answers_from_standing`]).
+//!    alone) doesn't flip on model noise. A person's re-review ask always
+//!    runs a fresh model review; only automatic triggers return the
+//!    standing verdict without one ([`start`]).
 //!    When the fingerprint differs the verdict follows what holds the merge
 //!    now, and says what changed ([`stabilize`]).
 //! 3. Blocking policy: which findings hold the merge is
@@ -112,6 +113,22 @@ pub fn deferred_ask(msg: &crate::models::ReviewMessage) -> Option<crate::models:
     Some(next)
 }
 
+/// Whether the review holding `head`'s per-commit claim is still to post:
+/// the claim was taken after the newest finished review of `head` (or there
+/// is none). A claim older than that review belongs to the review that
+/// finished; it only keeps the window shut. A claim time that can't be read
+/// counts as running when no review of `head` finished, as before.
+pub fn claim_still_running(claimed_at: Option<&str>, records: &[ReviewRecord], head: &str) -> bool {
+    let Some(last) = review_of_head(records, head) else {
+        return true;
+    };
+    let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    match (claimed_at.and_then(parse), parse(&last.created_at)) {
+        (Some(claimed), Some(finished)) => claimed > finished,
+        _ => false,
+    }
+}
+
 /// CoderHelm's finished review of `head`, if it has one (newest first).
 pub fn review_of_head<'a>(records: &'a [ReviewRecord], head: &str) -> Option<&'a ReviewRecord> {
     records.iter().find(|r| {
@@ -140,8 +157,7 @@ pub enum Start {
 
 /// Rule 1: an automatic trigger for an already-reviewed commit returns the
 /// existing verdict, unless its description moved on since. A person's ask
-/// goes on (and may be answered from the verdict, see
-/// [`answers_from_standing`]); a run's own review of its PR always runs, the
+/// always gets a fresh model review; a run's own review of its PR always runs, the
 /// run needs its verdict. An older record with no fingerprint keeps returning
 /// its verdict here: a burst of events for one commit must not start paid
 /// reviews, and a person's ask reviews it afresh.
@@ -160,35 +176,6 @@ pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewReco
         },
         None => Start::Review,
     }
-}
-
-/// A person asked for another look and nothing the verdict rests on changed:
-/// no model review, the standing verdict is the answer ([`standing_answer`]).
-/// Only for a person's ask: the sweep, a run's own review, a description edit
-/// and a reconciliation after a settled finding have their own reasons to run.
-pub fn answers_from_standing(trigger: &str, changed: &[Changed], reviewed: bool) -> bool {
-    matches!(trigger, "reply" | "rerequest") && reviewed && changed.is_empty()
-}
-
-/// The answer to a re-review ask with nothing changed. Fixed words from
-/// structured facts; the threads stay as they are.
-pub fn standing_answer(head: &str, verdict: &str, holding: &[String]) -> String {
-    let short = &head[..head.len().min(7)];
-    let verdict = super::review_verdict::binary(verdict);
-    let mut s = format!(
-        "**Unchanged since my last review of `{short}`: {}.** The code, the description, the \
-         review threads, the CI results and what people wrote are the same, so I didn't review \
-         it again.",
-        human(verdict)
-    );
-    if !holding.is_empty() {
-        s.push_str("\n\n**Still holding the merge:**");
-        for h in holding {
-            s.push_str(&format!("\n- {h}"));
-        }
-        s.push_str("\n\nPush a fix, edit the description, or answer a finding in its thread.");
-    }
-    s
 }
 
 /// The line after an answer whose reading disagrees with the verdict when
@@ -1348,13 +1335,18 @@ mod tests {
     }
 
     /// run_once needs GitHub and the database to run, so its order is read
-    /// from its source: the answer comes before any review work, and the
-    /// posted verdict comes from what holds the merge.
+    /// from its source: a person's re-review ask goes straight on to a fresh
+    /// review (no answer from the standing verdict) before any review work,
+    /// and the posted verdict comes from what holds the merge.
     #[test]
-    fn run_once_answers_before_reviewing_and_posts_only_the_named_verdict() {
+    fn run_once_reviews_a_persons_ask_afresh_and_posts_only_the_named_verdict() {
         let src = include_str!("review_pr.rs");
         let at = |needle: &str| src.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        let answer = at(concat!("review_policy::answers_from", "_standing("));
+        assert!(!src.contains(concat!("review_policy::answers_from", "_standing(")));
+        let answer = at(concat!(
+            "A person who asks for a re-review gets",
+            " a fresh model review"
+        ));
         assert!(answer < at(concat!(".open_check(state, &github", ", &msg, &head_sha")));
         assert!(answer < at(concat!("review_lessons::settle_before", "_review(")));
         assert!(at(concat!("live_job.follow", "_head(")) < answer);
@@ -1365,31 +1357,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reask_on_an_identical_fingerprint_is_answered_from_the_verdict() {
-        assert!(answers_from_standing("reply", &[], true));
-        assert!(answers_from_standing("rerequest", &[], true));
-        // Anything changed, or no review of this commit: reviewed.
-        assert!(!answers_from_standing("reply", &[Changed::People], true));
-        assert!(!answers_from_standing(
-            "rerequest",
-            &[Changed::NoRecord],
-            true
+    fn a_persons_reask_always_gets_a_fresh_review() {
+        // Reviewed, nothing changed: a person's ask still reviews afresh.
+        let records = vec![rec("h1", "APPROVE", "2026-10-01T00:00:00Z")];
+        assert_eq!(start("reply", "h1", "", &records), Start::Review);
+        assert_eq!(start("rerequest", "h1", "", &records), Start::Review);
+        // An automatic trigger keeps the cheap path: the verdict stands.
+        assert!(matches!(
+            start("synchronize", "h1", "", &records),
+            Start::ReturnExisting { .. }
         ));
-        assert!(!answers_from_standing("reply", &[], false));
-        // The routes with their own reason to run.
-        for t in ["description", "reconcile", "sweep", "run", "synchronize"] {
-            assert!(!answers_from_standing(t, &[], true), "{t}");
-        }
-        let text = standing_answer(
-            "a1b2c3daaa",
-            "REQUEST_CHANGES",
-            &["`a.rs:3` Null deref".to_string()],
-        );
-        assert!(
-            text.starts_with("**Unchanged since my last review of `a1b2c3d`: request changes.**")
-        );
-        assert!(text.contains("- `a.rs:3` Null deref"));
-        assert!(!standing_answer("a1b2c3daaa", "APPROVE", &[]).contains("Still holding"));
     }
 
     #[test]
@@ -1550,15 +1527,14 @@ mod tests {
         let now = state_of(false);
         let changed = fp::changes(prev.fingerprint.as_ref(), &now);
         assert_eq!(changed, vec![Changed::NoRecord]);
-        assert!(!answers_from_standing("reply", &changed, true));
         let (verdict, _, _) = review(&prev, &now, &mut [], &[]);
         assert_eq!(verdict.event(), "APPROVE");
     }
 
-    /// A re-review ask on an identical fingerprint: no model review, the same
-    /// verdict in the reply, the threads as they are.
+    /// A re-review ask on an identical fingerprint: a fresh model review
+    /// runs (a person asked), and the verdict it reaches is stable.
     #[test]
-    fn replay_a_rereview_ask_with_nothing_changed_stays_as_it_was() {
+    fn replay_a_rereview_ask_with_nothing_changed_reviews_afresh() {
         let state = state_of(true);
         let prev = stored(
             "REQUEST_CHANGES",
@@ -1566,10 +1542,11 @@ mod tests {
             &state,
         );
         let changed = fp::changes(prev.fingerprint.as_ref(), &state);
-        assert!(answers_from_standing("rerequest", &changed, true));
-        let text = standing_answer(&prev.head_sha, &prev.verdict, &prev.holding);
-        assert!(text.contains("`a1b2c3d`: request changes"));
-        assert!(text.contains("`deploy.tf:3` State key is shared"));
+        assert!(changed.is_empty());
+        assert_eq!(
+            start("rerequest", &prev.head_sha, "", std::slice::from_ref(&prev)),
+            Start::Review
+        );
         // A bare ask is no new words either.
         let mut with_ask = state.clone();
         with_ask.people = Some(fp::people_part(&[serde_json::json!({
@@ -1731,7 +1708,6 @@ mod tests {
         let mut push = state.clone();
         push.head = "abc".into();
         assert_eq!(starts(&push), Decision::Review);
-        assert!(!answers_from_standing("description", &[], true));
         assert_eq!(
             start("synchronize", "another-head", "d", &[]),
             Start::Review

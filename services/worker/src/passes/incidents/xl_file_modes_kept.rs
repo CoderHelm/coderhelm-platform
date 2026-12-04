@@ -531,6 +531,54 @@ fn a_new_file_a_build_left_executable_is_committed_executable() {
         2
     );
     assert_eq!(generators.matches(".batch_write_from(").count(), 2);
+    // Every pass that runs a build commits its output with the archive's
+    // modes: each caller of `run_codegen` is named here with how many
+    // commits of build output it makes, each through `batch_write_from`
+    // with `archive_sources`. A new caller fails until it is wired.
+    let callers: [(&str, &str, usize); 3] = [
+        ("implement.rs", implement, 1),
+        ("generators.rs", generators, 2),
+        ("dep_fix.rs", include_str!("../dep_fix.rs"), 2),
+    ];
+    for (name, src, commits) in callers {
+        assert!(src.contains(".run_codegen("), "{name}");
+        assert_eq!(
+            src.matches("git_mode::archive_sources(").count(),
+            commits,
+            "{name}"
+        );
+        assert_eq!(src.matches(".batch_write_from(").count(), commits, "{name}");
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![dir];
+    let mut running = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if !p.ends_with("incidents") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if p.extension().and_then(|x| x.to_str()) != Some("rs")
+                || p.ends_with("clients/sandbox.rs")
+            {
+                continue;
+            }
+            let src = std::fs::read_to_string(&p).unwrap();
+            if src.contains(".run_codegen(") {
+                running.push(p.file_name().unwrap().to_string_lossy().to_string());
+            }
+        }
+    }
+    running.sort();
+    let mut named: Vec<String> = callers.iter().map(|(n, _, _)| n.to_string()).collect();
+    named.sort();
+    assert_eq!(
+        running, named,
+        "a pass runs a build without committing its modes"
+    );
     let sandbox_src = include_str!("../../clients/sandbox.rs");
     assert!(sandbox_src.contains("executable: captured.executable,"));
     assert!(sandbox_src.contains("executable: retry.executable,"));

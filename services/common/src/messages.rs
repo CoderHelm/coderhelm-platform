@@ -1136,6 +1136,11 @@ pub struct ReviewMessage {
     /// approval always rests on a full review.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_review: bool,
+    /// The person's comment that asked for this job, with the reaction
+    /// CoderHelm put on it when the gateway accepted it
+    /// (`review_ack`): whatever this job posts answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<crate::review_ack::Ack>,
     /// A review read in parts (`review_parts`): the parts and the keys of
     /// the answers the ones already read left in the store (never the
     /// answers themselves), carried from one invocation to the next on the
