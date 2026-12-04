@@ -46,6 +46,14 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, p: &OwnPro
     add(state, team_id, &[(own_attr(p.subject), 1)]).await;
 }
 
+/// CoderHelm's own review findings its rounds couldn't finish: an internal
+/// alert per finding, never a deferral and never a person's to-do.
+pub async fn alert_own_limit(state: &WorkerState, team_id: &str, run_id: &str, lines: &[String]) {
+    for l in lines {
+        alert(state, team_id, run_id, "own_review_open", l).await;
+    }
+}
+
 /// An internal alert for CoderHelm's maintainers: never shown to the team
 /// as a to-do.
 pub async fn alert(state: &WorkerState, team_id: &str, run_id: &str, kind: &str, text: &str) {

@@ -1302,6 +1302,7 @@ pub mod conversation;
 mod covering;
 mod cross_repo;
 pub mod customer_guard;
+pub mod dead_base;
 pub mod dep_fix;
 /// The repository's deploy label, read for the preview of CoderHelm's own
 /// pull request and the auto-merge gate (`common::deploy_label`).
@@ -1370,6 +1371,7 @@ mod log_fix_checks;
 mod log_fix_eval;
 pub mod log_look;
 pub mod minimal_change;
+pub mod mode_repair;
 pub mod model_check;
 #[cfg(test)]
 mod model_route_eval;
@@ -1389,6 +1391,7 @@ pub mod ownership;
 pub(crate) mod person_gate;
 mod plan;
 pub mod plan_chat;
+pub mod plan_continue;
 pub(crate) mod plan_coverage;
 pub mod plan_execute;
 mod plan_judge;
@@ -1513,6 +1516,7 @@ pub(crate) mod test_setup;
 pub mod ticket_base;
 pub mod ticket_comments;
 pub mod ticket_history;
+pub mod token_room;
 pub mod tool_proposals;
 mod triage;
 pub mod upgrade_notes;
@@ -1764,9 +1768,12 @@ pub async fn orchestrate_ticket(
                 // repaired and the same pass resumes from its checkpoint,
                 // the same error again with no progress takes another
                 // strategy, and only what a person must do stops the run, as
-                // "needs you" in plain words. An unclassified error is tried
-                // again once.
+                // "needs you" in plain words. An unclassified error is
+                // CoderHelm's own: tried again with longer waits, then parked
+                // for the self-heal sweep. A refusal by the token limit
+                // pauses the run with its continuation kept.
                 let mut needs_you: Option<common::run_recovery::NeedsYou> = None;
+                let mut parked = false;
                 let continued = continued
                     || !guard_ended
                         && e.downcast_ref::<stack::Refused>().is_none()
@@ -1778,14 +1785,22 @@ pub async fn orchestrate_ticket(
                                 needs_you = Some(n);
                                 false
                             }
+                            recover::AfterError::Parked => {
+                                parked = true;
+                                false
+                            }
                             recover::AfterError::NotHandled => false,
                         };
+                // A pause on the token limit, or CoderHelm's own problem
+                // parked for the self-heal sweep, goes on from its
+                // checkpoint: never a stopped draft.
+                let goes_on = parked || needs_you.as_ref().is_some_and(|n| n.pause.is_some());
                 // A run stopped after its work started (mid-implement or by a
                 // check after it) with work on its branch gets the standard
                 // held draft (`stop_pr`): its ticket line, what is done and
                 // left, and the recorded reason. One path, never a separate
                 // "partial" pull request.
-                let salvaged = if continued || guard_ended {
+                let salvaged = if continued || guard_ended || goes_on {
                     false
                 } else if let Some((ref last_pass, ref branch, _)) = checkpoint {
                     if !branch.is_empty()
@@ -2268,12 +2283,27 @@ async fn run_passes(
     let implement_deadline =
         Some(*start + std::time::Duration::from_secs(LAMBDA_TIMEOUT_SECS.saturating_sub(150)));
 
-    // Pre-run budget gate: reject if monthly token limit exceeded
+    // Pre-run budget gate: a reached monthly token limit pauses the run
+    // (its continuation kept), and it goes on by itself when the month
+    // turns or the limit is raised (`token_room`). The ending is written
+    // here, once: nothing is returned for the error path to end again.
     if let Some(reason) = check_budget_exceeded(state, &msg.team_id).await {
-        warn!(run_id, team_id = %msg.team_id, %reason, "Run rejected: budget exceeded");
+        info!(run_id, team_id = %msg.team_id, %reason, "Run paused: the token limit is reached");
         let duration = start.elapsed().as_secs();
         let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
-        return Err(reason.into());
+        return Ok(());
+    }
+    // A new run waits for room instead of starting and dying half way:
+    // what is left of the month's limit, after what the runs in progress
+    // still need, against what a run of its kind takes.
+    if !msg.same_run() {
+        if let Some(p) = token_room::start_room(state, msg, run_id).await {
+            info!(run_id, team_id = %msg.team_id, line = %p.line, "Run waits for token room");
+            let duration = start.elapsed().as_secs();
+            let needs = common::run_recovery::paused(p);
+            token_room::pause(state, msg, run_id, &needs, usage, duration).await;
+            return Ok(());
+        }
     }
 
     // Initialize GitHub client for this team
@@ -4389,7 +4419,7 @@ async fn run_passes(
             None => match common::security_fixes::branch_in_body(&msg.ticket_id, &msg.body) {
                 Some(b) => b,
                 None => {
-                    resolve_run_branch(
+                    let (b, left) = resolve_run_branch(
                         &github,
                         &msg.repo_owner,
                         &msg.repo_name,
@@ -4397,8 +4427,13 @@ async fn run_passes(
                         &conventions,
                         &tokens,
                         "",
+                        &msg.base_branch,
                     )
-                    .await
+                    .await;
+                    if let Some(l) = left.filter(|l| l.first) {
+                        say_left_branch(state, msg, run_id, &github, &l).await;
+                    }
+                    b
                 }
             },
         };
@@ -4635,6 +4670,16 @@ false,
         }
     } else {
         check_cancelled(state, &msg.team_id, run_id).await?;
+        // The costly step: a run whose rest wouldn't fit in what is left of
+        // the month's limit waits here, between steps, with its plan kept,
+        // instead of meeting the limit half way through building.
+        if let Some(p) = token_room::step_room(state, msg, run_id).await {
+            info!(run_id, line = %p.line, "Run waits for token room before building");
+            let duration = start.elapsed().as_secs();
+            let needs = common::run_recovery::paused(p);
+            token_room::pause(state, msg, run_id, &needs, usage, duration).await;
+            return Ok(());
+        }
         update_pass(state, &msg.team_id, run_id, "implement").await?;
         // The plan is final from here: a comment read now is applied as a
         // round on the pull request when this step ends.
@@ -5553,23 +5598,46 @@ false,
             .await;
 
             let mut pr_results: Vec<RepoPrResult> = Vec::new();
+            // The plan, repository by repository: what each part built, and
+            // what the run still owes (`common::plan_repos`). Kept on the
+            // run, where the end gate reads it: the run never ends while it
+            // owes a repository CoderHelm can write to.
+            let mut plan_repos = common::plan_repos::PlanRepos {
+                plan_repo: format!("{}/{}", msg.repo_owner, msg.repo_name),
+                parts: plan_result
+                    .repo_tasks
+                    .iter()
+                    .map(|rt| {
+                        let (done, tasks) = common::plan_repos::count_tasks(&rt.tasks);
+                        common::plan_repos::Part {
+                            repo: format!("{}/{}", rt.owner, rt.name),
+                            tasks,
+                            done,
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+            };
 
             // Each repo's branch: the team's pattern plus `-{repo}`, or the
             // branch of the PR already open there for this ticket.
             let mut repo_branches: Vec<String> = Vec::new();
             for repo_task in &plan_result.repo_tasks {
-                repo_branches.push(
-                    resolve_run_branch(
-                        &github,
-                        &repo_task.owner,
-                        &repo_task.name,
-                        &msg.ticket_id,
-                        &conventions,
-                        &tokens,
-                        &repo_task.name.to_lowercase(),
-                    )
-                    .await,
-                );
+                let (b, left) = resolve_run_branch(
+                    &github,
+                    &repo_task.owner,
+                    &repo_task.name,
+                    &msg.ticket_id,
+                    &conventions,
+                    &tokens,
+                    &repo_task.name.to_lowercase(),
+                    "",
+                )
+                .await;
+                if let Some(l) = left.filter(|l| l.first) {
+                    say_left_branch(state, msg, run_id, &github, &l).await;
+                }
+                repo_branches.push(b);
             }
 
             // A pull request for this ticket already open in any of the repos
@@ -5634,6 +5702,15 @@ false,
                     if let Err(why) =
                         infra_repo::may_open_pr(state, &provider, &full, implement_deadline).await
                     {
+                        // The one reason a person is needed for this part:
+                        // the team's agent permissions, named
+                        // (`plan_repos::Part::person_only`).
+                        if let Some(part) = plan_repos.part_mut(&full) {
+                            part.no_access = format!(
+                                "Allow CoderHelm's coder to open a pull request in {full} in the team's agent permissions ({why})"
+                            );
+                            part.grantor = "team_admin".into();
+                        }
                         add_progress_note(
                             state,
                             &msg.team_id,
@@ -5710,17 +5787,62 @@ false,
                 }
             }
 
+            // A repository that didn't open its pull request (its plan check
+            // said unfinished, its step ran out, an error) is still owed:
+            // never "a failed repository" the run finishes without.
+            let plan_repos = plan_repos.with_prs(
+                pr_results
+                    .iter()
+                    .map(|p| (format!("{}/{}", p.repo.0, p.repo.1), p.pr_number))
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(|(r, n)| (r.as_str(), *n)),
+            );
+            plan_continue::record(state, &msg.team_id, run_id, &plan_repos).await;
+            if let common::plan_repos::Next::Build(owed) = plan_repos.next() {
+                let handoff = send_next_step(
+                    state,
+                    msg,
+                    run_id,
+                    &format!(
+                        "The plan still has tasks in {}: the next step builds them",
+                        owed.join(" and ")
+                    ),
+                    false,
+                    steps::STEP_DELAY_SECS,
+                )
+                .await;
+                if handoff.continued() {
+                    close_memory(state, agent_memory.take()).await;
+                    return Ok(());
+                }
+                // No step could be queued (the usage limit, the step
+                // ceiling): the run is never written as done or waiting
+                // while it owes them (`run_ending::PLAN_GATE`); the plan
+                // sweep starts it again (`plan_continue::sweep`).
+                warn!(run_id, owed = ?owed, "The plan still owes repositories and no step could be queued");
+            }
+
             if pr_results.is_empty() {
                 close_memory(state, agent_memory.take()).await;
                 return Err("Multi-repo pipeline produced no PRs".into());
             }
 
-            // Each PR names its siblings and the order they merge in (the
-            // plan's repository order).
-            let siblings: Vec<(String, String, u64)> = pr_results
+            // Each PR names its siblings, which part of the plan it is
+            // ("part 1 of 2") and the order they merge in (the plan's
+            // repository order), once every part has its pull request.
+            let mut siblings: Vec<(String, String, u64)> = pr_results
                 .iter()
                 .map(|p| (p.repo.0.clone(), p.repo.1.clone(), p.pr_number))
                 .collect();
+            let order = |o: &str, n: &str| {
+                plan_repos
+                    .parts
+                    .iter()
+                    .position(|p| p.repo.eq_ignore_ascii_case(&format!("{o}/{n}")))
+                    .unwrap_or(usize::MAX)
+            };
+            siblings.sort_by_key(|(o, n, _)| order(o, n));
             pr::link_siblings(&github, &siblings).await;
 
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
@@ -9430,6 +9552,29 @@ pub(crate) enum GaveUp {
 }
 
 impl GaveUp {
+    /// The ending as CoderHelm's own problem, typed: its fix count, a dead
+    /// end (the same failure, fixes that change nothing) or its own fault.
+    /// `None` for an ending a reason outside CoderHelm owns (the base, an
+    /// unrelated test, content, a change outside the repository, a
+    /// permission): those are typed where they are read.
+    pub(crate) fn own_problem(self, text: &str) -> Option<common::person_only::OwnProblem> {
+        use common::person_only::{OwnProblem, OwnSubject};
+        let subject = match self {
+            GaveUp::Budget => OwnSubject::Budget,
+            GaveUp::Stalled | GaveUp::NoChange | GaveUp::NoProgress => OwnSubject::Unnamed,
+            GaveUp::FixError => OwnSubject::Tooling,
+            GaveUp::RedOnBase
+            | GaveUp::UnrelatedTest
+            | GaveUp::AwaitsContent
+            | GaveUp::NeedsOutside
+            | GaveUp::NeedsPermission => return None,
+        };
+        Some(OwnProblem {
+            subject,
+            text: format!("CI fix loop ended ({}): {text}", self.as_str()),
+        })
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             GaveUp::Budget => "budget",
@@ -11178,7 +11323,24 @@ async fn end_with(
     // a person does. The ticket hears the plain words, never the raw error.
     let decided = common::run_fail::update(run_id, &failure, "");
     let ended_as = decided.status;
-    if decided.resumable {
+    // A pause on the token limit is woken with its continuation too.
+    let paused = match &failure.cause {
+        common::run_fail::Cause::NeedsYou { needs, .. } => needs.pause.is_some(),
+        common::run_fail::Cause::Error(e) => {
+            common::run_recovery::classify(e).kind == common::run_recovery::Kind::TokenLimit
+        }
+        common::run_fail::Cause::Stopped { .. } => false,
+    };
+    // An error nobody classified is CoderHelm's own problem: an internal
+    // alert for its maintainers (`own_problems`), and the run goes on by
+    // itself; never a person's step.
+    if let common::run_fail::Cause::Error(e) = &failure.cause {
+        let c = common::run_recovery::classify(e);
+        if c.kind == common::run_recovery::Kind::Unknown {
+            own_problems::alert(state, &msg.team_id, run_id, "unclassified_error", &c.plain).await;
+        }
+    }
+    if decided.resumable || paused {
         // The continuation the self-heal sweep sends: the same run, from
         // its checkpoint and its own plan.
         recover::keep_resume_message(state, msg, run_id).await;
@@ -11559,7 +11721,12 @@ pub fn ticket_tokens(msg: &TicketMessage) -> common::git_conventions::Tokens {
 /// team's pattern and the default, then any open pull request CoderHelm
 /// opened for the ticket (an earlier pattern, an earlier title's slug). Only
 /// when there is none is a new branch named from the team's pattern.
-/// `suffix` is a multi-repo run's repository name.
+/// `suffix` is a multi-repo run's repository name. A new branch whose name
+/// a teammate's work already holds (their commits, no open pull request)
+/// is never touched and never stops the run: the run takes the next free
+/// `<branch>-N` instead, and says so once (`LeftBranch`). `base` is the
+/// branch the run starts from (the repository's default when empty).
+#[allow(clippy::too_many_arguments)]
 async fn resolve_run_branch(
     github: &GitHubClient,
     owner: &str,
@@ -11568,19 +11735,60 @@ async fn resolve_run_branch(
     conventions: &common::git_conventions::GitConventions,
     tokens: &common::git_conventions::Tokens,
     suffix: &str,
-) -> String {
+    base: &str,
+) -> (String, Option<crate::clients::github::LeftBranch>) {
     let candidates = conventions.branch_candidates(tokens, suffix);
     for c in &candidates {
         if let Ok(Some(_)) = github.find_open_pr_for_branch(owner, name, c).await {
-            return c.clone();
+            return (c.clone(), None);
         }
     }
     if let Ok(prs) = github.list_open_pulls(owner, name).await {
         if let Some(b) = own_pr_branch_for_ticket(&prs, ticket_id) {
-            return b;
+            return (b, None);
         }
     }
-    candidates[0].clone()
+    let branch = candidates[0].clone();
+    match github
+        .branch_clear_of_others(owner, name, &branch, base)
+        .await
+    {
+        Ok(Some(left)) => (left.used.clone(), Some(left)),
+        Ok(None) => (branch, None),
+        Err(e) => {
+            // The branch start reads it again and never resets a person's
+            // commits.
+            warn!(branch = %branch, error = %e, "Couldn't read whose work the branch holds");
+            (branch, None)
+        }
+    }
+}
+
+/// Says once, on the run page and the ticket, that a teammate's branch was
+/// left as it is and which branch the run works on. Not a hand-off and not
+/// a failure: the run goes on.
+async fn say_left_branch(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    left: &crate::clients::github::LeftBranch,
+) {
+    let line = left.line();
+    info!(run_id, left = %left.left, used = %left.used, "A teammate's branch was left as it is");
+    add_progress_note(state, &msg.team_id, run_id, &line).await;
+    post_ticket_notice(
+        state,
+        msg,
+        run_id,
+        github,
+        &format!("branch_left:{}", left.left),
+        &line,
+        &line,
+        "Branch left as it is",
+        &[],
+    )
+    .await;
 }
 
 /// The branch of an open pull request CoderHelm opened (its author is the
@@ -13994,7 +14202,7 @@ async fn check_token_usage_warning(state: &WorkerState, team_id: &str, _usage: &
             continue;
         }
 
-        let Some(event) = token_warning_event(&month, &u) else {
+        let Some(event) = token_warning_event(&month, &u, chrono::Utc::now()) else {
             continue;
         };
 
@@ -14031,10 +14239,12 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-/// The email for one limit at its warning level (100% reached, or 80%).
+/// The email for one limit at its warning level (100% reached, or 95% or
+/// 80% with the day it runs out at this month's pace), each once a month.
 fn token_warning_event(
     month: &str,
     u: &common::token_limits::LimitUse,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Option<crate::clients::email::EmailEvent> {
     use crate::clients::email::EmailEvent;
     let limit_name = match u.kind {
@@ -14054,6 +14264,7 @@ fn token_warning_event(
             used_tokens: format_tokens(u.used),
             limit_tokens: format_tokens(u.max),
             usage_pct: u.pct().min(99) as u8,
+            pace: common::token_room::pace_line(u.used, u.max, now),
         }),
     }
 }
@@ -14066,6 +14277,49 @@ mod token_limit_tests {
 
     fn at(kind: LimitKind, used: u64, max: u64) -> LimitUse {
         LimitUse { kind, max, used }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-10-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// 80% and 95% each warn once, with the day the limit runs out at this
+    /// month's pace.
+    #[test]
+    fn warnings_at_80_and_95_say_when_the_limit_runs_out() {
+        // 80% in 20 days: out on the 26th.
+        match token_warning_event(
+            "2026-10",
+            &at(LimitKind::NewTokens, 32_000_000, 40_000_000),
+            now(),
+        ) {
+            Some(EmailEvent::TokenWarning80 {
+                usage_pct, pace, ..
+            }) => {
+                assert_eq!(usage_pct, 80);
+                assert!(pace.contains("runs out on Oct 26, 00:00 UTC"), "{pace}");
+            }
+            _ => panic!("expected an 80% warning"),
+        }
+        match token_warning_event(
+            "2026-10",
+            &at(LimitKind::NewTokens, 38_200_000, 40_000_000),
+            now(),
+        ) {
+            Some(EmailEvent::TokenWarning80 {
+                usage_pct, pace, ..
+            }) => {
+                assert_eq!(usage_pct, 95);
+                assert!(pace.contains("runs out on Oct 21"), "{pace}");
+            }
+            _ => panic!("expected a 95% warning"),
+        }
+        assert_ne!(
+            common::token_limits::warning_sk("2026-10", LimitKind::NewTokens, 80),
+            common::token_limits::warning_sk("2026-10", LimitKind::NewTokens, 95)
+        );
     }
 
     #[test]
@@ -14093,8 +14347,10 @@ mod token_limit_tests {
 
     #[test]
     fn warnings_go_out_per_limit_at_80_and_100() {
-        assert!(token_warning_event("2026-10", &at(LimitKind::CacheWrite, 79, 100)).is_none());
-        match token_warning_event("2026-10", &at(LimitKind::CacheWrite, 85, 100)) {
+        assert!(
+            token_warning_event("2026-10", &at(LimitKind::CacheWrite, 79, 100), now()).is_none()
+        );
+        match token_warning_event("2026-10", &at(LimitKind::CacheWrite, 85, 100), now()) {
             Some(EmailEvent::TokenWarning80 {
                 limit_name,
                 usage_pct,
@@ -14105,7 +14361,11 @@ mod token_limit_tests {
             }
             _ => panic!("expected an 80% warning"),
         }
-        match token_warning_event("2026-10", &at(LimitKind::NewTokens, 3_000_000, 2_000_000)) {
+        match token_warning_event(
+            "2026-10",
+            &at(LimitKind::NewTokens, 3_000_000, 2_000_000),
+            now(),
+        ) {
             Some(EmailEvent::TokenLimitReached {
                 limit_name,
                 used_tokens,
@@ -14121,6 +14381,7 @@ mod token_limit_tests {
         match token_warning_event(
             "2026-10",
             &at(LimitKind::Legacy { counts_cache: true }, 100, 100),
+            now(),
         ) {
             Some(EmailEvent::TokenLimitReached { limit_name, .. }) => {
                 assert_eq!(limit_name, "token")

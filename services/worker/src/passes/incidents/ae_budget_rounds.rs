@@ -231,7 +231,9 @@ fn self_review_rounds_without_progress_defer_the_findings_and_finish() {
     assert!(now.contains("## Deferred\n- Retry loop never backs off"));
     assert!(now.contains(why.as_str()));
     let note = review_pr::self_review_end_note(&open, why);
-    assert!(note.contains("deferred"), "{note}");
+    // Still open and CoderHelm's to finish: never "deferred" (xj).
+    assert!(!note.contains("deferred"), "{note}");
+    assert!(note.contains("still CoderHelm's to finish"), "{note}");
     assert!(note.contains("- Cursor skips tied rows"), "{note}");
     assert!(!ownership::hands_back_without_reason(&note), "{note}");
     assert!(!note.contains(OLD_CI), "{note}");
@@ -265,7 +267,9 @@ fn neither_loop_ends_by_waiting_on_a_comment() {
     let pr = include_str!("../review_pr.rs");
     assert!(pr.contains("SelfRound::End(why) => {"));
     let ended = fn_src(pr, "\nasync fn end_self_review_rounds(");
-    assert!(ended.contains("own_review::defer_findings("));
+    // Never deferred: CoderHelm's own limit, alerted (xj).
+    assert!(!ended.contains("own_review::defer_findings("));
+    assert!(ended.contains("alert_own_limit("));
     assert!(ended.contains("ready::request("));
     // The ready decision defers a finished run's findings once its rounds
     // are over, instead of holding them for a person.

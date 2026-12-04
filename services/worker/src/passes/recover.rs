@@ -99,6 +99,9 @@ pub enum Recovered {
         note: String,
     },
     NeedsYou(NeedsYou),
+    /// CoderHelm's own problem, tried again with no luck: parked for the
+    /// self-heal sweep, with an internal alert (`run_recovery::Next::Park`).
+    Park,
 }
 
 /// A repair that worked: what it did, and a new base when it moved one.
@@ -118,10 +121,17 @@ pub async fn recover(
     let mut ledger = store.ledger().await;
     match rr::next(c, &ledger, at.mark) {
         Next::NeedsYou(n) => {
-            store
-                .note(&format!("Stopped for a person: {} {}.", n.detail, n.action))
-                .await;
+            // A pause on the token limit is no one's step: its one line.
+            let note = match &n.pause {
+                Some(p) => p.line.clone(),
+                None => format!("Stopped for a person: {} {}.", n.detail, n.action),
+            };
+            store.note(&note).await;
             Recovered::NeedsYou(n)
+        }
+        Next::Park => {
+            store.note(&rr::own_problem_line(c)).await;
+            Recovered::Park
         }
         Next::Retry { delay_secs } => {
             ledger.record(c, "retry", at.mark, at.now);
@@ -475,6 +485,10 @@ pub enum AfterError {
     /// Only a person can get past it: the caller stops the run for them
     /// ([`stop_for_person`]) unless a held draft takes the work.
     NeedsYou(NeedsYou),
+    /// CoderHelm's own problem, tried again with longer waits: the caller's
+    /// one ending parks it for the self-heal sweep (`fail_run`), never a
+    /// held draft and never a person's step.
+    Parked,
     /// Nothing done (the run already ended, or no step could be queued):
     /// the caller's one ending applies (`fail_run`, which reads the error
     /// the same way).
@@ -526,6 +540,7 @@ pub async fn after_error(
     };
     match recover(&github, &store, &c, &at).await {
         Recovered::NeedsYou(n) => AfterError::NeedsYou(n),
+        Recovered::Park => AfterError::Parked,
         Recovered::Resume {
             delay_secs,
             base,
@@ -580,6 +595,11 @@ pub async fn stop_for_person(
     usage: &TokenUsage,
     duration: u64,
 ) {
+    // A pause on the token limit keeps the run's continuation: the limit's
+    // wake sends it, the same run from its checkpoint (`token_room`).
+    if needs.pause.is_some() {
+        keep_resume_message(state, msg, run_id).await;
+    }
     let delta = usage.unrecorded();
     let failure = common::run_fail::RunFailure {
         cause: common::run_fail::Cause::NeedsYou {
@@ -663,6 +683,8 @@ pub struct SweepReport {
     pub redriven: usize,
     /// Runs waiting on the usage limit started again once it allowed runs.
     pub woken: usize,
+    /// Runs that went on to build the rest of their plan.
+    pub plans: usize,
 }
 
 /// The first start of each release (its code version) sends one self-heal
@@ -796,7 +818,15 @@ pub fn sweep_wants(item: &HashMap<String, AttributeValue>, version: &str) -> boo
         return false;
     }
     let ledger = Ledger::from_json(item_s(item, FIELD_LEDGER));
-    !ledger.healed_at_version(version) && failed_run_error(item).kind.resumable()
+    if ledger.healed_at_version(version) {
+        return false;
+    }
+    let kind = failed_run_error(item).kind;
+    // CoderHelm's own problem is resumed only when this release parked it
+    // so (its kind kept as `unknown`): never an older failure brought back.
+    kind.resumable()
+        || (kind == rr::Kind::Unknown
+            && item_s(item, rr::FIELD_ERROR_KIND) == rr::Kind::Unknown.code())
 }
 
 /// On deploy and every 15 minutes: every run left failed on an error that
@@ -857,6 +887,9 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     // Runs waiting on the usage limit: started again once it allows runs
     // (raised, cleared, or a new month).
     report.woken = super::run_wake::wake_limit_waits(state).await;
+    // Runs whose plan still owes a repository (and finished runs from
+    // before the record kept the plan): each builds what it owes.
+    report.plans = super::plan_continue::sweep(state).await;
     info!(
         failed = report.failed,
         waiting = report.waiting,
@@ -865,6 +898,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
         skipped = report.skipped,
         redriven = report.redriven,
         woken = report.woken,
+        plans = report.plans,
         "Self-heal sweep done"
     );
     report
@@ -985,6 +1019,8 @@ async fn heal_one(
             stop_for_person(state, &msg, run_id, &n, &TokenUsage::default(), 0).await;
             Some(false)
         }
+        // Parked already, as it is: the next release's sweep tries again.
+        Recovered::Park => None,
         Recovered::Resume {
             delay_secs,
             base: new_base,
@@ -1249,6 +1285,8 @@ pub(crate) mod replay {
         pub faults: VecDeque<Fault>,
         pub steps: u32,
         pub stopped: Option<NeedsYou>,
+        /// Parked for the self-heal sweep: CoderHelm's own problem.
+        pub parked: bool,
     }
 
     fn http(code: &str, owner: &str, repo: &str, path: &str) -> String {
@@ -1285,6 +1323,7 @@ pub(crate) mod replay {
                 faults: VecDeque::new(),
                 steps: 0,
                 stopped: None,
+                parked: false,
             }
         }
 
@@ -1477,6 +1516,10 @@ pub(crate) mod replay {
                     }
                     Recovered::NeedsYou(n) => {
                         self.stopped = Some(n);
+                        return false;
+                    }
+                    Recovered::Park => {
+                        self.parked = true;
                         return false;
                     }
                 }

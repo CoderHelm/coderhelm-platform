@@ -10,7 +10,7 @@
 //! and the description say the same thing.
 
 use crate::draft_hold::{DraftHold, Kind};
-use crate::merge_standing::Standing;
+use crate::merge_standing::{approvals_words, Standing};
 use crate::preview::{Stage, State as Preview};
 
 /// What [`line`] reads.
@@ -46,6 +46,12 @@ fn clause(s: &str) -> String {
 /// What the pull request waits on, as "Waiting on: …." (or what happened
 /// to it), from the draft hold first (it holds the pull request before
 /// anything about merging), then the merge standing.
+///
+/// A person is named only from the one state that says a person must act
+/// (`DraftHold::needs_person`, `Standing::needs_person`), so this line and
+/// the run page's "Needs a person" / "Nothing needed from you" can never
+/// disagree: the line names a person exactly when that state does
+/// ([`names_a_person`]).
 fn waiting(i: &Inputs) -> Option<String> {
     let n = pr(i.pr);
     if let Some(h) = i.hold {
@@ -58,7 +64,13 @@ fn waiting(i: &Inputs) -> Option<String> {
             Kind::Waiting => format!(
                 "Waiting on: {what} on {n} (CoderHelm checks again by itself and marks it ready)."
             ),
-            Kind::Held => format!("Waiting on: a person, {n} stays a draft because {what}."),
+            Kind::Held if h.needs_person() => {
+                format!("Waiting on: a person, {n} stays a draft because {what}.")
+            }
+            // A hold with no person-only reason is CoderHelm's to settle.
+            Kind::Held => format!(
+                "Waiting on: CoderHelm, {n} stays a draft until it settles this: {what} (it checks again by itself)."
+            ),
             // GitHub refusing is CoderHelm's to try again, never a person's
             // wait (`DraftHold::needs_person`).
             Kind::Failed => format!(
@@ -68,20 +80,18 @@ fn waiting(i: &Inputs) -> Option<String> {
         });
     }
     let s = i.standing?;
+    // A person only through the typed hand-off (#930).
+    if s.needs_person && s.person_only().is_some() {
+        return Some(person_line(s, &n));
+    }
     Some(match s.code.as_str() {
-        "needs_person_approval" => format!(
-            "Waiting on: an approving review from a person on {n} (this repo requires one before CoderHelm merges)."
-        ),
-        "auto_merge_off" => format!(
-            "Waiting on: a person on your team to merge {n} (auto-merge is off for this repo)."
-        ),
-        "repo_requires_person_review" => format!(
-            "Waiting on: the branch rules on {n} (they require an approving review from a person, or another rule GitHub enforces)."
+        "building_plan" => format!(
+            "Waiting on: CoderHelm building the rest of the plan (its pull request opens linked to {n})."
         ),
         "reviewing" => format!("Waiting on: CoderHelm's review of the head of {n}."),
         "fixing_review" => format!("Waiting on: CoderHelm's fix round for its review of {n}."),
         "review_changes_requested" => format!(
-            "Waiting on: a person, CoderHelm's review asks for changes on {n} it could not make (listed on the pull request)."
+            "Waiting on: CoderHelm's next fix round for the changes its review asked for on {n}."
         ),
         "checks_running" => format!("Waiting on: the checks still running on {n}."),
         "checks_failing" => format!("Waiting on: CoderHelm's fix for the failing checks on {n}."),
@@ -90,8 +100,40 @@ fn waiting(i: &Inputs) -> Option<String> {
         "merging" => format!("Nothing: {n} is approved and CoderHelm merges it."),
         "merged" => format!("Nothing: {n} is merged; CoderHelm watches the deploy."),
         "closed" => format!("Nothing: {n} was closed without merging."),
-        _ => format!("Waiting on: {}", clause(&s.text)) + ".",
+        _ => format!("Waiting on: CoderHelm, {}.", clause(&s.text)),
     })
+}
+
+/// The line for a standing a person must act on: exactly the rule, and
+/// nothing else. "Needs 1 approval from a person (repo rule) on #42."
+fn person_line(s: &Standing, n: &str) -> String {
+    match s.code.as_str() {
+        "needs_person_approval" => format!(
+            "Needs {} from a person (repo rule) on {n}.",
+            approvals_words(s.approvals)
+        ),
+        "repo_requires_person_review" if s.approvals > 0 => format!(
+            "Needs {} from a person (repo rule) on {n}.",
+            approvals_words(s.approvals)
+        ),
+        "repo_requires_person_review" => format!(
+            "Needs a person: the branch rules on {n} require an approving review from a person, or another rule GitHub enforces (repo rule)."
+        ),
+        "auto_merge_off" => {
+            format!("Needs a person on your team to merge {n} (auto-merge is off for this repo).")
+        }
+        _ => format!(
+            "Needs a person on {n}. {}.",
+            s.text.trim().trim_end_matches('.')
+        ),
+    }
+}
+
+/// Whether `line` names a person as the one who must act. The run page
+/// shows "Needs a person" exactly when this is true of its line.
+pub fn names_a_person(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.starts_with("needs ") || l.contains("waiting on: a person")
 }
 
 /// Whether the pull request is ready for review, and on what: its checks,
@@ -190,7 +232,7 @@ mod tests {
         });
         assert_eq!(
             l,
-            "Waiting on: an approving review from a person on #42 (this repo requires one before CoderHelm merges). Ready for review: checks passed, preview checked."
+            "Needs 1 approval from a person (repo rule) on #42. Ready for review: checks passed, preview checked."
         );
     }
 
@@ -258,6 +300,131 @@ mod tests {
             l,
             "Waiting on: the preview checks are running on #7 (CoderHelm checks again by itself and marks it ready)."
         );
+    }
+
+    /// Every standing and hold: the line names a person exactly when the
+    /// state the run page's "Needs a person" reads says so, and never says
+    /// a person and "nothing needed" at once.
+    #[test]
+    fn the_line_and_the_needs_a_person_badge_come_from_one_state() {
+        use crate::draft_hold::Reason;
+        let head = "abc1234def";
+        let base = Facts {
+            head: head.into(),
+            reviewer_on: true,
+            own_verdict: Some(("APPROVE".into(), head.into())),
+            auto_merge: true,
+            ..Default::default()
+        };
+        let mut all = vec![base.clone()];
+        for k in 0..12 {
+            let mut f = base.clone();
+            match k {
+                0 => f.own_verdict = Some(("REQUEST_CHANGES".into(), head.into())),
+                1 => {
+                    f.own_verdict = Some(("REQUEST_CHANGES".into(), head.into()));
+                    f.working = true
+                }
+                2 => f.require_human_approval = true,
+                3 => f.blocked_by_rules = true,
+                4 => {
+                    f.blocked_by_rules = true;
+                    f.approvals_required = 1
+                }
+                5 => f.auto_merge = false,
+                6 => f.plan_owed = vec!["acme/bookstore-api".into()],
+                7 => {
+                    f.plan_person = crate::person_only::admit(
+                        crate::person_only::Want::Grant(crate::person_only::Grantor::OrgOwner),
+                        "Grant the CoderHelm GitHub app write access to acme/bookstore-api",
+                    )
+                    .ok()
+                }
+                8 => f.conflict = true,
+                9 => f.failing = vec!["unit".into()],
+                10 => f.merged = true,
+                _ => f.own_verdict = None,
+            }
+            all.push(f);
+        }
+        for f in &all {
+            let s = decide("acme/bookstore-infra", f);
+            let l = line(&Inputs {
+                pr: 41,
+                standing: Some(&s),
+                checks_passed: true,
+                ..Default::default()
+            });
+            assert_eq!(names_a_person(&l), s.needs_person, "{}: {l}", s.code);
+            assert!(
+                !(l.to_lowercase().contains("a person") && !s.needs_person),
+                "{}: {l}",
+                s.code
+            );
+            assert_eq!(crate::rendered::person_text(&l), None, "{}: {l}", s.code);
+        }
+        // A held draft names a person only for a person-only reason.
+        let own = DraftHold::new(
+            Kind::Held,
+            vec![Reason::new("The security audit didn't run", "")],
+            41,
+            "",
+        )
+        .unwrap();
+        let l = line(&Inputs {
+            pr: 41,
+            hold: Some(&own),
+            ..Default::default()
+        });
+        assert_eq!(names_a_person(&l), own.needs_person(), "{l}");
+        assert!(!names_a_person(&l), "{l}");
+    }
+
+    #[test]
+    fn a_repo_rule_approval_reads_exactly_that() {
+        let s = decide(
+            "acme/bookstore-infra",
+            &Facts {
+                head: "abc1234def".into(),
+                reviewer_on: true,
+                own_verdict: Some(("APPROVE".into(), "abc1234def".into())),
+                auto_merge: true,
+                blocked_by_rules: true,
+                approvals_required: 1,
+                ..Default::default()
+            },
+        );
+        let l = line(&Inputs {
+            pr: 41,
+            standing: Some(&s),
+            ..Default::default()
+        });
+        assert_eq!(l, "Needs 1 approval from a person (repo rule) on #41.");
+    }
+
+    #[test]
+    fn own_review_changes_never_read_as_a_persons_wait() {
+        let s = decide(
+            "acme/bookstore-infra",
+            &Facts {
+                head: "abc1234def".into(),
+                reviewer_on: true,
+                own_verdict: Some(("REQUEST_CHANGES".into(), "abc1234def".into())),
+                auto_merge: true,
+                require_human_approval: true,
+                ..Default::default()
+            },
+        );
+        let l = line(&Inputs {
+            pr: 41,
+            standing: Some(&s),
+            ..Default::default()
+        });
+        assert!(
+            !l.contains("a person") && !l.contains("could not make"),
+            "{l}"
+        );
+        assert!(l.starts_with("Waiting on: CoderHelm"), "{l}");
     }
 
     #[test]

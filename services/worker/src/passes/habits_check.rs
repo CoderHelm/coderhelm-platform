@@ -1265,14 +1265,24 @@ const KIND: &str = "unit";
 /// unit sandbox (CI and the end-to-end proof run it there).
 pub const E2E_SPEC: &str = "an end-to-end spec: it runs against a preview, not in the unit sandbox";
 
-/// Whether `file` is an end-to-end spec: its package's runner drives a
-/// browser, or it sits in the repository's end-to-end suite.
+/// Whether `file` is an end-to-end spec. The runner whose config picks it
+/// up decides (`common::e2e::test_owner`): a unit test kept beside the
+/// specs in an end-to-end package runs under Vitest, Jest or Node, in the
+/// sandbox. Only when no config read says does the old reading stand: its
+/// package's runner drives a browser, or it sits in the repository's
+/// end-to-end suite.
 pub(crate) fn is_e2e_spec(
     tree: &[String],
     file: &str,
     texts: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
+    use common::e2e::test_owner::{owner, Owner};
     use test_package::Runner as R;
+    match owner(tree, file, texts) {
+        Some(Owner::EndToEnd(_)) => return true,
+        Some(Owner::Unit(_)) => return false,
+        None => {}
+    }
     let runner = test_package::package_of(tree, file, texts).and_then(|p| p.runner);
     matches!(runner, Some(R::Playwright | R::Cypress | R::Wdio))
         || common::preview::e2e_suite(tree)

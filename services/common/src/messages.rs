@@ -120,6 +120,11 @@ pub enum WorkerMessage {
     /// a time (`worker::passes::restack`).
     #[serde(rename = "restack")]
     Restack(RestackMessage),
+    /// A pull request merged: the open pull requests based on its branch
+    /// move to its base, and the branch goes when it is CoderHelm's
+    /// (`worker::passes::dead_base`).
+    #[serde(rename = "stack_merged")]
+    StackMerged(StackMergedMessage),
     /// Release notes for a release tag CoderHelm just cut (or a re-send from the
     /// dashboard): GitHub Release + Confluence changelog entry + IT email.
     #[serde(rename = "release_notes")]
@@ -513,6 +518,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::StackMerged(_)
             | WorkerMessage::LogAutofix
             | WorkerMessage::AwsPermissionsSweep
             | WorkerMessage::HybridNameCheck
@@ -595,6 +601,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::StackMerged(_)
             | WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
             | WorkerMessage::PluginSync(_)
@@ -734,12 +741,20 @@ pub struct CustomerGuardMessage {
     pub attempt: u32,
 }
 
-/// One repository's stale pull request preview (`common::stale_prs`).
+/// One repository's stale pull request preview (`common::stale_prs`), or,
+/// with `pr`, activity on one of its pull requests that takes CoderHelm's
+/// stale label off at once (`worker::passes::stale_prs::on_activity`).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct StalePrsPreviewMessage {
     pub team_id: String,
     /// `owner/name`.
     pub repo: String,
+    /// The pull request that saw activity (0: the repository's preview).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pr: u64,
+    /// What the activity was, in plain words ("a review").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
 }
 
 /// One repo of a Setup run to analyze.
@@ -878,6 +893,12 @@ pub struct AwaitMergeMessage {
     /// They are retried on their own schedule and never end the gate.
     #[serde(default)]
     pub error_retries: u32,
+    /// Non-empty on a wake (`common::merge_gate::WAKE_*`): CI finished on
+    /// the head, the sweep found it approved and green, or a repeat review
+    /// delivery. A wake starts a chain only on the PR's current head and
+    /// never while a chain is polling that head.
+    #[serde(default)]
+    pub wake: String,
 }
 
 /// One tick of a pull request's release steps. The steps themselves live in
@@ -1115,6 +1136,11 @@ pub struct ReviewMessage {
     /// approval always rests on a full review.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_review: bool,
+    /// The person's comment that asked for this job, with the reaction
+    /// CoderHelm put on it when the gateway accepted it
+    /// (`review_ack`): whatever this job posts answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<crate::review_ack::Ack>,
     /// A review read in parts (`review_parts`): the parts and the keys of
     /// the answers the ones already read left in the store (never the
     /// answers themselves), carried from one invocation to the next on the
@@ -1152,6 +1178,16 @@ pub struct MarkReadyMessage {
 
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
+}
+
+/// A pull request that merged, read again by the worker.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct StackMergedMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub pr_number: u64,
 }
 
 /// A force push to `branch` (from `before` to `after`).

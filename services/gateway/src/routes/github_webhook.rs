@@ -363,6 +363,7 @@ pub const HANDLED_EVENTS: &[&str] = &[
     "push",
     "check_run",
     "check_suite",
+    "status",
     "repository",
     "workflow_run",
     "dependabot_alert",
@@ -494,6 +495,8 @@ async fn dispatch(
         delivery_id,
     )
     .await;
+    // Activity on a pull request takes CoderHelm's stale label off now.
+    super::stale_prs::on_webhook(state, event_type, payload, team_id).await;
     // A plan task's pull request moved: its plan's state follows.
     if matches!(
         event_type,
@@ -526,6 +529,7 @@ async fn route_event(
         "push" => handle_push(state, payload, installation_id, team_id).await,
         "check_run" => handle_check_run(state, payload, installation_id, team_id).await,
         "check_suite" => handle_check_suite(state, payload, installation_id, team_id).await,
+        "status" => handle_status(state, payload, installation_id, team_id).await,
         "repository" => handle_repository_event(state, payload, installation_id, team_id).await,
         "workflow_run" => handle_workflow_run(state, payload, installation_id, team_id).await,
         // Log-only events — acknowledge but no action needed
@@ -592,13 +596,11 @@ async fn handle_issue_event(
         ..Default::default()
     });
 
-    // Check usage limits before dispatching
-    if let Some(reason) = check_run_budget(state, team_id).await {
-        let owner = repo["owner"]["login"].as_str().unwrap_or("");
-        let name = repo["name"].as_str().unwrap_or("");
-        let number = issue["number"].as_u64().unwrap_or(0);
-        post_limit_comment(state, installation_id, owner, name, number, &reason).await;
-        return Ok(StatusCode::OK);
+    // At the token limit the issue still starts: the worker pauses its run
+    // at the start, typed, and it goes on by itself when the month turns or
+    // the limit is raised (`token_room`). An issue is never dropped.
+    if check_run_budget(state, team_id).await.is_some() {
+        info!(team_id, "Token limit reached: the run starts paused");
     }
 
     // Trigger gate: block while a run is in flight; on a completed latest
@@ -665,122 +667,13 @@ async fn handle_issue_event(
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
 }
 
-/// A comment addressed to the reviewer: `@coderhelm …` anywhere outside
-/// quoted text and code (any case — GitHub autocompletes the display name,
-/// e.g. `@CoderHelm`), or `/coderhelm …` at the start. One parser for every
-/// surface: conversation comments, inline thread replies, review bodies.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ReviewerAsk {
-    /// The exact re-review command (`re-review`, `re review`, `rereview`,
-    /// `review`, `review again`, or the bare mention): a fast path that
-    /// skips the worker's model classification.
-    pub rereview: bool,
-    /// The mention alone, with no words. On CoderHelm's own PR with work
-    /// still held or unfinished it resumes that work; otherwise it is the
-    /// re-review command (see `common::held_work`).
-    pub bare: bool,
-    /// Anything else, as written. What it asks for (another look, the
-    /// approval, a question, a fix) is decided by the worker's model, never
-    /// by keywords here.
-    pub question: Option<String>,
-}
-
-/// The comment without quoted lines (`> …`), fenced code blocks and inline
-/// code: a mention someone quoted or pasted is not addressed to CoderHelm.
-pub(crate) fn addressed_text(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut in_fence = false;
-    for line in body.lines() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || t.starts_with('>') {
-            continue;
-        }
-        // Drop `inline code` spans (every other piece between backticks).
-        for (i, part) in line.split('`').enumerate() {
-            if i % 2 == 0 {
-                out.push_str(part);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// The exact re-review commands (after the mention is stripped).
-fn is_rereview_command(text: &str) -> bool {
-    let t = text
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .trim()
-        .to_lowercase();
-    matches!(
-        t.as_str(),
-        "" | "re-review" | "re review" | "rereview" | "review" | "review again"
-    )
-}
-
-pub(crate) fn parse_reviewer_ask(body: &str) -> Option<ReviewerAsk> {
-    const MENTION: &str = "@coderhelm";
-    const SLASH: &str = "/coderhelm";
-    // Addressed only when the mention is outside quotes and code.
-    let addressed = addressed_text(body).to_ascii_lowercase();
-    if !addressed.trim_start().starts_with(SLASH) && !addressed.contains(MENTION) {
-        return None;
-    }
-    // The ask as written, without the quoted lines it replies to.
-    let body: String = body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('>'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = body.trim();
-    // ASCII lowercasing keeps byte offsets identical to `body`.
-    let lower = body.to_ascii_lowercase();
-    // Strip every address token (and a trailing "[bot]") to recover the message.
-    let mut cleaned = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < body.len() {
-        if lower[i..].starts_with(MENTION) {
-            i += MENTION.len();
-            if lower[i..].starts_with("[bot]") {
-                i += "[bot]".len();
-            }
-            cleaned.push(' ');
-            continue;
-        }
-        let ch = body[i..].chars().next().unwrap_or(' ');
-        cleaned.push(ch);
-        i += ch.len_utf8();
-    }
-    let mut cleaned = cleaned.trim().to_string();
-    if cleaned.to_ascii_lowercase().starts_with(SLASH) {
-        cleaned = cleaned[SLASH.len()..].trim().to_string();
-    }
-    let rereview = is_rereview_command(&cleaned);
-    let bare = cleaned
-        .trim()
-        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
-        .is_empty();
-    Some(ReviewerAsk {
-        rereview,
-        bare,
-        question: if rereview { None } else { Some(cleaned) },
-    })
-}
-
-/// For an `edited` comment: the ask only when the edit added it (the old
-/// text had none), so an edit runs a command once and a typo fix to a
-/// comment that already asked doesn't ask again.
-pub(crate) fn ask_added_by_edit(old_body: &str, new_body: &str) -> Option<ReviewerAsk> {
-    if parse_reviewer_ask(old_body).is_some() {
-        return None;
-    }
-    parse_reviewer_ask(new_body)
-}
+/// A comment addressed to the reviewer, by any of CoderHelm's names or the
+/// link GitHub makes of them, outside quoted text and code, or
+/// `/coderhelm …` at the start. One parser for every surface: conversation
+/// comments, inline thread replies, review bodies (`common::address`).
+pub(crate) use common::address::{
+    addressed_text, ask_added_by_edit, parse_ask as parse_reviewer_ask, ReviewerAsk,
+};
 
 /// A CoderHelm account (the app's bot user), read from GitHub's structured
 /// user type and the app's login. A person whose login happens to contain
@@ -792,7 +685,7 @@ pub(crate) fn is_coderhelm_user(user: &Value) -> bool {
 }
 
 /// What a reply's words say, for telling two versions of a reply apart:
-/// the text without quoted lines and without any `@coderhelm` address,
+/// the text without quoted lines and without any address to CoderHelm,
 /// lower case, letters and digits only. Adding or removing a mention, a
 /// space or punctuation leaves it unchanged.
 pub(crate) fn reply_fingerprint(body: &str) -> String {
@@ -801,11 +694,10 @@ pub(crate) fn reply_fingerprint(body: &str) -> String {
         .lines()
         .filter(|l| !l.trim_start().starts_with('>'))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let text = common::address::strip_address(&text)
         .to_ascii_lowercase()
-        .replace("@coderhelm[bot]", " ")
-        .replace("@coderhelm", " ")
-        .replace("/coderhelm", " ");
+        .replace(common::address::SLASH, " ");
     let key: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
     hex::encode(&Sha256::digest(key.as_bytes())[..6])
 }
@@ -961,6 +853,20 @@ async fn handle_review_comment(
     )
     .await
     {
+        if ask.is_some() {
+            let line = common::review_ack::Ack::new(comment_id, true, false);
+            refuse(
+                state,
+                team_id,
+                installation_id,
+                owner,
+                name,
+                pr_number,
+                &line,
+                common::review_ack::Refusal::NoStanding,
+            )
+            .await;
+        }
         return ignored("the author has no standing in the repository or on the team");
     }
     if let Some(control) = ask
@@ -992,6 +898,20 @@ async fn handle_review_comment(
     }
     let cfg = load_review_config(state, team_id, owner, name).await?;
     if !cfg.enabled || cfg.killed || pr_number == 0 {
+        if ask.is_some() {
+            let line = common::review_ack::Ack::new(comment_id, true, false);
+            refuse(
+                state,
+                team_id,
+                installation_id,
+                owner,
+                name,
+                pr_number,
+                &line,
+                common::review_ack::Refusal::ReviewerOff,
+            )
+            .await;
+        }
         return ignored("review is off for this repo");
     }
     if let Some(reason) = check_run_budget(state, team_id).await {
@@ -1035,6 +955,11 @@ async fn handle_review_comment(
                 thread_root_id: Some(root),
                 mentioned: ask.is_some(),
                 requested_by: commenter.to_string(),
+                // A reply that addressed CoderHelm is a command: seen, then
+                // answered. One that didn't may not be for CoderHelm.
+                ack: ask
+                    .is_some()
+                    .then(|| common::review_ack::Ack::new(comment_id, true, false)),
                 ..Default::default()
             }
         }
@@ -1049,16 +974,9 @@ async fn handle_review_comment(
                 is_rereview = ask.rereview,
                 "Reviewer: thread reply: review job"
             );
+            let dedup_key = common::address::ask_key(comment_id, edited_at(payload));
             if ask.rereview {
-                record_rereview(
-                    state,
-                    team_id,
-                    owner,
-                    name,
-                    pr_number,
-                    &format!("reply#{comment_id}"),
-                )
-                .await;
+                record_rereview(state, team_id, owner, name, pr_number, &dedup_key).await;
             }
             ReviewMessage {
                 team_id: team_id.to_string(),
@@ -1068,9 +986,10 @@ async fn handle_review_comment(
                 pr_number,
                 head_sha: String::new(),
                 label: cfg.label,
+                ack: Some(common::review_ack::Ack::new(comment_id, true, ask.rereview)),
                 question: ask.question,
                 trigger: "reply".to_string(),
-                dedup_key: format!("reply#{comment_id}"),
+                dedup_key,
                 reply_to_comment_id: Some(comment_id),
                 mentioned: true,
                 requested_by: commenter.to_string(),
@@ -1319,8 +1238,12 @@ async fn handle_issue_comment(
     let body = payload["comment"]["body"].as_str().unwrap_or("");
     let commenter = payload["comment"]["user"]["login"].as_str().unwrap_or("");
 
-    // A comment addressed to the bot ("@CoderHelm …" in any case, or "/coderhelm …").
-    let ask = if commenter.contains("coderhelm") {
+    // A comment addressed to the bot (any of its names or the link GitHub
+    // makes of them, in any case, or "/coderhelm …"). Only CoderHelm's own
+    // account is CoderHelm: a person whose login contains the name is a
+    // person, and their command counts.
+    let from_coderhelm = is_coderhelm_user(&payload["comment"]["user"]);
+    let ask = if from_coderhelm {
         None
     } else {
         parse_reviewer_ask(body)
@@ -1382,11 +1305,8 @@ async fn handle_issue_comment(
             .as_str()
             .unwrap_or("")
             .contains("coderhelm")
-        && !commenter.contains("coderhelm");
-    let lower = body.to_ascii_lowercase();
-    let addressed = ask.is_some()
-        || lower.trim_start().starts_with("/coderhelm")
-        || lower.contains("@coderhelm");
+        && !from_coderhelm;
+    let addressed = ask.is_some();
     if !on_bot_pr && !addressed {
         // A person writing on an issue a run is working on is talking to
         // that run, mention or not (an answer to its questions).
@@ -1421,6 +1341,18 @@ async fn handle_issue_comment(
     )
     .await
     {
+        // A command from someone who may not ask is told why, once; other
+        // conversation on CoderHelm's PR is left alone.
+        if ask.is_some() {
+            refuse_comment(
+                state,
+                team_id,
+                installation_id,
+                payload,
+                common::review_ack::Refusal::NoStanding,
+            )
+            .await;
+        }
         return Ok(StatusCode::OK);
     }
 
@@ -1432,7 +1364,7 @@ async fn handle_issue_comment(
     // straight to the fix loop, as before.
     if payload["issue"]["pull_request"].is_object() {
         let pr_user = payload["issue"]["user"]["login"].as_str().unwrap_or("");
-        let bot_pr = pr_user.contains("coderhelm") && !commenter.contains("coderhelm");
+        let bot_pr = pr_user.contains("coderhelm") && !from_coderhelm;
         // Work a round left held or unfinished on CoderHelm's own PR comes
         // first (common::held_work): a bare mention resumes it, and words
         // are read by the model told about it. Only an explicit review
@@ -1468,6 +1400,7 @@ async fn handle_issue_comment(
             if let (common::held_work::MentionRoute::ResumeWork, Some((run_id, work))) =
                 (route, &outstanding)
             {
+                see_comment(state, installation_id, payload).await;
                 return resume_outstanding(state, payload, installation_id, team_id, run_id, work)
                     .await;
             }
@@ -1564,6 +1497,10 @@ async fn handle_issue_comment(
                 info!(team_id, "PR comment feedback skipped — token limit reached");
                 return Ok(StatusCode::OK);
             }
+            // A person's command is seen before its work is queued.
+            if ask.is_some() {
+                see_comment(state, installation_id, payload).await;
+            }
             return send_to_queue(state, &state.config.feedback_queue_url, &message).await;
         }
 
@@ -1595,18 +1532,12 @@ async fn handle_issue_comment(
                 // Idempotency key = this comment's id. A webhook GitHub delivers
                 // more than once (at-least-once) carries the SAME comment id, so
                 // the worker runs the review exactly once; a genuinely new
-                // `@coderhelm re-review` comment has a new id and re-runs.
+                // `@coderhelm re-review` comment has a new id and re-runs, and
+                // an edit that made the comment a command has its own key.
                 let comment_id = payload["comment"]["id"].as_u64().unwrap_or(0);
+                let dedup_key = common::address::ask_key(comment_id, edited_at(payload));
                 if is_rereview {
-                    record_rereview(
-                        state,
-                        team_id,
-                        owner,
-                        name,
-                        pr_number,
-                        &format!("reply#{comment_id}"),
-                    )
-                    .await;
+                    record_rereview(state, team_id, owner, name, pr_number, &dedup_key).await;
                 }
                 let message = ReviewMessage {
                     team_id: team_id.to_string(),
@@ -1618,10 +1549,13 @@ async fn handle_issue_comment(
                     label: cfg.label,
                     question,
                     trigger: "reply".to_string(),
-                    dedup_key: format!("reply#{comment_id}"),
+                    dedup_key,
                     reply_to_comment_id: None,
                     requested_by: commenter.to_string(),
                     outstanding_work: outstanding.as_ref().map(|(_, w)| w.note()),
+                    // Seen (👀) before it is queued, answered (🚀) when the
+                    // review posts.
+                    ack: Some(common::review_ack::Ack::new(comment_id, false, is_rereview)),
                     ..Default::default()
                 };
                 return send_review_job(state, message, "", 0).await;
@@ -1630,18 +1564,23 @@ async fn handle_issue_comment(
                     owner,
                     name,
                     pr_number,
-                    "Reviewer: @coderhelm reply ignored — review is off for this repo"
+                    "Reviewer: @coderhelm reply refused — review is off for this repo"
                 );
+                refuse_comment(
+                    state,
+                    team_id,
+                    installation_id,
+                    payload,
+                    common::review_ack::Refusal::ReviewerOff,
+                )
+                .await;
             }
             return Ok(StatusCode::OK);
         }
     }
 
-    // Trigger on `/coderhelm` slash command or @coderhelm mention (issues or non-bot PRs)
-    let lower_body = body.to_ascii_lowercase();
-    let is_slash = lower_body.trim_start().starts_with("/coderhelm");
-    let is_mention = lower_body.contains("@coderhelm");
-    if !is_slash && !is_mention {
+    // Trigger on a comment addressed to CoderHelm (issues or non-bot PRs).
+    if ask.is_none() {
         return Ok(StatusCode::OK);
     }
 
@@ -1686,13 +1625,11 @@ async fn handle_issue_comment(
         ..Default::default()
     });
 
-    // Check usage limits before dispatching
-    if let Some(reason) = check_run_budget(state, team_id).await {
-        let owner = repo["owner"]["login"].as_str().unwrap_or("");
-        let name = repo["name"].as_str().unwrap_or("");
-        let number = issue["number"].as_u64().unwrap_or(0);
-        post_limit_comment(state, installation_id, owner, name, number, &reason).await;
-        return Ok(StatusCode::OK);
+    // At the token limit the issue still starts: the worker pauses its run
+    // at the start, typed, and it goes on by itself when the month turns or
+    // the limit is raised (`token_room`). An issue is never dropped.
+    if check_run_budget(state, team_id).await.is_some() {
+        info!(team_id, "Token limit reached: the run starts paused");
     }
 
     // Explicit human command: skip the content-hash check but still block
@@ -1726,7 +1663,162 @@ async fn handle_issue_comment(
         return Ok(StatusCode::OK);
     }
 
+    // A person's command is seen before its run is queued.
+    see_comment(state, installation_id, payload).await;
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
+}
+
+/// When GitHub stamped an `edited` comment's edit (`None` for a new one).
+fn edited_at(payload: &Value) -> Option<&str> {
+    (payload["action"].as_str() == Some("edited"))
+        .then(|| payload["comment"]["updated_at"].as_str())
+        .flatten()
+}
+
+/// How long acknowledging a command may hold its webhook up.
+const ACK_BUDGET_SECS: u64 = 4;
+
+/// The installation's reaction calls; `None` without a token.
+async fn reaction_calls(
+    state: &AppState,
+    installation_id: u64,
+) -> Option<common::review_ack::TokenReactions<'_>> {
+    match crate::auth::github_app::get_installation_token(state, installation_id).await {
+        Ok(token) => Some(common::review_ack::TokenReactions {
+            http: &state.http,
+            token,
+        }),
+        Err(e) => {
+            warn!(installation_id, error = %e, "No installation token to acknowledge a command");
+            None
+        }
+    }
+}
+
+/// 👀 on a person's accepted command, before its work is queued; the ack
+/// carries the reaction's id so the answer can swap it. Bounded, so a slow
+/// GitHub never holds the webhook up, and never stops the work.
+pub(crate) async fn acknowledge(
+    state: &AppState,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    ack: &mut common::review_ack::Ack,
+) {
+    if ack.comment_id == 0 || owner.is_empty() || name.is_empty() {
+        return;
+    }
+    let Some(calls) = reaction_calls(state, installation_id).await else {
+        return;
+    };
+    let seen = tokio::time::timeout(
+        std::time::Duration::from_secs(ACK_BUDGET_SECS),
+        common::review_ack::see(&calls, owner, name, ack),
+    )
+    .await;
+    if seen.is_err() {
+        warn!(
+            owner,
+            name,
+            comment = ack.comment_id,
+            "Acknowledging the command took too long; its work goes on"
+        );
+    }
+}
+
+/// 👀 on the conversation comment of `payload`: a command whose work is not
+/// a review (a run, a fix round).
+async fn see_comment(state: &AppState, installation_id: u64, payload: &Value) {
+    let repo = &payload["repository"];
+    let mut ack =
+        common::review_ack::Ack::new(payload["comment"]["id"].as_u64().unwrap_or(0), false, false);
+    acknowledge(
+        state,
+        installation_id,
+        repo["owner"]["login"].as_str().unwrap_or(""),
+        repo["name"].as_str().unwrap_or(""),
+        &mut ack,
+    )
+    .await;
+}
+
+/// The one short reply to a refused command, said once per comment (a
+/// repeat delivery or an edit doesn't say it again), in the pull request's
+/// or issue's conversation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refuse(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    number: u64,
+    ack: &common::review_ack::Ack,
+    why: common::review_ack::Refusal,
+) {
+    use common::review_ack as ra;
+    if ack.comment_id == 0 || number == 0 || owner.is_empty() || name.is_empty() {
+        return;
+    }
+    let once = common::claim::claim(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        &ra::refusal_sk(owner, name, ack),
+        ra::REFUSAL_TTL_SECS,
+    )
+    .await;
+    if once == common::claim::Claim::Held {
+        return;
+    }
+    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(owner, name, number, error = %e, "No installation token to answer a refused command");
+            return;
+        }
+    };
+    let line = ra::refusal_line(why);
+    info!(owner, name, number, comment = ack.comment_id, why = ?why, "Command refused: said why");
+    // Through the conversation layer, as every reply to a person is.
+    let facts = common::reply_compose::Facts::default()
+        .github_pr(&format!("{owner}/{name}"), number, "", "open")
+        .gate(format!(
+            "A person's command to CoderHelm was refused: {line}"
+        ));
+    let say = common::conversation::Say::reply_all("command-refused", line.to_string());
+    if let Err(e) = Box::pin(super::conversation::reply_github(
+        state, team_id, &token, owner, name, number, say, &facts,
+    ))
+    .await
+    {
+        warn!(owner, name, number, error = %e, "Could not answer a refused command");
+    }
+}
+
+/// [`refuse`] for the conversation comment of an `issue_comment` payload.
+async fn refuse_comment(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    payload: &Value,
+    why: common::review_ack::Refusal,
+) {
+    let repo = &payload["repository"];
+    let ack =
+        common::review_ack::Ack::new(payload["comment"]["id"].as_u64().unwrap_or(0), false, false);
+    refuse(
+        state,
+        team_id,
+        installation_id,
+        repo["owner"]["login"].as_str().unwrap_or(""),
+        repo["name"].as_str().unwrap_or(""),
+        payload["issue"]["number"].as_u64().unwrap_or(0),
+        &ack,
+        why,
+    )
+    .await;
 }
 
 /// What an `@coderhelm` / `/coderhelm` command on a GitHub issue carries
@@ -2024,6 +2116,19 @@ async fn handle_pull_request(
     });
     if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &check).await {
         warn!(error = ?e, "Could not ask waiting runs to read their dependency again");
+    }
+    // A merge: the open pull requests based on its branch move to its base
+    // (the worker reads the pull request and the repository's setting).
+    if let Some(m) = stack_merged_message(payload, installation_id, team_id, merged) {
+        if let Err(e) = send_to_queue(
+            state,
+            &state.config.ticket_queue_url,
+            &WorkerMessage::StackMerged(m),
+        )
+        .await
+        {
+            warn!(error = ?e, "Could not ask to move the pull requests stacked on a merged one");
+        }
     }
     // CoderHelm's review bodies on it become one line each, its resolved
     // threads hidden (any pull request it reviewed, not only its own).
@@ -2867,6 +2972,7 @@ async fn handle_pr_review(
                 attempts: 0,
                 chain_id: String::new(),
                 error_retries: 0,
+                wake: String::new(),
             });
             // A lost arming is a lost merge: a failed enqueue fails the
             // delivery so GitHub shows it and can redeliver.
@@ -3081,6 +3187,7 @@ async fn rearm_gate(
         attempts: 0,
         chain_id: String::new(),
         error_retries: 0,
+        wake: String::new(),
     });
     send_to_queue(state, &state.config.ticket_queue_url, &message)
         .await
@@ -3088,36 +3195,292 @@ async fn rearm_gate(
 }
 
 async fn handle_check_run(
-    _state: &AppState,
+    state: &AppState,
     payload: &Value,
-    _installation_id: u64,
+    installation_id: u64,
     team_id: &str,
 ) -> Result<StatusCode, StatusCode> {
     let action = payload["action"].as_str().unwrap_or("");
     if action != "completed" {
         return Ok(StatusCode::OK);
     }
+    let run = &payload["check_run"];
+    // Any app's check finishing on a PR's head (a code scanner that ends
+    // long after CoderHelm approved, another app's checks) re-evaluates that
+    // PR's merge gate.
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        &payload["repository"],
+        &run["pull_requests"],
+        run["head_sha"].as_str().unwrap_or(""),
+        "check run completed",
+    )
+    .await?;
 
-    let conclusion = payload["check_run"]["conclusion"].as_str().unwrap_or("");
-    if conclusion != "failure" {
+    // Individual check_run failures are not acted on directly: the
+    // workflow_run completion handles the aggregate CI result, and decides
+    // there whether the branch is CoderHelm's.
+    if run["conclusion"].as_str() == Some("failure") {
+        debug!(
+            team_id,
+            branch = run["check_suite"]["head_branch"].as_str().unwrap_or(""),
+            check_name = run["name"].as_str().unwrap_or("unknown"),
+            "check_run failed — will be handled by workflow_run completion"
+        );
+    }
+    Ok(StatusCode::OK)
+}
+
+/// CI finished on `head_sha` for these pull requests (the event's own
+/// `pull_requests`, which GitHub fills with the open PRs whose head is that
+/// commit): wake each one's merge gate when it allows
+/// (`common::merge_gate::wake_on_ci`). Cheap: one record read per PR, the
+/// verdict read only when the gate waits for it, one claim per head and
+/// window. A failed read or enqueue is a 500 so GitHub shows the delivery
+/// failed and it can be redelivered.
+async fn wake_gates_on_ci(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    repo: &Value,
+    prs: &Value,
+    head_sha: &str,
+    reason: &str,
+) -> Result<(), StatusCode> {
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    for pr in prs.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        // A PR whose head moved since this run started is not woken for it.
+        let pr_head = pr["head"]["sha"].as_str().unwrap_or(head_sha);
+        if pr_head != head_sha {
+            continue;
+        }
+        wake_gate_on_ci(
+            state,
+            team_id,
+            installation_id,
+            owner,
+            name,
+            pr["number"].as_u64().unwrap_or(0),
+            head_sha,
+            reason,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// One PR's gate: [`wake_gates_on_ci`].
+#[allow(clippy::too_many_arguments)]
+async fn wake_gate_on_ci(
+    state: &AppState,
+    team_id: &str,
+    installation_id: u64,
+    owner: &str,
+    name: &str,
+    pr_number: u64,
+    head_sha: &str,
+    reason: &str,
+) -> Result<(), StatusCode> {
+    if owner.is_empty() || name.is_empty() {
+        return Ok(());
+    }
+    let table = &state.config.settings_table_name;
+    let target = merge_gate::wake_on_ci(
+        &state.dynamo,
+        table,
+        team_id,
+        owner,
+        name,
+        pr_number,
+        head_sha,
+    )
+    .await
+    .map_err(|e| {
+        error!(owner, name, pr_number, error = %e, "Could not read the merge gate for a CI wake");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let Some(target) = target else {
+        return Ok(());
+    };
+    info!(
+        owner,
+        name,
+        pr_number,
+        head = head_sha,
+        reason,
+        "CI finished — waking the merge gate"
+    );
+    let message = WorkerMessage::AwaitMerge(AwaitMergeMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        pr_number,
+        head_sha: head_sha.to_string(),
+        base_branch: target.base_branch,
+        self_authored: target.self_authored,
+        attempts: 0,
+        chain_id: String::new(),
+        error_retries: 0,
+        wake: merge_gate::WAKE_CI.to_string(),
+    });
+    let sent = send_to_queue_after(
+        state,
+        &state.config.ticket_queue_url,
+        &message,
+        merge_gate::WAKE_DELAY_SECS,
+    )
+    .await;
+    if sent.is_err() {
+        // The window is free again, so a redelivery wakes it.
+        common::claim::release(
+            &state.dynamo,
+            table,
+            team_id,
+            &merge_gate::wake_claim_sk(owner, name, pr_number, head_sha),
+        )
+        .await;
+    }
+    sent.map(|_| ())
+}
+
+/// A commit status finished (an external CI posting `success`, `failure`
+/// or `error`). The event names no pull request, so the PRs are found from
+/// the repo's open gate records: one bound to this commit is woken at once;
+/// only when gates are open on the repo for other commits is GitHub asked
+/// which open PRs have this commit as their head.
+async fn handle_status(
+    state: &AppState,
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+) -> Result<StatusCode, StatusCode> {
+    let st = payload["state"].as_str().unwrap_or("");
+    if st == "pending" {
         return Ok(StatusCode::OK);
     }
-
-    let branch = payload["check_run"]["check_suite"]["head_branch"]
-        .as_str()
-        .unwrap_or("");
-
-    // Individual check_run failures are logged but NOT acted on directly.
-    // The workflow_run completion event handles the aggregate CI result, and
-    // decides there whether the branch is CoderHelm's (a team's branch
-    // pattern can be anything, so no prefix check here).
-    let check_name = payload["check_run"]["name"].as_str().unwrap_or("unknown");
-    debug!(
-        team_id,
-        branch, check_name, "check_run failed — will be handled by workflow_run completion"
-    );
-
+    let sha = payload["sha"].as_str().unwrap_or("");
+    let repo = &payload["repository"];
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    if sha.is_empty() || owner.is_empty() || name.is_empty() {
+        return Ok(StatusCode::OK);
+    }
+    let open = open_gates(state, team_id, owner, name).await?;
+    if open.is_empty() {
+        return Ok(StatusCode::OK);
+    }
+    let mut prs: Vec<u64> = open
+        .iter()
+        .filter(|(_, head)| head == sha)
+        .map(|(pr, _)| *pr)
+        .collect();
+    if prs.is_empty() {
+        let token =
+            match crate::auth::github_app::get_installation_token(state, installation_id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(owner, name, error = %e, "Commit status: no installation token");
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            };
+        let (code, list) = super::merge_control::gh_get(
+            state,
+            &token,
+            &format!("https://api.github.com/repos/{owner}/{name}/commits/{sha}/pulls"),
+        )
+        .await
+        .map_err(|e| {
+            warn!(owner, name, error = %e, "Commit status: could not read the commit's PRs");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if code >= 300 {
+            warn!(
+                owner,
+                name, code, "Commit status: the commit's PRs were refused"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        prs = prs_headed_at(&list, sha);
+    }
+    for pr in prs {
+        wake_gate_on_ci(
+            state,
+            team_id,
+            installation_id,
+            owner,
+            name,
+            pr,
+            sha,
+            "commit status finished",
+        )
+        .await?;
+    }
     Ok(StatusCode::OK)
+}
+
+/// Pure: the open pull requests in GitHub's list for a commit whose head is
+/// that commit.
+pub(crate) fn prs_headed_at(list: &Value, sha: &str) -> Vec<u64> {
+    list.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|p| p["state"].as_str() == Some("open") && p["head"]["sha"].as_str() == Some(sha))
+        .filter_map(|p| p["number"].as_u64())
+        .collect()
+}
+
+/// The repo's gate records that are still open (not merged, closed or
+/// stopped), as (PR number, bound head).
+async fn open_gates(
+    state: &AppState,
+    team_id: &str,
+    owner: &str,
+    name: &str,
+) -> Result<Vec<(u64, String)>, StatusCode> {
+    let prefix = format!("{}{owner}/{name}#", merge_gate::SK_PREFIX);
+    let mut out = Vec::new();
+    let mut start = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.settings_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+            .filter_expression("attribute_not_exists(stopped_by) AND NOT (#st IN (:m, :c, :s))")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":pk", attr_s(team_id))
+            .expression_attribute_values(":sk", attr_s(&prefix))
+            .expression_attribute_values(":m", attr_s(merge_gate::STATE_MERGED))
+            .expression_attribute_values(":c", attr_s(merge_gate::STATE_CLOSED))
+            .expression_attribute_values(":s", attr_s(merge_gate::STATE_STOPPED))
+            .projection_expression("sk, head_sha")
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .map_err(|e| {
+                error!(owner, name, error = %e, "Could not read the repo's merge gates");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        for it in page.items() {
+            let sk = it.get("sk").and_then(|v| v.as_s().ok());
+            let head = it.get("head_sha").and_then(|v| v.as_s().ok());
+            if let (Some((_, _, pr)), Some(head)) =
+                (sk.and_then(|s| merge_gate::parse_record_sk(s)), head)
+            {
+                out.push((pr, head.clone()));
+            }
+        }
+        match page.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 async fn handle_installation(
@@ -3356,30 +3719,26 @@ async fn handle_check_suite(
     let conclusion = suite["conclusion"].as_str().unwrap_or("");
     let head_sha = suite["head_sha"].as_str().unwrap_or("");
 
-    // CI finished on a PR's head: wake that PR's merge gate if it is waiting
-    // on (or was stopped by) CI, on any branch. The gate re-reads every check
-    // itself, so a flaky job re-run to green, or a deploy slower than the
-    // gate's poll window, still merges.
+    // CI finished on a PR's head, from any app: wake that PR's merge gate
+    // when it allows (`merge_gate::ci_wake`), on any branch. The gate re-reads
+    // every check itself, so a flaky job re-run to green, or a check slower
+    // than the gate's poll window, still merges.
     let repo = &payload["repository"];
-    let owner = repo["owner"]["login"].as_str().unwrap_or("");
-    let name = repo["name"].as_str().unwrap_or("");
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        repo,
+        &suite["pull_requests"],
+        head_sha,
+        "check suite completed",
+    )
+    .await?;
     for pr in suite["pull_requests"]
         .as_array()
         .map(|a| a.as_slice())
         .unwrap_or(&[])
     {
-        rearm_gate(
-            state,
-            team_id,
-            installation_id,
-            owner,
-            name,
-            pr["number"].as_u64().unwrap_or(0),
-            head_sha,
-            merge_gate::wakes_on_ci,
-            "check suite completed",
-        )
-        .await?;
         // A thread of CoderHelm's about a failing check settles once the
         // head's checks pass.
         if let Some(reason) = tidy_reason("check_suite", action, false) {
@@ -3503,6 +3862,18 @@ async fn handle_workflow_run(
     let wf = &payload["workflow_run"];
     let branch = wf["head_branch"].as_str().unwrap_or("");
     let repo = &payload["repository"];
+    // A workflow finishing on any PR's head, CoderHelm's branch or not,
+    // re-evaluates that PR's merge gate.
+    wake_gates_on_ci(
+        state,
+        team_id,
+        installation_id,
+        repo,
+        &wf["pull_requests"],
+        wf["head_sha"].as_str().unwrap_or(""),
+        "workflow run completed",
+    )
+    .await?;
     let repo_owner = repo["owner"]["login"].as_str().unwrap_or("");
     let repo_name = repo["name"].as_str().unwrap_or("");
     if !is_own_branch(state, team_id, repo_owner, repo_name, branch).await {
@@ -4283,6 +4654,32 @@ fn release_on_push(
     })
 }
 
+/// The worker's message for a merged pull request from this repository's
+/// own branch (a fork's branch has nothing stacked on it here).
+pub(crate) fn stack_merged_message(
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+    merged: bool,
+) -> Option<common::messages::StackMergedMessage> {
+    let pr = &payload["pull_request"];
+    let repo = &payload["repository"];
+    let same = pr["head"]["repo"]["full_name"].as_str().is_some()
+        && pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"];
+    let n = pr["number"].as_u64().unwrap_or(0);
+    let owner = repo["owner"]["login"].as_str().unwrap_or("");
+    let name = repo["name"].as_str().unwrap_or("");
+    (merged && same && n != 0 && !owner.is_empty() && !name.is_empty()).then(|| {
+        common::messages::StackMergedMessage {
+            team_id: team_id.to_string(),
+            installation_id,
+            repo_owner: owner.to_string(),
+            repo_name: name.to_string(),
+            pr_number: n,
+        }
+    })
+}
+
 async fn handle_push(
     state: &AppState,
     payload: &Value,
@@ -4618,12 +5015,28 @@ pub(crate) fn pr_event_asks_review(cfg: &ReviewConfig, action: &str, payload: &V
 /// head is read. The job's own `head_sha` is left as the trigger set it (empty
 /// means the worker resolves the head when it starts). A reply that may not be
 /// for CoderHelm shows nothing here: see `review_check::shows_when_sent`.
+///
+/// A person's command (`message.ack`) is seen first: 👀 on their comment
+/// before anything else, and the ask recorded as waiting on the commit, so
+/// the review that answers it (this one, or an identical one already
+/// running) swaps it for 🚀 (`common::review_ack`).
 pub(crate) async fn send_review_job(
     state: &AppState,
     mut message: ReviewMessage,
     head: &str,
     delay_secs: i32,
 ) -> Result<StatusCode, StatusCode> {
+    if let Some(mut ack) = message.ack.take() {
+        acknowledge(
+            state,
+            message.installation_id,
+            &message.repo_owner,
+            &message.repo_name,
+            &mut ack,
+        )
+        .await;
+        message.ack = Some(ack);
+    }
     let mut shown: Option<(common::review_check::TokenCalls<'_>, String)> = None;
     if common::review_check::shows_when_sent(&message.trigger, message.mentioned) {
         if let Some(calls) = review_check_calls(state, message.installation_id).await {
@@ -4645,6 +5058,24 @@ pub(crate) async fn send_review_job(
     }
     if let Some((_, head)) = &shown {
         message.check_head = head.clone();
+    }
+    if let Some(ack) = &message.ack {
+        let asked_on = if message.check_head.is_empty() {
+            head
+        } else {
+            &message.check_head
+        };
+        common::review_ack::register(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &message.team_id,
+            &message.repo_owner,
+            &message.repo_name,
+            message.pr_number,
+            ack,
+            asked_on,
+        )
+        .await;
     }
     let sent = send_to_queue_after(
         state,
@@ -6454,5 +6885,24 @@ mod every_pr_trigger_tests {
             let e = event(action, "a-person", false, &[]);
             assert!(!pr_event_asks_review(&every, action, &e), "{action}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ci_wake_tests {
+    use super::prs_headed_at;
+    use serde_json::json;
+
+    /// A commit status names no PR: only the open PRs whose head is that
+    /// commit are woken, never a merged one or one that moved past it.
+    #[test]
+    fn a_status_wakes_only_open_prs_headed_at_its_commit() {
+        let list = json!([
+            {"number": 7, "state": "open", "head": {"sha": "c0ffee1"}},
+            {"number": 8, "state": "closed", "head": {"sha": "c0ffee1"}},
+            {"number": 9, "state": "open", "head": {"sha": "beef222"}},
+        ]);
+        assert_eq!(prs_headed_at(&list, "c0ffee1"), vec![7]);
+        assert!(prs_headed_at(&json!({"message": "Not Found"}), "c0ffee1").is_empty());
     }
 }

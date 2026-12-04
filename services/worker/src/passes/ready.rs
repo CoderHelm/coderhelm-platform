@@ -189,6 +189,43 @@ pub struct Facts {
     /// Each ticket criterion's end-to-end test run on staging and on the
     /// preview (`e2e_proof`).
     pub two_way: super::e2e_proof::Standing,
+    /// Places the diff ships a placeholder or stub in place of real code
+    /// (`common::stub_check`), one line each.
+    pub stubs: Vec<String>,
+    /// The diff couldn't be listed to look for placeholders: the draft
+    /// waits for the next read, never offered unread.
+    pub diff_unread: bool,
+    /// Repositories of the run's plan still owed (`common::plan_repos`):
+    /// the pull requests are offered for review together, once each part
+    /// is built and linked.
+    pub plan_owed: Vec<String>,
+}
+
+/// Why the pull request can't be offered for review yet, whatever else is
+/// true: the run's plan still owes another repository, or the diff ships a
+/// placeholder in place of what the ticket needs. `None` when neither.
+/// [`decide`] never marks ready over it, and [`make_ready`] refuses it
+/// before GitHub is asked.
+pub fn offer_blocked(f: &Facts) -> Option<String> {
+    if !f.plan_owed.is_empty() {
+        return Some(format!(
+            "the rest of the plan is still being built in {}; the pull requests are offered for review together, linked",
+            f.plan_owed.join(" and ")
+        ));
+    }
+    if !f.stubs.is_empty() {
+        return Some(format!(
+            "it ships a placeholder in place of code the ticket needs, and CoderHelm replaces it first: {}",
+            f.stubs.join("; ")
+        ));
+    }
+    if f.diff_unread {
+        return Some(
+            "its changed files couldn't be read to check it ships no placeholder; CoderHelm reads them again on the next pass"
+                .into(),
+        );
+    }
+    None
 }
 
 /// What a draft waits for while its criteria are proven both ways.
@@ -422,7 +459,15 @@ fn own_review_reason(body: &str) -> Option<Reason> {
 /// every other reason, once CoderHelm's own attempts are spent, is listed
 /// as its note and the pull request goes ready.
 pub fn decide(f: &Facts) -> Decision {
-    finish(f, decide_raw(f))
+    let d = finish(f, decide_raw(f));
+    // Never offered for review over a placeholder or an unbuilt part of the
+    // plan: a draft stays CoderHelm's wait (never a person's hold).
+    match (offer_blocked(f), &d) {
+        (Some(why), Decision::Ready { .. } | Decision::Proving { .. }) if f.draft => {
+            Decision::Wait { why, until: None }
+        }
+        _ => d,
+    }
 }
 
 /// What the decision's reasons come to: the human-only ones hold; the rest
@@ -1109,6 +1154,7 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
         Err(r) => return retry_or_give_up(ctx, &run_id, &pr_url, r).await,
     };
     ask_for_review(ctx, &mut facts).await;
+    offer_checks(ctx, &run_id, &mut facts).await;
     fix_own_findings(ctx, &run_id, &mut facts).await;
     if !run_id.is_empty() && !facts.closed {
         facts.prior = run_hold(ctx.state, ctx.team_id, &run_id)
@@ -1263,6 +1309,84 @@ pub fn carried_retries(prior: Option<&DraftHold>, head: &str) -> u32 {
     prior
         .filter(|p| !head.is_empty() && p.head == head)
         .map_or(0, |p| p.retried)
+}
+
+/// What keeps a draft from being offered for review before anything else:
+/// the run's plan still owes a repository (built now, `plan_continue`), and
+/// the diff's placeholders (`common::stub_check`), which go to CoderHelm's
+/// coder as findings of its own. Only a draft is read.
+async fn offer_checks(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
+    if f.closed || !f.draft {
+        return;
+    }
+    if !run_id.is_empty() {
+        if let Ok(Some(item)) = ctx
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&ctx.state.config.runs_table_name)
+            .key("team_id", super::attr_s(ctx.team_id))
+            .key("run_id", super::attr_s(run_id))
+            .consistent_read(true)
+            .send()
+            .await
+            .map(|o| o.item)
+        {
+            if let Some(plan) = super::plan_continue::of_item(&item) {
+                f.plan_owed = plan.owed();
+            }
+        }
+        if !f.plan_owed.is_empty() {
+            super::plan_continue::continue_if_owed(
+                ctx.state,
+                ctx.team_id,
+                run_id,
+                "its pull request waits for the rest of the plan",
+            )
+            .await;
+            return;
+        }
+    }
+    // Every changed file with its status (a removed placeholder ships
+    // nothing), every page of them.
+    let files: Vec<common::stub_check::Changed> = match ctx
+        .github
+        .list_pull_files_all(ctx.owner, ctx.repo, ctx.pr)
+        .await
+    {
+        Ok(v) => v
+            .iter()
+            .filter_map(common::stub_check::Changed::of_github)
+            .collect(),
+        Err(e) => {
+            warn!(pr = ctx.pr, error = %e, "Could not list the pull request's files to look for placeholders: it waits for the next read");
+            f.diff_unread = true;
+            return;
+        }
+    };
+    f.stubs = common::stub_check::stubs(&files)
+        .iter()
+        .map(common::stub_check::Stub::line)
+        .collect();
+    if f.stubs.is_empty() || run_id.is_empty() || f.head.is_empty() {
+        return;
+    }
+    // CoderHelm's coder replaces each one: a round of its own, never a
+    // person's to-do and never deferred.
+    if matches!(
+        super::resume::queue_own_review_round(
+            ctx.state,
+            ctx.github,
+            ctx.team_id,
+            run_id,
+            &f.head,
+            &f.stubs,
+        )
+        .await,
+        super::resume::OwnRound::Fixing | super::resume::OwnRound::Later(_)
+    ) {
+        f.own_fixing = true;
+    }
 }
 
 /// Reads what [`decide`] needs. A closed or ready pull request is decided
@@ -1609,7 +1733,19 @@ async fn fix_own_findings(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
             info!(pr = ctx.pr, run_id, why = %why, "No fix round for the own review's findings this moment; the next look takes them");
             f.own_fixing = true;
         }
+        // CoderHelm's own limit: never deferred and never a person's hold.
+        // The draft waits on CoderHelm (alerted), never marked ready over it.
+        super::resume::OwnRound::Own(lines) => {
+            info!(
+                pr = ctx.pr,
+                run_id,
+                open = lines.len(),
+                "CoderHelm's own limit on its review's findings: the draft stays CoderHelm's wait"
+            );
+            f.own_fixing = true;
+        }
         super::resume::OwnRound::Defer(lines) => {
+            let lines = lines.into_lines();
             // Every finding left is settled with its own reason (a
             // person-gate reason, or the ticket's words): listed on the pull
             // request and holding nothing, so the draft waits only on what
@@ -1886,6 +2022,14 @@ async fn make_ready(ctx: &Ctx<'_>, f: &Facts) -> Result<(), Refused> {
             wait_secs: backoff_secs(ctx.attempt),
         });
     };
+    // The mechanical check, right before GitHub is asked: never ready over
+    // a placeholder or an unbuilt part of the plan.
+    if let Some(why) = offer_blocked(f) {
+        return Err(Refused {
+            what: why,
+            wait_secs: backoff_secs(ctx.attempt),
+        });
+    }
     gh.mark_pr_ready(node_id)
         .await
         .map(|_| ())

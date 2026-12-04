@@ -1802,7 +1802,7 @@ pub fn review_system_prompt(
          {instructions_block}\n\n\
          When done exploring, output ONLY a fenced ```json block, no prose after it, matching:\n\
          {{\n  \"verdict\": \"APPROVE\" | \"REQUEST_CHANGES\",\n  \"risk\": \"LOW\" | \"MEDIUM\" | \"HIGH\",\n  \
-         \"overview\": {{\"summary\": \"one sentence: what the PR does\", \"changes\": [\"3-6 short bullets: what it changes\"], \"files\": [{{\"path\": \"a changed file, as in the diff\", \"description\": \"what the change does in it, one short line\"}}]  (every changed file)}},\n  \
+         \"overview\": {{\"summary\": \"one sentence: what the whole PR does, all its commits together\", \"changes\": [\"3-6 short bullets: what the whole PR changes, never only its newest commit\"], \"files\": [{{\"path\": \"a changed file, as in the diff\", \"description\": \"what the change does in it, one short line\"}}]  (every changed file)}},\n  \
          \"summary\": \"2-4 sentences: what you checked and what you found (what the PR does goes in overview)\",\n  \"findings\": [{{\n    \"file\": \"path\", \"line\": <int, a line present on the RIGHT side of the diff>,\n    \
          \"end_line\": <optional int for a range>, \"severity\": \"blocking|high|medium|low|nit\",\n    \
          \"category\": \"bug|security|correctness|perf|convention|style|logging|hardening|follow-up|scope|tests|source-data-override|manual-check|question\", \"title\": \"short\",\n    \
@@ -2648,16 +2648,23 @@ pub fn to_postable(
                 body,
             });
         } else {
-            let loc = if f.line > 0 {
-                format!("`{}:{}`", f.file, f.line)
-            } else {
-                format!("`{}`", f.file)
+            // A finding on no file (a ticket's acceptance line, the whole
+            // change) has no place to name: never an empty `` in its place.
+            let file = f.file.trim();
+            let loc = match (file, f.line) {
+                ("", _) => String::new(),
+                (file, 0) => format!("`{file}` — "),
+                (file, line) => format!("`{file}:{line}` — "),
+            };
+            let title = match f.title.trim() {
+                "" => label.trim().trim_end_matches(':').to_string(),
+                t => t.to_string(),
             };
             unanchored.push_str(&format!(
-                "- {} {} — {}{}\n",
+                "- {} {}{}{}\n",
                 emoji,
                 loc,
-                f.title,
+                title,
                 if holds {
                     ""
                 } else {

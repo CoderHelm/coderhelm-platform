@@ -3680,6 +3680,17 @@
               "null"
             ]
           },
+          "cost_usd": {
+            "description": "What the review's model calls cost, in US dollars. Null on sessions\nfrom before it was kept.",
+            "examples": [
+              0.84
+            ],
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "findings": {
             "description": "How many findings the review kept, once there is a verdict.",
             "examples": [
@@ -3698,6 +3709,13 @@
               "2026-10-22T14:20:05+00:00"
             ],
             "type": "string"
+          },
+          "goes_on": {
+            "description": "This session read one part of a large pull request and the review\ngoes on in a new session; the verdict comes with the last part.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "head_sha": {
             "description": "The commit reviewed.",
@@ -3819,6 +3837,17 @@
               "REQUEST_CHANGES"
             ],
             "type": "string"
+          },
+          "verification": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionVerification",
+                "description": "The checks the review ran on the change in a sandbox, once they ran.\nNull while it runs, when it ran none, and on older sessions."
+              }
+            ]
           }
         },
         "required": [
@@ -3839,7 +3868,8 @@
           "review_url",
           "steps",
           "activity",
-          "activity_dropped"
+          "activity_dropped",
+          "goes_on"
         ],
         "type": "object"
       },
@@ -4662,7 +4692,7 @@
             ]
           },
           "waiting_line": {
-            "description": "What the run's pull request waits on, in one plain line, and\nwhether it is ready for review: \"Waiting on: an approving review from\na person on #12 (this repo requires one before CoderHelm merges).\nReady for review: checks passed, preview checked.\" Built from\n`merge_standing`, `draft_hold` and `preview`. Null before the run\nhas a pull request.",
+            "description": "What the run's pull request waits on, in one plain line, and\nwhether it is ready for review: \"Needs 1 approval from a person\n(repo rule) on #12. Ready for review: checks passed, preview\nchecked.\" Built from\n`merge_standing`, `draft_hold` and `preview`. Null before the run\nhas a pull request.",
             "examples": [
               null
             ],
@@ -5189,6 +5219,13 @@
             ],
             "type": "string"
           },
+          "needs_person": {
+            "description": "A person must act: a reason only a person has (a typed hand-off).\nFalse for every hold CoderHelm settles itself.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
           "pr_number": {
             "description": "The pull request.",
             "examples": [
@@ -5227,7 +5264,8 @@
           "kind",
           "summary",
           "reasons",
-          "pr_number"
+          "pr_number",
+          "needs_person"
         ],
         "type": "object"
       },
@@ -5286,8 +5324,20 @@
       "RunMergeStanding": {
         "description": "Where a run's pull request stands on its way to merge.",
         "properties": {
+          "approvals": {
+            "description": "Approving reviews from people the repository's rule requires\n(`needs_person_approval`, `repo_requires_person_review`). Null when\nnot known.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "code": {
-            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review` or `merging`.",
+            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review`, `building_plan`, `plan_needs_access`\nor `merging`.",
             "examples": [
               "auto_merge_off"
             ],
@@ -5551,6 +5601,94 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RunPause": {
+        "description": "A run paused on the team's monthly token limit. It resumes by itself\nwhen the month turns (`resumes_at`) or as soon as an admin raises the\nlimit.",
+        "properties": {
+          "kind": {
+            "description": "`token_limit`: a model call was refused, the run keeps its work and\ngoes on from where it stopped. `token_room`: a new run waits because\nwhat is left is less than a run like it takes.",
+            "examples": [
+              "token_limit"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "The limit's name.",
+            "examples": [
+              "new tokens"
+            ],
+            "type": "string"
+          },
+          "line": {
+            "description": "The one line, with the time in UTC.",
+            "examples": [
+              "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit."
+            ],
+            "type": "string"
+          },
+          "max": {
+            "description": "The limit.",
+            "examples": [
+              40000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "need": {
+            "description": "For `token_room`: what a run like this takes.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resumes_at": {
+            "description": "When the month turns and it resumes by itself (RFC 3339, UTC).",
+            "examples": [
+              "2026-12-01T00:00:00+00:00"
+            ],
+            "type": "string"
+          },
+          "room": {
+            "description": "For `token_room`: what is left for new runs.",
+            "examples": [
+              0
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings_path": {
+            "description": "Where an admin raises the limit.",
+            "examples": [
+              "/settings/budget"
+            ],
+            "type": "string"
+          },
+          "used": {
+            "description": "This month's count of that limit.",
+            "examples": [
+              40300000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "limit",
+          "used",
+          "max",
+          "room",
+          "need",
+          "resumes_at",
+          "line",
+          "settings_path"
+        ],
         "type": "object"
       },
       "RunPrReview": {
@@ -5877,6 +6015,17 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPause",
+                "description": "A `needs_input` run paused on the team's monthly token limit: it\nresumes by itself (`resumes_at`), so show it as paused, never as\nwaiting for an answer. Null for every other run."
+              }
             ]
           },
           "pr_number": {
@@ -6290,6 +6439,17 @@
             ],
             "type": "string"
           },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPause",
+                "description": "The run waits on the team's monthly token limit and resumes by\nitself: shown as paused, never as a person's step. Null for every\nother wait."
+              }
+            ]
+          },
           "since": {
             "description": "When the wait started (RFC 3339).",
             "examples": [
@@ -6378,6 +6538,54 @@
         ],
         "type": "object"
       },
+      "SessionCheck": {
+        "description": "One command of the verification run.",
+        "properties": {
+          "cmd": {
+            "description": "The command, as it ran in the package's folder.",
+            "examples": [
+              "npx vitest run src/auth/limits.test.ts"
+            ],
+            "type": "string"
+          },
+          "dir": {
+            "description": "The package's folder, `.` for the root.",
+            "examples": [
+              "."
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "description": "`install`, `check` or `test`.",
+            "examples": [
+              "test"
+            ],
+            "type": "string"
+          },
+          "result": {
+            "description": "`passed`, `failed`, `couldnt_run` or `skipped`.",
+            "examples": [
+              "passed"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why it failed or couldn't run; empty when it passed.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "dir",
+          "cmd",
+          "result",
+          "why"
+        ],
+        "type": "object"
+      },
       "SessionStep": {
         "description": "One step a review went through.",
         "properties": {
@@ -6407,6 +6615,51 @@
           "at",
           "text",
           "detail"
+        ],
+        "type": "object"
+      },
+      "SessionVerification": {
+        "description": "The review's verification run: each command it ran on the change, and\nwhat it left to the pull request's CI.",
+        "properties": {
+          "checks": {
+            "description": "Each command the review ran, in order.",
+            "items": {
+              "$ref": "#/components/schemas/SessionCheck"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "description": "What wasn't run here, and why.",
+            "examples": [
+              [
+                "`e2e/login.spec.ts`: end-to-end tests run against a preview, so the pull request's CI result stands for them"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "note": {
+            "description": "Why the run as a whole couldn't run; empty when it ran.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`passed`, `failed` (a check the change made fail; it holds the\nmerge), `incomplete` (some of it couldn't run: CoderHelm's own\nproblem, never a hold) or `off` (the repository's reviews don't run\nchecks).",
+            "examples": [
+              "incomplete"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "checks",
+          "note",
+          "left_out"
         ],
         "type": "object"
       },
@@ -7257,6 +7510,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "projected_at": {
+            "description": "When it runs out at this month's pace (RFC 3339), when that falls\nbefore the month turns. Null otherwise.",
+            "examples": [
+              "2026-11-26T14:00:00+00:00"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "used": {
             "description": "What it counts so far this month.",
             "examples": [
@@ -7265,12 +7528,22 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "warn_level": {
+            "description": "The warning level it has crossed: 0, 80, 95 or 100 (percent). The\ndashboard warns admins at 80 and 95, once each a month.",
+            "examples": [
+              80
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "kind",
           "max",
-          "used"
+          "used",
+          "warn_level"
         ],
         "type": "object"
       },
@@ -14513,7 +14786,7 @@
     },
     "run.needs_input": {
       "post": {
-        "description": "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question. Sent as `POST` to each endpoint subscribed to `run.needs_input` (or to every event).",
+        "description": "The run asked a question on its ticket or pull request and waits for an answer. `error` holds the question. Sent only for a wait a person ends: a run paused on the token limit sends `run.paused` instead. Sent as `POST` to each endpoint subscribed to `run.needs_input` (or to every event).",
         "operationId": "event.run.needs_input",
         "parameters": [
           {
@@ -14730,6 +15003,230 @@
         },
         "security": [],
         "summary": "A run is waiting for a person",
+        "tags": [
+          "Events: Runs"
+        ]
+      }
+    },
+    "run.paused": {
+      "post": {
+        "description": "The team's monthly token limit stopped the run, or left too little room for a new one. It waits with its work kept and goes on by itself when the month turns or an admin raises the limit; nobody needs to act. `status` is `needs_input` and `error` holds the pause line with when it resumes. Sent as `POST` to each endpoint subscribed to `run.paused` (or to every event).",
+        "operationId": "event.run.paused",
+        "parameters": [
+          {
+            "description": "The event id (`evt_…`). The same on every retry: use it to skip an event you already handled.",
+            "example": "evt_01JBEVNT8M1N4P7Q0R3S6T9V2W",
+            "in": "header",
+            "name": "webhook-id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix seconds when this attempt was sent. Refuse a request more than 5 minutes off.",
+            "example": "1792420307",
+            "in": "header",
+            "name": "webhook-timestamp",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Space-separated `v1,<base64>` signatures: HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<raw body>` keyed with the endpoint's secret (the bytes after `whsec_`, base64-decoded). Two while a rotated secret still signs; accept the request when any matches.",
+            "example": "v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=",
+            "in": "header",
+            "name": "webhook-signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "event": {
+                  "value": {
+                    "api_version": "2026-10-26",
+                    "created_at": "2026-10-26T14:31:47.512Z",
+                    "data": {
+                      "branch": null,
+                      "created_at": "2026-10-26T14:02:11.000Z",
+                      "error": "Paused: this month's token limit is used up (40.3M of 40M). Resumes by itself on Dec 1, 00:00 UTC when the month turns, or as soon as an admin raises the limit.",
+                      "pr_number": null,
+                      "pr_url": null,
+                      "repo": "example-org/api",
+                      "run_id": "01JBRUN7Q2X9M3V6T8W1K4HZ5C",
+                      "source": "jira",
+                      "status": "needs_input",
+                      "ticket_id": "ENG-142",
+                      "title": "Add rate limiting to the export endpoint",
+                      "updated_at": "2026-10-26T14:31:47.000Z",
+                      "url": "https://coderhelm.example.com/runs/detail/?id=01JBRUN7Q2X9M3V6T8W1K4HZ5C"
+                    },
+                    "id": "evt_01JBEVNT8M1N4P7Q0R3S6T9V2W",
+                    "team_id": "TEAM#7c1f0e2a",
+                    "type": "run.paused"
+                  }
+                }
+              },
+              "schema": {
+                "properties": {
+                  "api_version": {
+                    "const": "2026-10-26",
+                    "description": "The version of this event's shape.",
+                    "type": "string"
+                  },
+                  "created_at": {
+                    "description": "When it happened.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "data": {
+                    "properties": {
+                      "branch": {
+                        "description": "The branch CoderHelm works on.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "created_at": {
+                        "description": "When the run started.",
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "error": {
+                        "description": "Why the run failed or what it needs, in plain words.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "pr_number": {
+                        "description": "The pull request CoderHelm opened, once there is one.",
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "pr_url": {
+                        "description": "The pull request's address on GitHub.",
+                        "format": "uri",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "repo": {
+                        "description": "`owner/name` of the repository the run works in.",
+                        "type": "string"
+                      },
+                      "run_id": {
+                        "description": "The run's id. `GET /api/runs/{run_id}` returns the whole run.",
+                        "type": "string"
+                      },
+                      "source": {
+                        "description": "Where the work came from: `github`, `jira` or `alert` today; more may be added.",
+                        "type": "string"
+                      },
+                      "status": {
+                        "description": "The run's status when the event happened.",
+                        "enum": [
+                          "running",
+                          "awaiting_ci",
+                          "needs_input",
+                          "needs_outside_change",
+                          "covered_by_pr",
+                          "no_change",
+                          "completed",
+                          "merged",
+                          "failed",
+                          "cancelled",
+                          "closed"
+                        ],
+                        "type": "string"
+                      },
+                      "ticket_id": {
+                        "description": "The ticket's key or number at its source (empty for a task without one).",
+                        "type": "string"
+                      },
+                      "title": {
+                        "description": "The ticket or task title.",
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "description": "When the run last changed.",
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "url": {
+                        "description": "The run in the CoderHelm dashboard.",
+                        "format": "uri",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "run_id",
+                      "status",
+                      "title",
+                      "repo",
+                      "source",
+                      "ticket_id",
+                      "pr_number",
+                      "pr_url",
+                      "branch",
+                      "error",
+                      "url",
+                      "created_at",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "id": {
+                    "description": "The event's id (`evt_` and a ULID). The same on every retry and every endpoint: use it to ignore an event you already handled. Also sent as the `webhook-id` header.",
+                    "type": "string"
+                  },
+                  "team_id": {
+                    "description": "The CoderHelm team it belongs to (as `GET /api/me` returns it).",
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "run.paused",
+                    "description": "The event type.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "type",
+                  "created_at",
+                  "team_id",
+                  "api_version",
+                  "data"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Received. Answer within 10 seconds; do the work afterwards."
+          },
+          "410": {
+            "description": "Gone: the delivery is final (not retried). Any 4xx other than 408 and 429 is final."
+          },
+          "5XX": {
+            "description": "Retried with backoff for about a day, as are timeouts, 408 and 429."
+          }
+        },
+        "security": [],
+        "summary": "A run paused on the token limit",
         "tags": [
           "Events: Runs"
         ]

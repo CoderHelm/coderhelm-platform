@@ -284,6 +284,8 @@ pub struct CodegenOutcome {
     pub passed: bool,
     /// (path, content) for each file codegen created or modified.
     pub changed: Vec<(String, String)>,
+    /// The paths of `changed` the build left executable.
+    pub executable: Vec<String>,
     /// Files codegen changed that couldn't be brought back (too large, not
     /// text, past the file cap), each with why. A run with any is not a
     /// complete regeneration.
@@ -298,6 +300,7 @@ impl CodegenOutcome {
             ran: false,
             passed: false,
             changed: Vec::new(),
+            executable: Vec::new(),
             dropped: Vec::new(),
             output: reason.into(),
         }
@@ -310,6 +313,9 @@ impl CodegenOutcome {
 pub struct Captured {
     pub files: Vec<(String, String)>,
     pub dropped: Vec<String>,
+    /// The paths of `files` the archive marks executable: a new one is
+    /// committed executable (`git_mode::archive_sources`).
+    pub executable: Vec<String>,
 }
 
 /// Reads a changed-files archive (tar.gz, paths from the repository root).
@@ -342,11 +348,15 @@ pub fn read_changed_tar(
             ));
             continue;
         }
+        let executable = entry.header().mode().is_ok_and(|m| m & 0o111 != 0);
         let mut content = String::new();
         use std::io::Read;
         if entry.read_to_string(&mut content).is_err() {
             out.dropped.push(format!("`{path}` (not a text file)"));
             continue;
+        }
+        if executable {
+            out.executable.push(path.clone());
         }
         out.files.push((path, content));
     }
@@ -1542,6 +1552,7 @@ pub async fn codegen_outcome<S: CodegenSource + ?Sized>(
             ran: true,
             passed: true,
             changed: captured.files,
+            executable: captured.executable,
             dropped: captured.dropped,
             output,
         };
@@ -1584,6 +1595,7 @@ pub async fn codegen_outcome<S: CodegenSource + ?Sized>(
                 ran: true,
                 passed: true,
                 changed: retry.files,
+                executable: retry.executable,
                 dropped: retry.dropped,
                 output,
             };
@@ -1599,6 +1611,7 @@ pub async fn codegen_outcome<S: CodegenSource + ?Sized>(
         ran: true,
         passed,
         changed: Vec::new(),
+        executable: Vec::new(),
         dropped: Vec::new(),
         output,
     }

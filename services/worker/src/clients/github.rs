@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::git_mode;
 use super::repo_snapshot::RepoSnapshot;
 
 const API_BASE: &str = "https://api.github.com";
@@ -766,6 +767,45 @@ impl BranchStart {
     }
 }
 
+/// The highest `-N` a run tries for a branch of its own next to a
+/// teammate's.
+pub const MAX_ALTERNATE_BRANCH: u32 = 20;
+
+/// The `n`th branch next to `branch` (`coderhelm/acme-12-2`).
+pub fn alternate_branch(branch: &str, n: u32) -> String {
+    format!("{branch}-{n}")
+}
+
+/// A teammate's branch the run left as it is, and the one it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBranch {
+    /// The ticket's branch, with the teammate's commits on it.
+    pub left: String,
+    /// Who made those commits.
+    pub who: Vec<String>,
+    /// The branch the run works on instead.
+    pub used: String,
+    /// The run is the first to take `used` (it didn't exist yet): the line
+    /// is said once, never again at each step.
+    pub first: bool,
+}
+
+impl LeftBranch {
+    /// The one line the run page and the ticket say.
+    pub fn line(&self) -> String {
+        let whose = if self.who.is_empty() {
+            "a teammate's".to_string()
+        } else {
+            format!("{}'s", self.who.join(" and "))
+        };
+        format!(
+            "`{}` holds {whose} commits with no pull request, so it was left as it is; this run \
+             works on `{}`.",
+            self.left, self.used
+        )
+    }
+}
+
 /// What a run may do with its existing branch before it starts work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResetDecision {
@@ -780,6 +820,16 @@ pub enum ResetDecision {
 /// A commit CoderHelm made: its GitHub author is a bot (an app's
 /// `name[bot]`), or, with no linked account, its author email is a bot's
 /// noreply address.
+/// A commit that changed file modes says so in the run's log: the tool call
+/// that made it carries the line, and the worker's log names the branch.
+fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
+    let Some(line) = git_mode::note(changes) else {
+        return;
+    };
+    tracing::warn!(branch, changes = %line, "A commit CoderHelm made changed file modes");
+    crate::agent::tool_outcome::remark(line);
+}
+
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
     common::person_lines::is_bot_commit(c)
 }
@@ -2983,6 +3033,74 @@ impl GitHubClient {
         Ok((new_sha.to_string(), BranchStart::Created))
     }
 
+    /// Who holds `branch` when it carries commits CoderHelm didn't make and
+    /// no open pull request (their names); `None` when it is free: missing,
+    /// with an open pull request, or only CoderHelm's own commits.
+    async fn held_by_others(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.ref_exists(owner, repo, branch).await? {
+            return Ok(None);
+        }
+        if self
+            .find_open_pr_for_branch(owner, repo, branch)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let ahead = self.compare_commits(owner, repo, base, branch, 250).await?;
+        let complete = ahead.len() < 250;
+        Ok(match reset_decision(false, &ahead, complete) {
+            ResetDecision::NotOurs(who) => Some(who),
+            _ => None,
+        })
+    }
+
+    /// The branch a run starts on in place of `branch` when a teammate's
+    /// work is on it (commits CoderHelm didn't make, no open pull request):
+    /// the first of `<branch>-2`, `<branch>-3`, ... that is free or
+    /// CoderHelm's own, so every step of the run lands on the same one.
+    /// The teammate's branch is never touched. `Ok(None)`: `branch` itself
+    /// is free.
+    pub async fn branch_clear_of_others(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<LeftBranch>, Box<dyn std::error::Error + Send + Sync>> {
+        let base = if base.trim().is_empty() {
+            self.get_default_branch(owner, repo).await?
+        } else {
+            base.to_string()
+        };
+        let Some(who) = self.held_by_others(owner, repo, branch, &base).await? else {
+            return Ok(None);
+        };
+        for n in 2..=MAX_ALTERNATE_BRANCH {
+            let alt = alternate_branch(branch, n);
+            if self
+                .held_by_others(owner, repo, &alt, &base)
+                .await?
+                .is_none()
+            {
+                let first = !self.ref_exists(owner, repo, &alt).await?;
+                return Ok(Some(LeftBranch {
+                    left: branch.to_string(),
+                    who,
+                    used: alt,
+                    first,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     // ─── Merge ───────────────────────────────────────────────────
 
     /// Merge one branch into another via the GitHub Merges API.
@@ -3358,6 +3476,65 @@ impl GitHubClient {
             .collect())
     }
 
+    /// Each of `paths`' entry in the tree of `rev` (a commit or tree sha),
+    /// read level by level: only the directories on the paths are read,
+    /// and a level named by its sha is never asked twice. A path that isn't
+    /// there, or is a directory, is left out.
+    pub async fn entries_at(
+        &self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        paths: &[&str],
+    ) -> Result<HashMap<String, GitEntry>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut levels: HashMap<String, Vec<(String, GitEntry)>> = HashMap::new();
+        let mut dirs: HashMap<String, Option<String>> = HashMap::new();
+        dirs.insert(String::new(), Some(rev.to_string()));
+        let mut out = HashMap::new();
+        for path in paths {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            // The directory's tree, walked down from the root once.
+            let mut walked = String::new();
+            let mut cur = dirs[""].clone();
+            for part in dir.split('/').filter(|p| !p.is_empty()) {
+                if !walked.is_empty() {
+                    walked.push('/');
+                }
+                walked.push_str(part);
+                if let Some(t) = dirs.get(&walked) {
+                    cur = t.clone();
+                    continue;
+                }
+                cur = match cur {
+                    Some(t) => {
+                        if !levels.contains_key(&t) {
+                            let l = self.tree_level(owner, repo, &t).await?;
+                            levels.insert(t.clone(), l);
+                        }
+                        levels[&t]
+                            .iter()
+                            .find(|(n, e)| n == part && e.kind == "tree")
+                            .map(|(_, e)| e.sha.clone())
+                    }
+                    None => None,
+                };
+                dirs.insert(walked.clone(), cur.clone());
+            }
+            let Some(t) = cur else { continue };
+            if !levels.contains_key(&t) {
+                let l = self.tree_level(owner, repo, &t).await?;
+                levels.insert(t.clone(), l);
+            }
+            if let Some((_, e)) = levels[&t]
+                .iter()
+                .find(|(n, e)| n == name && e.kind != "tree")
+            {
+                out.insert(path.to_string(), e.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// A blob's bytes.
     pub async fn blob_bytes(
         &self,
@@ -3404,17 +3581,10 @@ impl GitHubClient {
         base_tree: &str,
         changes: &[(String, Option<GitEntry>)],
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let entries: Vec<serde_json::Value> = changes
+        let entries = changes
             .iter()
-            .map(|(path, e)| match e {
-                Some(e) => serde_json::json!({
-                    "path": path, "mode": e.mode, "type": e.kind, "sha": e.sha,
-                }),
-                None => serde_json::json!({
-                    "path": path, "mode": "100644", "type": "blob", "sha": null,
-                }),
-            })
-            .collect();
+            .map(|(path, e)| git_mode::tree_entry(path, e.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
         // An empty base: a tree of only these entries.
         let body = if base_tree.is_empty() {
             serde_json::json!({"tree": entries})
@@ -3670,6 +3840,24 @@ impl GitHubClient {
 
     // ─── Single file write ──────────────────────────────────────
 
+    /// Whether a write of text at `path` on `branch` must go through a tree
+    /// to keep the path's mode: it is an executable file there. `Err` (the
+    /// refusal) when it is a symbolic link or a submodule.
+    async fn needs_tree_write(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let tip = self.get_ref(owner, repo, branch).await?;
+        let here = self.entries_at(owner, repo, &tip, &[path]).await?;
+        Ok(match here.get(path) {
+            Some(e) => git_mode::for_content(path, Some(e), None)? != git_mode::FILE,
+            None => false,
+        })
+    }
+
     /// Create or update a single file via Contents API.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_file(
@@ -3682,6 +3870,18 @@ impl GitHubClient {
         message: &str,
         sha: Option<&str>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        // The contents API names no mode: a path that isn't a plain file
+        // (an executable script) is written through a tree, which keeps it.
+        if self.needs_tree_write(owner, repo, branch, path).await? {
+            let op = FileOp::Write {
+                path: path.to_string(),
+                content: content.to_string(),
+            };
+            let sha = self
+                .batch_write(owner, repo, branch, message, std::slice::from_ref(&op))
+                .await?;
+            return Ok(serde_json::json!({"commit": {"sha": sha}}));
+        }
         // A person's lines on the branch stay theirs: what of this write
         // would undo one is not committed (`hold_for_people`).
         let held = self
@@ -3800,7 +4000,8 @@ impl GitHubClient {
 
     // ─── Batch write (atomic multi-file commit) ─────────────────
 
-    /// Atomic multi-file commit via git trees API.
+    /// Atomic multi-file commit via git trees API: each path keeps its mode,
+    /// and a new one is a plain file ([`Self::batch_write_from`]).
     pub async fn batch_write(
         &self,
         owner: &str,
@@ -3808,6 +4009,21 @@ impl GitHubClient {
         branch: &str,
         message: &str,
         files: &[FileOp],
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.batch_write_from(owner, repo, branch, message, files, &HashMap::new())
+            .await
+    }
+
+    /// [`Self::batch_write`] where a new path takes the mode of its entry
+    /// in `sources` (a file a sandbox build left executable).
+    pub async fn batch_write_from(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        message: &str,
+        files: &[FileOp],
+        sources: &HashMap<String, GitEntry>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // A person's lines on the branch stay theirs: what of this write
         // would undo one is not committed (`hold_for_people`).
@@ -3824,43 +4040,9 @@ impl GitHubClient {
             }
         }
         // Blobs are content-addressed and immutable — create them once, reuse
-        // across retries.
-        let mut blob_entries = Vec::new();
-        for f in files {
-            match f {
-                FileOp::Write { path, content } => {
-                    let blob_url = format!("{API_BASE}/repos/{owner}/{repo}/git/blobs");
-                    let blob = self
-                        .post(
-                            &blob_url,
-                            &serde_json::json!({
-                                "content": content,
-                                "encoding": "utf-8",
-                            }),
-                        )
-                        .await?;
-                    let blob_sha = blob
-                        .get("sha")
-                        .and_then(|v| v.as_str())
-                        .ok_or("Missing blob sha")?
-                        .to_string();
-                    blob_entries.push(serde_json::json!({
-                        "path": path,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": blob_sha,
-                    }));
-                }
-                FileOp::Delete { path } => {
-                    blob_entries.push(serde_json::json!({
-                        "path": path,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": null,
-                    }));
-                }
-            }
-        }
+        // across retries. Their modes are read per attempt from the tree
+        // each attempt builds on (`git_mode`).
+        let blobs = self.put_text_blobs(owner, repo, files).await?;
 
         // Build tree + commit ON THE CURRENT TIP and update the ref with a
         // fast-forward-only CAS. If another writer raced us, rebuild on their
@@ -3886,6 +4068,7 @@ impl GitHubClient {
         let commit_url = format!("{API_BASE}/repos/{owner}/{repo}/git/commits");
         let mut commit_sha = String::new();
         let mut committed = false;
+        let mut landed_modes = Vec::new();
         for attempt in 0..6u32 {
             let branch_sha = self.get_ref(owner, repo, branch).await?;
             if let Some(expected) = self.snapshot_base_sha(owner, repo, branch).await {
@@ -3925,6 +4108,18 @@ impl GitHubClient {
                     self.invalidate_snapshot(owner, repo, branch).await;
                 }
             }
+            // Each path keeps the mode it has on the tip this commit builds
+            // on: an executable stays executable, and text is never written
+            // over a symbolic link or a submodule.
+            let existing = self
+                .entries_at(owner, repo, &branch_sha, &write_paths)
+                .await?;
+            let changes = git_mode::overlay(&blobs, &existing, sources)?;
+            let modes = git_mode::changes(|p| existing.get(p), &changes);
+            let blob_entries = changes
+                .iter()
+                .map(|(path, e)| git_mode::tree_entry(path, e.as_ref()))
+                .collect::<Result<Vec<_>, _>>()?;
             let tree = self
                 .post(
                     &tree_url,
@@ -3939,12 +4134,13 @@ impl GitHubClient {
                 .post(
                     &commit_url,
                     &serde_json::json!({
-                        "message": message,
+                        "message": git_mode::with_trailer(message, &modes),
                         "tree": tree_sha,
                         "parents": [branch_sha],
                     }),
                 )
                 .await?;
+            landed_modes = modes;
             commit_sha = commit
                 .get("sha")
                 .and_then(|v| v.as_str())
@@ -3966,6 +4162,7 @@ impl GitHubClient {
                 "batch_write: branch kept advancing under concurrent writes (6 retries)".into(),
             );
         }
+        note_mode_changes(branch, &landed_modes);
 
         for f in files {
             match f {
@@ -3984,43 +4181,19 @@ impl GitHubClient {
         Ok(commit_sha)
     }
 
-    /// Create a merge commit with two parents (for conflict resolution).
-    /// Builds a tree from the branch tree + overridden files, then creates
-    /// a commit with both branch and base as parents.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_merge_commit(
+    /// Writes each `FileOp::Write`'s text as a blob: each path with its
+    /// blob, `None` for a removal.
+    async fn put_text_blobs(
         &self,
         owner: &str,
         repo: &str,
-        branch: &str,
-        branch_sha: &str,
-        base_sha: &str,
-        message: &str,
-        resolved_files: &[FileOp],
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        // Get the branch commit's tree as the base tree
-        let commit_url = format!("{API_BASE}/repos/{owner}/{repo}/git/commits/{branch_sha}");
-        let commit_data = self.get(&commit_url).await?;
-        let base_tree = commit_data
-            .pointer("/tree/sha")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing tree sha in branch commit")?;
-
-        // The merge tree overlays these files on the branch's tree, so an
-        // empty resolution would empty the branch's copy. Same rule as
-        // batch_write: removal must be an explicit FileOp::Delete.
-        for f in resolved_files {
-            if let FileOp::Write { path, content } = f {
-                self.guard_empty_overwrite(owner, repo, path, branch_sha, content)
-                    .await?;
-            }
-        }
-
-        let mut tree_entries = Vec::new();
-        for f in resolved_files {
+        files: &[FileOp],
+    ) -> Result<Vec<(String, Option<String>)>, Box<dyn std::error::Error + Send + Sync>> {
+        let blob_url = format!("{API_BASE}/repos/{owner}/{repo}/git/blobs");
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
             match f {
                 FileOp::Write { path, content } => {
-                    let blob_url = format!("{API_BASE}/repos/{owner}/{repo}/git/blobs");
                     let blob = self
                         .post(
                             &blob_url,
@@ -4030,27 +4203,51 @@ impl GitHubClient {
                             }),
                         )
                         .await?;
-                    let blob_sha = blob
+                    let sha = blob
                         .get("sha")
                         .and_then(|v| v.as_str())
-                        .ok_or("Missing blob sha")?;
-                    tree_entries.push(serde_json::json!({
-                        "path": path,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": blob_sha,
-                    }));
+                        .ok_or("Missing blob sha")?
+                        .to_string();
+                    out.push((path.clone(), Some(sha)));
                 }
-                FileOp::Delete { path } => {
-                    tree_entries.push(serde_json::json!({
-                        "path": path,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": null,
-                    }));
-                }
+                FileOp::Delete { path } => out.push((path.clone(), None)),
             }
         }
+        Ok(out)
+    }
+
+    /// Create a merge commit with two parents (for conflict resolution):
+    /// the branch's tree with `changes` laid over it, each an entry already
+    /// carrying its mode (taken whole from the side it came from, or merged
+    /// by [`git_mode::merged`]); `None` removes the path. Returns the commit
+    /// and the modes it changed against the branch, which its message also
+    /// names.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_merge_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        branch_sha: &str,
+        base_sha: &str,
+        message: &str,
+        changes: &[(String, Option<GitEntry>)],
+    ) -> Result<(String, Vec<git_mode::ModeChange>), Box<dyn std::error::Error + Send + Sync>> {
+        // Get the branch commit's tree as the base tree
+        let commit_url = format!("{API_BASE}/repos/{owner}/{repo}/git/commits/{branch_sha}");
+        let commit_data = self.get(&commit_url).await?;
+        let base_tree = commit_data
+            .pointer("/tree/sha")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing tree sha in branch commit")?;
+
+        let paths: Vec<&str> = changes.iter().map(|(p, _)| p.as_str()).collect();
+        let before = self.entries_at(owner, repo, branch_sha, &paths).await?;
+        let modes = git_mode::changes(|p| before.get(p), changes);
+        let tree_entries = changes
+            .iter()
+            .map(|(path, e)| git_mode::tree_entry(path, e.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Create tree with resolved files overlaid on branch tree
         let tree_url = format!("{API_BASE}/repos/{owner}/{repo}/git/trees");
@@ -4074,7 +4271,7 @@ impl GitHubClient {
             .post(
                 &new_commit_url,
                 &serde_json::json!({
-                    "message": message,
+                    "message": git_mode::with_trailer(message, &modes),
                     "tree": tree_sha,
                     "parents": [branch_sha, base_sha],
                 }),
@@ -4098,8 +4295,9 @@ impl GitHubClient {
 
         // Merge commit pulls in base content we can't mirror file-by-file.
         self.invalidate_snapshot(owner, repo, branch).await;
+        note_mode_changes(branch, &modes);
 
-        Ok(commit_sha)
+        Ok((commit_sha, modes))
     }
 
     // ─── Diff ───────────────────────────────────────────────────
@@ -4221,6 +4419,22 @@ impl GitHubClient {
             .await
     }
 
+    /// Takes CoderHelm's reaction `reaction_id` off a comment.
+    pub async fn remove_reaction(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        line: bool,
+        reaction_id: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let kind = if line { "pulls" } else { "issues" };
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/{kind}/comments/{comment_id}/reactions/{reaction_id}"
+        );
+        self.delete_url(&url).await
+    }
+
     /// Add one or more labels to an issue/PR. Additive (GitHub keeps existing
     /// labels) and creates any label that doesn't exist yet. Used to hand a PR
     /// off to the repo's own label-triggered CI (e.g. a deploy workflow).
@@ -4265,7 +4479,7 @@ impl GitHubClient {
         );
         match self.get(&url).await {
             Ok(v) => Ok(Some(v)),
-            Err(e) if e.to_string().contains("404") => Ok(None),
+            Err(e) if is_not_found(&*e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -5851,6 +6065,25 @@ impl GitHubClient {
         Ok(data.as_array().and_then(|arr| arr.first().cloned()))
     }
 
+    /// The closed pull requests whose head is `branch` of this repository,
+    /// merged or not, newest first (first page of 30).
+    pub async fn closed_pulls_from(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/pulls?state=closed&head={owner}:{branch}&per_page=30"
+        );
+        Ok(self
+            .get(&url)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// List the files changed between base and head (compare API). The
     /// endpoint returns at most 300 files in one response; callers treat a
     /// near-cap result as "too large to trust" and fall back to unscoped.
@@ -6551,7 +6784,9 @@ impl GitEntry {
     pub fn from_json(e: &serde_json::Value) -> Option<GitEntry> {
         let kind = e["type"].as_str()?;
         (kind != "tree").then(|| GitEntry {
-            mode: e["mode"].as_str().unwrap_or("100644").to_string(),
+            // Never a guessed mode: an entry with none is refused when
+            // written (`git_mode::tree_entry`).
+            mode: e["mode"].as_str().unwrap_or("").to_string(),
             kind: kind.to_string(),
             sha: e["sha"].as_str().unwrap_or("").to_string(),
         })
@@ -7775,5 +8010,40 @@ pub(crate) mod budget_tests {
         assert!(!core_spent(403, Some("core"), Some("12")));
         assert!(!core_spent(403, Some("core"), None));
         assert!(!core_spent(404, Some("core"), Some("0")));
+    }
+}
+
+/// A person's command is answered with the same reaction calls the gateway
+/// acknowledged it with (`common::review_ack`).
+impl common::review_ack::Reactions for GitHubClient {
+    async fn add(
+        &self,
+        owner: &str,
+        repo: &str,
+        ack: &common::review_ack::Ack,
+        content: &str,
+    ) -> Option<u64> {
+        match self
+            .add_reaction(owner, repo, ack.comment_id, ack.line, content)
+            .await
+        {
+            Ok(v) => v["id"].as_u64(),
+            Err(e) => {
+                tracing::warn!(owner, repo, comment = ack.comment_id, error = %e, "Could not react to the comment");
+                None
+            }
+        }
+    }
+
+    async fn remove(
+        &self,
+        owner: &str,
+        repo: &str,
+        ack: &common::review_ack::Ack,
+        id: u64,
+    ) -> bool {
+        self.remove_reaction(owner, repo, ack.comment_id, ack.line, id)
+            .await
+            .is_ok()
     }
 }

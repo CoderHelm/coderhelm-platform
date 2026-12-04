@@ -455,6 +455,7 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             )
             .await;
             let needs = common::run_recovery::NeedsYou {
+                pause: None,
                 kind: common::run_recovery::Kind::NeedsPerson,
                 why: common::handback::HumanOnly::ProductDecision,
                 action: cw::closed_action(&dep),

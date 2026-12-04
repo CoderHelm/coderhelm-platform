@@ -53,6 +53,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "tag_sweep",
     // A force push: the pull requests stacked on that branch are rebuilt.
     "restack",
+    // A merged pull request: the ones stacked on its branch move to its base.
+    "stack_merged",
     "release_notes",
     "graph_index",
     "app_map",

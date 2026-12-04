@@ -1150,14 +1150,15 @@ pub async fn converse_tool_loop(
             let tool_start = std::time::Instant::now();
             info!(tool = %tool_name, "Executing tool");
 
-            let (gated, noted) = super::tool_outcome::capture(super::policy::gated_execute(
-                gate,
-                tool_executor,
-                tool_name,
-                tool_input,
-                common::truncate_str(why.trim(), 500),
-            ))
-            .await;
+            let (gated, noted, remarks) =
+                super::tool_outcome::capture(super::policy::gated_execute(
+                    gate,
+                    tool_executor,
+                    tool_name,
+                    tool_input,
+                    common::truncate_str(why.trim(), 500),
+                ))
+                .await;
             let ran = match gated {
                 super::policy::Gated::Ran(r) => r,
                 super::policy::Gated::Refused(message) => {
@@ -1237,7 +1238,8 @@ pub async fn converse_tool_loop(
                 Some(o) if !is_error => o,
                 Some(o) if o.status == common::agent_log::OutcomeStatus::Error => o,
                 _ => common::agent_log::ToolOutcome::default_for(is_error),
-            };
+            }
+            .with_remarks(&remarks);
             if let Some(o) = observer {
                 o.on_tool_ended(&super::llm::ToolEnded {
                     name: tool_name,
