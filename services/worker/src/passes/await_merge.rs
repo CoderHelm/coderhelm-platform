@@ -1544,21 +1544,39 @@ async fn evaluate(
         repo,
         cfg: &cfg,
     };
-    if let super::dead_base::Gate::Moved { under, moved } =
-        super::dead_base::gate(&stack, &pr).await?
-    {
-        let line = super::dead_base::moved_line(&moved.from, under, &moved.to);
-        info!(pr = msg.pr_number, from = %moved.from, to = %moved.to, under, "await-merge: the base already merged — moved, not merged");
-        set_state(state, msg, STATE_HEAD_MOVED, &line).await;
-        let body = render_status(
-            &msg.head_sha,
-            &moved.to,
-            &[(Mark::Waiting, line)],
-            None,
-            Some(&control_url(state, msg, Control::Stop)),
-        );
-        publish_status(state, github, msg, record, &body).await;
-        return Ok(Next::Stop);
+    match super::dead_base::gate(&stack, &pr).await? {
+        super::dead_base::Gate::Live => {}
+        super::dead_base::Gate::Moved { under, moved } => {
+            let line = super::dead_base::moved_line(&moved.from, under, &moved.to);
+            info!(pr = msg.pr_number, from = %moved.from, to = %moved.to, under, "await-merge: the base already merged — moved, not merged");
+            set_state(state, msg, STATE_HEAD_MOVED, &line).await;
+            let body = render_status(
+                &msg.head_sha,
+                &moved.to,
+                &[(Mark::Waiting, line)],
+                None,
+                Some(&control_url(state, msg, Control::Stop)),
+            );
+            publish_status(state, github, msg, record, &body).await;
+            return Ok(Next::Stop);
+        }
+        // A person's merged branch with the setting off: never merged
+        // into, and left for a person to move; read again on the slow timer.
+        super::dead_base::Gate::Held { under, to } => {
+            let from = pr["base"]["ref"].as_str().unwrap_or("");
+            let line = super::dead_base::held_line(from, under, &to);
+            info!(pr = msg.pr_number, %from, %to, under, "await-merge: the base already merged — held for a person to move");
+            set_state(state, msg, STATE_WAITING_APPROVAL, &line).await;
+            let body = render_status(
+                &msg.head_sha,
+                from,
+                &[(Mark::Waiting, line)],
+                None,
+                Some(&control_url(state, msg, Control::Stop)),
+            );
+            publish_status(state, github, msg, record, &body).await;
+            return Ok(Next::Recheck);
+        }
     }
 
     let bot = bot_verdict_at_head(state, msg).await?;

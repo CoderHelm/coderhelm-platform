@@ -16,15 +16,22 @@
 //!   branch that is CoderHelm's goes once nothing is based on it.
 //! - [`gate`]: the merge gate never merges into a branch that is not the
 //!   default branch (nor the configured release branch) when that branch is
-//!   the head of a pull request that already merged. It moves the pull
-//!   request first and waits for the review on the new base.
+//!   the head of a pull request that already merged and nothing reads it
+//!   any more. It moves the pull request first and waits for the review on
+//!   the new base; where the merged pull request was a person's and the
+//!   setting is off, it holds it for a person to move instead.
 //! - [`sweep_repo`]: on the pull request watch sweep, open pull requests
 //!   still based on such a branch are moved, and a pull request CoderHelm
 //!   merged into one in the last [`WINDOW_DAYS`] days gets a
 //!   "Land #N on main" pull request with its change picked onto the branch
 //!   the dead one merged into. Nothing is opened when that branch already
-//!   holds the change. Each landing is claimed once, and a sweep opens at
-//!   most [`MAX_LANDINGS`] per repository.
+//!   holds the change. Each landing is claimed once, the claim goes back
+//!   when the landing fails, and a sweep opens at most [`MAX_LANDINGS`] per
+//!   repository.
+//!
+//! A branch is still read, so never dead, while an open pull request comes
+//! from it, while it is protected, or once it was the head of more than one
+//! merged pull request: a long-lived branch such as `develop`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -143,19 +150,48 @@ pub fn live_by_name(base: &str, default: &str, release: Option<&str>) -> bool {
     base == default || Some(base) == release
 }
 
-/// Pure: the branches whose pull request merged, by branch: the earliest
-/// merge of each (a branch reused later was dead from that merge on).
+/// Pure: the branches whose pull request merged, by branch. A branch that
+/// was the head of more than one merged pull request is a long-lived one
+/// (a `develop` released into `main` again and again) that keeps taking
+/// work, never a stacked base: it is left out.
 pub fn dead_branches(closed: &[Value]) -> BTreeMap<String, Merged> {
     let mut out: BTreeMap<String, Merged> = BTreeMap::new();
+    let mut reused: Vec<String> = Vec::new();
     for m in closed.iter().filter_map(merged_of) {
-        match out.get(&m.branch) {
-            Some(had) if had.merged_at <= m.merged_at => {}
-            _ => {
-                out.insert(m.branch.clone(), m);
-            }
+        if out.get(&m.branch).is_some_and(|had| had.number != m.number) {
+            reused.push(m.branch.clone());
+        } else {
+            out.insert(m.branch.clone(), m);
         }
     }
+    for b in reused {
+        out.remove(&b);
+    }
     out
+}
+
+/// Pure: an open pull request from `branch` (in this repository) carries
+/// it on, so the branch is still read whatever merged from it before.
+pub fn carried_on(branch: &str, open: &[Value]) -> bool {
+    !branch.is_empty()
+        && open
+            .iter()
+            .any(|p| same_repo(p) && s(p, "/head/ref") == branch)
+}
+
+/// Pure: may the stack code act on what sits on `under`'s branch? Always
+/// when CoderHelm opened `under`; for a person's only where the
+/// repository's `retarget_stacked` setting says so.
+pub fn may_act_on(under: &Merged, setting: bool) -> bool {
+    is_own(&under.author) || setting
+}
+
+/// A branch whose pull request merged is still read when an open pull
+/// request carries it on or the branch is protected (a long-lived branch
+/// the team keeps). A failed protection lookup counts as read: nothing is
+/// moved or landed on a guess.
+async fn still_read<R: Repo + ?Sized>(r: &R, branch: &str, open: &[Value]) -> bool {
+    carried_on(branch, open) || r.protected(branch).await
 }
 
 /// Pure: where a pull request based on `base` belongs: along the merged
@@ -193,8 +229,13 @@ pub struct Lost {
 /// Pure: the lost merges among `closed` (merged by anyone so far; the
 /// caller keeps the ones CoderHelm merged): merged inside the window into a
 /// branch whose own pull request had merged before.
-pub fn lost(closed: &[Value], now: i64, default: &str, release: Option<&str>) -> Vec<Lost> {
-    let dead = dead_branches(closed);
+pub fn lost(
+    closed: &[Value],
+    dead: &BTreeMap<String, Merged>,
+    now: i64,
+    default: &str,
+    release: Option<&str>,
+) -> Vec<Lost> {
     let mut out: Vec<Lost> = closed
         .iter()
         .filter_map(merged_of)
@@ -203,7 +244,7 @@ pub fn lost(closed: &[Value], now: i64, default: &str, release: Option<&str>) ->
         .filter_map(|m| {
             let under = dead.get(&m.into)?.clone();
             (under.merged_at < m.merged_at).then(|| Lost {
-                target: live_base(&under.into, default, release, &dead),
+                target: live_base(&under.into, default, release, dead),
                 under,
                 pr: m,
             })
@@ -252,6 +293,13 @@ pub fn land_body(l: &Lost) -> String {
         into = l.under.into,
         target = l.target,
     )
+}
+
+/// The lost pull request's number in a `land#N` claim key.
+fn land_number(key: &str) -> u64 {
+    key.strip_prefix("land#")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The claim that makes one landing pull request per lost merge, ever.
@@ -317,8 +365,12 @@ pub trait Repo: Send + Sync {
     /// branch it was stacked on) picked onto `l.target`, on `branch`.
     async fn pick(&self, l: &Lost, branch: &str, message: &str) -> Result<Picked, Error>;
     async fn open_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<u64, Error>;
+    /// Whether the branch is protected; true when that cannot be read.
+    async fn protected(&self, branch: &str) -> bool;
     /// Once per key, ever: false when claimed before.
     async fn claim(&self, key: &str) -> bool;
+    /// Gives a claim back, so a landing that failed is tried again.
+    async fn release(&self, key: &str);
     /// Whether people's merges move what is stacked on them too.
     fn retarget_setting(&self) -> bool;
 }
@@ -368,7 +420,21 @@ pub async fn on_merged<R: Repo + ?Sized>(r: &R, merged: &Value) -> Result<AfterM
     let branch = s(merged, "/head/ref").to_string();
     let to = s(merged, "/base/ref").to_string();
     let open = r.open_pulls().await?;
-    for pr in stacked_on(&open, &branch) {
+    let stacked = stacked_on(&open, &branch);
+    // A long-lived branch merging (a `develop` released into `main`) is
+    // still read: what is based on it stays.
+    if !stacked.is_empty() && still_read(r, &branch, &open).await {
+        return Ok(out);
+    }
+    if !stacked.is_empty() {
+        // The merge itself counts even before GitHub's list shows it.
+        let mut from = r.closed_from(&branch).await?;
+        from.push(merged.clone());
+        if !dead_branches(&from).contains_key(&branch) {
+            return Ok(out);
+        }
+    }
+    for pr in stacked {
         match move_one(r, pr, &to).await {
             Ok(m) => out.moved.push(m),
             Err(e) => {
@@ -396,12 +462,27 @@ pub enum Gate {
     Live,
     /// The base was a merged pull request's branch: moved to `to`.
     Moved { under: u64, moved: Moved },
+    /// The base was the branch of a person's merged pull request and the
+    /// repository's `retarget_stacked` setting is off: not merged into, and
+    /// not moved either. The gate waits for a person to move it.
+    Held { under: u64, to: String },
+}
+
+/// The merge gate's status line for a pull request it holds.
+pub fn held_line(from: &str, under: u64, to: &str) -> String {
+    format!(
+        "`{from}` is the branch of #{under}, which already merged into `{to}`, so nothing \
+         merged into `{from}` reaches `{to}`. CoderHelm does not merge here; move this pull \
+         request to `{to}` (or turn on `retarget_stacked` to let CoderHelm move it)"
+    )
 }
 
 /// The merge gate, before merging: a base that is not the default branch
-/// (nor the release branch) and is the head of a pull request that already
-/// merged is never merged into. The pull request moves first and the gate
-/// waits for the review there.
+/// (nor the release branch), is the head of a pull request that already
+/// merged, and is no longer read (no open pull request carries it on, and
+/// it is not protected) is never merged into. The pull request moves first
+/// and the gate waits for the review there; where the merged pull request
+/// was a person's and the repository's setting is off, it is held instead.
 pub async fn gate<R: Repo + ?Sized>(r: &R, pr: &Value) -> Result<Gate, Error> {
     let base = s(pr, "/base/ref");
     let default = match s(pr, "/base/repo/default_branch") {
@@ -413,6 +494,7 @@ pub async fn gate<R: Repo + ?Sized>(r: &R, pr: &Value) -> Result<Gate, Error> {
         return Ok(Gate::Live);
     }
     let mut dead: BTreeMap<String, Merged> = BTreeMap::new();
+    let mut open: Option<Vec<Value>> = None;
     let mut at = base.to_string();
     for _ in 0..MAX_HOPS {
         if live_by_name(&at, &default, release.as_deref()) {
@@ -422,15 +504,76 @@ pub async fn gate<R: Repo + ?Sized>(r: &R, pr: &Value) -> Result<Gate, Error> {
         let Some(m) = dead_branches(&closed).remove(&at) else {
             break;
         };
+        if open.is_none() {
+            open = Some(r.open_pulls().await?);
+        }
+        if still_read(r, &at, open.as_deref().unwrap_or(&[])).await {
+            break;
+        }
         at = m.into.clone();
         dead.insert(m.branch.clone(), m);
     }
-    let Some(under) = dead.get(base).map(|m| m.number) else {
+    let Some(under) = dead.get(base).cloned() else {
         return Ok(Gate::Live);
     };
     let to = live_base(base, &default, release.as_deref(), &dead);
+    if !may_act_on(&under, r.retarget_setting()) {
+        return Ok(Gate::Held {
+            under: under.number,
+            to,
+        });
+    }
     let moved = move_one(r, pr, &to).await?;
-    Ok(Gate::Moved { under, moved })
+    Ok(Gate::Moved {
+        under: under.number,
+        moved,
+    })
+}
+
+/// Pure: the dead branches something still looks up: the base of an open
+/// pull request, the branch a merge went into, or a hop on a chain.
+fn looked_up(dead: &BTreeMap<String, Merged>, open: &[Value], closed: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = open
+        .iter()
+        .map(|p| s(p, "/base/ref").to_string())
+        .chain(closed.iter().filter_map(merged_of).map(|m| m.into))
+        .chain(dead.values().map(|m| m.into.clone()))
+        .filter(|n| dead.contains_key(n))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How one landing went.
+enum Landing {
+    Already,
+    Conflict,
+    Opened(u64),
+}
+
+/// Picks a lost change onto its target and opens its landing pull request.
+/// A landing branch left without a pull request is deleted again.
+async fn land<R: Repo + ?Sized>(r: &R, l: &Lost) -> Result<Landing, Error> {
+    match r
+        .pick(l, &land_branch(l.pr.number), &land_message(l))
+        .await?
+    {
+        Picked::Already => Ok(Landing::Already),
+        Picked::Conflict => Ok(Landing::Conflict),
+        Picked::Branch(b) => match r
+            .open_pr(&land_title(l), &land_body(l), &b, &l.target)
+            .await
+        {
+            Ok(n) => Ok(Landing::Opened(n)),
+            Err(e) => {
+                if let Err(d) = r.delete_branch(&b).await {
+                    warn!(branch = %b, error = %d, "Lost merge: could not delete the landing branch left without a pull request");
+                }
+                Err(e)
+            }
+        },
+    }
 }
 
 /// What one repository's sweep did.
@@ -443,6 +586,8 @@ pub struct Swept {
     pub already: Vec<u64>,
     /// Lost pull requests whose change conflicts with the target.
     pub conflicts: Vec<u64>,
+    /// Lost pull requests whose landing failed this sweep (claim given back).
+    pub failed: Vec<u64>,
 }
 
 /// The backstop for one repository: open pull requests still based on a
@@ -454,7 +599,13 @@ pub async fn sweep_repo<R: Repo + ?Sized>(r: &R, now: i64) -> Result<Swept, Erro
     let release = r.release_branch().await;
     let open = r.open_pulls().await?;
     let closed = r.closed_pulls().await?;
-    let dead = dead_branches(&closed);
+    let mut dead = dead_branches(&closed);
+    // A branch still read is not dead, whatever merged from it before.
+    for b in looked_up(&dead, &open, &closed) {
+        if still_read(r, &b, &open).await {
+            dead.remove(&b);
+        }
+    }
     let setting = r.retarget_setting();
     let mut moved = 0;
     for pr in &open {
@@ -465,7 +616,7 @@ pub async fn sweep_repo<R: Repo + ?Sized>(r: &R, now: i64) -> Result<Swept, Erro
         let Some(under) = dead.get(base) else {
             continue;
         };
-        if !(is_own(&under.author) || setting) || moved >= MAX_RETARGETS {
+        if !may_act_on(under, setting) || moved >= MAX_RETARGETS {
             continue;
         }
         let to = live_base(base, &default, release.as_deref(), &dead);
@@ -480,41 +631,49 @@ pub async fn sweep_repo<R: Repo + ?Sized>(r: &R, now: i64) -> Result<Swept, Erro
         }
     }
     let mut landed = 0;
-    for l in lost(&closed, now, &default, release.as_deref()) {
+    for l in lost(&closed, &dead, now, &default, release.as_deref()) {
         if landed >= MAX_LANDINGS {
             break;
         }
         // Only a merge CoderHelm made is CoderHelm's to land.
-        let full = r.pull(l.pr.number).await?;
+        let full = match r.pull(l.pr.number).await {
+            Ok(full) => full,
+            Err(e) => {
+                warn!(pr = l.pr.number, error = %e, "Lost merge: could not read the pull request; tried again next sweep");
+                continue;
+            }
+        };
         if !is_own(s(&full, "/merged_by/login")) {
             continue;
         }
-        if !r.claim(&format!("land#{}", l.pr.number)).await {
+        let key = format!("land#{}", l.pr.number);
+        if !r.claim(&key).await {
             continue;
         }
         landed += 1;
-        match r
-            .pick(&l, &land_branch(l.pr.number), &land_message(&l))
-            .await?
-        {
-            Picked::Already => {
+        match land(r, &l).await {
+            Ok(Landing::Already) => {
                 info!(pr = l.pr.number, target = %l.target, "Lost merge: the target already holds the change");
                 out.already.push(l.pr.number);
             }
-            Picked::Conflict => {
+            Ok(Landing::Conflict) => {
                 warn!(pr = l.pr.number, target = %l.target, "Lost merge: its change conflicts with the target; nothing opened");
                 out.conflicts.push(l.pr.number);
             }
-            Picked::Branch(b) => {
-                let n = r
-                    .open_pr(&land_title(&l), &land_body(&l), &b, &l.target)
-                    .await?;
+            Ok(Landing::Opened(n)) => {
                 info!(
                     pr = l.pr.number,
                     landing = n,
                     "Lost merge: landing pull request opened"
                 );
                 out.landed.push((l.pr.number, n));
+            }
+            Err(e) => {
+                // Nothing final happened: the claim goes back, so the next
+                // sweep tries this landing again.
+                r.release(&key).await;
+                warn!(pr = l.pr.number, error = %e, "Lost merge: landing failed; tried again next sweep");
+                out.failed.push(l.pr.number);
             }
         }
     }
@@ -682,6 +841,9 @@ impl Repo for GhRepo<'_> {
             return Ok(Picked::Already);
         }
         let commit = gh.put_commit(owner, repo, message, &tree, &[onto]).await?;
+        // A landing branch an earlier failed try left behind: the claim on
+        // this landing is ours, so no pull request comes from it.
+        let _ = gh.delete_branch(owner, repo, branch).await;
         gh.create_branch(owner, repo, branch, &commit).await?;
         Ok(Picked::Branch(branch.to_string()))
     }
@@ -694,20 +856,40 @@ impl Repo for GhRepo<'_> {
         Ok(pr["number"].as_u64().unwrap_or(0))
     }
 
+    async fn protected(&self, branch: &str) -> bool {
+        match self
+            .github
+            .branch_is_protected(self.owner, self.repo, branch)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(%branch, error = %e, "Stack: could not read the branch's protection; left as it is");
+                true
+            }
+        }
+    }
+
     async fn claim(&self, key: &str) -> bool {
-        let n: u64 = key
-            .strip_prefix("land#")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
         common::claim::claim(
             &self.state.dynamo,
             &self.state.config.settings_table_name,
             self.team_id,
-            &land_claim_sk(self.owner, self.repo, n),
+            &land_claim_sk(self.owner, self.repo, land_number(key)),
             LAND_CLAIM_SECS,
         )
         .await
             == common::claim::Claim::Won
+    }
+
+    async fn release(&self, key: &str) {
+        common::claim::release(
+            &self.state.dynamo,
+            &self.state.config.settings_table_name,
+            self.team_id,
+            &land_claim_sk(self.owner, self.repo, land_number(key)),
+        )
+        .await
     }
 
     fn retarget_setting(&self) -> bool {
@@ -795,12 +977,14 @@ pub(crate) async fn sweep(
                     if !done.moved.is_empty()
                         || !done.landed.is_empty()
                         || !done.conflicts.is_empty()
+                        || !done.failed.is_empty()
                     {
                         report.push(format!(
-                            "{owner}/{repo}: moved {:?}, landed {:?}, conflicts {:?}",
+                            "{owner}/{repo}: moved {:?}, landed {:?}, conflicts {:?}, failed {:?}",
                             done.moved.iter().map(|m| m.pr).collect::<Vec<_>>(),
                             done.landed,
-                            done.conflicts
+                            done.conflicts,
+                            done.failed
                         ));
                     }
                 }

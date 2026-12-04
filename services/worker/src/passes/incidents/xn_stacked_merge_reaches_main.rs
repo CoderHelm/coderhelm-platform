@@ -17,11 +17,16 @@
 //! own conflict path), and it is reviewed there; CoderHelm's branch goes
 //! once nothing is based on it. The gate never merges into a base that is
 //! not the default (or release) branch and is a merged pull request's
-//! branch: it moves the pull request and waits for the review. The watch
+//! branch nothing reads any more: it moves the pull request and waits for
+//! the review, or holds it for a person where the merged pull request was a
+//! person's and the setting is off. A branch an open pull request comes
+//! from, a protected one, or one merged from more than once (a long-lived
+//! `develop`) is still read. The watch
 //! sweep moves what is still based on such a branch, and for a change
 //! CoderHelm merged into one in the last 30 days opens one
 //! "Land #N on main" pull request, claimed once and capped per sweep, and
-//! none when `main` already holds the change.
+//! none when `main` already holds the change; a landing that fails gives
+//! its claim back and is tried again next sweep.
 //!
 //! The replays run the stack's own code against an invented repository:
 //! branches are sets of changes, a squash merge adds the head's changes to
@@ -53,6 +58,10 @@ struct World {
     claims: HashSet<String>,
     deleted: Vec<String>,
     retarget_setting: bool,
+    protected: BTreeSet<String>,
+    /// Picks and pull request openings that fail (a GitHub 5xx), in turn.
+    fail_picks: usize,
+    fail_opens: usize,
 }
 
 struct Fake(Mutex<World>);
@@ -200,6 +209,10 @@ impl Repo for Fake {
     }
     async fn pick(&self, l: &Lost, branch: &str, _message: &str) -> Result<Picked, Error> {
         let mut w = self.0.lock().unwrap();
+        if w.fail_picks > 0 {
+            w.fail_picks -= 1;
+            return Err("502 Bad Gateway".into());
+        }
         let own: BTreeSet<String> = w.commits[&l.pr.head_sha]
             .difference(&w.commits[&l.under.head_sha])
             .cloned()
@@ -216,6 +229,10 @@ impl Repo for Fake {
     }
     async fn open_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<u64, Error> {
         let mut w = self.0.lock().unwrap();
+        if w.fail_opens > 0 {
+            w.fail_opens -= 1;
+            return Err("502 Bad Gateway".into());
+        }
         let n = 100 + w.prs.len() as u64;
         w.open_pr(n, head, base, BOT);
         let p = w.pr_mut(n);
@@ -223,8 +240,14 @@ impl Repo for Fake {
         p["body"] = json!(body);
         Ok(n)
     }
+    async fn protected(&self, branch: &str) -> bool {
+        self.0.lock().unwrap().protected.contains(branch)
+    }
     async fn claim(&self, key: &str) -> bool {
         self.0.lock().unwrap().claims.insert(key.to_string())
+    }
+    async fn release(&self, key: &str) {
+        self.0.lock().unwrap().claims.remove(key);
     }
     fn retarget_setting(&self) -> bool {
         self.0.lock().unwrap().retarget_setting
@@ -253,7 +276,7 @@ async fn gate_merges(f: &Fake, n: u64, at: i64) -> bool {
             f.0.lock().unwrap().squash(n, BOT, at);
             true
         }
-        Gate::Moved { .. } => false,
+        Gate::Moved { .. } | Gate::Held { .. } => false,
     }
 }
 
@@ -468,6 +491,175 @@ async fn landings_are_only_coderhelms_merges_inside_the_window_and_capped() {
     assert_eq!(first.landed.len(), dead_base::MAX_LANDINGS);
     let second = dead_base::sweep_repo(&f, NOW).await.unwrap();
     assert_eq!(second.landed.len(), 5 - dead_base::MAX_LANDINGS);
+}
+
+#[tokio::test]
+async fn the_gate_holds_a_persons_merged_base_until_the_setting_says_move() {
+    let f = stacked(PERSON);
+    f.0.lock().unwrap().squash(1, PERSON, NOW - 2 * DAY);
+
+    let pr = f.0.lock().unwrap().pr(2).clone();
+    match dead_base::gate(&f, &pr).await.unwrap() {
+        Gate::Held { under, to } => assert_eq!((under, to.as_str()), (1, "main")),
+        other => panic!("held, not {other:?}"),
+    }
+    {
+        let w = f.0.lock().unwrap();
+        assert_eq!(
+            w.pr(2)["state"],
+            "open",
+            "never merged into the dead branch"
+        );
+        assert_eq!(
+            w.pr(2)["base"]["ref"],
+            "coderhelm/feature-a",
+            "and not moved: a person's stack is theirs"
+        );
+        assert!(w.reviewed.is_empty());
+    }
+    // The sweep leaves it too.
+    assert!(dead_base::sweep_repo(&f, NOW)
+        .await
+        .unwrap()
+        .moved
+        .is_empty());
+
+    f.0.lock().unwrap().retarget_setting = true;
+    let pr = f.0.lock().unwrap().pr(2).clone();
+    assert!(matches!(
+        dead_base::gate(&f, &pr).await.unwrap(),
+        Gate::Moved { under: 1, .. }
+    ));
+    assert_eq!(f.0.lock().unwrap().pr(2)["base"]["ref"], "main");
+}
+
+/// `develop` is released into `main` by a person's pull request, and
+/// CoderHelm's feature pull requests keep targeting `develop`.
+fn released_develop() -> Fake {
+    let mut w = World::default();
+    let root = w.commit(["m0".to_string()].into());
+    w.branches.insert("main".to_string(), root);
+    w.branch_with("develop", "main", &["d1"]);
+    w.open_pr(1, "develop", "main", PERSON);
+    w.squash(1, PERSON, NOW - 5 * DAY);
+    w.branch_with("coderhelm/feature-x", "develop", &["x1"]);
+    w.open_pr(2, "coderhelm/feature-x", "develop", BOT);
+    w.retarget_setting = true;
+    Fake(Mutex::new(w))
+}
+
+async fn develop_stays(f: &Fake) {
+    assert!(
+        gate_merges(f, 2, NOW - DAY).await,
+        "merged into develop as asked"
+    );
+    {
+        let w = f.0.lock().unwrap();
+        assert_eq!(w.pr(2)["base"]["ref"], "develop");
+        assert!(w.content("develop").contains("x1"));
+    }
+    let done = dead_base::sweep_repo(f, NOW).await.unwrap();
+    assert!(done.moved.is_empty(), "nothing moved off develop");
+    assert!(
+        done.landed.is_empty() && done.already.is_empty() && done.failed.is_empty(),
+        "a merge into develop is not lost"
+    );
+}
+
+#[tokio::test]
+async fn a_protected_long_lived_base_is_still_read() {
+    let f = released_develop();
+    f.0.lock().unwrap().protected.insert("develop".to_string());
+    develop_stays(&f).await;
+}
+
+#[tokio::test]
+async fn a_base_an_open_pull_request_carries_on_is_still_read() {
+    let f = released_develop();
+    // The next release is already open from develop.
+    f.0.lock().unwrap().open_pr(3, "develop", "main", PERSON);
+    develop_stays(&f).await;
+}
+
+#[tokio::test]
+async fn a_branch_merged_from_more_than_once_is_long_lived() {
+    let f = released_develop();
+    {
+        let mut w = f.0.lock().unwrap();
+        w.branch_with("develop", "develop", &["d2"]);
+        w.open_pr(3, "develop", "main", PERSON);
+        w.squash(3, PERSON, NOW - 3 * DAY);
+    }
+    develop_stays(&f).await;
+}
+
+#[tokio::test]
+async fn a_long_lived_release_merging_moves_nothing_based_on_it() {
+    // Protected develop released: what targets develop stays there.
+    let f = released_develop();
+    f.0.lock().unwrap().protected.insert("develop".to_string());
+    let release = f.0.lock().unwrap().pr(1).clone();
+    let done = dead_base::on_merged(&f, &release).await.unwrap();
+    assert!(done.moved.is_empty() && !done.deleted);
+    assert_eq!(f.0.lock().unwrap().pr(2)["base"]["ref"], "develop");
+
+    // Unprotected, but released a second time: long-lived all the same.
+    let f = released_develop();
+    {
+        let mut w = f.0.lock().unwrap();
+        w.branch_with("develop", "develop", &["d2"]);
+        w.open_pr(3, "develop", "main", PERSON);
+        w.squash(3, PERSON, NOW - DAY);
+    }
+    let release = f.0.lock().unwrap().pr(3).clone();
+    let done = dead_base::on_merged(&f, &release).await.unwrap();
+    assert!(done.moved.is_empty());
+    assert_eq!(f.0.lock().unwrap().pr(2)["base"]["ref"], "develop");
+}
+
+#[tokio::test]
+async fn a_failed_landing_gives_its_claim_back_and_lands_next_sweep() {
+    // Opening the landing pull request fails once.
+    let f = lost_merge();
+    f.0.lock().unwrap().fail_opens = 1;
+    let first = dead_base::sweep_repo(&f, NOW).await.unwrap();
+    assert!(first.landed.is_empty());
+    assert_eq!(first.failed, vec![2]);
+    {
+        let w = f.0.lock().unwrap();
+        assert!(w.claims.is_empty(), "the claim goes back");
+        assert!(
+            !w.branches.contains_key("coderhelm/land-2"),
+            "no landing branch left without a pull request"
+        );
+    }
+    let second = dead_base::sweep_repo(&f, NOW).await.unwrap();
+    assert_eq!(second.landed.len(), 1);
+    assert_eq!(second.landed[0].0, 2);
+
+    // The pick fails once, for the first of two lost merges: the other
+    // still lands in the same sweep, and the first one next sweep.
+    let f = lost_merge();
+    {
+        let mut w = f.0.lock().unwrap();
+        w.branch_with("coderhelm/extra", "coderhelm/feature-a", &["e1"]);
+        w.open_pr(3, "coderhelm/extra", "coderhelm/feature-a", BOT);
+        w.squash(3, BOT, NOW - DAY);
+        w.fail_picks = 1;
+    }
+    let first = dead_base::sweep_repo(&f, NOW).await.unwrap();
+    assert_eq!(first.failed, vec![2]);
+    assert_eq!(
+        first.landed.iter().map(|l| l.0).collect::<Vec<_>>(),
+        vec![3]
+    );
+    let second = dead_base::sweep_repo(&f, NOW).await.unwrap();
+    assert_eq!(
+        second.landed.iter().map(|l| l.0).collect::<Vec<_>>(),
+        vec![2]
+    );
+    let third = dead_base::sweep_repo(&f, NOW).await.unwrap();
+    assert!(third.landed.is_empty(), "each landing once");
 }
 
 #[test]
