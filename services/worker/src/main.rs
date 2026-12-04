@@ -694,7 +694,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         }
         models::WorkerMessage::Review(msg) => {
             info!(team_id = %msg.team_id, repo = %format!("{}/{}", msg.repo_owner, msg.repo_name), pr = msg.pr_number, "Reviewing PR from label");
-            if let Err(e) = passes::review_pr::run(&state, msg).await {
+            // The job's model spend, for its session page.
+            let tally = std::sync::Arc::new(common::usage::SpendTally::default());
+            if let Err(e) =
+                common::usage::with_spend_tally(tally, passes::review_pr::run(&state, msg)).await
+            {
                 error!("Review failed: {e:?}");
             }
         }

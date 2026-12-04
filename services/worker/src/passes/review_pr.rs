@@ -968,6 +968,35 @@ impl LiveJob {
         self.session().opened = true;
     }
 
+    /// Add what the job's model calls cost since it last did to its session.
+    async fn add_cost(&self, state: &WorkerState, team_id: &str) {
+        common::review_session::add_cost(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team_id,
+            &self.id,
+            common::usage::take_spend_tally(),
+        )
+        .await;
+    }
+
+    /// The verification run, on the session page.
+    async fn verification(
+        &self,
+        state: &WorkerState,
+        msg: &ReviewMessage,
+        v: &common::review_session::VerificationRecord,
+    ) {
+        common::review_session::note_verification(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &msg.team_id,
+            &self.id,
+            v,
+        )
+        .await;
+    }
+
     /// One more step in the session. `detail` may be empty.
     async fn step(&self, state: &WorkerState, msg: &ReviewMessage, text: &str, detail: &str) {
         common::review_session::step(
@@ -1312,7 +1341,7 @@ impl LiveJob {
             Finished::Continuing { reason, .. } => (
                 rs::STATUS_DONE,
                 Some(*reason),
-                format!("This step's part is done; the review goes on: {reason}"),
+                format!("Read this part; the review goes on in its next part: {reason}"),
                 CheckEnd::Retrying { reason },
             ),
         };
@@ -1343,6 +1372,18 @@ impl LiveJob {
                 title,
                 reason,
             };
+        }
+        // What it cost, and that a review read in parts goes on, are on the
+        // session before it reads as ended.
+        self.add_cost(state, &msg.team_id).await;
+        if matches!(how, Finished::Continuing { .. }) {
+            rs::note_goes_on(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &msg.team_id,
+                &self.id,
+            )
+            .await;
         }
         rs::close(
             &state.dynamo,
@@ -1446,8 +1487,12 @@ pub async fn run(
         return Ok(());
     }
     let job = LiveJob::start();
+    let team_id = msg.team_id.clone();
     let mut reviewed_head = msg.head_sha.clone();
-    match run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await {
+    // What the job spends is added to its session as it ends (the caller
+    // holds the tally); what it spent after that, such as a reply posted
+    // after the review, is added here.
+    let out = match run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await {
         Ok(Outcome::Done { posted, .. }) => {
             job.finished(state, &msg, common::review_live::Finished::Done)
                 .await;
@@ -1509,7 +1554,9 @@ pub async fn run(
             review_failed(state, &carried, &reviewed_head, &e.to_string(), limit, &job).await;
             Ok(())
         }
-    }
+    };
+    job.add_cost(state, &team_id).await;
+    out
 }
 
 /// The job that goes on with a review read in parts: pinned to the head it
@@ -4350,8 +4397,16 @@ async fn run_once(
             // Only a check or test the change made fail holds the merge; a
             // run CoderHelm couldn't make is said once, as its own problem.
             verify_failed = v.blocks();
+            live_job.verification(state, &msg, &v.record).await;
             verify_md = v.md;
         }
+    } else {
+        // The session page says checks are off, not that none were found.
+        let off = common::review_session::VerificationRecord {
+            outcome: common::review_session::VERIFY_OFF.to_string(),
+            ..Default::default()
+        };
+        live_job.verification(state, &msg, &off).await;
     }
 
     // Verdict: always APPROVE or REQUEST_CHANGES. Changes are requested for
