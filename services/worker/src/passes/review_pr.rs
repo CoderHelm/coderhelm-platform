@@ -2481,9 +2481,6 @@ async fn run_once(
 
     let self_authored = pr_author.contains("coderhelm");
     let standing = super::review_sweep::standing_review(&records);
-    // Where a re-review ask made in a thread is answered, if it is answered
-    // from the standing verdict.
-    let asked_in = msg.reply_to_comment_id;
 
     // What the person's comment asks for, read by a model in context: an
     // ask for another look or for the approval gets a formal review of the
@@ -2925,47 +2922,10 @@ async fn run_once(
     {
         changed_since.push(super::review_fingerprint::Changed::Reviewer);
     }
-    // A person asked again and nothing changed: the standing verdict is the
-    // answer, with no model review, and the threads stay as they are.
-    if super::review_policy::answers_from_standing(
-        &msg.trigger,
-        &changed_since,
-        review_before.is_some(),
-    ) {
-        if let Some(prev) = &review_before {
-            info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, verdict = %prev.verdict, "Re-review ask with nothing changed — answered from the standing verdict, no model review");
-            let answer =
-                super::review_policy::standing_answer(&head_sha, &prev.verdict, &prev.holding);
-            let mut asked = msg.clone();
-            asked.reply_to_comment_id = asked_in;
-            send_reply(
-                state,
-                &github,
-                &asked,
-                live_job,
-                &head_sha,
-                &answer,
-                "",
-                &[],
-                &usage,
-            )
-            .await?;
-            live_job
-                .step(
-                    state,
-                    &msg,
-                    "Nothing changed: answered from the standing verdict",
-                    "",
-                )
-                .await;
-            live_job.answered(
-                &head_sha,
-                "Nothing the verdict rests on changed since CoderHelm's last review of this \
-                 commit, so it answered from that verdict without reviewing again.",
-            );
-            return Ok(DONE);
-        }
-    }
+    // A person who asks for a re-review gets a fresh model review, even when
+    // nothing the verdict rests on changed: asking means they want a real
+    // second look. Automatic triggers on a reviewed commit return its verdict
+    // before any model work (`review_policy::start`).
 
     // A person's re-review ask and a push review of the same commit used to
     // run together and post opposite verdicts seconds apart. The ask takes

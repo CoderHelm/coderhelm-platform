@@ -21,11 +21,13 @@
 //! review that answers it swaps 👀 for 🚀. A refused one gets one short
 //! reply saying why. A re-review ask that comes while an identical review
 //! of the commit is running is answered by that review's verdict: two quick
-//! asks are one review, never zero. An edit that makes a comment a command
-//! runs it, under its own job key.
+//! asks are one review, never zero. A person's re-review ask is always a
+//! fresh model review, even when nothing on the commit changed; only
+//! automatic triggers return the standing verdict without one. An edit that
+//! makes a comment a command runs it, under its own job key.
 
 use super::fixture::fn_src;
-use crate::passes::review_policy::claim_still_running;
+use crate::passes::review_policy::{claim_still_running, start, Start};
 use crate::passes::review_sweep::ReviewRecord;
 use common::address::{ask_added_by_edit, ask_key, parse_ask};
 use common::review_ack::{
@@ -265,6 +267,25 @@ async fn two_quick_asks_are_one_review_never_zero() {
         &done,
         HEAD
     ));
+}
+
+#[test]
+fn a_persons_reask_is_a_fresh_review_even_when_nothing_changed() {
+    // The commit was reviewed and nothing it rests on changed since.
+    let done = vec![record(HEAD, "2030-05-02T10:06:00Z")];
+    // A person asking, by comment or by GitHub's re-request: a fresh review.
+    assert_eq!(start("reply", HEAD, "", &done), Start::Review);
+    assert_eq!(start("rerequest", HEAD, "", &done), Start::Review);
+    // An automatic trigger keeps the cheap path: the verdict stands.
+    assert!(matches!(
+        start("synchronize", HEAD, "", &done),
+        Start::ReturnExisting { .. }
+    ));
+    // No path in the review answers a person's ask from the standing
+    // verdict without a model review.
+    let once = fn_src(reviewer(), "async fn run_once(");
+    assert!(!once.contains("standing_answer("));
+    assert!(!once.contains("answers_from_standing("));
 }
 
 #[test]
