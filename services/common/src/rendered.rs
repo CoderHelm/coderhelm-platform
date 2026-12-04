@@ -175,11 +175,26 @@ static RUN_ON: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^:\n]{1,80}: [^:\n]{1,200}: [^:\n]{1,200}: ").expect("regex"));
 
 /// What in `text` a person shouldn't be shown, or `None`: an empty slot
-/// ([`empty_slot`]), a hand-off of work CoderHelm does itself, a template
-/// plural ("file(s)"), a bracketed internal key, or clauses run together
-/// with colons. Code spans are taken out first, so a command or a name in
+/// ([`empty_slot`]), a claim that CoderHelm can't see, open, access or
+/// confirm something (`repo_reach::claim`: every repository of the team's
+/// installation is readable, so with no refusal from a tool the claim is a
+/// guess), a hand-off of work CoderHelm does itself, a template plural
+/// ("file(s)"), a bracketed internal key, or clauses run together with
+/// colons. Code spans are taken out first, so a command or a name in
 /// backticks never trips it.
 pub fn person_text(text: &str) -> Option<String> {
+    person_text_after(text, &[])
+}
+
+/// [`person_text`] for text written in a turn whose tool calls returned
+/// `refusals`: a line saying a read was refused stands when it names that
+/// repository or path and the refusal (`repo_reach::allowed`).
+pub fn person_text_after(text: &str, refusals: &[crate::repo_reach::Refusal]) -> Option<String> {
+    if let Err(line) = crate::repo_reach::allowed(text, refusals) {
+        return Some(format!(
+            "a claim CoderHelm can't see or confirm something, with no refusal to show for it: {line}"
+        ));
+    }
     if let Some(gap) = empty_slot(text) {
         return Some(gap);
     }

@@ -2031,6 +2031,7 @@ fn all_tools() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
+        super::mode_repair::set_mode_tool(),
     ]
 }
 
@@ -2356,7 +2357,7 @@ fn checks_outcome(passed: bool, codes: &[Option<i32>]) -> LogOutcome {
 fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "batch_write" | "restore_file"
+        "write_file" | "edit_file" | "batch_write" | "restore_file" | "set_mode"
     )
 }
 
@@ -3092,11 +3093,53 @@ impl<'a> WriteToolExecutor<'a> {
                     .insert(format!("{}:{}", self.branch, path), content.clone())
                     .await;
                 self.task_tracker.mark_files_done(&[path]).await;
+                // The mode comes from the same ref as the bytes.
+                let mode = super::mode_repair::restore_mode(
+                    &self.github,
+                    (&self.owner, &self.repo, &self.branch),
+                    path,
+                    from_ref,
+                    &self.commit_message(&format!("Restore the mode of {path} from {from_ref}")),
+                )
+                .await
+                .unwrap_or_default();
                 note(LogOutcome::ok(format!("restored from {from_ref}")));
                 Ok(json!(format!(
-                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context",
+                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context.{mode}",
                     content.len()
                 )))
+            }
+            super::mode_repair::SET_MODE => {
+                let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if is_protected_path(path) {
+                    note(LogOutcome::soft_fail(
+                        "mode not set: a protected CI/CD file",
+                    ));
+                    return Ok(json!(format!(
+                        "Cannot modify {path}: CI/CD workflow files are protected."
+                    )));
+                }
+                let message = self.commit_message(&format!("Set the mode of {path}"));
+                match super::mode_repair::set_mode_call(
+                    &self.github,
+                    (&self.owner, &self.repo, &self.branch, &self.base_branch),
+                    input,
+                    &message,
+                )
+                .await
+                {
+                    Ok(said) => {
+                        if said.starts_with("Committed") {
+                            self.mark_written(path.to_string());
+                        }
+                        note(LogOutcome::ok("mode set"));
+                        Ok(json!(said))
+                    }
+                    Err(why) => {
+                        note(LogOutcome::soft_fail(format!("mode not set: {path}")));
+                        Ok(json!(why))
+                    }
+                }
             }
             "run_checks" => self.run_checks_impl().await,
             "run_codegen" => self.run_codegen_impl().await,

@@ -339,6 +339,21 @@ pub async fn converse_document(
     .await
 }
 
+/// The turns a loop gets to look before it answers again, when its answer
+/// claimed it couldn't see something.
+const LOOK_FIRST_TURNS: usize = 12;
+
+fn copy(tools: &[ToolDefinition]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .map(|t| ToolDefinition {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn converse_as(
     state: &crate::WorkerState,
@@ -361,24 +376,52 @@ async fn converse_as(
     // Every call this loop makes is asked of the policy gate first, and a
     // tool the policy would refuse whatever the call is never offered.
     let mut gate = super::policy::gate(state, provider.scope.ctx(agent), opts.deadline);
-    let tools = super::policy::offerable(&mut gate, tools).await;
+    // Every loop offered tools reads every repository of the team's
+    // installation too, and is told so (`reach`): no agent answers from
+    // one repository what another one holds.
+    let reaches = !tools.is_empty() && !provider.scope.team.is_empty();
+    let tools = if reaches {
+        super::reach::offer(tools)
+    } else {
+        copy(tools)
+    };
+    let tools = super::policy::offerable(&mut gate, &tools).await;
+    let access = if reaches {
+        super::reach::access(state, &provider.scope.team).await
+    } else {
+        Err(String::new())
+    };
+    let host = access.as_ref().ok().map(super::reach::Access::host);
+    let reader = host.as_ref().map(|h| {
+        common::repo_read::CodeReader::new(
+            h,
+            access.as_ref().map(|a| a.repos.clone()).unwrap_or_default(),
+        )
+    });
+    let missing = access.as_ref().err().cloned().unwrap_or_default();
+    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing);
+    let system = if reaches {
+        super::reach::prompt(system_prompt)
+    } else {
+        system_prompt.to_string()
+    };
     // A loop on a run whose caller keeps no log of its own is logged here,
     // under the pass the run is in, one file per call (`run_log`).
     let scope = &provider.scope;
     let mut own: Vec<serde_json::Value> = Vec::new();
     let own_log = conversation_log.is_none() && !scope.run_id.is_empty() && !scope.team.is_empty();
-    let log = match conversation_log {
+    let mut log = match conversation_log {
         Some(l) => Some(l),
         None if own_log => Some(&mut own),
         None => None,
     };
-    let out = anthropic::converse_tool_loop(
+    let mut out = anthropic::converse_tool_loop(
         &client,
         model_id,
-        system_prompt,
+        &system,
         messages,
         &tools,
-        tool_executor,
+        &exec,
         &gate,
         usage,
         opts.max_turns,
@@ -386,10 +429,44 @@ async fn converse_as(
         opts.deadline,
         opts.effort,
         observer,
-        log,
+        log.as_deref_mut(),
         form,
     )
     .await;
+    // An answer saying CoderHelm can't see or confirm something, with no
+    // refusal from this loop's tools to show for it, is sent back once to
+    // look first; what still says so is taken out before anyone reads it
+    // (`common::repo_reach`).
+    if let Ok(text) = &out {
+        if let Err(sentence) = common::repo_reach::allowed(text, &exec.refusals()) {
+            tracing::warn!(sentence = %sentence, "An answer claimed it couldn't see something it never tried to read; asking it to look first");
+            if reaches && form == super::llm::AnswerForm::Auto {
+                messages.push((
+                    "user".to_string(),
+                    vec![serde_json::json!({"type": "text", "text": common::repo_reach::look_first(&sentence)})],
+                ));
+                out = anthropic::converse_tool_loop(
+                    &client,
+                    model_id,
+                    &system,
+                    messages,
+                    &tools,
+                    &exec,
+                    &gate,
+                    usage,
+                    LOOK_FIRST_TURNS,
+                    opts.max_tokens,
+                    opts.deadline,
+                    opts.effort,
+                    observer,
+                    log.as_deref_mut(),
+                    form,
+                )
+                .await;
+            }
+            out = out.map(|t| common::repo_reach::strip(&t, &exec.refusals()));
+        }
+    }
     if own_log {
         let step = scope.agent(agent).key();
         let pass = super::run_log::current_pass(&scope.run_id).unwrap_or_else(|| step.to_string());

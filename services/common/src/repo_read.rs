@@ -168,6 +168,42 @@ impl GitHubHost<'_> {
         r
     }
 
+    /// Every repository the installation can read (its default branch with
+    /// each), at most `max`: what an agent's cross-repository tools read
+    /// (`repo_reach`).
+    pub async fn installation_repos(&self, max: usize) -> Result<Vec<RepoInfo>, ReadError> {
+        let mut out = Vec::new();
+        for page in 1..=max.div_ceil(100).max(1) {
+            let url = format!("{GITHUB_API}/installation/repositories?per_page=100&page={page}");
+            let (status, body) = self
+                .send(self.get(&url, "application/vnd.github+json", Limit::Mcp))
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(github_status(status, "the installation's repositories"));
+            }
+            let v: Value = serde_json::from_slice(&body).map_err(|e| {
+                ReadError::Unavailable(format!("GitHub's list of repositories didn't read: {e}"))
+            })?;
+            let rows = v["repositories"].as_array().cloned().unwrap_or_default();
+            for r in &rows {
+                if let Some(full) = r["full_name"].as_str() {
+                    let mut info =
+                        RepoInfo::new(full, r["default_branch"].as_str().unwrap_or("main"));
+                    info.description = r["description"]
+                        .as_str()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(str::to_string);
+                    out.push(info);
+                }
+            }
+            if rows.len() < 100 || out.len() >= max {
+                break;
+            }
+        }
+        out.truncate(max);
+        Ok(out)
+    }
+
     async fn send(&self, req: HttpRequest) -> Result<(u16, Vec<u8>), ReadError> {
         let r = self
             .http
