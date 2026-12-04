@@ -4419,6 +4419,22 @@ impl GitHubClient {
             .await
     }
 
+    /// Takes CoderHelm's reaction `reaction_id` off a comment.
+    pub async fn remove_reaction(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        line: bool,
+        reaction_id: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let kind = if line { "pulls" } else { "issues" };
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/{kind}/comments/{comment_id}/reactions/{reaction_id}"
+        );
+        self.delete_url(&url).await
+    }
+
     /// Add one or more labels to an issue/PR. Additive (GitHub keeps existing
     /// labels) and creates any label that doesn't exist yet. Used to hand a PR
     /// off to the repo's own label-triggered CI (e.g. a deploy workflow).
@@ -7975,5 +7991,40 @@ pub(crate) mod budget_tests {
         assert!(!core_spent(403, Some("core"), Some("12")));
         assert!(!core_spent(403, Some("core"), None));
         assert!(!core_spent(404, Some("core"), Some("0")));
+    }
+}
+
+/// A person's command is answered with the same reaction calls the gateway
+/// acknowledged it with (`common::review_ack`).
+impl common::review_ack::Reactions for GitHubClient {
+    async fn add(
+        &self,
+        owner: &str,
+        repo: &str,
+        ack: &common::review_ack::Ack,
+        content: &str,
+    ) -> Option<u64> {
+        match self
+            .add_reaction(owner, repo, ack.comment_id, ack.line, content)
+            .await
+        {
+            Ok(v) => v["id"].as_u64(),
+            Err(e) => {
+                tracing::warn!(owner, repo, comment = ack.comment_id, error = %e, "Could not react to the comment");
+                None
+            }
+        }
+    }
+
+    async fn remove(
+        &self,
+        owner: &str,
+        repo: &str,
+        ack: &common::review_ack::Ack,
+        id: u64,
+    ) -> bool {
+        self.remove_reaction(owner, repo, ack.comment_id, ack.line, id)
+            .await
+            .is_ok()
     }
 }

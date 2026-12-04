@@ -2152,6 +2152,25 @@ async fn run_once(
         }
     }
 
+    // A person's re-review ask that the running review already answered
+    // (its verdict swapped the ask's 👀 for 🚀) is done: one review for two
+    // quick asks, never zero. An ask it didn't answer goes on.
+    if !resuming_job(&msg) && collapsed_ask(state, &msg).await {
+        info!(pr = msg.pr_number, dedup_key = %msg.dedup_key, "Re-review ask answered by the review that was running when it came");
+        close_waiting_check(
+            state,
+            &github,
+            &msg,
+            "Answered by the review that was running",
+            "Another review of this commit was running when this was asked; its verdict is the \
+             answer.",
+        )
+        .await;
+        live_job
+            .not_posted("answered by the review of this commit that was running when it was asked");
+        return Ok(DONE);
+    }
+
     // The commit's check, queued when the review was scheduled, shows the
     // job in progress from its first step; every ending below completes it.
     live_job.start_check(state, &github, &msg).await;
@@ -2509,9 +2528,6 @@ async fn run_once(
 
     let self_authored = pr_author.contains("coderhelm");
     let standing = super::review_sweep::standing_review(&records);
-    // Where a re-review ask made in a thread is answered, if it is answered
-    // from the standing verdict.
-    let asked_in = msg.reply_to_comment_id;
 
     // What the person's comment asks for, read by a model in context: an
     // ask for another look or for the approval gets a formal review of the
@@ -2953,47 +2969,10 @@ async fn run_once(
     {
         changed_since.push(super::review_fingerprint::Changed::Reviewer);
     }
-    // A person asked again and nothing changed: the standing verdict is the
-    // answer, with no model review, and the threads stay as they are.
-    if super::review_policy::answers_from_standing(
-        &msg.trigger,
-        &changed_since,
-        review_before.is_some(),
-    ) {
-        if let Some(prev) = &review_before {
-            info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, verdict = %prev.verdict, "Re-review ask with nothing changed — answered from the standing verdict, no model review");
-            let answer =
-                super::review_policy::standing_answer(&head_sha, &prev.verdict, &prev.holding);
-            let mut asked = msg.clone();
-            asked.reply_to_comment_id = asked_in;
-            send_reply(
-                state,
-                &github,
-                &asked,
-                live_job,
-                &head_sha,
-                &answer,
-                "",
-                &[],
-                &usage,
-            )
-            .await?;
-            live_job
-                .step(
-                    state,
-                    &msg,
-                    "Nothing changed: answered from the standing verdict",
-                    "",
-                )
-                .await;
-            live_job.answered(
-                &head_sha,
-                "Nothing the verdict rests on changed since CoderHelm's last review of this \
-                 commit, so it answered from that verdict without reviewing again.",
-            );
-            return Ok(DONE);
-        }
-    }
+    // A person who asks for a re-review gets a fresh model review, even when
+    // nothing the verdict rests on changed: asking means they want a real
+    // second look. Automatic triggers on a reviewed commit return its verdict
+    // before any model work (`review_policy::start`).
 
     // A person's re-review ask and a push review of the same commit used to
     // run together and post opposite verdicts seconds apart. The ask takes
@@ -3015,11 +2994,24 @@ async fn run_once(
         )
         .await
         {
-            // Another review of this commit is still running. The person's
-            // ask is answered after it, with its own visible verdict: the
-            // ask waits and runs again (and runs anyway after the last wait).
+            // Another review of this commit is still running (its claim is
+            // newer than the last finished review of the commit). The
+            // person's ask is answered by it: the ask's 👀 waits for that
+            // verdict, and the ask looks again after it (and runs anyway
+            // after the last wait, so it is never left unanswered).
             common::claim::Claim::Held
-                if super::review_policy::review_of_head(&records, &head_sha).is_none() =>
+                if super::review_policy::claim_still_running(
+                    common::claim::claimed_at(
+                        &state.dynamo,
+                        &state.config.settings_table_name,
+                        &msg.team_id,
+                        &sk,
+                    )
+                    .await
+                    .as_deref(),
+                    &records,
+                    &head_sha,
+                ) =>
             {
                 if let Some(later) = super::review_policy::deferred_ask(&msg) {
                     if enqueue_review(state, &later, super::review_policy::ASK_WAIT_SECS).await {
@@ -5756,6 +5748,7 @@ pub async fn review_for_run(
         outstanding_work: None,
         description_hash: None,
         full_review: false,
+        ack: None,
         review_checkpoint: None,
     };
     let mut reviewed_head = head_sha.to_string();
@@ -7345,7 +7338,101 @@ async fn store_review_record(
     {
         warn!(pr = msg.pr_number, error = %e, "Failed to count the reviewed PR (non-fatal)");
     }
+    // What was posted answers the person who asked: their 👀 becomes 🚀,
+    // and a posted verdict answers every re-review ask waiting on this
+    // commit (an identical review was running when they asked).
+    if counts.posted || msg.ack.is_some() {
+        settle_acks(state, msg, head_sha, counts.posted && verdict != "QUESTION").await;
+    }
     sk
+}
+
+/// The asks a stored review answers get 🚀 in place of 👀, each once
+/// (`common::review_ack::to_settle`). Best effort: a failure here never
+/// fails the review.
+async fn settle_acks(state: &WorkerState, msg: &ReviewMessage, head: &str, posted_verdict: bool) {
+    use common::review_ack as ra;
+    let table = &state.config.settings_table_name;
+    let waiting = ra::on_pr(
+        &state.dynamo,
+        table,
+        &msg.team_id,
+        &msg.repo_owner,
+        &msg.repo_name,
+        msg.pr_number,
+    )
+    .await;
+    let settle = ra::to_settle(
+        &msg.repo_owner,
+        &msg.repo_name,
+        msg.pr_number,
+        &waiting,
+        msg.ack.as_ref(),
+        head,
+        posted_verdict,
+    );
+    if settle.is_empty() {
+        return;
+    }
+    let github = match GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            warn!(pr = msg.pr_number, error = %e, "Could not answer the asks' reactions");
+            return;
+        }
+    };
+    for w in settle {
+        if ra::mark_answered(&state.dynamo, table, &msg.team_id, &w).await {
+            // The job's own ack knows the 👀 id even when its record doesn't.
+            let mut ack = w.ack.clone();
+            if ack.reaction_id.is_none() {
+                ack.reaction_id = msg
+                    .ack
+                    .as_ref()
+                    .filter(|o| o.comment_id == ack.comment_id && o.line == ack.line)
+                    .and_then(|o| o.reaction_id);
+            }
+            ra::swap(&github, &msg.repo_owner, &msg.repo_name, &ack).await;
+            info!(
+                pr = msg.pr_number,
+                head,
+                comment = ack.comment_id,
+                "Ask answered: 👀 swapped for 🚀"
+            );
+        }
+    }
+}
+
+/// A job going on from its checkpoint is the same review, never a second.
+fn resuming_job(msg: &ReviewMessage) -> bool {
+    msg.review_checkpoint.is_some()
+}
+
+/// A person's re-review ask that came while an identical review of the
+/// commit was running, and that review's verdict answered it: the ask's
+/// job ends without a second review (two quick asks, one review).
+async fn collapsed_ask(state: &WorkerState, msg: &ReviewMessage) -> bool {
+    use common::review_ack as ra;
+    let Some(own) = &msg.ack else {
+        return false;
+    };
+    if !own.rereview {
+        return false;
+    }
+    let sk = ra::ack_sk(&msg.repo_owner, &msg.repo_name, msg.pr_number, own);
+    let record = ra::get(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &sk,
+    )
+    .await;
+    ra::collapsed(own, record.as_ref())
 }
 
 /// Names the team standards a review was given in full on its record, for
@@ -8159,6 +8246,7 @@ mod superseded_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            ack: None,
             review_checkpoint: None,
         }
     }
@@ -8584,6 +8672,7 @@ mod failure_tests {
             outstanding_work: None,
             description_hash: None,
             full_review: false,
+            ack: None,
             review_checkpoint: None,
         }
     }
