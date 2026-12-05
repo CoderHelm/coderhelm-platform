@@ -1370,6 +1370,7 @@ mod log_fix_checks;
 #[cfg(test)]
 mod log_fix_eval;
 pub mod log_look;
+pub mod merge3;
 pub mod minimal_change;
 pub mod mode_repair;
 pub mod model_check;
@@ -1402,6 +1403,7 @@ pub mod plan_sync;
 pub mod plugins;
 mod pr;
 mod pr_holder;
+pub mod pr_notify;
 pub mod pr_outcomes;
 pub mod pr_records;
 mod pr_risk;

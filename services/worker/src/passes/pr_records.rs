@@ -97,8 +97,64 @@ pub async fn nightly(state: &WorkerState) -> usize {
             Ok(n) => written += n,
             Err(e) => warn!(team_id = %team, error = %e, "Pull request snapshot not written"),
         }
+        written += reconcile_runs(state, &team, &hist, now).await;
     }
     written
+}
+
+/// Rows whose runs ended after the pull request closed: how they ended and
+/// what they cost, from the runs' own records (`pr_runs::outcome`). At most
+/// 200 rows a night, closed in the last 30 days.
+async fn reconcile_runs(
+    state: &WorkerState,
+    team: &str,
+    hist: &[common::pr_history::History],
+    now: i64,
+) -> usize {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let table = &state.config.settings_table_name;
+    let mut n = 0;
+    for h in hist
+        .iter()
+        .filter(|h| !h.run_ids.is_empty() && h.run_outcome.is_empty())
+        .filter(|h| h.closed_at > now - 30 * 86_400)
+        .take(200)
+    {
+        let mut facts = Vec::new();
+        for id in h.run_ids.iter().take(10) {
+            match state
+                .dynamo
+                .get_item()
+                .table_name(&state.config.runs_table_name)
+                .key("team_id", AttributeValue::S(team.to_string()))
+                .key("run_id", AttributeValue::S(id.clone()))
+                .send()
+                .await
+            {
+                Ok(o) => {
+                    if let Some(item) = o.item() {
+                        facts.push(common::pr_runs::facts_of(item));
+                    }
+                }
+                Err(e) => {
+                    warn!(team_id = %team, run_id = %id, error = %e, "Run outcome: run not read")
+                }
+            }
+        }
+        let (ended, cost) = common::pr_runs::of_runs(&facts);
+        let Some((outcome, reason)) = ended else {
+            continue;
+        };
+        let mut row = h.clone();
+        row.run_outcome = outcome.to_string();
+        row.stop_reason = reason;
+        row.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+        match common::pr_history::put(&state.dynamo, table, team, &row, now).await {
+            Ok(()) => n += 1,
+            Err(e) => warn!(team_id = %team, error = %e, "Run outcome not written"),
+        }
+    }
+    n
 }
 
 /// One team, now (the install's first read).

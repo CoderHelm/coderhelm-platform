@@ -822,6 +822,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // repository: once a day per team, no GitHub requests.
             let snaps = passes::pr_records::nightly(&state).await;
             info!(snapshots = snaps, "Pull request snapshots done");
+            // The overview's weekly digest and per-pull-request nudges:
+            // only for teams that turned them on.
+            let digests = passes::pr_notify::digest_sweep(&state).await;
+            let nudges = passes::pr_notify::nudge_sweep(&state).await;
+            info!(digests, nudges, "Pull request digest and nudges done");
             // Stale pull requests: each repository at most once an hour.
             let stale = as_sweep(who::SWEEP_STALE_PRS, passes::stale_prs::sweep(&state)).await;
             info!(

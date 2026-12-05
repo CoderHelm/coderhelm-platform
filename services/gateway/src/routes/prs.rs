@@ -19,14 +19,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
+use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
     Extension, Json,
 };
+pub use common::pr_overview_read::{review_joins, run_join};
 use common::pr_record::{self, Item, PrRecord};
-use common::pr_view::{self, Joins, ReviewJoin, RunJoin};
+use common::pr_view::{self, Joins, RunJoin};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{error, warn};
@@ -60,6 +61,21 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
         return;
     }
     let table = &state.config.settings_table_name;
+    // The default branch's CI and every job's wait for a runner: its own
+    // record, whatever pull request the event belongs to.
+    if matches!(event_type, "check_run" | "status" | "workflow_job") {
+        let t = now();
+        if let Err(e) = common::pr_ci::update(&state.dynamo, table, team_id, repo, |m| {
+            m.apply_event(event_type, payload, t)
+        })
+        .await
+        {
+            warn!(repo, event_type, error = %e, "Default-branch CI record not written");
+        }
+        if event_type == "workflow_job" {
+            return;
+        }
+    }
     let numbers = match pr_record::event_prs(event_type, payload) {
         Some(n) => n,
         None => {
@@ -174,15 +190,19 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
     let table = &state.config.settings_table_name;
     let mut h = common::pr_history::History::from_record(rec);
     if !h.run_ids.is_empty() {
-        let runs = runs_by_id(state, team_id, &h.run_ids).await;
-        if let Some(last) = h.run_ids.iter().rev().find_map(|id| runs.get(id)) {
-            h.run_outcome = last.status.clone();
-            h.stop_reason = last
-                .stop
-                .as_ref()
-                .map(|s| s.code.clone())
-                .unwrap_or_default();
+        // How CoderHelm's runs on it ended, and what they cost: one end
+        // state from what the runs recorded (`pr_runs::outcome`).
+        let facts: Vec<common::pr_runs::RunFacts> = run_items(state, team_id, &h.run_ids)
+            .await
+            .iter()
+            .map(common::pr_runs::facts_of)
+            .collect();
+        let (ended, cost) = common::pr_runs::of_runs(&facts);
+        if let Some((outcome, reason)) = ended {
+            h.run_outcome = outcome.to_string();
+            h.stop_reason = reason;
         }
+        h.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
     }
     if let Err(e) = common::pr_history::put(&state.dynamo, table, team_id, &h, now).await {
         warn!(repo = %rec.repo, number = rec.number, error = %e, "Pull request history not written");
@@ -238,17 +258,6 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
 
 // ─── The reads ──────────────────────────────────────────────────────────────
 
-fn s(item: &Item, k: &str) -> String {
-    item.get(k)
-        .and_then(|v| v.as_s().ok())
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn n(item: &Item, k: &str) -> Option<i64> {
-    item.get(k)?.as_n().ok()?.parse().ok()
-}
-
 pub(crate) async fn items_under(
     state: &AppState,
     team_id: &str,
@@ -276,158 +285,29 @@ pub(crate) async fn items_under(
     }
 }
 
-/// Pure: a run record's facts for the view.
-pub fn run_join(item: &Item) -> RunJoin {
-    use common::run_status::NEEDS_INPUT;
-    let status = s(item, "status");
-    let stop = (status == NEEDS_INPUT)
-        .then(|| {
-            let w: common::run_wait::WaitingOn =
-                serde_json::from_str(&s(item, "waiting_on")).ok()?;
-            if w.pause.is_some() {
-                return None;
-            }
-            let text = if w.detail.is_empty() {
-                w.action.clone()
-            } else {
-                format!("{}: {}", w.action.trim_end_matches('.'), w.detail)
-            };
-            Some(pr_needs_stop(&w.handback, &text))
-        })
-        .flatten();
-    let prs = common::run_prs::from_item(item);
-    let plan: Vec<String> = prs
-        .iter()
-        .filter(|p| p.pr_number > 0 && p.repo.contains('/'))
-        .map(|p| format!("{}#{}", p.repo, p.pr_number))
-        .collect();
-    let mut after = Vec::new();
-    if let Ok(ci) = serde_json::from_str::<Value>(&s(item, "repo_ci")) {
-        // Each pull request's `after` names the repositories it merges
-        // after: their pull requests in the same plan.
-        for p in ci["prs"].as_array().into_iter().flatten() {
-            for repo in p["after"].as_array().into_iter().flatten() {
-                if let Some(k) = plan
-                    .iter()
-                    .find(|k| k.starts_with(&format!("{}#", repo.as_str().unwrap_or(""))))
-                {
-                    if !after.contains(k) {
-                        after.push(k.clone());
-                    }
-                }
-            }
-        }
-    }
-    RunJoin {
-        run_id: common::paged::run_id_of(item).unwrap_or_default(),
-        title: s(item, "title"),
-        sender: s(item, "sender"),
-        current_pass: s(item, "current_pass"),
-        created_at: s(item, "created_at"),
-        updated_at: s(item, "updated_at"),
-        round: n(item, "review_cycle").unwrap_or(0).max(0) as u32,
-        standing: common::merge_standing::Standing::from_json(&s(
-            item,
-            common::merge_standing::FIELD,
-        )),
-        stop,
-        own_problem: None,
-        plan,
-        after,
-        status,
-    }
-}
-
-fn pr_needs_stop(code: &str, text: &str) -> common::pr_needs::Stop {
-    common::pr_needs::Stop {
-        code: code.to_string(),
-        text: text.to_string(),
-        person: String::new(),
-    }
-}
-
-/// Pure: the reviewer's records by pull request.
-pub fn review_joins(live: &[Item], gates: &[Item], now: i64) -> HashMap<String, ReviewJoin> {
-    use common::review_live as rl;
-    let mut out: HashMap<String, ReviewJoin> = HashMap::new();
-    let key = |sk: &str, prefix: &str| -> Option<String> {
-        let (repo, pr) = sk.strip_prefix(prefix)?.rsplit_once('#')?;
-        Some(format!("{repo}#{}", pr.parse::<u64>().ok()?))
-    };
-    for it in live {
-        if let Some(k) = key(&s(it, "sk"), rl::SK_PREFIX) {
-            let raw = s(it, "phase");
-            let step = rl::effective_phase(&raw, n(it, "expires_at"), now);
-            let e = out.entry(k).or_default();
-            e.reviewing = rl::in_flight(step);
-            e.session_id = s(it, "job");
-        }
-    }
-    for it in gates {
-        if let Some(k) = key(&s(it, "sk"), common::merge_gate::SK_PREFIX) {
-            let st = s(it, "state");
-            let armed = matches!(
-                st.as_str(),
-                common::merge_gate::STATE_WAITING_APPROVAL | common::merge_gate::STATE_WAITING_CI
-            );
-            out.entry(k).or_default().gate_armed = armed;
-        }
-    }
-    out
-}
-
 async fn runs_by_id(state: &AppState, team_id: &str, ids: &[String]) -> HashMap<String, RunJoin> {
-    let mut out = HashMap::new();
-    let table = &state.config.runs_table_name;
-    for chunk in ids.chunks(100) {
-        let mut ka = KeysAndAttributes::builder();
-        for id in chunk {
-            ka = ka.keys(HashMap::from([
-                (
-                    "team_id".to_string(),
-                    AttributeValue::S(team_id.to_string()),
-                ),
-                ("run_id".to_string(), AttributeValue::S(id.clone())),
-            ]));
-        }
-        let Ok(ka) = ka.build() else { continue };
-        let mut request = HashMap::from([(table.clone(), ka)]);
-        for _ in 0..2 {
-            match state
-                .dynamo
-                .batch_get_item()
-                .set_request_items(Some(request.clone()))
-                .send()
-                .await
-            {
-                Ok(res) => {
-                    for item in res
-                        .responses()
-                        .and_then(|r| r.get(table))
-                        .into_iter()
-                        .flatten()
-                    {
-                        // The key names the team; a row of another team is
-                        // never joined.
-                        if s(item, "team_id") != team_id {
-                            continue;
-                        }
-                        let j = run_join(item);
-                        out.insert(j.run_id.clone(), j);
-                    }
-                    match res.unprocessed_keys().filter(|u| !u.is_empty()) {
-                        Some(left) => request = left.clone(),
-                        None => break,
-                    }
-                }
-                Err(e) => {
-                    warn!(team_id, error = %e, "Pull requests: runs not read");
-                    break;
-                }
-            }
-        }
+    run_items(state, team_id, ids)
+        .await
+        .iter()
+        .map(|item| {
+            let j = run_join(item);
+            (j.run_id.clone(), j)
+        })
+        .collect()
+}
+
+/// The tables the overview's shared reader takes.
+pub(crate) fn tables(state: &AppState) -> common::pr_overview_read::Tables<'_> {
+    common::pr_overview_read::Tables {
+        dynamo: &state.dynamo,
+        settings: &state.config.settings_table_name,
+        runs: &state.config.runs_table_name,
     }
-    out
+}
+
+/// The team's run records by id (`pr_overview_read::run_items`).
+pub(crate) async fn run_items(state: &AppState, team_id: &str, ids: &[String]) -> Vec<Item> {
+    common::pr_overview_read::run_items(&tables(state), team_id, ids).await
 }
 
 /// The team's records and joins, from the short cache or the tables.

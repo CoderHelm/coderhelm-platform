@@ -9,8 +9,8 @@ use crate::clients::git_mode;
 use crate::clients::github::{GitEntry, GitHubClient};
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::checks::CiCommand;
+use crate::passes::merge3;
 use crate::passes::plan::PlanResult;
-use crate::passes::syntax_check;
 use crate::WorkerState;
 
 #[allow(dead_code)]
@@ -1154,8 +1154,14 @@ async fn reopen_prior_pr(
 }
 
 /// Attempt to merge main into the feature branch before creating the PR.
-/// If there are conflicts, resolve them with the LLM and commit the resolution.
-/// Returns Ok(true) if conflicts were found and resolved, Ok(false) if no conflicts.
+/// If there are conflicts, each file both sides changed is merged three
+/// ways (`merge_file_or_why`): mechanically where the changes don't
+/// overlap, the model only for an overlapping hunk, and the merged file
+/// checked before anything is committed. Returns Ok(true) if conflicts were
+/// found and resolved, Ok(false) if no conflicts. A merge that fails its
+/// checks pushes nothing: the branch stays as it was, the failure is
+/// CoderHelm's own problem (an internal alert), and the error is a
+/// [`merge3::Refused`] with the reason.
 pub async fn resolve_conflicts(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -1188,7 +1194,10 @@ pub async fn resolve_conflicts(
         return Ok(false);
     }
 
-    info!(branch, "Merge conflicts detected, resolving with LLM");
+    info!(
+        branch,
+        "Merge conflicts detected, merging the files both sides changed"
+    );
 
     // Get SHAs for the merge commit parents
     let branch_sha = github
@@ -1298,6 +1307,7 @@ pub async fn resolve_conflicts(
         );
     }
     let mut resolved = planned.take;
+    let mut by_model = 0;
     for m in planned.to_merge {
         let (path, o, t, mode) = (m.path.as_str(), &m.ours, &m.theirs, m.mode);
         // Read all three versions: merge base, base branch (main), feature
@@ -1318,24 +1328,24 @@ pub async fn resolve_conflicts(
             None => None,
         };
 
-        let Some(merged_content) = merge_file(
+        let merged = match merge_file_or_why(
             state,
             provider,
             usage,
             path,
             ancestor.as_deref(),
-            "main branch",
+            &format!("{} branch", msg.base_branch),
             &main_content,
             &branch_content,
         )
-        .await?
-        else {
-            return Ok(false);
+        .await
+        {
+            Ok(m) => m,
+            Err(why) => return Err(refuse_merge(state, msg, branch, path, &why).await.into()),
         };
+        by_model += merged.by_model;
 
-        let sha = github
-            .put_blob(owner, repo, merged_content.as_bytes())
-            .await?;
+        let sha = github.put_blob(owner, repo, merged.text.as_bytes()).await?;
         resolved.push((
             path.to_string(),
             Some(GitEntry {
@@ -1367,8 +1377,7 @@ pub async fn resolve_conflicts(
     info!(
         branch,
         resolved = resolved.len(),
-        llm_resolved = conflicting.len(),
-        auto_resolved = resolved.len().saturating_sub(conflicting.len()),
+        hunks_by_model = by_model,
         "Creating merge commit"
     );
 
@@ -1391,8 +1400,38 @@ pub async fn resolve_conflicts(
     Ok(true)
 }
 
-/// A path both sides changed whose two versions are text files: the model
-/// merges them, and the result is committed with `mode`.
+/// A merge of the base that failed its checks: nothing is pushed, the
+/// branch stays as it was, and the failure is CoderHelm's own problem (an
+/// internal alert, and a line on the run page when the run is known). The
+/// error says why, for the caller's stop reason.
+async fn refuse_merge(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    branch: &str,
+    path: &str,
+    why: &merge3::Refused,
+) -> merge3::Refused {
+    let text = format!(
+        "CoderHelm did not push its merge of `{}` into `{branch}`: `{path}` failed the merge \
+         checks ({why}). The branch is unchanged.",
+        msg.base_branch
+    );
+    let own = common::person_only::OwnProblem {
+        subject: common::person_only::OwnSubject::Tooling,
+        text: text.clone(),
+    };
+    match msg.continuation_run_id.as_deref().filter(|r| !r.is_empty()) {
+        Some(run_id) => super::own_problems::record(state, &msg.team_id, run_id, &own).await,
+        None => {
+            super::own_problems::alert(state, &msg.team_id, "", own.subject.code(), &own.text).await
+        }
+    }
+    merge3::Refused(text)
+}
+
+/// A path both sides changed whose two versions are text files: merged
+/// three ways (`merge_file_or_why`), and the result is committed with
+/// `mode`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToMerge {
     pub path: String,
@@ -1405,12 +1444,12 @@ pub struct ToMerge {
 }
 
 /// What resolving a conflicted merge of the base lays over the branch's
-/// tree, before the model merges anything.
+/// tree, before any file both sides changed is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergePlan {
     /// Whole entries, mode and all (`None` removes the path).
     pub take: Vec<(String, Option<GitEntry>)>,
-    /// Paths for the model.
+    /// Paths for the three way merge.
     pub to_merge: Vec<ToMerge>,
     /// Paths where the branch's entry stands though both changed it: a
     /// symbolic link or a submodule on one side is never merged as text.
@@ -1474,12 +1513,10 @@ pub fn merge_plan(
     out
 }
 
-/// Merges two versions of `path` with the model, keeping both sides' work:
-/// `main_content` (the `their_label` version) and `branch_content` (the
-/// change's, preferred only where both changed the same lines), read from
-/// `ancestor` when known. `None` when the model's file fails the checks
-/// (empty, most of the file dropped, broken syntax): an unresolved conflict
-/// is safer than a corrupted file.
+/// Merges two versions of `path`, keeping both sides' work: `main_content`
+/// (the `their_label` version) and `branch_content` (the change's), from
+/// `ancestor` when known. `None` when the merge can't be made safely
+/// ([`merge_file_or_why`] says why).
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_file(
     state: &WorkerState,
@@ -1491,109 +1528,96 @@ pub async fn merge_file(
     main_content: &str,
     branch_content: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let cap = |s: &str, limit: usize| -> String {
-        if s.len() > limit {
-            let head = common::truncate_str(s, limit);
-            let cut = head.rfind('\n').unwrap_or(head.len());
-            format!("{}... (truncated, {} bytes total)", &head[..cut], s.len())
-        } else {
-            s.to_string()
-        }
-    };
-
-    // Build a 3-way merge prompt
-    let system = format!("You are a precise merge conflict resolver. You will be given three versions of a file: the common ancestor, the {their_label} version, and the feature branch version. Produce the correctly merged file that incorporates changes from BOTH sides. When changes conflict directly, prefer the feature branch version. Return ONLY the file content — no explanations, no markdown fences, no commentary.");
-
-    let mut prompt = format!("Merge these versions of `{path}`.\n\n");
-
-    if let Some(anc) = ancestor {
-        prompt.push_str(&format!(
-            "## Common ancestor\n```\n{}\n```\n\n",
-            cap(anc, 12_000)
-        ));
-    }
-
-    prompt.push_str(&format!(
-        "## {their_label} version (their changes)\n```\n{}\n```\n\n",
-        cap(main_content, 16_000)
-    ));
-    prompt.push_str(&format!(
-        "## feature branch version (our changes — prefer when conflicting)\n```\n{}\n```\n\n",
-        cap(branch_content, 16_000)
-    ));
-
-    if ancestor.is_some() {
-        prompt.push_str(
-            "Use the common ancestor to understand what each side changed. \
-             Include changes from BOTH sides. Only prefer the feature branch \
-             when both sides modified the exact same lines.",
-        );
-    } else {
-        prompt.push_str(
-            "Include changes from BOTH sides. Only prefer the feature branch \
-             when both sides modified the exact same lines.",
-        );
-    }
-
-    let mut messages = vec![(
-        "user".to_string(),
-        vec![serde_json::json!({"type": "text", "text": prompt})],
-    )];
-
-    let model_id = provider.primary_model_id();
-    let merged_content = provider::converse(
+    Ok(merge_file_or_why(
         state,
         provider,
-        common::agent_policy::Agent::Coder,
-        model_id,
-        &system,
-        &mut messages,
-        &[],
-        &super::triage::NoOpExecutor,
         usage,
-        llm::ConverseOptions {
-            max_turns: 40,
-            max_tokens: 16384,
-            deadline: None,
-            effort: None,
-        },
-        None,
-        None,
+        path,
+        ancestor,
+        their_label,
+        main_content,
+        branch_content,
     )
-    .await?;
+    .await
+    .ok()
+    .map(|m| m.text))
+}
 
-    // Validate the model's merge before it becomes a commit — the output
-    // used to be committed verbatim (dropped hunks, stray fences,
-    // truncation all landed as file corruption). Any invalid file aborts
-    // the whole resolution: an unresolved conflict GitHub can display is
-    // strictly safer than a silently corrupted merge.
-    let merged_content = strip_code_fences(&merged_content);
-    let min_side = branch_content.len().min(main_content.len());
-    if merged_content.trim().is_empty() && min_side > 0 {
-        warn!(
-            path,
-            "LLM merge produced empty output — aborting conflict resolution"
-        );
-        return Ok(None);
+/// The three way merge of `path` (`merge3::merge_text`): every change only
+/// one side made applied mechanically, the model asked only about a hunk
+/// both changed differently (that hunk alone), and the merged file checked
+/// (no prose or markers, both sides' changes kept, it parses) before it is
+/// returned. A merge that fails its checks is refused with the reason;
+/// nothing of it is committed.
+#[allow(clippy::too_many_arguments)]
+pub async fn merge_file_or_why(
+    state: &WorkerState,
+    provider: &ModelProvider,
+    usage: &mut TokenUsage,
+    path: &str,
+    ancestor: Option<&str>,
+    their_label: &str,
+    main_content: &str,
+    branch_content: &str,
+) -> Result<merge3::Merged, merge3::Refused> {
+    let mut model = HunkByModel {
+        state,
+        provider,
+        usage,
+    };
+    let merged = merge3::merge_text(
+        path,
+        ancestor,
+        main_content,
+        branch_content,
+        their_label,
+        &mut model,
+    )
+    .await;
+    match &merged {
+        Ok(m) => info!(path, by_model = m.by_model, "Merged both sides' changes"),
+        Err(why) => warn!(path, %why, "The merge failed its checks; nothing is committed"),
     }
-    if min_side > 200 && merged_content.len() < min_side * 3 / 10 {
-        warn!(
-            path,
-            merged = merged_content.len(),
-            min_side,
-            "LLM merge dropped most of the file — aborting conflict resolution"
-        );
-        return Ok(None);
+    merged
+}
+
+/// The model, asked about one conflicting hunk (`merge3::hunk_prompt`).
+struct HunkByModel<'a> {
+    state: &'a WorkerState,
+    provider: &'a ModelProvider,
+    usage: &'a mut TokenUsage,
+}
+
+#[async_trait::async_trait]
+impl merge3::HunkModel for HunkByModel<'_> {
+    async fn resolve(&mut self, ask: &merge3::HunkAsk) -> Result<String, String> {
+        let system = merge3::hunk_system(&ask.path, &ask.their_label);
+        let mut messages = vec![(
+            "user".to_string(),
+            vec![serde_json::json!({"type": "text", "text": merge3::hunk_prompt(ask)})],
+        )];
+        provider::converse(
+            self.state,
+            self.provider,
+            common::agent_policy::Agent::Coder,
+            self.provider.primary_model_id(),
+            &system,
+            &mut messages,
+            &[],
+            &super::triage::NoOpExecutor,
+            self.usage,
+            llm::ConverseOptions {
+                max_turns: 2,
+                max_tokens: 8192,
+                deadline: None,
+                effort: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
-    if let Err(problem) = syntax_check::validate_change(path, Some(branch_content), &merged_content)
-    {
-        warn!(
-            path,
-            problem, "LLM merge is syntactically broken — aborting conflict resolution"
-        );
-        return Ok(None);
-    }
-    Ok(Some(merged_content))
 }
 
 /// Strip a wrapping markdown code fence the model may have added despite
