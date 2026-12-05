@@ -155,7 +155,7 @@ jobs:
     outputs:
       reports: ${{ steps.read.outputs.reports }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-evidence
           role-duration-seconds: 900
@@ -628,7 +628,7 @@ jobs:
           sparse-checkout-cone-mode: false
       # Same roles and same writes as release.yml's maintainer path: templates
       # are created once and never replaced, the pointers only move forward.
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-publisher
           role-duration-seconds: 900
@@ -662,7 +662,7 @@ jobs:
           bash .github/scripts/publish-once.sh "$L"
           curl --proto =https -fsSL "https://$PUBLIC_BUCKET.s3.amazonaws.com/launch/$TAG/coderhelm.json" | cmp -s - "$d/coderhelm.json" \
             || { echo "::error::the template in S3 is not the signed coderhelm.json"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-latest
           role-duration-seconds: 900
