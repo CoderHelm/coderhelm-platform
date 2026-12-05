@@ -454,7 +454,14 @@ impl Branches for OnGithub<'_> {
         )
         .await;
         self.usage.lock().unwrap().merge(&usage);
-        resolved?;
+        match resolved {
+            // A merge that failed its checks pushed nothing: the conflict
+            // stands.
+            Err(e) if e.is::<super::merge3::Refused>() => return Ok(None),
+            other => {
+                other?;
+            }
+        }
         // Merged when the branch now has all of the base.
         if self.behind(base, branch).await? == 0 {
             Ok(Some(self.head(branch).await?))
