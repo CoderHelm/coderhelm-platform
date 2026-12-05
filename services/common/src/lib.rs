@@ -214,6 +214,9 @@ pub mod embed;
 /// Knowledge bases: files a team uploads, read into cited passages that the
 /// brain chat and the team's agents search.
 pub mod knowledge;
+// CI fix rounds for every pull request of a run that spans several
+// repositories.
+pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
 pub mod repo_reach;
 pub mod repo_read;
