@@ -399,7 +399,15 @@ async fn converse_as(
         )
     });
     let missing = access.as_ref().err().cloned().unwrap_or_default();
-    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing);
+    // A reply posted in a public repository keeps apart what it read in
+    // a private one (`common::repo_reach::leak`).
+    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing).posting_to(
+        &provider.scope.repo,
+        &access
+            .as_ref()
+            .map(|a| a.public.clone())
+            .unwrap_or_default(),
+    );
     let system = if reaches {
         super::reach::prompt(system_prompt)
     } else {
@@ -464,7 +472,7 @@ async fn converse_as(
                     opts.deadline,
                     opts.effort,
                     observer,
-                    log,
+                    log.as_deref_mut(),
                     form,
                 )
                 .await
@@ -476,6 +484,47 @@ async fn converse_as(
                 retry = Some(again);
             }
             out = Ok(super::reach::kept_answer(&first, retry, &exec.refusals()));
+        }
+    }
+    // A reply posted in a public repository never carries what came from a
+    // private one: no line or code of it, no private name or path. It is
+    // asked once for its conclusion in plain words; what still carries it
+    // is taken out. Reading stays allowed, so the answer stays right.
+    if let Ok(first) = &out {
+        if let Some(why) = common::repo_reach::leak(first, &exec.private_reads()) {
+            tracing::warn!(why = %why, "A public reply carried private content; asking for the conclusion only");
+            let first = first.clone();
+            let before = messages.len();
+            messages.push((
+                "user".to_string(),
+                vec![serde_json::json!({"type": "text", "text": common::repo_reach::conclusion_only(&why)})],
+            ));
+            let again = anthropic::converse_tool_loop(
+                &client,
+                model_id,
+                &system,
+                messages,
+                &tools,
+                &exec,
+                &gate,
+                usage,
+                LOOK_FIRST_TURNS,
+                opts.max_tokens,
+                opts.deadline,
+                opts.effort,
+                observer,
+                log,
+                form,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let reads = exec.private_reads();
+            let answer =
+                super::reach::public_answer(&first, Some(again.clone()), &reads, &exec.refusals());
+            if again.as_deref().ok() != Some(answer.as_str()) {
+                messages.truncate(before);
+            }
+            out = Ok(answer);
         }
     }
     if own_log {

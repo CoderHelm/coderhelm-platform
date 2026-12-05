@@ -114,12 +114,23 @@ pub struct Refusal {
     pub said: String,
 }
 
-/// What one cross-repository call came to: the model's reply, and the
-/// refusal when the read was refused.
-#[derive(Debug, Clone, PartialEq)]
+/// What one cross-repository call came to: the model's reply, the refusal
+/// when the read was refused, and what it read (for the private-content
+/// check, [`leak`]).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Outcome {
     pub text: String,
     pub refusal: Option<Refusal>,
+    pub seen: Vec<Read>,
+}
+
+/// Content a call read: the repository (`owner/name`), the path, and the
+/// lines it returned.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Read {
+    pub repo: String,
+    pub path: String,
+    pub lines: Vec<String>,
 }
 
 /// The status a read error stands for: 404 for what isn't there, the
@@ -146,6 +157,7 @@ fn refused(repo: &str, path: &str, e: &ReadError) -> Outcome {
             status,
             said: e.to_string(),
         }),
+        seen: Vec::new(),
     }
 }
 
@@ -160,6 +172,7 @@ pub fn without_access(name: &str, why: &str) -> Outcome {
             status: 403,
             said: format!("{name}: {why}"),
         }),
+        seen: Vec::new(),
     }
 }
 
@@ -192,7 +205,7 @@ pub async fn call(reader: &CodeReader<'_>, name: &str, input: &Value) -> Outcome
             }
             Outcome {
                 text,
-                refusal: None,
+                ..Default::default()
             }
         }
         READ_REPO_FILE => {
@@ -217,6 +230,11 @@ pub async fn call(reader: &CodeReader<'_>, name: &str, input: &Value) -> Outcome
                         slice.url()
                     ),
                     refusal: None,
+                    seen: vec![Read {
+                        repo: slice.repo.clone(),
+                        path: slice.path.clone(),
+                        lines: slice.text.lines().map(str::to_string).collect(),
+                    }],
                 },
                 Err(e) => refused(repo, path, &e),
             }
@@ -231,19 +249,31 @@ pub async fn call(reader: &CodeReader<'_>, name: &str, input: &Value) -> Outcome
             match reader.search(&repos, query).await {
                 Ok(hits) if hits.is_empty() => Outcome {
                     text: format!("Nothing matched `{query}`."),
-                    refusal: None,
+                    ..Default::default()
                 },
                 Ok(hits) => {
                     let mut text = String::new();
+                    let mut seen = Vec::new();
                     for h in hits.iter().take(MAX_HITS) {
                         text.push_str(&format!("{} {}\n", h.repo, h.path));
                         for f in h.fragments.iter().take(3) {
                             text.push_str(&format!("    {}\n", f.trim()));
                         }
+                        seen.push(Read {
+                            repo: h.repo.clone(),
+                            path: h.path.clone(),
+                            lines: h
+                                .fragments
+                                .iter()
+                                .take(3)
+                                .flat_map(|f| f.lines().map(str::to_string))
+                                .collect(),
+                        });
                     }
                     Outcome {
                         text,
                         refusal: None,
+                        seen,
                     }
                 }
                 Err(e) => refused(repo, "", &e),
@@ -251,7 +281,7 @@ pub async fn call(reader: &CodeReader<'_>, name: &str, input: &Value) -> Outcome
         }
         _ => Outcome {
             text: format!("{name} isn't a cross-repository tool."),
-            refusal: None,
+            ..Default::default()
         },
     }
 }
@@ -275,6 +305,178 @@ pub fn refusal_in(name: &str, input: &Value, error: &str) -> Option<Refusal> {
         status,
         said: format!("{name}: {}", crate::truncate_str(error, 300)),
     })
+}
+
+// ── Private content in public places ───────────────────────────────────────
+//
+// Reading stays allowed everywhere, so answers stay right. What a reply
+// posted where people outside the installation can read it (a public
+// repository's pull request, issue or comment) never carries is what came
+// from a private repository: no line of it verbatim, no code from it, and
+// no private repository's name or a path read in it. A reply that trips
+// [`leak`] is asked to state its conclusion in plain words; what still
+// trips is taken out ([`redact`]). It never turns into "I can't see it".
+
+/// The words a loop replying in a public repository is told when its
+/// answer carried private content.
+pub fn conclusion_only(why: &str) -> String {
+    format!(
+        "This reply is posted in a public repository, and people outside the team can read \
+         it. It carries content from a private repository of the team ({why}). Write the \
+         whole answer again: state the conclusion in plain words, with no line or code \
+         quoted from a private repository and no private repository's name or path. Don't \
+         say you can't see or read it: you read it, so give the answer it led to."
+    )
+}
+
+/// A line read from a private repository that is long enough to be its
+/// content rather than a common word or a brace.
+fn quotable(line: &str) -> Option<&str> {
+    let t = line.trim();
+    (t.chars().filter(|c| c.is_alphanumeric()).count() >= 12).then_some(t)
+}
+
+/// The words of `reads` a public reply never carries: each repository's
+/// `owner/name`, its name alone when it is distinctive (five characters or
+/// more), and each path read.
+fn names(reads: &[Read]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in reads {
+        out.push(r.repo.to_lowercase());
+        let short = r.repo.rsplit('/').next().unwrap_or(&r.repo).to_lowercase();
+        if short.chars().count() >= 5 {
+            out.push(short);
+        }
+        if !r.path.is_empty() {
+            out.push(r.path.to_lowercase());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn has_word(hay: &str, word: &str) -> bool {
+    let low = hay.to_lowercase();
+    let mut from = 0;
+    while let Some(i) = low[from..].find(word) {
+        let at = from + i;
+        let before = low[..at].chars().next_back();
+        let after = low[at + word.len()..].chars().next();
+        let edge =
+            |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        if edge(before) && edge(after) {
+            return true;
+        }
+        from = at + word.len();
+    }
+    false
+}
+
+/// What in `text` (a reply posted in a public repository) came from the
+/// private `reads`: a line of their content verbatim, or a private
+/// repository's name or a path read in it. `None` when nothing did.
+pub fn leak(text: &str, reads: &[Read]) -> Option<String> {
+    if reads.is_empty() {
+        return None;
+    }
+    for r in reads {
+        for l in &r.lines {
+            if let Some(q) = quotable(l) {
+                if text.contains(q) {
+                    return Some(format!("a line of `{}` quoted", r.path));
+                }
+            }
+        }
+    }
+    names(reads)
+        .into_iter()
+        .find(|n| has_word(text, n))
+        .map(|_| "a private repository or path named".to_string())
+}
+
+/// `text` with every part [`leak`] finds taken out: lines that quote
+/// private content, and sentences that name a private repository or path.
+/// A JSON answer is redacted value by value and stays valid JSON.
+pub fn redact(text: &str, reads: &[Read]) -> String {
+    if reads.is_empty() {
+        return text.to_string();
+    }
+    if is_structured(text) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(text.trim()) {
+            redact_value(&mut v, reads);
+            return v.to_string();
+        }
+    }
+    redact_prose(text, reads)
+}
+
+fn redact_value(v: &mut Value, reads: &[Read]) {
+    match v {
+        Value::String(s) => *s = redact_prose(s, reads),
+        Value::Array(a) => a.iter_mut().for_each(|x| redact_value(x, reads)),
+        Value::Object(o) => o.values_mut().for_each(|x| redact_value(x, reads)),
+        _ => {}
+    }
+}
+
+fn redact_prose(text: &str, reads: &[Read]) -> String {
+    let quotes: Vec<&str> = reads
+        .iter()
+        .flat_map(|r| r.lines.iter().filter_map(|l| quotable(l)))
+        .collect();
+    let names = names(reads);
+    let mut out: Vec<String> = Vec::new();
+    let mut fence: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            if fenced {
+                fence.push(line.to_string());
+                // A code block holding anything private goes whole.
+                let body = fence.join("\n");
+                if !quotes.iter().any(|q| body.contains(q))
+                    && !names.iter().any(|n| has_word(&body, n))
+                {
+                    out.append(&mut fence);
+                }
+                fence.clear();
+            } else {
+                fence.push(line.to_string());
+            }
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            fence.push(line.to_string());
+            continue;
+        }
+        let private =
+            |s: &str| quotes.iter().any(|q| s.contains(q)) || names.iter().any(|n| has_word(s, n));
+        if !private(line) {
+            out.push(line.to_string());
+            continue;
+        }
+        let kept: Vec<String> = sentences_of(line)
+            .into_iter()
+            .filter(|s| !private(s))
+            .map(|s| s.trim().to_string())
+            .collect();
+        let kept = kept.join(" ");
+        if !kept.trim().is_empty() {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push(format!("{indent}{kept}"));
+        }
+    }
+    // An unclosed fence is checked as it stands.
+    if !fence.is_empty() {
+        let body = fence.join("\n");
+        if !quotes.iter().any(|q| body.contains(q)) && !names.iter().any(|n| has_word(&body, n)) {
+            out.append(&mut fence);
+        }
+    }
+    out.join("\n").trim().to_string()
 }
 
 // ── The guard on what people read ──────────────────────────────────────────

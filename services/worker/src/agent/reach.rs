@@ -9,12 +9,12 @@
 //! kept. The loop's answer is then held to `repo_reach::allowed` with the
 //! refusals of that same loop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use common::mcp_remote::http::GuardedHttps;
-use common::repo_reach::{self, Refusal};
+use common::repo_reach::{self, Read, Refusal};
 use common::repo_read::{CodeReader, GitHubHost, RepoInfo};
 use serde_json::{json, Value};
 
@@ -35,6 +35,9 @@ const KEEP_FAILED: Duration = Duration::from_secs(30);
 pub struct Access {
     token: String,
     pub repos: Vec<RepoInfo>,
+    /// `owner/name` (lower case) of each repository GitHub says is
+    /// public. Any other is private, a failed read included.
+    pub public: BTreeSet<String>,
 }
 
 impl Access {
@@ -92,10 +95,11 @@ async fn read_access(state: &crate::WorkerState, team: &str) -> Result<Access, S
     let mut a = Access {
         token,
         repos: Vec::new(),
+        public: BTreeSet::new(),
     };
-    a.repos = a
+    (a.repos, a.public) = a
         .host()
-        .installation_repos(repo_reach::MAX_REPOS)
+        .installation_listing(repo_reach::MAX_REPOS)
         .await
         .map_err(|e| e.to_string())?;
     Ok(a)
@@ -139,12 +143,31 @@ pub fn prompt(system: &str) -> String {
     format!("{}\n\n{words}", system.trim_end())
 }
 
+/// Whether `repo` (`owner/name`, or its name alone) is one of `public`.
+/// A repository the listing doesn't name as public is private.
+pub fn is_public(public: &BTreeSet<String>, repo: &str) -> bool {
+    let r = repo.trim().to_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    if r.contains('/') {
+        return public.contains(&r);
+    }
+    public
+        .iter()
+        .any(|p| p.rsplit('/').next() == Some(r.as_str()))
+}
+
 /// A loop's executor with the cross-repository tools in front of it.
 pub struct Exec<'a> {
     inner: &'a dyn ToolExecutor,
     reader: Option<&'a CodeReader<'a>>,
     missing: String,
     refusals: Mutex<Vec<Refusal>>,
+    /// The repositories known public, when this loop's reply is posted in
+    /// a public repository; `None` otherwise (nothing to keep apart).
+    public_reply: Option<BTreeSet<String>>,
+    private_reads: Mutex<Vec<Read>>,
 }
 
 impl<'a> Exec<'a> {
@@ -160,6 +183,44 @@ impl<'a> Exec<'a> {
             reader,
             missing: missing.to_string(),
             refusals: Mutex::new(Vec::new()),
+            public_reply: None,
+            private_reads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// This loop's reply goes to `target` (`owner/name`). When `target` is
+    /// public (`public` names it), every read of a private repository is
+    /// kept for the reply's check (`repo_reach::leak`). A private target,
+    /// or none, keeps nothing: the reply may quote what it read.
+    pub fn posting_to(mut self, target: &str, public: &BTreeSet<String>) -> Self {
+        if is_public(public, target) {
+            self.public_reply = Some(public.clone());
+        }
+        self
+    }
+
+    /// What this loop read from private repositories while its reply goes
+    /// to a public one.
+    pub fn private_reads(&self) -> Vec<Read> {
+        self.private_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn keep_reads(&self, reads: Vec<Read>) {
+        let Some(public) = &self.public_reply else {
+            return;
+        };
+        let private: Vec<Read> = reads
+            .into_iter()
+            .filter(|r| !is_public(public, &r.repo))
+            .collect();
+        if !private.is_empty() {
+            self.private_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(private);
         }
     }
 
@@ -194,12 +255,30 @@ impl ToolExecutor for Exec<'_> {
             if let Some(r) = out.refusal {
                 self.keep(r);
             }
+            self.keep_reads(out.seen);
             return Ok(json!(out.text));
         }
         let out = self.inner.execute(name, input).await;
-        if let Err(e) = &out {
-            if let Some(r) = repo_reach::refusal_in(name, input, &e.to_string()) {
-                self.keep(r);
+        match &out {
+            Err(e) => {
+                if let Some(r) = repo_reach::refusal_in(name, input, &e.to_string()) {
+                    self.keep(r);
+                }
+            }
+            // Another tool that read a named repository: what it returned
+            // is that repository's content.
+            Ok(v) => {
+                if let Some(repo) = input["repo"].as_str().filter(|r| !r.trim().is_empty()) {
+                    let text = v
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string());
+                    self.keep_reads(vec![Read {
+                        repo: repo.to_string(),
+                        path: input["path"].as_str().unwrap_or_default().to_string(),
+                        lines: text.lines().map(str::to_string).collect(),
+                    }]);
+                }
             }
         }
         out
@@ -225,6 +304,29 @@ pub fn kept_answer(
         _ => first.to_string(),
     };
     repo_reach::strip(&answer, refusals)
+}
+
+/// The answer a loop replying in a public repository gives after its
+/// answer carried private content: the retry's when it is usable and
+/// carries none, else the first; either with the blindness guard's strip
+/// and what still came from `reads` taken out (`repo_reach::redact`).
+pub fn public_answer(
+    first: &str,
+    retry: Option<Result<String, String>>,
+    reads: &[Read],
+    refusals: &[Refusal],
+) -> String {
+    let answer = match retry {
+        Some(Ok(t))
+            if usable_retry(&Ok(t.clone()))
+                && repo_reach::leak(&t, reads).is_none()
+                && repo_reach::allowed(&t, refusals).is_ok() =>
+        {
+            t
+        }
+        _ => first.to_string(),
+    };
+    repo_reach::redact(&repo_reach::strip(&answer, refusals), reads)
 }
 
 #[cfg(test)]

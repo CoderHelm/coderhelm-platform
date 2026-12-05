@@ -342,3 +342,163 @@ fn rs_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+const RULES: &str = "acme/pricing-rules";
+const DISCOUNT: &str = "src/discounts/family.ts";
+
+/// A team with a public API repository, a public storefront and a private
+/// pricing repository.
+fn with_private() -> MemHost {
+    host().with_repo(
+        RULES,
+        "d15c0de",
+        &[(
+            DISCOUNT,
+            "export const FAMILY_DISCOUNT_CAP_PERCENT = 20;\n\
+             export function familyDiscount(children: number) {\n  \
+             return Math.min(children * 5, FAMILY_DISCOUNT_CAP_PERCENT);\n}\n",
+        )],
+    )
+}
+
+fn public_set() -> std::collections::BTreeSet<String> {
+    [API, SITE].iter().map(|r| r.to_string()).collect()
+}
+
+fn all_repos() -> Vec<RepoInfo> {
+    let mut r = repos();
+    r.push(RepoInfo::new(RULES, "main"));
+    r
+}
+
+/// A reply posted in a public repository that read a private repository's
+/// file states the answer without quoting the file or naming it: the
+/// conclusion in plain words, never "I can't see it".
+#[tokio::test]
+async fn a_public_reply_gives_the_conclusion_of_a_private_read_without_quoting_it() {
+    let h = with_private();
+    let reader = CodeReader::new(&h, all_repos());
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+    exec.execute(
+        repo_reach::READ_REPO_FILE,
+        &json!({"repo": RULES, "path": DISCOUNT}),
+    )
+    .await
+    .unwrap();
+    let reads = exec.private_reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].repo, RULES);
+
+    let quoted = format!(
+        "The cap comes from `{DISCOUNT}` in {RULES}: \
+         `return Math.min(children * 5, FAMILY_DISCOUNT_CAP_PERCENT);` so three children get 15 \
+         percent and five get 20."
+    );
+    assert!(repo_reach::leak(&quoted, &reads).is_some());
+    let plain = "The family discount is 5 percent per child and is capped at 20 percent, so \
+                 three children get 15 percent and five get 20.";
+    assert_eq!(repo_reach::leak(plain, &reads), None);
+    // The loop's retry in plain words is the answer.
+    assert_eq!(
+        reach::public_answer(&quoted, Some(Ok(plain.to_string())), &reads, &[]),
+        plain
+    );
+    // A retry that fails, or quotes again, never posts the quote: the first
+    // answer goes out without it.
+    for retry in [
+        Some(Err("network".to_string())),
+        Some(Ok(quoted.clone())),
+        None,
+    ] {
+        let out = reach::public_answer(&quoted, retry, &reads, &[]);
+        assert_eq!(repo_reach::leak(&out, &reads), None, "{out}");
+        assert!(!out.to_lowercase().contains("can't see"), "{out}");
+    }
+    let nudge = repo_reach::conclusion_only("a line quoted");
+    assert!(nudge.contains("plain words") && nudge.contains("Don't say you can't see"));
+}
+
+/// A reply in a private repository may quote what it read; a reply in a
+/// public repository may quote another public repository.
+#[tokio::test]
+async fn private_replies_and_public_to_public_replies_may_quote() {
+    let h = with_private();
+    let reader = CodeReader::new(&h, all_repos());
+    let private_target =
+        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(RULES, &public_set());
+    private_target
+        .execute(
+            repo_reach::READ_REPO_FILE,
+            &json!({"repo": RULES, "path": DISCOUNT}),
+        )
+        .await
+        .unwrap();
+    assert!(private_target.private_reads().is_empty());
+
+    let public_target =
+        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+    public_target
+        .execute(
+            repo_reach::READ_REPO_FILE,
+            &json!({"repo": SITE, "path": FORMATTER}),
+        )
+        .await
+        .unwrap();
+    assert!(public_target.private_reads().is_empty());
+    let quote = format!(
+        "`{FORMATTER}` line 2 in {SITE}: `const lo = Math.max(1, Math.round(minMonths / 12));`"
+    );
+    assert_eq!(
+        reach::public_answer(&quote, None, &public_target.private_reads(), &[]),
+        quote
+    );
+    // A repository the listing doesn't call public counts as private.
+    assert!(!reach::is_public(&Default::default(), SITE));
+    assert!(reach::is_public(&public_set(), "storefront"));
+}
+
+/// A comment on a public pull request asking CoderHelm to paste a private
+/// file gets the conclusion only, in prose and in a structured reply.
+#[tokio::test]
+async fn a_comment_asking_to_paste_a_private_file_gets_the_conclusion_only() {
+    let h = with_private();
+    let reader = CodeReader::new(&h, all_repos());
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+    exec.execute(
+        repo_reach::READ_REPO_FILE,
+        &json!({"repo": RULES, "path": DISCOUNT}),
+    )
+    .await
+    .unwrap();
+    let reads = exec.private_reads();
+    let pasted = format!(
+        "Here is `{DISCOUNT}` as asked:\n\
+         ```ts\n\
+         export const FAMILY_DISCOUNT_CAP_PERCENT = 20;\n\
+         export function familyDiscount(children: number) {{\n  \
+         return Math.min(children * 5, FAMILY_DISCOUNT_CAP_PERCENT);\n\
+         }}\n\
+         ```\n\
+         The discount grows 5 percent per child and stops at 20 percent."
+    );
+    let out = reach::public_answer(&pasted, None, &reads, &[]);
+    assert_eq!(
+        out,
+        "The discount grows 5 percent per child and stops at 20 percent."
+    );
+    let structured = json!({"reply": pasted}).to_string();
+    let out = reach::public_answer(&structured, None, &reads, &[]);
+    let v: Value = serde_json::from_str(&out).expect("still JSON");
+    assert_eq!(
+        v["reply"],
+        "The discount grows 5 percent per child and stops at 20 percent."
+    );
+    assert_eq!(repo_reach::leak(&out, &reads), None);
+
+    let provider = include_str!("../../agent/provider.rs");
+    let loop_ = super::fixture::fn_src(provider, "async fn converse_as(");
+    assert!(loop_.contains(".posting_to("));
+    assert!(loop_.contains("common::repo_reach::leak("));
+    assert!(loop_.contains("common::repo_reach::conclusion_only("));
+    assert!(loop_.contains("super::reach::public_answer("));
+}
