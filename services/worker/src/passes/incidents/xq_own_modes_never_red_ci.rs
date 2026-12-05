@@ -155,7 +155,13 @@ fn a_red_check_from_dropped_modes_is_fixed_by_a_mode_commit_not_handed_off() {
     );
     // What the diagnosis does: a commit and a wait on CI, or CoderHelm's
     // own problem tried again; never a failed run.
-    let cause = fn_src(RESUME, "async fn mode_cause(");
+    // `mode_cause` acts on the diagnosis `read_modes` makes (the one
+    // the multi-repository loop shares).
+    let cause = format!(
+        "{}{}",
+        fn_src(RESUME, "async fn mode_cause("),
+        fn_src(RESUME, "async fn read_modes(")
+    );
     for part in [
         "mr::on_red(",
         "own_problems::record(",
@@ -395,9 +401,9 @@ fn a_stuck_repair_retries_while_it_makes_progress_then_stops() {
         other => panic!("{other:?}"),
     }
 
-    let cause = fn_src(RESUME, "async fn mode_cause(");
-    assert!(cause.contains("mr::stuck_step("));
-    assert!(cause.contains("if retry && matches!(waiting, Ok(true))"));
+    assert!(fn_src(RESUME, "async fn read_modes(").contains("mr::stuck_step("));
+    assert!(fn_src(RESUME, "async fn mode_cause(")
+        .contains("if read == ModeRead::Retry && matches!(waiting, Ok(true))"));
     let sweep = fn_src(REPAIR, "pub async fn sweep(");
     let raced = sweep.find("if r.raced {").expect("a raced repair");
     assert!(sweep[raced..].find("release(state, &c)").unwrap() < 200);
