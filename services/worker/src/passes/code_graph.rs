@@ -622,6 +622,9 @@ pub async fn run(
     msg: GraphIndexMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use common::code_graph::{self as cg, BuildState};
+    if msg.contracts_only {
+        return contracts_pass(state, msg).await;
+    }
     let table = &state.config.settings_table_name;
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     if !cg::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
@@ -1002,28 +1005,123 @@ async fn refresh_contracts(
     let Some(team) = team else {
         return;
     };
-    let mut queued = 0;
-    for pkg in record
-        .packages()
-        .into_iter()
-        .map(|(p, _)| p)
-        .filter(|p| !before.contains(p) && !exposed.contains(p))
-    {
-        for other in team.records.iter().filter(|r| {
-            !r.repo.eq_ignore_ascii_case(&repo)
-                && r.entries.iter().any(|e| {
-                    e.kind == xc::Kind::Package && e.side == xc::Side::Uses && e.key == pkg
-                })
-        }) {
-            if queued >= REQUEUE_CAP {
-                return;
-            }
-            if queue_full_index(state, &msg.team_id, &other.repo, msg.installation_id, false).await
-            {
-                queued += 1;
-            }
+    // Dependents are read for their contracts only, whatever state their
+    // graph is in.
+    for other in xc::dependents_of_new(&team, &record, &before, &exposed, REQUEUE_CAP) {
+        queue_contract_read(state, &msg.team_id, &other, msg.installation_id).await;
+    }
+}
+
+/// Queues a read of `repo`'s contracts only (`GraphIndexMessage::
+/// contracts_only`), unless one is queued already (`common::contracts::
+/// mark_read_queued`, which never reads the graph's own status). Returns
+/// whether this call queued it.
+pub async fn queue_contract_read(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    installation_id: u64,
+) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if state.config.ticket_queue_url.is_empty() {
+        return false;
+    }
+    let table = &state.config.settings_table_name;
+    match common::contracts::mark_read_queued(&state.dynamo, table, team_id, repo).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            warn!(error = %e, repo, "Contract index: could not mark a read queued");
+            return false;
         }
     }
+    let installation_id = if installation_id > 0 {
+        installation_id
+    } else {
+        team_installation_id(state, team_id).await.unwrap_or(0)
+    };
+    let msg = crate::models::WorkerMessage::GraphIndex(GraphIndexMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        branch: String::new(),
+        changed_files: None,
+        contracts_only: true,
+    });
+    let sent = match (installation_id, serde_json::to_string(&msg)) {
+        (0, _) => Err("no GitHub installation for the team".to_string()),
+        (_, Ok(body)) => state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (_, Err(e)) => Err(e.to_string()),
+    };
+    match sent {
+        Ok(()) => {
+            info!(repo, "Contract index: read queued");
+            true
+        }
+        Err(e) => {
+            warn!(error = %e, repo, "Contract index: could not queue a read");
+            common::contracts::unmark_read_queued(&state.dynamo, table, team_id, repo).await;
+            false
+        }
+    }
+}
+
+/// A contracts-only read: the repository's contracts in full, its graph
+/// and build status untouched. A repository whose graph was turned off
+/// gets an empty record, so it isn't queued again.
+async fn contracts_pass(
+    state: &WorkerState,
+    msg: GraphIndexMessage,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let table = &state.config.settings_table_name;
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    if !common::code_graph::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
+        let empty = common::contracts::Record {
+            repo: repo.clone(),
+            commit: "off".into(),
+            entries: Vec::new(),
+        };
+        common::contracts::save_record(&state.dynamo, table, &msg.team_id, &empty).await?;
+        return Ok(());
+    }
+    let github = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    )?;
+    let branch = if msg.branch.is_empty() {
+        github
+            .get_default_branch(&msg.repo_owner, &msg.repo_name)
+            .await?
+    } else {
+        msg.branch.clone()
+    };
+    let head = github
+        .get_ref(&msg.repo_owner, &msg.repo_name, &branch)
+        .await?;
+    let bytes = github
+        .download_tarball(&msg.repo_owner, &msg.repo_name, &head)
+        .await?;
+    let snapshot = crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&bytes)?;
+    let all_paths: Vec<String> = snapshot.tree().await;
+    let full = GraphIndexMessage {
+        changed_files: None,
+        ..msg
+    };
+    refresh_contracts(state, &full, &snapshot, &all_paths, &head).await;
+    Ok(())
 }
 
 /// Repositories read again at most when one pass newly exposes a package.
@@ -1347,6 +1445,7 @@ pub async fn queue_full_index(
         repo_name: name.to_string(),
         branch: String::new(),
         changed_files: None,
+        contracts_only: false,
     });
     let sent = match (installation_id, serde_json::to_string(&msg)) {
         (0, _) => Err("no GitHub installation for the team".to_string()),
@@ -1516,6 +1615,7 @@ impl RepoGraphs {
             &self.team_id,
             &self.default_repo,
             self.installation_id,
+            &self.run.run_id,
         )
         .await;
         self.with_map(map).with_contracts(contracts)

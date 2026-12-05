@@ -333,6 +333,7 @@ const CACHES: &[(&str, &str)] = &[
     ("common/src/github_grants.rs::KNOWN", "installation id"),
     ("worker/src/agent/reach.rs::CACHE", "team id; holds that team's own installation token and repository list"),
     ("common/src/contracts.rs::CACHE", "team id; holds that team's own contract index"),
+    ("common/src/repo_reach.rs::REFILLED", "installation id plus a public `owner/repo`: only when that key was last filled from the store"),
     ("common/src/repo_reach.rs::LEDGER", "installation id plus a public `owner/repo`: what that installation read in private repositories, only ever taken out of its own writes there"),
     ("common/src/hybrid/client.rs::TOKENS", "installation id"),
     ("common/src/hybrid/client.rs::FAILING", "installation id"),

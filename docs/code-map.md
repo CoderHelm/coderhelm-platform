@@ -95,8 +95,9 @@ from it).
 - **Built with the code graph.** The code graph's index pass extracts each
   file's contracts with plain patterns, no model. A first build reads every
   file; a push replaces only the changed files' entries. A repository with
-  no record yet is queued for a first read when work in the installation
-  starts, a few per step.
+  no record yet (whatever its graph's state) is queued for a
+  contracts-only read when work in the installation starts, a few per
+  step, each at most once an hour.
 - **One query per team.** Every record sits in one partition
   (`pk = XC#{team}`, `sk = REPO#{owner/name}`, gzipped JSON), read in one
   paginated query and kept in memory for ten minutes. What a change reaches

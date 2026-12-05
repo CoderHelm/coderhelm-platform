@@ -778,6 +778,12 @@ pub struct GraphIndexMessage {
     pub branch: String,
     #[serde(default)]
     pub changed_files: Option<Vec<String>>,
+    /// Read only the repository's contracts (`common::contracts`), in full,
+    /// leaving its graph and its build status as they are: the first read
+    /// of a repository that has no record yet, or a dependent of a package
+    /// another repository newly exposes.
+    #[serde(default)]
+    pub contracts_only: bool,
 }
 
 /// One step of a team's app map (`worker::passes::app_map`): `step` empty

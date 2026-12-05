@@ -1850,12 +1850,22 @@ impl GitHubClient {
         Ok(resp.json().await?)
     }
 
+    /// Fills this process with the private reads kept for the repository a
+    /// write goes to (`common::repo_reach::refill`), so a write in a later
+    /// invocation than the read is held to it.
+    async fn refill_for(&self, url: &str) {
+        if let Some(target) = write_target(url) {
+            common::repo_reach::refill(self.installation_id, &target).await;
+        }
+    }
+
     async fn post(
         &self,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
+        self.refill_for(url).await;
         let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
             self.installation_id,
             url,
@@ -1874,6 +1884,7 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
+        self.refill_for(url).await;
         let mut req = self.http.patch(url).json(&bounded_payload(&public_payload(
             self.installation_id,
             url,
@@ -4119,6 +4130,7 @@ impl GitHubClient {
                 body["sha"] = serde_json::json!(s);
             }
             let headers = self.auth_headers().await?;
+            self.refill_for(&url).await;
             let mut req =
                 self.http
                     .put(&url)
@@ -5342,6 +5354,7 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
+        self.refill_for(&url).await;
         let mut req = self.http.put(&url).json(&public_payload(
             self.installation_id,
             &url,
@@ -5430,6 +5443,7 @@ impl GitHubClient {
             "{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
         );
         let headers = self.auth_headers().await?;
+        self.refill_for(&url).await;
         let mut req = self.http.put(&url).json(&public_payload(
             self.installation_id,
             &url,
@@ -5456,6 +5470,7 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
+        self.refill_for(&url).await;
         let mut req = self.http.put(&url).json(&bounded_payload(&public_payload(
             self.installation_id,
             &url,
@@ -6494,7 +6509,12 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -7935,6 +7955,7 @@ mod body_limit_tests {
             let rest = &src[at..at + 600];
             // Bounded, and held for a public repository first.
             let flat: String = rest.split_whitespace().collect();
+            assert!(flat.contains("self.refill_for(url).await;"), "{send}");
             assert!(
                 flat.contains("bounded_payload(body)")
                     || flat.contains(

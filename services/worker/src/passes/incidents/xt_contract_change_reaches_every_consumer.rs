@@ -222,7 +222,7 @@ fn a_pull_request_never_ships_without_its_consumers_or_a_compatibility_note() {
         .find("description::checked_for_diff(&full_body, &diff)")
         .unwrap();
     let compat = run
-        .find("super::xrepo::with_compat(state, msg, plan, &diff, &full_body)")
+        .find("super::xrepo::with_compat(state, msg, plan, &diff, &full_body, run_id)")
         .unwrap();
     let opened = run.find(concat!(".create_pull", "_request(")).unwrap();
     assert!(checked < compat && compat < opened);
@@ -261,6 +261,19 @@ fn the_index_is_used_not_bypassed() {
     assert!(load.contains("super::xrepo::RunContracts::load("));
     let offer = super::fixture::fn_src(graph, "pub fn offer(");
     assert!(offer.contains("graphs.contracts()"));
+    // Repositories with no record, and dependents of a newly exposed
+    // package, are read for their contracts only, whatever their graph's
+    // state: never through the graph's own queue, which skips a built one.
+    let xrepo = include_str!("../xrepo.rs");
+    let load = super::fixture::fn_src(xrepo, "pub async fn load(");
+    assert!(load.contains("queue_contract_read(") && !load.contains("queue_full_index("));
+    let refresh = super::fixture::fn_src(graph, "async fn refresh_contracts(");
+    assert!(refresh.contains("queue_contract_read(") && !refresh.contains("queue_full_index("));
+    let read = super::fixture::fn_src(graph, "pub async fn queue_contract_read(");
+    assert!(read.contains("mark_read_queued(") && !read.contains("code_graph::mark_queued("));
+    assert!(
+        super::fixture::fn_src(graph, "pub async fn run(").contains("contracts_pass(state, msg)")
+    );
     // The index follows every push: the code graph's pass refreshes it.
     let pass = super::fixture::fn_src(graph, "async fn index_pass(");
     assert!(pass.contains("refresh_contracts(state, &msg, &snapshot, &all_paths, &head)"));
@@ -361,6 +374,7 @@ fn every_public_surface_is_held_and_private_ones_reference_freely() {
     repo_reach::note_private(
         INSTALLATION,
         API,
+        "run-1",
         &[Read {
             repo: SHOP.into(),
             path: "src/pages/book.tsx".into(),
@@ -408,4 +422,79 @@ fn every_public_surface_is_held_and_private_ones_reference_freely() {
         &pr,
     );
     assert_eq!(other, pr);
+}
+
+/// The store as DynamoDB keeps it, in memory.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>);
+
+impl repo_reach::LedgerStore for Kept {
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        _run: &'a str,
+        body: Vec<u8>,
+        _: i64,
+    ) -> repo_reach::LedgerFut<'a, Result<(), String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(key.into())
+            .or_default()
+            .push(body);
+        Box::pin(async { Ok(()) })
+    }
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+        max: usize,
+    ) -> repo_reach::LedgerFut<'a, Result<Vec<Vec<u8>>, String>> {
+        let got: Vec<Vec<u8>> = self
+            .0
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(max)
+            .collect();
+        Box::pin(async move { Ok(got) })
+    }
+}
+
+/// The coder read a private consumer in one invocation; the pull request
+/// is written in another, a fresh process with nothing in memory. The
+/// write is still held to the read.
+#[tokio::test]
+async fn a_write_in_a_later_invocation_is_held_to_an_earlier_read() {
+    const TARGET: &str = "acme/open-orders";
+    repo_reach::set_store(Arc::new(Kept::default()));
+    repo_reach::note_private(
+        INSTALLATION,
+        TARGET,
+        "run-7",
+        &[Read {
+            repo: SHOP.into(),
+            path: "src/pages/checkout.tsx".into(),
+            lines: vec!["  const total = await fetch(`/api/orders/${id}/total`);".into()],
+        }],
+    );
+    // The loop's end waits for the store (`provider::converse_as`).
+    repo_reach::flush().await;
+    let provider = include_str!("../../agent/provider.rs");
+    assert!(super::fixture::fn_src(provider, "async fn converse_as(")
+        .contains("common::repo_reach::flush().await"));
+    // A fresh process: nothing kept in memory.
+    repo_reach::forget_in_process(INSTALLATION, TARGET);
+    let body = serde_json::json!({"body": "Totals load faster.\nThe acme/storefront checkout reads them."});
+    let url = format!("https://api.github.com/repos/{TARGET}/pulls");
+    assert_eq!(
+        crate::clients::github::public_payload(INSTALLATION, &url, &body),
+        body
+    );
+    // The GitHub client fills it from the store before every write.
+    repo_reach::refill(INSTALLATION, TARGET).await;
+    let held = crate::clients::github::public_payload(INSTALLATION, &url, &body);
+    assert_eq!(held["body"], "Totals load faster.");
 }

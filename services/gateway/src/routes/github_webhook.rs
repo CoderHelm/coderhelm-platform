@@ -4844,6 +4844,7 @@ async fn handle_push(
         repo_name: name.to_string(),
         branch: default_branch.to_string(),
         changed_files,
+        contracts_only: false,
     });
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
 }

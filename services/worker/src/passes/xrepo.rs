@@ -73,6 +73,8 @@ pub struct RunContracts {
     public: BTreeSet<String>,
     /// The installation the work reads with.
     installation: u64,
+    /// The run the step is for: what it shows is kept under it.
+    run: String,
 }
 
 impl RunContracts {
@@ -85,6 +87,7 @@ impl RunContracts {
         team_id: &str,
         repo: &str,
         installation_id: u64,
+        run: &str,
     ) -> Option<RunContracts> {
         let table = &state.config.settings_table_name;
         let index = xc::team_index(&state.dynamo, table, team_id).await;
@@ -92,18 +95,17 @@ impl RunContracts {
             .as_ref()
             .map(|i| i.records.iter().map(|r| r.repo.to_lowercase()).collect())
             .unwrap_or_default();
-        let mut queued = 0;
+        // Repositories with no record yet, whatever their graph's state,
+        // are read for their contracts only: at most BACKFILL_PER_STEP
+        // queued per step, from at most four times as many tries.
         let mut repos = vec![repo.to_string()];
         repos.extend(super::plan::fetch_team_repos(state, team_id).await);
-        for r in repos {
+        let mut queued = 0;
+        for r in xc::backfill(&known, &repos, BACKFILL_PER_STEP * 4) {
             if queued >= BACKFILL_PER_STEP {
                 break;
             }
-            if !known.contains(&r.to_lowercase())
-                && super::code_graph::queue_full_index(state, team_id, &r, installation_id, false)
-                    .await
-            {
-                info!(repo = %r, "Contract index: first read queued");
+            if super::code_graph::queue_contract_read(state, team_id, &r, installation_id).await {
                 queued += 1;
             }
         }
@@ -112,13 +114,15 @@ impl RunContracts {
             .await
             .map(|a| a.public)
             .unwrap_or_default();
-        info!(
+        tracing::debug!(
             team_id,
             repo,
             repos = index.records.len(),
             "Contract index: offered to the step"
         );
-        Some(Self::of(index, repo, public, installation_id))
+        let mut c = Self::of(index, repo, public, installation_id);
+        c.run = run.to_string();
+        Some(c)
     }
 
     /// Over an index already read (tests; callers that hold one).
@@ -133,6 +137,7 @@ impl RunContracts {
             index,
             public,
             installation,
+            run: String::new(),
         }
     }
 
@@ -175,7 +180,7 @@ impl RunContracts {
                     lines: l.clone(),
                 }),
         );
-        repo_reach::note_private(self.installation, &self.repo, &reads);
+        repo_reach::note_private(self.installation, &self.repo, &self.run, &reads);
     }
 
     /// The links of planned files `(repo, path)`, each repository's asked
@@ -369,7 +374,7 @@ impl RunContracts {
             ));
         }
         self.note(&links, &read);
-        info!(repo = %self.repo, excerpts = read.len(), tokens = out.len().div_ceil(4), "Contract index: the coder's related code");
+        tracing::debug!(repo = %self.repo, excerpts = read.len(), tokens = out.len().div_ceil(4), "Contract index: the coder's related code");
         if read.is_empty() {
             // Nothing could be read: the links alone, as the planner had them.
             for l in links.iter().take(12) {
@@ -437,7 +442,7 @@ impl RunContracts {
             );
         }
         let out = common::truncate_str(&out, SECTION_CHARS).to_string();
-        info!(repo = %self.repo, breaks = breaks.len(), consumers = links.len(), "Contract index: the reviewer's check");
+        tracing::debug!(repo = %self.repo, breaks = breaks.len(), consumers = links.len(), "Contract index: the reviewer's check");
         out
     }
 
@@ -566,9 +571,11 @@ pub async fn with_compat(
     plan: &super::plan::PlanResult,
     compare: &serde_json::Value,
     body: &str,
+    run_id: &str,
 ) -> String {
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    let Some(c) = RunContracts::load(state, &msg.team_id, &repo, msg.installation_id).await else {
+    let Some(c) = RunContracts::load(state, &msg.team_id, &repo, msg.installation_id, run_id).await
+    else {
         return body.to_string();
     };
     match c.compat_note(&changed_of(compare), &work_repos(&repo, plan), body) {

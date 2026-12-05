@@ -1224,29 +1224,43 @@ pub struct Break {
     pub consumers: Vec<(String, String)>,
 }
 
-/// Whether the added lines still expose `e` (the definition was rewritten,
-/// not removed).
-fn still_exposed(path: &str, e: &Entry, added: &[String]) -> bool {
-    let text = added.join("\n");
+static MANIFEST_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"^\s*\{?\s*(?:"name"\s*:\s*"([^"]+)"|name\s*=\s*"([^"]+)"|module\s+(\S+))"#)
+});
+
+/// Two HTTP methods name the same route: equal, or either unknown (`*`).
+fn methods_match(a: &str, b: &str) -> bool {
+    a == b || a.is_empty() || b.is_empty() || a == "*" || b == "*"
+}
+
+/// Whether `lines` (of the file at `path`: a patch's removed or added
+/// lines) define the contract `e`: the same kind and key, and for an
+/// endpoint the same method; a package by its exact name.
+fn defines(path: &str, e: &Entry, lines: &[String]) -> bool {
     match e.kind {
         Kind::Graphql => {
             let field = e.key.split('.').nth(1).unwrap_or("");
-            added.iter().any(|l| {
+            lines.iter().any(|l| {
                 GQL_FIELD
                     .captures(l)
                     .is_some_and(|c| c.get(1).map(|m| m.as_str()) == Some(field))
             })
         }
-        Kind::Package => {
-            text.contains(&format!("\"{}\"", e.key))
-                || norm_package(&text).contains(&format!("\"{}\"", e.key))
-                || norm_package(&text).contains(&e.key)
-        }
-        Kind::Env => added
+        Kind::Package => lines.iter().any(|l| {
+            MANIFEST_NAME.captures(l).is_some_and(|c| {
+                (1..=3)
+                    .filter_map(|i| c.get(i))
+                    .any(|m| norm_package(m.as_str()) == e.key)
+            })
+        }),
+        Kind::Env => lines
             .iter()
             .any(|l| ENV_SET.captures(l).is_some_and(|c| c[1] == e.key)),
-        _ => extract(path, &text, &|_| true).iter().any(|x| {
-            x.kind == e.kind && x.side == Side::Exposes && keys_match(e.kind, &x.key, &e.key)
+        _ => extract(path, &lines.join("\n"), &|_| true).iter().any(|x| {
+            x.kind == e.kind
+                && x.side == Side::Exposes
+                && keys_match(e.kind, &x.key, &e.key)
+                && (e.kind != Kind::Endpoint || methods_match(&x.detail, &e.detail))
         }),
     }
 }
@@ -1265,14 +1279,16 @@ impl Index {
             if removed.is_empty() {
                 continue;
             }
-            let gone: BTreeSet<u64> = removed.iter().map(|(n, _)| *n).collect();
+            // What the patch removes, by its text: the index's line numbers
+            // may come from another commit than the pull request's base.
+            let removed: Vec<String> = removed.into_iter().map(|(_, t)| t).collect();
             let links = self.links(repo, std::slice::from_ref(path));
             for e in own
                 .entries
                 .iter()
                 .filter(|e| &e.file == path && e.side == Side::Exposes)
             {
-                if !gone.contains(&(e.line as u64)) || still_exposed(path, e, &added) {
+                if !defines(path, e, &removed) || defines(path, e, &added) {
                     continue;
                 }
                 let mut consumers: Vec<(String, String)> = links
@@ -1473,12 +1489,16 @@ async fn read_index(dynamo: &DynamoClient, table: &str, team_id: &str) -> Result
             .await
             .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
         for it in out.items() {
-            if let Some(r) = it
+            match it
                 .get("body")
                 .and_then(|b| b.as_b().ok())
                 .and_then(|b| Record::from_body(b.as_ref()))
             {
-                records.push(r);
+                Some(r) => records.push(r),
+                None => tracing::warn!(
+                    sk = it.get("sk").and_then(|v| v.as_s().ok()).map(String::as_str).unwrap_or(""),
+                    "Contract index: a record could not be read; that repository is left out until its next pass"
+                ),
             }
         }
         match out.last_evaluated_key() {
@@ -1487,6 +1507,120 @@ async fn read_index(dynamo: &DynamoClient, table: &str, team_id: &str) -> Result
         }
     }
     Ok(Index { records })
+}
+
+/// How long a queued contracts read holds before it may be queued again.
+pub const READ_QUEUE_SECS: i64 = 3600;
+/// When a contracts read may be queued: none is queued, or the one queued
+/// is older than [`READ_QUEUE_SECS`]. It never reads the code graph's own
+/// build status: a repository whose graph is built gets its read too.
+pub const READ_QUEUE_CONDITION: &str = "attribute_not_exists(sk) OR #at < :cutoff";
+
+/// Marks a contracts read of `repo` queued; `Ok(true)` when the caller
+/// must now send it (one caller wins).
+pub async fn mark_read_queued(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+) -> Result<bool, String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let now = chrono::Utc::now().timestamp();
+    match dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(pk(team_id)))
+        .item(
+            "sk",
+            AttributeValue::S(format!("QUEUED#{}", repo.to_lowercase())),
+        )
+        .item("at", AttributeValue::N(now.to_string()))
+        .condition_expression(READ_QUEUE_CONDITION)
+        .expression_attribute_names("#at", "at")
+        .expression_attribute_values(
+            ":cutoff",
+            AttributeValue::N((now - READ_QUEUE_SECS).to_string()),
+        )
+        .send()
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let held = e
+                .as_service_error()
+                .map(|se| se.is_conditional_check_failed_exception())
+                .unwrap_or(false);
+            if held {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "{}",
+                    aws_sdk_dynamodb::error::DisplayErrorContext(e)
+                ))
+            }
+        }
+    }
+}
+
+/// Clears a contracts read's mark (its message couldn't be sent).
+pub async fn unmark_read_queued(dynamo: &DynamoClient, table: &str, team_id: &str, repo: &str) {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let _ = dynamo
+        .delete_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(pk(team_id)))
+        .key(
+            "sk",
+            AttributeValue::S(format!("QUEUED#{}", repo.to_lowercase())),
+        )
+        .send()
+        .await;
+}
+
+/// The repositories to read first: those of `repos` (the work's first)
+/// with no record in `known` (lower case), each once, at most `cap`.
+pub fn backfill(known: &BTreeSet<String>, repos: &[String], cap: usize) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    repos
+        .iter()
+        .filter(|r| !known.contains(&r.to_lowercase()) && seen.insert(r.to_lowercase()))
+        .take(cap)
+        .cloned()
+        .collect()
+}
+
+/// The repositories to read again after `record` newly exposes packages
+/// (`before`: the packages it exposed before this pass; `exposed`: those
+/// the installation exposed): every other repository that depends on one,
+/// whatever its graph's state, at most `cap`.
+pub fn dependents_of_new(
+    team: &Index,
+    record: &Record,
+    before: &BTreeSet<String>,
+    exposed: &BTreeSet<String>,
+    cap: usize,
+) -> Vec<String> {
+    let new: BTreeSet<String> = record
+        .packages()
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| !before.contains(p) && !exposed.contains(p))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for other in team
+        .records
+        .iter()
+        .filter(|r| !same_repo(&r.repo, &record.repo))
+    {
+        let depends = other
+            .entries
+            .iter()
+            .any(|e| e.kind == Kind::Package && e.side == Side::Uses && new.contains(&e.key));
+        if depends && out.len() < cap {
+            out.push(other.repo.clone());
+        }
+    }
+    out
 }
 
 type Kept = (Instant, Arc<Index>);
@@ -1825,6 +1959,77 @@ mod tests {
                 &[("src/routes/books.ts".into(), kept.into())]
             )
             .is_empty());
+    }
+
+    #[test]
+    fn a_method_change_and_a_package_rename_are_breaks() {
+        let idx = bookstore();
+        // The index's line (3) and the patch's base line (9) differ: the
+        // removal is found by its text.
+        let moved =
+            "@@ -9,1 +9,1 @@\n-app.get('/books/:id', show);\n+app.post('/books/:id', show);\n";
+        let b = idx.breaks(
+            "acme/orders-api",
+            &[("src/routes/books.ts".into(), moved.into())],
+        );
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].contract, "GET /books/{}");
+        let renamed = "@@ -1,1 +1,1 @@\n-{\"name\": \"@acme/book-types\"}\n+{\"name\": \"@acme/book-types-core\"}\n";
+        let b = idx.breaks(
+            "acme/book-types",
+            &[("package.json".into(), renamed.into())],
+        );
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, Kind::Package);
+        assert!(b[0].consumers.iter().any(|(r, _)| r == "acme/storefront"));
+        let kept = "@@ -1,1 +1,1 @@\n-{\"name\": \"@acme/book-types\"}\n+{\"name\": \"@acme/book-types\", \"private\": true}\n";
+        assert!(idx
+            .breaks("acme/book-types", &[("package.json".into(), kept.into())])
+            .is_empty());
+    }
+
+    #[test]
+    fn reads_are_queued_for_every_repo_without_a_record_whatever_its_graph() {
+        // The mark never reads the code graph's status: a repository whose
+        // graph is built still gets its contracts read.
+        assert!(!READ_QUEUE_CONDITION.contains("#st"));
+        let known: BTreeSet<String> = ["acme/orders-api".to_string()].into();
+        let repos: Vec<String> = [
+            "acme/orders-api",
+            "acme/storefront",
+            "acme/Storefront",
+            "acme/reader-app",
+            "acme/book-types",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            backfill(&known, &repos, 2),
+            vec!["acme/storefront".to_string(), "acme/reader-app".to_string()]
+        );
+        // A package newly exposed has its dependents read again.
+        let mut idx = bookstore();
+        let mut shop = idx.records.remove(1);
+        shop.replace_files(
+            &[],
+            extract(
+                "package.json",
+                "{\"name\": \"shop\", \"dependencies\": {\"@acme/book-types\": \"1\"}}",
+                &all,
+            ),
+        );
+        idx.records.push(shop);
+        let types = idx.record("acme/book-types").unwrap().clone();
+        let none = BTreeSet::new();
+        assert_eq!(
+            dependents_of_new(&idx, &types, &none, &none, 10),
+            vec!["acme/storefront".to_string()]
+        );
+        // One already exposed before, or by the installation, is not new.
+        let had: BTreeSet<String> = ["@acme/book_types".to_string()].into();
+        assert!(dependents_of_new(&idx, &types, &had, &none, 10).is_empty());
+        assert!(dependents_of_new(&idx, &types, &none, &had, 10).is_empty());
     }
 
     #[test]

@@ -422,7 +422,8 @@ async fn converse_as(
                 .unwrap_or_default(),
             access.as_ref().map(|a| a.installation).unwrap_or(0),
         )
-        .with_index(index, &provider.scope.repo);
+        .with_index(index, &provider.scope.repo)
+        .for_run(&provider.scope.run_id);
     let system = if reaches {
         super::reach::prompt(system_prompt)
     } else {
@@ -547,6 +548,9 @@ async fn converse_as(
         let pass = super::run_log::current_pass(&scope.run_id).unwrap_or_else(|| step.to_string());
         super::run_log::write(state, &scope.team, &scope.run_id, &pass, Some(step), &own).await;
     }
+    // What this loop read in private repositories is in the store before
+    // the step goes on, so a write in a later invocation is held to it.
+    common::repo_reach::flush().await;
     out
 }
 

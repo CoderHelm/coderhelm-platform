@@ -223,6 +223,8 @@ pub struct Exec<'a> {
     /// repository the work is in.
     index: Option<Arc<common::contracts::Index>>,
     here: String,
+    /// The run the loop works for: what it reads is kept under it.
+    run: String,
 }
 
 impl<'a> Exec<'a> {
@@ -242,7 +244,15 @@ impl<'a> Exec<'a> {
             private_reads: Mutex::new(Vec::new()),
             index: None,
             here: String::new(),
+            run: String::new(),
         }
+    }
+
+    /// The run this loop works for (`repo_reach::note_private` keeps its
+    /// reads under it).
+    pub fn for_run(mut self, run: &str) -> Self {
+        self.run = run.to_string();
+        self
     }
 
     /// The installation's contract index for `find_consumers`, asked from
@@ -289,7 +299,7 @@ impl<'a> Exec<'a> {
         if !private.is_empty() {
             // Kept for every later write into the public repository too:
             // the pull request, its commits and its comments.
-            repo_reach::note_private(*installation, target, &private);
+            repo_reach::note_private(*installation, target, &self.run, &private);
             self.private_reads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
