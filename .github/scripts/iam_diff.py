@@ -81,10 +81,22 @@ def diff(old_dir, new_dir):
         a, b = old.get(rel) or {}, new.get(rel) or {}
         ra, rb = a.get("Resources") or {}, b.get("Resources") or {}
         sa, sb = side(a), side(b)
+        # Roles, policies and resource policies: what the new release newly
+        # allows, every one of the file together (u.grant_difference).
+        grants = {lid for lid in set(ra) | set(rb) if u.grant_kind(ra.get(lid)) or u.grant_kind(rb.get(lid))}
+        changed = {lid: "Add" if lid not in ra else "Remove" if lid not in rb else "Modify" for lid in grants
+                   if json.dumps(ra.get(lid), sort_keys=True) != json.dumps(rb.get(lid), sort_keys=True)}
+        widened, unknown = u.grant_difference(sa, sb, changed) if changed else ({}, {})
         for lid in sorted(set(ra) | set(rb)):
             if not (is_permission(ra.get(lid) or {}) or is_permission(rb.get(lid) or {})):
                 continue
             kind = (rb.get(lid) or ra.get(lid) or {}).get("Type") or ""
+            if lid in grants:
+                if lid in unknown:
+                    out.append((rel, lid, kind, f"couldn't be compared ({unknown[lid]})"))
+                elif widened.get(lid):
+                    out.append((rel, lid, kind, "; ".join(widened[lid])))
+                continue
             if lid not in ra:
                 out.append((rel, lid, kind, "added"))
                 continue
@@ -107,7 +119,7 @@ def diff(old_dir, new_dir):
 def markdown(changes, from_tag):
     since = f"since {from_tag}" if from_tag else "since the previous release"
     if not changes:
-        return (f"## Permission changes {since}\n\nNone: every role, policy and resource policy grants exactly what "
+        return (f"## Permission changes {since}\n\nNone: every role, policy and resource policy allows no more than "
                 f"{from_tag or 'the previous release'}'s does (compared as the updater compares them).\n")
     lines = [f"## Permission changes {since}", "",
              "An update with these waits for an admin's OK; nothing else about permissions changes.", ""]

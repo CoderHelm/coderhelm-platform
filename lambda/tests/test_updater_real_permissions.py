@@ -146,15 +146,15 @@ class OnlyRealPermissionChanges(unittest.TestCase):
         self.assertIn("Api.WorkerRoleDefaultPolicy", out[0])
         self.assertIn("allows dynamodb:PutItem", out[0])
 
-    def test_a_new_resource_or_condition_is_one(self):
+    def test_a_wider_resource_is_one_and_a_new_condition_is_not(self):
         p = copy.deepcopy(POLICY)
         p["Properties"]["PolicyDocument"]["Statement"][1]["Resource"] = "*"
-        self.assertEqual(len(changes(Templates(new_policy=p))), 1)
+        (out,) = changes(Templates(new_policy=p))
+        self.assertIn("newly allows logs:PutLogEvents on * for WorkerRole", out)
+        # A condition added to a statement only narrows it: nothing to hold.
         p = copy.deepcopy(POLICY)
         p["Properties"]["PolicyDocument"]["Statement"][0]["Condition"] = {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}
-        out = changes(Templates(new_policy=p))
-        self.assertEqual(len(out), 1)
-        self.assertIn("resources or conditions change", out[0])
+        self.assertEqual(changes(Templates(new_policy=p)), [])
 
     def test_the_import_counts_when_its_source_changes(self):
         # The parent feeds the import from another output.

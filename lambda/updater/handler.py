@@ -1663,6 +1663,13 @@ class ReleaseNotReady(ValueError):
     check hasn't verified it): a wait. Nothing is recorded in history."""
 
 
+class StartRefused(ValueError):
+    """An update refused before anything changed, recorded in history as
+    not_started (begin's `refused`). Unlike a wait (the release still
+    publishing, an update still being prepared or running), it doesn't pass
+    by itself: the hourly check counts these, and only these, as refusals."""
+
+
 class AwsBusy(ReleaseNotReady):
     """AWS throttled a step before anything changed: a wait like the one
     above, retried by itself (`cause`: what AWS said)."""
@@ -4145,7 +4152,47 @@ def permission_changes(cfn, cs_id, stack, env=None):
     walk(cs_id, "parent", stack, stack)
 
     out = []
+    granted = {}
+
+    def part_grants(part):
+        """grant_difference for one part, read once; an exception when it can't be."""
+        if part not in granted:
+            try:
+                old, new = sides.sides(part)
+                changed = {}
+                for c in sides.parts.get(part, {}).get("changes") or []:
+                    rc = c.get("ResourceChange") or {}
+                    if rc.get("LogicalResourceId"):
+                        changed[rc["LogicalResourceId"]] = rc.get("Action")
+                granted[part] = grant_difference(old, new, changed)
+            except Exception as e:  # noqa: BLE001  never quietly fewer changes
+                if throttled(e):
+                    raise
+                granted[part] = e
+        return granted[part]
+
+    told = set()
     for part, rc, why in found:
+        lid = rc.get("LogicalResourceId")
+        if grant_kind(None, rc.get("ResourceType")) or (why.startswith("its ") and not (rc.get("ResourceType") or "").startswith("AWS::IAM::")):
+            # Read as grants: what the new release allows that the running one doesn't.
+            found_grants = part_grants(part)
+            if isinstance(found_grants, Exception):
+                e = found_grants
+                what = str(e)[:160] if isinstance(e, Unknown) else f"{type(e).__name__}: {str(e)[:160]}"
+                out.append(f"{part}.{lid} ({rc.get('ResourceType')} {rc.get('Action')}: {why}: "
+                           f"it couldn't be compared with the running release ({what}))")
+                continue
+            widened, unknown = found_grants
+            told.add((part, lid))
+            if lid in unknown:
+                out.append(f"{part}.{lid} ({rc.get('ResourceType')} {rc.get('Action')}: {why}: "
+                           f"it couldn't be compared with the running release ({unknown[lid]}))")
+            elif widened.get(lid):
+                out.append(f"{part}.{lid} ({rc.get('ResourceType')} {rc.get('Action')}: {why}: {'; '.join(widened[lid])})")
+            else:
+                logger.info(f"{part}.{lid}: reported as {rc.get('Action')}, but it allows nothing the running release doesn't")
+            continue
         if rc.get("Action") in ("Modify", "Dynamic"):
             try:
                 old, new = sides.sides(part)
@@ -4162,6 +4209,16 @@ def permission_changes(cfn, cs_id, stack, env=None):
                 continue
             why = f"{why}: {differs}"
         out.append(f"{part}.{rc.get('LogicalResourceId')} ({rc.get('ResourceType')} {rc.get('Action')}: {why})")
+    for part, found_grants in granted.items():
+        # A widening no change above named (a deny policy removed, say).
+        if isinstance(found_grants, Exception):
+            continue
+        for lid, words in sorted(found_grants[0].items()):
+            if (part, lid) in told or not words:
+                continue
+            rc = next(((c.get("ResourceChange") or {}) for c in sides.parts[part]["changes"]
+                       if (c.get("ResourceChange") or {}).get("LogicalResourceId") == lid), {})
+            out.append(f"{part}.{lid} ({rc.get('ResourceType') or 'a policy'} {rc.get('Action') or 'Modify'}: {'; '.join(words)})")
     return out
 
 
@@ -4241,6 +4298,13 @@ def template_resolve(v, side):
             raise Unknown(f"no resource {lid}")
         if isinstance(attr, str) and attr.startswith("Outputs.") and side.get("outputs"):
             return side["outputs"](lid, attr[len("Outputs."):])
+        if attr == "Arn" and (resources.get(lid) or {}).get("Type") == "AWS::Logs::LogGroup":
+            # A log group's Arn is its ARN with ":*" after the name: spelled
+            # out, so the same group written either way compares as the same.
+            try:
+                return sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:", {}) + token(lid) + ":*"
+            except Unknown:
+                pass
         return token(lid, attr)
 
     def sub(text, vars_):
@@ -4420,6 +4484,351 @@ def policy_difference(old_side, new_side, lid):
     """"" when the resource grants exactly what the running release's does;
     else what differs. Raises Unknown when a side can't be resolved."""
     return resource_difference(resource_on(old_side, lid), resource_on(new_side, lid))
+
+
+# ── What a release newly allows ───────────────────────────────────────────
+#
+# Policies are compared as what they allow, not as text. Each side of a stack
+# is a set of grants (who, action, resource, condition), every policy of the
+# stack together: a statement CDK moves from a role's default policy to an
+# overflow policy, a list in another order, a resource written another way
+# (a log group's ARN with or without ":*"), an added condition or a removed
+# action allow nothing new, and apply by themselves. An update holds for a
+# person only for a grant of the new side that no grant of the running side
+# covers, or a deny (or a permissions boundary) the running side had and the
+# new one drops. A statement with NotAction, NotResource or NotPrincipal, or a
+# property this doesn't know, counts whenever it differs at all.
+
+# Resources whose permissions are compared as grants.
+GRANT_TYPES = ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy", "AWS::IAM::Role",
+               "AWS::SQS::QueuePolicy", "AWS::SNS::TopicPolicy", "AWS::S3::BucketPolicy")
+# What a resource policy is about, by type (any other resource: itself).
+POLICY_SUBJECTS = {"AWS::SQS::QueuePolicy": "Queues", "AWS::SNS::TopicPolicy": "Topics", "AWS::S3::BucketPolicy": "Bucket"}
+# Properties of a policy or a role that don't change who may do what.
+GRANT_INERT = {
+    "AWS::IAM::Policy": ("PolicyDocument", "PolicyName", "Roles", "Users", "Groups"),
+    "AWS::IAM::ManagedPolicy": ("PolicyDocument", "ManagedPolicyName", "Description", "Path", "Roles", "Users", "Groups"),
+    "AWS::IAM::Role": ("AssumeRolePolicyDocument", "Policies", "ManagedPolicyArns", "PermissionsBoundary",
+                       "Description", "Tags", "MaxSessionDuration", "Path", "RoleName"),
+}
+# Condition operators whose values a narrower grant has fewer of (a negated one: more of).
+_SET_OPS = ("StringEquals", "StringEqualsIgnoreCase", "StringLike", "ArnEquals", "ArnLike", "IpAddress")
+_NEGATED_OPS = ("StringNotEquals", "StringNotEqualsIgnoreCase", "StringNotLike", "ArnNotEquals", "ArnNotLike", "NotIpAddress")
+_LOG_GROUP_ARN = re.compile(r":log-group:[^:*]+$")
+_GLOBS = {}
+
+
+def grant_kind(res, rtype=None):
+    """Whether a resource's permissions are compared as grants (its policy
+    documents read as what they allow)."""
+    t = (res or {}).get("Type") or rtype or ""
+    if t in GRANT_TYPES:
+        return True
+    if t.startswith("AWS::IAM::") or t in POLICY_TYPES:
+        return False
+    props = (res or {}).get("Properties") or {}
+    return isinstance(props, dict) and any(isinstance(props.get(k), (dict, str)) for k in POLICY_PROPERTIES)
+
+
+def _text(v):
+    return v if isinstance(v, str) else json.dumps(v, sort_keys=True)
+
+
+def _pattern_covers(wide, narrow, ci):
+    """Whether IAM pattern `wide` matches everything pattern `narrow` can
+    (each may hold * and ?). A literal in `narrow` is matched by the same
+    literal, `?` or `*` in `wide`; a `?` in `narrow` only by `?` or `*`; a
+    `*` in `narrow` only by a `*` in `wide`. So `s3:Get?` never covers
+    `s3:Get*`, and `s3:*` covers both. Sound: when it says covered, every
+    value `narrow` allows is one `wide` allows."""
+    key = (wide, narrow, ci)
+    if key in _GLOBS:
+        return _GLOBS[key]
+    if ci:
+        wide, narrow = wide.lower(), narrow.lower()
+    w, n = len(wide), len(narrow)
+    # ok[i][j]: wide[i:] covers narrow[j:].
+    ok = [[False] * (n + 1) for _ in range(w + 1)]
+    ok[w][n] = True
+    for i in range(w - 1, -1, -1):
+        for j in range(n, -1, -1):
+            c = wide[i]
+            if c == "*":
+                # The star covers nothing more (i+1), or one more token of narrow, whatever it is.
+                ok[i][j] = ok[i + 1][j] or (j < n and ok[i][j + 1])
+            elif j < n:
+                t = narrow[j]
+                if c == "?":
+                    ok[i][j] = t != "*" and ok[i + 1][j + 1]
+                else:
+                    ok[i][j] = t == c and ok[i + 1][j + 1]
+    _GLOBS[key] = ok[0][0]
+    return ok[0][0]
+
+
+def _condition_key(cond):
+    """A statement's condition as a sorted tuple of (operator, key, values)."""
+    if not isinstance(cond, dict):
+        return () if cond is None else (("?", _text(cond), ()),)
+    out = []
+    for op, kv in cond.items():
+        if not isinstance(kv, dict):
+            out.append((op, _text(kv), ()))
+            continue
+        for key, vals in kv.items():
+            out.append((op, key, tuple(sorted(_text(x) for x in _as_list(vals)))))
+    return tuple(sorted(out))
+
+
+def _principals(p):
+    if p == "*":
+        return ["AWS:*"]
+    if isinstance(p, dict):
+        return [f"{kind}:{_text(i)}" for kind, ids in sorted(p.items()) for i in _as_list(ids)]
+    return [f"?:{_text(p)}"]
+
+
+def _statement_grants(st, subject, whos):
+    """The grants of one statement: (subject, effect, who, action, resource, condition)."""
+    if not isinstance(st, dict):
+        return [(subject, "Prop", "?", f"statement {_text(st)}", "", ())]
+    effect = st.get("Effect") or "Allow"
+    if any(k in st for k in ("NotAction", "NotResource", "NotPrincipal")):
+        whole = "statement " + json.dumps({k: v for k, v in st.items() if k != "Sid"}, sort_keys=True)
+        return [(subject, effect, w, whole, "", ()) for w in (whos or ["?"])]
+    who = _principals(st["Principal"]) if "Principal" in st else (whos or ["?"])
+    cond = _condition_key(st.get("Condition"))
+    return [(subject, effect, w, _text(a), _text(r), cond)
+            for w in who for a in _as_list(st.get("Action")) for r in _as_list(st.get("Resource", "*"))]
+
+
+def grants_of(side, lid):
+    """Every grant resource `lid` makes on this side. A managed policy's own
+    grants are also kept under "policy:<it>", for a role that attaches it by
+    ARN. Raises Unknown."""
+    r = resource_on(side, lid)
+    if r["On"] is False:
+        return []
+    t, props = r["Type"], r["Properties"]
+
+    def me():
+        return _text(template_resolve({"Ref": lid}, side))
+    out = []
+    if t in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+        whos = [f"id:{_text(x)}" for k in ("Roles", "Users", "Groups") for x in _as_list(props.get(k))]
+        if t == "AWS::IAM::ManagedPolicy":
+            # Attached by ARN somewhere else (or nowhere yet): its grants count as its own.
+            whos.append(f"policy:{me()}" + ("" if whos else "!"))
+        for st in _as_list((props.get("PolicyDocument") or {}).get("Statement")):
+            out += _statement_grants(st, "", whos)
+    elif t == "AWS::IAM::Role":
+        who = f"id:{me()}"
+        for p in _as_list(props.get("Policies")):
+            for st in _as_list(((p or {}).get("PolicyDocument") or {}).get("Statement")):
+                out += _statement_grants(st, "", [who])
+        for st in _as_list((props.get("AssumeRolePolicyDocument") or {}).get("Statement")):
+            out += _statement_grants(st, f"assume:{me()}", [])
+        out += [("", "Attach", who, _text(arn), "", ()) for arn in _as_list(props.get("ManagedPolicyArns"))]
+        if props.get("PermissionsBoundary"):
+            out.append(("", "Boundary", who, _text(props["PermissionsBoundary"]), "", ()))
+    else:
+        key = POLICY_SUBJECTS.get(t)
+        subjects = [_text(x) for x in _as_list(props.get(key))] if key else [me()]
+        for k, doc in sorted(props.items()):
+            if k in POLICY_DOCUMENTS and isinstance(doc, dict):
+                out += [g for s in subjects for st in _as_list(doc.get("Statement"))
+                        for g in _statement_grants(st, f"res:{s}", [])]
+            elif k in POLICY_DOCUMENTS:
+                # Not a policy document this can read: it counts whenever it differs.
+                out.append(("", "Prop", f"res:{lid}", f"its {k} is {_text(doc)[:120]}", "", ()))
+    inert = GRANT_INERT.get(t)
+    if inert is not None:
+        out += [("", "Prop", f"res:{lid}", f"its {k} is {json.dumps(props[k], sort_keys=True)[:120]}", "", ())
+                for k in sorted(props) if k not in inert]
+    return out
+
+
+def _attached(grants):
+    """A role's managed policy attached by ARN, as that policy's grants (one
+    of the stack's own), or the attachment itself (any other)."""
+    by_policy = {}
+    for g, origins in grants.items():
+        if g[2].startswith("policy:"):
+            by_policy.setdefault(g[2][len("policy:"):].rstrip("!"), []).append((g, origins))
+    out = {}
+    used = {g[3] for g in grants if g[1] == "Attach" and g[3] in by_policy}
+    for g, origins in grants.items():
+        if g[1] == "Attach" and g[3] in by_policy:
+            for pg, po in by_policy[g[3]]:
+                out.setdefault((pg[0], pg[1], g[2]) + pg[3:], set()).update(po | origins)
+        elif g[2].startswith("policy:") and (not g[2].endswith("!") or g[2][len("policy:"):-1] in used):
+            # Attached here (its own Roles, Users or Groups, or a role's ARN): what
+            # it grants is compared as those identities' grants. One attached
+            # nowhere in this stack keeps its grants as its own.
+            continue
+        else:
+            out.setdefault(g, set()).update(origins)
+    return out
+
+
+def _stricter(new, old):
+    """Whether condition `new` allows no more than `old`: every test of old is
+    in new, on the same values or fewer (a negated test: the same or more)."""
+    have = {(op, key.lower()): vals for op, key, vals in new}
+    for op, key, vals in old:
+        got = have.get((op, key.lower()))
+        if got is None:
+            return False
+        base = op.split(":")[-1]
+        if op.startswith("ForAllValues:"):
+            ok = got == vals
+        elif base in _NEGATED_OPS or base.removesuffix("IfExists") in _NEGATED_OPS:
+            ok = set(got) >= set(vals)
+        elif base in _SET_OPS or base.removesuffix("IfExists") in _SET_OPS:
+            ok = set(got) <= set(vals)
+        else:
+            ok = got == vals
+        if not ok:
+            return False
+    return True
+
+
+def _covers(o, n):
+    """Whether grant `o` allows (or, for a deny, refuses) everything grant `n` does."""
+    if o == n:
+        return True
+    if o[:2] != n[:2] or o[1] not in ("Allow", "Deny") or o[3].startswith("statement ") or n[3].startswith("statement "):
+        return False
+    if o[2] != n[2] and o[2] not in ("AWS:*", "*:*"):
+        return False
+    if not _pattern_covers(o[3], n[3], True):
+        return False
+    same = [n[4], n[4] + ":*"] if _LOG_GROUP_ARN.search(n[4]) else [n[4]]
+    return any(_pattern_covers(o[4], r, False) for r in same) and _stricter(n[5], o[5])
+
+
+def _widening(old, new):
+    """[(grant, origins, newly)] where `newly` is True for a grant only the new
+    side allows, False for a deny or boundary only the running side had."""
+    def index(grants):
+        by = {}
+        for g in grants:
+            by.setdefault(g[:2], []).append(g)
+        return by
+    old_by, new_by = index(old), index(new)
+    out = []
+    for g, origins in sorted(new.items()):
+        if g[1] in ("Deny", "Boundary") or g in old:
+            continue
+        if not any(_covers(o, g) for o in old_by.get(g[:2], [])):
+            out.append((g, origins, True))
+    for g, origins in sorted(old.items()):
+        if g[1] not in ("Deny", "Boundary") or g in new:
+            continue
+        if not any(_covers(n, g) for n in new_by.get(g[:2], [])):
+            out.append((g, origins, False))
+    return out
+
+
+_TOKEN = re.compile(r"\$\{(?:[^}/]*/)?([A-Za-z][A-Za-z0-9]*?)(?:[0-9A-F]{8})?(?:\.[A-Za-z.]+)?\}")
+
+
+def _plain(text):
+    """A template value in plain words: a resource of the stack by its name."""
+    return _TOKEN.sub(lambda m: m.group(1), str(text))
+
+
+def _who_words(who):
+    kind, _, rest = who.partition(":")
+    if who in ("AWS:*", "*:*"):
+        return "anyone"
+    if kind == "Service":
+        return f"the AWS service {rest}"
+    if kind == "policy":
+        return f"whoever has {_plain(rest.rstrip('!'))} attached"
+    return _plain(rest)
+
+
+def _condition_words(cond):
+    parts = []
+    for op, key, vals in cond:
+        how = "is" if op.removesuffix("IfExists") in ("StringEquals", "ArnEquals", "StringLike", "ArnLike") else op
+        parts.append(f"{key} {how} {' or '.join(_plain(v) for v in vals)}")
+    return (" when " + " and ".join(parts)) if parts else ""
+
+
+def grant_words(widened):
+    """What a list of (grant, newly) means, in plain words."""
+    groups = {}
+    for g, newly in widened:
+        groups.setdefault((g[1], g[2], g[5], newly), {}).setdefault(g[3], set()).add(g[4])
+    lines = []
+    for (effect, who, cond, newly), acts in sorted(groups.items()):
+        to = f" for {_who_words(who)}" + _condition_words(cond)
+        if effect == "Attach":
+            lines += [f"attaches the managed policy {_plain(a)}{to}" for a in sorted(acts)]
+            continue
+        if effect == "Boundary":
+            lines += [f"drops the permissions boundary {_plain(a)}{to}" for a in sorted(acts)]
+            continue
+        if effect == "Prop":
+            lines += [_plain(a) if not a.startswith("statement ") else "a statement with NotAction, NotResource or NotPrincipal changes"
+                      for a in sorted(acts)]
+            continue
+        by_res = {}
+        for a, rs in acts.items():
+            if a.startswith("statement "):
+                lines.append(f"{'allows' if newly else 'no longer refuses'} what a NotAction, NotResource or NotPrincipal statement names{to}")
+                continue
+            by_res.setdefault(tuple(sorted(rs)), []).append(a)
+        for rs, names in sorted(by_res.items()):
+            verb = "newly allows" if newly else "no longer denies"
+            lines.append(f"{verb} {', '.join(sorted(names))} on {', '.join(_plain(r) for r in rs)}{to}")
+    return lines
+
+
+def grant_difference(old_side, new_side, changed):
+    """What the new side of a stack newly allows, every grant-kind resource
+    together: ({lid: [plain words]}, {lid: why it couldn't be compared}).
+    `changed`: {lid: the change set's action} for the resources it changes;
+    every other resource is the same on both sides (read once, from the
+    running side, and left out of both when it can't be read)."""
+    old_res = (old_side.get("t") or {}).get("Resources") or {}
+    new_res = (new_side.get("t") or {}).get("Resources") or {}
+    old, new, unknown = {}, {}, {}
+
+    def add(into, grants, lid):
+        for g in grants:
+            into.setdefault(g, set()).add(lid)
+    for lid, action in changed.items():
+        if lid not in new_res and action != "Remove":
+            # The change set adds or changes what the new template doesn't have: never read as nothing.
+            unknown[lid] = f"{lid} isn't in the new release's template"
+    for lid in sorted(set(old_res) | set(new_res)):
+        if not (grant_kind(old_res.get(lid)) or grant_kind(new_res.get(lid))):
+            continue
+        try:
+            if lid in changed:
+                a = grants_of(old_side, lid) if lid in old_res else []
+                if lid in new_res:
+                    b = grants_of(new_side, lid)
+                elif changed[lid] == "Remove":
+                    b = []
+                else:
+                    raise Unknown(f"{lid} isn't in the new release's template")
+            else:
+                a = b = grants_of(old_side, lid) if lid in old_res else grants_of(new_side, lid)
+        except Unknown as e:
+            if lid in changed:
+                unknown[lid] = str(e)[:160]
+            continue
+        add(old, a, lid)
+        add(new, b, lid)
+    out = {}
+    for g, origins, newly in _widening(_attached(old), _attached(new)):
+        for lid in sorted(origins):
+            out.setdefault(lid, []).append((g, newly))
+    return {lid: grant_words(w) for lid, w in out.items()}, unknown
 
 
 class ChangeSides:
@@ -5774,6 +6183,62 @@ def check_replaceable(store, env, state, cfn=None):
             raise ValueError(f"the update to {e.get('version')} is still being prepared; try again in a minute")
 
 
+def same_version_open(store, env, state, version, mode, cfn=None):
+    """(id, entry) of the prepared update to this same version that hasn't run
+    and whose change set can still run here, or None. A second start for the
+    same version (the next hourly check, an admin's press) continues that one:
+    an update never replaces an update to the same version. One made without
+    the deploy role the install has now, or whose change set can no longer
+    run, isn't continued: a new one is prepared instead."""
+    if mode != "update":
+        return None
+    role = env.get("DEPLOY_ROLE_ARN") or ""
+    found = [(hid, e) for hid, e in open_updates(store, state)
+             if e.get("version") == version and e.get("mode") == mode]
+    if not found:
+        return None
+    cfn = cfn or client("cloudformation")
+    for hid, e in found:
+        made = prepared_role(e)
+        if (role if made is None else made) != role:
+            continue
+        try:
+            status, execution = change_set_state(cfn, env, e["change_set_id"])
+        except Exception as ex:  # noqa: BLE001  unreadable: never replaced on a guess
+            if throttled(ex):
+                raise
+            logger.warning(f"open update {hid} not read: {ex}")
+            return hid, e
+        if status in ("CREATE_PENDING", "CREATE_IN_PROGRESS") or (status == "CREATE_COMPLETE" and execution == "AVAILABLE"):
+            return hid, e
+    return None
+
+
+def continue_open(store, state, now, hid, entry, actor, scheduled=False, consent=False, note=None):
+    """The same-version update already prepared, as this start asks for it: an
+    admin's press makes it theirs (and, with their OK for permission changes,
+    lets it apply); the hourly check changes nothing. The next poll reads
+    the hold again and applies it when nothing holds it any more."""
+    if not scheduled:
+        if entry.get("scheduled"):
+            entry.pop("scheduled", None)
+            entry["actor"] = actor
+        if consent and not consented(entry):
+            entry["consent"] = {"permissions": True, "by": actor, "at": now.isoformat()}
+        if note:
+            entry["note"] = note
+        store.put(hid, entry)
+    for k in ("review_id", "running_id", "running_since"):
+        state.pop(k, None)
+    if entry.get("status") == "review":
+        state["review_id"] = hid
+    else:
+        state.update({"running_id": hid, "running_since": entry.get("started_at") or now.isoformat()})
+    store.put("UPDATE_STATE", state)
+    logger.info(f"update to {entry.get('version')} continues {hid} ({'the hourly check' if scheduled else actor})")
+    return dict(entry, id=hid, continued=True)
+
+
 def supersede_open(store, env, state, now, by_id, by_version, cfn=None):
     """Marks every other prepared-but-unapplied update superseded by
     `by_id` and deletes its change set while it never ran. `state` loses
@@ -6028,6 +6493,10 @@ def begin(store, env, now, version, actor, mode, extra=None, note=None, schedule
     if running(state, now) and not (native and unapplied(live)):
         raise ValueError("an update is already running")
     if native:
+        # Already prepared for this version: continued, never replaced.
+        same = same_version_open(store, env, state, version, mode)
+        if same:
+            return continue_open(store, state, now, *same, actor, scheduled=scheduled, consent=consent, note=note)
         check_replaceable(store, env, state)
     current = env.get("CODERHELM_VERSION", "")
     if parse_version(current):
@@ -6053,9 +6522,7 @@ def begin(store, env, now, version, actor, mode, extra=None, note=None, schedule
         entry.update({"status": "not_started", "reason": not_started_reason(e), "finished_at": now.isoformat()})
         entry.update(not_started_details(e, version, current))
         store.put(hid, entry)
-        if isinstance(e, ValueError):
-            raise e
-        raise ValueError(entry["reason"]) from e
+        raise StartRefused(str(e) if isinstance(e, ValueError) else entry["reason"]) from e
 
     if is_native(env):
         try:
@@ -6086,6 +6553,43 @@ def begin(store, env, now, version, actor, mode, extra=None, note=None, schedule
     state.update({"running_since": now.isoformat(), "running_id": hid})
     store.put("UPDATE_STATE", state)
     return dict(entry, id=hid)
+
+
+# An auto-update the hourly check couldn't start this many times in a row
+# (the same version, refused before anything changed) is emailed, once.
+AUTO_REFUSED_TELL = 2
+
+
+def auto_started(store):
+    """The hourly check started (or continued) its update: no refusal streak."""
+    state = store.get("UPDATE_STATE", {}) or {}
+    if state.pop("auto_refused", None) is not None:
+        store.put("UPDATE_STATE", state)
+
+
+def auto_refused(store, env, now, version, why):
+    """Counts the hourly check's refusals of `version` in a row; at
+    AUTO_REFUSED_TELL the admins get one email (the update notice, "failed")
+    and Settings, System has the rows in Update history. A newer version
+    starts the count again."""
+    state = store.get("UPDATE_STATE", {}) or {}
+    rec = state.get("auto_refused") or {}
+    if rec.get("version") != version:
+        rec = {"version": version, "count": 0, "since": now.isoformat()}
+    rec.update(count=int(rec.get("count") or 0) + 1, reason=fit(why, 500), at=now.isoformat())
+    state["auto_refused"] = rec
+    store.put("UPDATE_STATE", state)
+    logger.warning(f"auto-update to {version} couldn't start ({rec['count']} in a row): {why}")
+    if rec["count"] < AUTO_REFUSED_TELL:
+        return 0
+    action = "Open Settings, System: Update history names what stopped it. Fix that, then press Update now."
+    return notify_once(store, f"auto_not_started:{version}", now, f"auto-update to {version} keeps failing to start",
+                       f"Auto-update tried {version} {rec['count']} times since {checked_at(when(rec['since']) or now)} and it "
+                       f"couldn't start: {why}. Nothing changed.\n{app_url(env)}/settings/system/",
+                       env, what="failed", version=version,
+                       facts={"current": env.get("CODERHELM_VERSION"), "checked_at": checked_at(now),
+                              "reason": f"Auto-update couldn't start it, {rec['count']} hourly checks in a row: {why}. Nothing changed.",
+                              "action": action})
 
 
 def history_view(entries, state, now):
@@ -6185,6 +6689,8 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             # Releases whose last try failed or rolled back: the dashboard's
             # update preflight shows them with the reason from history.
             "failed_versions": sorted(state.get("failed_versions") or []),
+            # The hourly check couldn't start its update (version, count in a row, reason), or None.
+            "auto_refused": state.get("auto_refused") or None,
             "history": history_view(store.history(), state, now),
             # The model check for the latest release (Settings, System and Setup).
             "model_check": mc_view,
@@ -6499,11 +7005,28 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
                      "reason": "a model this release calls was refused; checking again daily"}
             else:
                 try:
-                    begin(store, env, now, d["version"], "auto", "update", scheduled=True)
+                    started = begin(store, env, now, d["version"], "auto", "update", scheduled=True) or {}
+                    auto_started(store)
+                    if started.get("continued"):
+                        # Prepared at an earlier check and still pending: it goes on as it is.
+                        d = dict(d, action="none", reason=f"the update to {d['version']} is prepared"
+                                 + (f" and waits: {started['reason']}" if started.get("status") == "review" and started.get("reason")
+                                    else "; it goes on by itself"))
                 except AwsBusy as e:
                     # Nothing changed: the next hourly check in the window starts it again.
                     logger.warning(f"AWS is busy, the update starts at the next check: {e.cause}")
                     d = dict(d, action="none", reason="AWS is busy, retrying at the next check")
+                except StartRefused as e:
+                    # Refused before anything changed (history has the row). The
+                    # rest of the check still runs; a refusal that repeats is told once.
+                    d = dict(d, action="none", reason=f"the update couldn't start: {e}")
+                    auto_refused(store, env, now, d["version"], str(e))
+                except ValueError as e:
+                    # A wait, never a refusal: the release still publishing or not
+                    # verified yet (ReleaseNotReady), or another update still being
+                    # prepared or running. Nothing is written, nobody is emailed,
+                    # and the next check tries again.
+                    d = dict(d, action="none", reason=f"waiting: {e}")
         remind_waiting(store, env, now, current)
         send_digest(store, env, now, settings, rel, current)
         release_report(store, env, now, settings)
