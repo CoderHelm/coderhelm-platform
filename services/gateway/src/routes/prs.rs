@@ -102,6 +102,9 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
             if let Err(e) = pr_record::point(&state.dynamo, table, team_id, &rec, t).await {
                 warn!(repo, number, error = %e, "Pull request record: pointer not written");
             }
+            if !rec.is_open() {
+                record_history(state, team_id, &rec, t).await;
+            }
         }
         // CoderHelm's run on it, found once.
         let asks = rec.author_is_coderhelm() || !rec.requester.is_empty();
@@ -115,10 +118,59 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
                         return false;
                     }
                     r.coderhelm.run_id = run_id.clone();
+                    if !r.coderhelm.run_ids.contains(&run_id) {
+                        r.coderhelm.run_ids.push(run_id.clone());
+                    }
                     true
                 })
                 .await;
             }
+        }
+    }
+}
+
+/// A pull request closed: its history row (kept over a year), and on a
+/// merge the revert or follow-up links to the merged pull requests it
+/// names.
+async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i64) {
+    let table = &state.config.settings_table_name;
+    let h = common::pr_history::History::from_record(rec);
+    if let Err(e) = common::pr_history::put(&state.dynamo, table, team_id, &h, now).await {
+        warn!(repo = %rec.repo, number = rec.number, error = %e, "Pull request history not written");
+        return;
+    }
+    if rec.status != "merged" {
+        return;
+    }
+    let reverts = rec
+        .links
+        .iter()
+        .find(|l| l.kind == "reverts")
+        .map(|l| (l.repo.clone(), l.number));
+    let mut targets: Vec<((String, u64), bool)> =
+        reverts.clone().map(|t| (t, true)).into_iter().collect();
+    for l in rec.links.iter().filter(|l| l.kind == "references") {
+        let t = (l.repo.clone(), l.number);
+        if Some(&t) != reverts.as_ref() && (t.0 != rec.repo || t.1 != rec.number) {
+            targets.push((t, false));
+        }
+    }
+    for ((repo, n), revert) in targets.into_iter().take(5) {
+        let marked = common::pr_history::mark(
+            &state.dynamo,
+            table,
+            team_id,
+            &common::pr_history::Rework {
+                target: (&repo, n),
+                by: (&rec.repo, rec.number),
+                at: rec.closed_at.max(1),
+                revert,
+            },
+            now,
+        )
+        .await;
+        if let Err(e) = marked {
+            warn!(repo, n, error = %e, "Revert or follow-up link not written");
         }
     }
 }

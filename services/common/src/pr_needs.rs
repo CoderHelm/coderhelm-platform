@@ -162,6 +162,91 @@ impl State {
     }
 }
 
+/// The six stages of the overview's strip, mutually exclusive, mapped from
+/// the state ([`stage_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Stage {
+    #[serde(rename = "draft")]
+    Draft,
+    #[serde(rename = "first_review")]
+    FirstReview,
+    #[serde(rename = "in_review")]
+    InReview,
+    #[serde(rename = "blocked")]
+    Blocked,
+    #[serde(rename = "coderhelm_working")]
+    CoderHelmWorking,
+    #[serde(rename = "approved")]
+    Approved,
+}
+
+/// Every stage, in the strip's order.
+pub const STAGES: &[Stage] = &[
+    Stage::Draft,
+    Stage::FirstReview,
+    Stage::InReview,
+    Stage::Blocked,
+    Stage::CoderHelmWorking,
+    Stage::Approved,
+];
+
+impl Stage {
+    pub fn code(self) -> &'static str {
+        match self {
+            Stage::Draft => "draft",
+            Stage::FirstReview => "first_review",
+            Stage::InReview => "in_review",
+            Stage::Blocked => "blocked",
+            Stage::CoderHelmWorking => "coderhelm_working",
+            Stage::Approved => "approved",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Draft => "Draft",
+            Stage::FirstReview => "Waiting for first review",
+            Stage::InReview => "In review",
+            Stage::Blocked => "Blocked",
+            Stage::CoderHelmWorking => "CoderHelm working",
+            Stage::Approved => "Approved, not merged",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Stage> {
+        STAGES.iter().copied().find(|s| s.code() == code)
+    }
+}
+
+/// The stage of an open pull request in `state`; `None` once it is merged
+/// or closed. `reviewed`: a person other than the author has reviewed it,
+/// which tells a first review from a later one. A pull request whose facts
+/// aren't known yet, and one that waits on a person's decision, are
+/// blocked.
+pub fn stage_of(state: State, reviewed: bool) -> Option<Stage> {
+    Some(match state {
+        State::Merged | State::Closed => return None,
+        State::Draft => Stage::Draft,
+        State::NeedsReviewer | State::NeedsReview if !reviewed => Stage::FirstReview,
+        State::NeedsReviewer
+        | State::NeedsReview
+        | State::ChangesRequested
+        | State::ReReview
+        | State::NeedsCodeOwner
+        | State::OpenThreads => Stage::InReview,
+        State::Conflicts
+        | State::ChecksFailing
+        | State::WaitingOnPr
+        | State::LeftQueue
+        | State::NeedsDecision
+        | State::Unknown => Stage::Blocked,
+        State::CoderHelmWorking => Stage::CoderHelmWorking,
+        State::InQueue | State::ChecksRunning | State::ReadyAutoMerge | State::ReadyToMerge => {
+            Stage::Approved
+        }
+    })
+}
+
 /// Who holds the next move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Turn {

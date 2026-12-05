@@ -818,6 +818,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 pages = prs.pages,
                 "Pull request records sync done"
             );
+            // The overview's nightly snapshot and percentiles, per org and
+            // repository: once a day per team, no GitHub requests.
+            let snaps = passes::pr_records::nightly(&state).await;
+            info!(snapshots = snaps, "Pull request snapshots done");
             // Stale pull requests: each repository at most once an hour.
             let stale = as_sweep(who::SWEEP_STALE_PRS, passes::stale_prs::sweep(&state)).await;
             info!(

@@ -52,6 +52,49 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
     report
 }
 
+/// The nightly snapshot of every org and repository of each team: counts
+/// by stage and turn, arrivals, merges, reviews, and the percentiles the
+/// thresholds come from (`common::pr_history::snapshots`). Once a day per
+/// team, reading only the team's own records and history (bounded), and no
+/// GitHub requests.
+pub async fn nightly(state: &WorkerState) -> usize {
+    use common::pr_history;
+    let day = chrono::Utc::now().format("%Y%m%d").to_string();
+    let table = &state.config.settings_table_name;
+    let mut written = 0;
+    for team in super::learning_wait::teams(state).await {
+        let claim = format!("PRSNAP_JOB#{day}");
+        if !super::review_pr::claim_once_ttl(state, &team, &claim, 2 * 86_400).await {
+            continue;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let recs = match pr_record::all(&state.dynamo, table, &team).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(team_id = %team, error = %e, "Pull request snapshot: records not read");
+                continue;
+            }
+        };
+        let hist =
+            match pr_history::all_since(&state.dynamo, table, &team, now - 120 * 86_400).await {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(team_id = %team, error = %e, "Pull request snapshot: history not read");
+                    continue;
+                }
+            };
+        if recs.is_empty() && hist.is_empty() {
+            continue;
+        }
+        let snaps = pr_history::snapshots(&pr_history::open_with_stage(recs), &hist, now);
+        match pr_history::put_snapshots(&state.dynamo, table, &team, &snaps, now).await {
+            Ok(n) => written += n,
+            Err(e) => warn!(team_id = %team, error = %e, "Pull request snapshot not written"),
+        }
+    }
+    written
+}
+
 /// One team, now (the install's first read).
 pub async fn sync_message(state: &WorkerState, msg: &common::messages::PrRecordsSyncMessage) {
     let mut gate = SweepGate::new(who::SWEEP_DASHBOARD_PRS);

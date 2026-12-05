@@ -130,6 +130,62 @@ pub struct CoderHelmLink {
     /// The reviewer's latest session on it.
     #[serde(default)]
     pub session_id: String,
+    /// Every run on it, oldest first (its findings and cost are the runs'
+    /// and the review sessions').
+    #[serde(default)]
+    pub run_ids: Vec<String>,
+    /// Every review session on it, oldest first.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// One review submitted, as it happened (people's and CoderHelm's).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewEvent {
+    pub who: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`.
+    pub state: String,
+    pub sha: String,
+    pub at: i64,
+    /// A person who isn't the author: CoderHelm, other bots and the author
+    /// never count as human review.
+    pub human: bool,
+    /// The review carried words of its own.
+    pub has_body: bool,
+}
+
+/// One review request: who, when asked, when taken back (0 never).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestEvent {
+    /// A login, or `org/slug` for a team.
+    pub who: String,
+    pub at: i64,
+    pub removed_at: i64,
+}
+
+/// The head's checks turning `red`, `pending` or `green`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckTransition {
+    pub rollup: String,
+    pub at: i64,
+}
+
+/// Most review, request and check transitions kept on a record.
+pub const MAX_LOG: usize = 150;
+
+/// A login is a bot's (GitHub apps end in `[bot]`).
+pub fn is_bot(login: &str) -> bool {
+    login.ends_with("[bot]") || is_coderhelm(login)
+}
+
+fn bounded<T>(v: &mut Vec<T>) {
+    if v.len() > MAX_LOG {
+        let cut = v.len() - MAX_LOG;
+        v.drain(..cut);
+    }
 }
 
 /// One timeline event.
@@ -155,6 +211,12 @@ pub struct Span {
     pub who: String,
     pub state: String,
     pub from: i64,
+    /// The turn and the stage of the overview strip, for time in stage and
+    /// time waiting on a person.
+    #[serde(default)]
+    pub turn: String,
+    #[serde(default)]
+    pub stage: String,
 }
 
 /// The record's body.
@@ -176,6 +238,9 @@ pub struct PrRecord {
     pub head_ref: String,
     pub base_ref: String,
     pub created_at: i64,
+    /// When it was first ready for review: its creation when it never was
+    /// a draft, else when it left draft. Every duration starts here.
+    pub ready_at: i64,
     pub updated_at: i64,
     pub closed_at: i64,
     pub merged_by: String,
@@ -215,6 +280,11 @@ pub struct PrRecord {
     pub coderhelm: CoderHelmLink,
     pub events: Vec<Event>,
     pub spans: Vec<Span>,
+    /// Every review, request and check transition (the newest
+    /// [`MAX_LOG`]): what the history and the overview's durations read.
+    pub review_log: Vec<ReviewEvent>,
+    pub request_log: Vec<RequestEvent>,
+    pub check_log: Vec<CheckTransition>,
     /// When the sync last read it (epoch seconds; 0 never).
     pub synced_at: i64,
     /// When an event last changed it.
@@ -278,6 +348,49 @@ pub fn compatibility_links(body: &str) -> Vec<(String, u64)> {
         }
     }
     out.truncate(10);
+    out
+}
+
+/// The pull request a revert reverts: GitHub's own revert writes "Reverts
+/// owner/repo#n" in the description.
+pub fn reverted(title: &str, body: &str, repo: &str) -> Option<(String, u64)> {
+    if !title.trim_start().starts_with("Revert") {
+        return None;
+    }
+    references(body, repo)
+        .into_iter()
+        .find(|_| body.contains("Reverts "))
+}
+
+/// Pull requests a description names (`owner/repo#n`, or `#n` in the same
+/// repository), the first few.
+pub fn references(body: &str, repo: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for word in body.split(|c: char| c.is_whitespace() || "()[],;`:".contains(c)) {
+        let word = word
+            .trim_start_matches("https://github.com/")
+            .replace("/pull/", "#")
+            .trim_end_matches('.')
+            .to_string();
+        let Some((r, n)) = word.rsplit_once('#') else {
+            continue;
+        };
+        let Ok(n) = n.parse::<u64>() else { continue };
+        let r = if r.is_empty() {
+            repo.to_string()
+        } else {
+            r.to_string()
+        };
+        let ok = r.split('/').count() == 2
+            && r.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+        if ok && !out.contains(&(r.clone(), n)) {
+            out.push((r, n));
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
     out
 }
 
@@ -424,6 +537,24 @@ impl PrRecord {
             self.auto_merge = !pr["auto_merge"].is_null();
         }
         if let Some(body) = pr["body"].as_str() {
+            self.links.retain(|l| l.kind != "reverts");
+            if let Some((repo, n)) = reverted(&self.title, body, &self.repo) {
+                self.links.push(Link {
+                    kind: "reverts".into(),
+                    repo,
+                    number: n,
+                });
+            }
+            self.links.retain(|l| l.kind != "references");
+            for (repo, n) in references(body, &self.repo) {
+                if repo != self.repo || n != self.number {
+                    self.links.push(Link {
+                        kind: "references".into(),
+                        repo,
+                        number: n,
+                    });
+                }
+            }
             self.links.retain(|l| l.kind != "contract");
             for (repo, n) in compatibility_links(body) {
                 self.links.push(Link {
@@ -454,6 +585,13 @@ impl PrRecord {
                 let before = self.head_sha.clone();
                 self.take_pr(pr);
                 let when = at(&pr["updated_at"]);
+                if self.ready_at == 0 {
+                    if action == "ready_for_review" {
+                        self.ready_at = when;
+                    } else if !self.draft && self.created_at > 0 {
+                        self.ready_at = self.created_at;
+                    }
+                }
                 match action {
                     "opened" => self.event(
                         at(&pr["created_at"]),
@@ -503,14 +641,42 @@ impl PrRecord {
                                     .map(|t| format!("@{}/{t}", self.org()))
                             })
                             .unwrap_or_default();
+                        let key = who.trim_start_matches('@').to_string();
+                        if !key.is_empty() {
+                            self.request_log.push(RequestEvent {
+                                who: key,
+                                at: when,
+                                removed_at: 0,
+                            });
+                            bounded(&mut self.request_log);
+                        }
                         self.event(when, &sender, "reviewers", format!("asked {who} to review"))
                     }
-                    "review_request_removed" => self.event(
-                        when,
-                        &sender,
-                        "reviewers",
-                        "removed a review request".into(),
-                    ),
+                    "review_request_removed" => {
+                        let who = payload["requested_reviewer"]["login"]
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| {
+                                payload["requested_team"]["slug"]
+                                    .as_str()
+                                    .map(|t| format!("{}/{t}", self.org()))
+                            })
+                            .unwrap_or_default();
+                        if let Some(r) = self
+                            .request_log
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.who.eq_ignore_ascii_case(&who) && r.removed_at == 0)
+                        {
+                            r.removed_at = when;
+                        }
+                        self.event(
+                            when,
+                            &sender,
+                            "reviewers",
+                            "removed a review request".into(),
+                        )
+                    }
                     "labeled" => self.event(
                         when,
                         &sender,
@@ -627,6 +793,19 @@ impl PrRecord {
                     }
                     self.requested.retain(|p| !p.eq_ignore_ascii_case(&who));
                 }
+                self.review_log.push(ReviewEvent {
+                    who: who.clone(),
+                    state: if action == "dismissed" {
+                        "DISMISSED".into()
+                    } else {
+                        state.clone()
+                    },
+                    sha: s(&r["commit_id"]),
+                    at: when,
+                    human: !is_bot(&who) && !who.eq_ignore_ascii_case(&self.author),
+                    has_body: r["body"].as_str().is_some_and(|b| !b.trim().is_empty()),
+                });
+                bounded(&mut self.review_log);
                 self.role(&who, "reviewer");
                 let words = match (action, state.as_str()) {
                     ("dismissed", _) => "had a review dismissed".to_string(),
@@ -686,6 +865,7 @@ impl PrRecord {
                     self.event(c.at, "ci", "check", format!("`{name}` failed"));
                 }
                 self.put_check(name, c);
+                self.note_checks(now);
                 self.event_at = now;
                 true
             }
@@ -717,6 +897,7 @@ impl PrRecord {
                         format!("a check suite finished: {concl}"),
                     );
                 }
+                self.note_checks(now);
                 self.event_at = now;
                 true
             }
@@ -740,6 +921,7 @@ impl PrRecord {
                         at: at(&payload["updated_at"]),
                     },
                 );
+                self.note_checks(now);
                 self.event_at = now;
                 true
             }
@@ -768,6 +950,75 @@ impl PrRecord {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The head's checks as one word: `red`, `pending` or `green`.
+    pub fn check_rollup(&self) -> &'static str {
+        if self.checks.is_empty() {
+            return "pending";
+        }
+        if self.checks.values().any(Check::failed) {
+            "red"
+        } else if self.checks.values().any(Check::running) {
+            "pending"
+        } else {
+            "green"
+        }
+    }
+
+    fn note_checks(&mut self, at: i64) {
+        let rollup = self.check_rollup();
+        if self.check_log.last().is_none_or(|c| c.rollup != rollup) {
+            self.check_log.push(CheckTransition {
+                rollup: rollup.into(),
+                at,
+            });
+            bounded(&mut self.check_log);
+        }
+    }
+
+    /// The first review by a person who isn't the author (bots never count).
+    pub fn first_human_review_at(&self) -> Option<i64> {
+        self.review_log
+            .iter()
+            .filter(|r| r.human && r.state != "DISMISSED")
+            .map(|r| r.at)
+            .min()
+    }
+
+    /// CoderHelm's first review.
+    pub fn first_coderhelm_review_at(&self) -> Option<i64> {
+        self.review_log
+            .iter()
+            .filter(|r| is_coderhelm(&r.who))
+            .map(|r| r.at)
+            .min()
+    }
+
+    /// The last approval by a person who isn't the author.
+    pub fn final_approval_at(&self) -> Option<i64> {
+        self.review_log
+            .iter()
+            .filter(|r| r.human && r.state == "APPROVED")
+            .map(|r| r.at)
+            .max()
+    }
+
+    /// Rounds of changes requested by people.
+    pub fn changes_rounds(&self) -> u32 {
+        self.review_log
+            .iter()
+            .filter(|r| r.human && r.state == "CHANGES_REQUESTED")
+            .count() as u32
+    }
+
+    /// When every duration starts: ready for review, else its creation.
+    pub fn ready_or_created(&self) -> i64 {
+        if self.ready_at > 0 {
+            self.ready_at
+        } else {
+            self.created_at
         }
     }
 
@@ -834,6 +1085,11 @@ impl PrRecord {
         self.base_ref = s(&n["baseRefName"]);
         self.created_at = ts(&n["createdAt"]);
         self.updated_at = ts(&n["updatedAt"]);
+        if self.ready_at == 0 && !self.draft {
+            // The search carries no ready time: the creation stands in
+            // until an event says better.
+            self.ready_at = self.created_at;
+        }
         self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
         self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
         self.labels = n["labels"]["nodes"]
@@ -1083,7 +1339,16 @@ impl PrRecord {
         } else {
             now
         };
-        self.spans.push(Span { who, state, from });
+        let stage = pr_needs::stage_of(n.state, self.first_human_review_at().is_some())
+            .map(|s| s.code().to_string())
+            .unwrap_or_default();
+        self.spans.push(Span {
+            who,
+            state,
+            from,
+            turn: n.turn.code().to_string(),
+            stage,
+        });
         if self.spans.len() > MAX_SPANS {
             let cut = self.spans.len() - MAX_SPANS;
             self.spans.drain(..cut);
@@ -1432,7 +1697,11 @@ mod tests {
         assert_eq!(r.author, "octocat");
         assert_eq!(r.requested, vec!["mara"]);
         assert_eq!(
-            r.links,
+            r.links
+                .iter()
+                .filter(|l| l.kind == "contract")
+                .cloned()
+                .collect::<Vec<_>>(),
             vec![Link {
                 kind: "contract".into(),
                 repo: "acme/api".into(),

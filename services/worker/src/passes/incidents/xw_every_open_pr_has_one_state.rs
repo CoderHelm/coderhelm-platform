@@ -122,6 +122,11 @@ fn every_open_pull_request_appears_whoever_opened_it() {
     assert_eq!(r.ttl(), None);
     r.status = "closed".into();
     assert!(r.ttl().is_some());
+    // A closed pull request's history outlives a year, and the gateway
+    // writes it when the pull request closes.
+    const _: () = assert!(common::pr_history::HISTORY_KEEP_SECS >= 400 * 86_400);
+    let prs = src("gateway/src/routes/prs.rs");
+    assert!(prs.contains("record_history(state, team_id, &rec, t).await;"));
 }
 
 #[test]

@@ -1,0 +1,771 @@
+//! What happened to every pull request after it closed, kept long enough to
+//! answer "how long do our pull requests usually take" from the org's own
+//! history, and the nightly snapshot of each org and repository that the
+//! overview reads instead of scanning pull requests on page load.
+//!
+//! - One history row per merged or closed pull request (`pk` = team id,
+//!   `sk` = [`hist_sk`]), written when it closes, kept [`HISTORY_KEEP_SECS`]
+//!   (over a year: a quarter-on-quarter comparison and a year of reverts
+//!   fit). It carries every duration from **ready for review**, human
+//!   review times that leave out the author and every bot, the wait
+//!   ledger's turn changes, the review, request and check logs, CoderHelm's
+//!   runs and review sessions on it, and its revert and follow-up links.
+//! - One snapshot per scope and day (`sk` = [`snap_sk`]): counts by stage
+//!   and turn, arrivals, merges, reviews asked and done, and the cycle-time
+//!   percentiles the thresholds come from ([`Percentiles`]). A repository
+//!   uses its own percentiles once it has [`MIN_MERGED_FOR_OWN`] merges in
+//!   90 days, else the org's, and says so ([`Snapshot::inherited`]).
+//!
+//! Everything here is pure except the storage functions at the end, and
+//! every read and write is keyed by the team.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::Client as DynamoClient;
+use serde::{Deserialize, Serialize};
+
+use crate::pr_needs::{self, Stage};
+use crate::pr_record::{
+    is_bot, is_coderhelm, CheckTransition, Item, Link, PrRecord, RequestEvent, ReviewEvent, Span,
+};
+
+/// Sort-key prefix of the history rows.
+pub const HIST_PREFIX: &str = "PRHIST#";
+/// Sort-key prefix of the daily snapshots.
+pub const SNAP_PREFIX: &str = "PRSNAP#";
+/// How long a history row and a snapshot are kept.
+pub const HISTORY_KEEP_SECS: i64 = 400 * 86_400;
+/// A repository uses its own percentiles from this many merges in 90 days.
+pub const MIN_MERGED_FOR_OWN: usize = 30;
+/// Weeks of history before the org's own percentiles stand on their own.
+pub const MIN_WEEKS_OWN: i64 = 8;
+/// A revert or a follow-up within this long of the merge counts as rework.
+pub const REWORK_WINDOW_SECS: i64 = 14 * 86_400;
+/// Most repositories one snapshot run covers per team.
+pub const MAX_SNAPSHOT_REPOS: usize = 300;
+/// Most history rows one snapshot run reads per team.
+pub const MAX_HISTORY_READ: usize = 25_000;
+
+const DAY: i64 = 86_400;
+
+pub fn hist_sk(repo: &str, number: u64) -> String {
+    format!("{HIST_PREFIX}{repo}#{number:06}")
+}
+
+/// `org` for the org scope, `org/repo` for a repository.
+pub fn snap_sk(scope: &str, day: &str) -> String {
+    format!("{SNAP_PREFIX}{scope}#{day}")
+}
+
+/// Who wrote it.
+pub fn author_type(login: &str) -> &'static str {
+    if is_coderhelm(login) {
+        "coderhelm"
+    } else if is_bot(login) {
+        "bot"
+    } else {
+        "person"
+    }
+}
+
+/// A merged or closed pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct History {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    /// `person`, `coderhelm` or `bot`.
+    pub author_type: String,
+    pub created_at: i64,
+    pub ready_at: i64,
+    pub first_human_review_at: i64,
+    pub first_coderhelm_review_at: i64,
+    pub final_approval_at: i64,
+    pub merged: bool,
+    pub merged_at: i64,
+    pub closed_at: i64,
+    pub merged_by: String,
+    /// People's rounds of changes requested.
+    pub changes_rounds: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    /// CoderHelm's part: `author`, `fixer`, `reviewer` or `none`.
+    pub coderhelm_role: String,
+    pub run_ids: Vec<String>,
+    pub session_ids: Vec<String>,
+    /// The person who asked CoderHelm for it.
+    pub requester: String,
+    pub spans: Vec<Span>,
+    pub review_log: Vec<ReviewEvent>,
+    pub request_log: Vec<RequestEvent>,
+    pub check_log: Vec<CheckTransition>,
+    pub links: Vec<Link>,
+    /// The pull request that reverted it, and when.
+    pub reverted_by: Option<(String, u64, i64)>,
+    /// Pull requests that named it after it merged (fix-ups), and when.
+    pub follow_ups: Vec<(String, u64, i64)>,
+}
+
+impl History {
+    pub fn from_record(r: &PrRecord) -> History {
+        let role = if r.author_is_coderhelm() {
+            "author"
+        } else if !r.coderhelm.run_ids.is_empty() || !r.coderhelm.run_id.is_empty() {
+            "fixer"
+        } else if r.first_coderhelm_review_at().is_some() || !r.coderhelm.session_id.is_empty() {
+            "reviewer"
+        } else {
+            "none"
+        };
+        let mut run_ids = r.coderhelm.run_ids.clone();
+        if !r.coderhelm.run_id.is_empty() && !run_ids.contains(&r.coderhelm.run_id) {
+            run_ids.push(r.coderhelm.run_id.clone());
+        }
+        let mut session_ids = r.coderhelm.session_ids.clone();
+        if !r.coderhelm.session_id.is_empty() && !session_ids.contains(&r.coderhelm.session_id) {
+            session_ids.push(r.coderhelm.session_id.clone());
+        }
+        let merged = r.status == "merged";
+        History {
+            repo: r.repo.clone(),
+            number: r.number,
+            title: r.title.clone(),
+            author: r.author.clone(),
+            author_type: author_type(&r.author).into(),
+            created_at: r.created_at,
+            ready_at: r.ready_or_created(),
+            first_human_review_at: r.first_human_review_at().unwrap_or(0),
+            first_coderhelm_review_at: r.first_coderhelm_review_at().unwrap_or(0),
+            final_approval_at: r.final_approval_at().unwrap_or(0),
+            merged,
+            merged_at: if merged { r.closed_at } else { 0 },
+            closed_at: r.closed_at,
+            merged_by: r.merged_by.clone(),
+            changes_rounds: r.changes_rounds(),
+            additions: r.additions,
+            deletions: r.deletions,
+            coderhelm_role: role.into(),
+            run_ids,
+            session_ids,
+            requester: r.requester.clone(),
+            spans: r.spans.clone(),
+            review_log: r.review_log.clone(),
+            request_log: r.request_log.clone(),
+            check_log: r.check_log.clone(),
+            links: r.links.clone(),
+            reverted_by: None,
+            follow_ups: Vec::new(),
+        }
+    }
+
+    /// Ready to merged, in seconds.
+    pub fn cycle_secs(&self) -> Option<i64> {
+        (self.merged && self.merged_at > 0 && self.ready_at > 0)
+            .then(|| (self.merged_at - self.ready_at).max(0))
+    }
+
+    /// Ready to the first human review, in seconds.
+    pub fn first_review_secs(&self) -> Option<i64> {
+        (self.first_human_review_at > 0 && self.ready_at > 0)
+            .then(|| (self.first_human_review_at - self.ready_at).max(0))
+    }
+
+    /// Seconds a person held the turn, from ready to the end.
+    pub fn waiting_on_person_secs(&self) -> i64 {
+        waiting_on_person(
+            &self.spans,
+            self.ready_at,
+            self.closed_at.max(self.merged_at),
+        )
+    }
+
+    /// Reverted, or fixed by a later pull request, within 14 days of its
+    /// merge (a proxy for a failed change, labeled as one).
+    pub fn reworked(&self) -> bool {
+        let within = |t: i64| {
+            self.merged_at > 0 && t >= self.merged_at && t - self.merged_at <= REWORK_WINDOW_SECS
+        };
+        self.reverted_by
+            .as_ref()
+            .is_some_and(|(_, _, t)| within(*t))
+            || self.follow_ups.iter().any(|(_, _, t)| within(*t))
+    }
+}
+
+/// Seconds the turn was a person's between `start` and `end`.
+pub fn waiting_on_person(spans: &[Span], start: i64, end: i64) -> i64 {
+    let mut total = 0;
+    for (i, s) in spans.iter().enumerate() {
+        let to = spans.get(i + 1).map(|n| n.from).unwrap_or(end);
+        let from = s.from.max(start);
+        if s.turn == "person" && to > from {
+            total += to - from;
+        }
+    }
+    total
+}
+
+/// The value at percentile `p` (0 to 100) of `v`, nearest rank; `None`
+/// when empty.
+pub fn percentile(v: &[i64], p: u32) -> Option<i64> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let rank = ((p as usize * s.len()).div_ceil(100)).max(1);
+    Some(s[rank.min(s.len()) - 1])
+}
+
+/// The percentiles a scope's thresholds come from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Percentiles {
+    /// Ready to merged over the last 90 days: p50, p85, p95 (seconds).
+    pub cycle: Vec<i64>,
+    /// Ready to first human review over the last 8 weeks: p50, p85.
+    pub first_review: Vec<i64>,
+    /// Time in each stage before leaving it, p85, over 90 days.
+    pub stage_p85: BTreeMap<String, i64>,
+    /// Merges they come from.
+    pub merged: usize,
+}
+
+/// One scope's day.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    /// `acme` (the org) or `acme/web`.
+    pub scope: String,
+    pub day: String,
+    /// Open pull requests by stage and by turn.
+    pub stages: BTreeMap<String, u32>,
+    pub turns: BTreeMap<String, u32>,
+    pub open: u32,
+    /// Open pull requests past the scope's p85 cycle time.
+    pub past_p85: u32,
+    /// In the 7 days to the snapshot.
+    pub arrivals: u32,
+    pub merges: u32,
+    pub closed_unmerged: u32,
+    pub review_requests: u32,
+    pub reviews_done: u32,
+    pub reverts: u32,
+    /// Merges by author type.
+    pub merges_by: BTreeMap<String, u32>,
+    pub pct: Percentiles,
+    /// The scope had too few merges and uses the org's percentiles.
+    pub inherited: bool,
+    /// The org has less than 8 weeks of history: external bands stand in.
+    pub young: bool,
+}
+
+fn stage_durations(spans: &[Span], end: i64) -> BTreeMap<String, Vec<i64>> {
+    let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        if s.stage.is_empty() {
+            continue;
+        }
+        let to = spans.get(i + 1).map(|n| n.from).unwrap_or(end);
+        out.entry(s.stage.clone())
+            .or_default()
+            .push((to - s.from).max(0));
+    }
+    out
+}
+
+fn pct_of(hist: &[&History], now: i64) -> Percentiles {
+    let cycles: Vec<i64> = hist
+        .iter()
+        .filter(|h| h.merged_at > now - 90 * DAY)
+        .filter_map(|h| h.cycle_secs())
+        .collect();
+    let first: Vec<i64> = hist
+        .iter()
+        .filter(|h| h.closed_at > now - 56 * DAY)
+        .filter_map(|h| h.first_review_secs())
+        .collect();
+    let mut stages: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for h in hist.iter().filter(|h| h.closed_at > now - 90 * DAY) {
+        for (k, v) in stage_durations(&h.spans, h.closed_at) {
+            stages.entry(k).or_default().extend(v);
+        }
+    }
+    Percentiles {
+        cycle: [50, 85, 95]
+            .iter()
+            .filter_map(|p| percentile(&cycles, *p))
+            .collect(),
+        first_review: [50, 85]
+            .iter()
+            .filter_map(|p| percentile(&first, *p))
+            .collect(),
+        stage_p85: stages
+            .into_iter()
+            .filter_map(|(k, v)| percentile(&v, 85).map(|p| (k, p)))
+            .collect(),
+        merged: cycles.len(),
+    }
+}
+
+/// Every scope's snapshot for the day of `now`: the org of each owner and
+/// each repository (the first [`MAX_SNAPSHOT_REPOS`]).
+pub fn snapshots(open: &[(PrRecord, Stage, String)], hist: &[History], now: i64) -> Vec<Snapshot> {
+    let day = chrono::DateTime::from_timestamp(now, 0)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let week = now - 7 * DAY;
+    let mut scopes: BTreeSet<String> = BTreeSet::new();
+    for (r, _, _) in open {
+        scopes.insert(r.org().to_string());
+        scopes.insert(r.repo.clone());
+    }
+    for h in hist {
+        scopes.insert(h.repo.split('/').next().unwrap_or("").to_string());
+        scopes.insert(h.repo.clone());
+    }
+    let first_seen = hist
+        .iter()
+        .map(|h| h.created_at)
+        .chain(open.iter().map(|(r, _, _)| r.created_at))
+        .filter(|t| *t > 0)
+        .min()
+        .unwrap_or(now);
+    let young = now - first_seen < MIN_WEEKS_OWN * 7 * DAY;
+    let in_scope = |scope: &str, repo: &str| {
+        if scope.contains('/') {
+            repo.eq_ignore_ascii_case(scope)
+        } else {
+            repo.split('/')
+                .next()
+                .is_some_and(|o| o.eq_ignore_ascii_case(scope))
+        }
+    };
+    let mut orgs: BTreeMap<String, Percentiles> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut repos = 0;
+    // Orgs first, so a repository can inherit its org's percentiles.
+    let ordered: Vec<String> = scopes
+        .iter()
+        .filter(|s| !s.contains('/'))
+        .chain(scopes.iter().filter(|s| s.contains('/')))
+        .cloned()
+        .collect();
+    for scope in ordered {
+        if scope.is_empty() {
+            continue;
+        }
+        if scope.contains('/') {
+            repos += 1;
+            if repos > MAX_SNAPSHOT_REPOS {
+                break;
+            }
+        }
+        let h: Vec<&History> = hist.iter().filter(|h| in_scope(&scope, &h.repo)).collect();
+        let own = pct_of(&h, now);
+        let org = scope.split('/').next().unwrap_or("").to_string();
+        let (pct, inherited) = if scope.contains('/') && own.merged < MIN_MERGED_FOR_OWN {
+            (orgs.get(&org).cloned().unwrap_or(own), true)
+        } else {
+            (own, false)
+        };
+        if !scope.contains('/') {
+            orgs.insert(scope.clone(), pct.clone());
+        }
+        let mut s = Snapshot {
+            scope: scope.clone(),
+            day: day.clone(),
+            pct: pct.clone(),
+            inherited,
+            young,
+            ..Default::default()
+        };
+        for st in pr_needs::STAGES {
+            s.stages.insert(st.code().into(), 0);
+        }
+        let p85 = pct.cycle.get(1).copied();
+        for (r, stage, turn) in open.iter().filter(|(r, _, _)| in_scope(&scope, &r.repo)) {
+            *s.stages.entry(stage.code().into()).or_default() += 1;
+            *s.turns.entry(turn.clone()).or_default() += 1;
+            s.open += 1;
+            let age = now - r.ready_or_created();
+            if *stage != Stage::Draft && p85.is_some_and(|p| age > p) {
+                s.past_p85 += 1;
+            }
+            if r.ready_or_created() > week {
+                s.arrivals += 1;
+            }
+            s.review_requests += r.request_log.iter().filter(|q| q.at > week).count() as u32;
+            s.reviews_done += r
+                .review_log
+                .iter()
+                .filter(|q| q.human && q.at > week)
+                .count() as u32;
+        }
+        for h in &h {
+            if h.ready_at > week {
+                s.arrivals += 1;
+            }
+            if h.merged && h.merged_at > week {
+                s.merges += 1;
+                *s.merges_by.entry(h.author_type.clone()).or_default() += 1;
+            } else if !h.merged && h.closed_at > week {
+                s.closed_unmerged += 1;
+            }
+            if h.reverted_by.as_ref().is_some_and(|(_, _, t)| *t > week) {
+                s.reverts += 1;
+            }
+            s.review_requests += h.request_log.iter().filter(|q| q.at > week).count() as u32;
+            s.reviews_done += h
+                .review_log
+                .iter()
+                .filter(|q| q.human && q.at > week)
+                .count() as u32;
+        }
+        out.push(s);
+    }
+    out
+}
+
+// ─── Storage ────────────────────────────────────────────────────────────────
+
+type Err = Box<dyn std::error::Error + Send + Sync>;
+
+/// Write a closed pull request's history (again, when it closes again).
+/// A revert or follow-up already recorded on the row is kept.
+pub async fn put(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    h: &History,
+    now: i64,
+) -> Result<(), Err> {
+    let mut h = h.clone();
+    if let Some(old) = load(dynamo, table, team_id, &h.repo, h.number).await? {
+        h.reverted_by = h.reverted_by.or(old.reverted_by);
+        for f in old.follow_ups {
+            if !h.follow_ups.contains(&f) {
+                h.follow_ups.push(f);
+            }
+        }
+    }
+    dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team_id.into()))
+        .item("sk", AttributeValue::S(hist_sk(&h.repo, h.number)))
+        .item("doc", AttributeValue::S(serde_json::to_string(&h)?))
+        .item("closed_at", AttributeValue::N(h.closed_at.to_string()))
+        .item(
+            "ttl",
+            AttributeValue::N((h.closed_at.max(now) + HISTORY_KEEP_SECS).to_string()),
+        )
+        .send()
+        .await?;
+    Ok(())
+}
+
+pub async fn load(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Option<History>, Err> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(hist_sk(repo, number)))
+        .send()
+        .await?;
+    Ok(out
+        .item()
+        .and_then(|i| i.get("doc"))
+        .and_then(|v| v.as_s().ok())
+        .and_then(|d| serde_json::from_str(d).ok()))
+}
+
+/// A merged pull request reverting or following up an earlier one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rework<'a> {
+    /// The earlier pull request.
+    pub target: (&'a str, u64),
+    /// The later one, and when it merged.
+    pub by: (&'a str, u64),
+    pub at: i64,
+    pub revert: bool,
+}
+
+/// Mark the earlier pull request reverted or followed up: only a merged
+/// pull request of the same team, and a follow-up within the rework window.
+pub async fn mark(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    w: &Rework<'_>,
+    now: i64,
+) -> Result<bool, Err> {
+    let (target, by, at, revert) = (w.target, w.by, w.at, w.revert);
+    let Some(mut h) = load(dynamo, table, team_id, target.0, target.1).await? else {
+        return Ok(false);
+    };
+    if !h.merged || at < h.merged_at || (!revert && at - h.merged_at > REWORK_WINDOW_SECS) {
+        return Ok(false);
+    }
+    let link = (by.0.to_string(), by.1, at);
+    if revert {
+        h.reverted_by = Some(link);
+    } else if !h.follow_ups.contains(&link) {
+        h.follow_ups.push(link);
+    } else {
+        return Ok(false);
+    }
+    put(dynamo, table, team_id, &h, now).await?;
+    Ok(true)
+}
+
+/// Every history row of a team closed after `since` (bounded).
+pub async fn all_since(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    since: i64,
+) -> Result<Vec<History>, Err> {
+    let mut out = Vec::new();
+    let mut start: Option<Item> = None;
+    loop {
+        let page = dynamo
+            .query()
+            .table_name(table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .filter_expression("closed_at >= :s")
+            .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
+            .expression_attribute_values(":p", AttributeValue::S(HIST_PREFIX.into()))
+            .expression_attribute_values(":s", AttributeValue::N(since.to_string()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await?;
+        for item in page.items() {
+            if let Some(h) = item
+                .get("doc")
+                .and_then(|v| v.as_s().ok())
+                .and_then(|d| serde_json::from_str::<History>(d).ok())
+            {
+                out.push(h);
+            }
+        }
+        start = page.last_evaluated_key().cloned();
+        if start.is_none() || out.len() >= MAX_HISTORY_READ {
+            return Ok(out);
+        }
+    }
+}
+
+/// Write the day's snapshots.
+pub async fn put_snapshots(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    snaps: &[Snapshot],
+    now: i64,
+) -> Result<usize, Err> {
+    let mut n = 0;
+    for s in snaps {
+        dynamo
+            .put_item()
+            .table_name(table)
+            .item("pk", AttributeValue::S(team_id.into()))
+            .item("sk", AttributeValue::S(snap_sk(&s.scope, &s.day)))
+            .item("doc", AttributeValue::S(serde_json::to_string(s)?))
+            .item(
+                "ttl",
+                AttributeValue::N((now + HISTORY_KEEP_SECS).to_string()),
+            )
+            .send()
+            .await?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// A scope's snapshots from `since_day` (`YYYY-MM-DD`) on, oldest first.
+pub async fn snapshots_of(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    scope: &str,
+    since_day: &str,
+) -> Result<Vec<Snapshot>, Err> {
+    let out = dynamo
+        .query()
+        .table_name(table)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :a AND :b")
+        .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
+        .expression_attribute_values(":a", AttributeValue::S(snap_sk(scope, since_day)))
+        .expression_attribute_values(":b", AttributeValue::S(snap_sk(scope, "9999")))
+        .send()
+        .await?;
+    Ok(out
+        .items()
+        .iter()
+        .filter_map(|i| i.get("doc").and_then(|v| v.as_s().ok()))
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect())
+}
+
+/// The open records of a team with their stage and turn, for a snapshot.
+pub fn open_with_stage(recs: Vec<PrRecord>) -> Vec<(PrRecord, Stage, String)> {
+    recs.into_iter()
+        .filter(PrRecord::is_open)
+        .filter_map(|r| {
+            let n = pr_needs::decide(&r.repo, &r.facts());
+            let stage = pr_needs::stage_of(n.state, r.first_human_review_at().is_some())?;
+            Some((r, stage, n.turn.code().to_string()))
+        })
+        .collect()
+}
+
+/// `pr_record` is the source of every history row.
+pub fn from_records(recs: &[PrRecord]) -> Vec<History> {
+    recs.iter()
+        .filter(|r| !r.is_open())
+        .map(History::from_record)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn merged(repo: &str, n: u64, ready_ago: i64, merged_ago: i64) -> History {
+        History {
+            repo: repo.into(),
+            number: n,
+            author: "octocat".into(),
+            author_type: "person".into(),
+            created_at: NOW - ready_ago,
+            ready_at: NOW - ready_ago,
+            merged: true,
+            merged_at: NOW - merged_ago,
+            closed_at: NOW - merged_ago,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn durations_start_at_ready_and_human_review_leaves_out_bots_and_the_author() {
+        let mut r = PrRecord::new("acme/web", 1);
+        r.author = "octocat".into();
+        r.created_at = NOW - 10 * DAY;
+        r.ready_at = NOW - 4 * DAY;
+        r.status = "merged".into();
+        r.closed_at = NOW;
+        for (who, at, human) in [
+            ("coderhelm[bot]", NOW - 3 * DAY, false),
+            ("octocat", NOW - 3 * DAY + 1, false),
+            ("mara", NOW - 2 * DAY, true),
+        ] {
+            r.review_log.push(ReviewEvent {
+                who: who.into(),
+                state: "APPROVED".into(),
+                at,
+                human,
+                ..Default::default()
+            });
+        }
+        let h = History::from_record(&r);
+        assert_eq!(h.cycle_secs(), Some(4 * DAY));
+        assert_eq!(h.first_review_secs(), Some(2 * DAY));
+        assert_eq!(h.coderhelm_role, "reviewer");
+        assert_eq!(h.first_coderhelm_review_at, NOW - 3 * DAY);
+    }
+
+    #[test]
+    fn waiting_on_a_person_sums_the_person_turns_from_ready() {
+        let spans = vec![
+            Span {
+                who: "nobody".into(),
+                state: "draft".into(),
+                from: 0,
+                turn: "person".into(),
+                stage: "draft".into(),
+            },
+            Span {
+                who: "person:mara".into(),
+                state: "needs_review".into(),
+                from: 100,
+                turn: "person".into(),
+                stage: "first_review".into(),
+            },
+            Span {
+                who: "ci".into(),
+                state: "checks_running".into(),
+                from: 300,
+                turn: "machines".into(),
+                stage: "approved".into(),
+            },
+        ];
+        assert_eq!(waiting_on_person(&spans, 100, 400), 200);
+    }
+
+    #[test]
+    fn percentiles_are_nearest_rank() {
+        let v: Vec<i64> = (1..=100).collect();
+        assert_eq!(percentile(&v, 50), Some(50));
+        assert_eq!(percentile(&v, 85), Some(85));
+        assert_eq!(percentile(&v, 95), Some(95));
+        assert_eq!(percentile(&[], 50), None);
+    }
+
+    #[test]
+    fn a_small_repository_inherits_its_orgs_percentiles_and_says_so() {
+        let mut hist: Vec<History> = (0..40)
+            .map(|i| merged("acme/web", i, (i as i64 + 1) * 3600, 0))
+            .collect();
+        hist.extend((0..5).map(|i| merged("acme/api", 100 + i, 10 * DAY, 0)));
+        let snaps = snapshots(&[], &hist, NOW);
+        let org = snaps.iter().find(|s| s.scope == "acme").unwrap();
+        let web = snaps.iter().find(|s| s.scope == "acme/web").unwrap();
+        let api = snaps.iter().find(|s| s.scope == "acme/api").unwrap();
+        assert!(!web.inherited);
+        assert!(api.inherited);
+        assert_eq!(api.pct, org.pct);
+        assert_eq!(org.merges, 45);
+        assert!(org.young, "less than 8 weeks of history");
+    }
+
+    #[test]
+    fn rework_counts_only_inside_the_window() {
+        let mut h = merged("acme/web", 1, DAY, 20 * DAY);
+        h.follow_ups.push(("acme/web".into(), 2, NOW - 19 * DAY));
+        assert!(h.reworked());
+        h.follow_ups = vec![("acme/web".into(), 2, NOW)];
+        assert!(!h.reworked());
+    }
+
+    #[test]
+    fn a_revert_names_what_it_reverts() {
+        assert_eq!(
+            crate::pr_record::reverted(
+                "Revert \"Round cart totals\"",
+                "Reverts acme/web#318",
+                "acme/web"
+            ),
+            Some(("acme/web".to_string(), 318))
+        );
+        assert_eq!(
+            crate::pr_record::reverted("Round cart totals", "Reverts acme/web#318", "acme/web"),
+            None
+        );
+        assert_eq!(
+            crate::pr_record::references("Follow-up to #318 and acme/api#12.", "acme/web"),
+            vec![("acme/web".to_string(), 318), ("acme/api".to_string(), 12)]
+        );
+    }
+}

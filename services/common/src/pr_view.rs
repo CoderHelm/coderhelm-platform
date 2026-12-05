@@ -150,6 +150,10 @@ pub struct Row {
     pub updated_at: Option<String>,
     pub state: String,
     pub state_label: String,
+    /// The overview's stage (`common::pr_needs::Stage`), null once closed.
+    pub stage: Option<String>,
+    /// Ready for review (every age is measured from here).
+    pub ready_at: Option<String>,
     pub turn: String,
     pub next: NextOut,
     pub modifiers: Vec<String>,
@@ -570,6 +574,9 @@ fn row(
         updated_at: rfc3339(r.updated_at.max(r.event_at)),
         state: n.state.code().into(),
         state_label: n.state.label().into(),
+        stage: pr_needs::stage_of(n.state, r.first_human_review_at().is_some())
+            .map(|s| s.code().to_string()),
+        ready_at: rfc3339(r.ready_or_created()),
         turn: turn.clone(),
         next: NextOut {
             code: n.next.code.clone(),

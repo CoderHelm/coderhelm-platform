@@ -273,6 +273,7 @@ pub mod pr_conventions;
 /// A dependency pull request's facts, from what the pipeline records.
 pub mod pr_dependency;
 pub mod pr_facts;
+pub mod pr_history;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
 pub mod pr_needs;
