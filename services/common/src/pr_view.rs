@@ -281,9 +281,14 @@ pub fn facts_of(
 /// Links between the team's own records: a pull request based on another's
 /// branch is stacked on it; the run's plan links its pull requests.
 pub fn link_records(recs: &mut [PrRecord], joins: &Joins) {
+    // A branch is a base other pull requests stack on only when it lives in
+    // the same repository: a fork's `main` is not the repository's `main`.
+    // A head whose repository isn't known stacks nothing.
     let heads: HashMap<(String, String), u64> = recs
         .iter()
-        .filter(|r| r.is_open() && !r.head_ref.is_empty())
+        .filter(|r| {
+            r.is_open() && !r.head_ref.is_empty() && r.head_repo.eq_ignore_ascii_case(&r.repo)
+        })
         .map(|r| ((r.repo.clone(), r.head_ref.clone()), r.number))
         .collect();
     let mut children: HashMap<(String, u64), Vec<u64>> = HashMap::new();
@@ -371,6 +376,31 @@ pub fn rows(
     viewer: Option<&str>,
     now: i64,
 ) -> Vec<Row> {
+    decided(team_id, items, joins, viewer, now)
+        .into_iter()
+        .map(|d| d.row)
+        .collect()
+}
+
+/// One pull request as the list and the detail both read it: its linked
+/// record (stack and plan links in), the facts, the decision and the row.
+#[derive(Debug, Clone)]
+pub struct Decided {
+    pub record: PrRecord,
+    pub facts: Facts,
+    pub needs: Needs,
+    pub row: Row,
+}
+
+/// The one input builder of the list and the detail: every record of the
+/// team linked to the others, decided once.
+pub fn decided(
+    team_id: &str,
+    items: &[Item],
+    joins: &Joins,
+    viewer: Option<&str>,
+    now: i64,
+) -> Vec<Decided> {
     let mut recs = records_of(team_id, items);
     link_records(&mut recs, joins);
     let mut decided: Vec<(PrRecord, Needs, Facts)> = Vec::new();
@@ -425,9 +455,30 @@ pub fn rows(
                 && p75
                     .get(&(r.repo.clone(), n.state))
                     .is_some_and(|p| now - since > *p && *p > 0);
-            row(&r, &n, &f, joins, &states, viewer, since, stale)
+            let row = row(&r, &n, &f, joins, &states, viewer, since, stale);
+            Decided {
+                record: r,
+                facts: f,
+                needs: n,
+                row,
+            }
         })
         .collect()
+}
+
+/// One pull request of the team, decided exactly as the list decides it.
+pub fn detail_of(
+    team_id: &str,
+    items: &[Item],
+    joins: &Joins,
+    viewer: Option<&str>,
+    now: i64,
+    repo: &str,
+    number: u64,
+) -> Option<Decided> {
+    decided(team_id, items, joins, viewer, now)
+        .into_iter()
+        .find(|d| d.record.repo.eq_ignore_ascii_case(repo) && d.record.number == number)
 }
 
 fn waiting_since(r: &PrRecord) -> i64 {
@@ -986,6 +1037,7 @@ mod tests {
     fn a_stacked_pull_request_waits_on_its_base() {
         let mut base = rec("acme/web", 1, "octocat");
         base.head_ref = "feature/a".into();
+        base.head_repo = "acme/web".into();
         base.base_ref = "main".into();
         let mut top = rec("acme/web", 2, "octocat");
         top.head_ref = "feature/b".into();
@@ -1048,5 +1100,46 @@ mod tests {
         assert!(t
             .iter()
             .all(|e| !e.coderhelm || e.run_id.as_deref() == Some("run-1")));
+    }
+
+    #[test]
+    fn a_forks_branch_never_stacks_the_repositorys_pull_requests() {
+        let mut fork = rec("acme/web", 1, "octocat");
+        fork.head_ref = "main".into();
+        fork.head_repo = "octocat/web".into();
+        let mut other = rec("acme/web", 2, "mara");
+        other.base_ref = "main".into();
+        let items = vec![item("TEAM#a", &fork), item("TEAM#a", &other)];
+        let all = rows("TEAM#a", &items, &Joins::default(), None, NOW);
+        let other = all.iter().find(|r| r.number == 2).unwrap();
+        assert_ne!(other.state, "waiting_on_pr");
+        assert!(other.links.is_empty());
+    }
+
+    #[test]
+    fn the_detail_decides_a_stacked_pull_request_as_the_list_does() {
+        let mut base = rec("acme/web", 1, "octocat");
+        base.head_ref = "feature/a".into();
+        base.head_repo = "acme/web".into();
+        let mut top = rec("acme/web", 2, "octocat");
+        top.base_ref = "feature/a".into();
+        let items = vec![item("TEAM#a", &base), item("TEAM#a", &top)];
+        let row = rows("TEAM#a", &items, &Joins::default(), None, NOW)
+            .into_iter()
+            .find(|r| r.number == 2)
+            .unwrap();
+        let d = detail_of(
+            "TEAM#a",
+            &items,
+            &Joins::default(),
+            None,
+            NOW,
+            "acme/web",
+            2,
+        )
+        .unwrap();
+        assert_eq!(row.state, "waiting_on_pr");
+        assert_eq!(d.needs.state.code(), row.state);
+        assert_eq!(d.facts.waits_on, vec!["acme/web#1".to_string()]);
     }
 }

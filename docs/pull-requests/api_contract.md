@@ -143,3 +143,11 @@ On the history row (`History`):
 - Nudges: a private email to the member whose GitHub login holds the turn, at the stage's p85 (the latest repository snapshot), then two and four working days later, then never again for that stage (`PRNUDGE#owner/repo#000318`); skipped when a person acted in the last working day.
 
 Not stored yet (follow-ups): CODEOWNERS file versions (so `non_owner_on_owned` reads only GitHub's review decision today), policy events from the rule-suites API and audit log, KEV and EPSS beyond what security findings carry, a nightly flaky-check index, and review comment counts.
+
+## Ordering and freshness (since the review of #985)
+- `PrRecord.head_repo`: the head branch's repository. Stack links join head and base inside the same repository only, so a fork's branch never stacks the repository's pull requests.
+- `PrRecord.decision_at`: when `review_decision` was read by the sync or worked out at a review or review request event; `decision_fresh()` says it is at least as new as the last review and request. History's `coverage` and `bypass` use the decision only when it is fresh.
+- `PrRecord.checks_partial`, `threads_partial`: the sync's list was cut at its page size (100). A required check that may be on a later page makes the checks unknown, never running; conversations that may be on a later page make a conversation rule `unknown`.
+- The sync never reopens a record an event closed, and an event that reached the record after the search was read keeps everything events carry; the page adds only what events never carry. Reviews and review requests the sync reads replace the record's lists.
+- `History.source`: `events` or `search`. A search row never thins an events row: `pr_history::merge` keeps the events row and fills only its empty fields.
+- The detail endpoint decides with the same linked records as the list (`pr_view::decided`, `pr_view::detail_of`).
