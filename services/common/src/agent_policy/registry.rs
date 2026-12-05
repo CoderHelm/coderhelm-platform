@@ -177,6 +177,7 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("list_repos", Risk::Read),
     ("read_repo_file", Risk::Read),
     ("search_repo", Risk::Read),
+    ("find_consumers", Risk::Read),
     ("github__read_file", Risk::Read),
     ("github__search_code", Risk::Read),
     ("github__list_directory", Risk::Read),

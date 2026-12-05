@@ -210,10 +210,16 @@ pub mod staging_cms;
 // Anthropic SSE calls, metered per attempt (drops, retries, the deadline)
 pub mod model_stream;
 // Titan embeddings, metered as CoderHelm's own cost
+/// The installation's contract index: which repositories expose and use
+/// each endpoint, schema field, event, package and variable.
+pub mod contracts;
 pub mod embed;
 /// Knowledge bases: files a team uploads, read into cited passages that the
 /// brain chat and the team's agents search.
 pub mod knowledge;
+// CI fix rounds for every pull request of a run that spans several
+// repositories.
+pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
 pub mod repo_reach;
 pub mod repo_read;

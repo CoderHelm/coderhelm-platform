@@ -1,7 +1,7 @@
 //! The app map for runs: the cross-repository map the App map page draws
 //! (`common::app_map`), read by the run's own agents.
 //!
-//! A run plans, codes and reviews one repository at a time. The map knows
+//! A run's step works in one repository and reads them all. The map knows
 //! what that repository's code is to the rest of the app: which other
 //! repositories call its endpoints, which screens and journeys stand on a
 //! file, which outside services it reaches and which cloud resources deploy

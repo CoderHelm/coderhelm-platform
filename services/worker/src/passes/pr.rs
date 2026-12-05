@@ -623,6 +623,10 @@ Return ONLY the markdown body text."#,
 
     // A change the diff does not contain never opens a pull request.
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
+    // A change touching contracts other repositories of the installation
+    // use, which neither changes them nor says how it stays compatible,
+    // says so in its description (`xrepo`).
+    let full_body = super::xrepo::with_compat(state, msg, plan, &diff, &full_body, run_id).await;
 
     // The PR title and squash commit follow the team's templates.
     let conventions = super::load_git_conventions(state, &msg.team_id, &msg.ticket_id).await;
