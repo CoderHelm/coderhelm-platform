@@ -1551,6 +1551,31 @@ impl Pass {
     }
 }
 
+/// Every path a GitHub comparison (`compare/{base}...{head}`) touches:
+/// each file's own path, and for a file `renamed` or `copied` the path it
+/// came from (`previous_filename`), so a rename is its old path removed and
+/// its new one added. `None` when the comparison may be cut (300 files or
+/// more): what changed can't be told in full.
+pub fn compare_paths(compare: &Value) -> Option<Vec<String>> {
+    let files = compare["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if files.len() >= 300 {
+        return None;
+    }
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for f in files {
+        if let Some(p) = f["filename"].as_str() {
+            out.insert(p.to_string());
+        }
+        if let Some(p) = f["previous_filename"].as_str() {
+            out.insert(p.to_string());
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
 /// The branch a repository's record follows: its current head, and what
 /// changed between two commits of it.
 pub trait BranchHead: Send + Sync {
@@ -2551,6 +2576,74 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.kept.lock().unwrap().clone(), before);
+    }
+
+    /// Renamed, copied and removed files in a comparison: a rename is its
+    /// old path and its new one.
+    #[test]
+    fn a_comparison_names_both_paths_of_a_rename() {
+        let cmp = json!({"files": [
+            {"filename": "src/routes/titles.ts", "status": "renamed", "previous_filename": "src/routes/books.ts"},
+            {"filename": "src/copy.ts", "status": "copied", "previous_filename": "src/orig.ts"},
+            {"filename": "src/gone.ts", "status": "removed"},
+            {"filename": "src/a.ts", "status": "modified"}
+        ]});
+        assert_eq!(
+            compare_paths(&cmp).unwrap(),
+            [
+                "src/a.ts",
+                "src/copy.ts",
+                "src/gone.ts",
+                "src/orig.ts",
+                "src/routes/books.ts",
+                "src/routes/titles.ts"
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+        let many: Vec<Value> = (0..300)
+            .map(|i| json!({"filename": format!("f{i}.ts")}))
+            .collect();
+        assert_eq!(compare_paths(&json!({"files": many})), None);
+    }
+
+    /// A file renamed while a pass runs: once the pass moves to the head,
+    /// nothing is left under the old path, and the new path has its entries.
+    #[tokio::test]
+    async fn a_rename_during_a_pass_leaves_no_entries_under_the_old_path() {
+        let mut base = at_h1();
+        base.replace_files(
+            &[],
+            extract("src/routes/books.ts", "app.get('/books/:id', show);", &all),
+        );
+        let store = stored(base, 1);
+        let cmp = json!({"files": [{"filename": "src/routes/titles.ts", "status": "renamed", "previous_filename": "src/routes/books.ts"}]});
+        let at_h2: BTreeMap<&str, &str> =
+            [("src/routes/titles.ts", "app.get('/books/:id', show);")].into();
+        let changed: Changed = compare_paths(&cmp)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let src = at_h2.get(p.as_str()).map(|s| s.to_string());
+                (p, src)
+            })
+            .collect();
+        let mut branch = Branch::at("h2");
+        branch.changes.insert(("h1".into(), "h2".into()), changed);
+        let mut pass = push("acme/orders-api", "src/a.ts", "app.get('/a/one', h);");
+        pass.commit = "h1".into();
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut pass, &all)
+            .await
+            .unwrap()
+        else {
+            panic!("written at the head");
+        };
+        assert!(r.entries.iter().all(|e| e.file != "src/routes/books.ts"));
+        assert!(r
+            .entries
+            .iter()
+            .any(|e| e.file == "src/routes/titles.ts" && e.key == "/books/{}"));
+        assert!(!r.heads.contains_key("src/routes/books.ts"));
     }
 
     /// Two passes at the head overlap: each keeps the other's entries.

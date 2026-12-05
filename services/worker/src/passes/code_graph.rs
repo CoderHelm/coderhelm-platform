@@ -1196,17 +1196,18 @@ impl common::contracts::BranchHead for GithubBranch<'_> {
         to: &'a str,
     ) -> common::contracts::StoreFut<'a, Result<common::contracts::Changed, String>> {
         Box::pin(async move {
-            // Both ways: a branch moved forward, reset back, or both.
+            // Both ways: a branch moved forward, reset back, or both. A
+            // rename or copy names its old path too, so a renamed file's
+            // old entries go (`common::contracts::compare_paths`).
             let mut paths: std::collections::BTreeSet<String> = Default::default();
             for (a, b) in [(from, to), (to, from)] {
-                let files = self
+                let compare = self
                     .github
-                    .compare_changed_files(self.owner, self.repo, a, b)
+                    .get_diff(self.owner, self.repo, a, b)
                     .await
                     .map_err(|e| e.to_string())?;
-                if files.len() >= 300 {
-                    return Err("too many files changed to compare".into());
-                }
+                let files = common::contracts::compare_paths(&compare)
+                    .ok_or("too many files changed to compare")?;
                 paths.extend(files);
             }
             let mut out = Vec::new();
