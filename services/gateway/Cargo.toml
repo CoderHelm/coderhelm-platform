@@ -8,7 +8,7 @@ license.workspace = true
 common = { path = "../common" }
 # Lambda runtime
 lambda_http = "0.13"
-lambda_runtime = "0.13"
+lambda_runtime = "1.5"
 tokio = { version = "1", features = ["full"] }
 
 # Web framework

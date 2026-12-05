@@ -1089,11 +1089,22 @@ class AdminApplies(unittest.TestCase):
         old = self.pending()["id"]
         self.cfn.nested = {}
         later = NOW.replace(minute=30)
-        u.begin(self.store, self.env, later, "v1.1.0", "owner@example.org", "update")
+        self.store.put("MANIFEST#v1.2.0", {"verified": True, "manifest": None, "template_sha256": SHA})
+        u.begin(self.store, self.env, later, "v1.2.0", "owner@example.org", "update")
         self.assertEqual(self.cfn.deleted, ["arn:cs/1"])
         self.assertEqual(self.store.get(old)["status"], "superseded")
+        self.assertIn("replaced by the update to v1.2.0", self.store.get(old)["reason"])
         self.assertIn("nothing was changed", self.store.get(old)["reason"])
         self.assertNotIn("review_id", self.store.get("UPDATE_STATE"))
+
+    def test_the_same_version_again_continues_the_one_waiting(self):
+        self.prepare(api=[{"ResourceChange": {"Action": "Add", "ResourceType": "AWS::IAM::Role", "LogicalResourceId": "NewRole"}}])
+        old = self.pending()["id"]
+        again = u.begin(self.store, self.env, NOW.replace(minute=30), "v1.1.0", "owner@example.org", "update")
+        self.assertEqual((again["id"], again["continued"]), (old, True))
+        self.assertEqual((len(self.cfn.created), self.cfn.deleted), (1, []))
+        self.assertEqual(self.store.get(old)["status"], "review")
+        self.assertEqual(self.store.get("UPDATE_STATE")["review_id"], old)
 
 
 class PermissionChanges(unittest.TestCase):
