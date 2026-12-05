@@ -1370,6 +1370,7 @@ mod log_fix_checks;
 #[cfg(test)]
 mod log_fix_eval;
 pub mod log_look;
+pub mod merge3;
 pub mod minimal_change;
 pub mod mode_repair;
 pub mod model_check;

@@ -133,6 +133,10 @@ pub struct History {
     /// The paths it changed (the record's, up to 100): who knows which
     /// files, for the For you page's review suggestions.
     pub files: Vec<String>,
+    /// Where the row came from: `events` (written when the pull request
+    /// closed, from its record) or `search` (the backfill). An events row
+    /// is never thinned by a search row ([`merge`]).
+    pub source: String,
 }
 
 /// A later pull request suspected of fixing an earlier one.
@@ -157,10 +161,13 @@ pub fn coverage_of(r: &PrRecord) -> &'static str {
         .review_log
         .iter()
         .any(|v| !v.human && v.state == "APPROVED" && is_bot(&v.who));
-    let held = matches!(
-        r.review_decision.as_deref(),
-        Some("REVIEW_REQUIRED") | Some("CHANGES_REQUESTED")
-    );
+    // GitHub's decision counts only when it was read or worked out after
+    // the last review and request; a stale one never names a bypass.
+    let held = r.decision_fresh()
+        && matches!(
+            r.review_decision.as_deref(),
+            Some("REVIEW_REQUIRED") | Some("CHANGES_REQUESTED")
+        );
     if human && held && r.codeowners_required {
         "non_owner_on_owned"
     } else if human {
@@ -181,16 +188,21 @@ pub fn bypass_of(r: &PrRecord) -> Option<String> {
     }
     let f = r.facts();
     let (failing, _) = f.checks.blocking();
-    if matches!(r.review_decision.as_deref(), Some("CHANGES_REQUESTED")) {
+    // The review decision and GitHub's merge state come from the sync or
+    // are worked out at each review event: a decision older than the last
+    // review or request says nothing about the merge, so no bypass is
+    // named from it.
+    let fresh = r.decision_fresh();
+    if fresh && matches!(r.review_decision.as_deref(), Some("CHANGES_REQUESTED")) {
         Some("merged with changes requested".into())
-    } else if matches!(r.review_decision.as_deref(), Some("REVIEW_REQUIRED")) {
+    } else if fresh && matches!(r.review_decision.as_deref(), Some("REVIEW_REQUIRED")) {
         Some("merged before the required review".into())
     } else if !failing.is_empty() && !f.checks.required.is_empty() {
         Some(format!(
             "merged with required checks failing: {}",
             failing.join(", ")
         ))
-    } else if r.merge_state == "blocked" {
+    } else if fresh && r.synced_at >= r.decision_at && r.merge_state == "blocked" {
         Some("merged while the branch's rules blocked it".into())
     } else {
         None
@@ -261,6 +273,7 @@ impl History {
             run_outcome: String::new(),
             stop_reason: String::new(),
             files: r.files.clone(),
+            source: "events".into(),
         }
     }
 
@@ -602,18 +615,7 @@ pub async fn load_backfill(
     team_id: &str,
     owner: &str,
 ) -> Result<Option<Backfill>, Err> {
-    let out = dynamo
-        .get_item()
-        .table_name(table)
-        .key("pk", AttributeValue::S(team_id.into()))
-        .key("sk", AttributeValue::S(backfill_sk(owner)))
-        .send()
-        .await?;
-    Ok(out
-        .item()
-        .and_then(|i| i.get("doc"))
-        .and_then(|v| v.as_s().ok())
-        .and_then(|d| serde_json::from_str(d).ok()))
+    pr_record::get_doc(dynamo, table, team_id, &backfill_sk(owner)).await
 }
 
 pub async fn save_backfill(
@@ -637,16 +639,63 @@ pub async fn save_backfill(
 pub fn history_of_node(repo: &str, node: &serde_json::Value, now: i64) -> Option<History> {
     let number = node["number"].as_u64()?;
     let mut r = PrRecord::new(repo, number);
-    r.apply_node(node, now);
-    (!r.is_open()).then(|| History::from_record(&r))
+    r.apply_node(node, now, now);
+    (!r.is_open()).then(|| History {
+        source: "search".into(),
+        ..History::from_record(&r)
+    })
 }
 
 // ─── Storage ────────────────────────────────────────────────────────────────
 
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
-/// Write a closed pull request's history (again, when it closes again).
-/// A revert or follow-up already recorded on the row is kept.
+fn empty(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        serde_json::Value::Bool(b) => !b,
+    }
+}
+
+/// One row out of the stored one and a new one, never thinner than
+/// either. The row from events wins over the search's (it holds the change
+/// log, the runs and the logs the search can't see); between two of the
+/// same source the newer wins. Every field the winner left empty is taken
+/// from the other, and revert and follow-up links are kept from both.
+pub fn merge(new: &History, old: &History) -> History {
+    let new_wins = !(old.source == "events" && new.source == "search");
+    let (win, other) = if new_wins { (new, old) } else { (old, new) };
+    let mut w = serde_json::to_value(win).unwrap_or_default();
+    let o = serde_json::to_value(other).unwrap_or_default();
+    if let (Some(w), Some(o)) = (w.as_object_mut(), o.as_object()) {
+        for (k, v) in o {
+            if w.get(k).is_none_or(empty) && !empty(v) {
+                w.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut h: History = serde_json::from_value(w).unwrap_or_else(|_| win.clone());
+    h.reverted_by = new.reverted_by.clone().or_else(|| old.reverted_by.clone());
+    h.follow_ups = old.follow_ups.clone();
+    for f in &new.follow_ups {
+        if !h
+            .follow_ups
+            .iter()
+            .any(|x| x.repo == f.repo && x.number == f.number)
+        {
+            h.follow_ups.push(f.clone());
+        }
+    }
+    h
+}
+
+/// Write a closed pull request's history (again, when it closes again),
+/// merged with the stored row ([`merge`]): the backfill and the reconcile
+/// never thin a row the gateway wrote from events.
 pub async fn put(
     dynamo: &DynamoClient,
     table: &str,
@@ -654,15 +703,10 @@ pub async fn put(
     h: &History,
     now: i64,
 ) -> Result<(), Err> {
-    let mut h = h.clone();
-    if let Some(old) = load(dynamo, table, team_id, &h.repo, h.number).await? {
-        h.reverted_by = h.reverted_by.or(old.reverted_by);
-        for f in old.follow_ups {
-            if !h.follow_ups.contains(&f) {
-                h.follow_ups.push(f);
-            }
-        }
-    }
+    let h = match load(dynamo, table, team_id, &h.repo, h.number).await? {
+        Some(old) => merge(h, &old),
+        None => h.clone(),
+    };
     dynamo
         .put_item()
         .table_name(table)
@@ -686,18 +730,7 @@ pub async fn load(
     repo: &str,
     number: u64,
 ) -> Result<Option<History>, Err> {
-    let out = dynamo
-        .get_item()
-        .table_name(table)
-        .key("pk", AttributeValue::S(team_id.into()))
-        .key("sk", AttributeValue::S(hist_sk(repo, number)))
-        .send()
-        .await?;
-    Ok(out
-        .item()
-        .and_then(|i| i.get("doc"))
-        .and_then(|v| v.as_s().ok())
-        .and_then(|d| serde_json::from_str(d).ok()))
+    pr_record::get_doc(dynamo, table, team_id, &hist_sk(repo, number)).await
 }
 
 /// A merged pull request reverting or following up an earlier one.
@@ -1002,6 +1035,7 @@ mod tests {
         r.status = "merged".into();
         r.merged_by = "coderhelm[bot]".into();
         r.review_decision = Some("REVIEW_REQUIRED".into());
+        r.decision_at = NOW;
         r.approvals_required = 1;
         let h = History::from_record(&r);
         assert_eq!(h.coverage, "bypass_or_exempt");
@@ -1027,6 +1061,52 @@ mod tests {
             human: true,
             ..Default::default()
         });
+        assert_eq!(coverage_of(&r), "human_approved");
+    }
+
+    #[test]
+    fn a_search_row_never_thins_a_row_written_from_events() {
+        let mut events = merged("acme/web", 9, DAY, 0);
+        events.source = "events".into();
+        events.run_ids = vec!["run-1".into()];
+        events.spans = vec![Span {
+            who: "person:mara".into(),
+            state: "needs_review".into(),
+            from: NOW - DAY,
+            turn: "person".into(),
+            stage: "first_review".into(),
+        }];
+        events.coderhelm_role = "fixer".into();
+        let mut search = merged("acme/web", 9, DAY, 0);
+        search.source = "search".into();
+        search.title = "Shelf labels".into();
+        search.coderhelm_role = "none".into();
+        let m = merge(&search, &events);
+        assert_eq!(m.run_ids, vec!["run-1"]);
+        assert_eq!(m.spans.len(), 1);
+        assert_eq!(m.coderhelm_role, "fixer");
+        assert_eq!(m.source, "events");
+        assert_eq!(
+            m.title, "Shelf labels",
+            "an empty field is filled from the other row"
+        );
+    }
+
+    #[test]
+    fn a_stale_review_decision_never_names_a_bypass() {
+        let mut r = PrRecord::new("acme/web", 7);
+        r.author = "octocat".into();
+        r.status = "merged".into();
+        r.review_decision = Some("REVIEW_REQUIRED".into());
+        r.decision_at = NOW - 3600;
+        r.review_log.push(ReviewEvent {
+            who: "mara".into(),
+            state: "APPROVED".into(),
+            at: NOW - 60,
+            human: true,
+            ..Default::default()
+        });
+        assert_eq!(bypass_of(&r), None, "approved after the decision was read");
         assert_eq!(coverage_of(&r), "human_approved");
     }
 }

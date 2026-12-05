@@ -711,6 +711,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/foryou/link/jira/not-me",
             post(routes::foryou_link::not_me),
         )
+        .route("/prs/overview", get(routes::prs_overview::get_overview))
         .route("/reviewer/open-prs", get(routes::reviewer::open_prs))
         .route(
             "/reviewer/gate",

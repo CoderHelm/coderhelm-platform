@@ -85,6 +85,7 @@ pub mod plugin_pkgs;
 pub mod plugins;
 pub mod preview_access;
 pub mod prs;
+pub mod prs_overview;
 pub mod repo_setup;
 pub mod require_sso;
 #[cfg(test)]

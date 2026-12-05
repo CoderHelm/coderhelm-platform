@@ -25,7 +25,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use common::pr_record::{self, Item, PrRecord};
+use common::pr_record::{self, Item, Pointer, PrRecord};
 use common::pr_view::{self, Joins, ReviewJoin, RunJoin};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,8 +38,9 @@ use crate::AppState;
 /// How long one team's read is reused (the page polls while visible).
 const LIST_TTL: Duration = Duration::from_secs(10);
 
-/// One team's records and what is joined to them.
-type Snapshot = Arc<(Vec<Item>, Joins)>;
+/// One team's records, what is joined to them, and how each source read
+/// (a cache hit says the same as the read it keeps).
+type Snapshot = Arc<(Vec<Item>, Joins, Vec<Value>)>;
 
 /// The team's records and joins as last read, keyed by
 /// `read_key(installation_id, "prs#<team>")`.
@@ -66,11 +67,11 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
             let sk = match event_type {
                 "status" => payload["sha"]
                     .as_str()
-                    .map(|sha| pr_record::head_sk(repo, sha)),
+                    .map(|sha| pr_record::pointer_sk(Pointer::Head, repo, sha)),
                 "push" => payload["ref"]
                     .as_str()
                     .and_then(|r| r.strip_prefix("refs/heads/"))
-                    .map(|b| pr_record::ref_sk(repo, b)),
+                    .map(|b| pr_record::pointer_sk(Pointer::Ref, repo, b)),
                 _ => None,
             };
             if event_type == "push" {
@@ -133,8 +134,9 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
 }
 
 /// A push to a branch other pull requests are based on: their drift
-/// (commits behind, and those touching their files). The repository's open
-/// records only, at most 200.
+/// (commits behind, and those touching their files). Only the pull
+/// requests a base pointer names are read (most pushes go to branches
+/// nothing is based on, and read nothing), at most 200.
 async fn base_push(state: &AppState, team_id: &str, repo: &str, payload: &Value) {
     let Some(branch) = payload["ref"]
         .as_str()
@@ -146,21 +148,16 @@ async fn base_push(state: &AppState, team_id: &str, repo: &str, payload: &Value)
         return;
     }
     let table = &state.config.settings_table_name;
-    let prefix = format!("{}{repo}#", pr_record::SK_PREFIX);
-    let items = match items_under(state, team_id, &prefix).await {
-        Ok(i) => i,
+    let numbers = match pr_record::based_on(&state.dynamo, table, team_id, repo, branch).await {
+        Ok(n) => n,
         Err(e) => {
-            warn!(repo, error = %e, "Drift: records not read");
+            warn!(repo, error = %e, "Drift: base pointers not read");
             return;
         }
     };
     let t = now();
-    for rec in pr_view::records_of(team_id, &items)
-        .into_iter()
-        .filter(|r| r.is_open() && r.base_ref == branch)
-        .take(200)
-    {
-        let _ = pr_record::update(&state.dynamo, table, team_id, repo, rec.number, t, |r| {
+    for number in numbers.into_iter().take(200) {
+        let _ = pr_record::update(&state.dynamo, table, team_id, repo, number, t, |r| {
             r.note_base_push(branch, payload, t)
         })
         .await;
@@ -249,7 +246,11 @@ fn n(item: &Item, k: &str) -> Option<i64> {
     item.get(k)?.as_n().ok()?.parse().ok()
 }
 
-async fn items_under(state: &AppState, team_id: &str, prefix: &str) -> Result<Vec<Item>, String> {
+pub(crate) async fn items_under(
+    state: &AppState,
+    team_id: &str,
+    prefix: &str,
+) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     let mut start: Option<Item> = None;
     loop {
@@ -437,10 +438,8 @@ pub(crate) async fn read_all(
     let key = read_key(installation_id, &format!("prs#{team_id}"));
     let at = Instant::now();
     if let Some(hit) = LIST.get(&key, at) {
-        return Ok((
-            hit,
-            vec![json!({"name": "records", "read": "ok", "detail": "cached"})],
-        ));
+        let sources = hit.2.clone();
+        return Ok((hit, sources));
     }
     let items = items_under(state, team_id, pr_record::SK_PREFIX)
         .await
@@ -472,7 +471,7 @@ pub(crate) async fn read_all(
         runs: runs_by_id(state, team_id, &ids).await,
         reviews: review_joins(&live, &gates, t),
     };
-    let v = Arc::new((items, joins));
+    let v = Arc::new((items, joins, sources.clone()));
     LIST.put(key, v.clone(), LIST_TTL, at);
     Ok((v, sources))
 }
@@ -486,8 +485,39 @@ pub struct ListQuery {
     person: Option<String>,
     q: Option<String>,
     view: Option<String>,
+    /// The overview's drill-down: one stage, or open past a cycle-time percentile.
+    stage: Option<String>,
+    past: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
+}
+
+/// Pure: the overview's drill-down filters, or 400 for a word outside them.
+pub fn drill_of(
+    stage: Option<String>,
+    past: Option<String>,
+) -> Result<(Option<String>, Option<u32>), StatusCode> {
+    let stage = clean(stage);
+    if stage.as_deref().is_some_and(|s| {
+        ![
+            "draft",
+            "first_review",
+            "in_review",
+            "blocked",
+            "coderhelm_working",
+            "approved",
+        ]
+        .contains(&s)
+    }) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let past = match clean(past).as_deref() {
+        None => None,
+        Some("p85") => Some(85),
+        Some("p95") => Some(95),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    Ok((stage, past))
 }
 
 fn clean(v: Option<String>) -> Option<String> {
@@ -578,15 +608,51 @@ fn synced_at(items: &[Item], team_id: &str, q: &pr_view::Query) -> Option<String
 pub async fn list_prs(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
-    Query(q): Query<ListQuery>,
+    Query(mut q): Query<ListQuery>,
 ) -> Result<Json<Value>, StatusCode> {
+    let (stage, past) = drill_of(q.stage.take(), q.past.take())?;
     let (query, limit, cursor) = query_of(q)?;
-    let (data, sources) = read_all(&state, &claims.team_id).await?;
+    let (data, mut sources) = read_all(&state, &claims.team_id).await?;
     let (items, joins) = (&data.0, &data.1);
     let viewer = claims.github_login.as_deref();
-    let rows = pr_view::rows(&claims.team_id, items, joins, viewer, now());
+    let t = now();
+    let rows = pr_view::rows(&claims.team_id, items, joins, viewer, t);
     let synced = synced_at(items, &claims.team_id, &query);
-    let page = pr_view::page(rows, &query, limit, cursor.as_deref());
+    let page = if stage.is_none() && past.is_none() {
+        pr_view::page(rows, &query, limit, cursor.as_deref())
+    } else {
+        // The counts stay over the whole scope; the rows are the drill-down's.
+        let limit_secs = match past {
+            Some(p) => past_secs(&state, &claims.team_id, &query, p, t).await,
+            None => None,
+        };
+        if past.is_some() && limit_secs.is_none() {
+            sources.push(json!({"name": "percentiles", "read": "held", "detail": "no percentiles yet, so every open pull request is shown"}));
+        }
+        let picked: Vec<pr_view::Row> = rows
+            .iter()
+            .filter(|r| {
+                stage
+                    .as_deref()
+                    .is_none_or(|s| r.stage.as_deref() == Some(s))
+            })
+            .filter(|r| match limit_secs {
+                Some(l) => {
+                    !r.draft
+                        && r.ready_at
+                            .as_deref()
+                            .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
+                            .is_some_and(|a| t - a.timestamp() > l)
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let counts = pr_view::page(rows, &query, 1, None).counts;
+        let mut p = pr_view::page(picked, &query, limit, cursor.as_deref());
+        p.counts = counts;
+        p
+    };
     let backfill = backfill_progress(&state, &claims.team_id).await;
     Ok(Json(json!({
         "backfill": backfill,
@@ -598,6 +664,32 @@ pub async fn list_prs(
         "synced_at": synced,
         "sources": sources,
     })))
+}
+
+/// The scope's cycle-time percentile from its newest snapshot (90 days of
+/// merges): the line "past usual" is measured against.
+async fn past_secs(
+    state: &AppState,
+    team_id: &str,
+    q: &pr_view::Query,
+    p: u32,
+    now: i64,
+) -> Option<i64> {
+    let scope = q.repo.clone().or_else(|| q.org.clone())?;
+    let since = chrono::DateTime::from_timestamp(now - 3 * 86_400, 0)?
+        .format("%Y-%m-%d")
+        .to_string();
+    let snaps = common::pr_history::snapshots_of(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        &scope,
+        &since,
+    )
+    .await
+    .ok()?;
+    let c = &snaps.last()?.pct.cycle;
+    c.get(if p == 95 { 2 } else { 1 }).copied()
 }
 
 /// Pure: each organization's history backfill as the page shows it.
@@ -650,21 +742,11 @@ pub async fn get_pr(
     let (items, joins) = (&data.0, &data.1);
     let t = now();
     let viewer = claims.github_login.as_deref();
-    let key = format!("{}#{}", q.repo, q.number);
-    let rows = pr_view::rows(&claims.team_id, items, joins, viewer, t);
-    let row = rows
-        .into_iter()
-        .find(|r| r.key.eq_ignore_ascii_case(&key))
+    // The same linked records, facts and decision as the list's row.
+    let d = pr_view::detail_of(&claims.team_id, items, joins, viewer, t, &q.repo, q.number)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let recs = pr_view::records_of(&claims.team_id, items);
-    let rec: PrRecord = recs
-        .into_iter()
-        .find(|r| r.repo.eq_ignore_ascii_case(&q.repo) && r.number == q.number)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let open_keys = Default::default();
+    let (row, rec, facts, needs) = (d.row, d.record, d.facts, d.needs);
     let run = joins.runs.get(&rec.coderhelm.run_id);
-    let facts = pr_view::facts_of(&rec, run, joins.reviews.get(&row.key), &open_keys);
-    let needs = common::pr_needs::decide(&rec.repo, &facts);
     let runs: Vec<RunJoin> = run.cloned().into_iter().collect();
     let runs_out: Vec<Value> = runs
         .iter()

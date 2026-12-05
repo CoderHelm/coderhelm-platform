@@ -179,6 +179,9 @@ async fn sync_team(
                 break;
             }
             let vars = json!({"q": pr_record::search_text(&owner, as_org), "after": after});
+            // Before the read: an event recorded after this moment is newer
+            // than anything the page says.
+            let read_at = chrono::Utc::now().timestamp();
             let data = match github.graphql_read(pr_record::SEARCH_QUERY, vars).await {
                 Ok(d) => d,
                 // A personal account's repositories are searched by user.
@@ -205,8 +208,7 @@ async fn sync_team(
                 seen.insert(format!("{}#{number}", repo.to_ascii_lowercase()));
                 let written =
                     pr_record::update(&state.dynamo, table, team_id, repo, number, now, |r| {
-                        r.apply_node(node, now);
-                        true
+                        r.apply_node(node, read_at, now)
                     })
                     .await;
                 match written {

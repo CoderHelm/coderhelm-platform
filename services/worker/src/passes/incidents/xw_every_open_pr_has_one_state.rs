@@ -217,8 +217,10 @@ fn gate_view() -> GateView {
 #[test]
 fn the_merge_gates_and_the_list_read_one_decision() {
     // The reviewer's auto-merge gate merges exactly when the list says
-    // ready, over every combination of what it weighs.
-    for bits in 0u32..(1 << 8) {
+    // ready, over every combination of what it weighs: the keys, the
+    // checks, people asked to review, GitHub's review decision and the
+    // branch's approval count.
+    for bits in 0u32..(1 << 12) {
         let on = |i: u32| bits & (1 << i) != 0;
         let mut v = gate_view();
         v.draft = on(0);
@@ -246,6 +248,18 @@ fn the_merge_gates_and_the_list_read_one_decision() {
                 ..Default::default()
             },
         };
+        if on(8) {
+            v.requested = vec!["theo".into()];
+        }
+        v.review_decision = match (on(9), on(10)) {
+            (false, false) => None,
+            (true, false) => Some("REVIEW_REQUIRED".into()),
+            (false, true) => Some("APPROVED".into()),
+            (true, true) => Some("CHANGES_REQUESTED".into()),
+        };
+        if on(11) {
+            v.rules.required_approvals = Some(1);
+        }
         let ci = summary.ci();
         v.ci = Some(summary);
         let gate = decide_gate(&v);
@@ -253,7 +267,7 @@ fn the_merge_gates_and_the_list_read_one_decision() {
         assert_eq!(
             gate.action == Action::Merge,
             list.state.is_ready(),
-            "bits {bits:08b}: the gate says {:?}, the list says {:?}",
+            "bits {bits:012b}: the gate says {:?}, the list says {:?}",
             gate.action,
             list.state
         );
@@ -261,6 +275,18 @@ fn the_merge_gates_and_the_list_read_one_decision() {
             assert_ne!(gate.action, Action::Merge);
         }
     }
+
+    // Never stricter than GitHub: a review someone is asked for that no
+    // rule requires, with the team's rule off, never holds the merge.
+    let mut v = gate_view();
+    v.require_human = false;
+    v.requested = vec!["theo".into()];
+    v.ci = Some(CheckSummary::default());
+    assert_eq!(decide_gate(&v).action, Action::Merge);
+    // GitHub's approval counts every approval that counts there.
+    v.review_decision = Some("APPROVED".into());
+    v.rules.required_approvals = Some(1);
+    assert_eq!(decide_gate(&v).action, Action::Merge);
 
     // The run's watch stores the standing this function decides, and the
     // list reads the stored standing to the same state.
