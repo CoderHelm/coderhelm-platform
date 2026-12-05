@@ -40,7 +40,7 @@
 //! packages some repository of the installation exposes, so a repository's
 //! imports of public libraries cost nothing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -879,6 +879,14 @@ pub struct Record {
     pub commit: String,
     #[serde(default)]
     pub entries: Vec<Entry>,
+    /// When the newest commit any pass wrote from was made (epoch seconds).
+    #[serde(default)]
+    pub at: i64,
+    /// Per file read, when the commit its entries (or its absence) came
+    /// from was made: a pass from an older commit never overwrites or
+    /// removes what a newer one wrote ([`Pass::apply`]).
+    #[serde(default, rename = "t", skip_serializing_if = "BTreeMap::is_empty")]
+    pub stamps: BTreeMap<String, i64>,
 }
 
 impl Record {
@@ -1476,21 +1484,58 @@ pub struct Pass {
     /// A full pass's tree: entries of files no longer in it go. `None` for
     /// a push, which touches only its own files.
     pub tree: Option<BTreeSet<String>>,
+    /// When the commit this pass read was made (epoch seconds): it decides,
+    /// file by file, which of two overlapping passes is newer.
+    pub at: i64,
 }
 
 impl Pass {
-    /// The record as this pass leaves it, over `cur` (the newest stored):
-    /// another pass's entries for other files are always kept.
+    /// The record as this pass leaves it, over `cur` (the newest stored),
+    /// file by file in commit order: a file this pass read replaces the
+    /// stored one only when the stored one came from a commit no newer than
+    /// this pass's; a file a full pass's tree no longer has goes only on
+    /// the same terms. What a newer commit wrote is always kept, and
+    /// another pass's entries for other files are never touched.
     pub fn apply(&self, cur: Option<&Record>) -> Record {
         let mut r = cur.cloned().unwrap_or_else(|| Record {
             repo: self.repo.clone(),
             ..Default::default()
         });
+        let ours = |r: &Record, file: &str| r.stamps.get(file).copied().unwrap_or(0) <= self.at;
+        let mut owned: BTreeSet<String> = self
+            .replaced
+            .iter()
+            .filter(|f| ours(&r, f))
+            .cloned()
+            .collect();
         if let Some(tree) = &self.tree {
-            r.entries.retain(|e| tree.contains(&e.file));
+            let files: BTreeSet<String> = r
+                .entries
+                .iter()
+                .map(|e| e.file.clone())
+                .chain(r.stamps.keys().cloned())
+                .collect();
+            owned.extend(
+                files
+                    .into_iter()
+                    .filter(|f| !tree.contains(f) && ours(&r, f)),
+            );
         }
-        r.replace_files(&self.replaced, self.fresh.clone());
-        r.commit = self.commit.clone();
+        let fresh: Vec<Entry> = self
+            .fresh
+            .iter()
+            .filter(|e| owned.contains(&e.file))
+            .cloned()
+            .collect();
+        let owned: Vec<String> = owned.into_iter().collect();
+        for f in &owned {
+            r.stamps.insert(f.clone(), self.at);
+        }
+        r.replace_files(&owned, fresh);
+        if self.at >= r.at {
+            r.at = self.at;
+            r.commit = self.commit.clone();
+        }
         r
     }
 }
@@ -2023,6 +2068,7 @@ mod tests {
             repo: repo.into(),
             commit: "c".into(),
             entries,
+            ..Default::default()
         }
     }
 
@@ -2223,7 +2269,56 @@ mod tests {
             replaced: vec![file.into()],
             fresh: extract(file, src, &all),
             tree: None,
+            at: 100,
         }
+    }
+
+    /// A full pass that read an older commit overlaps a push from a newer
+    /// one: the push's new file, and its rewrite of an old one, survive;
+    /// the full pass still removes what its own commit knew was gone.
+    #[tokio::test]
+    async fn an_older_full_pass_never_drops_a_newer_pushs_entries() {
+        let mut base = rec("acme/orders-api", Vec::new());
+        base.replace_files(&[], extract("src/a.ts", "app.get('/a/one', h);", &all));
+        base.replace_files(
+            &[],
+            extract("src/old.ts", "app.get('/old/route', h);", &all),
+        );
+        base.stamps = [("src/a.ts".to_string(), 50), ("src/old.ts".to_string(), 50)].into();
+        base.at = 50;
+        // The newer push (commit at 200) adds src/new.ts and rewrites src/a.ts.
+        let mut newer = push("acme/orders-api", "src/new.ts", "app.get('/new/route', h);");
+        newer.replaced.push("src/a.ts".into());
+        newer
+            .fresh
+            .extend(extract("src/a.ts", "app.get('/a/two', h);", &all));
+        newer.at = 200;
+        // The full pass read commit 100: src/a.ts as it was, src/old.ts gone,
+        // src/new.ts not there yet. It loses its first race to the push.
+        let full = Pass {
+            repo: "acme/orders-api".into(),
+            commit: "c-100".into(),
+            replaced: vec!["src/a.ts".into()],
+            fresh: extract("src/a.ts", "app.get('/a/one', h);", &all),
+            tree: Some(["src/a.ts".to_string()].into()),
+            at: 100,
+        };
+        let store = Mem {
+            kept: std::sync::Mutex::new((Some(base), 1)),
+            race: std::sync::Mutex::new(Some(newer)),
+            stubborn: false,
+        };
+        let Wrote::Saved(r) = write_pass(&store, "t", &full).await.unwrap() else {
+            panic!("the full pass should have merged after one retry");
+        };
+        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["/a/two", "/new/route"].into());
+        assert_eq!(r.stamps.get("src/new.ts"), Some(&200));
+        assert_eq!(r.stamps.get("src/a.ts"), Some(&200));
+        // Gone at commit 100, written at 50: removed, and remembered as gone.
+        assert_eq!(r.stamps.get("src/old.ts"), Some(&100));
+        // The record says the newest commit it holds.
+        assert_eq!((r.commit.as_str(), r.at), ("c-src/new.ts", 200));
     }
 
     /// Two passes on one repository overlap: each keeps the other's entries.

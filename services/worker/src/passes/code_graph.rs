@@ -703,7 +703,8 @@ async fn index_pass(
     // The installation's contract index follows the same pass
     // (`common::contracts`): a first build reads every file, a push only
     // the changed ones.
-    refresh_contracts(state, &msg, &snapshot, &all_paths, &head).await;
+    let at = head_time(&github, owner, repo, &head).await;
+    refresh_contracts(state, &msg, &snapshot, &all_paths, &head, at).await;
 
     // Which files to (re)extract this pass.
     let targets: Vec<String> = match &msg.changed_files {
@@ -957,6 +958,7 @@ async fn refresh_contracts(
     snapshot: &crate::clients::repo_snapshot::RepoSnapshot,
     all_paths: &[String],
     head: &str,
+    at: i64,
 ) {
     use common::contracts as xc;
     let table = &state.config.settings_table_name;
@@ -1008,6 +1010,7 @@ async fn refresh_contracts(
         replaced: scanned.clone(),
         fresh,
         tree,
+        at,
     };
     let store = xc::DynamoRecords {
         dynamo: &state.dynamo,
@@ -1114,6 +1117,8 @@ async fn contracts_pass(
             repo: repo.clone(),
             commit: "off".into(),
             tree: Some(Default::default()),
+            // Turned off now: everything written before goes.
+            at: chrono::Utc::now().timestamp(),
             ..Default::default()
         };
         let store = common::contracts::DynamoRecords {
@@ -1152,8 +1157,25 @@ async fn contracts_pass(
         changed_files: None,
         ..msg
     };
-    refresh_contracts(state, &full, &snapshot, &all_paths, &head).await;
+    let at = head_time(&github, &full.repo_owner, &full.repo_name, &head).await;
+    refresh_contracts(state, &full, &snapshot, &all_paths, &head, at).await;
     Ok(())
+}
+
+/// When `head` was committed (epoch seconds): the order overlapping index
+/// passes are merged in (`common::contracts::Pass::at`). `0` when GitHub
+/// doesn't say, so such a pass never overrides or removes what a dated one
+/// wrote.
+async fn head_time(github: &GitHubClient, owner: &str, repo: &str, head: &str) -> i64 {
+    match github.commit_time(owner, repo, head).await {
+        Ok(t) => chrono::DateTime::parse_from_rfc3339(&t)
+            .map(|d| d.timestamp())
+            .unwrap_or(0),
+        Err(e) => {
+            warn!(repo = %format!("{owner}/{repo}"), error = %e, "Contract index: the head's commit time couldn't be read; this pass yields to every dated one");
+            0
+        }
+    }
 }
 
 /// Repositories read again at most when one pass newly exposes a package.
