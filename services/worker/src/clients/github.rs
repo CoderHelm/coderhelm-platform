@@ -107,6 +107,65 @@ async fn ok_or_body(
     }
 }
 
+/// What a text written into a public repository says when all of it came
+/// from a private one.
+pub const LEFT_OUT: &str =
+    "This concerns code in a private repository of the installation, so the details are left out here.";
+
+/// The repository (`owner/name`) a REST write goes to, from its URL.
+pub fn write_target(url: &str) -> Option<String> {
+    let rest = url.split("/repos/").nth(1)?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let name = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!("{owner}/{name}"))
+}
+
+/// A write's JSON as it may reach a public repository: every text a
+/// person reads there (a `body`, a `title`, a commit or dismissal
+/// `message`, each inline comment's `body`) with what work posting to that
+/// repository read in a private one taken out
+/// (`common::repo_reach::guard_public`). A private repository, or one
+/// nothing private was read for, gets the JSON as it was. Every POST,
+/// PATCH and PUT this client sends goes through here, so code, commits,
+/// pull requests, reviews, comments and releases are held alike.
+pub fn public_payload(installation: u64, url: &str, v: &serde_json::Value) -> serde_json::Value {
+    let Some(target) = write_target(url) else {
+        return v.clone();
+    };
+    if common::repo_reach::private_for(installation, &target).is_empty() {
+        return v.clone();
+    }
+    let mut out = v.clone();
+    let guard = |o: &mut serde_json::Map<String, serde_json::Value>| {
+        for key in ["body", "title", "message"] {
+            if let Some(t) = o.get(key).and_then(|t| t.as_str()) {
+                let kept = common::repo_reach::guard_public(installation, &target, t);
+                if kept != t {
+                    // A text left empty still says something true.
+                    let kept = if kept.trim().is_empty() {
+                        LEFT_OUT.to_string()
+                    } else {
+                        kept
+                    };
+                    o.insert(key.into(), serde_json::Value::String(kept));
+                }
+            }
+        }
+    };
+    if let Some(o) = out.as_object_mut() {
+        guard(o);
+        if let Some(cs) = o.get_mut("comments").and_then(|c| c.as_array_mut()) {
+            for c in cs {
+                if let Some(co) = c.as_object_mut() {
+                    guard(co);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A write's JSON as GitHub takes it: a `body` (and each inline comment's
 /// `body`) within GitHub's 65,536-character limit, fitted by
 /// `common::pr_body_fit` (required sections and CoderHelm's markers kept,
@@ -1791,13 +1850,27 @@ impl GitHubClient {
         Ok(resp.json().await?)
     }
 
+    /// Fills this process with the private reads kept for the repository a
+    /// write goes to (`common::repo_reach::refill`), so a write in a later
+    /// invocation than the read is held to it.
+    async fn refill_for(&self, url: &str) {
+        if let Some(target) = write_target(url) {
+            common::repo_reach::refill(self.installation_id, &target).await;
+        }
+    }
+
     async fn post(
         &self,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -1811,7 +1884,12 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.patch(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.patch(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -4052,7 +4130,11 @@ impl GitHubClient {
                 body["sha"] = serde_json::json!(s);
             }
             let headers = self.auth_headers().await?;
-            let mut req = self.http.put(&url).json(&body);
+            self.refill_for(&url).await;
+            let mut req =
+                self.http
+                    .put(&url)
+                    .json(&public_payload(self.installation_id, &url, &body));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
@@ -5272,10 +5354,12 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
-        let mut req = self
-            .http
-            .put(&url)
-            .json(&serde_json::json!({ "body": body }));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({ "body": body }),
+        ));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -5359,10 +5443,15 @@ impl GitHubClient {
             "{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
         );
         let headers = self.auth_headers().await?;
-        let mut req = self.http.put(&url).json(&serde_json::json!({
-            "message": message,
-            "event": "DISMISS",
-        }));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({
+                "message": message,
+                "event": "DISMISS",
+            }),
+        ));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -5381,10 +5470,12 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
-        let mut req = self
-            .http
-            .put(&url)
-            .json(&bounded_payload(&serde_json::json!({ "body": body })));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({ "body": body }),
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -6418,7 +6509,12 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -7857,7 +7953,16 @@ mod body_limit_tests {
         for send in ["async fn post(", "async fn patch(", "async fn post_empty("] {
             let at = src.find(send).unwrap();
             let rest = &src[at..at + 600];
-            assert!(rest.contains("bounded_payload(body)"), "{send}");
+            // Bounded, and held for a public repository first.
+            let flat: String = rest.split_whitespace().collect();
+            assert!(flat.contains("self.refill_for(url).await;"), "{send}");
+            assert!(
+                flat.contains("bounded_payload(body)")
+                    || flat.contains(
+                        "bounded_payload(&public_payload(self.installation_id,url,body,))"
+                    ),
+                "{send}"
+            );
         }
     }
 }

@@ -401,13 +401,34 @@ async fn converse_as(
     let missing = access.as_ref().err().cloned().unwrap_or_default();
     // A reply posted in a public repository keeps apart what it read in
     // a private one (`common::repo_reach::leak`).
-    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing).posting_to(
-        &provider.scope.repo,
-        &access
-            .as_ref()
-            .map(|a| a.public.clone())
-            .unwrap_or_default(),
-    );
+    // The installation's contract index (`common::contracts`): every loop
+    // can ask which repositories use what it is changing or explaining.
+    let index = if reaches {
+        common::contracts::team_index(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &provider.scope.team,
+        )
+        .await
+    } else {
+        None
+    };
+    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing)
+        // Visibility fails closed: with no listing, every source is
+        // private and every target public (`reach::Visibility`).
+        .posting_to(
+            &provider.scope.repo,
+            &super::reach::Visibility::of(&access),
+            match &access {
+                Ok(a) => a.installation,
+                Err(_) if reaches => {
+                    super::reach::installation_of(state, &provider.scope.team).await
+                }
+                Err(_) => 0,
+            },
+        )
+        .with_index(index, &provider.scope.repo)
+        .for_run(&provider.scope.run_id);
     let system = if reaches {
         super::reach::prompt(system_prompt)
     } else {
@@ -532,6 +553,9 @@ async fn converse_as(
         let pass = super::run_log::current_pass(&scope.run_id).unwrap_or_else(|| step.to_string());
         super::run_log::write(state, &scope.team, &scope.run_id, &pass, Some(step), &own).await;
     }
+    // What this loop read in private repositories is in the store before
+    // the step goes on, so a write in a later invocation is held to it.
+    common::repo_reach::flush().await;
     out
 }
 

@@ -760,6 +760,25 @@ pub async fn run(
         &mut tools,
         &mut full_system,
     );
+    // The code in the team's other repositories that uses what this work
+    // changes, read up front (`xrepo`): the coder, and every CI and fix
+    // round through here, starts knowing its consumers.
+    let related = match graphs.contracts() {
+        Some(c) => {
+            let groups: Vec<(String, String)> = plan
+                .repo_tasks
+                .iter()
+                .map(|r| (format!("{}/{}", r.owner, r.name), r.tasks.clone()))
+                .collect();
+            let files = super::run_map::planned(
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                &plan.tasks,
+                &groups,
+            );
+            c.coder_context(github, &files).await
+        }
+        None => String::new(),
+    };
     // `check_url` on the team's own public pages.
     let web = super::web_check::WebCheck::load(
         state,
@@ -956,6 +975,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
+    let prompt = format!("{prompt}{related}");
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =

@@ -126,7 +126,7 @@ pub struct Outcome {
 
 /// Content a call read: the repository (`owner/name`), the path, and the
 /// lines it returned.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Read {
     pub repo: String,
     pub path: String,
@@ -338,13 +338,17 @@ fn quotable(line: &str) -> Option<&str> {
 
 /// The words of `reads` a public reply never carries: each repository's
 /// `owner/name`, its name alone when it is distinctive (five characters or
-/// more), and each path read.
+/// more) and something of it was read, and each path read. A repository
+/// only known by name (no path, no lines: one the contract index named)
+/// is matched by its `owner/name`, so a common word that happens to be a
+/// repository's name stays readable.
 fn names(reads: &[Read]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in reads {
         out.push(r.repo.to_lowercase());
         let short = r.repo.rsplit('/').next().unwrap_or(&r.repo).to_lowercase();
-        if short.chars().count() >= 5 {
+        let read = !r.path.is_empty() || !r.lines.is_empty();
+        if read && short.chars().count() >= 5 {
             out.push(short);
         }
         if !r.path.is_empty() {
@@ -477,6 +481,323 @@ fn redact_prose(text: &str, reads: &[Read]) -> String {
         }
     }
     out.join("\n").trim().to_string()
+}
+
+// ── Every surface of a public repository ──────────────────────────────────
+//
+// A reply is one surface. Code, commit messages, pull request titles and
+// bodies, review comments and release notes written into a public
+// repository are the others, and they are written by other steps than the
+// loop that read: the coder reads a consumer in a private repository, the
+// description step writes the body later, maybe in another invocation of
+// the worker. So every read of a private repository by work posting to a
+// public one is kept by the public repository it posts to and the
+// installation that read it ([`note_private`]): in this process, and in
+// the store ([`set_store`]) under the run that read it, for
+// [`LEDGER_KEEP_SECS`]. Every text CoderHelm writes into that repository
+// is checked against both: the GitHub client fills this process from the
+// store first ([`refill`]), then takes private content out
+// ([`guard_public`]). A private-to-private change keeps nothing and is
+// never edited: it may reference freely.
+
+/// How long what a run read stays kept for its public repository.
+pub const LEDGER_KEEP_SECS: u64 = 6 * 3600;
+/// Reads kept for one public repository at most (the oldest go first).
+pub const LEDGER_MAX_READS: usize = 2_000;
+/// Public repositories kept at most.
+const LEDGER_MAX_TARGETS: usize = 500;
+/// How long a fill from the store holds before the next write reads it again.
+pub const REFILL_SECS: u64 = 30;
+/// Stored batches read for one public repository at most.
+pub const REFILL_MAX_ITEMS: usize = 200;
+
+/// Keyed by the installation that read and the public repository its work
+/// posts to (`{installation}:{owner/name}`): one installation's reads are
+/// never held against another's writes.
+#[allow(clippy::type_complexity)]
+static LEDGER: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<Read>)>>,
+> = LazyLock::new(Default::default);
+
+/// When each `{installation}:{owner/name}` was last filled from the store.
+static REFILLED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    LazyLock::new(Default::default);
+
+fn ledger_key(installation: u64, target: &str) -> String {
+    format!("{installation}:{}", target.trim().to_lowercase())
+}
+
+/// Where the reads are kept across processes: one batch per write, under
+/// the ledger's key and the run that read it, gone after its time.
+pub trait LedgerStore: Send + Sync {
+    /// Keeps one batch (`body`: gzipped JSON reads) until `expires` (epoch
+    /// seconds).
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        run: &'a str,
+        body: Vec<u8>,
+        expires: i64,
+    ) -> LedgerFut<'a, Result<(), String>>;
+    /// Every batch kept under `key` that hasn't expired, at most `max`.
+    fn load<'a>(&'a self, key: &'a str, max: usize) -> LedgerFut<'a, Result<Vec<Vec<u8>>, String>>;
+}
+
+/// A store call's future.
+pub type LedgerFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+static STORE: LazyLock<std::sync::RwLock<Option<std::sync::Arc<dyn LedgerStore>>>> =
+    LazyLock::new(Default::default);
+static PENDING: LazyLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    LazyLock::new(Default::default);
+
+/// Sets the store (the worker sets DynamoDB's at start).
+pub fn set_store(store: std::sync::Arc<dyn LedgerStore>) {
+    *STORE.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
+}
+
+fn store() -> Option<std::sync::Arc<dyn LedgerStore>> {
+    STORE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The reads not kept yet, now kept in this process.
+fn remember(key: String, reads: &[Read]) -> Vec<Read> {
+    let mut l = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let keep = std::time::Duration::from_secs(LEDGER_KEEP_SECS);
+    l.retain(|_, (at, _)| at.elapsed() < keep);
+    if l.len() >= LEDGER_MAX_TARGETS && !l.contains_key(&key) {
+        if let Some(oldest) = l
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            l.remove(&oldest);
+        }
+    }
+    let (at, kept) = l
+        .entry(key)
+        .or_insert_with(|| (std::time::Instant::now(), Vec::new()));
+    *at = std::time::Instant::now();
+    let mut new = Vec::new();
+    for r in reads {
+        if !kept.contains(r) {
+            kept.push(r.clone());
+            new.push(r.clone());
+        }
+    }
+    if kept.len() > LEDGER_MAX_READS {
+        let over = kept.len() - LEDGER_MAX_READS;
+        kept.drain(..over);
+    }
+    new
+}
+
+/// Keeps what `run` of `installation`, posting to the public repository
+/// `target`, read in private ones (the caller knows `target` is public and
+/// `reads` private): in this process, and in the store for a later
+/// invocation ([`flush`] waits for the store's writes).
+pub fn note_private(installation: u64, target: &str, run: &str, reads: &[Read]) {
+    if reads.is_empty() || target.trim().is_empty() {
+        return;
+    }
+    let key = ledger_key(installation, target);
+    let new = remember(key.clone(), reads);
+    if new.is_empty() {
+        return;
+    }
+    let (Some(store), Ok(rt)) = (store(), tokio::runtime::Handle::try_current()) else {
+        return;
+    };
+    let body = crate::app_map::gzip(&serde_json::to_vec(&new).unwrap_or_default());
+    let expires = chrono::Utc::now().timestamp() + LEDGER_KEEP_SECS as i64;
+    let run = if run.is_empty() { "step" } else { run }.to_string();
+    let handle = rt.spawn(async move {
+        if let Err(e) = store.put(&key, &run, body, expires).await {
+            tracing::warn!(error = %e, "Private reads could not be kept for a later step; this step still checks them");
+        }
+    });
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(handle);
+}
+
+/// Waits until every read noted so far is in the store.
+pub async fn flush() {
+    let pending: Vec<_> = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in pending {
+        let _ = h.await;
+    }
+}
+
+/// Fills this process with what any run of `installation` posting to
+/// `target` kept in the store, at most every [`REFILL_SECS`]: a write in a
+/// later invocation is checked against reads made in an earlier one.
+pub async fn refill(installation: u64, target: &str) {
+    let Some(store) = store() else {
+        return;
+    };
+    let key = ledger_key(installation, target);
+    {
+        let r = REFILLED.lock().unwrap_or_else(|e| e.into_inner());
+        if r.get(&key)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(REFILL_SECS))
+        {
+            return;
+        }
+    }
+    match store.load(&key, REFILL_MAX_ITEMS).await {
+        Ok(batches) => {
+            let reads: Vec<Read> = batches
+                .iter()
+                .filter_map(|b| crate::app_map::gunzip(b, 8 * 1024 * 1024))
+                .filter_map(|raw| serde_json::from_slice::<Vec<Read>>(&raw).ok())
+                .flatten()
+                .collect();
+            if !reads.is_empty() {
+                remember(key.clone(), &reads);
+            }
+            REFILLED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, std::time::Instant::now());
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Private reads could not be read back; this process's own are still checked")
+        }
+    }
+}
+
+/// Forgets what this process keeps for `installation` and `target`, as a
+/// fresh process would start (tests of [`refill`]).
+pub fn forget_in_process(installation: u64, target: &str) {
+    let key = ledger_key(installation, target);
+    LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    REFILLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// The store on DynamoDB: `pk = PRIV#{installation}:{owner/name}`,
+/// `sk = RUN#{run}#{nanos}`, the gzipped reads and a `ttl`.
+pub struct DynamoLedger {
+    pub dynamo: aws_sdk_dynamodb::Client,
+    pub table: String,
+}
+
+impl LedgerStore for DynamoLedger {
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        run: &'a str,
+        body: Vec<u8>,
+        expires: i64,
+    ) -> LedgerFut<'a, Result<(), String>> {
+        Box::pin(self.put_item(key, run, body, expires))
+    }
+
+    fn load<'a>(&'a self, key: &'a str, max: usize) -> LedgerFut<'a, Result<Vec<Vec<u8>>, String>> {
+        Box::pin(self.query(key, max))
+    }
+}
+
+impl DynamoLedger {
+    async fn put_item(
+        &self,
+        key: &str,
+        run: &str,
+        body: Vec<u8>,
+        expires: i64,
+    ) -> Result<(), String> {
+        use aws_sdk_dynamodb::primitives::Blob;
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        self.dynamo
+            .put_item()
+            .table_name(&self.table)
+            .item("pk", A::S(format!("PRIV#{key}")))
+            .item("sk", A::S(format!("RUN#{run}#{nanos}")))
+            .item("body", A::B(Blob::new(body)))
+            .item("ttl", A::N(expires.to_string()))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))
+    }
+
+    async fn query(&self, key: &str, max: usize) -> Result<Vec<Vec<u8>>, String> {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        let now = chrono::Utc::now().timestamp();
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self
+                .dynamo
+                .query()
+                .table_name(&self.table)
+                .key_condition_expression("pk = :pk")
+                .filter_expression("#ttl > :now")
+                .expression_attribute_names("#ttl", "ttl")
+                .expression_attribute_values(":pk", A::S(format!("PRIV#{key}")))
+                .expression_attribute_values(":now", A::N(now.to_string()))
+                .scan_index_forward(false)
+                .set_exclusive_start_key(start.take())
+                .send()
+                .await
+                .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+            for it in page.items() {
+                if let Some(b) = it.get("body").and_then(|b| b.as_b().ok()) {
+                    out.push(b.as_ref().to_vec());
+                }
+                if out.len() >= max {
+                    return Ok(out);
+                }
+            }
+            match page.last_evaluated_key() {
+                Some(k) if !k.is_empty() => start = Some(k.clone()),
+                _ => return Ok(out),
+            }
+        }
+    }
+}
+
+/// What `installation`'s work posting to `target` read in private
+/// repositories, kept.
+pub fn private_for(installation: u64, target: &str) -> Vec<Read> {
+    let l = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    match l.get(&ledger_key(installation, target)) {
+        Some((at, reads)) if at.elapsed() < std::time::Duration::from_secs(LEDGER_KEEP_SECS) => {
+            reads.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `text` as it may be written into `target`: unchanged when nothing
+/// private was read for it (a private repository, or nothing read), else
+/// with what came from a private repository taken out ([`redact`]).
+pub fn guard_public(installation: u64, target: &str, text: &str) -> String {
+    let reads = private_for(installation, target);
+    if leak(text, &reads).is_none() {
+        return text.to_string();
+    }
+    tracing::warn!(
+        target,
+        "Text for a public repository carried private content; taken out"
+    );
+    redact(text, &reads)
+}
+
+/// What the coder is told when a file it writes into a public repository
+/// copies a private one.
+pub fn code_refused(why: &str) -> String {
+    format!(
+        "Refused: this repository is public, and this write carries content from a private          repository of the team ({why}). Write the code in your own words for this repository:          no line copied from a private repository and no private repository's name or path in          code, comments or messages. Keep the behaviour you need."
+    )
 }
 
 // ── The guard on what people read ──────────────────────────────────────────
@@ -746,6 +1067,101 @@ mod tests {
             "The age is rounded."
         );
         assert_eq!(strip(honest, &r), honest);
+    }
+
+    #[test]
+    fn every_public_surface_is_guarded_and_private_targets_are_not() {
+        let reads = [
+            Read {
+                repo: "acme/pricing-engine".into(),
+                path: "src/discounts.ts".into(),
+                lines: vec!["export const memberDiscount = (cart) => cart.total * 0.15;".into()],
+            },
+            Read {
+                repo: "acme/orders".into(),
+                path: String::new(),
+                lines: Vec::new(),
+            },
+        ];
+        note_private(7, "acme/open-shelf", "run-1", &reads);
+        let body = "Prices now match acme/pricing-engine.\nMembers get their discount.\nSee acme/orders for the caller.";
+        let kept = guard_public(7, "ACME/open-shelf", body);
+        assert_eq!(kept, "Members get their discount.");
+        // A repository known only by name is matched by owner/name alone.
+        assert_eq!(
+            guard_public(7, "acme/open-shelf", "Two orders were placed."),
+            "Two orders were placed."
+        );
+        // Another installation's writes are never held to these reads.
+        assert_eq!(guard_public(8, "acme/open-shelf", body), body);
+        // A target nothing was kept for (private, or nothing read) is untouched.
+        assert_eq!(guard_public(7, "acme/back-office", body), body);
+        let code = "const d = (cart) => cart.total * 0.15;\nexport const memberDiscount = (cart) => cart.total * 0.15;";
+        assert!(leak(code, &private_for(7, "acme/open-shelf")).is_some());
+        assert!(code_refused("x").starts_with("Refused"));
+    }
+
+    /// A store in memory, as DynamoDB keeps the batches.
+    #[derive(Default)]
+    struct Mem(std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>);
+
+    impl LedgerStore for Mem {
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            _run: &'a str,
+            body: Vec<u8>,
+            _: i64,
+        ) -> LedgerFut<'a, Result<(), String>> {
+            self.0
+                .lock()
+                .unwrap()
+                .entry(key.into())
+                .or_default()
+                .push(body);
+            Box::pin(async { Ok(()) })
+        }
+        fn load<'a>(
+            &'a self,
+            key: &'a str,
+            max: usize,
+        ) -> LedgerFut<'a, Result<Vec<Vec<u8>>, String>> {
+            let got: Vec<Vec<u8>> = {
+                let m = self.0.lock().unwrap();
+                m.get(key)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(max)
+                    .collect()
+            };
+            Box::pin(async move { Ok(got) })
+        }
+    }
+
+    /// A write in a later invocation (a fresh process) is checked against
+    /// what an earlier one read.
+    #[tokio::test]
+    async fn a_write_in_a_fresh_process_is_held_to_an_earlier_read() {
+        set_store(std::sync::Arc::new(Mem::default()));
+        let read = Read {
+            repo: "acme/pricing-engine".into(),
+            path: "src/tiers.ts".into(),
+            lines: vec!["export const goldTier = (cart) => cart.total * 0.8;".into()],
+        };
+        note_private(11, "acme/open-shop", "run-9", &[read]);
+        flush().await;
+        forget_in_process(11, "acme/open-shop");
+        assert!(private_for(11, "acme/open-shop").is_empty());
+        let body = "Gold prices now follow acme/pricing-engine.\nGold members pay less.";
+        refill(11, "acme/open-shop").await;
+        assert_eq!(
+            guard_public(11, "acme/open-shop", body),
+            "Gold members pay less."
+        );
+        // Another installation fills nothing from it.
+        refill(12, "acme/open-shop").await;
+        assert_eq!(guard_public(12, "acme/open-shop", body), body);
     }
 
     #[test]

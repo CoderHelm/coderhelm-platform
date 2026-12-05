@@ -1526,6 +1526,7 @@ pub mod web_check;
 pub mod webhooks;
 pub mod weekly_summary;
 pub mod write_guard;
+pub mod xrepo;
 
 /// The email of the person a run is for, when the ticket names one: their
 /// own connections to personal MCP servers are used for the run.

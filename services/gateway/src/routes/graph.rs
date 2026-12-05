@@ -418,6 +418,7 @@ pub(crate) async fn enqueue_full_index(
         repo_name: name.to_string(),
         branch: String::new(), // worker resolves the default branch
         changed_files: None,   // full index
+        contracts_only: false,
     });
     let sent = match serde_json::to_string(&msg) {
         Ok(body) => state
