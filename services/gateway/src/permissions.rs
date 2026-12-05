@@ -127,6 +127,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "reviewer::open_prs",
             "prs::list_prs",
             "prs::get_pr",
+            "prs_overview::get_overview",
             "review_lessons::list_lessons",
             "learning::get_learning",
             "learning::get_health",
