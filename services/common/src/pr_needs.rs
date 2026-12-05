@@ -472,6 +472,8 @@ pub struct Facts {
     pub threads_required: bool,
     pub open_threads: u32,
     pub thread_authors: Vec<String>,
+    /// The sync read only the first conversations: more may be open.
+    pub threads_unread: bool,
     /// GitHub's auto-merge is on.
     pub auto_merge: bool,
     /// CoderHelm's auto-merge gate is armed on it: CoderHelm merges.
@@ -509,6 +511,20 @@ fn names(list: &[String], max: usize) -> String {
         out.push(format!("{} more", list.len() - max));
     }
     out.join(", ")
+}
+
+/// Reviews asked for that no rule requires: said, never a hold.
+fn optional_asks(f: &Facts) -> String {
+    let mut who: Vec<String> = f.requested.clone();
+    who.extend(f.requested_teams.iter().cloned());
+    if who.is_empty() {
+        return String::new();
+    }
+    format!(
+        " {} {} also asked to review; no rule waits on it.",
+        at(&who),
+        if who.len() == 1 { "is" } else { "are" }
+    )
 }
 
 fn rule_tag(rule: Option<Rule>) -> String {
@@ -869,27 +885,35 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
             }
         }
     }
-    // Approvals: the repository's rule, and the team's own rule when
-    // CoderHelm merges.
-    let (required, approval_rule) = if f.approvals_required > 0 {
-        (f.approvals_required, Some(Rule::RepoRule))
-    } else if f.team_requires_approval {
-        (1, Some(Rule::TeamRule))
+    // Approvals: GitHub's requirement and the team's own rule, apart, and
+    // never stricter than GitHub. GitHub's review decision is the authority
+    // on the repository's rule (it counts every approval that counts there,
+    // an app's included); without one, the rule's count against people's
+    // approvals stands in. A review someone is asked for but no rule
+    // requires never holds the merge.
+    let people = f.approved_by.len() as u32;
+    let repo_required = if f.approvals_required > 0 {
+        f.approvals_required
     } else if f.review_decision.as_deref() == Some("REVIEW_REQUIRED") {
-        (1, Some(Rule::RepoRule))
+        1
+    } else {
+        0
+    };
+    let repo_have = match f.review_decision.as_deref() {
+        Some("APPROVED") => repo_required,
+        _ => people,
+    };
+    let codeowner_gap = f.codeowners_required
+        && f.review_decision.as_deref() == Some("REVIEW_REQUIRED")
+        && repo_have >= repo_required.max(1);
+    let (missing, approval_rule) = if repo_have < repo_required && !codeowner_gap {
+        (repo_required - repo_have, Some(Rule::RepoRule))
+    } else if f.team_requires_approval && people == 0 && !codeowner_gap {
+        (1, Some(Rule::TeamRule))
     } else {
         (0, None)
     };
-    // GitHub's own decision is the authority on the repository's count.
-    let mut have = f.approved_by.len() as u32;
-    if f.review_decision.as_deref() == Some("APPROVED") && have > 0 {
-        have = have.max(required);
-    }
-    let codeowner_gap = f.codeowners_required
-        && f.review_decision.as_deref() == Some("REVIEW_REQUIRED")
-        && have >= required.max(1);
-    if have < required && !codeowner_gap {
-        let missing = required - have;
+    if missing > 0 {
         let words = merge_standing::approvals_words(missing);
         let asked: Vec<String> = f
             .requested
@@ -945,14 +969,15 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
             Some(Rule::Codeowners),
         );
     }
-    if required == 0 && have == 0 && !f.requested.is_empty() {
-        let verb = if f.requested.len() == 1 { "is" } else { "are" };
+    if f.threads_required && f.open_threads == 0 && f.threads_unread {
         return need(
-            State::NeedsReview,
-            format!("{} {verb} asked to review.", at(&f.requested)),
-            f.requested.iter().map(|p| person(p)).collect(),
+            State::Unknown,
+            "Not synced yet: the pull request has more conversations than the sync reads, \
+             and the repo rule needs them resolved; the next event or sync settles it."
+                .into(),
+            vec![NOBODY.into()],
             since,
-            None,
+            Some(Rule::RepoRule),
         );
     }
     if f.threads_required && f.open_threads > 0 {
@@ -1050,8 +1075,9 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
     need(
         State::ReadyToMerge,
         format!(
-            "Ready to merge: every rule is met; {} merges it.",
-            author_words(f)
+            "Ready to merge: every rule is met; {} merges it.{}",
+            author_words(f),
+            optional_asks(f)
         ),
         author_from(f),
         since,
@@ -1174,7 +1200,12 @@ pub fn checklist(f: &Facts) -> Vec<Step> {
     } else {
         (0, None)
     };
-    let have = f.approved_by.len() as u32;
+    // GitHub's decision counts every approval that counts there.
+    let have = if f.review_decision.as_deref() == Some("APPROVED") {
+        (f.approved_by.len() as u32).max(f.approvals_required)
+    } else {
+        f.approved_by.len() as u32
+    };
     out.push(if !f.changes_requested_by.is_empty() {
         step(
             "approvals",
@@ -1551,5 +1582,35 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "{k}");
         }
+    }
+
+    #[test]
+    fn a_review_no_rule_requires_never_holds_the_merge() {
+        let mut f = ready();
+        f.approvals_required = 0;
+        f.approved_by.clear();
+        f.requested = vec!["mara".into()];
+        let n = decide("acme/web", &f);
+        assert_eq!(n.state, State::ReadyToMerge, "{n:?}");
+        assert!(
+            n.next.text.contains("no rule waits on it"),
+            "{}",
+            n.next.text
+        );
+    }
+
+    #[test]
+    fn githubs_decision_counts_every_approval_that_counts_there() {
+        // An app's approval counted toward the rule: GitHub says approved,
+        // and nothing here is stricter.
+        let mut f = ready();
+        f.approved_by.clear();
+        f.approvals_required = 1;
+        f.review_decision = Some("APPROVED".into());
+        assert!(decide("acme/web", &f).state.is_ready());
+        // The team's own rule still wants a person.
+        f.team_requires_approval = true;
+        let n = decide("acme/web", &f);
+        assert_eq!(n.next.rule, Some(Rule::TeamRule), "{n:?}");
     }
 }

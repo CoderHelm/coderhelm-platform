@@ -700,12 +700,27 @@ pub(crate) fn gate_facts(v: &GateView, ci: Option<&Ci>) -> common::pr_needs::Fac
         }
         None => {}
     }
-    let approved_by = if !human {
-        Vec::new()
-    } else if v.approvals.approved_at_head.is_empty() {
+    // People's approvals. The team's rule takes them only through the
+    // person key; GitHub's rule is GitHub's own decision.
+    let people = if v.approvals.approved_at_head.is_empty() {
         v.approvals.approved_by.clone()
     } else {
         v.approvals.approved_at_head.clone()
+    };
+    let approved_by = if v.require_human && !human {
+        Vec::new()
+    } else {
+        people
+    };
+    // GitHub reports no review decision when the branch requires no review:
+    // then no approval count holds the merge, whatever rules were read.
+    let approvals_required = if v.review_decision.is_none() {
+        0
+    } else {
+        v.rules
+            .required_approvals
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32
     };
     Facts {
         known: true,
@@ -721,11 +736,7 @@ pub(crate) fn gate_facts(v: &GateView, ci: Option<&Ci>) -> common::pr_needs::Fac
         approved_by,
         requested: v.requested.clone(),
         review_decision: v.review_decision.clone(),
-        approvals_required: v
-            .rules
-            .required_approvals
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
+        approvals_required,
         team_requires_approval: v.require_human,
         conflict: Some(false),
         checks,

@@ -38,10 +38,28 @@ use crate::pr_needs::{self, Facts, Needs};
 
 /// Sort-key prefix of every record.
 pub const SK_PREFIX: &str = "PRREC#";
-/// Pointer from a head commit to its pull request (`status` events).
-pub const HEAD_PREFIX: &str = "PRRECHEAD#";
-/// Pointer from a branch to its pull request (`push` events).
-pub const REF_PREFIX: &str = "PRRECREF#";
+/// The pointer items that find a pull request from an event that doesn't
+/// name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pointer {
+    /// Head commit to its pull request (`status` events).
+    Head,
+    /// Head branch to its pull request (`push` events to the branch).
+    Ref,
+    /// Base branch to each pull request based on it (`push` events to the
+    /// base: drift). One item per pull request.
+    Base,
+}
+
+impl Pointer {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Pointer::Head => "PRRECHEAD#",
+            Pointer::Ref => "PRRECREF#",
+            Pointer::Base => "PRRECBASE#",
+        }
+    }
+}
 /// How long a closed or merged pull request's record is kept.
 pub const CLOSED_KEEP_SECS: i64 = 3 * 86_400;
 /// How long a pointer item is kept after its last write.
@@ -64,12 +82,9 @@ pub fn parse_sk(sk: &str) -> Option<(String, u64)> {
     Some((repo.to_string(), n.parse().ok()?))
 }
 
-pub fn head_sk(repo: &str, sha: &str) -> String {
-    format!("{HEAD_PREFIX}{repo}#{sha}")
-}
-
-pub fn ref_sk(repo: &str, branch: &str) -> String {
-    format!("{REF_PREFIX}{repo}#{branch}")
+/// A pointer's sort key: `key` is the commit or the branch.
+pub fn pointer_sk(kind: Pointer, repo: &str, key: &str) -> String {
+    format!("{}{repo}#{key}", kind.prefix())
 }
 
 /// A GitHub login is CoderHelm's own (its app, under any install's name).
@@ -287,6 +302,9 @@ pub struct PrRecord {
     pub draft: bool,
     pub head_sha: String,
     pub head_ref: String,
+    /// The repository the head branch lives in (a fork's for a pull request
+    /// from a fork).
+    pub head_repo: String,
     pub base_ref: String,
     pub created_at: i64,
     /// When it was first ready for review: its creation when it never was
@@ -307,6 +325,9 @@ pub struct PrRecord {
     /// and the commit it is on.
     pub coderhelm_verdict: Option<(String, String)>,
     pub review_decision: Option<String>,
+    /// When the review decision was read (the sync) or worked out (a review
+    /// or review request event); 0 never.
+    pub decision_at: i64,
     pub approvals_required: u32,
     pub codeowners_required: bool,
     pub threads_required: bool,
@@ -317,6 +338,10 @@ pub struct PrRecord {
     pub conflict: Option<bool>,
     /// GitHub's `mergeStateStatus` / `mergeable_state`, lower case.
     pub merge_state: String,
+    /// The sync's lists were cut short by their page size: the checks it
+    /// read are not all of them, and neither are the conversations.
+    pub checks_partial: bool,
+    pub threads_partial: bool,
     pub open_threads: u32,
     pub thread_authors: Vec<String>,
     pub auto_merge: bool,
@@ -569,6 +594,7 @@ impl PrRecord {
         .into();
         self.new_head(pr["head"]["sha"].as_str().unwrap_or(""));
         self.head_ref = s(&pr["head"]["ref"]);
+        self.head_repo = s(&pr["head"]["repo"]["full_name"]);
         self.base_ref = s(&pr["base"]["ref"]);
         self.created_at = ts(&pr["created_at"]);
         self.updated_at = ts(&pr["updated_at"]).max(self.updated_at);
@@ -734,6 +760,7 @@ impl PrRecord {
                             });
                             bounded(&mut self.request_log);
                         }
+                        self.derive_decision(when);
                         self.event(when, &sender, "reviewers", format!("asked {who} to review"))
                     }
                     "review_request_removed" => {
@@ -754,6 +781,7 @@ impl PrRecord {
                         {
                             r.removed_at = when;
                         }
+                        self.derive_decision(when);
                         self.event(
                             when,
                             &sender,
@@ -897,6 +925,7 @@ impl PrRecord {
                     (_, "CHANGES_REQUESTED") => "asked for changes".to_string(),
                     _ => "commented in a review".to_string(),
                 };
+                self.derive_decision(when);
                 self.event(when, &who, "review", words);
                 self.event_at = now;
                 true
@@ -1077,6 +1106,62 @@ impl PrRecord {
         true
     }
 
+    /// GitHub's review decision as of a review or review request event,
+    /// worked out the way GitHub does from the reviews and the branch's
+    /// rule, so a merge right after an approval never reads a decision the
+    /// hourly sync read before it. Code owners can't be told from events:
+    /// with them required the decision keeps its last read and its time, so
+    /// it reads as stale rather than wrong.
+    fn derive_decision(&mut self, at: i64) {
+        if self
+            .reviews
+            .values()
+            .any(|r| r.state == "CHANGES_REQUESTED")
+        {
+            self.review_decision = Some("CHANGES_REQUESTED".into());
+            self.decision_at = at;
+            return;
+        }
+        if self.codeowners_required {
+            return;
+        }
+        let approved = self
+            .reviews
+            .iter()
+            .filter(|(who, r)| r.state == "APPROVED" && !who.eq_ignore_ascii_case(&self.author))
+            .count() as u32;
+        let decision = match (self.approvals_required, self.review_decision.as_deref()) {
+            // Nothing requires a review: GitHub reports no decision.
+            (0, None) => None,
+            // A rule the sync didn't name (a ruleset) requires one.
+            (0, Some(_)) => Some(if approved > 0 {
+                "APPROVED"
+            } else {
+                "REVIEW_REQUIRED"
+            }),
+            (n, _) => Some(if approved >= n {
+                "APPROVED"
+            } else {
+                "REVIEW_REQUIRED"
+            }),
+        };
+        self.review_decision = decision.map(str::to_string);
+        self.decision_at = at;
+    }
+
+    /// The review decision was read or worked out after the last review,
+    /// review request and push: bypass and coverage may rely on it.
+    pub fn decision_fresh(&self) -> bool {
+        let last = self
+            .review_log
+            .iter()
+            .map(|r| r.at)
+            .chain(self.request_log.iter().map(|r| r.at.max(r.removed_at)))
+            .max()
+            .unwrap_or(0);
+        self.decision_at > 0 && self.decision_at >= last
+    }
+
     /// The head's checks as one word: `red`, `pending` or `green`.
     pub fn check_rollup(&self) -> &'static str {
         if self.checks.is_empty() {
@@ -1182,8 +1267,30 @@ impl PrRecord {
     }
 
     /// Apply one pull request node from the sync's GraphQL search
-    /// ([`SEARCH_QUERY`]); it is the authority for everything it names.
-    pub fn apply_node(&mut self, n: &Value, now: i64) {
+    /// ([`SEARCH_QUERY`]), read at `read_at`. The search trails GitHub, so
+    /// it never reopens a record an event closed, and when an event reached
+    /// the record after the search was read it takes only what events never
+    /// carry (the review decision, the branch's rules, mergeability,
+    /// conversations, files). Lists it reads in full (reviews, review
+    /// requests) replace what the record held; a list cut short by its page
+    /// size is marked partial, never read as complete. False when it changed
+    /// nothing.
+    pub fn apply_node(&mut self, n: &Value, read_at: i64, now: i64) -> bool {
+        let node_open = !matches!(n["state"].as_str(), Some("MERGED") | Some("CLOSED"));
+        if self.known && !self.is_open() && node_open {
+            return false;
+        }
+        let events_newer = self.known && self.event_at > read_at;
+        if !events_newer {
+            self.take_node_events_part(n, now);
+        }
+        self.take_node_sync_part(n, read_at, now);
+        true
+    }
+
+    /// What events also carry: identity, state, head, labels, requests,
+    /// each person's latest review and the checks.
+    fn take_node_events_part(&mut self, n: &Value, now: i64) {
         self.known = true;
         self.title = s(&n["title"]);
         self.url = s(&n["url"]);
@@ -1206,9 +1313,123 @@ impl PrRecord {
         self.new_head(&head);
         self.checks_sha = self.head_sha.clone();
         self.head_ref = s(&n["headRefName"]);
+        self.head_repo = s(&n["headRepository"]["nameWithOwner"]);
         self.base_ref = s(&n["baseRefName"]);
         self.created_at = ts(&n["createdAt"]);
         self.updated_at = ts(&n["updatedAt"]);
+        if let Some(t) = [ts(&n["mergedAt"]), ts(&n["closedAt"])]
+            .into_iter()
+            .find(|t| *t > 0)
+        {
+            self.closed_at = t;
+        }
+        if let Some(by) = n["mergedBy"]["login"].as_str() {
+            self.merged_by = by.to_string();
+        }
+        self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
+        self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
+        self.labels = n["labels"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| s(&l["name"]))
+            .collect();
+        self.requested.clear();
+        self.requested_teams.clear();
+        for r in n["reviewRequests"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let rv = &r["requestedReviewer"];
+            if let Some(l) = rv["login"].as_str() {
+                push_unique(&mut self.requested, l);
+            } else if let Some(slug) = rv["slug"].as_str() {
+                let t = format!("{}/{slug}", self.org());
+                push_unique(&mut self.requested_teams, &t);
+            }
+        }
+        for r in self.requested.clone() {
+            self.role(&r, "requested");
+        }
+        // Each person's latest review that took a side, as GitHub has it
+        // now: a review dismissed or gone leaves the record too.
+        self.reviews.clear();
+        self.coderhelm_verdict = None;
+        for r in n["latestOpinionatedReviews"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let who = login(&r["author"]);
+            if who.is_empty() {
+                continue;
+            }
+            let state = s(&r["state"]);
+            let sha = s(&r["commit"]["oid"]);
+            if is_coderhelm(&who) {
+                let v = match state.as_str() {
+                    "APPROVED" => "APPROVE",
+                    "CHANGES_REQUESTED" => "REQUEST_CHANGES",
+                    _ => "COMMENT",
+                };
+                self.coderhelm_verdict = Some((v.into(), sha));
+            } else if state != "DISMISSED" {
+                self.reviews.insert(
+                    who.clone(),
+                    Review {
+                        state,
+                        sha,
+                        at: ts(&r["submittedAt"]),
+                    },
+                );
+            }
+            self.role(&who, "reviewer");
+        }
+        let rollup = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+        if let Some(list) = rollup["nodes"].as_array() {
+            let partial = rollup["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+            // A list cut short keeps the checks events reported beside it.
+            if !partial {
+                self.checks.clear();
+            }
+            self.checks_partial = partial;
+            for c in list.iter().take(MAX_CHECKS) {
+                let (name, check) = if c["__typename"] == "StatusContext" {
+                    let (status, concl) = match c["state"].as_str() {
+                        Some("PENDING") | Some("EXPECTED") => ("in_progress", ""),
+                        Some("SUCCESS") => ("completed", "success"),
+                        Some("FAILURE") => ("completed", "failure"),
+                        _ => ("completed", "error"),
+                    };
+                    (
+                        s(&c["context"]),
+                        Check {
+                            status: status.into(),
+                            conclusion: concl.into(),
+                            at: now,
+                        },
+                    )
+                } else {
+                    (
+                        s(&c["name"]),
+                        Check {
+                            status: s(&c["status"]).to_ascii_lowercase(),
+                            conclusion: s(&c["conclusion"]).to_ascii_lowercase(),
+                            at: now,
+                        },
+                    )
+                };
+                if !name.is_empty() {
+                    self.checks.insert(name, check);
+                }
+            }
+        }
+    }
+
+    /// What only the search carries.
+    fn take_node_sync_part(&mut self, n: &Value, read_at: i64, now: i64) {
+        self.known = true;
         let files: Vec<String> = n["files"]["nodes"]
             .as_array()
             .into_iter()
@@ -1222,15 +1443,6 @@ impl PrRecord {
         let (category, severity) = category_of(&self.author, &self.labels, &self.title);
         self.category = category.into();
         self.severity = severity.into();
-        let closed = [ts(&n["mergedAt"]), ts(&n["closedAt"])]
-            .into_iter()
-            .find(|t| *t > 0);
-        if let Some(t) = closed {
-            self.closed_at = t;
-        }
-        if let Some(by) = n["mergedBy"]["login"].as_str() {
-            self.merged_by = by.to_string();
-        }
         // Its timeline: when it left draft, and every review request.
         let mut requests: Vec<RequestEvent> = Vec::new();
         for t in n["timelineItems"]["nodes"].as_array().into_iter().flatten() {
@@ -1292,62 +1504,6 @@ impl PrRecord {
             self.review_log.sort_by_key(|r| r.at);
             bounded(&mut self.review_log);
         }
-        self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
-        self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
-        self.labels = n["labels"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|l| s(&l["name"]))
-            .collect();
-        self.requested.clear();
-        self.requested_teams.clear();
-        for r in n["reviewRequests"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let rv = &r["requestedReviewer"];
-            if let Some(l) = rv["login"].as_str() {
-                push_unique(&mut self.requested, l);
-            } else if let Some(slug) = rv["slug"].as_str() {
-                let t = format!("{}/{slug}", self.org());
-                push_unique(&mut self.requested_teams, &t);
-            }
-        }
-        for r in self.requested.clone() {
-            self.role(&r, "requested");
-        }
-        for r in n["latestOpinionatedReviews"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let who = login(&r["author"]);
-            if who.is_empty() {
-                continue;
-            }
-            let state = s(&r["state"]);
-            let sha = s(&r["commit"]["oid"]);
-            if is_coderhelm(&who) {
-                let v = match state.as_str() {
-                    "APPROVED" => "APPROVE",
-                    "CHANGES_REQUESTED" => "REQUEST_CHANGES",
-                    _ => "COMMENT",
-                };
-                self.coderhelm_verdict = Some((v.into(), sha));
-            } else {
-                self.reviews.insert(
-                    who.clone(),
-                    Review {
-                        state,
-                        sha,
-                        at: ts(&r["submittedAt"]),
-                    },
-                );
-            }
-            self.role(&who, "reviewer");
-        }
         for p in n["participants"]["nodes"].as_array().into_iter().flatten() {
             let l = login(p);
             if !self.people.contains_key(&l) && !l.is_empty() {
@@ -1355,6 +1511,7 @@ impl PrRecord {
             }
         }
         self.review_decision = n["reviewDecision"].as_str().map(str::to_string);
+        self.decision_at = read_at;
         self.conflict = match n["mergeable"].as_str() {
             Some("CONFLICTING") => Some(true),
             Some("MERGEABLE") => Some(false),
@@ -1381,9 +1538,10 @@ impl PrRecord {
                 .map(s)
                 .collect();
         }
+        let threads = &n["reviewThreads"];
         let mut open = 0;
         let mut authors = Vec::new();
-        for t in n["reviewThreads"]["nodes"].as_array().into_iter().flatten() {
+        for t in threads["nodes"].as_array().into_iter().flatten() {
             if t["isResolved"].as_bool() == Some(false) {
                 open += 1;
                 let a = login(&t["comments"]["nodes"][0]["author"]);
@@ -1392,41 +1550,7 @@ impl PrRecord {
         }
         self.open_threads = open;
         self.thread_authors = authors;
-        let contexts =
-            &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
-        if let Some(list) = contexts.as_array() {
-            self.checks.clear();
-            for c in list.iter().take(MAX_CHECKS) {
-                let (name, check) = if c["__typename"] == "StatusContext" {
-                    let (status, concl) = match c["state"].as_str() {
-                        Some("PENDING") | Some("EXPECTED") => ("in_progress", ""),
-                        Some("SUCCESS") => ("completed", "success"),
-                        Some("FAILURE") => ("completed", "failure"),
-                        _ => ("completed", "error"),
-                    };
-                    (
-                        s(&c["context"]),
-                        Check {
-                            status: status.into(),
-                            conclusion: concl.into(),
-                            at: now,
-                        },
-                    )
-                } else {
-                    (
-                        s(&c["name"]),
-                        Check {
-                            status: s(&c["status"]).to_ascii_lowercase(),
-                            conclusion: s(&c["conclusion"]).to_ascii_lowercase(),
-                            at: now,
-                        },
-                    )
-                };
-                if !name.is_empty() {
-                    self.checks.insert(name, check);
-                }
-            }
-        }
+        self.threads_partial = threads["pageInfo"]["hasNextPage"].as_bool() == Some(true);
         self.synced_at = now;
     }
 
@@ -1471,10 +1595,16 @@ impl PrRecord {
                 }
             }
         }
-        // A required check not reported yet is still to run.
+        // A required check not reported yet is still to run, unless the
+        // sync's list was cut short: then it may be among the checks it
+        // didn't read, and the checks are not known.
         if checks.known {
             for r in &self.required_checks {
                 if !self.checks.keys().any(|k| k.eq_ignore_ascii_case(r)) {
+                    if self.checks_partial {
+                        checks.known = false;
+                        break;
+                    }
                     checks.total += 1;
                     checks.running.push(r.clone());
                 }
@@ -1512,6 +1642,7 @@ impl PrRecord {
             threads_required: self.threads_required,
             open_threads: self.open_threads,
             thread_authors: self.thread_authors.clone(),
+            threads_unread: self.threads_partial,
             auto_merge: self.auto_merge,
             blocked_by_rules: blocked,
             since: self.spans.last().map(|s| s.from).unwrap_or(self.created_at),
@@ -1588,6 +1719,7 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
       ... on PullRequest {
         number title url state isDraft createdAt updatedAt additions deletions
         headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus
+        headRepository { nameWithOwner }
         isInMergeQueue
         repository { nameWithOwner }
         author { login }
@@ -1600,9 +1732,9 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
         reviews(first: 40) { nodes { state submittedAt body author { login } commit { oid } } }
         timelineItems(first: 40, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) { nodes { __typename ... on ReadyForReviewEvent { createdAt } ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } ... on ReviewRequestRemovedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } } }
         participants(first: 20) { nodes { login } }
-        reviewThreads(first: 50) { nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
+        reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
         baseRef { branchProtectionRule { requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiredStatusCheckContexts } }
-        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
       }
     }
   }
@@ -1644,6 +1776,40 @@ pub fn from_item(item: &Item) -> Option<(PrRecord, i64)> {
 }
 
 /// Read one record.
+/// One settings item of the team (consistent read), the one read every
+/// record, pointer, history row and backfill progress goes through.
+pub async fn get_item(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<Item>, Err> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(sk.into()))
+        .consistent_read(true)
+        .send()
+        .await?;
+    Ok(out.item().cloned())
+}
+
+/// The JSON body (`doc`) of a team's settings item.
+pub async fn get_doc<T: serde::de::DeserializeOwned>(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<T>, Err> {
+    Ok(get_item(dynamo, table, team_id, sk)
+        .await?
+        .as_ref()
+        .and_then(|i| i.get("doc"))
+        .and_then(|v| v.as_s().ok())
+        .and_then(|d| serde_json::from_str(d).ok()))
+}
+
 pub async fn load(
     dynamo: &DynamoClient,
     table: &str,
@@ -1651,15 +1817,10 @@ pub async fn load(
     repo: &str,
     number: u64,
 ) -> Result<Option<(PrRecord, i64)>, Err> {
-    let out = dynamo
-        .get_item()
-        .table_name(table)
-        .key("pk", AttributeValue::S(team_id.into()))
-        .key("sk", AttributeValue::S(record_sk(repo, number)))
-        .consistent_read(true)
-        .send()
-        .await?;
-    Ok(out.item().and_then(from_item))
+    Ok(get_item(dynamo, table, team_id, &record_sk(repo, number))
+        .await?
+        .as_ref()
+        .and_then(from_item))
 }
 
 /// Write a record when its version is still `ver` (0: not there yet).
@@ -1764,9 +1925,12 @@ pub async fn point(
     rec: &PrRecord,
     now: i64,
 ) -> Result<(), Err> {
+    let base = format!("{}#{:06}", rec.base_ref, rec.number);
     for sk in [
-        (!rec.head_sha.is_empty()).then(|| head_sk(&rec.repo, &rec.head_sha)),
-        (!rec.head_ref.is_empty()).then(|| ref_sk(&rec.repo, &rec.head_ref)),
+        (!rec.head_sha.is_empty()).then(|| pointer_sk(Pointer::Head, &rec.repo, &rec.head_sha)),
+        (!rec.head_ref.is_empty()).then(|| pointer_sk(Pointer::Ref, &rec.repo, &rec.head_ref)),
+        (!rec.base_ref.is_empty() && rec.is_open())
+            .then(|| pointer_sk(Pointer::Base, &rec.repo, &base)),
     ]
     .into_iter()
     .flatten()
@@ -1794,18 +1958,42 @@ pub async fn pointed(
     team_id: &str,
     sk: &str,
 ) -> Result<Option<u64>, Err> {
-    let out = dynamo
-        .get_item()
-        .table_name(table)
-        .key("pk", AttributeValue::S(team_id.into()))
-        .key("sk", AttributeValue::S(sk.into()))
-        .send()
-        .await?;
-    Ok(out
-        .item()
+    Ok(get_item(dynamo, table, team_id, sk)
+        .await?
+        .as_ref()
         .and_then(|i| i.get("pr_number"))
         .and_then(|v| v.as_n().ok())
         .and_then(|v| v.parse().ok()))
+}
+
+/// The open pull requests a base-branch pointer names: those based on
+/// `branch` in `repo` (pointers outlive a base change by up to their
+/// expiry; the record's own base decides).
+pub async fn based_on(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<Vec<u64>, Err> {
+    let prefix = pointer_sk(Pointer::Base, repo, &format!("{branch}#"));
+    let out = dynamo
+        .query()
+        .table_name(table)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+        .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
+        .expression_attribute_values(":p", AttributeValue::S(prefix))
+        .projection_expression("pr_number")
+        .limit(200)
+        .send()
+        .await?;
+    Ok(out
+        .items()
+        .iter()
+        .filter_map(|i| i.get("pr_number"))
+        .filter_map(|v| v.as_n().ok())
+        .filter_map(|v| v.parse().ok())
+        .collect())
 }
 
 /// Every record of a team (one query, paged).
@@ -1992,7 +2180,7 @@ mod tests {
                 {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}}}}]}
         });
         let mut r = PrRecord::new("acme/web", 318);
-        r.apply_node(&node, NOW);
+        r.apply_node(&node, NOW, NOW);
         assert_eq!(r.requested_teams, vec!["acme/payments"]);
         assert_eq!(r.open_threads, 1);
         assert_eq!(r.thread_authors, vec!["jun"]);
@@ -2067,6 +2255,124 @@ mod tests {
                 "Patch login"
             ),
             ("security", "high")
+        );
+    }
+
+    fn node(state: &str, decision: &str) -> Value {
+        json!({
+            "number": 318, "title": "Round cart totals", "url": "https://github.com/acme/web/pull/318",
+            "state": state, "isDraft": false, "createdAt": "2026-01-10T10:00:00Z",
+            "updatedAt": "2026-01-10T12:00:00Z", "headRefName": "fix/cart-rounding",
+            "headRefOid": "aaaaaaa1111111", "baseRefName": "main", "reviewDecision": decision,
+            "mergeable": "MERGEABLE", "author": {"login": "octocat"},
+            "headRepository": {"nameWithOwner": "acme/web"},
+            "latestOpinionatedReviews": {"nodes": []},
+            "reviewThreads": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [{"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}}}}]}
+        })
+    }
+
+    #[test]
+    fn the_sync_never_reopens_a_closed_record_or_overwrites_newer_events() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        let mut closed = opened();
+        closed["action"] = json!("closed");
+        closed["pull_request"]["state"] = json!("closed");
+        r.apply_event("pull_request", &closed, NOW);
+        assert!(!r.apply_node(&node("OPEN", "APPROVED"), NOW - 60, NOW));
+        assert_eq!(r.status, "closed");
+
+        // An event after the search was read wins over the page.
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        r.title = "Newer title from an event".into();
+        assert!(r.apply_node(&node("OPEN", "APPROVED"), NOW - 60, NOW));
+        assert_eq!(r.title, "Newer title from an event");
+        // ...while what only the search carries still lands.
+        assert_eq!(r.review_decision.as_deref(), Some("APPROVED"));
+    }
+
+    #[test]
+    fn the_sync_is_the_authority_for_the_reviews_it_lists() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.reviews.insert(
+            "mara".into(),
+            Review {
+                state: "CHANGES_REQUESTED".into(),
+                ..Default::default()
+            },
+        );
+        r.coderhelm_verdict = Some(("REQUEST_CHANGES".into(), "aaaaaaa1111111".into()));
+        r.apply_node(&node("OPEN", "REVIEW_REQUIRED"), NOW, NOW);
+        assert!(
+            r.reviews.is_empty(),
+            "a review gone from GitHub leaves the record"
+        );
+        assert_eq!(r.coderhelm_verdict, None);
+    }
+
+    #[test]
+    fn a_list_cut_short_is_never_read_as_complete() {
+        let mut n = node("OPEN", "APPROVED");
+        n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"]
+            ["hasNextPage"] = json!(true);
+        n["reviewThreads"]["pageInfo"]["hasNextPage"] = json!(true);
+        let mut r = PrRecord::new("acme/web", 318);
+        r.checks_sha = "aaaaaaa1111111".into();
+        r.head_sha = "aaaaaaa1111111".into();
+        r.checks.insert(
+            "lint".into(),
+            Check {
+                status: "completed".into(),
+                conclusion: "success".into(),
+                at: NOW,
+            },
+        );
+        r.apply_node(&n, NOW, NOW);
+        assert!(r.checks.contains_key("lint"), "event-fed checks are kept");
+        r.required_checks = vec!["e2e".into()];
+        let f = r.facts();
+        assert!(
+            !f.checks.known,
+            "a required check maybe on a later page is unknown, not running"
+        );
+        r.threads_required = true;
+        r.required_checks.clear();
+        let n = pr_needs::decide("acme/web", &r.facts());
+        assert_eq!(n.state, pr_needs::State::Unknown, "{n:?}");
+    }
+
+    #[test]
+    fn a_review_event_refreshes_the_review_decision() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        r.approvals_required = 1;
+        r.review_decision = Some("REVIEW_REQUIRED".into());
+        r.decision_at = NOW - 3600;
+        let review = json!({"action": "submitted", "pull_request": {"number": 318},
+            "review": {"user": {"login": "mara"}, "state": "approved", "commit_id": "aaaaaaa1111111",
+                "submitted_at": "2026-01-10T11:00:00Z"}});
+        r.apply_event("pull_request_review", &review, NOW);
+        assert_eq!(r.review_decision.as_deref(), Some("APPROVED"));
+        assert!(r.decision_fresh());
+    }
+
+    #[test]
+    fn one_pointer_helper_names_every_pointer() {
+        assert_eq!(
+            pointer_sk(Pointer::Head, "acme/web", "aaa"),
+            "PRRECHEAD#acme/web#aaa"
+        );
+        assert_eq!(
+            pointer_sk(Pointer::Ref, "acme/web", "main"),
+            "PRRECREF#acme/web#main"
+        );
+        assert_eq!(
+            pointer_sk(Pointer::Base, "acme/web", "main#000318"),
+            "PRRECBASE#acme/web#main#000318"
         );
     }
 }
