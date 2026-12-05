@@ -334,3 +334,77 @@ fn no_pull_request_of_another_team_reaches_a_row() {
     let perms = src("gateway/src/permissions.rs");
     assert!(perms.contains("\"prs::list_prs\"") && perms.contains("\"prs::get_pr\""));
 }
+
+#[test]
+fn a_repository_with_only_peoples_pull_requests_gets_full_records_and_history() {
+    let team = "TEAM#bookstore";
+    // A person's pull request, end to end from its events: opened, a review
+    // request, a person's review, a check, and the merge.
+    let mut r = PrRecord::new("acme/web", 21);
+    assert!(r.apply_event("pull_request", &opened(21, "octocat"), NOW));
+    let mut asked = opened(21, "octocat");
+    asked["action"] = serde_json::json!("review_requested");
+    asked["requested_reviewer"] = serde_json::json!({"login": "mara"});
+    assert!(r.apply_event("pull_request", &asked, NOW));
+    let review = serde_json::json!({"action": "submitted", "pull_request": {"number": 21},
+        "review": {"user": {"login": "mara"}, "state": "approved", "commit_id": HEAD,
+            "submitted_at": "2026-01-10T12:00:00Z", "body": "Looks right."}});
+    assert!(r.apply_event("pull_request_review", &review, NOW));
+    let check = serde_json::json!({"check_run": {"name": "unit", "head_sha": HEAD,
+        "status": "completed", "conclusion": "success", "completed_at": "2026-01-10T11:00:00Z"}});
+    assert!(r.apply_event("check_run", &check, NOW));
+    let rows = pr_view::rows(team, &[item(team, &r)], &Joins::default(), None, NOW);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].author.coderhelm);
+    assert_eq!(r.request_log.len(), 1);
+    assert!(r.review_log[0].human);
+    assert_eq!(r.check_log.last().map(|c| c.rollup.as_str()), Some("green"));
+    let mut merged = opened(21, "octocat");
+    merged["action"] = serde_json::json!("closed");
+    merged["pull_request"]["state"] = serde_json::json!("closed");
+    merged["pull_request"]["merged"] = serde_json::json!(true);
+    merged["pull_request"]["merged_at"] = serde_json::json!("2026-01-11T10:00:00Z");
+    assert!(r.apply_event("pull_request", &merged, NOW));
+    let h = common::pr_history::History::from_record(&r);
+    assert!(h.merged && h.author_type == "person" && h.coderhelm_role == "none");
+    assert_eq!(h.first_review_secs(), Some(2 * 3600));
+    assert_eq!(h.cycle_secs(), Some(24 * 3600));
+
+    // A person's closed pull request from the backfill's search, with no
+    // events at all, becomes history too: reviews and ready time included.
+    let node = serde_json::json!({
+        "number": 22, "title": "Bookstore shelf labels", "state": "MERGED", "isDraft": false,
+        "createdAt": "2026-01-01T09:00:00Z", "updatedAt": "2026-01-03T09:00:00Z",
+        "mergedAt": "2026-01-03T09:00:00Z", "closedAt": "2026-01-03T09:00:00Z",
+        "mergedBy": {"login": "mara"}, "author": {"login": "theo"},
+        "repository": {"nameWithOwner": "acme/web"}, "headRefOid": HEAD,
+        "reviews": {"nodes": [{"state": "APPROVED", "submittedAt": "2026-01-02T09:00:00Z",
+            "body": "", "author": {"login": "mara"}, "commit": {"oid": HEAD}}]},
+        "timelineItems": {"nodes": [{"__typename": "ReviewRequestedEvent",
+            "createdAt": "2026-01-01T10:00:00Z", "requestedReviewer": {"login": "mara"}}]}
+    });
+    let h = common::pr_history::history_of_node("acme/web", &node, NOW).expect("history");
+    assert_eq!(h.author_type, "person");
+    assert_eq!(h.first_review_secs(), Some(86_400));
+    assert_eq!(h.request_log.len(), 1);
+
+    // Nothing on the way filters to CoderHelm's own pull requests: the
+    // writer, the sync and the backfill keep every author.
+    for file in [
+        "gateway/src/routes/prs.rs",
+        "worker/src/passes/pr_records.rs",
+        "common/src/pr_history.rs",
+    ] {
+        let s = src(file);
+        let code = &s[..s.find("#[cfg(test)]").unwrap_or(s.len())];
+        for filter in [
+            "author_is_coderhelm() {\n            continue",
+            "if !rec.author_is_coderhelm()",
+            "contains(\"coderhelm\") {\n        return",
+        ] {
+            assert!(!code.contains(filter), "{file} filters by author");
+        }
+    }
+    let sync = src("worker/src/passes/pr_records.rs");
+    assert!(sync.contains("for owner in owners {\n        backfill_owner("));
+}

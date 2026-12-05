@@ -155,7 +155,7 @@ pub mod caller {
         (SWEEP_REVIEW, 120),
         (SWEEP_DRAFTS, 120),
         (SWEEP_PR_WATCH, 240),
-        (SWEEP_DEPLOYS, 240),
+        (SWEEP_DEPLOYS, 210),
         (SWEEP_REVIEW_REMINDER, 120),
         (SWEEP_PR_OUTCOMES, 120),
         (SWEEP_SKILLS, 60),
@@ -170,7 +170,7 @@ pub mod caller {
         (SWEEP_WEEKLY, 100),
         (SWEEP_QUARANTINE, 90),
         (SWEEP_FOLLOWUP_DEDUPE, 30),
-        (SWEEP_DASHBOARD_PRS, 30),
+        (SWEEP_DASHBOARD_PRS, 60),
     ];
 }
 

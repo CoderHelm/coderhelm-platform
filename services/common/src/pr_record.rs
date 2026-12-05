@@ -173,6 +173,57 @@ pub struct CheckTransition {
     pub at: i64,
 }
 
+/// One completed attempt of a check on a commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckAttempt {
+    pub name: String,
+    pub sha: String,
+    pub conclusion: String,
+    pub at: i64,
+}
+
+/// Checks that failed and then passed on the same commit.
+pub fn flaky_checks(attempts: &[CheckAttempt]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, a) in attempts.iter().enumerate() {
+        let failed = matches!(a.conclusion.as_str(), "failure" | "timed_out" | "error");
+        if failed
+            && attempts[i + 1..]
+                .iter()
+                .any(|b| b.name == a.name && b.sha == a.sha && b.conclusion == "success")
+            && !out.contains(&a.name)
+        {
+            out.push(a.name.clone());
+        }
+    }
+    out
+}
+
+/// The pull request's kind from its author, labels and title.
+pub fn category_of(author: &str, labels: &[String], title: &str) -> (&'static str, &'static str) {
+    let t = title.to_ascii_lowercase();
+    let has = |w: &str| labels.iter().any(|l| l.to_ascii_lowercase().contains(w)) || t.contains(w);
+    let severity = ["critical", "high", "moderate", "low"]
+        .into_iter()
+        .find(|w| {
+            labels.iter().any(|l| l.to_ascii_lowercase().contains(w))
+                || t.contains(&format!("[{w}]"))
+                || t.contains(&format!("{w} severity"))
+        })
+        .unwrap_or("");
+    let a = author.to_ascii_lowercase();
+    let category =
+        if has("security") || has("vulnerab") || t.contains("cve-") || t.contains("ghsa-") {
+            "security"
+        } else if a.starts_with("dependabot") || a.starts_with("renovate") || has("dependenc") {
+            "dependency"
+        } else {
+            "feature"
+        };
+    (category, severity)
+}
+
 /// Most review, request and check transitions kept on a record.
 pub const MAX_LOG: usize = 150;
 
@@ -285,6 +336,25 @@ pub struct PrRecord {
     pub review_log: Vec<ReviewEvent>,
     pub request_log: Vec<RequestEvent>,
     pub check_log: Vec<CheckTransition>,
+    /// Every completed attempt of each check on each head: a check that
+    /// failed and then passed on the same commit is flaky, not fixed.
+    pub check_attempts: Vec<CheckAttempt>,
+    /// The last action of the author (a person), of a person reviewing,
+    /// and of any bot or CI. Bot and agent activity never moves the first
+    /// two, so a pull request only bots touch still reads as idle.
+    pub last_author_action_at: i64,
+    pub last_reviewer_action_at: i64,
+    pub last_bot_event_at: i64,
+    /// The files it changes (the sync reads them), and how far the base
+    /// moved under it since its last push: commits on the base, and those of
+    /// them touching its files.
+    pub files: Vec<String>,
+    pub drift_behind: u32,
+    pub drift_overlap: u32,
+    /// `feature`, `dependency` or `security`, and a severity when the
+    /// labels or title name one (`critical`, `high`, `moderate`, `low`).
+    pub category: String,
+    pub severity: String,
     /// When the sync last read it (epoch seconds; 0 never).
     pub synced_at: i64,
     /// When an event last changed it.
@@ -433,6 +503,13 @@ impl PrRecord {
     }
 
     fn event(&mut self, at: i64, actor: &str, kind: &str, text: String) {
+        if is_bot(actor) || actor == "ci" || actor.is_empty() {
+            self.last_bot_event_at = self.last_bot_event_at.max(at);
+        } else if actor.eq_ignore_ascii_case(&self.author) {
+            self.last_author_action_at = self.last_author_action_at.max(at);
+        } else {
+            self.last_reviewer_action_at = self.last_reviewer_action_at.max(at);
+        }
         let actor = if is_coderhelm(actor) {
             "coderhelm".to_string()
         } else {
@@ -511,6 +588,9 @@ impl PrRecord {
         if let Some(labels) = pr["labels"].as_array() {
             self.labels = labels.iter().map(|l| s(&l["name"])).collect();
         }
+        let (category, severity) = category_of(&self.author, &self.labels, &self.title);
+        self.category = category.into();
+        self.severity = severity.into();
         if let Some(r) = pr["requested_reviewers"].as_array() {
             self.requested = r.iter().map(login).filter(|l| !l.is_empty()).collect();
         }
@@ -623,6 +703,10 @@ impl PrRecord {
                         if before != self.head_sha {
                             self.checks.clear();
                             self.checks_sha = self.head_sha.clone();
+                            // A push brings the base in or rebases onto it,
+                            // most of the time: the drift counts again.
+                            self.drift_behind = 0;
+                            self.drift_overlap = 0;
                         }
                     }
                     "ready_for_review" => {
@@ -861,6 +945,18 @@ impl PrRecord {
                     conclusion: s(&run["conclusion"]),
                     at: at(&run["completed_at"]).max(at(&run["started_at"])),
                 };
+                if c.status == "completed" && !c.conclusion.is_empty() {
+                    let attempt = CheckAttempt {
+                        name: name.clone(),
+                        sha: sha.clone(),
+                        conclusion: c.conclusion.clone(),
+                        at: c.at,
+                    };
+                    if !self.check_attempts.contains(&attempt) {
+                        self.check_attempts.push(attempt);
+                        bounded(&mut self.check_attempts);
+                    }
+                }
                 if c.failed() && self.checks.get(&name).is_none_or(|p| !p.failed()) {
                     self.event(c.at, "ci", "check", format!("`{name}` failed"));
                 }
@@ -951,6 +1047,34 @@ impl PrRecord {
             }
             _ => false,
         }
+    }
+
+    /// A push to its base branch: commits it is now behind, and those that
+    /// touch its files (from the push's own file lists). True when this
+    /// pull request is based on the pushed branch.
+    pub fn note_base_push(&mut self, branch: &str, payload: &Value, now: i64) -> bool {
+        if !self.is_open() || self.base_ref != branch {
+            return false;
+        }
+        for c in payload["commits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(100)
+        {
+            self.drift_behind += 1;
+            let touched = ["added", "modified", "removed"].iter().any(|k| {
+                c[*k].as_array().into_iter().flatten().any(|f| {
+                    f.as_str()
+                        .is_some_and(|f| self.files.iter().any(|mine| mine == f))
+                })
+            });
+            if touched {
+                self.drift_overlap += 1;
+            }
+        }
+        self.event_at = now;
+        true
     }
 
     /// The head's checks as one word: `red`, `pending` or `green`.
@@ -1085,10 +1209,88 @@ impl PrRecord {
         self.base_ref = s(&n["baseRefName"]);
         self.created_at = ts(&n["createdAt"]);
         self.updated_at = ts(&n["updatedAt"]);
+        let files: Vec<String> = n["files"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["path"].as_str().map(str::to_string))
+            .take(300)
+            .collect();
+        if !files.is_empty() {
+            self.files = files;
+        }
+        let (category, severity) = category_of(&self.author, &self.labels, &self.title);
+        self.category = category.into();
+        self.severity = severity.into();
+        let closed = [ts(&n["mergedAt"]), ts(&n["closedAt"])]
+            .into_iter()
+            .find(|t| *t > 0);
+        if let Some(t) = closed {
+            self.closed_at = t;
+        }
+        if let Some(by) = n["mergedBy"]["login"].as_str() {
+            self.merged_by = by.to_string();
+        }
+        // Its timeline: when it left draft, and every review request.
+        let mut requests: Vec<RequestEvent> = Vec::new();
+        for t in n["timelineItems"]["nodes"].as_array().into_iter().flatten() {
+            let at = ts(&t["createdAt"]);
+            let who = t["requestedReviewer"]["login"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    t["requestedReviewer"]["slug"]
+                        .as_str()
+                        .map(|s| format!("{}/{s}", self.org()))
+                })
+                .unwrap_or_default();
+            match t["__typename"].as_str() {
+                Some("ReadyForReviewEvent") if self.ready_at == 0 || at < self.ready_at => {
+                    self.ready_at = at
+                }
+                Some("ReviewRequestedEvent") if !who.is_empty() => requests.push(RequestEvent {
+                    who,
+                    at,
+                    removed_at: 0,
+                }),
+                Some("ReviewRequestRemovedEvent") => {
+                    if let Some(r) = requests
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.who.eq_ignore_ascii_case(&who) && r.removed_at == 0)
+                    {
+                        r.removed_at = at;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.request_log.is_empty() {
+            self.request_log = requests;
+        }
         if self.ready_at == 0 && !self.draft {
-            // The search carries no ready time: the creation stands in
-            // until an event says better.
+            // Never a draft: ready from its creation.
             self.ready_at = self.created_at;
+        }
+        // Every review, from GitHub, when no event recorded them.
+        if self.review_log.is_empty() {
+            let author = self.author.clone();
+            for r in n["reviews"]["nodes"].as_array().into_iter().flatten() {
+                let who = login(&r["author"]);
+                if who.is_empty() {
+                    continue;
+                }
+                self.review_log.push(ReviewEvent {
+                    human: !is_bot(&who) && !who.eq_ignore_ascii_case(&author),
+                    state: s(&r["state"]),
+                    sha: s(&r["commit"]["oid"]),
+                    at: ts(&r["submittedAt"]),
+                    has_body: r["body"].as_str().is_some_and(|b| !b.trim().is_empty()),
+                    who,
+                });
+            }
+            self.review_log.sort_by_key(|r| r.at);
+            bounded(&mut self.review_log);
         }
         self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
         self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
@@ -1392,7 +1594,11 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
         autoMergeRequest { enabledAt }
         labels(first: 20) { nodes { name } }
         reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+        mergedAt closedAt mergedBy { login }
+        files(first: 100) { nodes { path } }
         latestOpinionatedReviews(first: 20) { nodes { state submittedAt author { login } commit { oid } } }
+        reviews(first: 40) { nodes { state submittedAt body author { login } commit { oid } } }
+        timelineItems(first: 40, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) { nodes { __typename ... on ReadyForReviewEvent { createdAt } ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } ... on ReviewRequestRemovedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } } }
         participants(first: 20) { nodes { login } }
         reviewThreads(first: 50) { nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
         baseRef { branchProtectionRule { requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiredStatusCheckContexts } }
@@ -1405,6 +1611,14 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
 /// Pages of [`SEARCH_QUERY`] one sync reads per owner at most (30 pull
 /// requests a page): the bound of one owner's sync.
 pub const MAX_PAGES: u32 = 10;
+
+/// The search for an owner's pull requests closed or merged between two
+/// days (`YYYY-MM-DD`, inclusive): the history backfill, a month at a time
+/// so no window passes the search's 1,000 results.
+pub fn closed_search_text(owner: &str, org: bool, from: &str, to: &str) -> String {
+    let q = if org { "org" } else { "user" };
+    format!("is:pr is:closed {q}:{owner} closed:{from}..{to} sort:updated-desc")
+}
 
 /// The search for an owner's open pull requests.
 pub fn search_text(owner: &str, org: bool) -> String {
@@ -1810,5 +2024,49 @@ mod tests {
         r.status = "merged".into();
         r.closed_at = NOW;
         assert_eq!(r.ttl(), Some(NOW + CLOSED_KEEP_SECS));
+    }
+
+    #[test]
+    fn health_signals_are_kept_for_every_author() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        // A bot's push never moves the people's clocks.
+        let author_at = r.last_author_action_at;
+        let mut bot = opened();
+        bot["action"] = json!("synchronize");
+        bot["sender"] = json!({"login": "coderhelm[bot]"});
+        bot["pull_request"]["updated_at"] = json!("2026-01-10T15:00:00Z");
+        r.apply_event("pull_request", &bot, NOW);
+        assert_eq!(r.last_author_action_at, author_at);
+        assert!(r.last_bot_event_at > author_at);
+        // A check that fails then passes on one commit is flaky.
+        for (c, t) in [
+            ("failure", "2026-01-10T10:05:00Z"),
+            ("success", "2026-01-10T10:09:00Z"),
+        ] {
+            let run = json!({"check_run": {"name": "unit", "head_sha": r.head_sha, "status": "completed",
+                "conclusion": c, "completed_at": t}});
+            r.apply_event("check_run", &run, NOW);
+        }
+        assert_eq!(flaky_checks(&r.check_attempts), vec!["unit"]);
+        // The base moving under it: behind, and touching its files.
+        r.files = vec!["cart/rounding.ts".into()];
+        let push = json!({"ref": "refs/heads/main", "commits": [
+            {"modified": ["cart/rounding.ts"]}, {"modified": ["README.md"]}]});
+        assert!(r.note_base_push("main", &push, NOW));
+        assert_eq!((r.drift_behind, r.drift_overlap), (2, 1));
+        // Kinds and severities from the author, labels and title.
+        assert_eq!(
+            category_of("dependabot[bot]", &[], "Bump lodash"),
+            ("dependency", "")
+        );
+        assert_eq!(
+            category_of(
+                "octocat",
+                &["security".into(), "severity: high".into()],
+                "Patch login"
+            ),
+            ("security", "high")
+        );
     }
 }

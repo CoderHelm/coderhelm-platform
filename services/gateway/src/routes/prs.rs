@@ -73,6 +73,9 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
                     .map(|b| pr_record::ref_sk(repo, b)),
                 _ => None,
             };
+            if event_type == "push" {
+                base_push(state, team_id, repo, payload).await;
+            }
             let Some(sk) = sk else { return };
             match pr_record::pointed(&state.dynamo, table, team_id, &sk).await {
                 Ok(Some(n)) => vec![n],
@@ -129,12 +132,58 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
     }
 }
 
+/// A push to a branch other pull requests are based on: their drift
+/// (commits behind, and those touching their files). The repository's open
+/// records only, at most 200.
+async fn base_push(state: &AppState, team_id: &str, repo: &str, payload: &Value) {
+    let Some(branch) = payload["ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+    else {
+        return;
+    };
+    if payload["commits"].as_array().is_none_or(|c| c.is_empty()) {
+        return;
+    }
+    let table = &state.config.settings_table_name;
+    let prefix = format!("{}{repo}#", pr_record::SK_PREFIX);
+    let items = match items_under(state, team_id, &prefix).await {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(repo, error = %e, "Drift: records not read");
+            return;
+        }
+    };
+    let t = now();
+    for rec in pr_view::records_of(team_id, &items)
+        .into_iter()
+        .filter(|r| r.is_open() && r.base_ref == branch)
+        .take(200)
+    {
+        let _ = pr_record::update(&state.dynamo, table, team_id, repo, rec.number, t, |r| {
+            r.note_base_push(branch, payload, t)
+        })
+        .await;
+    }
+}
+
 /// A pull request closed: its history row (kept over a year), and on a
 /// merge the revert or follow-up links to the merged pull requests it
 /// names.
 async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i64) {
     let table = &state.config.settings_table_name;
-    let h = common::pr_history::History::from_record(rec);
+    let mut h = common::pr_history::History::from_record(rec);
+    if !h.run_ids.is_empty() {
+        let runs = runs_by_id(state, team_id, &h.run_ids).await;
+        if let Some(last) = h.run_ids.iter().rev().find_map(|id| runs.get(id)) {
+            h.run_outcome = last.status.clone();
+            h.stop_reason = last
+                .stop
+                .as_ref()
+                .map(|s| s.code.clone())
+                .unwrap_or_default();
+        }
+    }
     if let Err(e) = common::pr_history::put(&state.dynamo, table, team_id, &h, now).await {
         warn!(repo = %rec.repo, number = rec.number, error = %e, "Pull request history not written");
         return;
@@ -165,6 +214,18 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
                 by: (&rec.repo, rec.number),
                 at: rec.closed_at.max(1),
                 revert,
+                reason: if revert {
+                    String::new()
+                } else if rec
+                    .labels
+                    .iter()
+                    .any(|l| l.to_ascii_lowercase().contains("hotfix"))
+                    || rec.title.to_ascii_lowercase().contains("hotfix")
+                {
+                    "a hotfix that names it, merged within 14 days of it".into()
+                } else {
+                    "names it in its description, merged within 14 days of it".into()
+                },
             },
             now,
         )
@@ -523,7 +584,9 @@ pub async fn list_prs(
     let rows = pr_view::rows(&claims.team_id, items, joins, viewer, now());
     let synced = synced_at(items, &claims.team_id, &query);
     let page = pr_view::page(rows, &query, limit, cursor.as_deref());
+    let backfill = backfill_progress(&state, &claims.team_id).await;
     Ok(Json(json!({
+        "backfill": backfill,
         "prs": page.rows,
         "total": page.total,
         "next": page.next,
@@ -532,6 +595,38 @@ pub async fn list_prs(
         "synced_at": synced,
         "sources": sources,
     })))
+}
+
+/// Pure: each organization's history backfill as the page shows it.
+pub fn backfill_json(items: &[Item]) -> Vec<Value> {
+    use common::pr_history::{Backfill, BACKFILL_MONTHS};
+    items
+        .iter()
+        .filter_map(|i| i.get("doc").and_then(|v| v.as_s().ok()))
+        .filter_map(|d| serde_json::from_str::<Backfill>(d).ok())
+        .map(|b| {
+            json!({
+                "owner": b.owner,
+                "months_read": b.months_read.min(BACKFILL_MONTHS),
+                "months_total": BACKFILL_MONTHS,
+                "done": b.done,
+                "paused_until": (b.paused_until > 0).then(|| pr_view::rfc3339(b.paused_until)).flatten(),
+                "paused_why": (!b.paused_why.is_empty()).then_some(b.paused_why),
+                "repos": b.repos,
+                "updated_at": pr_view::rfc3339(b.updated_at),
+            })
+        })
+        .collect()
+}
+
+async fn backfill_progress(state: &AppState, team_id: &str) -> Vec<Value> {
+    match items_under(state, team_id, common::pr_history::BACKFILL_PREFIX).await {
+        Ok(items) => backfill_json(&items),
+        Err(e) => {
+            warn!(team_id, error = %e, "Pull requests: backfill progress not read");
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Deserialize)]

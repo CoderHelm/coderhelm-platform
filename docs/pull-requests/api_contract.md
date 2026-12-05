@@ -24,6 +24,7 @@ Team comes from the session only. 404 from an older backend means "not served ye
     "views": {"my_turn": 2, "coderhelm_working": 4, "needs_decision": 1, "ready": 3, "stale": 2}
   },
   "viewer": "octocat",
+  "backfill": [{"owner": "acme", "months_read": 9, "months_total": 14, "done": false, "paused_until": null, "paused_why": null, "repos": {"acme/web": 212, "acme/api": 97}, "updated_at": "..."}],
   "synced_at": "2026-01-10T12:00:00Z",
   "sources": [{"name": "webhooks", "read": "ok", "detail": ""}, {"name": "reconcile", "read": "ok", "detail": "acme: 37 open pull requests read"}]
 }
@@ -112,3 +113,22 @@ All settings-table rows, `pk` = team id, body JSON in `doc`. Types live in `serv
   `scope, day, stages {stage: n}, turns {turn: n}, open, past_p85, arrivals, merges, closed_unmerged, review_requests, reviews_done, reverts, merges_by {author_type: n},
   pct {cycle: [p50,p85,p95] secs over 90 days, first_review: [p50,p85] over 8 weeks, stage_p85 {stage: secs}, merged}, inherited (repo under 30 merges uses the org's), young (org under 8 weeks: show external bands)`.
   Weekly counts are the 7 days to the snapshot. `pr_history::snapshots_of(team, scope, since_day)` reads them oldest first.
+
+## History backfill (every pull request, whoever wrote it)
+At install and on every hourly reconcile, the worker reads each organization's closed and merged pull requests, a month at a time from the newest, 14 months back (`PRBACKFILL#<owner>` holds the progress, `pr_history::Backfill`), into history rows. People's, bots' and CoderHelm's pull requests alike: the only filter is the team's connected repositories. At most 5 search pages per organization per sweep under `sweep:dashboard_prs` (60 requests an hour); a held budget or GitHub's rate limit pauses it (`paused_until`, `paused_why`) and the next sweep resumes from the stored page cursor. `GET /api/prs` returns the progress as `backfill`, with history rows written per repository.
+
+## Health signals (from "Org pull request health signals")
+On the current row (`PrRecord`):
+- `last_author_action_at`, `last_reviewer_action_at`, `last_bot_event_at`: separate clocks. Bots, CI and CoderHelm move only the third, so a pull request only bots touch still reads idle.
+- `files[]` (the sync reads up to 100 paths), `drift_behind`, `drift_overlap`: commits pushed to its base since its last push, and those touching its files (from the push's own file lists; reset by a push to the pull request).
+- `check_attempts[] {name, sha, conclusion, at}`: every completed attempt; `pr_record::flaky_checks()` = failed then passed on the same commit.
+- `category` (`feature` | `dependency` | `security`) and `severity` (`critical` | `high` | `moderate` | `low` | ""), from the author, labels and title. The SLA clock starts at `ready_at`.
+
+On the history row (`History`):
+- `coverage`: `human_approved` | `ai_only` | `non_owner_on_owned` | `bypass_or_exempt` | `no_review` (`pr_history::coverage_of`).
+- `bypass`: the rule a merge went past ("merged before the required review", "merged with changes requested", "merged with required checks failing: ...", "merged while the branch's rules blocked it") or null; `merged_by_type` (`person` | `coderhelm` | `bot`), so CoderHelm's own bypasses show.
+- `follow_ups[] {repo, number, at, reason}`: suspects, never cause, each with its reason; `reverted_by` is the certain link.
+- `category`, `severity`, `flaky_checks[]`, `drift_behind`, `drift_overlap`.
+- `run_outcome` (the last run's status) and `stop_reason` (its hand-off code when a person had to act).
+
+Not stored yet (follow-ups): CODEOWNERS file versions and sensitive-path lists (so `non_owner_on_owned` reads only GitHub's review decision today), policy events from the rule-suites API and audit log, Dependabot and code-scanning alerts with KEV and EPSS, default-branch CI episodes, a nightly flaky-check index, review comment counts and comments followed by a change, run cost and findings per pull request, the event feed, and the SLA and working-agreement settings.

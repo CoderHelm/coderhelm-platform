@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::pr_needs::{self, Stage};
 use crate::pr_record::{
-    is_bot, is_coderhelm, CheckTransition, Item, Link, PrRecord, RequestEvent, ReviewEvent, Span,
+    self, is_bot, is_coderhelm, CheckTransition, Item, Link, PrRecord, RequestEvent, ReviewEvent,
+    Span,
 };
 
 /// Sort-key prefix of the history rows.
@@ -103,10 +104,94 @@ pub struct History {
     pub request_log: Vec<RequestEvent>,
     pub check_log: Vec<CheckTransition>,
     pub links: Vec<Link>,
-    /// The pull request that reverted it, and when.
+    /// The pull request that reverted it, and when (certain).
     pub reverted_by: Option<(String, u64, i64)>,
-    /// Pull requests that named it after it merged (fix-ups), and when.
-    pub follow_ups: Vec<(String, u64, i64)>,
+    /// Later pull requests suspected of fixing it, each with its reason
+    /// (suspect, never cause).
+    pub follow_ups: Vec<Suspect>,
+    /// How it was reviewed: `human_approved`, `ai_only`,
+    /// `non_owner_on_owned`, `bypass_or_exempt` or `no_review`
+    /// ([`coverage_of`]).
+    pub coverage: String,
+    /// Merged past a rule that still held it, and which: CoderHelm's own
+    /// merges included (`merged_by_type`).
+    pub bypass: Option<String>,
+    pub merged_by_type: String,
+    /// `feature`, `dependency` or `security`, its severity, and when its
+    /// clock started (ready for review).
+    pub category: String,
+    pub severity: String,
+    /// Checks that failed and then passed on the same commit.
+    pub flaky_checks: Vec<String>,
+    /// How far the base had moved under it at the end.
+    pub drift_behind: u32,
+    pub drift_overlap: u32,
+    /// CoderHelm's last run on it: how it ended, and why it stopped when a
+    /// person had to act (`handback` code).
+    pub run_outcome: String,
+    pub stop_reason: String,
+}
+
+/// A later pull request suspected of fixing an earlier one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Suspect {
+    pub repo: String,
+    pub number: u64,
+    pub at: i64,
+    /// Why it is suspected, in words ("names it in its description",
+    /// "labeled hotfix and names it").
+    pub reason: String,
+}
+
+/// How a closed pull request was reviewed, one of five.
+pub fn coverage_of(r: &PrRecord) -> &'static str {
+    let human = r
+        .review_log
+        .iter()
+        .any(|v| v.human && v.state == "APPROVED");
+    let bot = r
+        .review_log
+        .iter()
+        .any(|v| !v.human && v.state == "APPROVED" && is_bot(&v.who));
+    let held = matches!(
+        r.review_decision.as_deref(),
+        Some("REVIEW_REQUIRED") | Some("CHANGES_REQUESTED")
+    );
+    if human && held && r.codeowners_required {
+        "non_owner_on_owned"
+    } else if human {
+        "human_approved"
+    } else if r.status == "merged" && (held || r.approvals_required > 0) {
+        "bypass_or_exempt"
+    } else if bot {
+        "ai_only"
+    } else {
+        "no_review"
+    }
+}
+
+/// The rule a merge went past, when GitHub still held it at the merge.
+pub fn bypass_of(r: &PrRecord) -> Option<String> {
+    if r.status != "merged" {
+        return None;
+    }
+    let f = r.facts();
+    let (failing, _) = f.checks.blocking();
+    if matches!(r.review_decision.as_deref(), Some("CHANGES_REQUESTED")) {
+        Some("merged with changes requested".into())
+    } else if matches!(r.review_decision.as_deref(), Some("REVIEW_REQUIRED")) {
+        Some("merged before the required review".into())
+    } else if !failing.is_empty() && !f.checks.required.is_empty() {
+        Some(format!(
+            "merged with required checks failing: {}",
+            failing.join(", ")
+        ))
+    } else if r.merge_state == "blocked" {
+        Some("merged while the branch's rules blocked it".into())
+    } else {
+        None
+    }
 }
 
 impl History {
@@ -158,6 +243,20 @@ impl History {
             links: r.links.clone(),
             reverted_by: None,
             follow_ups: Vec::new(),
+            coverage: coverage_of(r).into(),
+            bypass: bypass_of(r),
+            merged_by_type: if r.merged_by.is_empty() {
+                String::new()
+            } else {
+                author_type(&r.merged_by).into()
+            },
+            category: r.category.clone(),
+            severity: r.severity.clone(),
+            flaky_checks: pr_record::flaky_checks(&r.check_attempts),
+            drift_behind: r.drift_behind,
+            drift_overlap: r.drift_overlap,
+            run_outcome: String::new(),
+            stop_reason: String::new(),
         }
     }
 
@@ -191,7 +290,7 @@ impl History {
         self.reverted_by
             .as_ref()
             .is_some_and(|(_, _, t)| within(*t))
-            || self.follow_ups.iter().any(|(_, _, t)| within(*t))
+            || self.follow_ups.iter().any(|f| within(f.at))
     }
 }
 
@@ -430,6 +529,114 @@ pub fn snapshots(open: &[(PrRecord, Stage, String)], hist: &[History], now: i64)
     out
 }
 
+// ─── The history backfill ───────────────────────────────────────────────────
+
+/// Sort-key prefix of each organization's backfill progress.
+pub const BACKFILL_PREFIX: &str = "PRBACKFILL#";
+/// Months of closed pull requests the backfill reads (over 400 days).
+pub const BACKFILL_MONTHS: u32 = 14;
+
+pub fn backfill_sk(owner: &str) -> String {
+    format!("{BACKFILL_PREFIX}{owner}")
+}
+
+/// How far one organization's history backfill has read: a month at a time,
+/// newest first, resumed from its page cursor after a pause.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Backfill {
+    pub owner: String,
+    /// Months fully read (0 is the current month).
+    pub months_read: u32,
+    /// The page cursor inside the month being read.
+    pub cursor: Option<String>,
+    pub done: bool,
+    /// The budget held it until then (epoch seconds; 0 not held).
+    pub paused_until: i64,
+    /// Why it is held, in words.
+    pub paused_why: String,
+    /// History rows written, by repository.
+    pub repos: BTreeMap<String, u32>,
+    pub pages: u32,
+    pub started_at: i64,
+    pub updated_at: i64,
+    /// The last day the reconcile read after the backfill was done.
+    pub reconciled_to: String,
+}
+
+impl Backfill {
+    /// The window of month `i` back from `now` (`YYYY-MM-DD` inclusive).
+    pub fn window(now: i64, i: u32) -> (String, String) {
+        use chrono::{Datelike, Duration, NaiveDate};
+        let today = chrono::DateTime::from_timestamp(now, 0)
+            .map(|d| d.date_naive())
+            .unwrap_or_default();
+        let mut y = today.year();
+        let mut m = today.month() as i32 - i as i32;
+        while m <= 0 {
+            m += 12;
+            y -= 1;
+        }
+        let first = NaiveDate::from_ymd_opt(y, m as u32, 1).unwrap_or(today);
+        let next = if m == 12 {
+            NaiveDate::from_ymd_opt(y + 1, 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(y, m as u32 + 1, 1)
+        }
+        .unwrap_or(today);
+        let last = (next - Duration::days(1)).min(today);
+        (
+            first.format("%Y-%m-%d").to_string(),
+            last.format("%Y-%m-%d").to_string(),
+        )
+    }
+}
+
+pub async fn load_backfill(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    owner: &str,
+) -> Result<Option<Backfill>, Err> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(backfill_sk(owner)))
+        .send()
+        .await?;
+    Ok(out
+        .item()
+        .and_then(|i| i.get("doc"))
+        .and_then(|v| v.as_s().ok())
+        .and_then(|d| serde_json::from_str(d).ok()))
+}
+
+pub async fn save_backfill(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    b: &Backfill,
+) -> Result<(), Err> {
+    dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team_id.into()))
+        .item("sk", AttributeValue::S(backfill_sk(&b.owner)))
+        .item("doc", AttributeValue::S(serde_json::to_string(b)?))
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// A closed pull request from the sync's search, as its history row.
+pub fn history_of_node(repo: &str, node: &serde_json::Value, now: i64) -> Option<History> {
+    let number = node["number"].as_u64()?;
+    let mut r = PrRecord::new(repo, number);
+    r.apply_node(node, now);
+    (!r.is_open()).then(|| History::from_record(&r))
+}
+
 // ─── Storage ────────────────────────────────────────────────────────────────
 
 type Err = Box<dyn std::error::Error + Send + Sync>;
@@ -498,6 +705,8 @@ pub struct Rework<'a> {
     pub by: (&'a str, u64),
     pub at: i64,
     pub revert: bool,
+    /// Why a follow-up is suspected.
+    pub reason: String,
 }
 
 /// Mark the earlier pull request reverted or followed up: only a merged
@@ -516,11 +725,19 @@ pub async fn mark(
     if !h.merged || at < h.merged_at || (!revert && at - h.merged_at > REWORK_WINDOW_SECS) {
         return Ok(false);
     }
-    let link = (by.0.to_string(), by.1, at);
     if revert {
-        h.reverted_by = Some(link);
-    } else if !h.follow_ups.contains(&link) {
-        h.follow_ups.push(link);
+        h.reverted_by = Some((by.0.to_string(), by.1, at));
+    } else if !h
+        .follow_ups
+        .iter()
+        .any(|f| f.repo == by.0 && f.number == by.1)
+    {
+        h.follow_ups.push(Suspect {
+            repo: by.0.to_string(),
+            number: by.1,
+            at,
+            reason: w.reason.clone(),
+        });
     } else {
         return Ok(false);
     }
@@ -743,9 +960,14 @@ mod tests {
     #[test]
     fn rework_counts_only_inside_the_window() {
         let mut h = merged("acme/web", 1, DAY, 20 * DAY);
-        h.follow_ups.push(("acme/web".into(), 2, NOW - 19 * DAY));
+        h.follow_ups.push(Suspect {
+            repo: "acme/web".into(),
+            number: 2,
+            at: NOW - 19 * DAY,
+            reason: "names it in its description".into(),
+        });
         assert!(h.reworked());
-        h.follow_ups = vec![("acme/web".into(), 2, NOW)];
+        h.follow_ups[0].at = NOW;
         assert!(!h.reworked());
     }
 
@@ -767,5 +989,40 @@ mod tests {
             crate::pr_record::references("Follow-up to #318 and acme/api#12.", "acme/web"),
             vec![("acme/web".to_string(), 318), ("acme/api".to_string(), 12)]
         );
+    }
+
+    #[test]
+    fn coverage_and_bypass_are_named_for_every_merge() {
+        let mut r = PrRecord::new("acme/web", 7);
+        r.author = "octocat".into();
+        r.status = "merged".into();
+        r.merged_by = "coderhelm[bot]".into();
+        r.review_decision = Some("REVIEW_REQUIRED".into());
+        r.approvals_required = 1;
+        let h = History::from_record(&r);
+        assert_eq!(h.coverage, "bypass_or_exempt");
+        assert_eq!(
+            h.bypass.as_deref(),
+            Some("merged before the required review")
+        );
+        assert_eq!(
+            h.merged_by_type, "coderhelm",
+            "CoderHelm's own merges count too"
+        );
+        r.review_decision = None;
+        r.approvals_required = 0;
+        r.review_log.push(ReviewEvent {
+            who: "coderhelm[bot]".into(),
+            state: "APPROVED".into(),
+            ..Default::default()
+        });
+        assert_eq!(coverage_of(&r), "ai_only");
+        r.review_log.push(ReviewEvent {
+            who: "mara".into(),
+            state: "APPROVED".into(),
+            human: true,
+            ..Default::default()
+        });
+        assert_eq!(coverage_of(&r), "human_approved");
     }
 }

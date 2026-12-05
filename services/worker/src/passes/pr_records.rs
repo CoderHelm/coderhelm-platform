@@ -31,7 +31,13 @@ pub struct SweepReport {
     pub written: usize,
     pub removed: usize,
     pub pages: u32,
+    /// Closed and merged pull requests written to history.
+    pub history: usize,
 }
+
+/// Pages of closed pull requests one sweep reads per organization: the
+/// history backfill's share of the budget each hour.
+pub const CLOSED_PAGES_PER_SWEEP: u32 = 5;
 
 /// The sweep tick: each team at most once an hour.
 pub async fn sweep(state: &WorkerState) -> SweepReport {
@@ -162,7 +168,7 @@ async fn sync_team(
         }
     };
     let table = &state.config.settings_table_name;
-    for owner in owners {
+    for owner in owners.clone() {
         let mut seen: HashSet<String> = HashSet::new();
         let mut complete = false;
         let mut after: Option<String> = None;
@@ -249,6 +255,140 @@ async fn sync_team(
                 }
             }
         }
+    }
+    // Every closed and merged pull request of the last 14 months, people's,
+    // bots' and CoderHelm's alike, into history: resumed where it stopped.
+    for owner in owners {
+        backfill_owner(
+            state,
+            team_id,
+            installation_id,
+            &github,
+            &owner,
+            &keep,
+            gate,
+            report,
+        )
+        .await;
+    }
+}
+
+/// One organization's history backfill, a month at a time from the newest,
+/// at most [`CLOSED_PAGES_PER_SWEEP`] pages per sweep, under the shared
+/// budget: a held budget pauses it with the reason and the time, and the
+/// next sweep resumes from the stored page cursor. Once all 14 months are
+/// read, each sweep reads the closed pull requests since its last day.
+#[allow(clippy::too_many_arguments)]
+async fn backfill_owner(
+    state: &WorkerState,
+    team_id: &str,
+    installation_id: u64,
+    github: &GitHubClient,
+    owner: &str,
+    keep: &HashSet<String>,
+    gate: &mut SweepGate,
+    report: &mut SweepReport,
+) {
+    use common::pr_history::{self, Backfill, BACKFILL_MONTHS};
+    let table = &state.config.settings_table_name;
+    let now = chrono::Utc::now().timestamp();
+    let mut b = match pr_history::load_backfill(&state.dynamo, table, team_id, owner).await {
+        Ok(Some(b)) => b,
+        Ok(None) => Backfill {
+            owner: owner.to_string(),
+            started_at: now,
+            ..Default::default()
+        },
+        Err(e) => {
+            warn!(team_id, owner, error = %e, "History backfill: progress not read");
+            return;
+        }
+    };
+    if b.paused_until > now {
+        return;
+    }
+    b.paused_until = 0;
+    b.paused_why.clear();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mut as_org = true;
+    let mut pages = 0;
+    while pages < CLOSED_PAGES_PER_SWEEP {
+        let (from, to) = if b.done {
+            if b.reconciled_to == today && b.cursor.is_none() {
+                break;
+            }
+            let from = if b.reconciled_to.is_empty() {
+                Backfill::window(now, 0).0
+            } else {
+                b.reconciled_to.clone()
+            };
+            (from, today.clone())
+        } else {
+            Backfill::window(now, b.months_read)
+        };
+        if !gate.allows(state, installation_id, 1).await {
+            b.paused_until = now + gate.retry_in().unwrap_or(3600) as i64;
+            b.paused_why = "GitHub's hourly budget is kept for runs and people now".into();
+            break;
+        }
+        let q = pr_record::closed_search_text(owner, as_org, &from, &to);
+        let vars = json!({"q": q, "after": b.cursor});
+        let data = match github.graphql_read(pr_record::SEARCH_QUERY, vars).await {
+            Ok(d) => d,
+            Err(_) if as_org && pages == 0 && b.cursor.is_none() => {
+                as_org = false;
+                continue;
+            }
+            Err(e) => {
+                let why = e.to_string();
+                b.paused_until = now + 3600;
+                b.paused_why = if why.to_ascii_lowercase().contains("rate limit") {
+                    "GitHub's rate limit was reached".into()
+                } else {
+                    "GitHub's search didn't answer".into()
+                };
+                warn!(team_id, owner, error = %why, "History backfill paused");
+                break;
+            }
+        };
+        pages += 1;
+        b.pages += 1;
+        report.pages += 1;
+        for node in data["search"]["nodes"].as_array().into_iter().flatten() {
+            let repo = node["repository"]["nameWithOwner"].as_str().unwrap_or("");
+            if !keep.contains(&repo.to_ascii_lowercase()) {
+                continue;
+            }
+            let Some(h) = pr_history::history_of_node(repo, node, now) else {
+                continue;
+            };
+            match pr_history::put(&state.dynamo, table, team_id, &h, now).await {
+                Ok(()) => {
+                    report.history += 1;
+                    *b.repos.entry(repo.to_string()).or_default() += 1;
+                }
+                Err(e) => warn!(team_id, repo, error = %e, "History row not written"),
+            }
+        }
+        let info = &data["search"]["pageInfo"];
+        if info["hasNextPage"].as_bool() == Some(true) {
+            b.cursor = info["endCursor"].as_str().map(str::to_string);
+            continue;
+        }
+        b.cursor = None;
+        if b.done {
+            b.reconciled_to = today.clone();
+            break;
+        }
+        b.months_read += 1;
+        if b.months_read >= BACKFILL_MONTHS {
+            b.done = true;
+            b.reconciled_to = today.clone();
+        }
+    }
+    b.updated_at = now;
+    if let Err(e) = pr_history::save_backfill(&state.dynamo, table, team_id, &b).await {
+        warn!(team_id, owner, error = %e, "History backfill: progress not written");
     }
 }
 
