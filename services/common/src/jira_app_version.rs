@@ -426,10 +426,20 @@ mod tests {
         assert!(at_8.contains(&"threaded replies".to_string()));
         assert_eq!(
             missing_since(Version::parse("6.10.0")),
-            Vec::<String>::new()
+            vec![
+                "open sprint for For you",
+                "Link my CoderHelm account",
+                "Give to CoderHelm from For you"
+            ]
         );
+        assert!(missing_since(Version::parse("7.1.0")).is_empty());
         assert_eq!(missing_on_major(5).len(), features().len());
-        assert!(missing_on_major(6).is_empty());
+        assert_eq!(
+            missing_on_major(6).len(),
+            3,
+            "a site on 6 lacks what 7.1 added"
+        );
+        assert!(missing_on_major(7).is_empty());
     }
 
     #[test]

@@ -201,7 +201,8 @@ class CliTests(unittest.TestCase):
         for f in ["full comment reading", "mentions", "in-place edits", "threaded replies", "issue type", "extended issue fields"]:
             self.assertIn(f, names)
         self.assertEqual(fr.missing_on_major(features, 5), names)
-        self.assertEqual(fr.missing_on_major(features, 6), [])
+        self.assertEqual(sorted(fr.missing_on_major(features, 6)), sorted(["open sprint for For you", "Link my CoderHelm account", "Give to CoderHelm from For you"]))
+        self.assertEqual(fr.missing_on_major(features, 7), [])
         self.assertEqual(fr.missing_on_major(features, None), names)
         md, warning = fr.behind_report(["5\tjira\n", "\n", "\tjira\n"], "6.11.0", features)
         self.assertIn("- Site 1 (jira): major version 5 (latest 6.11.0). Missing: ", md)
