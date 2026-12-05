@@ -328,15 +328,10 @@ fn no_pr_work_is_limited_to_one_repository() {
         }
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let low = text.to_lowercase();
+        // No exception: a run spanning several repositories fixes CI on each
+        // of its pull requests (`xu`), so nothing says otherwise.
         for l in LIMITS {
-            // The one place that says how a run spanning several
-            // repositories ends when CI fails: it says so to people, true
-            // and named, rather than fixing them one by one.
-            let told = p.ends_with("/passes/resume.rs")
-                && low.contains(
-                    "coderhelm fixes ci one repository at a time and this run spans several",
-                );
-            if low.contains(l) && !(told && *l == "one repository at a time") {
+            if low.contains(l) {
                 found.push(format!("{p}: {l}"));
             }
         }

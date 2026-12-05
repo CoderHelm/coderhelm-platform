@@ -68,6 +68,11 @@ pub struct PrCi {
     /// That reason's code ([`crate::person_only::PersonOnly::code`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub person_code: String,
+    /// The mode repair's stuck record for this pull request (the worker's
+    /// `mode_repair::StuckState`, as JSON): its tries count for it alone.
+    /// Empty when nothing is stuck.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode_stuck: String,
 }
 
 impl PrCi {
@@ -272,9 +277,7 @@ impl RepoCi {
                 )
             };
             let why = p.stopped.clone();
-            if self.fixing == url {
-                self.fixing.clear();
-            }
+            self.after_round(url);
             return Begin::Stop(why);
         }
         p.rounds += 1;
@@ -282,6 +285,22 @@ impl RepoCi {
         let n = p.rounds;
         self.fixing = url.to_string();
         Begin::Go(n)
+    }
+
+    /// `url`'s work stops as CoderHelm's own problem, in these words: no
+    /// more rounds go to it, and the others go on.
+    pub fn stop(&mut self, url: &str, why: &str) {
+        if let Some(e) = self.entry_mut(url) {
+            e.stopped = why.to_string();
+        }
+        self.after_round(url);
+    }
+
+    /// Keeps `url`'s mode repair record (`stuck`, empty to clear it).
+    pub fn keep_mode(&mut self, url: &str, stuck: &str) {
+        if let Some(e) = self.entry_mut(url) {
+            e.mode_stuck = stuck.to_string();
+        }
     }
 
     /// The round on `url` ended (whatever it pushed: CI on its head says
