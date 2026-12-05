@@ -2592,6 +2592,7 @@ fn feedback_tools() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
+        super::mode_repair::set_mode_tool(),
     ]
 }
 
@@ -3328,10 +3329,52 @@ impl<'a> ToolExecutor for FeedbackToolExecutor<'a> {
                     )
                     .await?;
                 *self.files_modified.lock().unwrap() = true;
+                // The mode comes from the same ref as the bytes.
+                let mode = super::mode_repair::restore_mode(
+                    self.github,
+                    (self.owner, self.repo, self.branch),
+                    path,
+                    from_ref,
+                    &self.commit_message(&format!("Restore the mode of {path} from {from_ref}")),
+                )
+                .await
+                .unwrap_or_default();
                 Ok(json!(format!(
-                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context",
+                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context.{mode}",
                     content.len()
                 )))
+            }
+            super::mode_repair::SET_MODE => {
+                let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if super::implement::is_protected_path(path) {
+                    return Ok(json!(format!(
+                        "Cannot modify {path}: CI/CD workflow files are protected."
+                    )));
+                }
+                let message = self.commit_message(&format!("Set the mode of {path}"));
+                match super::mode_repair::set_mode_call(
+                    self.github,
+                    (self.owner, self.repo, self.branch, self.base_branch),
+                    input,
+                    &message,
+                )
+                .await
+                {
+                    Ok(said) => {
+                        if said.starts_with("Committed") {
+                            *self.files_modified.lock().unwrap() = true;
+                        }
+                        Ok(json!(said))
+                    }
+                    Err(why) => {
+                        crate::agent::tool_outcome::note(
+                            crate::agent::tool_outcome::ToolOutcome::soft_fail(format!(
+                                "mode not set: {path}"
+                            )),
+                        );
+                        Ok(json!(why))
+                    }
+                }
             }
             _ => Err(format!("Unknown tool: {name}").into()),
         }

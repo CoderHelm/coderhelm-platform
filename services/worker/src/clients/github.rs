@@ -3746,6 +3746,111 @@ impl GitHubClient {
         Ok(true)
     }
 
+    /// Sets `path`'s mode on `branch` in one commit that changes nothing
+    /// else (`git_mode::mode_move` decides the entry): `Ok(None)` when the
+    /// path already has that mode, `Err` with why when the move is refused
+    /// or the branch moved meanwhile. `links`: a restore may put a symbolic
+    /// link back whose text is already exactly the source's.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_mode(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+        want: SetModeTo<'_>,
+        message: &str,
+        links: bool,
+    ) -> Result<Option<(String, git_mode::ModeChange)>, String> {
+        let head = self
+            .get_ref(owner, repo, branch)
+            .await
+            .map_err(|e| format!("couldn't read `{branch}`: {e}"))?;
+        let current = self
+            .entries_at(owner, repo, &head, &[path])
+            .await
+            .map_err(|e| format!("couldn't read `{path}` on `{branch}`: {e}"))?
+            .remove(path);
+        let source = match want {
+            SetModeTo::Executable(_) => None,
+            SetModeTo::Like(rev) => self
+                .entries_at(owner, repo, rev, &[path])
+                .await
+                .map_err(|e| format!("couldn't read `{path}` at `{rev}`: {e}"))?
+                .remove(path),
+        };
+        let wanted = match want {
+            SetModeTo::Executable(x) => git_mode::Want::Executable(x),
+            SetModeTo::Like(_) => git_mode::Want::Like(source.as_ref()),
+        };
+        let Some(entry) = git_mode::mode_move(path, current.as_ref(), wanted, links)? else {
+            return Ok(None);
+        };
+        let change = git_mode::ModeChange {
+            path: path.to_string(),
+            from: current.map(|c| c.mode).unwrap_or_default(),
+            to: entry.mode.clone(),
+        };
+        let fail = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
+        let (tree, _) = self
+            .commit_tree_parents(owner, repo, &head)
+            .await
+            .map_err(fail)?;
+        let tree = self
+            .put_tree(owner, repo, &tree, &[(path.to_string(), Some(entry))])
+            .await
+            .map_err(fail)?;
+        let message = git_mode::with_trailer(message, std::slice::from_ref(&change));
+        let commit = self
+            .put_commit(owner, repo, &message, &tree, std::slice::from_ref(&head))
+            .await
+            .map_err(fail)?;
+        if !self
+            .fast_forward(owner, repo, branch, &head, &commit)
+            .await
+            .map_err(fail)?
+        {
+            return Err(format!(
+                "`{branch}` moved while `{path}`'s mode was being set; nothing was pushed"
+            ));
+        }
+        Ok(Some((commit, change)))
+    }
+
+    /// The merge base of `base` and `head` and the paths the comparison
+    /// changes (first page, up to 300), in one request.
+    pub async fn merge_base_and_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<(String, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}");
+        let data = self.get(&url).await?;
+        let mb = data["merge_base_commit"]["sha"]
+            .as_str()
+            .ok_or("the comparison named no merge base")?
+            .to_string();
+        let files: Vec<String> = data["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f["filename"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if files.len() >= COMPARE_FILES_PAGE {
+            tracing::warn!(
+                owner,
+                repo,
+                files = files.len(),
+                "The comparison lists one page of files; paths past it aren't read"
+            );
+        }
+        Ok((mb, files))
+    }
+
     /// Moves `branch` to `to` only if it still points at `lease`: `false`
     /// (nothing moved) when someone pushed since.
     pub async fn move_with_lease(
@@ -6768,6 +6873,18 @@ pub struct DirEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub path: String,
+}
+
+/// The most files GitHub's comparison lists in one reply.
+pub const COMPARE_FILES_PAGE: usize = 300;
+
+/// What [`GitHubClient::set_mode`] sets a path to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetModeTo<'a> {
+    /// An executable file (true) or a plain file (false).
+    Executable(bool),
+    /// The mode the path has at this ref.
+    Like(&'a str),
 }
 
 /// A path's entry in a git tree: its mode, type (`blob`, `commit` for a

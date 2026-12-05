@@ -273,6 +273,13 @@ pub const WRITES: &str = "Commands don't change files here: the sandbox works on
     a file, write_file to create or replace one, batch_write to write several or delete one \
     (`action: delete`), restore_file to put one back as it was.";
 
+/// The message for `chmod`: a mode set in the sandbox's copy never reaches
+/// the branch.
+pub const CHMOD: &str = "chmod doesn't reach the commit: the sandbox works on a copy and \
+    nothing it changes is kept, modes included. Set a file's mode on the branch with set_mode \
+    (`executable: true`), or put back the mode it has on the base branch with set_mode and no \
+    `executable`; restore_file brings a file's mode back with its content.";
+
 /// The message for git commands that change the branch or reach the remote.
 pub const GIT: &str = "git doesn't run here: every write_file, edit_file and batch_write is \
     committed to the branch, and CoderHelm pushes and opens the pull request itself. See the \
@@ -400,6 +407,9 @@ fn refusal(prog: &str, args: &[String], redirects: bool) -> Option<&'static str>
     }
     if SECRET_READERS.contains(&prog) {
         return Some(SECRETS);
+    }
+    if prog == "chmod" {
+        return Some(CHMOD);
     }
     if FILE_WRITERS.contains(&prog) {
         return Some(WRITES);
