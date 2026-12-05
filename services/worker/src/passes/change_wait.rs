@@ -211,6 +211,23 @@ pub struct Checked {
 /// as "needs you" (closed without merging), or left waiting with its
 /// page saying why (the dependency's run stopped).
 pub async fn check_all(state: &WorkerState, team: Option<&str>) -> Checked {
+    check_scoped(state, team, "", 0).await
+}
+
+/// A pull request of the team moved (a merge, a close, a reopen as GitHub
+/// reports it): the team's waiting runs read their change again, and a run
+/// stopped because this change closed goes back to waiting at once when it
+/// is reopened (or on when it merged). The sweep is the backstop.
+pub async fn check_change(
+    state: &WorkerState,
+    msg: &common::messages::ChangeWaitCheckMessage,
+) -> Checked {
+    check_scoped(state, Some(&msg.team_id), &msg.repo, msg.pr).await
+}
+
+/// [`check_all`], with the stopped runs read only for the change `repo`
+/// `pr` that moved (empty and 0: every change).
+async fn check_scoped(state: &WorkerState, team: Option<&str>, repo: &str, pr: u64) -> Checked {
     let mut out = Checked::default();
     // Read to the last page either way: one team's waiting runs by the
     // status index, or every team's runs by key (a capped scan of the runs
@@ -263,10 +280,9 @@ pub async fn check_all(state: &WorkerState, team: Option<&str>) -> Checked {
         }
     }
     // Runs that stopped because their change closed: reopened, they wait
-    // for it again; merged, they go on (the 15-minute sweep reads them).
-    if team.is_none() {
-        out.resumed += check_closed(state).await;
-    }
+    // for it again; merged, they go on (a pull request event for the team
+    // reads them at once; the 15-minute sweep reads every team's).
+    out.resumed += check_closed(state, team, repo, pr).await;
     info!(
         waiting = out.waiting,
         resumed = out.resumed,
@@ -279,14 +295,23 @@ pub async fn check_all(state: &WorkerState, team: Option<&str>) -> Checked {
 /// Every run that stopped because the change it waited for closed: when
 /// that change is reopened the run waits for it again, and when it merged
 /// the run goes on. Returns how many went back.
-async fn check_closed(state: &WorkerState) -> usize {
+async fn check_closed(state: &WorkerState, team: Option<&str>, repo: &str, pr: u64) -> usize {
     let filter = super::team_runs::Filter {
         expr: "#s = :n AND attribute_exists(#w)",
         names: vec![("#s", "status"), ("#w", cw::FIELD)],
         values: vec![(":n", attr_s(common::run_wake::WAITING))],
         projection: None,
     };
-    let items = super::team_runs::matching(state, "Runs whose change closed", &filter).await;
+    let items = match team {
+        Some(t) => match super::team_runs::of_team(state, t, &filter).await {
+            Ok(items) => items,
+            Err(e) => {
+                warn!(error = %e, "Runs whose change closed couldn't be listed");
+                Vec::new()
+            }
+        },
+        None => super::team_runs::matching(state, "Runs whose change closed", &filter).await,
+    };
     let mut back = 0;
     for item in items {
         if s(&item, "status") != common::run_status::NEEDS_INPUT {
@@ -302,6 +327,10 @@ async fn check_closed(state: &WorkerState) -> usize {
         let Some(dep) = Dependency::from_json(s(&item, cw::FIELD)) else {
             continue;
         };
+        // An event reads only the runs of the change it reports.
+        if !cw::moved_is(&dep, repo, pr) {
+            continue;
+        }
         let Some((o, r)) = dep.repo.split_once('/') else {
             continue;
         };

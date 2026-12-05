@@ -296,21 +296,13 @@ async fn run_item(state: &AppState, team_id: &str, run_id: &str) -> Option<Item>
 
 /// The newest run of `ticket_id`, whatever its status.
 async fn newest_of_ticket(state: &AppState, team_id: &str, ticket_id: &str) -> Option<Item> {
-    let out = state
-        .dynamo
-        .query()
-        .table_name(&state.config.runs_table_name)
-        .index_name("ticket-index")
-        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
-        .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
-        .expression_attribute_values(":ticket", AttributeValue::S(ticket_id.to_string()))
-        .send()
-        .await
-        .ok()?;
-    out.items()
-        .iter()
-        .max_by(|a, b| text(a, "run_id").cmp(text(b, "run_id")))
-        .cloned()
+    run_wake::newest_of_ticket(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        team_id,
+        ticket_id,
+    )
+    .await
 }
 
 /// The answer to approval `approval_id` sends the run that waited for it
@@ -400,70 +392,27 @@ pub async fn alert_delivery(
     ticket_id: &str,
     cleared: bool,
 ) -> bool {
+    // A clear takes the one path every recovery takes, whether it posts at
+    // once or after the route's quiet window (`run_wake::alert_cleared`).
+    if cleared {
+        return run_wake::alert_cleared(
+            &state.dynamo,
+            &state.config.runs_table_name,
+            team_id,
+            ticket_id,
+        )
+        .await;
+    }
     let Some(item) = newest_of_ticket(state, team_id, ticket_id).await else {
         return false;
     };
     let wait = WaitingOn::of_item(&item).unwrap_or_default();
-    match run_wake::alert_wake(text(&item, "status"), &wait.handback, cleared) {
+    match run_wake::alert_wake(text(&item, "status"), &wait.handback, false) {
         Some(run_wake::AlertWake::Resume) => {
             wake_one(state, team_id, &item, "its alert fired again").await
         }
-        Some(run_wake::AlertWake::Close) => close_cleared(state, team_id, &item).await,
-        None => false,
+        _ => false,
     }
-}
-
-/// Closes a waiting alert run whose alert cleared by itself.
-async fn close_cleared(state: &AppState, team_id: &str, item: &Item) -> bool {
-    let run_id = text(item, "run_id").to_string();
-    let why = "the alert cleared by itself, so nothing is left to fix";
-    let closed = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", AttributeValue::S(team_id.to_string()))
-        .key("run_id", AttributeValue::S(run_id.clone()))
-        .update_expression(
-            "SET #status = :s, status_run_id = :sri, updated_at = :t, \
-             progress_notes = list_append(if_not_exists(progress_notes, :empty), :n)",
-        )
-        .condition_expression("#status = :waiting")
-        .expression_attribute_names("#status", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                &run_id,
-                &common::run_ending::RunEnd::Stopped(common::run_ending::Stopped {
-                    reason: common::run_ending::Stop::ClosedBy {
-                        who: "CoderHelm".into(),
-                        why: why.into(),
-                    },
-                    tried: Default::default(),
-                }),
-            ),
-        )
-        .expression_attribute_values(":waiting", AttributeValue::S(run_wake::WAITING.into()))
-        .expression_attribute_values(":empty", AttributeValue::L(vec![]))
-        .expression_attribute_values(
-            ":n",
-            AttributeValue::L(vec![AttributeValue::M(HashMap::from([
-                (
-                    "message".to_string(),
-                    AttributeValue::S(format!("Closed: {why}.")),
-                ),
-                (
-                    "timestamp".to_string(),
-                    AttributeValue::S(chrono::Utc::now().to_rfc3339()),
-                ),
-            ]))]),
-        )
-        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await;
-    if closed.is_ok() {
-        info!(run_id, "Alert cleared: its waiting run closed");
-    }
-    closed.is_ok()
 }
 
 #[cfg(test)]
