@@ -25,6 +25,9 @@ static HTTP: GuardedHttps = GuardedHttps;
 
 /// How long a team's token and repository list are kept between loops.
 const KEEP: Duration = Duration::from_secs(600);
+/// How long a failed read of them is kept: a passing GitHub error turns the
+/// tools off for a moment, not for ten minutes.
+const KEEP_FAILED: Duration = Duration::from_secs(30);
 
 /// What a team's loops read with: the installation token and every
 /// repository it can read.
@@ -57,7 +60,8 @@ pub async fn access(state: &crate::WorkerState, team: &str) -> Result<Access, St
         .get(team)
         .cloned()
     {
-        if at.elapsed() < KEEP {
+        let keep = if a.is_ok() { KEEP } else { KEEP_FAILED };
+        if at.elapsed() < keep {
             return a;
         }
     }
@@ -202,6 +206,27 @@ impl ToolExecutor for Exec<'_> {
     }
 }
 
+/// Whether a look-first retry's result can stand as the answer: an answer
+/// with words in it, not an error and not the loop's out-of-time reply.
+pub fn usable_retry(retry: &Result<String, String>) -> bool {
+    matches!(retry, Ok(t) if !t.trim().is_empty() && t != super::anthropic::TIMED_OUT_REPLY)
+}
+
+/// The answer a loop gives after its guard: the retry's when it is usable
+/// ([`usable_retry`]), else the first answer, which is never lost; either
+/// with what still claims blindness taken out of its prose.
+pub fn kept_answer(
+    first: &str,
+    retry: Option<Result<String, String>>,
+    refusals: &[Refusal],
+) -> String {
+    let answer = match retry {
+        Some(Ok(t)) if usable_retry(&Ok(t.clone())) => t,
+        _ => first.to_string(),
+    };
+    repo_reach::strip(&answer, refusals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +254,28 @@ mod tests {
         let p = prompt("You review code.");
         assert!(p.ends_with(&repo_reach::prompt()));
         assert_eq!(prompt(&p), p);
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_first_answer() {
+        let first = "The label rounds months down. I can't open the helper.";
+        let kept = "The label rounds months down.";
+        assert_eq!(kept_answer(first, None, &[]), kept);
+        assert_eq!(kept_answer(first, Some(Err("network".into())), &[]), kept);
+        assert_eq!(
+            kept_answer(
+                first,
+                Some(Ok(super::super::anthropic::TIMED_OUT_REPLY.to_string())),
+                &[]
+            ),
+            kept
+        );
+        assert_eq!(kept_answer(first, Some(Ok("  ".into())), &[]), kept);
+        let better = "`src/format/ages.ts` line 2 raises 0 to 1.";
+        assert_eq!(kept_answer(first, Some(Ok(better.into())), &[]), better);
+        // Structured output passes untouched.
+        let json = r#"{"summary": "I can't open the helper."}"#;
+        assert_eq!(kept_answer(json, None, &[]), json);
     }
 
     #[test]

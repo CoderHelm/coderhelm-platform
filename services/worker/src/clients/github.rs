@@ -3832,7 +3832,7 @@ impl GitHubClient {
             .as_str()
             .ok_or("the comparison named no merge base")?
             .to_string();
-        let files = data["files"]
+        let files: Vec<String> = data["files"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -3840,6 +3840,14 @@ impl GitHubClient {
                     .collect()
             })
             .unwrap_or_default();
+        if files.len() >= COMPARE_FILES_PAGE {
+            tracing::warn!(
+                owner,
+                repo,
+                files = files.len(),
+                "The comparison lists one page of files; paths past it aren't read"
+            );
+        }
         Ok((mb, files))
     }
 
@@ -6866,6 +6874,9 @@ pub struct DirEntry {
     pub entry_type: String,
     pub path: String,
 }
+
+/// The most files GitHub's comparison lists in one reply.
+pub const COMPARE_FILES_PAGE: usize = 300;
 
 /// What [`GitHubClient::set_mode`] sets a path to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -279,20 +279,27 @@ pub fn refusal_in(name: &str, input: &Value, error: &str) -> Option<Refusal> {
 
 // ── The guard on what people read ──────────────────────────────────────────
 
-/// A sentence saying CoderHelm can't see, open, access or read something,
-/// or couldn't confirm it because of where it lives.
+/// A sentence in which CoderHelm says, in the first person, that it can't
+/// see, open, access, read or confirm something: every alternative has its
+/// subject (I, we, CoderHelm, the agent). A sentence about the code or the
+/// product ("the function can't access the cache", "users cannot open the
+/// page", "anonymous users have no access to /admin") is never one.
 static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
-    let not = r"(?:can['’]?t|cannot|can not|couldn['’]?t|could not|am unable to|was unable to|unable to|am not able to|wasn['’]?t able to|not able to|have no way to)";
+    let not = r"(?:can['’]?t|cannot|can not|couldn['’]?t|could not|am unable to|was unable to|were unable to|unable to|am not able to|wasn['’]?t able to|weren['’]?t able to|not able to|have no way to|had no way to)";
     let lack = r"(?:don['’]?t|do not|doesn['’]?t|does not|didn['’]?t|did not)\s+have";
     let who = r"(?:I|we|CoderHelm|the agent)";
     let alternatives = [
-        format!(r"\b{who}\s+{not}\s+(?:\w+\s+){{0,2}}?(?:open|see|access|read|view|reach|inspect|look at|look into|check|confirm|verify)\b"),
+        format!(
+            r"\b{who}\s+{not}\s+(?:\w+\s+){{0,2}}?(?:open|see|access|read|view|reach|inspect|look at|look into|check|confirm|verify)\b"
+        ),
         format!(r"\b{who}\s+{lack}\s+(?:\w+\s+){{0,2}}?(?:access|visibility|permission)\b"),
-        r"\bno access to\b".to_string(),
-        r"\b(?:lives?|sits?)\s+outside\s+(?:of\s+)?(?:this|the current)\s+(?:repo|repository)\b".to_string(),
-        format!(r"\boutside\s+(?:of\s+)?(?:this|the current)\s+(?:repo|repository),?\s+so\s+{who}\b"),
-        r"\b(?:couldn['’]?t|could not|can['’]?t|cannot|haven['’]?t|have not)\s+(?:\w+\s+){0,2}?(?:confirm|verify)(?:ed)?\b[^.\n]*\bbecause\b".to_string(),
-        format!(r"\bso\s+{who}\s+(?:haven['’]?t|have not|couldn['’]?t|could not)\s+(?:confirmed|verified|confirm|verify)\b"),
+        format!(r"\b{who}\s+(?:have|has|had)\s+no\s+(?:access|visibility)\b"),
+        format!(
+            r"\boutside\s+(?:of\s+)?(?:this|the current)\s+(?:repo|repository),?\s+so\s+{who}\b"
+        ),
+        format!(
+            r"\bso\s+{who}\s+(?:haven['’]?t|have not|hasn['’]?t|has not)\s+(?:confirmed|verified)\b"
+        ),
     ];
     Regex::new(&format!("(?i){}", alternatives.join("|"))).expect("regex")
 });
@@ -344,23 +351,70 @@ pub fn allowed(text: &str, refusals: &[Refusal]) -> Result<(), String> {
     Ok(())
 }
 
-/// `text` with every sentence [`allowed`] refuses taken out.
-pub fn strip(text: &str, refusals: &[Refusal]) -> String {
+/// Whether `text` as a whole is structured output (a JSON object or
+/// array), which the guard never reads or edits.
+pub fn is_structured(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<Value>(t).is_ok()
+}
+
+/// The lines of `text` the guard reads, by index: prose only. Fenced code
+/// blocks and lines that look like data (JSON keys and values, list
+/// literals, table rows of code) are left out, and structured text has
+/// none.
+fn prose_lines(text: &str) -> Vec<usize> {
+    if is_structured(text) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for line in text.lines() {
-        if !CLAIM.is_match(line) {
+    let mut fenced = false;
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        let data = t.starts_with('{')
+            || t.starts_with('[')
+            || t.starts_with('"')
+            || t.starts_with("//")
+            || t.starts_with('#') && !t.starts_with("# ") && !t.starts_with("##");
+        if !data {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// `text` with every prose sentence [`allowed`] refuses taken out. Code,
+/// data and structured output are returned exactly as they were.
+pub fn strip(text: &str, refusals: &[Refusal]) -> String {
+    let prose = prose_lines(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+    for (i, line) in lines.iter().enumerate() {
+        if !prose.contains(&i) || !CLAIM.is_match(line) {
             out.push(line.to_string());
             continue;
         }
-        let kept: Vec<String> = sentences(line)
+        let kept: Vec<String> = sentences_of(line)
             .into_iter()
             .filter(|s| !CLAIM.is_match(s) || names_refusal(s, refusals))
             .map(|s| s.trim().to_string())
             .collect();
+        let indent = &line[..line.len() - line.trim_start().len()];
         let kept = kept.join(" ");
+        changed = true;
         if !kept.trim().is_empty() {
-            out.push(kept);
+            out.push(format!("{indent}{kept}"));
         }
+    }
+    if !changed {
+        return text.to_string();
     }
     out.join("\n")
 }
@@ -376,22 +430,31 @@ pub fn look_first(sentence: &str) -> String {
     )
 }
 
-/// The sentences of `text`, each with its closing mark: cut after `.`,
-/// `!` or `?` followed by a space, and at each line break.
+/// The prose sentences of `text`, each with its closing mark: cut after
+/// `.`, `!` or `?` followed by a space, and at each line break. Code and
+/// data lines are left out ([`prose_lines`]).
 fn sentences(text: &str) -> Vec<String> {
+    let prose = prose_lines(text);
+    text.lines()
+        .enumerate()
+        .filter(|(i, _)| prose.contains(i))
+        .flat_map(|(_, l)| sentences_of(l))
+        .collect()
+}
+
+/// One line's sentences.
+fn sentences_of(line: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let mut cur = String::new();
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            cur.push(c);
-            if matches!(c, '.' | '!' | '?') && chars.peek().is_some_and(|n| n.is_whitespace()) {
-                out.push(std::mem::take(&mut cur));
-            }
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        cur.push(c);
+        if matches!(c, '.' | '!' | '?') && chars.peek().is_some_and(|n| n.is_whitespace()) {
+            out.push(std::mem::take(&mut cur));
         }
-        if !cur.trim().is_empty() {
-            out.push(cur);
-        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
     }
     out
 }
@@ -415,9 +478,10 @@ mod tests {
             "The 2 comes from the storefront's label helper. I can't open that helper from this repo, so I haven't confirmed the rounding.",
             "CoderHelm doesn't have access to the billing service.",
             "I don't have access to that repository.",
-            "The helper lives outside this repo.",
+            "The helper is outside this repo, so I can't tell how it rounds.",
             "I couldn't confirm it because the code is in another repository.",
             "We cannot see the mobile app's code.",
+            "CoderHelm has no access to the storefront.",
         ] {
             assert!(claim(t).is_some(), "{t}");
             assert!(allowed(t, &[]).is_err(), "{t}");
@@ -433,9 +497,37 @@ mod tests {
             "This change is outside the scope of the ticket.",
             "The cause is outside this repository: the queue's timeout is set in the account.",
             "`deploy` waits on a change outside this repository.",
+            "The function can't access the cache before it is warmed.",
+            "The endpoint can't verify the signature because the secret is empty.",
+            "Users can't confirm their email because the link expired.",
+            "Anonymous users have no access to /admin.",
+            "The queue timeout lives outside this repository.",
+            "The worker couldn't read the file because its path was relative.",
         ] {
             assert_eq!(claim(t), None, "{t}");
+            assert_eq!(allowed(t, &[]), Ok(()), "{t}");
+            assert_eq!(strip(t, &[]), t, "{t}");
         }
+    }
+
+    #[test]
+    fn code_and_structured_output_are_never_edited() {
+        let json = r#"{"body": "First. I couldn't verify the cache. Third."}"#;
+        assert_eq!(strip(json, &[]), json);
+        assert!(serde_json::from_str::<Value>(&strip(json, &[])).is_ok());
+        let pretty = "{\n  \"finding\": \"I can't open the helper.\",\n  \"line\": 3\n}";
+        assert_eq!(strip(pretty, &[]), pretty);
+        assert_eq!(allowed(pretty, &[]), Ok(()));
+        let fenced = "The cache warms on start.\n```rust\n    // we can't read this until the lock is held\n    let x = 1;\n```\nDone.";
+        assert_eq!(strip(fenced, &[]), fenced);
+        // Prose around the code is still read, and only the claim goes.
+        let mixed = format!("{fenced}\nI can't open the helper from here.");
+        assert_eq!(strip(&mixed, &[]), fenced);
+        // An indented prose line keeps its indentation.
+        assert_eq!(
+            strip("- The age rounds. I can't see the helper.", &[]),
+            "- The age rounds."
+        );
     }
 
     #[test]

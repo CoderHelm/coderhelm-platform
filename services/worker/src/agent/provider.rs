@@ -435,17 +435,22 @@ async fn converse_as(
     .await;
     // An answer saying CoderHelm can't see or confirm something, with no
     // refusal from this loop's tools to show for it, is sent back once to
-    // look first; what still says so is taken out before anyone reads it
-    // (`common::repo_reach`).
-    if let Ok(text) = &out {
-        if let Err(sentence) = common::repo_reach::allowed(text, &exec.refusals()) {
+    // look first; what still says so is taken out of its prose before
+    // anyone reads it (`common::repo_reach`). Structured output and code
+    // are never read or edited, and a retry that fails or runs out of time
+    // never replaces the answer the loop gave.
+    if let Ok(first) = &out {
+        if let Err(sentence) = common::repo_reach::allowed(first, &exec.refusals()) {
             tracing::warn!(sentence = %sentence, "An answer claimed it couldn't see something it never tried to read; asking it to look first");
+            let first = first.clone();
+            let mut retry = None;
             if reaches && form == super::llm::AnswerForm::Auto {
+                let before = messages.len();
                 messages.push((
                     "user".to_string(),
                     vec![serde_json::json!({"type": "text", "text": common::repo_reach::look_first(&sentence)})],
                 ));
-                out = anthropic::converse_tool_loop(
+                let again = anthropic::converse_tool_loop(
                     &client,
                     model_id,
                     &system,
@@ -462,9 +467,15 @@ async fn converse_as(
                     log,
                     form,
                 )
-                .await;
+                .await
+                .map_err(|e| e.to_string());
+                if !super::reach::usable_retry(&again) {
+                    // The history goes back to the answer that is kept.
+                    messages.truncate(before);
+                }
+                retry = Some(again);
             }
-            out = out.map(|t| common::repo_reach::strip(&t, &exec.refusals()));
+            out = Ok(super::reach::kept_answer(&first, retry, &exec.refusals()));
         }
     }
     if own_log {

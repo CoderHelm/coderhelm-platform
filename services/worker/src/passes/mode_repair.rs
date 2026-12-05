@@ -371,9 +371,66 @@ pub enum ModeFix {
     Nothing,
     /// The modes were put back in one commit: the run page's line.
     Fixed(String),
-    /// CoderHelm dropped a mode and couldn't put it back yet: why. Its own
-    /// problem, tried again; never a person's.
-    Stuck(String),
+    /// CoderHelm dropped a mode and couldn't put it back yet: why, and the
+    /// paths still to put back. Its own problem, tried again while the
+    /// tries make progress ([`stuck_step`]); never a person's.
+    Stuck { why: String, paths: Vec<String> },
+}
+
+/// The run attribute holding a stuck repair's tries ([`StuckState`]).
+pub const STUCK_FIELD: &str = "mode_stuck";
+/// Tries in a row without progress before a stuck repair stops retrying.
+pub const MAX_STUCK_TRIES: u32 = 3;
+
+/// A stuck repair's record on the run: tries in a row without progress,
+/// the paths still to put back, the last why, and whether it stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StuckState {
+    pub tries: u32,
+    pub paths: Vec<String>,
+    pub why: String,
+    pub stopped: bool,
+}
+
+/// What the CI loop does with a stuck repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StuckStep {
+    /// Try again later, with this record.
+    Retry(StuckState),
+    /// No progress in [`MAX_STUCK_TRIES`] tries: stop retrying, with this
+    /// record. `first`: this is the stop (its own problem is recorded once).
+    Stop { state: StuckState, first: bool },
+}
+
+/// The next step for a stuck repair from the run's record (`prev`) and
+/// this try's paths and why. A try that leaves fewer paths to put back is
+/// progress and starts the count again; otherwise the count goes on, and
+/// past [`MAX_STUCK_TRIES`] the repair stops retrying, saying why.
+pub fn stuck_step(prev: Option<&StuckState>, paths: Vec<String>, why: String) -> StuckStep {
+    let progress = prev.is_none_or(|p| paths.len() < p.paths.len());
+    let tries = if progress {
+        1
+    } else {
+        prev.map_or(0, |p| p.tries) + 1
+    };
+    if tries <= MAX_STUCK_TRIES {
+        return StuckStep::Retry(StuckState {
+            tries,
+            paths,
+            why,
+            stopped: false,
+        });
+    }
+    let first = !prev.is_some_and(|p| p.stopped);
+    StuckStep::Stop {
+        state: StuckState {
+            tries,
+            paths,
+            why,
+            stopped: true,
+        },
+        first,
+    }
 }
 
 /// The diagnosis a pull request red on a check that is green on its base
@@ -398,21 +455,27 @@ pub async fn on_red(
     if r.restored.is_empty() {
         return ModeFix::Nothing;
     }
-    let wanted = r
-        .restored
+    let paths: Vec<String> = r.restored.iter().map(|(p, _)| p.clone()).collect();
+    let wanted = paths
         .iter()
-        .map(|(p, _)| format!("`{p}`"))
+        .map(|p| format!("`{p}`"))
         .collect::<Vec<_>>()
         .join(", ");
     if let Err(e) = write_restore(github, owner, repo, branch, &head, &mut r).await {
-        return ModeFix::Stuck(format!(
-            "CoderHelm's commits dropped the mode of {wanted}, and putting it back failed: {e}"
-        ));
+        return ModeFix::Stuck {
+            why: format!(
+                "CoderHelm's commits dropped the mode of {wanted}, and putting it back failed: {e}"
+            ),
+            paths,
+        };
     }
     if r.raced {
-        return ModeFix::Stuck(format!(
-            "CoderHelm's commits dropped the mode of {wanted}; the branch moved while it was being put back"
-        ));
+        return ModeFix::Stuck {
+            why: format!(
+                "CoderHelm's commits dropped the mode of {wanted}; the branch moved while it was being put back"
+            ),
+            paths,
+        };
     }
     match page_line(&r) {
         Some(line) if r.commit.is_some() => ModeFix::Fixed(format!(
@@ -578,6 +641,12 @@ pub async fn sweep(
                 continue;
             }
         };
+        // A branch that moved while the modes were being put back is read
+        // again by a later sweep: the claim is given back.
+        if r.raced {
+            release(state, &c).await;
+            continue;
+        }
         if let Some(line) = page_line(&r) {
             super::add_progress_note(state, &c.team_id, &c.run_id, &line).await;
         }

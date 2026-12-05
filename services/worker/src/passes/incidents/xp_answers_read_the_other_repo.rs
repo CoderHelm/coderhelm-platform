@@ -128,16 +128,25 @@ fn the_guess_is_rejected_before_posting() {
     assert!(why.contains("I can't open that formatter"), "{why}");
     assert!(common::rendered::person_text(GUESS)
         .unwrap()
-        .contains("no refusal to show for it"));
+        .contains("a claim CoderHelm can't see"));
     let left = repo_reach::strip(GUESS, &[]);
     assert!(!left.contains("can't open"), "{left}");
     assert!(left.starts_with("The 1 comes from"), "{left}");
     for t in [
         "CoderHelm doesn't have access to the storefront repository.",
-        "That formatter lives outside this repo.",
+        "That formatter is outside this repo, so I can't tell how it rounds.",
         "I couldn't confirm the rounding because it is in another repository.",
     ] {
         assert!(repo_reach::allowed(t, &[]).is_err(), "{t}");
+    }
+    // Sentences about the code or the product are never a claim.
+    for t in [
+        "The formatter can't access the locale before the page loads.",
+        "Parents cannot open the card until the age range is set.",
+        "Guests have no access to the program's waitlist.",
+    ] {
+        assert_eq!(repo_reach::allowed(t, &[]), Ok(()), "{t}");
+        assert_eq!(common::rendered::person_text(t), None, "{t}");
     }
     let nudge = repo_reach::look_first(&why);
     assert!(nudge.contains("read_repo_file") && nudge.contains("exact file and line"));
@@ -172,10 +181,7 @@ async fn a_real_refusal_lets_the_honest_line_through() {
 
     let honest = format!("I couldn't read `{missing}` in {SITE}: the read returned 404 not found.");
     assert_eq!(repo_reach::allowed(&honest, &refusals), Ok(()));
-    assert_eq!(
-        common::rendered::person_text_after(&honest, &refusals),
-        None
-    );
+    assert_eq!(repo_reach::strip(&honest, &refusals), honest);
     // The vague guess stays a guess even beside a refusal it doesn't name.
     assert!(repo_reach::allowed(GUESS, &refusals).is_err());
 
@@ -237,7 +243,8 @@ fn every_agent_context_reads_the_whole_installation() {
         "super::reach::Exec::new(",
         "common::repo_reach::allowed(",
         "common::repo_reach::look_first(",
-        "common::repo_reach::strip(",
+        "super::reach::kept_answer(",
+        "messages.truncate(before)",
     ] {
         assert!(loop_.contains(part), "{part}");
     }

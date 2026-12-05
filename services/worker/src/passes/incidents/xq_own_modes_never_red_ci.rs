@@ -157,7 +157,7 @@ fn a_red_check_from_dropped_modes_is_fixed_by_a_mode_commit_not_handed_off() {
     // own problem tried again; never a failed run.
     let cause = fn_src(RESUME, "async fn mode_cause(");
     for part in [
-        "mode_repair::on_red(",
+        "mr::on_red(",
         "own_problems::record(",
         "set_run_awaiting_ci(",
         "send_delayed_resume(",
@@ -354,4 +354,51 @@ fn the_sweep_reaches_failed_runs_and_resumes_them() {
     assert!(resume.contains("#s = :failed AND #k = :red"));
     assert!(resume.contains("AWAITING_CI"));
     assert!(resume.contains("send_resume_message("));
+}
+
+/// A repair that can't be put back is tried again only while the tries
+/// make progress: after three tries in a row with nothing more put back it
+/// stops retrying, its own problem recorded once with why, and the run
+/// waits on CI. It is never handed to a person. A raced sweep gives its
+/// claim back so the pull request is read again.
+#[test]
+fn a_stuck_repair_retries_while_it_makes_progress_then_stops() {
+    use mode_repair::{stuck_step, StuckStep, MAX_STUCK_TRIES};
+    let three: Vec<String> = [CLEANUP, STUB, SPEC].map(String::from).to_vec();
+    let why = || "the branch moved while it was being put back".to_string();
+    let mut prev = None;
+    for n in 1..=MAX_STUCK_TRIES {
+        match stuck_step(prev.as_ref(), three.clone(), why()) {
+            StuckStep::Retry(s) => {
+                assert_eq!(s.tries, n);
+                prev = Some(s);
+            }
+            other => panic!("try {n}: {other:?}"),
+        }
+    }
+    let stopped = match stuck_step(prev.as_ref(), three.clone(), why()) {
+        StuckStep::Stop { state, first } => {
+            assert!(first && state.stopped);
+            assert_eq!(state.why, why());
+            state
+        }
+        other => panic!("{other:?}"),
+    };
+    // Recorded once: a later look stops again without a second record.
+    match stuck_step(Some(&stopped), three.clone(), why()) {
+        StuckStep::Stop { first, .. } => assert!(!first),
+        other => panic!("{other:?}"),
+    }
+    // Progress (fewer paths left) starts the count again.
+    match stuck_step(Some(&stopped), vec![SPEC.to_string()], why()) {
+        StuckStep::Retry(s) => assert_eq!(s.tries, 1),
+        other => panic!("{other:?}"),
+    }
+
+    let cause = fn_src(RESUME, "async fn mode_cause(");
+    assert!(cause.contains("mr::stuck_step("));
+    assert!(cause.contains("if retry && matches!(waiting, Ok(true))"));
+    let sweep = fn_src(REPAIR, "pub async fn sweep(");
+    let raced = sweep.find("if r.raced {").expect("a raced repair");
+    assert!(sweep[raced..].find("release(state, &c)").unwrap() < 200);
 }

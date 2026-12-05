@@ -183,18 +183,6 @@ static RUN_ON: LazyLock<Regex> =
 /// colons. Code spans are taken out first, so a command or a name in
 /// backticks never trips it.
 pub fn person_text(text: &str) -> Option<String> {
-    person_text_after(text, &[])
-}
-
-/// [`person_text`] for text written in a turn whose tool calls returned
-/// `refusals`: a line saying a read was refused stands when it names that
-/// repository or path and the refusal (`repo_reach::allowed`).
-pub fn person_text_after(text: &str, refusals: &[crate::repo_reach::Refusal]) -> Option<String> {
-    if let Err(line) = crate::repo_reach::allowed(text, refusals) {
-        return Some(format!(
-            "a claim CoderHelm can't see or confirm something, with no refusal to show for it: {line}"
-        ));
-    }
     if let Some(gap) = empty_slot(text) {
         return Some(gap);
     }
@@ -213,6 +201,14 @@ pub fn person_text_after(text: &str, refusals: &[crate::repo_reach::Refusal]) ->
             if low.contains(p) {
                 return Some(format!("words for the model (\"{p}\": {why}): {body}"));
             }
+        }
+        // Every repository of the team's installation is readable, and a
+        // text CoderHelm writes for a person carries no refusal from a
+        // tool, so a first-person claim it can't see something is a guess.
+        if let Some(c) = crate::repo_reach::claim(body) {
+            return Some(format!(
+                "a claim CoderHelm can't see or confirm something: {c}"
+            ));
         }
         if body.contains("(s)") {
             return Some(format!("a template plural: {body}"));

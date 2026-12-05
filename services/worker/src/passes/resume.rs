@@ -10584,23 +10584,49 @@ async fn mode_cause(
         .ok()?["base"]["ref"]
         .as_str()?
         .to_string();
-    let stuck = match super::mode_repair::on_red(github, pr.owner, pr.repo, &base, pr.branch).await
-    {
-        super::mode_repair::ModeFix::Nothing => return None,
-        super::mode_repair::ModeFix::Fixed(note) => {
+    use super::mode_repair::{self as mr, ModeFix, StuckStep};
+    // Retry: another look in a while. A stop is still CoderHelm's own
+    // problem: the run waits on CI, never on a person.
+    let mut retry = false;
+    match mr::on_red(github, pr.owner, pr.repo, &base, pr.branch).await {
+        ModeFix::Nothing => return None,
+        ModeFix::Fixed(note) => {
             super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
-            None
+            save_stuck(state, &msg.team_id, &msg.run_id, None).await;
         }
-        super::mode_repair::ModeFix::Stuck(why) => Some(why),
-    };
-    mark_events_processed(state, &msg.run_id, events).await;
-    if let Some(why) = &stuck {
-        let p = common::person_only::OwnProblem {
-            subject: common::person_only::OwnSubject::Tooling,
-            text: why.clone(),
-        };
-        super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+        ModeFix::Stuck { why, paths } => {
+            let prev = read_stuck(state, &msg.team_id, &msg.run_id).await;
+            let own = |text: String| common::person_only::OwnProblem {
+                subject: common::person_only::OwnSubject::Tooling,
+                text,
+            };
+            match mr::stuck_step(prev.as_ref(), paths, why) {
+                StuckStep::Retry(s) => {
+                    let p = own(format!(
+                        "{} (try {} of {})",
+                        s.why,
+                        s.tries,
+                        mr::MAX_STUCK_TRIES
+                    ));
+                    super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+                    save_stuck(state, &msg.team_id, &msg.run_id, Some(&s)).await;
+                    retry = true;
+                }
+                StuckStep::Stop { state: s, first } => {
+                    if first {
+                        let p = own(format!(
+                            "{}. {} tries made no progress, so CoderHelm stopped retrying",
+                            s.why,
+                            mr::MAX_STUCK_TRIES
+                        ));
+                        super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+                    }
+                    save_stuck(state, &msg.team_id, &msg.run_id, Some(&s)).await;
+                }
+            }
+        }
     }
+    mark_events_processed(state, &msg.run_id, events).await;
     let waiting = set_run_awaiting_ci(
         state,
         ticket_msg,
@@ -10612,10 +10638,59 @@ async fn mode_cause(
         duration,
     )
     .await;
-    if stuck.is_some() && matches!(waiting, Ok(true)) {
+    if retry && matches!(waiting, Ok(true)) {
         send_delayed_resume(state, msg, 300).await;
     }
     Some(waiting.map(|_| ()))
+}
+
+/// A stuck mode repair's record on the run (`mode_repair::StuckState`).
+async fn read_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<super::mode_repair::StuckState> {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let raw = item.get(super::mode_repair::STUCK_FIELD)?.as_s().ok()?;
+    serde_json::from_str(raw).ok()
+}
+
+/// Saves (or, with `None`, clears) a stuck mode repair's record.
+async fn save_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    s: Option<&super::mode_repair::StuckState>,
+) {
+    let base = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD);
+    let req = match s.and_then(|s| serde_json::to_string(s).ok()) {
+        Some(json) => base
+            .update_expression("SET #f = :v")
+            .expression_attribute_values(":v", attr_s(&json)),
+        None => base.update_expression("REMOVE #f"),
+    };
+    if let Err(e) = req.send().await {
+        warn!(run_id, error = %e, "Could not keep the stuck mode repair's record");
+    }
 }
 
 /// A run that ended on red CI (its error kind `red_ci`) whose pull
