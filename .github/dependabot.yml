@@ -41,6 +41,15 @@ updates:
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
+    # Major versions that need migration work first. Security updates still
+    # come for them; only version-update pull requests wait.
+    ignore:
+      # sha1 0.11 is on digest 0.11, while HMAC (hmac 0.12, with sha1 0.10 and
+      # sha2 0.10) is on digest 0.10, and the gateway already takes sha1 0.11
+      # as `sha1_rsa` for rsa 0.10. Moving takes hmac 0.13 and sha2 0.11 with
+      # it, in every HMAC user.
+      - dependency-name: "sha1"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
 
@@ -68,6 +77,21 @@ updates:
       npm-security:
         applies-to: security-updates
         patterns: ["*"]
+    # Major versions that need migration work first. Security updates still
+    # come for them; only version-update pull requests wait.
+    ignore:
+      # The Jira app's Forge packages move together. @forge/api 8 removed
+      # `storage`, which keeps the app's settings and its reply state: they
+      # move to @forge/kvs first, and are checked on a development site,
+      # since the tests here never load the Forge runtime.
+      - dependency-name: "@forge/api"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@forge/resolver"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@forge/bridge"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@forge/react"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
 
