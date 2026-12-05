@@ -387,10 +387,7 @@ pub fn ticket_body(topic_arn: &str, alert: &Alert, instructions: &str) -> String
 
 /// Pure: the run's ticket id for an alert fingerprint (stable across repeats).
 pub fn ticket_id(fingerprint: &str) -> String {
-    format!(
-        "ALERT-{}",
-        common::content_hash(fingerprint)[..8].to_uppercase()
-    )
+    common::run_wake::alert_ticket_id(fingerprint)
 }
 
 /// Pure: `arn:aws:sns:<region>:<account>:<name>` → account, when well-formed.

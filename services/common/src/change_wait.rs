@@ -294,6 +294,20 @@ pub fn waits_on_close(action: &str) -> bool {
     a.starts_with("Reopen ") && a.contains(CLOSED_ASK)
 }
 
+/// Whether the pull request `pr` of `repo` that moved (a merge, a close, a
+/// reopen as GitHub reports it) is the change `dep` waits on. An empty repo
+/// or no number (the sweep) reads every dependency.
+pub fn moved_is(dep: &Dependency, repo: &str, pr: u64) -> bool {
+    repo.is_empty() || pr == 0 || (dep.pr == pr && dep.repo.eq_ignore_ascii_case(repo))
+}
+
+/// Whether a pull request event `action` asks the team's waiting runs to
+/// read their change again: a close (merged or not) settles a wait, and a
+/// reopen takes a run stopped by that close back to waiting at once.
+pub fn event_moves_change(action: &str) -> bool {
+    matches!(action, "closed" | "reopened")
+}
+
 /// The reason a run stops when its dependency closed without merging.
 pub fn closed_reason(dep: &Dependency) -> String {
     format!(
@@ -326,6 +340,26 @@ mod after_close_tests {
         let a = closed_action(&Dependency::default());
         assert!(!a.contains("press Retry"), "{a}");
         assert_eq!(crate::rendered::person_text(&a), None, "{a}");
+    }
+
+    #[test]
+    fn a_reopen_or_close_reaches_only_the_runs_of_that_change() {
+        assert!(event_moves_change("reopened"));
+        assert!(event_moves_change("closed"));
+        for other in ["opened", "synchronize", "edited", "labeled", ""] {
+            assert!(!event_moves_change(other), "{other}");
+        }
+        let dep = Dependency {
+            ticket: "WEB-7".into(),
+            repo: "acme/bookstore-web".into(),
+            pr: 12,
+            ..Default::default()
+        };
+        assert!(moved_is(&dep, "Acme/Bookstore-Web", 12));
+        assert!(!moved_is(&dep, "acme/bookstore-web", 13));
+        assert!(!moved_is(&dep, "acme/other", 12));
+        // The sweep names no change: every dependency is read.
+        assert!(moved_is(&dep, "", 0));
     }
 
     #[test]

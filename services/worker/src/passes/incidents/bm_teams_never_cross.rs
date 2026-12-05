@@ -353,6 +353,10 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/permissions.rs::ROUTES", "route table; no data"),
     ("gateway/src/routes/chat_work_prs.rs::CACHE", "URL, reused only on a 304 to the team's own token; repo checked against the team's repos first"),
     ("gateway/src/routes/github_webhook.rs::SEEN", "installation id; log throttle"),
+    (
+        "gateway/src/routes/prs_overview.rs::OVERVIEW",
+        "installation id plus the team id, org, repo and window (read_key(installation_id, \"prs_overview#<team>#...\")); built only from that team's records, history and snapshots",
+    ),
     ("gateway/src/routes/prs.rs::LIST", "installation id plus the team id (read_key(installation_id, \"prs#<team>\")); its rows keep only that team's records"),
     ("gateway/src/routes/roles.rs::CACHE", "(team, role)"),
     ("gateway/src/routes/run_checks.rs::TOKENS", "installation id"),
