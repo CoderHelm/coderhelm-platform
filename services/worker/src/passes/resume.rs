@@ -10876,12 +10876,14 @@ async fn resume_multi_repo(
             run_round::Round::from_item(run_record).filter(|r| r.state == run_round::State::Pending)
         {
             if let Some(p) = ledger.entry(&ledger.fixing).cloned() {
+                let base = pr_base(&github, &p).await;
+                let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await else {
+                    return Ok(());
+                };
                 if !claim_for_round(state, msg).await {
                     info!(run_id = %msg.run_id, "Could not claim the run for its parked round, skipping");
                     return Ok(());
                 }
-                let base = pr_base(&github, &p).await;
-                let ctx = repo_fix_context(state, msg, run_record, &p, &base).await?;
                 info!(run_id = %msg.run_id, pr = %p.url, "Multi-repo run: running a parked CI fix round");
                 break 'pick (p, ctx, pending.resumed(chrono::Utc::now()));
             }
@@ -10980,6 +10982,14 @@ async fn resume_multi_repo(
                             continue;
                         }
                     }
+                    // What the round works with is built before anything
+                    // is claimed or counted: a failure here leaves the run
+                    // waiting and the ledger as it was, and the next step
+                    // picks the same pull request again.
+                    let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await
+                    else {
+                        return Ok(());
+                    };
                     let red = repo_red(&github, &p, &head).await;
                     match ledger.begin(&url, &red.sig, MAX_CI_FIX_CYCLES as u32) {
                         Begin::Stop(why) => {
@@ -11051,7 +11061,6 @@ async fn resume_multi_repo(
                             );
                             round.wip_branch = carried;
                             info!(run_id = %msg.run_id, pr = %url, number, "Multi-repo run: CI fix round on this pull request");
-                            let ctx = repo_fix_context(state, msg, run_record, &p, &base).await?;
                             break 'pick (p, ctx, round);
                         }
                     }
@@ -11091,7 +11100,10 @@ async fn resume_multi_repo(
                             .get(url)
                             .cloned()
                             .unwrap_or_else(|| "main".to_string());
-                        let ctx = repo_fix_context(state, msg, run_record, &p, &base).await?;
+                        let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await
+                        else {
+                            return Ok(());
+                        };
                         let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
                         let mut context = ledger.lines(&stopped, |e| e.stopped.clone()).join(". ");
                         if !held.is_empty() {
@@ -11309,6 +11321,27 @@ async fn pr_base(github: &GitHubClient, p: &common::repo_ci::PrCi) -> String {
         .ok()
         .and_then(|pr| pr["base"]["ref"].as_str().map(str::to_string))
         .unwrap_or_else(|| "main".to_string())
+}
+
+/// [`repo_fix_context`], or `None` when it can't be built now (the team's
+/// model settings or GitHub didn't answer): nothing is claimed or counted
+/// yet, the run stays waiting, and a resume shortly tries the same step
+/// again. Never an error that leaves the run stranded.
+async fn context_or_retry(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &RunRecord,
+    p: &common::repo_ci::PrCi,
+    base: &str,
+) -> Option<FixContext> {
+    match repo_fix_context(state, msg, run_record, p, base).await {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            warn!(run_id = %msg.run_id, pr = %p.url, error = %e, "Multi-repo run: could not build what the round works with — trying the step again shortly");
+            send_delayed_resume(state, msg, 120).await;
+            None
+        }
+    }
 }
 
 /// What a round on one pull request of the run works with: its repository,

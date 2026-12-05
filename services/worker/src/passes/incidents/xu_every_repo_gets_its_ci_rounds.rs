@@ -403,3 +403,51 @@ fn the_multi_repository_loop_runs_rounds_through_the_ledger() {
     // The single repository loop and these rounds read the same rules.
     assert_eq!(RESUME.matches("{CI_FIX_RULES}").count(), 2);
 }
+
+/// What a round works with can fail to build (the team's model settings or
+/// GitHub not answering). It is built before the round is claimed or
+/// counted, so a failure leaves the run waiting and the ledger as it was,
+/// and the next step picks the same pull request again with nothing spent.
+#[test]
+fn a_context_that_fails_to_build_leaves_the_step_to_run_again() {
+    let (api, web) = (pr(ORDERS, 31), pr(SHOP, 52));
+    let ledger = RepoCi::of(&[api.clone(), web.clone()], &plan(), None);
+    let seen = HashMap::from([(api.url.clone(), Ci::Green), (web.url.clone(), Ci::Red)]);
+    // The step picks the storefront; its context fails, so `begin` never
+    // ran and nothing is saved: the next step reads the same ledger and
+    // picks it again, with no round counted.
+    assert_eq!(ledger.next(&seen), Next::Fix(web.url.clone()));
+    let kept = RepoCi::from_json(&ledger.to_json()).unwrap();
+    let again = RepoCi::of(&[api, web.clone()], &plan(), Some(&kept));
+    assert_eq!(again.next(&seen), Next::Fix(web.url.clone()));
+    let e = again.entry(&web.url).unwrap();
+    assert_eq!((e.rounds, e.idle), (0, 0));
+    assert!(again.fixing.is_empty());
+
+    // The worker builds it first, retries on failure, and never strands
+    // the run with a `?` after the claim.
+    let start = RESUME.find("\nasync fn resume_multi_repo(").unwrap();
+    let end = start + RESUME[start..].find("\nstruct RepoRed").unwrap();
+    let multi = &RESUME[start..end];
+    assert!(
+        !multi.contains("repo_fix_context("),
+        "built only through context_or_retry"
+    );
+    let builds: Vec<usize> = multi
+        .match_indices("context_or_retry(")
+        .map(|(i, _)| i)
+        .collect();
+    let claims: Vec<usize> = multi
+        .match_indices("claim_for_round(")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(claims.len(), 2);
+    // The parked round's context comes before its claim; the new round's
+    // before `begin` counts it and before its claim.
+    assert!(builds[0] < claims[0]);
+    let begin = multi.find("ledger.begin(").unwrap();
+    assert!(builds[1] < begin && begin < claims[1]);
+    let retry = super::fixture::fn_src(RESUME, "\nasync fn context_or_retry(");
+    assert!(retry.contains("send_delayed_resume("));
+    assert!(!retry.contains('?'));
+}
