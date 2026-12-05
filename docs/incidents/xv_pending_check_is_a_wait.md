@@ -1,0 +1,5 @@
+# xv. `xv_pending_check_is_a_wait`
+
+**What happened:** A self-hosted install's hourly check met a new release whose signature was still being checked, so its model check was pending. The check said "a model this release calls was refused; checking again daily", the same as for a refused model, and a few minutes later the release check passed. The hourly check and the step before applying both asked one yes or no question (`blocking`) that was true for a check still running, a check that didn't finish, and a refused model alike, and both gave the refusal's reason.
+
+**The guarantee:** Why the release check holds an update has three answers (`check_hold`). A check still running is a wait: "waiting for the release check; trying again next hour", nobody is told, and the next hourly check installs once it has passed. A check that didn't finish is started again by the next hourly check, which says so. Only a model the release calls that was refused gives the refusal reason and tells the admins, once. The Python tests in `lambda/tests/test_updater_check_pending.py` replay each one; this case holds the wiring.
