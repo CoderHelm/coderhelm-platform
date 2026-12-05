@@ -703,7 +703,13 @@ async fn index_pass(
     // The installation's contract index follows the same pass
     // (`common::contracts`): a first build reads every file, a push only
     // the changed ones.
-    refresh_contracts(state, &msg, &snapshot, &all_paths, &head).await;
+    let branch_head = GithubBranch {
+        github: &github,
+        owner,
+        repo,
+        branch: &branch,
+    };
+    refresh_contracts(state, &msg, &snapshot, &all_paths, &head, &branch_head).await;
 
     // Which files to (re)extract this pass.
     let targets: Vec<String> = match &msg.changed_files {
@@ -957,6 +963,7 @@ async fn refresh_contracts(
     snapshot: &crate::clients::repo_snapshot::RepoSnapshot,
     all_paths: &[String],
     head: &str,
+    branch: &dyn common::contracts::BranchHead,
 ) {
     use common::contracts as xc;
     let table = &state.config.settings_table_name;
@@ -970,16 +977,21 @@ async fn refresh_contracts(
         Some(_) => xc::load_record(&state.dynamo, table, &msg.team_id, &repo).await,
         None => None,
     };
-    let (mut record, files): (xc::Record, Vec<String>) = match (stored, &msg.changed_files) {
-        (Some(r), Some(changed)) => (r, changed.clone()),
-        _ => (
-            xc::Record {
-                repo: repo.clone(),
-                ..Default::default()
-            },
-            all_paths.to_vec(),
-        ),
-    };
+    // A push onto a record read at some commit touches only its files;
+    // anything else (no record, or one emptied when the graph was turned
+    // off) is a full read, whose tree also says which files are gone.
+    let (record, files, tree): (xc::Record, Vec<String>, Option<_>) =
+        match (stored, &msg.changed_files) {
+            (Some(r), Some(changed)) if !r.commit.is_empty() => (r, changed.clone(), None),
+            _ => (
+                xc::Record {
+                    repo: repo.clone(),
+                    ..Default::default()
+                },
+                all_paths.to_vec(),
+                Some(all_paths.iter().cloned().collect()),
+            ),
+        };
     let before: std::collections::BTreeSet<String> =
         record.packages().into_iter().map(|(p, _)| p).collect();
     let mut scanned: Vec<String> = Vec::new();
@@ -995,12 +1007,37 @@ async fn refresh_contracts(
         };
         fresh.extend(xc::extract(path, &src, &|p| exposed.contains(p)));
     }
-    record.commit = head.to_string();
-    record.replace_files(&scanned, fresh);
-    if let Err(e) = xc::save_record(&state.dynamo, table, &msg.team_id, &record).await {
-        warn!(repo = %repo, error = %e, "Contract index: the record could not be written");
-        return;
-    }
+    // Written only at the branch's current head: a pass whose head moved
+    // (forward, or reset back) reads what changed and writes there, and the
+    // write is conditioned on the record's version, so a pass on the same
+    // repository that wrote in between keeps its entries
+    // (`common::contracts::write_pass`).
+    let mut pass = xc::Pass {
+        repo: repo.clone(),
+        commit: head.to_string(),
+        replaced: scanned.clone(),
+        fresh,
+        tree,
+    };
+    let store = xc::DynamoRecords {
+        dynamo: &state.dynamo,
+        table,
+    };
+    let keep = |p: &str| exposed.contains(p);
+    let record = match xc::write_pass(&store, branch, &msg.team_id, &mut pass, &keep).await {
+        Ok(xc::Wrote::Saved(r)) => r,
+        Ok(xc::Wrote::Conflict) => {
+            warn!(repo = %repo, tries = xc::WRITE_TRIES, "Contract index: other passes or a moving branch kept this pass from writing; it wrote nothing and the stored record is intact");
+            return;
+        }
+        Err(e) => {
+            // What changed since this pass's head couldn't be told: the
+            // repository is read again in full at its head.
+            warn!(repo = %repo, error = %e, "Contract index: the record could not be written; a full read is queued");
+            queue_contract_read(state, &msg.team_id, &repo, msg.installation_id).await;
+            return;
+        }
+    };
     info!(repo = %repo, files = scanned.len(), entries = record.entries.len(), "Contract index: repository brought to its head");
     let Some(team) = team else {
         return;
@@ -1087,12 +1124,17 @@ async fn contracts_pass(
     let table = &state.config.settings_table_name;
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     if !common::code_graph::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
-        let empty = common::contracts::Record {
-            repo: repo.clone(),
-            commit: "off".into(),
-            entries: Vec::new(),
+        // Emptied, with no commit: once the graph is on again, its first
+        // read writes every file as the head has it.
+        let store = common::contracts::DynamoRecords {
+            dynamo: &state.dynamo,
+            table,
         };
-        common::contracts::save_record(&state.dynamo, table, &msg.team_id, &empty).await?;
+        if let common::contracts::Wrote::Conflict =
+            common::contracts::write_off(&store, &msg.team_id, &repo).await?
+        {
+            warn!(repo = %repo, "Contract index: another pass kept writing this record; it is left as it is");
+        }
         return Ok(());
     }
     let github = GitHubClient::new(
@@ -1120,8 +1162,70 @@ async fn contracts_pass(
         changed_files: None,
         ..msg
     };
-    refresh_contracts(state, &full, &snapshot, &all_paths, &head).await;
+    let branch_head = GithubBranch {
+        github: &github,
+        owner: &full.repo_owner,
+        repo: &full.repo_name,
+        branch: &branch,
+    };
+    refresh_contracts(state, &full, &snapshot, &all_paths, &head, &branch_head).await;
     Ok(())
+}
+
+/// A repository's branch on GitHub, as the contract index follows it.
+struct GithubBranch<'a> {
+    github: &'a GitHubClient,
+    owner: &'a str,
+    repo: &'a str,
+    branch: &'a str,
+}
+
+impl common::contracts::BranchHead for GithubBranch<'_> {
+    fn head(&self) -> common::contracts::StoreFut<'_, Result<String, String>> {
+        Box::pin(async move {
+            self.github
+                .get_ref(self.owner, self.repo, self.branch)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn changed<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> common::contracts::StoreFut<'a, Result<common::contracts::Changed, String>> {
+        Box::pin(async move {
+            // Both ways: a branch moved forward, reset back, or both. A
+            // rename or copy names its old path too, so a renamed file's
+            // old entries go (`common::contracts::compare_paths`).
+            let mut paths: std::collections::BTreeSet<String> = Default::default();
+            for (a, b) in [(from, to), (to, from)] {
+                let compare = self
+                    .github
+                    .get_diff(self.owner, self.repo, a, b)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let files = common::contracts::compare_paths(&compare)
+                    .ok_or("too many files changed to compare")?;
+                paths.extend(files);
+            }
+            let mut out = Vec::new();
+            for p in paths
+                .into_iter()
+                .filter(|p| common::contracts::scans(p))
+                .take(common::contracts::MAX_SCAN_FILES)
+            {
+                let src = self
+                    .github
+                    .read_file_if_exists(self.owner, self.repo, &p, to)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                out.push((p, src));
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// Repositories read again at most when one pass newly exposes a package.

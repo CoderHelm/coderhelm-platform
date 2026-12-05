@@ -44,6 +44,7 @@ fn record(repo: &str, files: &[(&str, &str)]) -> Record {
         repo: repo.into(),
         commit: "c0ffee".into(),
         entries: Vec::new(),
+        ..Default::default()
     };
     for (path, src) in files {
         r.replace_files(&[], xc::extract(path, src, &all));
@@ -279,9 +280,17 @@ fn the_index_is_used_not_bypassed() {
     assert!(
         super::fixture::fn_src(graph, "pub async fn run(").contains("contracts_pass(state, msg)")
     );
+    // Every pass writes onto the newest record, conditioned on its version,
+    // and says so when other passes kept winning; no unconditioned write.
+    let refresh = super::fixture::fn_src(graph, "async fn refresh_contracts(");
+    assert!(refresh.contains("xc::write_pass(&store, branch, &msg.team_id, &mut pass, &keep)"));
+    assert!(refresh.contains("Ok(xc::Wrote::Conflict)") && refresh.contains("it wrote nothing"));
+    assert!(!graph.contains("save_record("));
     // The index follows every push: the code graph's pass refreshes it.
     let pass = super::fixture::fn_src(graph, "async fn index_pass(");
-    assert!(pass.contains("refresh_contracts(state, &msg, &snapshot, &all_paths, &head)"));
+    assert!(
+        pass.contains("refresh_contracts(state, &msg, &snapshot, &all_paths, &head, &branch_head)")
+    );
     // Every loop is offered find_consumers and told to ask it first.
     let provider = include_str!("../../agent/provider.rs");
     let loop_ = super::fixture::fn_src(provider, "async fn converse_as(");
