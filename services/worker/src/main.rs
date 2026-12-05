@@ -83,6 +83,13 @@ async fn main() -> Result<(), Error> {
 
     // GitHub reads nobody waits on are kept for every worker process, so a
     // sweep asks GitHub only whether they changed (`github_shared`).
+    // What work posting to a public repository read in private ones is kept
+    // for every worker process, so a later write is held to it
+    // (`common::repo_reach`).
+    common::repo_reach::set_store(Arc::new(common::repo_reach::DynamoLedger {
+        dynamo: dynamo.clone(),
+        table: config.settings_table_name.clone(),
+    }));
     clients::github_shared::set_store(Arc::new(clients::github_shared::DynamoReads {
         dynamo: dynamo.clone(),
         table: config.analytics_table_name.clone(),

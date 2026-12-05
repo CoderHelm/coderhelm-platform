@@ -897,7 +897,11 @@ Rules:
     .with_run(
         &msg.run_id,
         format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
-    );
+    )
+    // The installation's maps: the app map and the contract index, so a
+    // round a person asked for knows the other repositories it reaches.
+    .load_map(state)
+    .await;
     super::code_graph::offer(
         &graphs,
         super::code_graph::Role::Coder,
