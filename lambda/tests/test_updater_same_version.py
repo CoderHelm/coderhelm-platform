@@ -186,9 +186,9 @@ class RefusedStarts(unittest.TestCase):
     def tearDown(self):
         u.notify, u.model_check, u.begin = self._saved
 
-    def tick(self, at, why="the release's template isn't the verified one"):
+    def tick(self, at, why="the release's template isn't the verified one", kind=None):
         def refuse(*a, **k):
-            raise ValueError(why)
+            raise (kind or u.StartRefused)(why)
         u.begin = refuse
         return u.handle({"action": "tick"}, self.env, self.store, at, fetch=lambda repo: [release(BETA)])
 
@@ -207,6 +207,47 @@ class RefusedStarts(unittest.TestCase):
         only_fakes(self, {"cloudformation": base.FakeCfn(), "iam": base.FakeIam()})
         status = u.handle({"action": "status"}, self.env, self.store, START, fetch=lambda repo: [])
         self.assertEqual(status["auto_refused"]["count"], 5)
+
+    def test_waits_are_never_counted_or_emailed(self):
+        # The release still publishing, its template not verified yet, another
+        # update being prepared or running: each passes by itself.
+        waits = [(u.ReleaseNotReady, "the release is still being published"),
+                 (u.ReleaseNotReady, "its template isn't verified yet"),
+                 (ValueError, "the update to v1.0.5 is still being prepared; try again in a minute"),
+                 (ValueError, "an update is already running")]
+        for h, (kind, why) in enumerate(waits * 2):
+            d = self.tick(START + timedelta(hours=h), why, kind)
+            self.assertEqual(d["action"], "none")
+            self.assertIn("waiting", d["reason"])
+        self.assertEqual(self.sent, [])
+        self.assertNotIn("auto_refused", self.store.get("UPDATE_STATE") or {})
+        self.assertEqual(self.store.history(), [])
+
+    def test_a_wait_between_refusals_neither_counts_nor_clears(self):
+        self.tick(START)
+        self.tick(START + timedelta(hours=1), "an update is already running", ValueError)
+        self.assertEqual(self.store.get("UPDATE_STATE")["auto_refused"]["count"], 1)
+        self.assertEqual(self.sent, [])
+        self.tick(START + timedelta(hours=2))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_begin_marks_only_its_recorded_refusals(self):
+        # A refusal begin writes as not_started is a StartRefused; a wait is not.
+        store = u.Store(base.FakeDynamo(), "t")
+        cfn = base.FakeCfn()
+        only_fakes(self, {"cloudformation": cfn, "lambda": base.FakeLambda(), "iam": base.FakeIam()})
+        u.begin = self._saved[2]
+        saved = u.native_propose
+        self.addCleanup(setattr, u, "native_propose", saved)
+        u.native_propose = lambda *a, **k: (_ for _ in ()).throw(ValueError("the release's template isn't the verified one"))
+        with self.assertRaises(u.StartRefused):
+            u.begin(store, self.env, START, BETA, "auto", "update", scheduled=True)
+        self.assertEqual([h["status"] for h in store.history()], ["not_started"])
+        u.native_propose = lambda *a, **k: (_ for _ in ()).throw(u.ReleaseNotReady("still publishing"))
+        with self.assertRaises(u.ReleaseNotReady) as cm:
+            u.begin(store, self.env, START + timedelta(minutes=1), BETA, "auto", "update", scheduled=True)
+        self.assertNotIsInstance(cm.exception, u.StartRefused)
+        self.assertEqual(len(store.history()), 1)
 
     def test_a_start_clears_the_count(self):
         self.tick(START)

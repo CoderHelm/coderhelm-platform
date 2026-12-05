@@ -56,7 +56,7 @@ A new release doesn't email anyone, and neither does an update that finished: **
 |---|---|
 | **update to vX needs your OK** | A prepared update waits for an admin: to confirm the data or permission changes it lists, to press **Apply**, or for someone with administrator rights in the AWS account. Also when [the model check](#the-model-check) refuses a model the release calls. |
 | **update to vX still needs your OK** | The same update still waits 7 days later. Sent once. |
-| **update to vX failed** / **rolled back** | The update stopped, or CloudFormation put the previous release back. The email says where the install is now and what to do. Also when auto-update couldn't start vX at two hourly checks in a row (nothing changed): the email says what stopped it, and **Update history** has a row for each try. |
+| **update to vX failed** / **rolled back** | The update stopped, or CloudFormation put the previous release back. The email says where the install is now and what to do. Also when auto-update couldn't start vX at two hourly checks in a row (nothing changed): the email says what stopped it, and **Update history** has a row for each try. A wait (the release still publishing or being verified, another update still being prepared or applied) is never counted. |
 | **the new address is live** / **the address change failed** / **back on the AWS address** | A [domain](./domains.md) change finished, failed, or was undone. |
 | **what's new, up to vX** | The digest, below. |
 

@@ -1663,6 +1663,13 @@ class ReleaseNotReady(ValueError):
     check hasn't verified it): a wait. Nothing is recorded in history."""
 
 
+class StartRefused(ValueError):
+    """An update refused before anything changed, recorded in history as
+    not_started (begin's `refused`). Unlike a wait (the release still
+    publishing, an update still being prepared or running), it doesn't pass
+    by itself: the hourly check counts these, and only these, as refusals."""
+
+
 class AwsBusy(ReleaseNotReady):
     """AWS throttled a step before anything changed: a wait like the one
     above, retried by itself (`cause`: what AWS said)."""
@@ -4527,13 +4534,36 @@ def _text(v):
     return v if isinstance(v, str) else json.dumps(v, sort_keys=True)
 
 
-def _glob(pattern, value, ci):
-    rx = _GLOBS.get((pattern, ci))
-    if rx is None:
-        rx = re.compile("^" + ".*".join(".".join(re.escape(q) for q in p.split("?")) for p in pattern.split("*")) + "$",
-                        re.I if ci else 0)
-        _GLOBS[(pattern, ci)] = rx
-    return rx.match(value) is not None
+def _pattern_covers(wide, narrow, ci):
+    """Whether IAM pattern `wide` matches everything pattern `narrow` can
+    (each may hold * and ?). A literal in `narrow` is matched by the same
+    literal, `?` or `*` in `wide`; a `?` in `narrow` only by `?` or `*`; a
+    `*` in `narrow` only by a `*` in `wide`. So `s3:Get?` never covers
+    `s3:Get*`, and `s3:*` covers both. Sound: when it says covered, every
+    value `narrow` allows is one `wide` allows."""
+    key = (wide, narrow, ci)
+    if key in _GLOBS:
+        return _GLOBS[key]
+    if ci:
+        wide, narrow = wide.lower(), narrow.lower()
+    w, n = len(wide), len(narrow)
+    # ok[i][j]: wide[i:] covers narrow[j:].
+    ok = [[False] * (n + 1) for _ in range(w + 1)]
+    ok[w][n] = True
+    for i in range(w - 1, -1, -1):
+        for j in range(n, -1, -1):
+            c = wide[i]
+            if c == "*":
+                # The star covers nothing more (i+1), or one more token of narrow, whatever it is.
+                ok[i][j] = ok[i + 1][j] or (j < n and ok[i][j + 1])
+            elif j < n:
+                t = narrow[j]
+                if c == "?":
+                    ok[i][j] = t != "*" and ok[i + 1][j + 1]
+                else:
+                    ok[i][j] = t == c and ok[i + 1][j + 1]
+    _GLOBS[key] = ok[0][0]
+    return ok[0][0]
 
 
 def _condition_key(cond):
@@ -4671,10 +4701,10 @@ def _covers(o, n):
         return False
     if o[2] != n[2] and o[2] not in ("AWS:*", "*:*"):
         return False
-    if not _glob(o[3], n[3], True):
+    if not _pattern_covers(o[3], n[3], True):
         return False
     same = [n[4], n[4] + ":*"] if _LOG_GROUP_ARN.search(n[4]) else [n[4]]
-    return any(_glob(o[4], r, False) for r in same) and _stricter(n[5], o[5])
+    return any(_pattern_covers(o[4], r, False) for r in same) and _stricter(n[5], o[5])
 
 
 def _widening(old, new):
@@ -6492,9 +6522,7 @@ def begin(store, env, now, version, actor, mode, extra=None, note=None, schedule
         entry.update({"status": "not_started", "reason": not_started_reason(e), "finished_at": now.isoformat()})
         entry.update(not_started_details(e, version, current))
         store.put(hid, entry)
-        if isinstance(e, ValueError):
-            raise e
-        raise ValueError(entry["reason"]) from e
+        raise StartRefused(str(e) if isinstance(e, ValueError) else entry["reason"]) from e
 
     if is_native(env):
         try:
@@ -6988,11 +7016,17 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
                     # Nothing changed: the next hourly check in the window starts it again.
                     logger.warning(f"AWS is busy, the update starts at the next check: {e.cause}")
                     d = dict(d, action="none", reason="AWS is busy, retrying at the next check")
-                except ValueError as e:
+                except StartRefused as e:
                     # Refused before anything changed (history has the row). The
                     # rest of the check still runs; a refusal that repeats is told once.
                     d = dict(d, action="none", reason=f"the update couldn't start: {e}")
                     auto_refused(store, env, now, d["version"], str(e))
+                except ValueError as e:
+                    # A wait, never a refusal: the release still publishing or not
+                    # verified yet (ReleaseNotReady), or another update still being
+                    # prepared or running. Nothing is written, nobody is emailed,
+                    # and the next check tries again.
+                    d = dict(d, action="none", reason=f"waiting: {e}")
         remind_waiting(store, env, now, current)
         send_digest(store, env, now, settings, rel, current)
         release_report(store, env, now, settings)

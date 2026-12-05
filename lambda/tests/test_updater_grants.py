@@ -145,6 +145,56 @@ class Widening(unittest.TestCase):
         self.assertIn("Default", unknown)
 
 
+class Wildcards(unittest.TestCase):
+    """A wildcard in the new grant is covered only by a running pattern at
+    least as broad: a `?` never covers a `*`, and a `*` covers both."""
+
+    def test_patterns(self):
+        cases = [
+            ("s3:Get?", "s3:Get*", False), ("s3:Get?", "s3:GetX", True), ("s3:Get?", "s3:Get?", True),
+            ("s3:Get*", "s3:Get?", True), ("s3:*", "s3:Get*", True), ("s3:Get*", "s3:*", False),
+            ("arn:aws:s3:::b/?", "arn:aws:s3:::b/*", False), ("arn:aws:s3:::b/*", "arn:aws:s3:::b/a/*", True),
+            ("arn:aws:s3:::b/*/x", "arn:aws:s3:::b/*", False), ("arn:aws:s3:::b/a?*", "arn:aws:s3:::b/a*", False),
+            ("arn:aws:s3:::b/a*?", "arn:aws:s3:::b/ab?", True), ("arn:aws:s3:::b/??", "arn:aws:s3:::b/?*", False),
+            ("*", "anything*?", True),
+        ]
+        for wide, narrow, want in cases:
+            self.assertEqual(u._pattern_covers(wide, narrow, False), want, (wide, narrow))
+        # Actions compare without case, resources with it.
+        self.assertTrue(u._pattern_covers("S3:GET*", "s3:getobject", True))
+        self.assertFalse(u._pattern_covers("arn:aws:s3:::B/*", "arn:aws:s3:::b/x", False))
+
+    def test_a_question_mark_running_never_covers_a_new_star(self):
+        old = stack(Default=policy("AWS::IAM::Policy", [TABLE, statement("logs:Get?", "arn:aws:s3:::reports/?")]))
+        for action, resource in (("logs:Get*", "arn:aws:s3:::reports/?"), ("logs:Get?", "arn:aws:s3:::reports/*"),
+                                 ("logs:Get*", "arn:aws:s3:::reports/*")):
+            widened, _ = compare(stack(Default=policy("AWS::IAM::Policy", [TABLE, statement(action, resource)])), old)
+            self.assertIn("Default", widened, (action, resource))
+        # The other way round narrows: a star running covers a question mark new.
+        star = stack(Default=policy("AWS::IAM::Policy", [TABLE, statement("logs:Get*", "arn:aws:s3:::reports/*")]))
+        self.assertEqual(compare(old, star), ({}, {}))
+
+    def test_the_release_notes_compare_the_same_way(self):
+        import importlib.util
+        import pathlib
+        import tempfile
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "scripts" / "iam_diff.py"
+        spec = importlib.util.spec_from_file_location("iam_diff_wildcards", path)
+        iam_diff = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(iam_diff)
+        root = pathlib.Path(tempfile.mkdtemp())
+        for name, t in (("old", stack(Default=policy("AWS::IAM::Policy", [TABLE, statement("logs:Get?", "*")]))),
+                        ("new", stack(Default=policy("AWS::IAM::Policy", [TABLE, statement("logs:Get*", "*")]))),
+                        ("narrow", stack(Default=policy("AWS::IAM::Policy", [TABLE, statement("logs:GetX", "*")])))):
+            (root / name / "stacks").mkdir(parents=True)
+            (root / name / "stacks" / "Worker.json").write_text(json.dumps(t))
+            (root / name / "coderhelm.json").write_text(json.dumps({"Resources": {}}))
+        (change,) = iam_diff.diff(root / "old", root / "new")
+        self.assertEqual(change[1], "Default")
+        self.assertIn("newly allows logs:Get*", change[3])
+        self.assertEqual(iam_diff.diff(root / "old", root / "narrow"), [])
+
+
 class Narrowing(unittest.TestCase):
     """Applied by itself: nothing becomes newly allowed."""
 
