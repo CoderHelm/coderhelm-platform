@@ -106,8 +106,13 @@ fn public() -> BTreeSet<String> {
     [API.to_string(), APP.to_string()].into()
 }
 
+/// The installation's listing: every repository named, `public` public.
+fn listing(public: &BTreeSet<String>) -> crate::agent::reach::Visibility {
+    crate::agent::reach::Visibility::known([API, SHOP, APP, TYPES].map(String::from), public)
+}
+
 fn run(repo: &str) -> RunContracts {
-    RunContracts::of(bookstore(), repo, public(), INSTALLATION)
+    RunContracts::of(bookstore(), repo, listing(&public()), INSTALLATION)
 }
 
 fn files(repo: &str, paths: &[&str]) -> Vec<(String, String)> {
@@ -171,7 +176,7 @@ fn a_removed_contract_is_a_required_finding_citing_the_consumer() {
         .contains("a private repository of the installation"));
     assert!(!f[0].body.contains(SHOP) && !f[0].body.contains("src/pages/book.tsx"));
     // Between private repositories the finding cites the consumer's line.
-    let private = RunContracts::of(bookstore(), API, BTreeSet::new(), INSTALLATION);
+    let private = RunContracts::of(bookstore(), API, listing(&BTreeSet::new()), INSTALLATION);
     let f = private.break_findings(&removed);
     assert!(f[0]
         .body
@@ -497,4 +502,66 @@ async fn a_write_in_a_later_invocation_is_held_to_an_earlier_read() {
     repo_reach::refill(INSTALLATION, TARGET).await;
     let held = crate::clients::github::public_payload(INSTALLATION, &url, &body);
     assert_eq!(held["body"], "Totals load faster.");
+}
+
+/// The installation's listing can't be read (a refused token, a passing
+/// GitHub error). Privacy fails closed: the work's repository counts as
+/// public and every other as private. The index view, the tool reads and a
+/// later write in a fresh process all stay redacted; reading goes on.
+#[tokio::test]
+async fn a_listing_failure_fails_closed_on_every_surface() {
+    const TARGET: &str = "acme/orders-unlisted";
+    let unknown = crate::agent::reach::Visibility::of(&Err("GitHub refused the listing".into()));
+    repo_reach::set_store(Arc::new(Kept::default()));
+    // The index view: the planner still sees the consumers (reading goes
+    // on), the finding never names them, and what it showed is kept.
+    let index = bookstore();
+    let mut api = index.records[0].clone();
+    api.repo = TARGET.into();
+    let mut records = index.records.clone();
+    records.push(api);
+    let c = RunContracts::of(
+        Arc::new(Index { records }),
+        TARGET,
+        unknown.clone(),
+        INSTALLATION,
+    );
+    assert!(c.public_target());
+    let section = c.planner_section(&["src/routes/books.ts".into()]);
+    assert!(section.contains(SHOP));
+    let removed = vec![(
+        "src/routes/books.ts".to_string(),
+        "@@ -3,1 +3,0 @@\n-app.get('/books/:id', show);\n".to_string(),
+    )];
+    let f = c.break_findings(&removed);
+    assert!(!f.is_empty() && f.iter().all(|f| !f.body.contains(SHOP)));
+    // The tool reads: a loop posting to the target keeps what it read.
+    struct Nothing;
+    #[async_trait::async_trait]
+    impl crate::agent::llm::ToolExecutor for Nothing {
+        async fn execute(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(serde_json::json!("written"))
+        }
+    }
+    let exec = crate::agent::reach::Exec::new(&Nothing, None, "")
+        .posting_to(TARGET, &unknown, INSTALLATION)
+        .for_run("run-3");
+    let read = serde_json::json!({"repo": APP, "path": "src/orders/listen.ts"});
+    let _ = crate::agent::llm::ToolExecutor::execute(&exec, "read_file", &read).await;
+    // Reading went on, and what it read is kept for the target.
+    assert!(repo_reach::private_for(INSTALLATION, TARGET)
+        .iter()
+        .any(|r| r.repo == APP));
+    // A later write, in a fresh process, toward the target.
+    repo_reach::flush().await;
+    repo_reach::forget_in_process(INSTALLATION, TARGET);
+    repo_reach::refill(INSTALLATION, TARGET).await;
+    let body = serde_json::json!({"body": "Orders load faster.\nThe acme/storefront book page and acme/reader-app listener follow."});
+    let url = format!("https://api.github.com/repos/{TARGET}/pulls");
+    let held = crate::clients::github::public_payload(INSTALLATION, &url, &body);
+    assert_eq!(held["body"], "Orders load faster.");
 }

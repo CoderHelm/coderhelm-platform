@@ -414,13 +414,18 @@ async fn converse_as(
         None
     };
     let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing)
+        // Visibility fails closed: with no listing, every source is
+        // private and every target public (`reach::Visibility`).
         .posting_to(
             &provider.scope.repo,
-            &access
-                .as_ref()
-                .map(|a| a.public.clone())
-                .unwrap_or_default(),
-            access.as_ref().map(|a| a.installation).unwrap_or(0),
+            &super::reach::Visibility::of(&access),
+            match &access {
+                Ok(a) => a.installation,
+                Err(_) if reaches => {
+                    super::reach::installation_of(state, &provider.scope.team).await
+                }
+                Err(_) => 0,
+            },
         )
         .with_index(index, &provider.scope.repo)
         .for_run(&provider.scope.run_id);

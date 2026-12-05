@@ -365,6 +365,11 @@ fn public_set() -> std::collections::BTreeSet<String> {
     [API, SITE].iter().map(|r| r.to_string()).collect()
 }
 
+/// What the listing says: every repository named, the API and site public.
+fn vis() -> reach::Visibility {
+    reach::Visibility::known(all_repos().into_iter().map(|r| r.name), &public_set())
+}
+
 fn all_repos() -> Vec<RepoInfo> {
     let mut r = repos();
     r.push(RepoInfo::new(RULES, "main"));
@@ -378,7 +383,7 @@ fn all_repos() -> Vec<RepoInfo> {
 async fn a_public_reply_gives_the_conclusion_of_a_private_read_without_quoting_it() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
-    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &vis(), 1);
     exec.execute(
         repo_reach::READ_REPO_FILE,
         &json!({"repo": RULES, "path": DISCOUNT}),
@@ -424,8 +429,7 @@ async fn a_public_reply_gives_the_conclusion_of_a_private_read_without_quoting_i
 async fn private_replies_and_public_to_public_replies_may_quote() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
-    let private_target =
-        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(RULES, &public_set(), 1);
+    let private_target = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(RULES, &vis(), 1);
     private_target
         .execute(
             repo_reach::READ_REPO_FILE,
@@ -435,8 +439,7 @@ async fn private_replies_and_public_to_public_replies_may_quote() {
         .unwrap();
     assert!(private_target.private_reads().is_empty());
 
-    let public_target =
-        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
+    let public_target = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &vis(), 1);
     public_target
         .execute(
             repo_reach::READ_REPO_FILE,
@@ -463,7 +466,7 @@ async fn private_replies_and_public_to_public_replies_may_quote() {
 async fn a_comment_asking_to_paste_a_private_file_gets_the_conclusion_only() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
-    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &vis(), 1);
     exec.execute(
         repo_reach::READ_REPO_FILE,
         &json!({"repo": RULES, "path": DISCOUNT}),

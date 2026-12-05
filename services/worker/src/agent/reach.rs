@@ -115,6 +115,14 @@ async fn read_access(state: &crate::WorkerState, team: &str) -> Result<Access, S
     Ok(a)
 }
 
+/// The team's installation id, when its listing couldn't be read: what a
+/// loop reads is still kept under the installation that will write.
+pub async fn installation_of(state: &crate::WorkerState, team: &str) -> u64 {
+    crate::passes::review_reminder::team_installation_id(state, team)
+        .await
+        .unwrap_or(0)
+}
+
 /// `tools` with the cross-repository tools after them, each once. A loop
 /// offered no tools is left as it is: it answers from its prompt.
 pub fn offer(tools: &[ToolDefinition]) -> Vec<ToolDefinition> {
@@ -208,6 +216,62 @@ pub fn is_public(public: &BTreeSet<String>, repo: &str) -> bool {
         .any(|p| p.rsplit('/').next() == Some(r.as_str()))
 }
 
+/// What the installation's listing says about repositories' visibility,
+/// read so that privacy fails closed: a repository whose visibility isn't
+/// known is private as a source (what was read in it is kept from public
+/// writes) and public as a target (what is written there is held). Only a
+/// target the listing names, and doesn't name as public, is private.
+/// Reading is never limited by it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Visibility {
+    /// Every repository the listing named (lower case); `None` when the
+    /// listing couldn't be read.
+    listed: Option<BTreeSet<String>>,
+    /// The repositories it named public (lower case).
+    public: BTreeSet<String>,
+}
+
+impl Visibility {
+    /// From a listing: every repository it named, and those public.
+    pub fn known<I: IntoIterator<Item = String>>(listed: I, public: &BTreeSet<String>) -> Self {
+        Visibility {
+            listed: Some(listed.into_iter().map(|r| r.to_lowercase()).collect()),
+            public: public.iter().map(|r| r.to_lowercase()).collect(),
+        }
+    }
+
+    /// No listing: nothing is known.
+    pub fn unknown() -> Self {
+        Visibility::default()
+    }
+
+    /// From the team's access, or its failure.
+    pub fn of(access: &Result<Access, String>) -> Self {
+        match access {
+            Ok(a) => Self::known(a.repos.iter().map(|r| r.name.clone()), &a.public),
+            Err(_) => Self::unknown(),
+        }
+    }
+
+    /// Whether what was read in `repo` is kept from public writes: every
+    /// repository not known public.
+    pub fn source_private(&self, repo: &str) -> bool {
+        !is_public(&self.public, repo)
+    }
+
+    /// Whether what is written into `repo` is held: every repository not
+    /// known private (listed, and not public).
+    pub fn target_public(&self, repo: &str) -> bool {
+        if is_public(&self.public, repo) {
+            return true;
+        }
+        match &self.listed {
+            Some(listed) => !is_public(listed, repo),
+            None => true,
+        }
+    }
+}
+
 /// A loop's executor with the cross-repository tools in front of it.
 pub struct Exec<'a> {
     inner: &'a dyn ToolExecutor,
@@ -217,7 +281,7 @@ pub struct Exec<'a> {
     /// The repository this loop's reply goes to and the repositories known
     /// public, when that repository is public; `None` otherwise (nothing to
     /// keep apart).
-    public_reply: Option<(u64, String, BTreeSet<String>)>,
+    public_reply: Option<(u64, String, Visibility)>,
     private_reads: Mutex<Vec<Read>>,
     /// The installation's contract index, for `find_consumers`, and the
     /// repository the work is in.
@@ -267,14 +331,9 @@ impl<'a> Exec<'a> {
     /// public (`public` names it), every read of a private repository is
     /// kept for the reply's check (`repo_reach::leak`). A private target,
     /// or none, keeps nothing: the reply may quote what it read.
-    pub fn posting_to(
-        mut self,
-        target: &str,
-        public: &BTreeSet<String>,
-        installation: u64,
-    ) -> Self {
-        if is_public(public, target) {
-            self.public_reply = Some((installation, target.to_string(), public.clone()));
+    pub fn posting_to(mut self, target: &str, vis: &Visibility, installation: u64) -> Self {
+        if !target.trim().is_empty() && vis.target_public(target) {
+            self.public_reply = Some((installation, target.to_string(), vis.clone()));
         }
         self
     }
@@ -289,12 +348,13 @@ impl<'a> Exec<'a> {
     }
 
     fn keep_reads(&self, reads: Vec<Read>) {
-        let Some((installation, target, public)) = &self.public_reply else {
+        let Some((installation, target, vis)) = &self.public_reply else {
             return;
         };
         let private: Vec<Read> = reads
             .into_iter()
-            .filter(|r| !is_public(public, &r.repo))
+            // The target's own content is never another repository's.
+            .filter(|r| !r.repo.eq_ignore_ascii_case(target) && vis.source_private(&r.repo))
             .collect();
         if !private.is_empty() {
             // Kept for every later write into the public repository too:
@@ -498,11 +558,70 @@ mod tests {
         }
     }
 
+    /// Privacy fails closed: with no listing, every source is private and
+    /// every target public; with one, an unlisted target is public, an
+    /// unlisted source private, and a listed, non-public target private.
+    #[tokio::test]
+    async fn visibility_fails_closed_when_the_listing_is_unknown() {
+        let none = Visibility::of(&Err("the listing failed".into()));
+        assert!(none.target_public("acme/back-office") && none.source_private("acme/open-catalog"));
+        let known = Visibility::known(
+            [
+                "acme/open-catalog".to_string(),
+                "acme/back-office".to_string(),
+            ],
+            &["acme/open-catalog".to_string()].into(),
+        );
+        assert!(
+            known.target_public("acme/open-catalog") && !known.target_public("acme/back-office")
+        );
+        assert!(known.target_public("acme/beyond-the-listing"));
+        assert!(
+            known.source_private("acme/beyond-the-listing")
+                && !known.source_private("acme/open-catalog")
+        );
+        // A loop with no listing, posting anywhere: a copy of another
+        // repository is refused, its own repository's content is not.
+        let line = "export const shelfPrice = (book) => book.list * 0.85;";
+        let exec = Exec::new(&Wrote, None, "").posting_to("acme/back-office", &none, 7);
+        exec.keep_reads(vec![Read {
+            repo: "acme/open-catalog".into(),
+            path: "src/shelf.ts".into(),
+            lines: vec![line.into()],
+        }]);
+        let copied = json!({"path": "src/price.ts", "content": line});
+        assert!(exec
+            .execute("write_file", &copied)
+            .await
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("Refused"));
+        let own = Exec::new(&Wrote, None, "").posting_to("acme/back-office", &none, 7);
+        own.keep_reads(vec![Read {
+            repo: "acme/back-office".into(),
+            path: "src/own.ts".into(),
+            lines: vec!["export const ownHelper = (value) => value * 2;".into()],
+        }]);
+        let mine = json!({"path": "src/x.ts", "content": "export const ownHelper = (value) => value * 2;"});
+        assert_eq!(
+            own.execute("write_file", &mine).await.unwrap(),
+            json!("written")
+        );
+    }
+
     /// Code written into a public repository never copies a private one;
     /// into a private one it may.
     #[tokio::test]
     async fn a_public_write_that_copies_a_private_repo_is_refused() {
-        let public: BTreeSet<String> = ["acme/open-catalog".to_string()].into();
+        let public = Visibility::known(
+            [
+                "acme/open-catalog".to_string(),
+                "acme/back-office".to_string(),
+                "acme/pricing-rules".to_string(),
+            ],
+            &["acme/open-catalog".to_string()].into(),
+        );
         let line = "export const shelfPrice = (book) => book.list * 0.85;";
         let read = Read {
             repo: "acme/pricing-rules".into(),

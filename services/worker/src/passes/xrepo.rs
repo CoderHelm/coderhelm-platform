@@ -69,8 +69,8 @@ pub const BREAK_TITLE: &str = "Breaks a consumer in another repository";
 pub struct RunContracts {
     repo: String,
     index: Arc<Index>,
-    /// The repositories GitHub says are public (lower case).
-    public: BTreeSet<String>,
+    /// What the listing says about visibility; unknown fails closed.
+    vis: crate::agent::reach::Visibility,
     /// The installation the work reads with.
     installation: u64,
     /// The run the step is for: what it shows is kept under it.
@@ -110,17 +110,17 @@ impl RunContracts {
             }
         }
         let index = index?;
-        let public = crate::agent::reach::access(state, team_id)
-            .await
-            .map(|a| a.public)
-            .unwrap_or_default();
+        // A listing that can't be read fails closed: the work's repository
+        // counts as public, every other as private.
+        let vis =
+            crate::agent::reach::Visibility::of(&crate::agent::reach::access(state, team_id).await);
         tracing::debug!(
             team_id,
             repo,
             repos = index.records.len(),
             "Contract index: offered to the step"
         );
-        let mut c = Self::of(index, repo, public, installation_id);
+        let mut c = Self::of(index, repo, vis, installation_id);
         c.run = run.to_string();
         Some(c)
     }
@@ -129,13 +129,13 @@ impl RunContracts {
     pub fn of(
         index: Arc<Index>,
         repo: &str,
-        public: BTreeSet<String>,
+        vis: crate::agent::reach::Visibility,
         installation: u64,
     ) -> RunContracts {
         RunContracts {
             repo: repo.to_string(),
             index,
-            public,
+            vis,
             installation,
             run: String::new(),
         }
@@ -143,11 +143,11 @@ impl RunContracts {
 
     /// Whether the work's repository is public.
     pub fn public_target(&self) -> bool {
-        crate::agent::reach::is_public(&self.public, &self.repo)
+        self.vis.target_public(&self.repo)
     }
 
     fn private(&self, repo: &str) -> bool {
-        !crate::agent::reach::is_public(&self.public, repo)
+        self.vis.source_private(repo)
     }
 
     /// Every private repository and path `links` show, kept for the work's
