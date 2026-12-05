@@ -332,6 +332,8 @@ const CACHES: &[(&str, &str)] = &[
     ("common/src/agent_policy/registry.rs::REGISTERED", "tool registrations by provider; no team data"),
     ("common/src/github_grants.rs::KNOWN", "installation id"),
     ("worker/src/agent/reach.rs::CACHE", "team id; holds that team's own installation token and repository list"),
+    ("common/src/contracts.rs::CACHE", "team id; holds that team's own contract index"),
+    ("common/src/repo_reach.rs::LEDGER", "installation id plus a public `owner/repo`: what that installation read in private repositories, only ever taken out of its own writes there"),
     ("common/src/hybrid/client.rs::TOKENS", "installation id"),
     ("common/src/hybrid/client.rs::FAILING", "installation id"),
     ("gateway/src/routes/jira_heal.rs::LAST", "team id; holds only when that team last asked the Jira app to register again"),

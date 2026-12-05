@@ -2715,12 +2715,13 @@ async fn run_once(
         )
         .await;
         let system = format!("{system}{}", web.prompt_section());
+        // Every repository of the installation, never this one alone.
         let graphs = super::code_graph::RepoGraphs::load(
             state,
             &msg.team_id,
             msg.installation_id,
             &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            Vec::new(),
+            super::plan::fetch_team_repos(state, &msg.team_id).await,
             "reviewer",
             msg.pr_number,
         )
@@ -3372,7 +3373,8 @@ async fn run_once(
         &msg.team_id,
         msg.installation_id,
         &format!("{}/{}", msg.repo_owner, msg.repo_name),
-        Vec::new(),
+        // Every repository of the installation, never this one alone.
+        super::plan::fetch_team_repos(state, &msg.team_id).await,
         "reviewer",
         msg.pr_number,
     )
@@ -3427,6 +3429,16 @@ async fn run_once(
                 .unwrap_or_default();
             format!("{graph_context}{}", m.review_section(&changed))
         }
+        None => graph_context,
+    };
+    // The installation's contract index (`xrepo`): every contract the
+    // change touches that another repository uses, and each it removes
+    // while one still does.
+    let graph_context = match graphs.contracts() {
+        Some(c) => format!(
+            "{graph_context}{}",
+            c.review_section(&super::xrepo::changed_of(&compare))
+        ),
         None => graph_context,
     };
 
@@ -4095,6 +4107,16 @@ async fn run_once(
                 Vec::new()
             }
         };
+        // A contract the change removes or renames while another
+        // repository of the installation still uses it: a required finding
+        // citing the consumer, whatever the model said (`xrepo`).
+        if let Some(c) = graphs.contracts() {
+            for f in c.break_findings(&super::xrepo::changed_of(&compare)) {
+                info!(pr = msg.pr_number, file = %f.file, "A contract another repository uses is removed");
+                findings.retain(|x| x.title != f.title || x.file != f.file);
+                findings.push(f);
+            }
+        }
         if let Some(f) = super::review_rules::e2e_finding(&changed_list, &tree) {
             info!(
                 pr = msg.pr_number,

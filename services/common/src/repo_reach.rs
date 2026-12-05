@@ -338,13 +338,17 @@ fn quotable(line: &str) -> Option<&str> {
 
 /// The words of `reads` a public reply never carries: each repository's
 /// `owner/name`, its name alone when it is distinctive (five characters or
-/// more), and each path read.
+/// more) and something of it was read, and each path read. A repository
+/// only known by name (no path, no lines: one the contract index named)
+/// is matched by its `owner/name`, so a common word that happens to be a
+/// repository's name stays readable.
 fn names(reads: &[Read]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in reads {
         out.push(r.repo.to_lowercase());
         let short = r.repo.rsplit('/').next().unwrap_or(&r.repo).to_lowercase();
-        if short.chars().count() >= 5 {
+        let read = !r.path.is_empty() || !r.lines.is_empty();
+        if read && short.chars().count() >= 5 {
             out.push(short);
         }
         if !r.path.is_empty() {
@@ -477,6 +481,108 @@ fn redact_prose(text: &str, reads: &[Read]) -> String {
         }
     }
     out.join("\n").trim().to_string()
+}
+
+// ── Every surface of a public repository ──────────────────────────────────
+//
+// A reply is one surface. Code, commit messages, pull request titles and
+// bodies, review comments and release notes written into a public
+// repository are the others, and they are written by other steps than the
+// loop that read: the coder reads a consumer in a private repository, the
+// description step writes the body later. So every read of a private
+// repository by work posting to a public one is also kept here, by the
+// public repository it posts to and the installation that read it
+// ([`note_private`]), and every text
+// CoderHelm writes into that repository goes through [`guard_public`]
+// (the GitHub client's one place for it). A private-to-private change
+// keeps nothing and is never edited: it may reference freely.
+
+/// How long what a run read stays kept for its public repository.
+pub const LEDGER_KEEP_SECS: u64 = 6 * 3600;
+/// Reads kept for one public repository at most (the oldest go first).
+pub const LEDGER_MAX_READS: usize = 2_000;
+/// Public repositories kept at most.
+const LEDGER_MAX_TARGETS: usize = 500;
+
+/// Keyed by the installation that read and the public repository its work
+/// posts to (`{installation}:{owner/name}`): one installation's reads are
+/// never held against another's writes.
+#[allow(clippy::type_complexity)]
+static LEDGER: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<Read>)>>,
+> = LazyLock::new(Default::default);
+
+fn ledger_key(installation: u64, target: &str) -> String {
+    format!("{installation}:{}", target.trim().to_lowercase())
+}
+
+/// Keeps what work posting to the public repository `target` read in
+/// private ones (the caller knows `target` is public and `reads` private).
+pub fn note_private(installation: u64, target: &str, reads: &[Read]) {
+    if reads.is_empty() || target.trim().is_empty() {
+        return;
+    }
+    let mut l = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let keep = std::time::Duration::from_secs(LEDGER_KEEP_SECS);
+    l.retain(|_, (at, _)| at.elapsed() < keep);
+    let key = ledger_key(installation, target);
+    if l.len() >= LEDGER_MAX_TARGETS && !l.contains_key(&key) {
+        if let Some(oldest) = l
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            l.remove(&oldest);
+        }
+    }
+    let (at, kept) = l
+        .entry(key)
+        .or_insert_with(|| (std::time::Instant::now(), Vec::new()));
+    *at = std::time::Instant::now();
+    for r in reads {
+        if !kept.contains(r) {
+            kept.push(r.clone());
+        }
+    }
+    if kept.len() > LEDGER_MAX_READS {
+        let over = kept.len() - LEDGER_MAX_READS;
+        kept.drain(..over);
+    }
+}
+
+/// What `installation`'s work posting to `target` read in private
+/// repositories, kept.
+pub fn private_for(installation: u64, target: &str) -> Vec<Read> {
+    let l = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    match l.get(&ledger_key(installation, target)) {
+        Some((at, reads)) if at.elapsed() < std::time::Duration::from_secs(LEDGER_KEEP_SECS) => {
+            reads.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `text` as it may be written into `target`: unchanged when nothing
+/// private was read for it (a private repository, or nothing read), else
+/// with what came from a private repository taken out ([`redact`]).
+pub fn guard_public(installation: u64, target: &str, text: &str) -> String {
+    let reads = private_for(installation, target);
+    if leak(text, &reads).is_none() {
+        return text.to_string();
+    }
+    tracing::warn!(
+        target,
+        "Text for a public repository carried private content; taken out"
+    );
+    redact(text, &reads)
+}
+
+/// What the coder is told when a file it writes into a public repository
+/// copies a private one.
+pub fn code_refused(why: &str) -> String {
+    format!(
+        "Refused: this repository is public, and this write carries content from a private          repository of the team ({why}). Write the code in your own words for this repository:          no line copied from a private repository and no private repository's name or path in          code, comments or messages. Keep the behaviour you need."
+    )
 }
 
 // ── The guard on what people read ──────────────────────────────────────────
@@ -746,6 +852,38 @@ mod tests {
             "The age is rounded."
         );
         assert_eq!(strip(honest, &r), honest);
+    }
+
+    #[test]
+    fn every_public_surface_is_guarded_and_private_targets_are_not() {
+        let reads = [
+            Read {
+                repo: "acme/pricing-engine".into(),
+                path: "src/discounts.ts".into(),
+                lines: vec!["export const memberDiscount = (cart) => cart.total * 0.15;".into()],
+            },
+            Read {
+                repo: "acme/orders".into(),
+                path: String::new(),
+                lines: Vec::new(),
+            },
+        ];
+        note_private(7, "acme/open-shelf", &reads);
+        let body = "Prices now match acme/pricing-engine.\nMembers get their discount.\nSee acme/orders for the caller.";
+        let kept = guard_public(7, "ACME/open-shelf", body);
+        assert_eq!(kept, "Members get their discount.");
+        // A repository known only by name is matched by owner/name alone.
+        assert_eq!(
+            guard_public(7, "acme/open-shelf", "Two orders were placed."),
+            "Two orders were placed."
+        );
+        // Another installation's writes are never held to these reads.
+        assert_eq!(guard_public(8, "acme/open-shelf", body), body);
+        // A target nothing was kept for (private, or nothing read) is untouched.
+        assert_eq!(guard_public(7, "acme/back-office", body), body);
+        let code = "const d = (cart) => cart.total * 0.15;\nexport const memberDiscount = (cart) => cart.total * 0.15;";
+        assert!(leak(code, &private_for(7, "acme/open-shelf")).is_some());
+        assert!(code_refused("x").starts_with("Refused"));
     }
 
     #[test]

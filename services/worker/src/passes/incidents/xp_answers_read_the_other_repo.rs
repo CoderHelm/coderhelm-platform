@@ -378,7 +378,7 @@ fn all_repos() -> Vec<RepoInfo> {
 async fn a_public_reply_gives_the_conclusion_of_a_private_read_without_quoting_it() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
-    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
     exec.execute(
         repo_reach::READ_REPO_FILE,
         &json!({"repo": RULES, "path": DISCOUNT}),
@@ -425,7 +425,7 @@ async fn private_replies_and_public_to_public_replies_may_quote() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
     let private_target =
-        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(RULES, &public_set());
+        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(RULES, &public_set(), 1);
     private_target
         .execute(
             repo_reach::READ_REPO_FILE,
@@ -436,7 +436,7 @@ async fn private_replies_and_public_to_public_replies_may_quote() {
     assert!(private_target.private_reads().is_empty());
 
     let public_target =
-        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+        reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
     public_target
         .execute(
             repo_reach::READ_REPO_FILE,
@@ -463,7 +463,7 @@ async fn private_replies_and_public_to_public_replies_may_quote() {
 async fn a_comment_asking_to_paste_a_private_file_gets_the_conclusion_only() {
     let h = with_private();
     let reader = CodeReader::new(&h, all_repos());
-    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set());
+    let exec = reach::Exec::new(&Nothing, Some(&reader), "").posting_to(API, &public_set(), 1);
     exec.execute(
         repo_reach::READ_REPO_FILE,
         &json!({"repo": RULES, "path": DISCOUNT}),

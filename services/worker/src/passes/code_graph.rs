@@ -697,6 +697,11 @@ async fn index_pass(
     let all_paths: Vec<String> = snapshot.tree().await;
     let file_set: HashSet<String> = all_paths.iter().cloned().collect();
 
+    // The installation's contract index follows the same pass
+    // (`common::contracts`): a first build reads every file, a push only
+    // the changed ones.
+    refresh_contracts(state, &msg, &snapshot, &all_paths, &head).await;
+
     // Which files to (re)extract this pass.
     let targets: Vec<String> = match &msg.changed_files {
         Some(changed) => changed
@@ -937,6 +942,93 @@ async fn index_pass(
     Ok(())
 }
 
+/// Brings the repository's record in the installation's contract index
+/// (`common::contracts`) to `head`: on a push, only the changed files'
+/// entries are replaced (a deleted file's go); a first build, or a push to
+/// a repository with no record yet, reads every file. A package this pass
+/// newly exposes has the repositories that depend on it read again in
+/// full, at most [`REQUEUE_CAP`], so their imports of it are kept.
+async fn refresh_contracts(
+    state: &WorkerState,
+    msg: &GraphIndexMessage,
+    snapshot: &crate::clients::repo_snapshot::RepoSnapshot,
+    all_paths: &[String],
+    head: &str,
+) {
+    use common::contracts as xc;
+    let table = &state.config.settings_table_name;
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let team = xc::team_index(&state.dynamo, table, &msg.team_id).await;
+    let exposed: std::collections::BTreeSet<String> = team
+        .as_ref()
+        .map(|i| i.exposed_packages())
+        .unwrap_or_default();
+    let stored = match &msg.changed_files {
+        Some(_) => xc::load_record(&state.dynamo, table, &msg.team_id, &repo).await,
+        None => None,
+    };
+    let (mut record, files): (xc::Record, Vec<String>) = match (stored, &msg.changed_files) {
+        (Some(r), Some(changed)) => (r, changed.clone()),
+        _ => (
+            xc::Record {
+                repo: repo.clone(),
+                ..Default::default()
+            },
+            all_paths.to_vec(),
+        ),
+    };
+    let before: std::collections::BTreeSet<String> =
+        record.packages().into_iter().map(|(p, _)| p).collect();
+    let mut scanned: Vec<String> = Vec::new();
+    let mut fresh = Vec::new();
+    for path in files
+        .iter()
+        .filter(|p| xc::scans(p))
+        .take(xc::MAX_SCAN_FILES)
+    {
+        scanned.push(path.clone());
+        let Some(src) = snapshot.read_file(path).await else {
+            continue; // deleted or binary: its entries go
+        };
+        fresh.extend(xc::extract(path, &src, &|p| exposed.contains(p)));
+    }
+    record.commit = head.to_string();
+    record.replace_files(&scanned, fresh);
+    if let Err(e) = xc::save_record(&state.dynamo, table, &msg.team_id, &record).await {
+        warn!(repo = %repo, error = %e, "Contract index: the record could not be written");
+        return;
+    }
+    info!(repo = %repo, files = scanned.len(), entries = record.entries.len(), "Contract index: repository brought to its head");
+    let Some(team) = team else {
+        return;
+    };
+    let mut queued = 0;
+    for pkg in record
+        .packages()
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| !before.contains(p) && !exposed.contains(p))
+    {
+        for other in team.records.iter().filter(|r| {
+            !r.repo.eq_ignore_ascii_case(&repo)
+                && r.entries.iter().any(|e| {
+                    e.kind == xc::Kind::Package && e.side == xc::Side::Uses && e.key == pkg
+                })
+        }) {
+            if queued >= REQUEUE_CAP {
+                return;
+            }
+            if queue_full_index(state, &msg.team_id, &other.repo, msg.installation_id, false).await
+            {
+                queued += 1;
+            }
+        }
+    }
+}
+
+/// Repositories read again at most when one pass newly exposes a package.
+const REQUEUE_CAP: usize = 10;
+
 // ─── Query API (what the agent's tools call) ────────────────────────────────
 
 /// A handle to one repo's built graph (see [`availability`]).
@@ -1175,6 +1267,9 @@ pub fn offer(
     if let Some(m) = graphs.map() {
         system.push_str(&m.prompt_line(role));
     }
+    if let Some(c) = graphs.contracts() {
+        system.push_str(&c.prompt_line(role));
+    }
     true
 }
 
@@ -1348,6 +1443,9 @@ pub struct RepoGraphs {
     /// The team's app map for this step (`run_map`): its lookups ride with
     /// the graph's, so every agent that reads code gets them the same way.
     map: Option<super::run_map::RunMap>,
+    /// The installation's contract index for this step (`xrepo`): which
+    /// other repositories expose and use what the work touches.
+    contracts: Option<super::xrepo::RunContracts>,
 }
 
 impl RepoGraphs {
@@ -1391,6 +1489,7 @@ impl RepoGraphs {
             run: common::live::store::RunRef::default(),
             others: tokio::sync::Mutex::new(HashMap::new()),
             map: None,
+            contracts: None,
         }
     }
 
@@ -1400,11 +1499,31 @@ impl RepoGraphs {
         self
     }
 
-    /// Reads the team's app map for this step and adds it (nothing when
-    /// there is none, or it is stale).
+    /// Adds the installation's contract index (read once for this step).
+    pub fn with_contracts(mut self, contracts: Option<super::xrepo::RunContracts>) -> Self {
+        self.contracts = contracts;
+        self
+    }
+
+    /// Reads the installation's maps for this step and adds them: the team's
+    /// app map (nothing when there is none, or it is stale) and the contract
+    /// index (`xrepo`), so every pass that reads code knows the other
+    /// repositories its change reaches.
     pub async fn load_map(self, state: &WorkerState) -> Self {
         let map = super::run_map::RunMap::load(state, &self.team_id, &self.default_repo).await;
-        self.with_map(map)
+        let contracts = super::xrepo::RunContracts::load(
+            state,
+            &self.team_id,
+            &self.default_repo,
+            self.installation_id,
+        )
+        .await;
+        self.with_map(map).with_contracts(contracts)
+    }
+
+    /// The installation's contract index for this step, when it has one.
+    pub fn contracts(&self) -> Option<&super::xrepo::RunContracts> {
+        self.contracts.as_ref()
     }
 
     /// The team's app map for this step, when it has one.

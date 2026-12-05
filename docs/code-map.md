@@ -78,3 +78,42 @@ Two run attributes, served by `GET /api/runs/{run_id}` under `exploration`:
   and without a `map_commit` shows how much exploration the map saves.
 
 The replay case is `services/worker/src/passes/incidents/dg_code_map_kept_current.rs`.
+
+## The installation's contract index
+
+Beside each repository's map, CoderHelm keeps one index for the whole
+installation: per repository, the contracts it exposes and the ones it uses
+(HTTP endpoints, GraphQL root fields, events and queue messages, packages and
+the symbols imported from them, environment variables). It is what tells a
+run which other repositories a change reaches before it plans, codes or
+reviews.
+
+Code: `services/common/src/contracts.rs` (extraction, the record, the index,
+pure) and `services/worker/src/passes/xrepo.rs` (what each step of a run reads
+from it).
+
+- **Built with the code graph.** The code graph's index pass extracts each
+  file's contracts with plain patterns, no model. A first build reads every
+  file; a push replaces only the changed files' entries. A repository with
+  no record yet is queued for a first read when work in the installation
+  starts, a few per step.
+- **One query per team.** Every record sits in one partition
+  (`pk = XC#{team}`, `sk = REPO#{owner/name}`, gzipped JSON), read in one
+  paginated query and kept in memory for ten minutes. What a change reaches
+  is worked out in memory, never by searching every repository.
+- **Bounded.** A file over 256 KB is skipped, a pass reads at most 6,000
+  files, a file adds at most 80 entries and a repository holds at most 4,000
+  (environment reads, then imported symbols, go first). A stored record
+  stays under 300 KB. Imported symbols are kept only for packages some
+  repository of the installation exposes.
+- **Read by every pass.** The planner's first message lists what its likely
+  files reach, and a plan that changes a contract another repository uses
+  either changes that repository too or says how it stays compatible under
+  `## Compatibility`. The coder's first message carries the consumers' own
+  lines (at most six excerpts). The reviewer raises a removed contract a
+  consumer still uses as a required finding. A pull request that touches
+  contracts others use carries a compatibility section. Every loop has
+  `find_consumers`.
+- **Private stays private.** Reading is never limited. In a public
+  repository, nothing CoderHelm writes names a private repository or copies
+  its code; the incident page `xt` has the details.
