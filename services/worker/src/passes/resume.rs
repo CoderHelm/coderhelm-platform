@@ -5645,7 +5645,7 @@ async fn run_pending_round(
     let planned = (kind == run_round::Kind::PlannedWork).then(|| round.clone());
     let mut refused = Vec::new();
     let end = if kind == run_round::Kind::Conflict {
-        run_conflict_round(state, msg, &mut ctx, &pr, &round).await
+        run_conflict_round(state, msg, &mut ctx, &pr, &round, created_at, start).await
     } else {
         run_fix_round(
             state,
@@ -5876,27 +5876,37 @@ pub(crate) async fn start_conflict_round(
 }
 
 /// The conflict round: the base branch merged into the pull request's
-/// branch, the conflicting files resolved, one commit. A conflict that
-/// can't be resolved that way is handed to a person with one comment.
+/// branch, the conflicting files resolved, one commit. A merge that fails
+/// its checks pushes nothing and is CoderHelm's own problem: the round runs
+/// again in a fresh step against the base's newest head while that makes
+/// progress (`after_refused`). Only when both sides changed the same lines
+/// with incompatible intent, and the model's merge of them was refused on
+/// both tries, is a person asked: one question with the two versions.
+#[allow(clippy::too_many_arguments)]
 async fn run_conflict_round(
     state: &WorkerState,
     msg: &ResumeMessage,
     ctx: &mut FixContext,
     pr: &PrRef<'_>,
     round: &run_round::Round,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
 ) -> RoundEnd {
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "conflict_fix").await;
     let base = ctx.ticket_msg.base_branch.clone();
-    match super::pr::resolve_conflicts(
+    // The run's id rides along, so a refused merge is recorded on this run.
+    let mut ticket = ctx.ticket_msg.clone();
+    ticket.continuation_run_id = Some(msg.run_id.clone());
+    let merged = super::pr::resolve_conflicts(
         state,
-        &ctx.ticket_msg,
+        &ticket,
         &ctx.github,
         pr.branch,
         &ctx.provider,
         &mut ctx.usage,
     )
-    .await
-    {
+    .await;
+    let e = match merged {
         Ok(resolved) => {
             super::round::clear(state, &msg.team_id, &msg.run_id).await;
             super::add_progress_note(
@@ -5913,31 +5923,81 @@ async fn run_conflict_round(
             )
             .await;
             // A new head: CI runs, the review of that commit re-arms auto-merge.
-            RoundEnd::Done { files: 1 }
+            return RoundEnd::Done { files: 1 };
         }
-        Err(e) => {
-            let why = common::run_fail::error_text(&*e);
-            let gh = super::round::Pr {
-                github: &ctx.github,
-                owner: pr.owner,
-                repo: pr.repo,
-                branch: pr.branch,
-            };
+        Err(e) => e,
+    };
+    let gh = super::round::Pr {
+        github: &ctx.github,
+        owner: pr.owner,
+        repo: pr.repo,
+        branch: pr.branch,
+    };
+    let Some(refused) = e.downcast_ref::<super::merge3::Refused>() else {
+        // Any other failure is CoderHelm's own: recorded, never a person's.
+        let why = format!(
+            "merging `{base}` into the branch failed: {}",
+            common::run_fail::error_text(&*e)
+        );
+        let own = common::person_only::OwnProblem {
+            subject: common::person_only::OwnSubject::Tooling,
+            text: why.clone(),
+        };
+        super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+        super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why).await;
+        return RoundEnd::Incomplete;
+    };
+    let base_head = ctx
+        .github
+        .get_ref(pr.owner, pr.repo, &base)
+        .await
+        .unwrap_or_default();
+    match after_refused(round, refused, &base_head, &base) {
+        AfterRefused::Retry(next) => {
+            super::round::record(state, &msg.team_id, &msg.run_id, &next).await;
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &format!(
+                    "The merge of `{base}` failed its checks, so nothing was pushed; CoderHelm \
+                     merges again in a fresh step against `{base}`'s newest head (step {} of at \
+                     most {}).",
+                    next.attempt,
+                    run_round::MAX_STEPS
+                ),
+            )
+            .await;
+            let still_active = set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.url,
+                pr.number,
+                pr.branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                warn!(run_id = msg.run_id, error = %e, "Could not park the conflict round");
+                false
+            });
+            if still_active {
+                send_delayed_resume(state, msg, CONFLICT_RETRY_SECS).await;
+            }
+            RoundEnd::Parked
+        }
+        AfterRefused::Ask { question, comment } => {
             super::round::finish_incomplete(
                 state,
                 &msg.team_id,
                 &msg.run_id,
                 &gh,
                 round,
-                &format!("the conflict with `{base}` couldn't be resolved automatically ({why})"),
+                &question.line(),
             )
             .await;
-            let comment = format!(
-                "This pull request conflicts with `{base}` and CoderHelm couldn't resolve it on its \
-                 own ({}). Please resolve the conflict on this branch; auto-merge starts again with \
-                 the review of the new commit.",
-                common::truncate_str(&why, 300)
-            );
             if let Err(e) = crate::passes::conversation::github(
                 &ctx.github,
                 pr.owner,
@@ -5947,9 +6007,198 @@ async fn run_conflict_round(
             )
             .await
             {
-                warn!(run_id = msg.run_id, error = %e, "Could not hand the conflict off on the PR");
+                warn!(run_id = msg.run_id, error = %e, "Could not ask the conflict's question on the PR");
             }
             RoundEnd::Incomplete
+        }
+        AfterRefused::Stop(why) => {
+            let own = common::person_only::OwnProblem {
+                subject: common::person_only::OwnSubject::Tooling,
+                text: why.clone(),
+            };
+            super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+            super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why)
+                .await;
+            RoundEnd::Incomplete
+        }
+    }
+}
+
+/// The wait before a refused merge is tried again: time for the base to
+/// move on.
+const CONFLICT_RETRY_SECS: i32 = 60;
+
+/// What a conflict round does after its merge was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AfterRefused {
+    /// Tried again in a fresh step, against the base's newest head.
+    Retry(run_round::Round),
+    /// Both sides changed the same lines with incompatible intent and the
+    /// model's merge was refused on both tries: one question, with the two
+    /// versions in the pull request's comment.
+    Ask {
+        question: common::person_only::PersonOnly,
+        comment: String,
+    },
+    /// CoderHelm's own problem, out of tries: the round ends unfinished with
+    /// the reason, and nobody is handed anything.
+    Stop(String),
+}
+
+/// After a refused merge: tried again while the tries make progress (the
+/// base's head moved since the last try, `Round::stepped`) and under the
+/// round's ceiling (`Round::may_continue`). Out of tries, a contested hunk
+/// is one question to a person (a typed `PersonOnly`); anything else stops
+/// as CoderHelm's own problem.
+pub(crate) fn after_refused(
+    round: &run_round::Round,
+    refused: &super::merge3::Refused,
+    base_head: &str,
+    base: &str,
+) -> AfterRefused {
+    let next = round.stepped(base_head).parked(true);
+    if next.may_continue() {
+        return AfterRefused::Retry(next);
+    }
+    let tries = next.attempt - 1;
+    let own = format!(
+        "the merge of `{base}` failed its checks on all {tries} tries, so nothing was pushed and \
+         the branch is unchanged ({})",
+        common::truncate_str(&refused.why, 400)
+    );
+    let Some(c) = &refused.contested else {
+        return AfterRefused::Stop(own);
+    };
+    match contested_question(c, base) {
+        Ok((question, comment)) => AfterRefused::Ask { question, comment },
+        Err(p) => AfterRefused::Stop(format!("{own}; {}", p.text)),
+    }
+}
+
+/// The one question for a contested hunk (a product decision only a person
+/// makes: which intent stands), and the comment that shows both versions.
+pub(crate) fn contested_question(
+    c: &super::merge3::Contested,
+    base: &str,
+) -> Result<(common::person_only::PersonOnly, String), common::person_only::OwnProblem> {
+    let path = &c.path;
+    let ask = format!(
+        "In `{path}`, this branch and `{base}` changed the same lines in different ways: keep \
+         this branch's version (A), keep `{base}`'s version (B), or combine them?"
+    );
+    let question = common::person_only::admit(common::person_only::Want::ProductDecision, &ask)?;
+    let block = |text: &str| {
+        let fence = if text.contains("```") { "~~~~" } else { "```" };
+        format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
+    };
+    let comment = format!(
+        "This pull request conflicts with `{base}` in `{path}`. CoderHelm merged everything \
+         else, but here both sides changed the same lines with different intent, and its merge \
+         of them failed its checks on every try, so nothing was pushed and the branch is \
+         unchanged.\n\n**A, this branch:**\n\n{}\n\n**B, `{base}`:**\n\n{}\n\n{} Reply \
+         with A, B, or how to combine them, and CoderHelm makes the merge.",
+        block(&c.ours),
+        block(&c.theirs),
+        question.line()
+    );
+    Ok((question, comment))
+}
+
+#[cfg(test)]
+mod conflict_retry_tests {
+    use super::*;
+    use crate::passes::merge3::{Contested, Refused};
+
+    fn round() -> run_round::Round {
+        run_round::Round::start(
+            run_round::Kind::Conflict,
+            1,
+            "",
+            "Merge the base branch.",
+            true,
+            chrono::Utc::now(),
+        )
+    }
+
+    fn contested() -> Refused {
+        Refused {
+            why: "merging each conflicting hunk: the reply drops what the other side added".into(),
+            contested: Some(Contested {
+                path: "web/src/app-frame.tsx".into(),
+                ours: "  <Link href=\"/reviews\">Reviews</Link>\n".into(),
+                theirs: "  <Link href=\"/queue\">Queue</Link>\n".into(),
+            }),
+        }
+    }
+
+    /// Steps of the round until it stops retrying, the base's head moving
+    /// (or not) between tries.
+    fn until_done(refused: &Refused, heads: &[&str]) -> (u32, AfterRefused) {
+        let mut r = round();
+        let mut tries = 0;
+        for head in heads.iter().cycle() {
+            tries += 1;
+            match after_refused(&r, refused, head, "main") {
+                AfterRefused::Retry(next) => r = next,
+                end => return (tries, end),
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_refused_merge_is_retried_against_a_fresh_base_while_that_makes_progress() {
+        let refused = Refused::own("the merged file doesn't parse");
+        // The first refusal always retries.
+        assert!(matches!(
+            after_refused(&round(), &refused, "base-1", "main"),
+            AfterRefused::Retry(_)
+        ));
+        // A base that stays put: two tries without progress stop it.
+        let (tries, end) = until_done(&refused, &["base-1"]);
+        assert_eq!(tries, 3);
+        // CoderHelm's own problem: no person is handed anything.
+        let AfterRefused::Stop(why) = end else {
+            panic!("{end:?}")
+        };
+        assert!(why.contains("nothing was pushed"), "{why}");
+        // A base that keeps moving retries up to the round's ceiling, never
+        // past it.
+        let heads: Vec<String> = (0..40).map(|i| format!("base-{i}")).collect();
+        let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
+        let (tries, end) = until_done(&refused, &heads);
+        assert!(tries > 3 && tries < run_round::MAX_STEPS + 1, "{tries}");
+        assert!(matches!(end, AfterRefused::Stop(_)));
+        // A contested hunk is retried first too.
+        assert!(matches!(
+            after_refused(&round(), &contested(), "base-1", "main"),
+            AfterRefused::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn a_contested_hunk_out_of_tries_is_one_question_with_both_versions() {
+        let (_, end) = until_done(&contested(), &["base-1"]);
+        let AfterRefused::Ask { question, comment } = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(question.code(), "product_decision");
+        let line = question.line();
+        assert!(line.contains("keep this branch's version (A)"), "{line}");
+        assert!(
+            line.contains("keep `main`'s version (B), or combine them?"),
+            "{line}"
+        );
+        assert!(line.contains("web/src/app-frame.tsx"), "{line}");
+        // The comment shows the two competing versions.
+        assert!(comment.contains("**A, this branch:**\n\n```\n  <Link href=\"/reviews\">"));
+        assert!(comment.contains("**B, `main`:**\n\n```\n  <Link href=\"/queue\">"));
+        // Never a generic ask, never a hand-off phrase.
+        let lower = comment.to_lowercase();
+        assert!(!lower.contains("resolve the conflict"), "{comment}");
+        assert!(!lower.contains("please"), "{comment}");
+        for phrase in crate::passes::ownership::HAND_OFF_PHRASES {
+            assert!(!lower.contains(phrase), "{phrase}");
         }
     }
 }
