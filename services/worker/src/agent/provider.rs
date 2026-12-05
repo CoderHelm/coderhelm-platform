@@ -339,6 +339,21 @@ pub async fn converse_document(
     .await
 }
 
+/// The turns a loop gets to look before it answers again, when its answer
+/// claimed it couldn't see something.
+const LOOK_FIRST_TURNS: usize = 12;
+
+fn copy(tools: &[ToolDefinition]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .map(|t| ToolDefinition {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn converse_as(
     state: &crate::WorkerState,
@@ -361,24 +376,60 @@ async fn converse_as(
     // Every call this loop makes is asked of the policy gate first, and a
     // tool the policy would refuse whatever the call is never offered.
     let mut gate = super::policy::gate(state, provider.scope.ctx(agent), opts.deadline);
-    let tools = super::policy::offerable(&mut gate, tools).await;
+    // Every loop offered tools reads every repository of the team's
+    // installation too, and is told so (`reach`): no agent answers from
+    // one repository what another one holds.
+    let reaches = !tools.is_empty() && !provider.scope.team.is_empty();
+    let tools = if reaches {
+        super::reach::offer(tools)
+    } else {
+        copy(tools)
+    };
+    let tools = super::policy::offerable(&mut gate, &tools).await;
+    let access = if reaches {
+        super::reach::access(state, &provider.scope.team).await
+    } else {
+        Err(String::new())
+    };
+    let host = access.as_ref().ok().map(super::reach::Access::host);
+    let reader = host.as_ref().map(|h| {
+        common::repo_read::CodeReader::new(
+            h,
+            access.as_ref().map(|a| a.repos.clone()).unwrap_or_default(),
+        )
+    });
+    let missing = access.as_ref().err().cloned().unwrap_or_default();
+    // A reply posted in a public repository keeps apart what it read in
+    // a private one (`common::repo_reach::leak`).
+    let exec = super::reach::Exec::new(tool_executor, reader.as_ref(), &missing).posting_to(
+        &provider.scope.repo,
+        &access
+            .as_ref()
+            .map(|a| a.public.clone())
+            .unwrap_or_default(),
+    );
+    let system = if reaches {
+        super::reach::prompt(system_prompt)
+    } else {
+        system_prompt.to_string()
+    };
     // A loop on a run whose caller keeps no log of its own is logged here,
     // under the pass the run is in, one file per call (`run_log`).
     let scope = &provider.scope;
     let mut own: Vec<serde_json::Value> = Vec::new();
     let own_log = conversation_log.is_none() && !scope.run_id.is_empty() && !scope.team.is_empty();
-    let log = match conversation_log {
+    let mut log = match conversation_log {
         Some(l) => Some(l),
         None if own_log => Some(&mut own),
         None => None,
     };
-    let out = anthropic::converse_tool_loop(
+    let mut out = anthropic::converse_tool_loop(
         &client,
         model_id,
-        system_prompt,
+        &system,
         messages,
         &tools,
-        tool_executor,
+        &exec,
         &gate,
         usage,
         opts.max_turns,
@@ -386,10 +437,96 @@ async fn converse_as(
         opts.deadline,
         opts.effort,
         observer,
-        log,
+        log.as_deref_mut(),
         form,
     )
     .await;
+    // An answer saying CoderHelm can't see or confirm something, with no
+    // refusal from this loop's tools to show for it, is sent back once to
+    // look first; what still says so is taken out of its prose before
+    // anyone reads it (`common::repo_reach`). Structured output and code
+    // are never read or edited, and a retry that fails or runs out of time
+    // never replaces the answer the loop gave.
+    if let Ok(first) = &out {
+        if let Err(sentence) = common::repo_reach::allowed(first, &exec.refusals()) {
+            tracing::warn!(sentence = %sentence, "An answer claimed it couldn't see something it never tried to read; asking it to look first");
+            let first = first.clone();
+            let mut retry = None;
+            if reaches && form == super::llm::AnswerForm::Auto {
+                let before = messages.len();
+                messages.push((
+                    "user".to_string(),
+                    vec![serde_json::json!({"type": "text", "text": common::repo_reach::look_first(&sentence)})],
+                ));
+                let again = anthropic::converse_tool_loop(
+                    &client,
+                    model_id,
+                    &system,
+                    messages,
+                    &tools,
+                    &exec,
+                    &gate,
+                    usage,
+                    LOOK_FIRST_TURNS,
+                    opts.max_tokens,
+                    opts.deadline,
+                    opts.effort,
+                    observer,
+                    log.as_deref_mut(),
+                    form,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                if !super::reach::usable_retry(&again) {
+                    // The history goes back to the answer that is kept.
+                    messages.truncate(before);
+                }
+                retry = Some(again);
+            }
+            out = Ok(super::reach::kept_answer(&first, retry, &exec.refusals()));
+        }
+    }
+    // A reply posted in a public repository never carries what came from a
+    // private one: no line or code of it, no private name or path. It is
+    // asked once for its conclusion in plain words; what still carries it
+    // is taken out. Reading stays allowed, so the answer stays right.
+    if let Ok(first) = &out {
+        if let Some(why) = common::repo_reach::leak(first, &exec.private_reads()) {
+            tracing::warn!(why = %why, "A public reply carried private content; asking for the conclusion only");
+            let first = first.clone();
+            let before = messages.len();
+            messages.push((
+                "user".to_string(),
+                vec![serde_json::json!({"type": "text", "text": common::repo_reach::conclusion_only(&why)})],
+            ));
+            let again = anthropic::converse_tool_loop(
+                &client,
+                model_id,
+                &system,
+                messages,
+                &tools,
+                &exec,
+                &gate,
+                usage,
+                LOOK_FIRST_TURNS,
+                opts.max_tokens,
+                opts.deadline,
+                opts.effort,
+                observer,
+                log,
+                form,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let reads = exec.private_reads();
+            let answer =
+                super::reach::public_answer(&first, Some(again.clone()), &reads, &exec.refusals());
+            if again.as_deref().ok() != Some(answer.as_str()) {
+                messages.truncate(before);
+            }
+            out = Ok(answer);
+        }
+    }
     if own_log {
         let step = scope.agent(agent).key();
         let pass = super::run_log::current_pass(&scope.run_id).unwrap_or_else(|| step.to_string());

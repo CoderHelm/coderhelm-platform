@@ -2973,6 +2973,33 @@ pub async fn run(
                 repair.note()
             );
         }
+        // Red on a check that is green on the base: before any model round,
+        // the files the pull request changes are compared with the base, and
+        // a mode CoderHelm's own commits dropped is put back in one commit
+        // (`mode_repair::on_red`). A sandbox `chmod` never reached the
+        // commit, and a restore once wrote every file plain.
+        if failing_wf.iter().any(|c| !on_base.contains(c)) {
+            if let Some(done) = mode_cause(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &PrRef {
+                    owner: &repo_owner,
+                    repo: &repo_name,
+                    branch: &branch,
+                    number: pr_number,
+                    url: &pr_url,
+                },
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+            )
+            .await
+            {
+                return done;
+            }
+        }
         // A red check that names missing content, data or a migration is
         // read before any fix round, so it never spends the budget
         // (`common::content_gap`): a failing test that waits only on the
@@ -8819,6 +8846,13 @@ async fn hand_off_red_ci(
     // with why, and CI decides again. Nothing else ever comes out: a ticket
     // run's branch keeps its work, and the pull request says exactly what
     // fails (`wait_on_person`), never as a wait.
+    // A mode CoderHelm's own commits dropped is its own cause: put back,
+    // and CI decides again; never a person's to look at.
+    if let Some(done) =
+        mode_cause(state, msg, ticket_msg, github, pr, usage, duration, events).await
+    {
+        return done;
+    }
     if let Some(note) = take_out_failing_bumps(state, msg, ticket_msg, github, pr, excerpt).await {
         mark_events_processed(state, &msg.run_id, events).await;
         super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
@@ -10525,6 +10559,190 @@ async fn send_resume_message(state: &WorkerState, msg: &ResumeMessage, delay: u6
         .map_err(|e| warn!(run_id = %msg.run_id, error = %e, "Could not send the resume on"))
         .is_ok()
 }
+
+/// The mode diagnosis of a red pull request (`mode_repair::on_red`), as
+/// the CI loop acts on it: `None` when CoderHelm dropped no mode on the
+/// branch, so the loop goes on. Modes put back: the run waits on CI for
+/// the restore commit. Modes CoderHelm dropped and couldn't put back yet:
+/// its own problem (an internal alert and the run page's line), the run
+/// waits on CI and is resumed to try again. Never `failed`, never a
+/// person's to-do.
+#[allow(clippy::too_many_arguments)]
+async fn mode_cause(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    ticket_msg: &TicketMessage,
+    github: &GitHubClient,
+    pr: &PrRef<'_>,
+    usage: &TokenUsage,
+    duration: u64,
+    events: &[RunEvent],
+) -> Option<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    let base = github
+        .get_pull_request(pr.owner, pr.repo, pr.number)
+        .await
+        .ok()?["base"]["ref"]
+        .as_str()?
+        .to_string();
+    use super::mode_repair::{self as mr, ModeFix, StuckStep};
+    // Retry: another look in a while. A stop is still CoderHelm's own
+    // problem: the run waits on CI, never on a person.
+    let mut retry = false;
+    match mr::on_red(github, pr.owner, pr.repo, &base, pr.branch).await {
+        ModeFix::Nothing => return None,
+        ModeFix::Fixed(note) => {
+            super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+            save_stuck(state, &msg.team_id, &msg.run_id, None).await;
+        }
+        ModeFix::Stuck { why, paths } => {
+            let prev = read_stuck(state, &msg.team_id, &msg.run_id).await;
+            let own = |text: String| common::person_only::OwnProblem {
+                subject: common::person_only::OwnSubject::Tooling,
+                text,
+            };
+            match mr::stuck_step(prev.as_ref(), paths, why) {
+                StuckStep::Retry(s) => {
+                    let p = own(format!(
+                        "{} (try {} of {})",
+                        s.why,
+                        s.tries,
+                        mr::MAX_STUCK_TRIES
+                    ));
+                    super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+                    save_stuck(state, &msg.team_id, &msg.run_id, Some(&s)).await;
+                    retry = true;
+                }
+                StuckStep::Stop { state: s, first } => {
+                    if first {
+                        let p = own(format!(
+                            "{}. {} tries made no progress, so CoderHelm stopped retrying",
+                            s.why,
+                            mr::MAX_STUCK_TRIES
+                        ));
+                        super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+                    }
+                    save_stuck(state, &msg.team_id, &msg.run_id, Some(&s)).await;
+                }
+            }
+        }
+    }
+    mark_events_processed(state, &msg.run_id, events).await;
+    let waiting = set_run_awaiting_ci(
+        state,
+        ticket_msg,
+        &msg.run_id,
+        pr.url,
+        pr.number,
+        pr.branch,
+        usage,
+        duration,
+    )
+    .await;
+    if retry && matches!(waiting, Ok(true)) {
+        send_delayed_resume(state, msg, 300).await;
+    }
+    Some(waiting.map(|_| ()))
+}
+
+/// A stuck mode repair's record on the run (`mode_repair::StuckState`).
+async fn read_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<super::mode_repair::StuckState> {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let raw = item.get(super::mode_repair::STUCK_FIELD)?.as_s().ok()?;
+    serde_json::from_str(raw).ok()
+}
+
+/// Saves (or, with `None`, clears) a stuck mode repair's record.
+async fn save_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    s: Option<&super::mode_repair::StuckState>,
+) {
+    let base = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD);
+    let req = match s.and_then(|s| serde_json::to_string(s).ok()) {
+        Some(json) => base
+            .update_expression("SET #f = :v")
+            .expression_attribute_values(":v", attr_s(&json)),
+        None => base.update_expression("REMOVE #f"),
+    };
+    if let Err(e) = req.send().await {
+        warn!(run_id, error = %e, "Could not keep the stuck mode repair's record");
+    }
+}
+
+/// A run that ended on red CI (its error kind `red_ci`) whose pull
+/// request just got back the file modes CoderHelm's own commits dropped
+/// (`mode_repair`) goes back to `awaiting_ci` and is resumed, so CI on the
+/// repaired head decides again. False when the run isn't such a run any
+/// more (one conditional write: two sweeps never resume it twice).
+pub(crate) async fn resume_after_mode_repair(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    installation_id: u64,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    let back = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :failed AND #k = :red")
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, current_pass = :s, updated_at = :t REMOVE #e, #k",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#e", common::run_ending::FIELD_ENDING)
+        .expression_attribute_names("#k", common::run_recovery::FIELD_ERROR_KIND)
+        .expression_attribute_values(":failed", attr_s(common::run_status::FAILED))
+        .expression_attribute_values(":red", attr_s(RED_CI_KIND))
+        .expression_attribute_values(":s", attr_s(common::run_status::AWAITING_CI))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&now))
+        .send()
+        .await;
+    if back.is_err() {
+        return false;
+    }
+    let msg = ResumeMessage {
+        team_id: team_id.to_string(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    };
+    // CI starts on the restore commit; the resume reads its result.
+    send_resume_message(state, &msg, 120).await
+}
+
+/// The `run_ending` kind a red CI hand-off is written with.
+pub(crate) const RED_CI_KIND: &str = "red_ci";
 
 /// A fix that failed on a transient model error is sent again later (the
 /// one requeue policy, [`common::model_retry::requeue_delay`]) instead of

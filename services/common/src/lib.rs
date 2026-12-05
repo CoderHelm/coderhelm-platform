@@ -215,6 +215,7 @@ pub mod embed;
 /// brain chat and the team's agents search.
 pub mod knowledge;
 // Reading the team's repositories for Chat (overview, files, search).
+pub mod repo_reach;
 pub mod repo_read;
 // The test that every model call site is a metered helper
 pub mod ci_cover;

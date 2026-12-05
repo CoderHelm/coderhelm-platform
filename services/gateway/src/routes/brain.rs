@@ -1701,6 +1701,13 @@ How to write:
 - Name real files and functions in backticks, like `src/app/page.tsx`. Quote code only when it helps: a short fenced block with its language and the file's path as its title, like ```ts title="src/app/page.tsx"
 - Write for the person asking, in plain words; explain a technical term in a few words the first time."#;
 
+/// What Chat's prompt says when GitHub gave CoderHelm no token for the
+/// team: the one case its answer may say it can't read the code, since the
+/// refusal is GitHub's (`chat_agent::run` holds every other answer to
+/// `common::repo_reach::allowed`).
+pub const NO_CODE: &str =
+    "CoderHelm can't read these repositories right now (GitHub didn't give it access).";
+
 /// The system prompt: how to work, and the repositories this question may
 /// read (with what each is for).
 pub fn system_prompt(repos: &[RepoInfo], can_read_code: bool) -> String {
@@ -1720,9 +1727,19 @@ pub fn system_prompt(repos: &[RepoInfo], can_read_code: bool) -> String {
             s.push_str(&format!(": {}", common::truncate_str(d, 200)));
         }
     }
+    if can_read_code {
+        s.push_str("\n\n");
+        s.push_str(&common::repo_reach::prompt_for(
+            super::chat_code::LIST_REPOS,
+            super::chat_code::READ_FILE,
+            super::chat_code::SEARCH_CODE,
+        ));
+    }
     if !can_read_code {
+        s.push_str("\n\n");
+        s.push_str(NO_CODE);
         s.push_str(
-            "\n\nCoderHelm can't read these repositories right now (GitHub didn't give it access). \
+            " \
              If the question needs the code, say that plainly and that an admin can check the GitHub \
              connection in Settings; don't ask the person to open or paste files.",
         );

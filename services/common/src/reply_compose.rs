@@ -920,6 +920,10 @@ pub fn finish(
     markdown: bool,
 ) -> Option<(String, Vec<(String, String)>)> {
     let text = cv::no_arrows(&without_greeting(raw, to));
+    // A sentence saying CoderHelm can't see or confirm something is never
+    // posted: the composer has no refusal from a tool to show for it
+    // (`repo_reach`).
+    let text = crate::repo_reach::strip(&text, &[]);
     let (kept, dropped) = check(&text, g);
     let kept = with_commit_link(&kept, g.facts, markdown);
     let kept = cv::cut_words(&kept, MAX_REPLY_CHARS);

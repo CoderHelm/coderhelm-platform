@@ -345,3 +345,102 @@ pub fn restore_message(restored: &[(String, GitEntry)]) -> String {
 fn short(sha: &str) -> &str {
     &sha[..7.min(sha.len())]
 }
+
+/// The mode a `set_mode` call or a restore asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want<'a> {
+    /// An executable file (true) or a plain file (false).
+    Executable(bool),
+    /// The mode the path has at another ref (a restore), with that entry.
+    Like(Option<&'a GitEntry>),
+}
+
+/// The entry `path` gets when its mode moves to `want` from `current`, or
+/// `None` when it already has that mode. Only a file's executable bit is
+/// ever set this way: a symbolic link or a submodule is never made from or
+/// into a file by a mode alone, except by a restore (`links`) whose source
+/// is a link with exactly this text.
+pub fn mode_move(
+    path: &str,
+    current: Option<&GitEntry>,
+    want: Want<'_>,
+    links: bool,
+) -> Result<Option<GitEntry>, String> {
+    let Some(cur) = current else {
+        return Err(format!(
+            "`{path}` isn't on the branch, so it has no mode to set"
+        ));
+    };
+    if cur.kind != "blob" || !is_file(&cur.mode) {
+        return Err(format!(
+            "`{path}` is {} on the branch; only a file's executable bit is set here, \
+             so nothing was changed",
+            named(&cur.mode)
+        ));
+    }
+    let target = match want {
+        Want::Executable(true) => EXECUTABLE.to_string(),
+        Want::Executable(false) => FILE.to_string(),
+        Want::Like(None) => {
+            return Err(format!(
+                "`{path}` isn't at that ref, so there is no mode to take from it"
+            ))
+        }
+        Want::Like(Some(src)) if src.kind == "blob" && is_file(&src.mode) => src.mode.clone(),
+        Want::Like(Some(src)) if links && src.mode == SYMLINK && src.sha == cur.sha => {
+            return Ok(Some(src.clone()));
+        }
+        Want::Like(Some(src)) => {
+            return Err(format!(
+                "`{path}` is {} at that ref; a file is never turned into one by its mode, \
+                 so nothing was changed",
+                named(&src.mode)
+            ))
+        }
+    };
+    if target == cur.mode {
+        return Ok(None);
+    }
+    Ok(Some(GitEntry {
+        mode: target,
+        kind: "blob".to_string(),
+        sha: cur.sha.clone(),
+    }))
+}
+
+/// What a pull request's head did to the mode `path` has at the merge base
+/// with its base branch. A path that was an executable, a symbolic link or
+/// a submodule at the base and is a plain file at the head lost its mode;
+/// when no person's commit on the branch touched it, CoderHelm's commits
+/// did, and the base's mode is put back (a link or a submodule as the base
+/// has it, an executable with the head's content). A path a person touched
+/// is theirs: it is left, with why.
+pub fn against_base(
+    path: &str,
+    base: Option<&GitEntry>,
+    head: Option<&GitEntry>,
+    person_touched: bool,
+) -> Repair {
+    let (Some(b), Some(h)) = (base, head) else {
+        return Repair::Fine;
+    };
+    let lost = b.mode == EXECUTABLE || b.mode == SYMLINK || b.mode == SUBMODULE;
+    if !lost || h.mode != FILE || h.kind != "blob" {
+        return Repair::Fine;
+    }
+    if person_touched {
+        return Repair::Leave(format!(
+            "`{path}` is {} on the base and a plain file on the branch; a person's commit \
+             changed it, so it is left for them",
+            named(&b.mode)
+        ));
+    }
+    match b.mode.as_str() {
+        EXECUTABLE => Repair::Restore(GitEntry {
+            mode: EXECUTABLE.to_string(),
+            kind: "blob".to_string(),
+            sha: h.sha.clone(),
+        }),
+        _ => Repair::Restore(b.clone()),
+    }
+}
