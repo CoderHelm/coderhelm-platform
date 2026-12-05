@@ -879,14 +879,10 @@ pub struct Record {
     pub commit: String,
     #[serde(default)]
     pub entries: Vec<Entry>,
-    /// When the newest commit any pass wrote from was made (epoch seconds).
-    #[serde(default)]
-    pub at: i64,
-    /// Per file read, when the commit its entries (or its absence) came
-    /// from was made: a pass from an older commit never overwrites or
-    /// removes what a newer one wrote ([`Pass::apply`]).
-    #[serde(default, rename = "t", skip_serializing_if = "BTreeMap::is_empty")]
-    pub stamps: BTreeMap<String, i64>,
+    /// The head commit each file's entries were read at (only files that
+    /// have entries, so it stays within the record's own bound).
+    #[serde(default, rename = "h", skip_serializing_if = "BTreeMap::is_empty")]
+    pub heads: BTreeMap<String, String>,
 }
 
 impl Record {
@@ -1451,6 +1447,10 @@ pub const WRITE_TRIES: usize = 5;
 /// A store call's future.
 pub type StoreFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+/// The files that differ between two commits, each with its content at
+/// the later one (`None`: gone there).
+pub type Changed = Vec<(String, Option<String>)>;
+
 /// A stored record and its version, as one read gives them.
 pub type Versioned = (Option<Record>, Option<i64>);
 
@@ -1477,6 +1477,7 @@ pub trait RecordStore: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pass {
     pub repo: String,
+    /// The head commit this pass read.
     pub commit: String,
     /// The files this pass read: their entries are replaced by `fresh`.
     pub replaced: Vec<String>,
@@ -1484,60 +1485,82 @@ pub struct Pass {
     /// A full pass's tree: entries of files no longer in it go. `None` for
     /// a push, which touches only its own files.
     pub tree: Option<BTreeSet<String>>,
-    /// When the commit this pass read was made (epoch seconds): it decides,
-    /// file by file, which of two overlapping passes is newer.
-    pub at: i64,
 }
 
 impl Pass {
-    /// The record as this pass leaves it, over `cur` (the newest stored),
-    /// file by file in commit order: a file this pass read replaces the
-    /// stored one only when the stored one came from a commit no newer than
-    /// this pass's; a file a full pass's tree no longer has goes only on
-    /// the same terms. What a newer commit wrote is always kept, and
-    /// another pass's entries for other files are never touched.
+    /// The record as this pass leaves it over `cur`, the newest stored.
+    /// Only a pass at the branch's current head is applied
+    /// ([`write_pass`]), so what it read is the truth: the files it read
+    /// take its entries, and a full pass removes every file its tree no
+    /// longer has, whichever commit wrote it. Other files' entries are
+    /// kept as they are.
     pub fn apply(&self, cur: Option<&Record>) -> Record {
         let mut r = cur.cloned().unwrap_or_else(|| Record {
             repo: self.repo.clone(),
             ..Default::default()
         });
-        let ours = |r: &Record, file: &str| r.stamps.get(file).copied().unwrap_or(0) <= self.at;
-        let mut owned: BTreeSet<String> = self
-            .replaced
-            .iter()
-            .filter(|f| ours(&r, f))
-            .cloned()
-            .collect();
+        let mut owned: BTreeSet<String> = self.replaced.iter().cloned().collect();
         if let Some(tree) = &self.tree {
-            let files: BTreeSet<String> = r
-                .entries
-                .iter()
-                .map(|e| e.file.clone())
-                .chain(r.stamps.keys().cloned())
-                .collect();
             owned.extend(
-                files
-                    .into_iter()
-                    .filter(|f| !tree.contains(f) && ours(&r, f)),
+                r.entries
+                    .iter()
+                    .map(|e| e.file.clone())
+                    .filter(|f| !tree.contains(f)),
             );
         }
-        let fresh: Vec<Entry> = self
-            .fresh
-            .iter()
-            .filter(|e| owned.contains(&e.file))
-            .cloned()
-            .collect();
         let owned: Vec<String> = owned.into_iter().collect();
+        r.replace_files(&owned, self.fresh.clone());
         for f in &owned {
-            r.stamps.insert(f.clone(), self.at);
+            r.heads.remove(f);
         }
-        r.replace_files(&owned, fresh);
-        if self.at >= r.at {
-            r.at = self.at;
-            r.commit = self.commit.clone();
+        for e in &self.fresh {
+            r.heads.insert(e.file.clone(), self.commit.clone());
         }
+        let files: BTreeSet<&str> = r.entries.iter().map(|e| e.file.as_str()).collect();
+        r.heads.retain(|f, _| files.contains(f.as_str()));
+        r.commit = self.commit.clone();
         r
     }
+
+    /// The same pass moved to `head`: each file `changed` between the
+    /// commit it read and `head` is read again there (`Some` content) or
+    /// is gone (`None`). Imported symbols are kept as [`extract`] keeps them.
+    pub fn moved_to(
+        &mut self,
+        head: &str,
+        changed: &[(String, Option<String>)],
+        keep: &dyn Fn(&str) -> bool,
+    ) {
+        for (path, src) in changed.iter().filter(|(p, _)| scans(p)) {
+            self.fresh.retain(|e| &e.file != path);
+            if !self.replaced.contains(path) {
+                self.replaced.push(path.clone());
+            }
+            if let Some(src) = src {
+                self.fresh.extend(extract(path, src, keep));
+            }
+            if let Some(tree) = &mut self.tree {
+                if src.is_some() {
+                    tree.insert(path.clone());
+                } else {
+                    tree.remove(path);
+                }
+            }
+        }
+        self.commit = head.to_string();
+    }
+}
+
+/// The branch a repository's record follows: its current head, and what
+/// changed between two commits of it.
+pub trait BranchHead: Send + Sync {
+    /// The branch's head commit now.
+    fn head(&self) -> StoreFut<'_, Result<String, String>>;
+    /// The files that differ between `from` and `to`, either way (a branch
+    /// moved forward or reset back), each with its content at `to`, or
+    /// `None` when `to` doesn't have it. `Err` when it can't be told in
+    /// full (a comparison too large): the caller reads the repository again.
+    fn changed<'a>(&'a self, from: &'a str, to: &'a str) -> StoreFut<'a, Result<Changed, String>>;
 }
 
 /// How a pass's write ended.
@@ -1545,25 +1568,71 @@ impl Pass {
 pub enum Wrote {
     /// The record as stored now.
     Saved(Record),
-    /// Every try lost the race to other writes: nothing was written, and
-    /// the stored record is theirs, intact. The caller says so.
+    /// Every try lost the race to other writes or a moving branch: nothing
+    /// was written, and the stored record is theirs, intact. The caller
+    /// says so.
     Conflict,
 }
 
-/// Writes `pass` onto the newest stored record, conditioned on its
-/// version: a write that lost the race to another pass reads again and
-/// merges onto it, at most [`WRITE_TRIES`] times, so overlapping passes on
-/// one repository never drop each other's entries.
+/// Writes `pass` onto the newest stored record. The branch's current
+/// head is the authority: before each write the head is read again, and a
+/// pass whose commit isn't it never writes its view; it reads the files
+/// that changed between the two ([`Pass::moved_to`]) and tries again at
+/// the head, whether the branch moved forward or was reset back. The write
+/// itself is conditioned on the record's version, so two writers at the
+/// same head never drop each other's entries. At most [`WRITE_TRIES`]
+/// tries in all.
 pub async fn write_pass(
     store: &dyn RecordStore,
+    branch: &dyn BranchHead,
     team_id: &str,
-    pass: &Pass,
+    pass: &mut Pass,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<Wrote, String> {
+    for _ in 0..WRITE_TRIES {
+        let head = branch.head().await?;
+        if head != pass.commit {
+            let changed = branch.changed(&pass.commit, &head).await?;
+            pass.moved_to(&head, &changed, keep);
+            continue;
+        }
+        let p: &Pass = pass;
+        let out = crate::app_map::write_versioned(
+            1,
+            || store.read(team_id, &p.repo),
+            |next: Record, version| store.put(team_id, next, version),
+            |cur| Some(p.apply(cur)),
+        )
+        .await?;
+        if let Some(crate::app_map::Versioned::Written(r)) = out {
+            CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(team_id);
+            return Ok(Wrote::Saved(r));
+        }
+    }
+    Ok(Wrote::Conflict)
+}
+
+/// Empties a repository's record when its graph is turned off: no commit
+/// and no stamp, so the next full read, once it is on again, writes every
+/// file as the head has it.
+pub async fn write_off(
+    store: &dyn RecordStore,
+    team_id: &str,
+    repo: &str,
 ) -> Result<Wrote, String> {
     let out = crate::app_map::write_versioned(
         WRITE_TRIES,
-        || store.read(team_id, &pass.repo),
+        || store.read(team_id, repo),
         |next: Record, version| store.put(team_id, next, version),
-        |cur| Some(pass.apply(cur)),
+        |_| {
+            Some(Record {
+                repo: repo.to_string(),
+                ..Default::default()
+            })
+        },
     )
     .await?;
     match out {
@@ -1574,7 +1643,7 @@ pub async fn write_pass(
                 .remove(team_id);
             Ok(Wrote::Saved(r))
         }
-        Some(crate::app_map::Versioned::Kept(_)) | None => Ok(Wrote::Conflict),
+        _ => Ok(Wrote::Conflict),
     }
 }
 
@@ -2265,113 +2334,266 @@ mod tests {
     fn push(repo: &str, file: &str, src: &str) -> Pass {
         Pass {
             repo: repo.into(),
-            commit: format!("c-{file}"),
+            commit: "h2".into(),
             replaced: vec![file.into()],
             fresh: extract(file, src, &all),
             tree: None,
-            at: 100,
         }
     }
 
-    /// A full pass that read an older commit overlaps a push from a newer
-    /// one: the push's new file, and its rewrite of an old one, survive;
-    /// the full pass still removes what its own commit knew was gone.
-    #[tokio::test]
-    async fn an_older_full_pass_never_drops_a_newer_pushs_entries() {
+    /// A branch in memory: its head, and per commit pair what changed.
+    struct Branch {
+        head: std::sync::Mutex<String>,
+        changes: BTreeMap<(String, String), Changed>,
+        asked: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl Branch {
+        fn at(head: &str) -> Self {
+            Branch {
+                head: std::sync::Mutex::new(head.into()),
+                changes: BTreeMap::new(),
+                asked: Default::default(),
+            }
+        }
+    }
+
+    impl BranchHead for Branch {
+        fn head(&self) -> StoreFut<'_, Result<String, String>> {
+            let h = self.head.lock().unwrap().clone();
+            Box::pin(async move { Ok(h) })
+        }
+        fn changed<'a>(
+            &'a self,
+            from: &'a str,
+            to: &'a str,
+        ) -> StoreFut<'a, Result<Changed, String>> {
+            self.asked.lock().unwrap().push((from.into(), to.into()));
+            let got = self
+                .changes
+                .get(&(from.to_string(), to.to_string()))
+                .cloned()
+                .ok_or_else(|| "too large to compare".to_string());
+            Box::pin(async move { got })
+        }
+    }
+
+    fn keys(r: &Record) -> BTreeSet<String> {
+        r.entries.iter().map(|e| e.key.clone()).collect()
+    }
+
+    fn set(k: &[&str]) -> BTreeSet<String> {
+        k.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn stored(r: Record, v: i64) -> Mem {
+        Mem {
+            kept: std::sync::Mutex::new((Some(r), v)),
+            race: std::sync::Mutex::new(None),
+            stubborn: false,
+        }
+    }
+
+    /// The record at commit h1: src/a.ts and src/old.ts.
+    fn at_h1() -> Record {
         let mut base = rec("acme/orders-api", Vec::new());
         base.replace_files(&[], extract("src/a.ts", "app.get('/a/one', h);", &all));
         base.replace_files(
             &[],
             extract("src/old.ts", "app.get('/old/route', h);", &all),
         );
-        base.stamps = [("src/a.ts".to_string(), 50), ("src/old.ts".to_string(), 50)].into();
-        base.at = 50;
-        // The newer push (commit at 200) adds src/new.ts and rewrites src/a.ts.
+        base.commit = "h1".into();
+        base
+    }
+
+    /// A full pass that read h1 overlaps a push at h2, which added src/new.ts
+    /// and rewrote src/a.ts. The full pass never writes its h1 view: it reads
+    /// what changed up to h2 and writes at h2, so the push's entries stay.
+    #[tokio::test]
+    async fn an_older_pass_overlapping_a_newer_push_keeps_the_pushs_entries() {
         let mut newer = push("acme/orders-api", "src/new.ts", "app.get('/new/route', h);");
         newer.replaced.push("src/a.ts".into());
         newer
             .fresh
             .extend(extract("src/a.ts", "app.get('/a/two', h);", &all));
-        newer.at = 200;
-        // The full pass read commit 100: src/a.ts as it was, src/old.ts gone,
-        // src/new.ts not there yet. It loses its first race to the push.
-        let full = Pass {
+        let store = stored(at_h1(), 1);
+        *store.race.lock().unwrap() = Some(newer);
+        let mut branch = Branch::at("h2");
+        branch.changes.insert(
+            ("h1".into(), "h2".into()),
+            vec![
+                (
+                    "src/new.ts".into(),
+                    Some("app.get('/new/route', h);".into()),
+                ),
+                ("src/a.ts".into(), Some("app.get('/a/two', h);".into())),
+            ],
+        );
+        // The full pass read h1, where src/old.ts was already gone.
+        let mut full = Pass {
             repo: "acme/orders-api".into(),
-            commit: "c-100".into(),
+            commit: "h1".into(),
             replaced: vec!["src/a.ts".into()],
             fresh: extract("src/a.ts", "app.get('/a/one', h);", &all),
-            tree: Some(["src/a.ts".to_string()].into()),
-            at: 100,
+            tree: Some(set(&["src/a.ts"])),
         };
-        let store = Mem {
-            kept: std::sync::Mutex::new((Some(base), 1)),
-            race: std::sync::Mutex::new(Some(newer)),
-            stubborn: false,
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut full, &all)
+            .await
+            .unwrap()
+        else {
+            panic!("the full pass should have written at the head");
         };
-        let Wrote::Saved(r) = write_pass(&store, "t", &full).await.unwrap() else {
-            panic!("the full pass should have merged after one retry");
-        };
-        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, ["/a/two", "/new/route"].into());
-        assert_eq!(r.stamps.get("src/new.ts"), Some(&200));
-        assert_eq!(r.stamps.get("src/a.ts"), Some(&200));
-        // Gone at commit 100, written at 50: removed, and remembered as gone.
-        assert_eq!(r.stamps.get("src/old.ts"), Some(&100));
-        // The record says the newest commit it holds.
-        assert_eq!((r.commit.as_str(), r.at), ("c-src/new.ts", 200));
+        assert_eq!(keys(&r), set(&["/a/two", "/new/route"]));
+        assert_eq!(r.commit, "h2");
+        assert_eq!(r.heads.get("src/new.ts").map(String::as_str), Some("h2"));
     }
 
-    /// Two passes on one repository overlap: each keeps the other's entries.
+    /// The branch is reset from h2 back to h1: a pass at h1 is the head's
+    /// truth and replaces what the discarded commit wrote.
+    #[tokio::test]
+    async fn a_reset_to_an_older_commit_replaces_newer_entries() {
+        let mut h2 = at_h1();
+        h2.replace_files(
+            &["src/a.ts".into()],
+            extract("src/a.ts", "app.get('/a/two', h);", &all),
+        );
+        h2.replace_files(
+            &[],
+            extract("src/new.ts", "app.get('/new/route', h);", &all),
+        );
+        h2.commit = "h2".into();
+        let store = stored(h2, 3);
+        let branch = Branch::at("h1");
+        let mut full = Pass {
+            repo: "acme/orders-api".into(),
+            commit: "h1".into(),
+            replaced: vec!["src/a.ts".into(), "src/old.ts".into()],
+            fresh: [
+                extract("src/a.ts", "app.get('/a/one', h);", &all),
+                extract("src/old.ts", "app.get('/old/route', h);", &all),
+            ]
+            .concat(),
+            tree: Some(set(&["src/a.ts", "src/old.ts"])),
+        };
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut full, &all)
+            .await
+            .unwrap()
+        else {
+            panic!("a pass at the head always writes");
+        };
+        assert_eq!(keys(&r), set(&["/a/one", "/old/route"]));
+        assert_eq!(r.commit, "h1");
+        assert!(branch.asked.lock().unwrap().is_empty());
+    }
+
+    /// Turned off, then on: the off record has no commit and no stamps, and
+    /// the first full read after it writes every file.
+    #[tokio::test]
+    async fn off_then_on_rebuilds_every_file() {
+        let store = stored(at_h1(), 2);
+        let Wrote::Saved(off) = write_off(&store, "t", "acme/orders-api").await.unwrap() else {
+            panic!("off is written");
+        };
+        assert!(off.entries.is_empty() && off.commit.is_empty() && off.heads.is_empty());
+        let branch = Branch::at("h1");
+        let mut on = Pass {
+            repo: "acme/orders-api".into(),
+            commit: "h1".into(),
+            replaced: vec!["src/a.ts".into(), "src/old.ts".into()],
+            fresh: [
+                extract("src/a.ts", "app.get('/a/one', h);", &all),
+                extract("src/old.ts", "app.get('/old/route', h);", &all),
+            ]
+            .concat(),
+            tree: Some(set(&["src/a.ts", "src/old.ts"])),
+        };
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut on, &all)
+            .await
+            .unwrap()
+        else {
+            panic!("on is written");
+        };
+        assert_eq!(keys(&r), set(&["/a/one", "/old/route"]));
+    }
+
+    /// The head moves while a pass runs: the pass reads what changed and
+    /// writes at the new head; no write ever carries its stale view. A move
+    /// it can't compare writes nothing and says so.
+    #[tokio::test]
+    async fn a_moved_head_triggers_a_reread_not_a_stale_write() {
+        let store = stored(at_h1(), 1);
+        let mut branch = Branch::at("h3");
+        branch.changes.insert(
+            ("h1".into(), "h3".into()),
+            vec![("src/old.ts".into(), None)],
+        );
+        let mut push1 = push("acme/orders-api", "src/a.ts", "app.get('/a/two', h);");
+        push1.commit = "h1".into();
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut push1, &all)
+            .await
+            .unwrap()
+        else {
+            panic!("written at the head");
+        };
+        assert_eq!(
+            branch.asked.lock().unwrap().clone(),
+            vec![("h1".to_string(), "h3".to_string())]
+        );
+        assert_eq!(r.commit, "h3");
+        assert_eq!(keys(&r), set(&["/a/two"]));
+        // Nothing stored ever carried the h1 view after the move.
+        assert_eq!(store.kept.lock().unwrap().0.as_ref().unwrap().commit, "h3");
+        // A move that can't be compared: an error, and nothing written.
+        let before = store.kept.lock().unwrap().clone();
+        let mut stale = push("acme/orders-api", "src/a.ts", "app.get('/a/three', h);");
+        stale.commit = "h0".into();
+        assert!(write_pass(&store, &branch, "t", &mut stale, &all)
+            .await
+            .is_err());
+        assert_eq!(store.kept.lock().unwrap().clone(), before);
+    }
+
+    /// Two passes at the head overlap: each keeps the other's entries.
     #[tokio::test]
     async fn interleaved_passes_keep_both_passes_entries() {
-        let base = rec(
+        let mut base = rec(
             "acme/orders-api",
             extract("src/a.ts", "app.get('/a/one', h);", &all),
         );
-        let store = Mem {
-            kept: std::sync::Mutex::new((Some(base), 1)),
-            race: std::sync::Mutex::new(Some(push(
-                "acme/orders-api",
-                "src/b.ts",
-                "app.get('/b/two', h);",
-            ))),
-            stubborn: false,
-        };
-        let ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
-        let Wrote::Saved(r) = write_pass(&store, "t", &ours).await.unwrap() else {
+        base.commit = "h2".into();
+        let store = stored(base, 1);
+        *store.race.lock().unwrap() =
+            Some(push("acme/orders-api", "src/b.ts", "app.get('/b/two', h);"));
+        let branch = Branch::at("h2");
+        let mut ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
+        let Wrote::Saved(r) = write_pass(&store, &branch, "t", &mut ours, &all)
+            .await
+            .unwrap()
+        else {
             panic!("the pass should have been written after one retry");
         };
-        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, ["/a/one", "/b/two", "/c/three"].into());
-        let stored = store.kept.lock().unwrap().clone();
-        assert_eq!(stored.0.unwrap(), r);
-        assert_eq!(stored.1, 3);
-        // A full pass drops only files no longer in its tree.
-        let mut full = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
-        full.tree = Some(["src/b.ts".to_string(), "src/c.ts".to_string()].into());
-        let Wrote::Saved(r) = write_pass(&store, "t", &full).await.unwrap() else {
-            panic!("no race this time");
-        };
-        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, ["/b/two", "/c/three"].into());
+        assert_eq!(keys(&r), set(&["/a/one", "/b/two", "/c/three"]));
+        let kept = store.kept.lock().unwrap().clone();
+        assert_eq!((kept.0.unwrap(), kept.1), (r, 3));
     }
 
     /// A conflict that outlasts the tries writes nothing: the stored record
     /// is the other writer's, intact, and the caller is told.
     #[tokio::test]
     async fn a_conflict_past_the_tries_leaves_the_stored_record_intact() {
-        let base = rec(
+        let mut base = rec(
             "acme/orders-api",
             extract("src/a.ts", "app.get('/a/one', h);", &all),
         );
-        let store = Mem {
-            kept: std::sync::Mutex::new((Some(base.clone()), 4)),
-            race: std::sync::Mutex::new(None),
-            stubborn: true,
-        };
-        let ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
+        base.commit = "h2".into();
+        let mut store = stored(base.clone(), 4);
+        store.stubborn = true;
+        let branch = Branch::at("h2");
+        let mut ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
         assert_eq!(
-            write_pass(&store, "t", &ours).await.unwrap(),
+            write_pass(&store, &branch, "t", &mut ours, &all)
+                .await
+                .unwrap(),
             Wrote::Conflict
         );
         assert_eq!(store.kept.lock().unwrap().clone(), (Some(base), 4));
