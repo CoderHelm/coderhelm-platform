@@ -255,7 +255,7 @@ fn a_limit_wait_wakes_when_the_limit_allows_runs_again() {
 fn a_reopened_change_takes_its_run_back() {
     assert!(!CHANGE_WAIT.contains("then press Retry"));
     assert!(CHANGE_WAIT.contains("action: cw::closed_action(&dep),"));
-    assert!(CHANGE_WAIT.contains("out.resumed += check_closed(state).await;"));
+    assert!(CHANGE_WAIT.contains("out.resumed += check_closed(state, team, repo, pr).await;"));
     assert_eq!(
         common::change_wait::after_close(Some(("open", false))),
         Some(common::change_wait::AfterClose::Reopened)

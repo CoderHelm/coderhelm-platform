@@ -98,6 +98,16 @@ pub async fn run(state: &WorkerState, msg: AlertEpisodeCheckMessage) {
     match applied.decision {
         Decision::Cleared(ended) => {
             episodes::post_cleared(&posting, &msg.team_id, &ended).await;
+            // The recovery is final: its run waiting on a person closes the
+            // way a recovery posted at once closes it (the gateway's
+            // `run_wake::alert_delivery` takes the same path).
+            common::run_wake::alert_cleared(
+                &state.dynamo,
+                &state.config.runs_table_name,
+                &msg.team_id,
+                &common::run_wake::alert_ticket_id(&msg.fingerprint),
+            )
+            .await;
         }
         Decision::Remind => {
             let Some(ep) = applied.episode else { return };
