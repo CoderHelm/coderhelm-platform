@@ -279,6 +279,7 @@ pub mod pr_layout;
 pub mod pr_needs;
 /// What happened to a PR CoderHelm opened, read from GitHub.
 pub mod pr_outcome;
+pub mod pr_overview;
 /// The last read of a description before it is saved, verified.
 pub mod pr_reader;
 pub mod pr_record;
