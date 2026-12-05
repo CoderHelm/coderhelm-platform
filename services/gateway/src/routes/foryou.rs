@@ -1,0 +1,1818 @@
+//! `GET /api/foryou`: one person's own page, read for the session's user
+//! only. No route here takes a user: every read and write is keyed by the
+//! session's team and the session's user.
+//!
+//! What it joins, all of it already read elsewhere (nothing forked):
+//!
+//! - **Pull requests** from the records `GET /api/prs` reads
+//!   (`prs::read_all`, `common::pr_view::rows`), grouped by whose turn it is
+//!   (`common::foryou::pr_group`): reviews asked of you, your pull requests
+//!   returned to you, and yours waiting on someone else.
+//! - **CoderHelm's runs, held tool calls and Jira** from
+//!   `chat_work_needs::gather`, the same function Chat's "what needs me"
+//!   uses, with the person's linked Jira account (never an email match).
+//! - **The open sprint** from the team's Jira app (`sprint` read, the
+//!   account id written into the JQL), with a fit band per ticket
+//!   (`common::foryou::fit`).
+//! - **Private stats**: what waits on you, your pull requests waiting on
+//!   others, and your median review turnaround from the pull request
+//!   history. Nothing is ranked or compared with anyone.
+//! - **Suggestions**, one per row, with their lifecycle
+//!   (`common::foryou::reconcile`).
+//!
+//! The heavy reads are kept for 30 seconds per installation, team and user
+//! ([`READS`]); the person's own settings are read fresh on every call.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::{extract::State, http::StatusCode, Extension, Json};
+use common::foryou::{self, Band, Evidence, Mark, Prefs, Standing, Suggestion, TicketFacts};
+use common::pr_history::History;
+use common::pr_view::Row;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::warn;
+
+use super::chat_work_needs as needs;
+use super::foryou_link::user_of;
+use super::run_checks::{read_key, TtlCache};
+use crate::models::Claims;
+use crate::AppState;
+
+pub type Item = HashMap<String, AttributeValue>;
+
+/// How long one person's heavy reads are reused.
+const READ_TTL: Duration = Duration::from_secs(30);
+/// How far the history is read: expertise for review suggestions.
+const HISTORY_DAYS: i64 = 90;
+
+/// One person's heavy reads, keyed by
+/// `read_key(installation_id, "foryou#<team>#<user>")`: never shared
+/// between people or teams.
+static READS: LazyLock<TtlCache<Arc<Reads>>> = LazyLock::new(TtlCache::new);
+
+/// What the Jira app said about the person's open sprint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sprint {
+    Ok(Vec<Value>),
+    /// The person hasn't linked a Jira account.
+    NotLinked,
+    /// The team's Jira isn't connected (why).
+    NotConnected(String),
+    /// The site runs an app from before the sprint read.
+    Old,
+    Failed(String),
+}
+
+/// Everything read for one person, besides their settings.
+#[derive(Debug, Clone)]
+pub struct Reads {
+    pub report: needs::Report,
+    pub runs: Vec<Item>,
+    pub sprint: Sprint,
+    pub history: Vec<History>,
+    pub given: BTreeMap<String, foryou::Given>,
+    pub seen_users: Vec<foryou::SeenJiraUser>,
+    pub sources: Vec<Value>,
+    pub site: String,
+    pub read_at: i64,
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn st<'a>(item: &'a Item, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+fn parse_time(s: &str) -> i64 {
+    needs::parse_time(s).map(|t| t.timestamp()).unwrap_or(0)
+}
+
+fn iso(t: i64) -> Option<String> {
+    common::pr_view::rfc3339(t)
+}
+
+// ── The person's settings ───────────────────────────────────────────────────
+
+/// The person's settings, or the defaults.
+pub async fn read_prefs(state: &AppState, team: &str, user: &str) -> (Prefs, Option<i64>) {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(team.into()))
+        .key("sk", AttributeValue::S(foryou::user_sk(user)))
+        .consistent_read(true)
+        .send()
+        .await;
+    let Ok(Some(item)) = r.map(|o| o.item) else {
+        return (Prefs::default(), None);
+    };
+    let v = item
+        .get("v")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok());
+    let prefs = item
+        .get("doc")
+        .and_then(|d| d.as_s().ok())
+        .and_then(|d| serde_json::from_str(d).ok())
+        .unwrap_or_default();
+    (prefs, v)
+}
+
+/// Writes the settings with a version check; `false` when someone else
+/// wrote first (the caller reads again).
+async fn write_prefs(
+    state: &AppState,
+    team: &str,
+    user: &str,
+    prefs: &Prefs,
+    v: Option<i64>,
+) -> Result<bool, StatusCode> {
+    let doc = serde_json::to_string(prefs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let next = v.unwrap_or(0) + 1;
+    let mut put = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(team.into()))
+        .item("sk", AttributeValue::S(foryou::user_sk(user)))
+        .item("doc", AttributeValue::S(doc))
+        .item("v", AttributeValue::N(next.to_string()));
+    put = match v {
+        Some(old) => put
+            .condition_expression("v = :old")
+            .expression_attribute_values(":old", AttributeValue::N(old.to_string())),
+        None => put.condition_expression("attribute_not_exists(sk)"),
+    };
+    match put.send().await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
+        {
+            Ok(false)
+        }
+        Err(e) => {
+            warn!(error = %e, "For you: settings not written");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// Changes the session user's settings: read, change, write with a version
+/// check, a few tries.
+pub async fn update_prefs<T>(
+    state: &AppState,
+    claims: &Claims,
+    mut change: impl FnMut(&mut Prefs) -> Result<T, String>,
+) -> Result<(Prefs, T), StatusCode> {
+    let user = user_of(claims);
+    for _ in 0..4 {
+        let (mut prefs, v) = read_prefs(state, &claims.team_id, &user).await;
+        let out = change(&mut prefs).map_err(|_| StatusCode::BAD_REQUEST)?;
+        prefs.tidy(now());
+        if write_prefs(state, &claims.team_id, &user, &prefs, v).await? {
+            return Ok((prefs, out));
+        }
+    }
+    Err(StatusCode::CONFLICT)
+}
+
+// ── Reads ───────────────────────────────────────────────────────────────────
+
+/// `gather`'s store with the runs already read (the page reads them once,
+/// for its own lists too).
+struct Prefetched<'a> {
+    runs: Result<Vec<Item>, String>,
+    inner: needs::Dynamo<'a>,
+}
+
+#[async_trait::async_trait]
+impl needs::Store for Prefetched<'_> {
+    async fn runs(&self, _team: &str) -> Result<Vec<Item>, String> {
+        self.runs.clone()
+    }
+    async fn approvals(&self, team: &str) -> Result<Vec<Value>, String> {
+        self.inner.approvals(team).await
+    }
+    async fn jira_link(&self, _team: &str, _user: &str) -> Option<String> {
+        // The caller passes the link it read; nothing is looked up here.
+        None
+    }
+}
+
+/// Asks the team's Jira app for the person's open sprint.
+pub async fn ask_sprint(
+    http: &dyn common::mcp_remote::http::Http,
+    app: &super::chat_work_tickets::JiraApp,
+    account: &str,
+) -> Sprint {
+    use common::mcp_remote::http::{HttpRequest, Limit};
+    let body = json!({ "forge_secret": app.secret, "sprint": { "account_id": account } });
+    let r = match http
+        .send(HttpRequest::json(&app.issues_url, &body, Limit::Metadata))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Sprint::Failed(format!("Jira couldn't be reached: {e}")),
+    };
+    if r.status != 200 {
+        return Sprint::Failed(format!("Jira's app answered {}", r.status));
+    }
+    let Some(v) = r.json() else {
+        return Sprint::Failed("Jira's app sent something unreadable".into());
+    };
+    if !v["sprint"].is_object() {
+        return Sprint::Old;
+    }
+    if v["sprint"]["found"] != true {
+        return Sprint::Failed(
+            v["sprint"]["why"]
+                .as_str()
+                .unwrap_or("the sprint couldn't be read")
+                .to_string(),
+        );
+    }
+    Sprint::Ok(v["issues"].as_array().cloned().unwrap_or_default())
+}
+
+async fn given_rows(state: &AppState, team: &str) -> BTreeMap<String, foryou::Given> {
+    let mut out = BTreeMap::new();
+    let Ok(r) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.into()))
+        .expression_attribute_values(":s", AttributeValue::S(foryou::GIVE_PREFIX.into()))
+        .send()
+        .await
+    else {
+        return out;
+    };
+    for i in r.items() {
+        if let Some(g) = i
+            .get("doc")
+            .and_then(|d| d.as_s().ok())
+            .and_then(|d| serde_json::from_str::<foryou::Given>(d).ok())
+        {
+            out.insert(g.ticket.clone(), g);
+        }
+    }
+    out
+}
+
+/// The heavy reads for one person, from the short cache or fresh.
+pub async fn reads(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    jira_account: Option<&str>,
+) -> Arc<Reads> {
+    let installation = super::api::get_team_installation_id(state, &claims.team_id)
+        .await
+        .unwrap_or(0);
+    let user = user_of(claims);
+    let key = read_key(installation, &format!("foryou#{}#{user}", claims.team_id));
+    let at = Instant::now();
+    if let Some(hit) = READS.get(&key, at) {
+        return hit;
+    }
+    let team = claims.team_id.as_str();
+    let holder = super::roles::holder_for(state, claims).await;
+    let open = {
+        let auds = crate::bases::audiences(state, team).await;
+        let who = crate::bases::Asker {
+            holder: &holder,
+            email: &claims.email,
+        };
+        crate::bases::decide_all(&who, &auds, None)
+    };
+    let readable = crate::bases::readable_kinds(&holder, &open);
+    let dynamo = needs::Dynamo { state };
+    let (runs, jira) = tokio::join!(
+        async {
+            if readable.contains(&"runs") {
+                needs::Store::runs(&dynamo, team).await
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        super::chat_work_tickets::load(state, team),
+    );
+    let store = Prefetched {
+        runs: runs.clone(),
+        inner: needs::Dynamo { state },
+    };
+    let http = common::mcp_remote::http::GuardedHttps;
+    let src = needs::Sources {
+        team,
+        store: &store,
+        http: &http,
+        jira: jira.app.as_ref(),
+        jira_off: jira.off_words(),
+        // Pull requests come from the records, which cost no GitHub calls.
+        github: None,
+        repos: &[],
+        readable: &readable,
+        budget: needs::SOURCE_BUDGET,
+    };
+    let me = needs::Me {
+        user: claims.sub.clone(),
+        email: claims.email.trim().to_string(),
+        github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
+        jira_id: jira_account.map(str::to_string),
+        is_admin: matches!(claims.role.as_str(), "admin" | "owner"),
+    };
+    let t = now();
+    let sprint_fut = async {
+        if !readable.contains(&"tickets") {
+            return Sprint::NotConnected("your role can't see tickets".into());
+        }
+        let Some(app) = jira.app.as_ref() else {
+            return Sprint::NotConnected(jira.off_words().to_string());
+        };
+        let Some(account) = jira_account else {
+            return Sprint::NotLinked;
+        };
+        match tokio::time::timeout(needs::SOURCE_BUDGET, ask_sprint(&http, app, account)).await {
+            Ok(s) => s,
+            Err(_) => Sprint::Failed("Jira didn't answer in time".into()),
+        }
+    };
+    let (report, sprint, history, given, seen_users) = tokio::join!(
+        Box::pin(needs::gather(&src, me, chrono::Utc::now())),
+        sprint_fut,
+        async {
+            common::pr_history::all_since(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                team,
+                t - HISTORY_DAYS * 86_400,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "For you: history not read");
+                Vec::new()
+            })
+        },
+        given_rows(state, team),
+        async {
+            if jira_account.is_none() {
+                super::foryou_link::seen_jira_users(state, team).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let mut sources: Vec<Value> = report
+        .sources
+        .iter()
+        .filter(|s| s.name != "GitHub")
+        .map(|s| match &s.read {
+            needs::Read::Ok(_) => json!({"name": s.name, "read": "ok", "detail": ""}),
+            needs::Read::Failed(e) => json!({"name": s.name, "read": "failed", "detail": e}),
+            needs::Read::Off(w) => json!({"name": s.name, "read": "off", "detail": w}),
+        })
+        .collect();
+    sources.push(match &sprint {
+        Sprint::Ok(_) => json!({"name": "Sprint", "read": "ok", "detail": ""}),
+        Sprint::NotLinked => json!({"name": "Sprint", "read": "off", "detail": needs::NOT_LINKED}),
+        Sprint::NotConnected(w) => json!({"name": "Sprint", "read": "off", "detail": w}),
+        Sprint::Old => json!({"name": "Sprint", "read": "old", "detail": "the team's Jira app is an older version that can't read a sprint; an admin updates it in Atlassian Administration"}),
+        Sprint::Failed(e) => json!({"name": "Sprint", "read": "failed", "detail": e}),
+    });
+    let v = Arc::new(Reads {
+        report,
+        runs: runs.unwrap_or_default(),
+        sprint,
+        history,
+        given,
+        seen_users,
+        sources,
+        site: jira
+            .app
+            .as_ref()
+            .map(|a| a.site.clone())
+            .unwrap_or_default(),
+        read_at: t,
+    });
+    READS.put(key, v.clone(), READ_TTL, at);
+    v
+}
+
+/// Forgets one person's reads (after they give a ticket, so the next read
+/// shows it).
+pub async fn forget(state: &AppState, claims: &Claims) {
+    let installation = super::api::get_team_installation_id(state, &claims.team_id)
+        .await
+        .unwrap_or(0);
+    let key = read_key(
+        installation,
+        &format!("foryou#{}#{}", claims.team_id, user_of(claims)),
+    );
+    READS.put(key, Arc::new(empty_reads()), Duration::ZERO, Instant::now());
+}
+
+fn empty_reads() -> Reads {
+    Reads {
+        report: needs::Report::default(),
+        runs: Vec::new(),
+        sprint: Sprint::NotLinked,
+        history: Vec::new(),
+        given: BTreeMap::new(),
+        seen_users: Vec::new(),
+        sources: Vec::new(),
+        site: String::new(),
+        read_at: 0,
+    }
+}
+
+// ── The page, pure ──────────────────────────────────────────────────────────
+
+/// Who the page is for.
+#[derive(Debug, Clone, Default)]
+pub struct Viewer {
+    pub user: String,
+    pub name: String,
+    pub email: String,
+    pub github: Option<String>,
+    pub jira: Option<String>,
+    pub jira_name: String,
+}
+
+/// One sprint ticket, read from the Jira app.
+#[derive(Debug, Clone, Default)]
+pub struct SprintTicket {
+    pub key: String,
+    pub title: String,
+    pub status: String,
+    pub category: String,
+    pub priority: String,
+    pub issue_type: String,
+    pub labels: Vec<String>,
+    pub components: Vec<String>,
+    pub points: Option<f64>,
+    pub description: String,
+    pub sprint_name: String,
+    pub sprint_end: String,
+}
+
+pub fn sprint_ticket(v: &Value) -> SprintTicket {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    };
+    SprintTicket {
+        key: s("key"),
+        title: s("summary"),
+        status: s("status"),
+        category: s("status_category"),
+        priority: s("priority"),
+        issue_type: s("type"),
+        labels: list("labels"),
+        components: list("components"),
+        points: v["points"].as_f64(),
+        description: s("description"),
+        sprint_name: v["sprint"]["name"].as_str().unwrap_or("").to_string(),
+        sprint_end: v["sprint"]["end_date"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// The repositories a ticket would change, and how that is known: a
+/// `coderhelm:<owner/repo>` label, the ticket naming a repository, or where
+/// this project's earlier runs went.
+pub fn repo_hints(
+    t: &SprintTicket,
+    team_repos: &[String],
+    runs: &[Item],
+) -> (Vec<String>, &'static str) {
+    let pinned: Vec<String> = t
+        .labels
+        .iter()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(p, r)| p.eq_ignore_ascii_case("coderhelm") && r.contains('/'))
+        .map(|(_, r)| r.to_string())
+        .collect();
+    if !pinned.is_empty() {
+        return (pinned, "label");
+    }
+    let text = format!("{} {}", t.title, t.description).to_ascii_lowercase();
+    let named: Vec<String> = team_repos
+        .iter()
+        .filter(|r| {
+            let r = r.to_ascii_lowercase();
+            text.contains(&r)
+        })
+        .cloned()
+        .collect();
+    if !named.is_empty() {
+        return (named, "ticket");
+    }
+    let project = t.key.split('-').next().unwrap_or("");
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in runs {
+        let tk = st(r, "ticket_id");
+        let repo = st(r, "repo");
+        if !project.is_empty() && !repo.is_empty() && tk.starts_with(&format!("{project}-")) {
+            *counts.entry(repo.to_string()).or_default() += 1;
+        }
+    }
+    let mut best: Vec<(usize, String)> = counts.into_iter().map(|(r, n)| (n, r)).collect();
+    best.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    match best.first() {
+        Some((n, r)) if *n >= 2 => (vec![r.clone()], "history"),
+        _ => (Vec::new(), ""),
+    }
+}
+
+/// Repositories whose pull requests run a test check, with that check's
+/// name (from the records' check attempts).
+pub fn test_checks(recs: &[common::pr_record::PrRecord]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for r in recs {
+        for c in &r.check_attempts {
+            let n = c.name.to_ascii_lowercase();
+            if ["test", "spec", "jest", "pytest", "vitest", "e2e"]
+                .iter()
+                .any(|w| n.contains(w))
+            {
+                out.entry(r.repo.clone()).or_insert_with(|| c.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A run's stage on the page's bar.
+pub fn stage_of(item: &Item) -> (&'static str, String) {
+    let status = st(item, "status");
+    if status == common::run_status::NEEDS_INPUT {
+        return ("waiting", "Waiting on you".into());
+    }
+    match st(item, "current_pass") {
+        "" | "triage" | "plan" => ("planning", "Planning".into()),
+        "ci" | "ci_fix" | "fix_ci" => ("ci", "CI".into()),
+        "feedback" | "fix_round" => ("coding", "Addressing review".into()),
+        _ => ("coding", "Coding".into()),
+    }
+}
+
+fn first_person(from: &[String]) -> Option<String> {
+    from.iter()
+        .find_map(|f| f.strip_prefix("person:"))
+        .map(str::to_string)
+}
+
+fn pr_label(state: &str) -> (&'static str, &'static str) {
+    match state {
+        "needs_review" | "needs_reviewer" => ("Review requested", "Review"),
+        "re_review" => ("Review again", "Review"),
+        "needs_code_owner" => ("Code owner review", "Review"),
+        "checks_failing" => ("Checks failing", "Open checks"),
+        "changes_requested" => ("Changes requested", "See comments"),
+        "conflicts" => ("Conflicts", "Resolve"),
+        "open_threads" => ("Open conversations", "Reply"),
+        "ready_to_merge" | "ready_auto_merge" => ("Ready to merge", "Merge"),
+        "needs_decision" => ("Decision needed", "Decide"),
+        _ => ("Your turn", "Open"),
+    }
+}
+
+fn pr_href(row: &Row, action: &str) -> String {
+    match action {
+        "Review" | "Merge" | "Decide" => {
+            let q = format!(
+                "repo={}&number={}",
+                urlencoding::encode(&row.repo),
+                row.number
+            );
+            match row.coderhelm.as_ref().and_then(|c| c.run_id.clone()) {
+                Some(run) => format!("/inbox/pr?{q}&run={}", urlencoding::encode(&run)),
+                None => format!("/inbox/pr?{q}"),
+            }
+        }
+        "Open checks" => format!("{}/checks", row.url),
+        _ => row.url.clone(),
+    }
+}
+
+fn since_of(row: &Row) -> String {
+    row.waiting_since
+        .clone()
+        .or_else(|| row.next.since.clone())
+        .or_else(|| row.updated_at.clone())
+        .unwrap_or_default()
+}
+
+/// A ticket key at the start of a need's "what" ("BOOK-101 Store ...").
+fn key_of(what: &str) -> Option<String> {
+    let w = what.split_whitespace().next()?;
+    super::chat_work_tickets::valid_key(w).then(|| w.to_string())
+}
+
+/// Everything the page builds from, read and pure.
+pub struct Input<'a> {
+    pub viewer: &'a Viewer,
+    pub rows: &'a [Row],
+    pub records: &'a [common::pr_record::PrRecord],
+    pub reads: &'a Reads,
+    pub team_repos: &'a [String],
+    pub layout: foryou::Layout,
+    pub now: i64,
+}
+
+/// The page, for one person, from what was read. Changes `prefs` only in
+/// what the suggestions' lifecycle keeps (`shown`, re-shown dismissals).
+pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
+    let v = input.viewer;
+    let now = input.now;
+    let login = v.github.clone().unwrap_or_default();
+    let reads = input.reads;
+    let mut needs_out: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut waiting: Vec<Value> = Vec::new();
+    let mut later: Vec<Value> = Vec::new();
+
+    let mut place = |group: &'static str, item: Value, since: &str, later: &mut Vec<Value>| {
+        let key = item["key"].as_str().unwrap_or("").to_string();
+        match foryou::standing(prefs.marks.get(&key), since, now) {
+            Standing::Open => match group {
+                "waiting" => waiting.push(item),
+                g => needs_out.entry(g).or_default().push(item),
+            },
+            Standing::Snoozed(until) => {
+                let mut it = item;
+                it["snoozed_until"] = json!(iso(until));
+                it["later"] = json!("snoozed");
+                later.push(it);
+            }
+            Standing::Done => {}
+        }
+    };
+
+    // Pull requests.
+    for row in input.rows {
+        let Some(g) = foryou::pr_group(row, &login) else {
+            continue;
+        };
+        let since = since_of(row);
+        let key = format!("pr:{}#{}", row.repo, row.number);
+        let by_coderhelm = row.author.coderhelm;
+        match g {
+            foryou::PrGroup::Reviews | foryou::PrGroup::Returned => {
+                let (label, action) = pr_label(&row.state);
+                let who = if g == foryou::PrGroup::Reviews {
+                    Some(row.author.login.clone())
+                } else {
+                    row.reviews
+                        .changes_requested_by
+                        .first()
+                        .cloned()
+                        .or_else(|| first_person(&row.next.from))
+                        .filter(|p| !p.eq_ignore_ascii_case(&login))
+                };
+                let item = json!({
+                    "key": key,
+                    "group": if g == foryou::PrGroup::Reviews { "reviews" } else { "returned" },
+                    "kind": row.state,
+                    "label": label,
+                    "where": format!("{}#{}", row.repo, row.number),
+                    "title": row.title,
+                    "why": row.next.text,
+                    "since": since,
+                    "who": who,
+                    "by_coderhelm": by_coderhelm,
+                    "action": {"label": action, "href": pr_href(row, action)},
+                    "href": row.url,
+                    "pr": {"repo": row.repo, "number": row.number},
+                    "run_id": row.coderhelm.as_ref().and_then(|c| c.run_id.clone()),
+                });
+                let group = if g == foryou::PrGroup::Reviews {
+                    "reviews"
+                } else {
+                    "returned"
+                };
+                place(group, item, &since, &mut later);
+            }
+            foryou::PrGroup::Waiting => {
+                let next_who = first_person(&row.next.from);
+                let item = json!({
+                    "key": key,
+                    "where": format!("{}#{}", row.repo, row.number),
+                    "title": row.title,
+                    "next": {
+                        "who": next_who,
+                        "what": row.state_label.to_lowercase(),
+                        "text": row.next.text,
+                        "turn": row.turn,
+                    },
+                    "since": since,
+                    "by_coderhelm": by_coderhelm,
+                    "href": row.url,
+                    "nudge_href": row.url,
+                    "pr": {"repo": row.repo, "number": row.number},
+                });
+                place("waiting", item, &since, &mut later);
+            }
+        }
+    }
+
+    // CoderHelm asks you (from gather), and Jira's FYI.
+    let mut sprint_keys: BTreeSet<String> = BTreeSet::new();
+    let tickets: Vec<SprintTicket> = match &reads.sprint {
+        Sprint::Ok(list) => list.iter().map(sprint_ticket).collect(),
+        _ => Vec::new(),
+    };
+    for t in &tickets {
+        sprint_keys.insert(t.key.clone());
+    }
+    for n in &reads.report.needs {
+        if !n.urgency.is_need() {
+            continue;
+        }
+        match n.kind {
+            "run" => {
+                let run_id = n
+                    .link
+                    .split("id=")
+                    .nth(1)
+                    .map(|s| s.split('&').next().unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                let is_plan = n.detail.contains(foryou::PLAN_QUESTION);
+                let question = n
+                    .detail
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(['-', '1', '.', ' '])
+                    .to_string();
+                let label = if is_plan {
+                    "Plan to approve"
+                } else if n.action.starts_with("Answer") {
+                    "Question"
+                } else {
+                    "Waiting on you"
+                };
+                let ticket = key_of(&n.what);
+                let title = match &ticket {
+                    Some(k) => n.what.trim_start_matches(k.as_str()).trim().to_string(),
+                    None => n.what.clone(),
+                };
+                let where_ = [ticket.clone().unwrap_or_default(), n.loc.clone()]
+                    .into_iter()
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} ");
+                let kind = if is_plan {
+                    "plan"
+                } else if label == "Question" {
+                    "question"
+                } else {
+                    "wait"
+                };
+                let why = if question.is_empty() {
+                    n.action.clone()
+                } else if is_plan {
+                    "CoderHelm wrote the plan and waits for your OK before coding.".to_string()
+                } else {
+                    format!("CoderHelm asks: {question}")
+                };
+                let action = match kind {
+                    "plan" => "Review plan",
+                    "question" => "Answer",
+                    _ => "Open",
+                };
+                let href = if run_id.is_empty() {
+                    n.link.clone()
+                } else {
+                    format!("/inbox/answer?run={}", urlencoding::encode(&run_id))
+                };
+                let item = json!({
+                    "key": format!("run:{run_id}"),
+                    "group": "asks",
+                    "kind": kind,
+                    "label": label,
+                    "where": where_,
+                    "title": title,
+                    "why": why,
+                    "since": n.since,
+                    "who": Value::Null,
+                    "by_coderhelm": true,
+                    "action": {"label": action, "href": href},
+                    "href": n.link,
+                    "run_id": run_id,
+                    "ticket": ticket,
+                });
+                place("asks", item, &n.since.clone(), &mut later);
+            }
+            "record" => {
+                let why = if n.detail.is_empty() {
+                    n.action.clone()
+                } else {
+                    format!("CoderHelm asks to {}", n.detail.trim_end_matches('.'))
+                };
+                let item = json!({
+                    "key": format!("approval:{}:{}", n.what, n.since),
+                    "group": "asks",
+                    "kind": "approval",
+                    "label": "Approval",
+                    "where": n.loc,
+                    "title": n.what,
+                    "why": why,
+                    "since": n.since,
+                    "who": Value::Null,
+                    "by_coderhelm": true,
+                    "action": {"label": "Review and approve", "href": n.link},
+                    "href": n.link,
+                });
+                place("asks", item, &n.since.clone(), &mut later);
+            }
+            "ticket" => {
+                let key = key_of(&n.what).unwrap_or_default();
+                if sprint_keys.contains(&key) && !n.action.starts_with("Reply") {
+                    continue;
+                }
+                let fyi = n.action.starts_with("Reply");
+                later.push(json!({
+                    "key": format!("jira:{key}"),
+                    "later": if fyi { "fyi" } else { "not_in_sprint" },
+                    "title": n.what.trim_start_matches(key.as_str()).trim(),
+                    "where": key,
+                    "why": n.action,
+                    "since": n.since,
+                    "href": n.link,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    // CoderHelm working for you.
+    let me_needs = needs::Me {
+        user: v.user.clone(),
+        email: v.email.clone(),
+        github: v.github.clone(),
+        jira_id: v.jira.clone(),
+        is_admin: false,
+    };
+    let mine: Vec<String> = sprint_keys.iter().cloned().collect();
+    let mut working: Vec<Value> = Vec::new();
+    let mut runs_by_ticket: BTreeMap<String, &Item> = BTreeMap::new();
+    for r in &reads.runs {
+        let tk = st(r, "ticket_id");
+        if !tk.is_empty() {
+            let newer = runs_by_ticket
+                .get(tk)
+                .is_none_or(|o| st(o, "created_at") < st(r, "created_at"));
+            if newer {
+                runs_by_ticket.insert(tk.to_string(), r);
+            }
+        }
+        let status = st(r, "status");
+        let active = common::pr_view::RUN_ACTIVE.contains(&status)
+            || status == common::run_status::NEEDS_INPUT;
+        let given_to_me = reads.given.get(tk).is_some_and(|g| g.owner == v.user);
+        if !active || !(needs::run_is_mine(r, &me_needs, &mine) || given_to_me) {
+            continue;
+        }
+        let (stage, stage_label) = stage_of(r);
+        let id = st(r, "run_id");
+        let pr = st(r, "pr_url");
+        working.push(json!({
+            "run_id": id,
+            "ticket": (!tk.is_empty()).then(|| tk.to_string()),
+            "repo": st(r, "repo"),
+            "title": st(r, "title"),
+            "started_at": st(r, "created_at"),
+            "stage": stage,
+            "stage_label": stage_label,
+            "note": format!("CoderHelm is {}.", common::pr_view::what_of(st(r, "current_pass"))),
+            "waiting_on_you": stage == "waiting",
+            "plan_first": reads.given.get(tk).is_some_and(|g| g.plan_first),
+            "owner": "you",
+            "delegate": "CoderHelm",
+            "pr": (!pr.is_empty()).then(|| json!({"url": pr, "number": st(r, "pr_number")})),
+            "href": format!("/runs/detail?id={}", urlencoding::encode(id)),
+        }));
+    }
+
+    // The sprint, with a fit per ticket.
+    let tests = test_checks(input.records);
+    let mut sprint_tickets: Vec<Value> = Vec::new();
+    let mut facts: Vec<(SprintTicket, foryou::Fit, TicketFacts)> = Vec::new();
+    for t in &tickets {
+        let (repos, source) = repo_hints(t, input.team_repos, &reads.runs);
+        let run = runs_by_ticket.get(&t.key);
+        let given = reads.given.get(&t.key);
+        let delegated = run.map(|r| {
+            let (stage, label) = stage_of(r);
+            let status = st(r, "status");
+            let done = !common::pr_view::RUN_ACTIVE.contains(&status)
+                && status != common::run_status::NEEDS_INPUT;
+            json!({
+                "run_id": st(r, "run_id"),
+                "status": status,
+                "stage": if done { "done" } else { stage },
+                "label": if done { status.replace('_', " ") } else { label },
+                "waiting_on_you": stage == "waiting",
+                "plan_first": given.is_some_and(|g| g.plan_first),
+            })
+        });
+        // Given here, and no run yet: starting, or not started after a while.
+        let starting = given
+            .filter(|g| run.is_none_or(|r| parse_time(st(r, "created_at")) < g.given_at))
+            .map(|g| {
+                let late = now - g.given_at > 180;
+                json!({
+                    "run_id": Value::Null,
+                    "status": if late { "not_started" } else { "starting" },
+                    "stage": if late { "not_started" } else { "starting" },
+                    "label": if late { "Not started yet" } else { "Starting" },
+                    "waiting_on_you": false,
+                    "plan_first": g.plan_first,
+                })
+            });
+        let active_run = run.is_some_and(|r| {
+            let s = st(r, "status");
+            common::pr_view::RUN_ACTIVE.contains(&s) || s == common::run_status::NEEDS_INPUT
+        });
+        let delegated = if starting.is_some() && !active_run {
+            starting
+        } else if active_run {
+            delegated
+        } else {
+            None
+        };
+        let tf = TicketFacts {
+            key: t.key.clone(),
+            title: t.title.clone(),
+            description: t.description.clone(),
+            issue_type: t.issue_type.clone(),
+            labels: t.labels.clone(),
+            components: t.components.clone(),
+            priority: t.priority.clone(),
+            points: t.points,
+            repos: repos.clone(),
+            repo_source: source.into(),
+            tests: (repos.len() == 1 && tests.contains_key(&repos[0])).then_some(true),
+        };
+        let fit = (t.category == "new" && delegated.is_none()).then(|| foryou::fit(&tf));
+        let pr_note = input
+            .rows
+            .iter()
+            .find(|r| r.title.contains(&t.key) || r.head.to_ascii_uppercase().contains(&t.key))
+            .map(|r| match first_person(&r.next.from) {
+                Some(p) if r.turn != "you" => format!("{}#{} waits on @{p}", r.repo, r.number),
+                _ => format!("{}#{} {}", r.repo, r.number, r.state_label.to_lowercase()),
+            });
+        let note =
+            pr_note.or_else(|| (t.category == "indeterminate").then(|| "In progress".to_string()));
+        sprint_tickets.push(json!({
+            "key": t.key,
+            "title": t.title,
+            "url": if reads.site.is_empty() { Value::Null } else { json!(format!("{}/browse/{}", reads.site.trim_end_matches('/'), t.key)) },
+            "status": t.status,
+            "status_category": t.category,
+            "points": t.points,
+            "type": t.issue_type,
+            "repos": repos,
+            "repo_source": source,
+            "fit": fit,
+            "delegated": delegated,
+            "note": note,
+        }));
+        if let Some(f) = fit {
+            facts.push((t.clone(), f, tf));
+        }
+    }
+    let sprint_meta = {
+        let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in &tickets {
+            if !t.sprint_name.is_empty() {
+                *names.entry(t.sprint_name.as_str()).or_default() += 1;
+            }
+        }
+        let name = names
+            .iter()
+            .max_by_key(|(_, n)| **n)
+            .map(|(k, _)| k.to_string());
+        let end = tickets
+            .iter()
+            .find(|t| Some(&t.sprint_name) == name.as_ref())
+            .map(|t| t.sprint_end.clone())
+            .filter(|e| !e.is_empty());
+        let points: f64 = tickets.iter().filter_map(|t| t.points).sum();
+        let project = tickets
+            .first()
+            .and_then(|t| t.key.split('-').next())
+            .map(str::to_string);
+        let end_at = end.as_deref().map(parse_time).unwrap_or(0);
+        json!({
+            "name": name,
+            "project": project,
+            "end_date": end,
+            "days_left": (end_at > 0).then(|| ((end_at - now) as f64 / 86_400.0).ceil().max(0.0) as i64),
+            "points": points,
+        })
+    };
+    let sprint_end_at = sprint_meta["end_date"]
+        .as_str()
+        .map(parse_time)
+        .unwrap_or(0);
+    let sprint_out = match &reads.sprint {
+        Sprint::Ok(_) => {
+            json!({"state": "ok", "detail": "", "meta": sprint_meta, "tickets": sprint_tickets})
+        }
+        Sprint::NotLinked => {
+            json!({"state": "not_linked", "detail": needs::NOT_LINKED, "meta": Value::Null, "tickets": []})
+        }
+        Sprint::NotConnected(w) => {
+            json!({"state": "not_connected", "detail": w, "meta": Value::Null, "tickets": []})
+        }
+        Sprint::Old => {
+            json!({"state": "app_old", "detail": "Your Jira site runs an older CoderHelm app that can't read a sprint. An admin updates it in Atlassian Administration.", "meta": Value::Null, "tickets": []})
+        }
+        Sprint::Failed(e) => {
+            json!({"state": "failed", "detail": e, "meta": Value::Null, "tickets": []})
+        }
+    };
+
+    // Suggestions.
+    let as_of = iso(reads.read_at.max(1)).unwrap_or_default();
+    let weekday = |t: i64| {
+        chrono::DateTime::from_timestamp(t, 0)
+            .map(|d| d.format("%A").to_string())
+            .unwrap_or_default()
+    };
+    let mut computed: Vec<Suggestion> = Vec::new();
+    let mut gone: BTreeMap<String, String> = BTreeMap::new();
+    let durations: BTreeMap<String, i64> = {
+        let mut by: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for r in &reads.runs {
+            if [common::run_status::COMPLETED, common::run_status::SUCCESS]
+                .contains(&st(r, "status"))
+            {
+                if let Some(d) = r
+                    .get("duration_s")
+                    .and_then(|v| v.as_n().ok())
+                    .and_then(|n| n.parse::<f64>().ok())
+                {
+                    by.entry(st(r, "repo").to_string())
+                        .or_default()
+                        .push(d as i64);
+                }
+            }
+        }
+        by.into_iter()
+            .filter(|(_, v)| v.len() >= 3)
+            .filter_map(|(k, v)| common::pr_history::percentile(&v, 50).map(|m| (k, m)))
+            .collect()
+    };
+    for (t, fit, tf) in &facts {
+        if fit.band != Band::Good {
+            continue;
+        }
+        let repo = tf.repos.first().cloned().unwrap_or_default();
+        let mut evidence: Vec<Evidence> = fit
+            .why
+            .iter()
+            .map(|w| Evidence {
+                text: w.clone(),
+                href: None,
+            })
+            .collect();
+        if let Some(c) = tests.get(&repo) {
+            evidence.push(Evidence {
+                text: format!("{repo} runs the check {c} on its pull requests"),
+                href: None,
+            });
+        }
+        if !t.sprint_name.is_empty() {
+            evidence.push(Evidence {
+                text: format!(
+                    "In your open sprint ({}), assigned to you, not started",
+                    t.sprint_name
+                ),
+                href: None,
+            });
+        }
+        let reason = {
+            let mut bits: Vec<String> = Vec::new();
+            if fit.why.iter().any(|w| w.starts_with("Acceptance")) {
+                bits.push("Acceptance criteria".into());
+            }
+            if fit.why.iter().any(|w| w.starts_with("Names the files")) {
+                bits.push("the files are named".into());
+            } else if fit.why.iter().any(|w| w.starts_with("Names the area")) {
+                bits.push("the area is named".into());
+            }
+            let mut r = bits.join(" and ");
+            if let Some(p) = t.points {
+                r.push_str(&format!(
+                    "; {} {}",
+                    p,
+                    if p == 1.0 { "point" } else { "points" }
+                ));
+            }
+            r
+        };
+        let effort = match durations.get(&repo) {
+            Some(secs) => format!(
+                "~{} min for CoderHelm, then one PR for you to review",
+                (secs / 60).max(1)
+            ),
+            None => "One PR for you to review".into(),
+        };
+        computed.push(Suggestion {
+            key: format!("give:{}", t.key),
+            kind: "give".into(),
+            target: Some(format!("ticket:{}", t.key)),
+            text: format!("Give {} to CoderHelm", t.key),
+            action: "Give to CoderHelm".into(),
+            href: None,
+            reason,
+            evidence,
+            effect: "Opens a preview first. Nothing starts until you confirm. CoderHelm opens one draft pull request, and the ticket stays yours.".into(),
+            effort,
+            deadline: (sprint_end_at > now).then(|| format!("Sprint ends {}", weekday(sprint_end_at))),
+            as_of: as_of.clone(),
+            kind_words: fit.kind.clone(),
+            dismiss_reasons: foryou::dismiss_reasons(&fit.kind),
+            back_because: None,
+            basis: foryou::basis_of(&[
+                &t.key,
+                &t.title,
+                &t.description,
+                &t.points.map(|p| p.to_string()).unwrap_or_default(),
+                &t.category,
+                &tf.repos.join(","),
+            ]),
+            basis_words: format!("{} changed (its text, estimate, status or repository)", t.key),
+        });
+    }
+    // Review suggestions: pull requests nobody was asked to review, in files
+    // you changed in your own merged pull requests.
+    let my_merged: Vec<&History> = reads
+        .history
+        .iter()
+        .filter(|h| h.merged && !login.is_empty() && h.author.eq_ignore_ascii_case(&login))
+        .collect();
+    let mut by_rec: BTreeMap<String, &common::pr_record::PrRecord> = BTreeMap::new();
+    for r in input.records {
+        by_rec.insert(format!("{}#{}", r.repo, r.number), r);
+    }
+    for row in input.rows {
+        let k = format!("{}#{}", row.repo, row.number);
+        let open_for_review = row.stage.as_deref() == Some("first_review")
+            && !row.draft
+            && row.reviews.requested.is_empty()
+            && row.reviews.approvals == 0
+            && row.reviews.changes_requested_by.is_empty()
+            && !row.author.login.eq_ignore_ascii_case(&login)
+            && row.turn != "you";
+        let Some(rec) = by_rec.get(&k) else { continue };
+        if !open_for_review || !rec.requested_teams.is_empty() || my_merged.is_empty() {
+            if prefs.shown.contains_key(&format!("review:{k}")) {
+                let who = row.reviews.requested.first().cloned().or_else(|| {
+                    rec.review_log
+                        .iter()
+                        .rev()
+                        .find(|r| r.human)
+                        .map(|r| r.who.clone())
+                });
+                gone.insert(
+                    format!("review:{k}"),
+                    match who {
+                        Some(w) => {
+                            format!("Someone else picked it up: @{w} took the review of {k}")
+                        }
+                        None => format!("It no longer needs a reviewer: {k} moved on"),
+                    },
+                );
+            }
+            continue;
+        }
+        let mut best: Option<(&str, usize)> = None;
+        for f in &rec.files {
+            let n = my_merged
+                .iter()
+                .filter(|h| h.files.iter().any(|x| x == f))
+                .count();
+            if n >= 2 && best.is_none_or(|(_, b)| n > b) {
+                best = Some((f.as_str(), n));
+            }
+        }
+        let Some((file, n)) = best else { continue };
+        let lines = row
+            .size
+            .as_ref()
+            .map(|s| s.additions + s.deletions)
+            .unwrap_or(0);
+        let minutes = (lines / 10).clamp(5, 60);
+        let opened = row
+            .ready_at
+            .clone()
+            .or(row.created_at.clone())
+            .unwrap_or_default();
+        let key = format!("review:{k}");
+        computed.push(Suggestion {
+            key: key.clone(),
+            kind: "review".into(),
+            target: Some(format!("pr:{k}")),
+            text: if sprint_end_at > now {
+                format!("Review {k} before {}", weekday(sprint_end_at))
+            } else {
+                format!("Review {k}")
+            },
+            action: "Add to my reviews".into(),
+            href: Some(row.url.clone()),
+            reason: format!(
+                "You changed {file} in {n} of your {} merged pull requests here; no reviewer yet",
+                my_merged.len()
+            ),
+            evidence: vec![
+                Evidence {
+                    text: format!("{k} changes {file}"),
+                    href: Some(row.url.clone()),
+                },
+                Evidence {
+                    text: format!(
+                        "You changed {file} in {n} of your {} merged pull requests in the last {HISTORY_DAYS} days",
+                        my_merged.len()
+                    ),
+                    href: None,
+                },
+                Evidence {
+                    text: format!("Opened by @{}; nobody has been asked to review it", row.author.login),
+                    href: None,
+                },
+            ],
+            effect: "Adds you as a reviewer on GitHub. No comment is posted.".into(),
+            effort: if lines > 0 {
+                format!("{lines} lines, about {minutes} min")
+            } else {
+                "A first review".into()
+            },
+            deadline: (sprint_end_at > now).then(|| format!("Before {} (sprint end)", weekday(sprint_end_at))),
+            as_of: as_of.clone(),
+            kind_words: "review suggestions".into(),
+            dismiss_reasons: foryou::dismiss_reasons("review suggestions"),
+            back_because: None,
+            basis: foryou::basis_of(&[&k, file, &row.state, &opened]),
+            basis_words: format!("{k} changed"),
+        });
+    }
+    // Give suggestions shown before and gone now: say why.
+    for (k, _) in prefs.shown.iter().filter(|(k, _)| k.starts_with("give:")) {
+        let key = k.trim_start_matches("give:");
+        let reason = match tickets.iter().find(|t| t.key == key) {
+            None => format!("{key} left your sprint"),
+            Some(t) if t.category != "new" => format!("{key} was started"),
+            Some(_) if runs_by_ticket.contains_key(key) || reads.given.contains_key(key) => {
+                format!("{key} is already with CoderHelm")
+            }
+            Some(_) => format!("{key} is no longer a good fit"),
+        };
+        gone.insert(k.clone(), reason);
+    }
+    let (visible, withdrawn) = foryou::reconcile(computed, prefs, &gone, now);
+
+    // A suggested review sits in the reviews group as its own row.
+    for s in visible.iter().filter(|s| s.kind == "review") {
+        let k = s.target.as_deref().unwrap_or("").trim_start_matches("pr:");
+        if let Some(row) = input
+            .rows
+            .iter()
+            .find(|r| format!("{}#{}", r.repo, r.number) == k)
+        {
+            needs_out.entry("suggested").or_default().push(json!({
+                "key": format!("pr:{k}"),
+                "group": "reviews",
+                "kind": "not_requested",
+                "label": "Not requested of you",
+                "where": k,
+                "title": row.title,
+                "why": format!("Opened by @{} \u{b7} no reviewer yet", row.author.login),
+                "since": row.ready_at.clone().or(row.created_at.clone()),
+                "who": row.author.login,
+                "by_coderhelm": row.author.coderhelm,
+                "action": Value::Null,
+                "href": row.url,
+                "suggested": true,
+                "pr": {"repo": row.repo, "number": row.number},
+            }));
+        }
+    }
+
+    let summary = {
+        let gives: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "give").collect();
+        let reviews: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "review").collect();
+        let mut kinds = Vec::new();
+        if !gives.is_empty() {
+            kinds.push(json!({"kind": "give", "count": gives.len(), "text": format!("{} {} CoderHelm can take", gives.len(), if gives.len() == 1 { "ticket" } else { "tickets" })}));
+        }
+        if !reviews.is_empty() {
+            let when = if sprint_end_at > now {
+                format!(" before {}", weekday(sprint_end_at))
+            } else {
+                String::new()
+            };
+            kinds.push(json!({"kind": "review", "count": reviews.len(), "text": format!("{} {}{when}", reviews.len(), if reviews.len() == 1 { "review" } else { "reviews" })}));
+        }
+        json!({
+            "count": visible.len(),
+            "kinds": kinds,
+            "top": visible.iter().take(foryou::MAX_SUMMARY).map(|s| json!({"key": s.key, "text": s.text, "reason": s.reason})).collect::<Vec<_>>(),
+            "batch": (gives.len() > 1).then(|| json!({"kind": "give", "keys": gives.iter().map(|s| s.key.trim_start_matches("give:").to_string()).collect::<Vec<_>>(), "text": format!("Give {} to CoderHelm", if gives.len() == 2 { "both".to_string() } else { gives.len().to_string() })})),
+        })
+    };
+
+    // Order within groups: oldest wait first.
+    let by_since = |a: &Value, b: &Value| {
+        a["since"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["since"].as_str().unwrap_or(""))
+    };
+    for list in needs_out.values_mut() {
+        list.sort_by(by_since);
+    }
+    waiting.sort_by(by_since);
+    let reviews_list = needs_out.remove("reviews").unwrap_or_default();
+    let returned = needs_out.remove("returned").unwrap_or_default();
+    let asks = needs_out.remove("asks").unwrap_or_default();
+    let suggested_rows = needs_out.remove("suggested").unwrap_or_default();
+    let need_count = reviews_list.len() + returned.len() + asks.len();
+    let oldest = reviews_list
+        .iter()
+        .chain(&returned)
+        .chain(&asks)
+        .min_by(|a, b| by_since(a, b))
+        .map(|i| json!({"where": i["where"], "since": i["since"]}));
+    let longest = waiting
+        .first()
+        .map(|i| json!({"where": i["where"], "since": i["since"]}));
+    let turnaround = {
+        let mut logs: Vec<(
+            Vec<common::pr_record::RequestEvent>,
+            Vec<common::pr_record::ReviewEvent>,
+        )> = input
+            .records
+            .iter()
+            .map(|r| (r.request_log.clone(), r.review_log.clone()))
+            .collect();
+        let open: BTreeSet<String> = input
+            .records
+            .iter()
+            .map(|r| format!("{}#{}", r.repo, r.number))
+            .collect();
+        for h in &reads.history {
+            if !open.contains(&format!("{}#{}", h.repo, h.number)) {
+                logs.push((h.request_log.clone(), h.review_log.clone()));
+            }
+        }
+        foryou::review_turnaround(&logs, &login, now)
+    };
+
+    // Accounts.
+    let suggestion = foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
+        json!({"account_id": u.account_id, "name": u.name, "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
+    });
+    let jira_state = match (&v.jira, &reads.sprint) {
+        (Some(_), _) => "linked",
+        (None, Sprint::NotConnected(_)) => "not_connected",
+        (None, _) => "not_linked",
+    };
+
+    json!({
+        "viewer": {"name": v.name, "github": v.github},
+        "header": {"needs": need_count, "working": working.len(), "waiting": waiting.len()},
+        "needs": {"reviews": reviews_list, "suggested_reviews": suggested_rows, "returned": returned, "asks": asks},
+        "sprint": sprint_out,
+        "working": working,
+        "waiting": waiting,
+        "later": later,
+        "stats": {
+            "waiting_on_you": {"count": need_count, "oldest": oldest},
+            "waiting_on_others": {"count": waiting.len(), "longest": longest},
+            "review_turnaround": turnaround.map(|(m, n)| json!({"median_secs": m, "reviews": n, "days": foryou::TURNAROUND_DAYS})),
+        },
+        "suggestions": visible,
+        "suggestion_summary": summary,
+        "withdrawn": withdrawn.iter().map(|w| json!({
+            "key": w.key,
+            "kind": w.key.split(':').next().unwrap_or(""),
+            "target": w.key.split_once(':').map(|(k, t)| if k == "review" { format!("pr:{t}") } else { format!("ticket:{t}") }),
+            "text": w.text,
+            "withdrawn_reason": w.withdrawn_reason,
+        })).collect::<Vec<_>>(),
+        "accounts": {
+            "github": {"state": if v.github.is_some() { "linked" } else { "not_linked" }, "login": v.github},
+            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "suggestion": suggestion},
+        },
+        "prefs": {
+            "layout": input.layout,
+            "muted_kinds": prefs.muted_kinds,
+        },
+        "synced_at": iso(reads.read_at),
+        "sources": reads.sources,
+    })
+}
+
+// ── Handlers ────────────────────────────────────────────────────────────────
+
+async fn jira_name(state: &AppState, team: &str, account: &str) -> String {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(team.into()))
+        .key(
+            "sk",
+            AttributeValue::S(common::requester::jira_user_sk(account)),
+        )
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .map(|i| st(&i, "name").to_string())
+        .unwrap_or_default()
+}
+
+/// GET /api/foryou — the session user's own page. Takes no user: a person
+/// can only ever read their own.
+pub async fn get_for_you(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let user = user_of(&claims);
+    let jira = super::foryou_link::linked_jira(&state, &claims.team_id, &user).await;
+    let (reads, prs, name, jira_name, repos) = tokio::join!(
+        reads(&state, &claims, jira.as_deref()),
+        super::prs::read_all(&state, &claims.team_id),
+        super::run_close::profile_name(&state, &claims),
+        async {
+            match &jira {
+                Some(a) => jira_name(&state, &claims.team_id, a).await,
+                None => String::new(),
+            }
+        },
+        super::brain::load_repos(&state, &claims.team_id),
+    );
+    let t = now();
+    let (rows, records, mut sources) = match prs {
+        Ok((data, _)) => {
+            let viewer = claims.github_login.as_deref();
+            (
+                common::pr_view::rows(&claims.team_id, &data.0, &data.1, viewer, t),
+                common::pr_view::records_of(&claims.team_id, &data.0),
+                vec![json!({"name": "Pull requests", "read": "ok", "detail": ""})],
+            )
+        }
+        Err(_) => (
+            Vec::new(),
+            Vec::new(),
+            vec![
+                json!({"name": "Pull requests", "read": "failed", "detail": "the pull request records couldn't be read"}),
+            ],
+        ),
+    };
+    if claims
+        .github_login
+        .as_deref()
+        .is_none_or(|l| l.trim().is_empty())
+    {
+        sources[0] = json!({"name": "Pull requests", "read": "off", "detail": "your CoderHelm sign-in isn't linked to a GitHub account"});
+    }
+    let viewer = Viewer {
+        user: claims.sub.clone(),
+        name: name.unwrap_or_default(),
+        email: claims.email.clone(),
+        github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
+        jira,
+        jira_name,
+    };
+    let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
+    for _ in 0..3 {
+        let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
+        let before = prefs.clone();
+        let layout = prefs.layout.normalized();
+        let mut out = build(
+            &Input {
+                viewer: &viewer,
+                rows: &rows,
+                records: &records,
+                reads: &reads,
+                team_repos: &team_repos,
+                layout,
+                now: t,
+            },
+            &mut prefs,
+        );
+        if let Some(list) = out["sources"].as_array_mut() {
+            list.append(&mut sources);
+        }
+        if prefs == before {
+            return Ok(Json(out));
+        }
+        prefs.tidy(t);
+        if write_prefs(&state, &claims.team_id, &user, &prefs, v).await? {
+            return Ok(Json(out));
+        }
+    }
+    Err(StatusCode::CONFLICT)
+}
+
+#[derive(Deserialize)]
+pub struct PrefsBody {
+    pub layout: Option<foryou::Layout>,
+    /// Kinds to show again.
+    #[serde(default)]
+    pub unmute: Vec<String>,
+}
+
+/// PUT /api/foryou/prefs — the person's own layout, landing page and muted
+/// kinds.
+pub async fn put_prefs(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PrefsBody>,
+) -> Result<Json<Value>, StatusCode> {
+    if let Some(l) = &body.layout {
+        l.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
+    let (prefs, ()) = update_prefs(&state, &claims, |p| {
+        if let Some(l) = &body.layout {
+            p.layout = l.normalized();
+        }
+        for k in &body.unmute {
+            p.muted_kinds.remove(k);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(Json(
+        json!({"layout": prefs.layout.normalized(), "muted_kinds": prefs.muted_kinds}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct MarkBody {
+    pub key: String,
+    /// `snooze`, `done` or `undo`.
+    pub action: String,
+    /// For a snooze: until when (RFC 3339); tomorrow 9:00 when left out.
+    pub until: Option<String>,
+    /// For done: the time the item waits since, as the page showed it.
+    pub since: Option<String>,
+}
+
+fn valid_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 300 && !k.chars().any(char::is_control)
+}
+
+/// POST /api/foryou/items — snooze, done, or undo one of your own items.
+pub async fn mark_item(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<MarkBody>,
+) -> Result<Json<Value>, StatusCode> {
+    if !valid_key(&body.key) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let t = now();
+    let (_, said) = update_prefs(&state, &claims, |p| match body.action.as_str() {
+        "snooze" => {
+            let until = body
+                .until
+                .as_deref()
+                .map(parse_time)
+                .filter(|u| *u > t)
+                .unwrap_or_else(|| foryou::tomorrow_nine(t));
+            p.set_mark(
+                &body.key,
+                Mark {
+                    snoozed_until: until,
+                    at: t,
+                    ..Default::default()
+                },
+            );
+            Ok(json!({"snoozed_until": iso(until)}))
+        }
+        "done" => {
+            p.set_mark(
+                &body.key,
+                Mark {
+                    done_since: body.since.clone().unwrap_or_default(),
+                    at: t,
+                    ..Default::default()
+                },
+            );
+            Ok(json!({"done": true}))
+        }
+        "undo" => {
+            if p.undo(&body.key) {
+                Ok(json!({"undone": true}))
+            } else {
+                Ok(json!({"undone": false}))
+            }
+        }
+        _ => Err("unknown action".to_string()),
+    })
+    .await?;
+    Ok(Json(said))
+}
+
+#[derive(Deserialize)]
+pub struct SuggestionBody {
+    pub key: String,
+    /// `dismiss`, `reason`, `snooze`, `undo` or `accept` (reviews; a
+    /// ticket is given through `/api/foryou/give`).
+    pub action: String,
+    #[serde(default)]
+    pub reason: String,
+    /// `later_today`, `tomorrow` or `after_sprint`.
+    #[serde(default)]
+    pub when: String,
+}
+
+/// When a snooze ends.
+pub fn snooze_until(when: &str, now: i64, sprint_end: i64) -> Option<i64> {
+    match when {
+        "later_today" => Some(now + 4 * 3600),
+        "" | "tomorrow" => Some(foryou::tomorrow_nine(now)),
+        "after_sprint" if sprint_end > now => Some(sprint_end + 3600),
+        "after_sprint" => Some(now + 7 * 86_400),
+        _ => None,
+    }
+}
+
+/// POST /api/foryou/suggestions — act on one of your suggestions.
+pub async fn suggestion_act(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<SuggestionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let bad = |c: StatusCode, m: &str| (c, Json(json!({"error": m})));
+    if !valid_key(&body.key) {
+        return Err(bad(StatusCode::BAD_REQUEST, "No such suggestion."));
+    }
+    let t = now();
+    let user = user_of(&claims);
+    let jira = super::foryou_link::linked_jira(&state, &claims.team_id, &user).await;
+    let (prefs, _) = read_prefs(&state, &claims.team_id, &user).await;
+    let shown = prefs.shown.get(&body.key).cloned();
+    let target = body.key.split_once(':').map(|(k, rest)| {
+        if k == "review" {
+            format!("pr:{rest}")
+        } else {
+            format!("ticket:{rest}")
+        }
+    });
+    let r = reads(&state, &claims, jira.as_deref()).await;
+    let sprint_end = match &r.sprint {
+        Sprint::Ok(list) => list
+            .iter()
+            .map(sprint_ticket)
+            .filter_map(|t| (!t.sprint_end.is_empty()).then(|| parse_time(&t.sprint_end)))
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let kind_words = if body.key.starts_with("review:") {
+        "review suggestions".to_string()
+    } else {
+        // The fit kind of the ticket, as it was suggested.
+        match &r.sprint {
+            Sprint::Ok(list) => list
+                .iter()
+                .map(sprint_ticket)
+                .find(|t| format!("give:{}", t.key) == body.key)
+                .map(|t| {
+                    foryou::kind_of(&TicketFacts {
+                        title: t.title,
+                        issue_type: t.issue_type,
+                        labels: t.labels,
+                        ..Default::default()
+                    })
+                })
+                .unwrap_or_else(|| "tickets like this".into()),
+            _ => "tickets like this".into(),
+        }
+    };
+    if body.action == "accept" {
+        let Some(rest) = body.key.strip_prefix("review:") else {
+            return Err(bad(
+                StatusCode::BAD_REQUEST,
+                "A ticket is given through Give to CoderHelm.",
+            ));
+        };
+        return add_reviewer(&state, &claims, rest).await.map(Json);
+    }
+    let basis = shown.map(|s| s.basis).unwrap_or_default();
+    let (_, said) = update_prefs(&state, &claims, |p| match body.action.as_str() {
+        "dismiss" => foryou::dismiss(p, &body.key, &basis, target.as_deref(), &kind_words, "", t).map(|e| json!({"effect": e})),
+        "reason" => foryou::dismiss(p, &body.key, &basis, target.as_deref(), &kind_words, &body.reason, t).map(|e| json!({"effect": e})),
+        "snooze" => {
+            let until = snooze_until(&body.when, t, sprint_end).ok_or("unknown snooze")?;
+            let mut m = p.marks.get(&body.key).cloned().unwrap_or_default();
+            m.snoozed_until = until;
+            m.dismissed_basis.clear();
+            m.at = t;
+            p.set_mark(&body.key, m);
+            Ok(json!({"snoozed_until": iso(until), "effect": "Snoozed. It comes back only if it still applies."}))
+        }
+        "undo" => {
+            let undone = p.undo(&body.key);
+            // A reason's lasting change goes too.
+            if let Some(tg) = &target {
+                p.not_me.remove(tg);
+            }
+            if body.reason == "dont_suggest_kind" {
+                p.muted_kinds.remove(&kind_words);
+            }
+            Ok(json!({"undone": undone}))
+        }
+        _ => Err("unknown action".to_string()),
+    })
+    .await
+    .map_err(|c| bad(c, "That couldn't be saved."))?;
+    Ok(Json(said))
+}
+
+/// Adds the person as a reviewer of a pull request their review was
+/// suggested on.
+async fn add_reviewer(
+    state: &AppState,
+    claims: &Claims,
+    key: &str,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let bad = |c: StatusCode, m: &str| (c, Json(json!({"error": m})));
+    let Some(login) = claims.github_login.clone().filter(|l| !l.trim().is_empty()) else {
+        return Err(bad(StatusCode::CONFLICT, "Connect GitHub first."));
+    };
+    let Some((repo, number)) = key.rsplit_once('#') else {
+        return Err(bad(StatusCode::BAD_REQUEST, "No such pull request."));
+    };
+    super::reviewer::validate_repo(repo).map_err(|c| bad(c, "No such pull request."))?;
+    let number: u64 = number
+        .parse()
+        .map_err(|_| bad(StatusCode::BAD_REQUEST, "No such pull request."))?;
+    // Only a pull request of the team's, open now.
+    let (data, _) = super::prs::read_all(state, &claims.team_id)
+        .await
+        .map_err(|c| bad(c, "Pull requests couldn't be read."))?;
+    let recs = common::pr_view::records_of(&claims.team_id, &data.0);
+    if !recs
+        .iter()
+        .any(|r| r.repo.eq_ignore_ascii_case(repo) && r.number == number && r.is_open())
+    {
+        return Err(bad(
+            StatusCode::NOT_FOUND,
+            "That pull request isn't open in your team's repositories.",
+        ));
+    }
+    let Some(token) = super::brain::github_token(state, &claims.team_id).await else {
+        return Err(bad(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CoderHelm can't reach GitHub for this team right now.",
+        ));
+    };
+    let url = format!("https://api.github.com/repos/{repo}/pulls/{number}/requested_reviewers");
+    let r = state
+        .http
+        .post(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "coderhelm")
+        .json(&json!({"reviewers": [login]}))
+        .send()
+        .await
+        .map_err(|_| bad(StatusCode::BAD_GATEWAY, "GitHub couldn't be reached."))?;
+    if !r.status().is_success() {
+        return Err(bad(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "GitHub didn't add you as a reviewer ({}).",
+                r.status().as_u16()
+            ),
+        ));
+    }
+    Ok(json!({"added": true, "effect": "You are reviewing it."}))
+}
+
+#[cfg(test)]
+mod tests;

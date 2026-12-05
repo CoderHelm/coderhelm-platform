@@ -130,6 +130,9 @@ pub struct History {
     /// person had to act (`handback` code).
     pub run_outcome: String,
     pub stop_reason: String,
+    /// The paths it changed (the record's, up to 100): who knows which
+    /// files, for the For you page's review suggestions.
+    pub files: Vec<String>,
 }
 
 /// A later pull request suspected of fixing an earlier one.
@@ -257,6 +260,7 @@ impl History {
             drift_overlap: r.drift_overlap,
             run_outcome: String::new(),
             stop_reason: String::new(),
+            files: r.files.clone(),
         }
     }
 

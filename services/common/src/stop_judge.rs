@@ -105,6 +105,9 @@ pub enum PersonOnly {
     Access,
     /// Readings of the ticket that lead to different code.
     DivergentReadings,
+    /// The person asked to see the plan before any code (For you's "Draft a
+    /// plan first"). Set only by that rule, never by the model.
+    PlanApproval,
 }
 
 impl PersonOnly {
@@ -301,6 +304,11 @@ pub struct Picture {
     /// one of them breaks a rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connected: Vec<crate::connected_access::Reach>,
+    /// The person who gave the ticket asked to approve the plan before any
+    /// code (`common::foryou::Given::plan_first`): their name. The ask is
+    /// theirs, so it is settled by rule, with no default and no deadline.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_first_for: String,
 }
 
 /// Longest text of one field in the prompt and the stored record.
@@ -403,11 +411,18 @@ impl Question {
     /// Whether the run may take the default by itself once the deadline
     /// passes: never for access, which only a person can grant.
     pub fn has_default(&self) -> bool {
-        self.person_only != PersonOnly::Access
+        !matches!(
+            self.person_only,
+            PersonOnly::Access | PersonOnly::PlanApproval
+        )
     }
 
     /// What happens without an answer, in one sentence.
     pub fn unanswered(&self) -> String {
+        if self.person_only == PersonOnly::PlanApproval {
+            return "You asked to see the plan first, so nothing is coded until you approve it."
+                .to_string();
+        }
         if self.has_default() {
             format!(
                 "If there is no answer within {} hours, I go ahead with the recommended option ({}).",
@@ -964,6 +979,28 @@ pub fn fallback(p: &Picture) -> Verdict {
 /// another cycle with no cycles left (the run's hard limits are not the
 /// judge's to lift).
 fn settled_by_rule(p: &Picture) -> Option<(Verdict, String)> {
+    if p.kind() == Kind::Ask && !p.plan_first_for.trim().is_empty() {
+        return Some((
+            Verdict::Ask(Question {
+                question: crate::foryou::PLAN_QUESTION.into(),
+                person_only: PersonOnly::PlanApproval,
+                tried: vec![format!(
+                    "Wrote the plan: it is on the run page ({})",
+                    crate::truncate_str(p.reason.trim(), 200)
+                )],
+                options: vec![
+                    crate::foryou::PLAN_APPROVE.into(),
+                    crate::foryou::PLAN_CHANGE.into(),
+                ],
+                default: crate::foryou::PLAN_APPROVE.into(),
+                deadline_hours: 0,
+            }),
+            format!(
+                "{} asked to approve the plan first",
+                p.plan_first_for.trim()
+            ),
+        ));
+    }
     if !p.cannot_proceed.trim().is_empty() {
         return Some((
             Verdict::Hold(Hold {
@@ -1148,6 +1185,36 @@ mod tests {
         json!({"verdict":"hold","assumption":"","question":"","person_only":"","tried":[],
                "options":[],"default":"","deadline_hours":0,"blocker":blocker,
                "evidence":evidence,"category":category,"location":location})
+    }
+
+    #[tokio::test]
+    async fn a_plan_first_ask_is_the_persons_with_no_default_and_no_model_call() {
+        struct NoModel;
+        impl JudgeModel for NoModel {
+            async fn answer(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+                panic!("the model is never asked");
+            }
+        }
+        let mut p = Picture::new(Kind::Ask, "plan_first", "3 tasks in acme/web");
+        p.plan_first_for = "Dana Ortiz".into();
+        let j = judge(&NoModel, p).await;
+        let q = j.question().unwrap();
+        assert_eq!(q.question, crate::foryou::PLAN_QUESTION);
+        assert_eq!(q.person_only, PersonOnly::PlanApproval);
+        assert!(!q.has_default(), "the run never goes ahead by itself");
+        assert_eq!(
+            q.options,
+            vec![crate::foryou::PLAN_APPROVE, crate::foryou::PLAN_CHANGE]
+        );
+        assert!(q
+            .unanswered()
+            .contains("nothing is coded until you approve"));
+        assert_eq!(
+            j.source(),
+            &Source::Rule("Dana Ortiz asked to approve the plan first".into())
+        );
+        // The model can never pick it.
+        assert!(PersonOnly::parse("plan_approval").is_none());
     }
 
     #[test]

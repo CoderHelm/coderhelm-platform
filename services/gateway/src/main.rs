@@ -693,6 +693,24 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/reviewer/live", get(routes::reviewer::live_prs))
         .route("/prs", get(routes::prs::list_prs))
         .route("/prs/detail", get(routes::prs::get_pr))
+        // For you: the session user's own page and settings. No route takes
+        // a user; every read and write is the session's.
+        .route("/foryou", get(routes::foryou::get_for_you))
+        .route("/foryou/prefs", put(routes::foryou::put_prefs))
+        .route("/foryou/items", post(routes::foryou::mark_item))
+        .route("/foryou/suggestions", post(routes::foryou::suggestion_act))
+        .route(
+            "/foryou/give",
+            get(routes::foryou_give::preview).post(routes::foryou_give::give),
+        )
+        .route(
+            "/foryou/link/jira",
+            post(routes::foryou_link::make_code).delete(routes::foryou_link::unlink),
+        )
+        .route(
+            "/foryou/link/jira/not-me",
+            post(routes::foryou_link::not_me),
+        )
         .route("/reviewer/open-prs", get(routes::reviewer::open_prs))
         .route(
             "/reviewer/gate",
@@ -1712,6 +1730,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/github", post(routes::github_webhook::handle))
         .route("/jira/:token", post(routes::jira_webhook::handle))
         .route("/jira", post(routes::jira_webhook::handle_forge))
+        // The Jira app's "Link my CoderHelm account" (a person's one-time code).
+        .route("/jira-link", post(routes::foryou_link::forge_link))
         .route("/alerts/sns", post(routes::alerts::handle_sns))
         // Knowledge sources: a provider says pages changed (signed).
         .route(

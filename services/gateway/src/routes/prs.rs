@@ -427,7 +427,10 @@ async fn runs_by_id(state: &AppState, team_id: &str, ids: &[String]) -> HashMap<
 }
 
 /// The team's records and joins, from the short cache or the tables.
-async fn read_all(state: &AppState, team_id: &str) -> Result<(Snapshot, Vec<Value>), StatusCode> {
+pub(crate) async fn read_all(
+    state: &AppState,
+    team_id: &str,
+) -> Result<(Snapshot, Vec<Value>), StatusCode> {
     let installation_id = super::api::get_team_installation_id(state, team_id)
         .await
         .unwrap_or(0);

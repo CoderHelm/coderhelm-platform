@@ -4363,6 +4363,116 @@ async fn run_passes(
         return Ok(());
     }
 
+    // Given from For you with "Draft a plan first" (`common::foryou`): the
+    // plan is shown and the run waits for the person's OK before any code.
+    // Their own ask, so the judge settles it by rule: no default, no
+    // deadline. An approval on the run page starts the next run, which
+    // codes.
+    if let Some(mut given) = common::foryou::read_given(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &msg.ticket_id,
+    )
+    .await
+    .filter(|g| g.plan_first && g.approved_at == 0)
+    {
+        if common::foryou::plan_approved(&msg.answers) {
+            given.approved_at = chrono::Utc::now().timestamp();
+            if let Err(e) = common::foryou::put_given(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &msg.team_id,
+                &given,
+            )
+            .await
+            {
+                warn!(run_id, error = %e, "Plan approval not recorded on the give");
+            }
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                "The plan was approved: coding starts.",
+            )
+            .await;
+        } else {
+            let steps = plan_result
+                .tasks
+                .lines()
+                .filter(|l| l.trim_start().starts_with("- ["))
+                .count();
+            let mut picture = stop_judge::Picture::new(
+                stop_judge::Kind::Ask,
+                "plan_first",
+                &format!("{steps} planned steps for {}", msg.ticket_id),
+            );
+            picture.plan_first_for = if given.owner_name.trim().is_empty() {
+                "The person who gave the ticket".into()
+            } else {
+                given.owner_name.clone()
+            };
+            picture.plan = plan_result.design.clone();
+            let judged = stop_judge::decide(
+                state,
+                &provider,
+                usage,
+                &msg.team_id,
+                &stop_judge::run_subject(run_id),
+                "",
+                picture,
+            )
+            .await;
+            let questions = stop_judge::questions_for(&judged, &[]);
+            let list_md =
+                stop_judge::stop_text(&judged, &common::run_questions::markdown(&questions));
+            let list_plain =
+                stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
+            let github_comment = format!(
+                "**Plan ready for your OK**\n\n{list_md}\n\nApprove it on the run page in CoderHelm, \
+                 or reply here, and I'll start coding."
+            );
+            let jira_comment = format!(
+                "{list_plain}\n\nApprove it on the run page in CoderHelm, or reply here, and I'll start coding."
+            );
+            ask_on_ticket(
+                state,
+                msg,
+                run_id,
+                &github,
+                &questions,
+                &github_comment,
+                &jira_comment,
+                "Plan ready for your OK",
+                &judged,
+            )
+            .await;
+            let wait = WaitingOn::answer_or(
+                &questions,
+                None,
+                WaitingOn::fixed(
+                    "Approve the plan on the run page",
+                    "You asked to see the plan before any code.",
+                    &ticket_url(msg),
+                ),
+            );
+            mark_run_needs_input(
+                state,
+                msg,
+                run_id,
+                usage,
+                start,
+                &used_mcp_ids,
+                &wait,
+                &judged,
+                supervisor::HumanOnly::Approval,
+            )
+            .await;
+            close_memory(state, agent_memory.take()).await;
+            return Ok(());
+        }
+    }
+
     // The plan passed every check and is the one implemented: its
     // follow-ups are filed now, once.
     if let (Some(due), Some(decision)) = (followups_due.take(), plan_result.fix.as_mut()) {

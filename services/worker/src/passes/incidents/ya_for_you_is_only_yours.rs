@@ -1,0 +1,248 @@
+//! ya. The For you page shows one person their own reviews, pull requests,
+//! sprint tickets and private numbers. Three ways it could have gone wrong
+//! were found in its design:
+//!
+//! - a route taking a user (`?user=`) would let anyone read anyone's page;
+//! - the private numbers (what waits on you, your median review turnaround)
+//!   read for another person would turn a private rail into a ranking;
+//! - Chat's "what needs me" matched a dashboard user to a Jira account by
+//!   email, and the page was to reuse it: an email can be hidden in
+//!   Atlassian or differ from the sign-in email, so the wrong person's sprint
+//!   could show, or another person's account could be taken over by anyone
+//!   whose email matched.
+//!
+//! Guarantees:
+//! - every For you route reads only the session's team and user; none takes
+//!   a user, an email or a login from the request, and the short cache is
+//!   keyed by the installation, the team and the session user;
+//! - the stats are computed for the session's own GitHub login only, and
+//!   nothing outside the For you page computes them;
+//! - a Jira account is linked only by a one-time code the person makes on
+//!   the dashboard (signed for their team, used up once) redeemed from the
+//!   Jira app as that account; an email match is at most an "Is this you?"
+//!   suggestion, and Chat reads only the link.
+
+use std::path::{Path, PathBuf};
+
+use common::foryou;
+use common::pr_record::{RequestEvent, ReviewEvent};
+
+fn services() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("services dir")
+        .to_path_buf()
+}
+
+fn read(rel: &str) -> String {
+    std::fs::read_to_string(services().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+const FILES: &[&str] = &[
+    "gateway/src/routes/foryou.rs",
+    "gateway/src/routes/foryou_give.rs",
+    "gateway/src/routes/foryou_link.rs",
+];
+
+/// The source without its test module.
+fn code(rel: &str) -> String {
+    let src = read(rel);
+    match src.find("#[cfg(test)]") {
+        Some(i) => src[..i].to_string(),
+        None => src,
+    }
+}
+
+#[test]
+fn every_for_you_route_is_the_sessions_and_takes_no_user() {
+    let main = read("gateway/src/main.rs");
+    let routes: Vec<&str> = main.lines().filter(|l| l.contains("\"/foryou")).collect();
+    assert!(routes.len() >= 6, "{routes:?}");
+    for r in &routes {
+        assert!(!r.contains(':'), "a For you path takes no parameter: {r}");
+    }
+    for f in FILES {
+        let src = code(f);
+        // No request shape names a person.
+        for field in [
+            "pub user:",
+            "pub user_id:",
+            "pub email:",
+            "pub login:",
+            "pub person:",
+            "pub sub:",
+        ] {
+            assert!(
+                !src.contains(field),
+                "{f} reads a person from the request ({field})"
+            );
+        }
+        for q in [
+            "q.user",
+            "body.user",
+            "q.email",
+            "body.email",
+            "q.login",
+            "body.login",
+        ] {
+            assert!(
+                !src.contains(q),
+                "{f} reads a person from the request ({q})"
+            );
+        }
+    }
+    // Every person's settings and links are keyed by the session's user.
+    let page = code("gateway/src/routes/foryou.rs");
+    assert!(page.contains(
+        "let key = read_key(installation, &format!(\"foryou#{}#{user}\", claims.team_id));"
+    ));
+    assert!(page.contains("pub async fn get_for_you(\n    State(state): State<Arc<AppState>>,\n    Extension(claims): Extension<Claims>,\n) -> Result<Json<Value>, StatusCode> {"),
+        "GET /api/foryou has no query and no body: only the session");
+    let link = code("gateway/src/routes/foryou_link.rs");
+    assert!(link.contains(".strip_prefix(\"USER#\")"));
+    assert_ne!(foryou::user_sk("dana"), foryou::user_sk("mara"));
+    assert_ne!(foryou::jira_link_sk("dana"), foryou::jira_link_sk("mara"));
+}
+
+#[test]
+fn stats_are_never_computed_for_another_person() {
+    // The numbers are one login's: another reviewer's reviews never count.
+    let logs = vec![(
+        vec![
+            RequestEvent {
+                who: "dana".into(),
+                at: 1_000,
+                removed_at: 0,
+            },
+            RequestEvent {
+                who: "mara".into(),
+                at: 1_000,
+                removed_at: 0,
+            },
+        ],
+        vec![
+            ReviewEvent {
+                who: "mara".into(),
+                state: "APPROVED".into(),
+                sha: String::new(),
+                at: 1_060,
+                human: true,
+                has_body: false,
+            },
+            ReviewEvent {
+                who: "dana".into(),
+                state: "APPROVED".into(),
+                sha: String::new(),
+                at: 4_600,
+                human: true,
+                has_body: false,
+            },
+        ],
+    )];
+    assert_eq!(
+        foryou::review_turnaround(&logs, "dana", 10_000),
+        Some((3_600, 1))
+    );
+    // Only the For you page computes them, and only for the session's login.
+    for dir in ["gateway/src", "worker/src"] {
+        for e in walk(&services().join(dir)) {
+            let rel = e
+                .strip_prefix(services())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(&e).unwrap_or_default();
+            if src.contains("review_turnaround(")
+                && !rel.ends_with("incidents/ya_for_you_is_only_yours.rs")
+            {
+                assert_eq!(
+                    rel, "gateway/src/routes/foryou.rs",
+                    "{rel} computes a person's review turnaround"
+                );
+            }
+        }
+    }
+    let page = code("gateway/src/routes/foryou.rs");
+    assert!(page.contains("foryou::review_turnaround(&logs, &login, now)"));
+    assert!(page.contains("let login = v.github.clone().unwrap_or_default();"));
+    assert!(page.contains("github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),"));
+}
+
+fn walk(p: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn email_alone_never_links_an_identity() {
+    // The suggestion is all an email can make, and only for one unlinked
+    // account seen with exactly that email.
+    let seen = vec![foryou::SeenJiraUser {
+        account_id: "557058:dana0001".into(),
+        name: "Dana Ortiz".into(),
+        email: "dana@example.com".into(),
+        linked: false,
+    }];
+    assert!(foryou::identity_suggestion(&seen, "dana@example.com", &Default::default()).is_some());
+    // A link needs a code signed for the team: no email in it, and another
+    // team's code or a changed one is refused before any read.
+    let (made, _) = foryou::issue_code(b"k", "TEAM#a", [9, 9, 9, 9, 9]);
+    assert!(foryou::verify_code(b"k", "TEAM#a", &made));
+    assert!(!foryou::verify_code(b"k", "TEAM#b", &made));
+    // Only the link route writes a link, and only after the code is
+    // checked and used up.
+    for dir in ["gateway/src", "worker/src", "common/src"] {
+        for e in walk(&services().join(dir)) {
+            let rel = e
+                .strip_prefix(services())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.contains("/incidents/") || rel.ends_with("common/src/foryou.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&e).unwrap_or_default();
+            if src.contains("jira_link_sk(") && src.contains(".put_item()") {
+                assert_eq!(
+                    rel, "gateway/src/routes/foryou_link.rs",
+                    "{rel} writes a Jira link"
+                );
+            }
+            assert!(
+                !src.contains("fn jira_accounts("),
+                "{rel} finds Jira accounts by email"
+            );
+        }
+    }
+    let link = code("gateway/src/routes/foryou_link.rs");
+    let verify = link.find("foryou::verify_code(").unwrap();
+    let used_up = link
+        .find("condition_expression(\"attribute_exists(sk)\")")
+        .unwrap();
+    let write = link
+        .find("match link(&state, &team, &user, &account)")
+        .unwrap();
+    assert!(verify < used_up && used_up < write);
+    // Chat's "what needs me" reads only the link, never an email match.
+    let needs = code("gateway/src/routes/chat_work_needs.rs");
+    assert!(needs.contains("src.store.jira_link(src.team, &me.user)"));
+    assert!(
+        !needs.contains("requester_email\").eq_ignore_ascii_case"),
+        "no Jira id from runs by email"
+    );
+    // A Jira event refreshing a user's name never erases who linked it.
+    let hook = code("gateway/src/routes/jira_webhook.rs");
+    let remember = &hook[hook.find("async fn remember_jira_users").unwrap()..];
+    let remember = &remember[..remember.find("\n}\n").unwrap()];
+    assert!(remember.contains(".update_item()") && !remember.contains(".put_item()"));
+}

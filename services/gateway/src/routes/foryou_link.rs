@@ -1,0 +1,449 @@
+//! Linking a person's Jira account to their CoderHelm user, by them only.
+//!
+//! - `POST /api/foryou/link/jira` ([`make_code`]): the signed-in person gets
+//!   a one-time code, signed for their team (`common::foryou::issue_code`),
+//!   good for fifteen minutes.
+//! - `POST /webhooks/jira-link` ([`forge_link`]): the Jira app's "Link my
+//!   CoderHelm account" action sends the code with the account id Forge
+//!   gives for the person who opened it, proven by the site's Forge secret.
+//!   The code is used up in the same write that reads it.
+//! - `DELETE /api/foryou/link/jira` ([`unlink`]): the person removes the
+//!   link; both rows go.
+//! - `POST /api/foryou/link/jira/not-me` ([`not_me`]): "No" to the "Is this
+//!   you?" suggestion.
+//!
+//! The link is kept twice under the team's partition: `FORYOU#JIRA#<user>`
+//! holds the account id, and the account's own `JIRAUSER#<accountId>` row
+//! holds `linked_user`. An account is linked to one person at a time. An
+//! email never makes a link: it can only make the suggestion.
+
+use std::sync::Arc;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::body::Bytes;
+use axum::{extract::State, http::StatusCode, Extension, Json};
+use common::foryou;
+use serde_json::{json, Value};
+use tracing::{info, warn};
+
+use crate::models::Claims;
+use crate::AppState;
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
+
+fn get_s(item: &std::collections::HashMap<String, AttributeValue>, k: &str) -> String {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The user part of the session's id (`USER#abc` is `abc`).
+pub fn user_of(claims: &Claims) -> String {
+    claims
+        .sub
+        .strip_prefix("USER#")
+        .unwrap_or(&claims.sub)
+        .to_string()
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The Jira account this user linked themselves, if any.
+pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
+    let user = user.strip_prefix("USER#").unwrap_or(user);
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&foryou::jira_link_sk(user)))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    Some(get_s(&item, "account_id")).filter(|a| foryou::valid_account_id(a))
+}
+
+/// POST /api/foryou/link/jira — a one-time code for the Jira app's "Link my
+/// CoderHelm account" action.
+pub async fn make_code(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let user = user_of(&claims);
+    let random: [u8; 5] = rand::random();
+    let (code, sk) =
+        foryou::issue_code(state.secrets.jwt_secret.as_bytes(), &claims.team_id, random);
+    let expires = now() + foryou::CODE_TTL_SECS;
+    state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(&claims.team_id))
+        .item("sk", s(&sk))
+        .item("user", s(&user))
+        .item("expires_at", AttributeValue::N(expires.to_string()))
+        // The table's TTL removes it a while after; the expiry above is
+        // what counts.
+        .item("ttl", AttributeValue::N((expires + 3600).to_string()))
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "For you: link code not stored");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(json!({
+        "code": code,
+        "expires_at": common::pr_view::rfc3339(expires),
+        "steps": [
+            "Open any issue in Jira.",
+            "Open the issue's \u{2022}\u{2022}\u{2022} menu and choose Link my CoderHelm account.",
+            "Paste this code and choose Link my account.",
+        ],
+    })))
+}
+
+/// DELETE /api/foryou/link/jira — the person removes their Jira link.
+pub async fn unlink(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let user = user_of(&claims);
+    let account = linked_jira(&state, &claims.team_id, &user).await;
+    let table = &state.config.settings_table_name;
+    state
+        .dynamo
+        .delete_item()
+        .table_name(table)
+        .key("pk", s(&claims.team_id))
+        .key("sk", s(&foryou::jira_link_sk(&user)))
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "For you: unlink failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if let Some(a) = &account {
+        release_account(&state, &claims.team_id, a, &user).await;
+    }
+    info!(team_id = %claims.team_id, "For you: a person unlinked their Jira account");
+    Ok(Json(json!({ "unlinked": account.is_some() })))
+}
+
+/// Takes `linked_user` off an account's row, only when it is this user's.
+async fn release_account(state: &AppState, team: &str, account: &str, user: &str) {
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .update_expression("REMOVE #l, linked_at")
+        .condition_expression("#l = :u")
+        .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
+        .expression_attribute_values(":u", s(user))
+        .send()
+        .await;
+    if let Err(e) = r {
+        if !e
+            .as_service_error()
+            .is_some_and(|x| x.is_conditional_check_failed_exception())
+        {
+            warn!(error = %e, "For you: account row not released");
+        }
+    }
+}
+
+/// POST /api/foryou/link/jira/not-me — "No" to "Is this you?".
+pub async fn not_me(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    let account = body["account_id"].as_str().unwrap_or("").trim().to_string();
+    if !foryou::valid_account_id(&account) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    super::foryou::update_prefs(&state, &claims, |p| {
+        p.identity_no.insert(account.clone());
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// What the Jira app sent, checked: the team, its proof, the account and
+/// the code.
+fn read_link(body: &Value) -> Result<(String, String, String, String), StatusCode> {
+    let team = body
+        .pointer("/coderhelm/team_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let secret = body
+        .pointer("/coderhelm/forge_secret")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let account = body["account_id"].as_str().unwrap_or("").trim();
+    let code = body["code"].as_str().unwrap_or("").trim();
+    if team.is_empty() || secret.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !foryou::valid_account_id(account) || code.is_empty() || code.len() > 40 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let team = if team.starts_with("TEAM#") {
+        team.to_string()
+    } else {
+        format!("TEAM#{team}")
+    };
+    Ok((
+        team,
+        secret.to_string(),
+        account.to_string(),
+        code.to_string(),
+    ))
+}
+
+fn answer(code: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "message": message })))
+}
+
+/// POST /webhooks/jira-link — the Jira app's "Link my CoderHelm account".
+///
+/// The team is proven by its own Forge secret (as every Forge event is);
+/// the person by the account id Forge gives for whoever opened the action;
+/// the dashboard user by the one-time code they made, signed for this team
+/// and used up here.
+pub async fn forge_link(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return answer(StatusCode::BAD_REQUEST, "That request couldn't be read.");
+    };
+    let (team, secret, account, code) = match read_link(&payload) {
+        Ok(x) => x,
+        Err(c) => return answer(c, "That request is missing what CoderHelm needs."),
+    };
+    if common::hybrid::sign::is_install_id(team.trim_start_matches("TEAM#")) {
+        return answer(
+            StatusCode::CONFLICT,
+            "This Jira site sends its work to a self-hosted CoderHelm: link your account there.",
+        );
+    }
+    let config = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.jira_config_table_name)
+        .key("pk", s(&team))
+        .key("sk", s("JIRA#config"))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item);
+    let stored = config
+        .as_ref()
+        .map(|c| get_s(c, "forge_secret"))
+        .unwrap_or_default();
+    if !super::jira_webhook::forge_secret_matches(&stored, &secret) {
+        warn!(team_id = %team, "Jira link: invalid or missing forge_secret");
+        return answer(StatusCode::FORBIDDEN, "");
+    }
+    // The signature first: a guessed code, or another team's, costs no read.
+    if !foryou::verify_code(state.secrets.jwt_secret.as_bytes(), &team, &code) {
+        return answer(
+            StatusCode::BAD_REQUEST,
+            "That isn't a CoderHelm code for this team. Copy it again from the For you page.",
+        );
+    }
+    // Used up in the read: a second use finds nothing.
+    let taken = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(&team))
+        .key("sk", s(&foryou::code_sk(&team, &code)))
+        .condition_expression("attribute_exists(sk)")
+        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
+        .send()
+        .await;
+    let row = match taken {
+        Ok(o) => o.attributes.unwrap_or_default(),
+        Err(e) => {
+            if e.as_service_error()
+                .is_some_and(|x| x.is_conditional_check_failed_exception())
+            {
+                return answer(
+                    StatusCode::GONE,
+                    "That code has expired or was already used. Make a new one on the For you page.",
+                );
+            }
+            warn!(error = %e, "Jira link: code not read");
+            return answer(StatusCode::INTERNAL_SERVER_ERROR, "");
+        }
+    };
+    let expires: i64 = row
+        .get("expires_at")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let user = get_s(&row, "user");
+    if user.is_empty() || expires <= now() {
+        return answer(
+            StatusCode::GONE,
+            "That code has expired or was already used. Make a new one on the For you page.",
+        );
+    }
+    match link(&state, &team, &user, &account).await {
+        Ok(()) => {
+            info!(team_id = %team, "For you: a person linked their Jira account");
+            let name = user_name(&state, &team, &user).await;
+            answer(
+                StatusCode::OK,
+                &match name {
+                    Some(n) => format!("Linked to {n} in CoderHelm. Your sprint now shows on the For you page."),
+                    None => "Linked. Your sprint now shows on CoderHelm's For you page.".into(),
+                },
+            )
+        }
+        Err(LinkError::Taken) => answer(
+            StatusCode::CONFLICT,
+            "This Jira account is already linked to another CoderHelm user. They unlink it on their For you page first.",
+        ),
+        Err(LinkError::Store) => answer(StatusCode::INTERNAL_SERVER_ERROR, ""),
+    }
+}
+
+#[derive(Debug)]
+enum LinkError {
+    Taken,
+    Store,
+}
+
+/// Writes both rows. The account row first, claimed only when it is
+/// nobody's or already this user's; then the user's row (a link to another
+/// account is replaced and that account released).
+async fn link(state: &AppState, team: &str, user: &str, account: &str) -> Result<(), LinkError> {
+    let at = chrono::Utc::now().to_rfc3339();
+    let claimed = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .update_expression("SET #l = :u, linked_at = :t")
+        .condition_expression("attribute_not_exists(#l) OR #l = :u")
+        .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
+        .expression_attribute_values(":u", s(user))
+        .expression_attribute_values(":t", s(&at))
+        .send()
+        .await;
+    if let Err(e) = claimed {
+        if e.as_service_error()
+            .is_some_and(|x| x.is_conditional_check_failed_exception())
+        {
+            return Err(LinkError::Taken);
+        }
+        warn!(error = %e, "Jira link: account row not written");
+        return Err(LinkError::Store);
+    }
+    let before = linked_jira(state, team, user).await;
+    state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(team))
+        .item("sk", s(&foryou::jira_link_sk(user)))
+        .item("account_id", s(account))
+        .item("linked_at", s(&at))
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "Jira link: user row not written");
+            LinkError::Store
+        })?;
+    if let Some(old) = before.filter(|o| o != account) {
+        release_account(state, team, &old, user).await;
+    }
+    Ok(())
+}
+
+async fn user_name(state: &AppState, team: &str, user: &str) -> Option<String> {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&format!("USER#{user}")))
+        .send()
+        .await
+        .ok()?
+        .item
+        .map(|i| get_s(&i, "name"))
+        .filter(|n| !n.trim().is_empty())
+}
+
+/// The team's Jira users CoderHelm has seen, for the "Is this you?"
+/// suggestion only (bounded read).
+pub async fn seen_jira_users(state: &AppState, team: &str) -> Vec<foryou::SeenJiraUser> {
+    let prefix = common::requester::JIRA_USER_PREFIX;
+    let mut out = Vec::new();
+    let mut start = None;
+    for _ in 0..5 {
+        let Ok(r) = state
+            .dynamo
+            .query()
+            .table_name(&state.config.settings_table_name)
+            .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+            .expression_attribute_values(":p", s(team))
+            .expression_attribute_values(":s", s(prefix))
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+        else {
+            break;
+        };
+        for i in r.items() {
+            if get_s(i, "pk") != team {
+                continue;
+            }
+            out.push(foryou::SeenJiraUser {
+                account_id: get_s(i, "sk").trim_start_matches(prefix).to_string(),
+                name: get_s(i, "name"),
+                email: get_s(i, "email"),
+                linked: !get_s(i, foryou::FIELD_LINKED_USER).is_empty(),
+            });
+        }
+        match r.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_request_needs_the_team_its_proof_an_account_and_a_code() {
+        let ok = json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4", "code": "ABCD-EFGH-JKMN-PQRS"});
+        let (team, _, account, _) = read_link(&ok).unwrap();
+        assert_eq!(team, "TEAM#acme1");
+        assert_eq!(account, "557058:a1b2c3d4");
+        let no_secret = json!({"coderhelm": {"team_id": "acme1"}, "account_id": "557058:a1b2c3d4", "code": "x"});
+        assert_eq!(read_link(&no_secret).unwrap_err(), StatusCode::UNAUTHORIZED);
+        let bad_id = json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "x\" OR 1=1", "code": "c"});
+        assert_eq!(read_link(&bad_id).unwrap_err(), StatusCode::BAD_REQUEST);
+        let no_code = json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4"});
+        assert_eq!(read_link(&no_code).unwrap_err(), StatusCode::BAD_REQUEST);
+    }
+}

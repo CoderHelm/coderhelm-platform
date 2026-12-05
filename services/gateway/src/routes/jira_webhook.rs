@@ -365,6 +365,11 @@ pub(crate) fn ticket_triggers(issue: &Value, trigger_label: &str) -> (bool, bool
     (has_label, is_assigned)
 }
 
+/// The team's trigger label, for For you's Give to CoderHelm.
+pub(crate) async fn trigger_label_of(state: &AppState, team_id: &str) -> String {
+    team_trigger_label(state, team_id).await
+}
+
 /// The team's trigger label (`coderhelm` unless it set another).
 async fn team_trigger_label(state: &AppState, team_id: &str) -> String {
     state
@@ -707,9 +712,14 @@ async fn process_jira_payload(
         })
         .unwrap_or("jira")
         .to_string();
-    let requester = payload
-        .get("user")
-        .and_then(common::requester::Requester::jira_user);
+    // A ticket given from For you: the label came from the Jira app, so the
+    // event names the app; the person who gave it is the owner.
+    let requester = match super::foryou_give::owner_for_event(state, team_id, ticket_key).await {
+        Some(owner) => Some(owner),
+        None => payload
+            .get("user")
+            .and_then(common::requester::Requester::jira_user),
+    };
     remember_jira_users(state, team_id, payload).await;
 
     info!(
@@ -1577,22 +1587,30 @@ fn named_jira_users(payload: &Value) -> Vec<common::requester::Requester> {
 
 /// Keeps the name and email of every Jira user a payload names, by account
 /// id, so runs that recorded only the account id can show the person's name.
+/// An update, never a put: the row also holds who linked the account
+/// (`common::foryou::FIELD_LINKED_USER`), which an event must not erase. The
+/// email kept here is only ever a suggestion on For you, never a link.
 async fn remember_jira_users(state: &AppState, team_id: &str, payload: &Value) {
     let now = chrono::Utc::now().to_rfc3339();
     for r in named_jira_users(payload) {
         let Some(id) = r.jira_id() else { continue };
-        let mut put = state
+        let mut update = state
             .dynamo
-            .put_item()
+            .update_item()
             .table_name(&state.config.settings_table_name)
-            .item("pk", attr_s(team_id))
-            .item("sk", attr_s(&common::requester::jira_user_sk(id)))
-            .item("name", attr_s(&r.name))
-            .item("seen_at", attr_s(&now));
-        if !r.email.is_empty() {
-            put = put.item("email", attr_s(&r.email));
-        }
-        if let Err(e) = put.send().await {
+            .key("pk", attr_s(team_id))
+            .key("sk", attr_s(&common::requester::jira_user_sk(id)))
+            .expression_attribute_names("#n", "name")
+            .expression_attribute_values(":n", attr_s(&r.name))
+            .expression_attribute_values(":t", attr_s(&now));
+        update = if r.email.is_empty() {
+            update.update_expression("SET #n = :n, seen_at = :t")
+        } else {
+            update
+                .update_expression("SET #n = :n, seen_at = :t, email = :e")
+                .expression_attribute_values(":e", attr_s(&r.email))
+        };
+        if let Err(e) = update.send().await {
             warn!(team_id, error = %e, "Could not keep a Jira user's name");
         }
     }

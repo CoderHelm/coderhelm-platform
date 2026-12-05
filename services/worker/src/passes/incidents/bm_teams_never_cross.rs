@@ -113,6 +113,12 @@ const INBOUND: &[(&str, &str, &str, &str)] = &[
         "the team named, proven by that team's own Forge secret; the work runs under the team's stored installation",
     ),
     (
+        "routes::foryou_link::forge_link",
+        "gateway/src/routes/foryou_link.rs",
+        "forge_secret_matches(&stored, &secret)",
+        "the team named, proven by that team's own Forge secret; the dashboard user from a one-time code signed for that team and used up in the read",
+    ),
+    (
         "routes::alerts::handle_sns",
         "gateway/src/routes/alerts.rs",
         "sns::verify(&state.http, &msg)",
@@ -353,6 +359,7 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/permissions.rs::ROUTES", "route table; no data"),
     ("gateway/src/routes/chat_work_prs.rs::CACHE", "URL, reused only on a 304 to the team's own token; repo checked against the team's repos first"),
     ("gateway/src/routes/github_webhook.rs::SEEN", "installation id; log throttle"),
+    ("gateway/src/routes/foryou.rs::READS", "installation id plus the team and the session user (read_key(installation_id, \"foryou#<team>#<user>\")): one person's own reads, never another's"),
     ("gateway/src/routes/prs.rs::LIST", "installation id plus the team id (read_key(installation_id, \"prs#<team>\")); its rows keep only that team's records"),
     ("gateway/src/routes/roles.rs::CACHE", "(team, role)"),
     ("gateway/src/routes/run_checks.rs::TOKENS", "installation id"),

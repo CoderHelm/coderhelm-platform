@@ -28,6 +28,7 @@ aws-sdk-sqs = { version = "1", default-features = false, features = ["default-ht
 aws-sdk-scheduler = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # plugins: Slack request signatures
 hex = "0.4"
+subtle = "2"
 # embed: Titan embeddings on CoderHelm's own AWS account, metered
 aws-sdk-bedrockruntime = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # knowledge: a Bedrock knowledge base connected in place, searched live in
