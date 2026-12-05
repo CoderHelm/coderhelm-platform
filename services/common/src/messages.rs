@@ -238,9 +238,11 @@ pub enum WorkerMessage {
     /// sends one too).
     #[serde(rename = "role_reads_wait")]
     RoleReadsWait(RoleReadsWaitMessage),
-    /// A pull request of the team merged or closed: its runs waiting for
-    /// another change (`awaiting_change`, `crate::change_wait`) read their
-    /// dependency again (the self-heal sweep checks every 15 minutes too).
+    /// A pull request of the team merged, closed or reopened: its runs
+    /// waiting for another change (`awaiting_change`, `crate::change_wait`)
+    /// read their dependency again, and a run stopped because that change
+    /// closed waits for it again (the self-heal sweep checks every 15
+    /// minutes too).
     #[serde(rename = "change_wait_check")]
     ChangeWaitCheck(ChangeWaitCheckMessage),
     /// One plugin run: a brief, a schedule or a release (see
@@ -952,6 +954,12 @@ pub struct RunWaitingMessage {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeWaitCheckMessage {
     pub team_id: String,
+    /// `owner/repo` of the pull request that moved (empty: any).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// The pull request that moved (0: any).
+    #[serde(default)]
+    pub pr: u64,
 }
 
 /// Re-check the role of a run waiting for the install's "AWS role reads"

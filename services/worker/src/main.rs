@@ -1150,7 +1150,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             passes::webhooks::run_waiting(&state, &msg).await;
         }
         models::WorkerMessage::ChangeWaitCheck(msg) => {
-            passes::change_wait::check_all(&state, Some(&msg.team_id)).await;
+            passes::change_wait::check_change(&state, &msg).await;
         }
         models::WorkerMessage::RoleReadsWait(msg) => {
             passes::role_wait::check(&state, &msg).await;
