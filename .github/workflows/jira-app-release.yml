@@ -74,7 +74,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0 # the permission check reads the last released manifest
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -195,7 +195,7 @@ jobs:
             cat "$RUNNER_TEMP/versions.err" || true
             echo "::warning::Could not read the released version from Forge; launch/jira-app.json is left as it is."
           fi
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         if: steps.version.outputs.version != ''
         id: aws
         continue-on-error: true
