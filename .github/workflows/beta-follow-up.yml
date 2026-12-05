@@ -3,23 +3,43 @@ name: Beta follow-up
 # A beta that a deploy's run of auto-release.yml skipped because the newest
 # release was under BETA_GAP_HOURS old, released once the gap ends, so merged
 # work never waits for the nightly. That run records when the gap ends, a
-# minute past it (the "beta-due" artifact). Every 30 minutes this reads the
-# newest record (.github/scripts/auto_release.py follow-up) and, once it is
-# due, starts auto-release.yml on main in mode beta-after-deploy, exactly as
-# a deploy does. Nothing happens when there is no record, when it is not due
-# yet, when a newer deploy or the nightly already released its commit, or
-# while a run of auto-release.yml is queued or running (a new one would only
-# replace a queued one; the next check starts it). The run it starts plans
-# again with the gap, so it never cuts a second beta within it.
+# minute past it (.github/scripts/auto_release.py follow-up), and starts this
+# workflow with that record right away: the waiter.
+#
+#   the waiter    (started with "record") sleeps until the record is due,
+#                 checks, and while a run of auto-release.yml is queued or
+#                 running checks again every two minutes. Once it is due it
+#                 starts auto-release.yml on main in mode beta-after-deploy,
+#                 exactly as a deploy does. It never waits on GitHub's
+#                 schedule. A newer skip starts a newer waiter, which
+#                 replaces this one (one group, cancel-in-progress); when its
+#                 minutes run out before an answer, it starts a new waiter
+#                 with the same record.
+#   the backstop  every 30 minutes (when GitHub runs the schedule), or by
+#                 hand without "record": one check of the newest record (the
+#                 "beta-due" artifact), in its own group, so it never cancels
+#                 a waiter.
+#
+# Either way, nothing happens when it is not due yet, when a newer deploy or
+# the nightly already released its commit, or (for now) while a run of
+# auto-release.yml is queued or running: a new one would replace a queued
+# one. The run it starts checks the deploy and CI again and plans again with
+# the gap, so it never cuts a second beta within it.
 on:
   schedule:
     - cron: "7,37 * * * *"
   workflow_dispatch:
+    inputs:
+      record:
+        description: "A waiter: the skip record auto-release.yml wrote ({commit, skipped_at, due}, JSON). Empty: one check of the newest record."
+        required: false
+        type: string
+        default: ""
 
 permissions: {}
 
 concurrency:
-  group: beta-follow-up
+  group: ${{ inputs.record != '' && 'beta-follow-up-wait' || 'beta-follow-up' }}
   cancel-in-progress: true
 
 jobs:
@@ -27,12 +47,15 @@ jobs:
     name: Is a skipped beta due
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A waiter sleeps up to WAIT minutes (past the 4-hour gap and its margin),
+    # under GitHub's 6-hour job limit.
+    timeout-minutes: 350
     permissions:
       contents: read # the planner script
       actions: read # the skip record, and the runs of auto-release.yml
     outputs:
       due: ${{ steps.due.outputs.due }}
+      again: ${{ steps.due.outputs.again }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,10 +64,18 @@ jobs:
           sparse-checkout: .github/scripts/auto_release.py
           sparse-checkout-cone-mode: false
       - id: due
-        name: Read the newest skip record
+        name: Wait for the skip record, or read the newest one
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/auto_release.py follow-up --repo "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT"
+          RECORD: ${{ inputs.record }}
+          WAIT: "330"
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$RECORD" ]; then
+            printf '%s' "$RECORD" > "$RUNNER_TEMP/record.json"
+            args+=(--record "$RUNNER_TEMP/record.json" --wait-minutes "$WAIT")
+          fi
+          python3 .github/scripts/auto_release.py follow-up "${args[@]}"
 
   start:
     name: Start the beta that waited
@@ -59,3 +90,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy
+
+  again:
+    name: Keep waiting in a new waiter
+    needs: due
+    if: success() && needs.due.outputs.again == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start this workflow again
+    steps:
+      - name: Start a new waiter with the same record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECORD: ${{ inputs.record }}
+        run: gh workflow run beta-follow-up.yml -R "$GITHUB_REPOSITORY" --ref main -f record="$RECORD"
