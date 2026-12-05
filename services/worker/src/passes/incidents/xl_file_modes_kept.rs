@@ -458,13 +458,20 @@ fn the_repair_is_claimed_capped_and_never_forced() {
     let sweep = fn_src(src, "pub async fn sweep(");
     assert!(sweep.contains("if !claim(state, &c).await"));
     assert!(sweep.contains("budget.allows(state, c.installation_id, REQUESTS)"));
-    assert!(sweep.contains("catch_up_picks(all, PER_TEAM, MAX_PRS)"));
+    // Its own picks since `xq`: every run a pull request can still be open
+    // under, failed ones first.
+    assert!(sweep.contains("picks(all, PER_TEAM, MAX_PRS)"));
     assert!(sweep.contains("own_problems::alert("));
     assert!(sweep.contains("add_progress_note("));
     let one = fn_src(src, "pub async fn repair_one(");
-    assert!(one.contains(".fast_forward(owner, repo, branch, head, &commit)"));
-    assert!(!one.contains("move_with_lease"));
-    assert!(!one.contains("move_scratch_ref"));
+    // The write is shared with the CI loop's diagnosis since `xq`.
+    assert!(one.contains("write_restore(github, owner, repo, branch, head, &mut out)"));
+    let write = fn_src(src, "pub async fn write_restore(");
+    for f in [one, write] {
+        assert!(!f.contains("move_with_lease"));
+        assert!(!f.contains("move_scratch_ref"));
+    }
+    assert!(write.contains(".fast_forward(owner, repo, branch, head, &commit)"));
     assert_eq!(mode_repair::WINDOW_DAYS, 30);
 }
 

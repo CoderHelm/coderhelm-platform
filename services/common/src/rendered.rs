@@ -175,9 +175,12 @@ static RUN_ON: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^:\n]{1,80}: [^:\n]{1,200}: [^:\n]{1,200}: ").expect("regex"));
 
 /// What in `text` a person shouldn't be shown, or `None`: an empty slot
-/// ([`empty_slot`]), a hand-off of work CoderHelm does itself, a template
-/// plural ("file(s)"), a bracketed internal key, or clauses run together
-/// with colons. Code spans are taken out first, so a command or a name in
+/// ([`empty_slot`]), a claim that CoderHelm can't see, open, access or
+/// confirm something (`repo_reach::claim`: every repository of the team's
+/// installation is readable, so with no refusal from a tool the claim is a
+/// guess), a hand-off of work CoderHelm does itself, a template plural
+/// ("file(s)"), a bracketed internal key, or clauses run together with
+/// colons. Code spans are taken out first, so a command or a name in
 /// backticks never trips it.
 pub fn person_text(text: &str) -> Option<String> {
     if let Some(gap) = empty_slot(text) {
@@ -198,6 +201,14 @@ pub fn person_text(text: &str) -> Option<String> {
             if low.contains(p) {
                 return Some(format!("words for the model (\"{p}\": {why}): {body}"));
             }
+        }
+        // Every repository of the team's installation is readable, and a
+        // text CoderHelm writes for a person carries no refusal from a
+        // tool, so a first-person claim it can't see something is a guess.
+        if let Some(c) = crate::repo_reach::claim(body) {
+            return Some(format!(
+                "a claim CoderHelm can't see or confirm something: {c}"
+            ));
         }
         if body.contains("(s)") {
             return Some(format!("a template plural: {body}"));
