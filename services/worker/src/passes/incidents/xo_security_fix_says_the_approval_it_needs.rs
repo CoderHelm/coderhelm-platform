@@ -131,5 +131,6 @@ fn the_security_pass_reads_the_rules_and_says_it_once() {
     // Posted once: an earlier comment with the marker is never repeated.
     assert!(read.contains("list_issue_comments(o, n, number)"));
     assert!(read.contains("sec::APPROVAL_ASK_MARKER"));
-    assert!(read.contains("create_issue_comment(o, n, number, &a.comment)"));
+    assert!(read.contains("Say::note(\"security-approval\", &a.comment)"));
+    assert!(read.contains("conversation::github(&cx.gh, o, n, number, say)"));
 }
