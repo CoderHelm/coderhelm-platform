@@ -2252,7 +2252,15 @@ async fn bring_base_in(
     );
     let ticket = gate_ticket(msg)?;
     let mut usage = crate::models::TokenUsage::default();
-    super::pr::resolve_conflicts(state, &ticket, github, branch, &provider, &mut usage).await?;
+    // A merge that failed its checks pushed nothing: the head is unchanged
+    // and the conflict stands (said below).
+    match super::pr::resolve_conflicts(state, &ticket, github, branch, &provider, &mut usage).await
+    {
+        Err(e) if e.is::<super::merge3::Refused>() => {}
+        other => {
+            other?;
+        }
+    }
     let head = github.get_ref(owner, repo, branch).await?;
     if head == msg.head_sha {
         let files = changed_on_both_sides(github, owner, repo, base, branch).await;
