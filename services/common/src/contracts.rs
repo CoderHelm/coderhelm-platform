@@ -1437,40 +1437,188 @@ pub async fn load_record(
     Record::from_body(body.as_ref())
 }
 
-/// Writes one repository's record; the team's index in memory is dropped
-/// so the next read has it.
-pub async fn save_record(
-    dynamo: &DynamoClient,
-    table: &str,
+/// Versioned writes a pass of the index makes: one more try per lost race.
+pub const WRITE_TRIES: usize = 5;
+
+/// A store call's future.
+pub type StoreFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A stored record and its version, as one read gives them.
+pub type Versioned = (Option<Record>, Option<i64>);
+
+/// Where records are kept, each with a version every write moves on.
+pub trait RecordStore: Send + Sync {
+    /// The repository's record and its version (`None`, `None` when it has
+    /// none; a version of `0` for a record written before versions).
+    fn read<'a>(
+        &'a self,
+        team_id: &'a str,
+        repo: &'a str,
+    ) -> StoreFut<'a, Result<Versioned, String>>;
+    /// Writes `record` as the next version if the stored one is still at
+    /// `version`; `Ok(false)` when another write came first.
+    fn put<'a>(
+        &'a self,
+        team_id: &'a str,
+        record: Record,
+        version: Option<i64>,
+    ) -> StoreFut<'a, Result<bool, String>>;
+}
+
+/// What one index pass contributes to its repository's record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pass {
+    pub repo: String,
+    pub commit: String,
+    /// The files this pass read: their entries are replaced by `fresh`.
+    pub replaced: Vec<String>,
+    pub fresh: Vec<Entry>,
+    /// A full pass's tree: entries of files no longer in it go. `None` for
+    /// a push, which touches only its own files.
+    pub tree: Option<BTreeSet<String>>,
+}
+
+impl Pass {
+    /// The record as this pass leaves it, over `cur` (the newest stored):
+    /// another pass's entries for other files are always kept.
+    pub fn apply(&self, cur: Option<&Record>) -> Record {
+        let mut r = cur.cloned().unwrap_or_else(|| Record {
+            repo: self.repo.clone(),
+            ..Default::default()
+        });
+        if let Some(tree) = &self.tree {
+            r.entries.retain(|e| tree.contains(&e.file));
+        }
+        r.replace_files(&self.replaced, self.fresh.clone());
+        r.commit = self.commit.clone();
+        r
+    }
+}
+
+/// How a pass's write ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wrote {
+    /// The record as stored now.
+    Saved(Record),
+    /// Every try lost the race to other writes: nothing was written, and
+    /// the stored record is theirs, intact. The caller says so.
+    Conflict,
+}
+
+/// Writes `pass` onto the newest stored record, conditioned on its
+/// version: a write that lost the race to another pass reads again and
+/// merges onto it, at most [`WRITE_TRIES`] times, so overlapping passes on
+/// one repository never drop each other's entries.
+pub async fn write_pass(
+    store: &dyn RecordStore,
     team_id: &str,
-    record: &Record,
-) -> Result<(), String> {
-    use aws_sdk_dynamodb::primitives::Blob;
-    use aws_sdk_dynamodb::types::AttributeValue;
-    dynamo
-        .put_item()
-        .table_name(table)
-        .item("pk", AttributeValue::S(pk(team_id)))
-        .item("sk", AttributeValue::S(sk(&record.repo)))
-        .item("repo", AttributeValue::S(record.repo.clone()))
-        .item("commit", AttributeValue::S(record.commit.clone()))
-        .item(
-            "entries",
-            AttributeValue::N(record.entries.len().to_string()),
-        )
-        .item("body", AttributeValue::B(Blob::new(record.to_body())))
-        .item(
-            "updated_at",
-            AttributeValue::S(chrono::Utc::now().to_rfc3339()),
-        )
-        .send()
-        .await
-        .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
-    CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(team_id);
-    Ok(())
+    pass: &Pass,
+) -> Result<Wrote, String> {
+    let out = crate::app_map::write_versioned(
+        WRITE_TRIES,
+        || store.read(team_id, &pass.repo),
+        |next: Record, version| store.put(team_id, next, version),
+        |cur| Some(pass.apply(cur)),
+    )
+    .await?;
+    match out {
+        Some(crate::app_map::Versioned::Written(r)) => {
+            CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(team_id);
+            Ok(Wrote::Saved(r))
+        }
+        Some(crate::app_map::Versioned::Kept(_)) | None => Ok(Wrote::Conflict),
+    }
+}
+
+/// The records on DynamoDB, versioned in `v`.
+pub struct DynamoRecords<'a> {
+    pub dynamo: &'a DynamoClient,
+    pub table: &'a str,
+}
+
+impl RecordStore for DynamoRecords<'_> {
+    fn read<'a>(
+        &'a self,
+        team_id: &'a str,
+        repo: &'a str,
+    ) -> StoreFut<'a, Result<Versioned, String>> {
+        Box::pin(async move {
+            use aws_sdk_dynamodb::types::AttributeValue;
+            let out = self
+                .dynamo
+                .get_item()
+                .table_name(self.table)
+                .key("pk", AttributeValue::S(pk(team_id)))
+                .key("sk", AttributeValue::S(sk(repo)))
+                .consistent_read(true)
+                .send()
+                .await
+                .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+            let Some(item) = out.item() else {
+                return Ok((None, None));
+            };
+            let version = item
+                .get("v")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let record = item
+                .get("body")
+                .and_then(|b| b.as_b().ok())
+                .and_then(|b| Record::from_body(b.as_ref()));
+            Ok((record, Some(version)))
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        team_id: &'a str,
+        record: Record,
+        version: Option<i64>,
+    ) -> StoreFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            use aws_sdk_dynamodb::primitives::Blob;
+            use aws_sdk_dynamodb::types::AttributeValue as A;
+            let mut put = self
+                .dynamo
+                .put_item()
+                .table_name(self.table)
+                .item("pk", A::S(pk(team_id)))
+                .item("sk", A::S(sk(&record.repo)))
+                .item("repo", A::S(record.repo.clone()))
+                .item("commit", A::S(record.commit.clone()))
+                .item("entries", A::N(record.entries.len().to_string()))
+                .item("body", A::B(Blob::new(record.to_body())))
+                .item("updated_at", A::S(chrono::Utc::now().to_rfc3339()))
+                .item("v", A::N((version.unwrap_or(0) + 1).to_string()));
+            put = match version {
+                None => put.condition_expression("attribute_not_exists(pk)"),
+                Some(0) => put
+                    .condition_expression("attribute_not_exists(#v)")
+                    .expression_attribute_names("#v", "v"),
+                Some(v) => put
+                    .condition_expression("#v = :v")
+                    .expression_attribute_names("#v", "v")
+                    .expression_attribute_values(":v", A::N(v.to_string())),
+            };
+            match put.send().await {
+                Ok(_) => Ok(true),
+                Err(e)
+                    if e.as_service_error()
+                        .is_some_and(|se| se.is_conditional_check_failed_exception()) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(format!(
+                    "{}",
+                    aws_sdk_dynamodb::error::DisplayErrorContext(e)
+                )),
+            }
+        })
+    }
 }
 
 async fn read_index(dynamo: &DynamoClient, table: &str, team_id: &str) -> Result<Index, String> {
@@ -2030,6 +2178,108 @@ mod tests {
         let had: BTreeSet<String> = ["@acme/book_types".to_string()].into();
         assert!(dependents_of_new(&idx, &types, &had, &none, 10).is_empty());
         assert!(dependents_of_new(&idx, &types, &none, &had, 10).is_empty());
+    }
+
+    /// Records in memory, versioned as DynamoDB keeps them. `race` runs
+    /// once, just before the first conditional write, as another pass
+    /// writing in between; `stubborn` makes every write lose.
+    #[derive(Default)]
+    struct Mem {
+        kept: std::sync::Mutex<(Option<Record>, i64)>,
+        race: std::sync::Mutex<Option<Pass>>,
+        stubborn: bool,
+    }
+
+    impl RecordStore for Mem {
+        fn read<'a>(&'a self, _: &'a str, _: &'a str) -> StoreFut<'a, Result<Versioned, String>> {
+            let (r, v) = self.kept.lock().unwrap().clone();
+            Box::pin(async move { Ok((r.clone(), r.map(|_| v))) })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            record: Record,
+            version: Option<i64>,
+        ) -> StoreFut<'a, Result<bool, String>> {
+            if let Some(other) = self.race.lock().unwrap().take() {
+                let mut k = self.kept.lock().unwrap();
+                let next = other.apply(k.0.as_ref());
+                *k = (Some(next), k.1 + 1);
+            }
+            let mut k = self.kept.lock().unwrap();
+            let current = k.0.as_ref().map(|_| k.1);
+            let ok = !self.stubborn && current == version;
+            if ok {
+                *k = (Some(record), k.1 + 1);
+            }
+            Box::pin(async move { Ok(ok) })
+        }
+    }
+
+    fn push(repo: &str, file: &str, src: &str) -> Pass {
+        Pass {
+            repo: repo.into(),
+            commit: format!("c-{file}"),
+            replaced: vec![file.into()],
+            fresh: extract(file, src, &all),
+            tree: None,
+        }
+    }
+
+    /// Two passes on one repository overlap: each keeps the other's entries.
+    #[tokio::test]
+    async fn interleaved_passes_keep_both_passes_entries() {
+        let base = rec(
+            "acme/orders-api",
+            extract("src/a.ts", "app.get('/a/one', h);", &all),
+        );
+        let store = Mem {
+            kept: std::sync::Mutex::new((Some(base), 1)),
+            race: std::sync::Mutex::new(Some(push(
+                "acme/orders-api",
+                "src/b.ts",
+                "app.get('/b/two', h);",
+            ))),
+            stubborn: false,
+        };
+        let ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
+        let Wrote::Saved(r) = write_pass(&store, "t", &ours).await.unwrap() else {
+            panic!("the pass should have been written after one retry");
+        };
+        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["/a/one", "/b/two", "/c/three"].into());
+        let stored = store.kept.lock().unwrap().clone();
+        assert_eq!(stored.0.unwrap(), r);
+        assert_eq!(stored.1, 3);
+        // A full pass drops only files no longer in its tree.
+        let mut full = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
+        full.tree = Some(["src/b.ts".to_string(), "src/c.ts".to_string()].into());
+        let Wrote::Saved(r) = write_pass(&store, "t", &full).await.unwrap() else {
+            panic!("no race this time");
+        };
+        let keys: BTreeSet<&str> = r.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["/b/two", "/c/three"].into());
+    }
+
+    /// A conflict that outlasts the tries writes nothing: the stored record
+    /// is the other writer's, intact, and the caller is told.
+    #[tokio::test]
+    async fn a_conflict_past_the_tries_leaves_the_stored_record_intact() {
+        let base = rec(
+            "acme/orders-api",
+            extract("src/a.ts", "app.get('/a/one', h);", &all),
+        );
+        let store = Mem {
+            kept: std::sync::Mutex::new((Some(base.clone()), 4)),
+            race: std::sync::Mutex::new(None),
+            stubborn: true,
+        };
+        let ours = push("acme/orders-api", "src/c.ts", "app.get('/c/three', h);");
+        assert_eq!(
+            write_pass(&store, "t", &ours).await.unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(store.kept.lock().unwrap().clone(), (Some(base), 4));
     }
 
     #[test]

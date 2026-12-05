@@ -970,16 +970,20 @@ async fn refresh_contracts(
         Some(_) => xc::load_record(&state.dynamo, table, &msg.team_id, &repo).await,
         None => None,
     };
-    let (mut record, files): (xc::Record, Vec<String>) = match (stored, &msg.changed_files) {
-        (Some(r), Some(changed)) => (r, changed.clone()),
-        _ => (
-            xc::Record {
-                repo: repo.clone(),
-                ..Default::default()
-            },
-            all_paths.to_vec(),
-        ),
-    };
+    // A push with a record touches only its files; anything else is a full
+    // read, whose tree also says which files are gone.
+    let (record, files, tree): (xc::Record, Vec<String>, Option<_>) =
+        match (stored, &msg.changed_files) {
+            (Some(r), Some(changed)) => (r, changed.clone(), None),
+            _ => (
+                xc::Record {
+                    repo: repo.clone(),
+                    ..Default::default()
+                },
+                all_paths.to_vec(),
+                Some(all_paths.iter().cloned().collect()),
+            ),
+        };
     let before: std::collections::BTreeSet<String> =
         record.packages().into_iter().map(|(p, _)| p).collect();
     let mut scanned: Vec<String> = Vec::new();
@@ -995,12 +999,31 @@ async fn refresh_contracts(
         };
         fresh.extend(xc::extract(path, &src, &|p| exposed.contains(p)));
     }
-    record.commit = head.to_string();
-    record.replace_files(&scanned, fresh);
-    if let Err(e) = xc::save_record(&state.dynamo, table, &msg.team_id, &record).await {
-        warn!(repo = %repo, error = %e, "Contract index: the record could not be written");
-        return;
-    }
+    // Written onto the newest stored record, conditioned on its version:
+    // a pass on the same repository that wrote in between keeps its
+    // entries (`common::contracts::write_pass`).
+    let pass = xc::Pass {
+        repo: repo.clone(),
+        commit: head.to_string(),
+        replaced: scanned.clone(),
+        fresh,
+        tree,
+    };
+    let store = xc::DynamoRecords {
+        dynamo: &state.dynamo,
+        table,
+    };
+    let record = match xc::write_pass(&store, &msg.team_id, &pass).await {
+        Ok(xc::Wrote::Saved(r)) => r,
+        Ok(xc::Wrote::Conflict) => {
+            warn!(repo = %repo, tries = xc::WRITE_TRIES, "Contract index: other passes kept writing this repository's record; this pass wrote nothing and the stored record is theirs, intact");
+            return;
+        }
+        Err(e) => {
+            warn!(repo = %repo, error = %e, "Contract index: the record could not be written");
+            return;
+        }
+    };
     info!(repo = %repo, files = scanned.len(), entries = record.entries.len(), "Contract index: repository brought to its head");
     let Some(team) = team else {
         return;
@@ -1087,12 +1110,21 @@ async fn contracts_pass(
     let table = &state.config.settings_table_name;
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     if !common::code_graph::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
-        let empty = common::contracts::Record {
+        let empty = common::contracts::Pass {
             repo: repo.clone(),
             commit: "off".into(),
-            entries: Vec::new(),
+            tree: Some(Default::default()),
+            ..Default::default()
         };
-        common::contracts::save_record(&state.dynamo, table, &msg.team_id, &empty).await?;
+        let store = common::contracts::DynamoRecords {
+            dynamo: &state.dynamo,
+            table,
+        };
+        if let common::contracts::Wrote::Conflict =
+            common::contracts::write_pass(&store, &msg.team_id, &empty).await?
+        {
+            warn!(repo = %repo, "Contract index: another pass kept writing this record; it is left as it is");
+        }
         return Ok(());
     }
     let github = GitHubClient::new(

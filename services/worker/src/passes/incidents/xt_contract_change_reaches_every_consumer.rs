@@ -279,6 +279,14 @@ fn the_index_is_used_not_bypassed() {
     assert!(
         super::fixture::fn_src(graph, "pub async fn run(").contains("contracts_pass(state, msg)")
     );
+    // Every pass writes onto the newest record, conditioned on its version,
+    // and says so when other passes kept winning; no unconditioned write.
+    let refresh = super::fixture::fn_src(graph, "async fn refresh_contracts(");
+    assert!(refresh.contains("xc::write_pass(&store, &msg.team_id, &pass)"));
+    assert!(
+        refresh.contains("Ok(xc::Wrote::Conflict)") && refresh.contains("this pass wrote nothing")
+    );
+    assert!(!graph.contains("save_record("));
     // The index follows every push: the code graph's pass refreshes it.
     let pass = super::fixture::fn_src(graph, "async fn index_pass(");
     assert!(pass.contains("refresh_contracts(state, &msg, &snapshot, &all_paths, &head)"));
