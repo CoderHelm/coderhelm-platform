@@ -130,7 +130,8 @@ fn a_deploy_starts_a_beta_at_most_once_per_gap() {
     assert!(AUTO.contains("  BETA_GAP_HOURS: \"4\"\n"));
     assert!(AUTO.contains("[ \"$MODE\" = beta-after-deploy ] && gap=\"$BETA_GAP_HOURS\""));
     assert!(AUTO.contains("--min-gap-hours \"$gap\""));
-    assert!(PLAN.contains("wait = too_soon(_published(a.repo), now, a.min_gap_hours)"));
+    assert!(PLAN.contains("published = _published(a.repo)\n"));
+    assert!(PLAN.contains("wait = too_soon(published, now, a.min_gap_hours)"));
     // The nightly stays, and promotion is untouched.
     assert!(AUTO.contains("    - cron: \"17 6 * * *\"\n"));
     assert!(AUTO.contains("    - cron: \"17 10 * * *\"\n"));
