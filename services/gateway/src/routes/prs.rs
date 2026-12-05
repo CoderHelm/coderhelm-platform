@@ -1,0 +1,600 @@
+//! The pull requests view: every open pull request in the team's
+//! repositories, where it is, who worked on it, its one state, and what it
+//! needs next from whom.
+//!
+//! - [`on_webhook`] writes each pull request's record
+//!   (`common::pr_record`) from the GitHub events the gateway already
+//!   receives, for every pull request, not only CoderHelm's.
+//! - `GET /api/prs` ([`list_prs`]) and `GET /api/prs/detail`
+//!   ([`get_pr`]) read the team's records, join CoderHelm's runs and its
+//!   reviewer's records, and decide each one's state with
+//!   `common::pr_needs::decide`, the same function the merge gates use.
+//!
+//! The team is the session's, never a parameter; every read is keyed by it,
+//! and the rows keep only records whose key is the team's
+//! (`common::pr_view::records_of`). The short cache is keyed by the
+//! installation and the team.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use common::pr_record::{self, Item, PrRecord};
+use common::pr_view::{self, Joins, ReviewJoin, RunJoin};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::{error, warn};
+
+use super::run_checks::{read_key, TtlCache};
+use crate::models::Claims;
+use crate::AppState;
+
+/// How long one team's read is reused (the page polls while visible).
+const LIST_TTL: Duration = Duration::from_secs(10);
+
+/// One team's records and what is joined to them.
+type Snapshot = Arc<(Vec<Item>, Joins)>;
+
+/// The team's records and joins as last read, keyed by
+/// `read_key(installation_id, "prs#<team>")`.
+static LIST: LazyLock<TtlCache<Snapshot>> = LazyLock::new(TtlCache::new);
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+// ─── The writer ─────────────────────────────────────────────────────────────
+
+/// Every pull request event updates its pull request's record: people's
+/// pull requests as much as CoderHelm's. Never fails the webhook; a write
+/// that can't land is logged, and the sync reads the pull request again.
+pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, payload: &Value) {
+    let repo = payload["repository"]["full_name"].as_str().unwrap_or("");
+    if repo.is_empty() || team_id.is_empty() {
+        return;
+    }
+    let table = &state.config.settings_table_name;
+    let numbers = match pr_record::event_prs(event_type, payload) {
+        Some(n) => n,
+        None => {
+            let sk = match event_type {
+                "status" => payload["sha"]
+                    .as_str()
+                    .map(|sha| pr_record::head_sk(repo, sha)),
+                "push" => payload["ref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("refs/heads/"))
+                    .map(|b| pr_record::ref_sk(repo, b)),
+                _ => None,
+            };
+            let Some(sk) = sk else { return };
+            match pr_record::pointed(&state.dynamo, table, team_id, &sk).await {
+                Ok(Some(n)) => vec![n],
+                Ok(None) => return,
+                Err(e) => {
+                    warn!(repo, event_type, error = %e, "Pull request record: pointer read failed");
+                    return;
+                }
+            }
+        }
+    };
+    let t = now();
+    for number in numbers {
+        let written = pr_record::update(&state.dynamo, table, team_id, repo, number, t, |r| {
+            r.apply_event(event_type, payload, t)
+        })
+        .await;
+        let rec = match written {
+            Ok(Some(rec)) => rec,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(repo, number, event_type, error = %e, "Pull request record not written");
+                continue;
+            }
+        };
+        if event_type == "pull_request" {
+            if let Err(e) = pr_record::point(&state.dynamo, table, team_id, &rec, t).await {
+                warn!(repo, number, error = %e, "Pull request record: pointer not written");
+            }
+        }
+        // CoderHelm's run on it, found once.
+        let asks = rec.author_is_coderhelm() || !rec.requester.is_empty();
+        if rec.coderhelm.run_id.is_empty() && asks {
+            let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+            let run_id =
+                super::github_webhook::lookup_run_by_pr(state, team_id, owner, name, number).await;
+            if !run_id.is_empty() {
+                let _ = pr_record::update(&state.dynamo, table, team_id, repo, number, t, |r| {
+                    if r.coderhelm.run_id == run_id {
+                        return false;
+                    }
+                    r.coderhelm.run_id = run_id.clone();
+                    true
+                })
+                .await;
+            }
+        }
+    }
+}
+
+// ─── The reads ──────────────────────────────────────────────────────────────
+
+fn s(item: &Item, k: &str) -> String {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn n(item: &Item, k: &str) -> Option<i64> {
+    item.get(k)?.as_n().ok()?.parse().ok()
+}
+
+async fn items_under(state: &AppState, team_id: &str, prefix: &str) -> Result<Vec<Item>, String> {
+    let mut out = Vec::new();
+    let mut start: Option<Item> = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.settings_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
+            .expression_attribute_values(":p", AttributeValue::S(prefix.into()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))?;
+        out.extend(page.items().iter().cloned());
+        start = page.last_evaluated_key().cloned();
+        if start.is_none() {
+            return Ok(out);
+        }
+    }
+}
+
+/// Pure: a run record's facts for the view.
+pub fn run_join(item: &Item) -> RunJoin {
+    use common::run_status::NEEDS_INPUT;
+    let status = s(item, "status");
+    let stop = (status == NEEDS_INPUT)
+        .then(|| {
+            let w: common::run_wait::WaitingOn =
+                serde_json::from_str(&s(item, "waiting_on")).ok()?;
+            if w.pause.is_some() {
+                return None;
+            }
+            let text = if w.detail.is_empty() {
+                w.action.clone()
+            } else {
+                format!("{}: {}", w.action.trim_end_matches('.'), w.detail)
+            };
+            Some(pr_needs_stop(&w.handback, &text))
+        })
+        .flatten();
+    let prs = common::run_prs::from_item(item);
+    let plan: Vec<String> = prs
+        .iter()
+        .filter(|p| p.pr_number > 0 && p.repo.contains('/'))
+        .map(|p| format!("{}#{}", p.repo, p.pr_number))
+        .collect();
+    let mut after = Vec::new();
+    if let Ok(ci) = serde_json::from_str::<Value>(&s(item, "repo_ci")) {
+        // Each pull request's `after` names the repositories it merges
+        // after: their pull requests in the same plan.
+        for p in ci["prs"].as_array().into_iter().flatten() {
+            for repo in p["after"].as_array().into_iter().flatten() {
+                if let Some(k) = plan
+                    .iter()
+                    .find(|k| k.starts_with(&format!("{}#", repo.as_str().unwrap_or(""))))
+                {
+                    if !after.contains(k) {
+                        after.push(k.clone());
+                    }
+                }
+            }
+        }
+    }
+    RunJoin {
+        run_id: common::paged::run_id_of(item).unwrap_or_default(),
+        title: s(item, "title"),
+        sender: s(item, "sender"),
+        current_pass: s(item, "current_pass"),
+        created_at: s(item, "created_at"),
+        updated_at: s(item, "updated_at"),
+        round: n(item, "review_cycle").unwrap_or(0).max(0) as u32,
+        standing: common::merge_standing::Standing::from_json(&s(
+            item,
+            common::merge_standing::FIELD,
+        )),
+        stop,
+        own_problem: None,
+        plan,
+        after,
+        status,
+    }
+}
+
+fn pr_needs_stop(code: &str, text: &str) -> common::pr_needs::Stop {
+    common::pr_needs::Stop {
+        code: code.to_string(),
+        text: text.to_string(),
+        person: String::new(),
+    }
+}
+
+/// Pure: the reviewer's records by pull request.
+pub fn review_joins(live: &[Item], gates: &[Item], now: i64) -> HashMap<String, ReviewJoin> {
+    use common::review_live as rl;
+    let mut out: HashMap<String, ReviewJoin> = HashMap::new();
+    let key = |sk: &str, prefix: &str| -> Option<String> {
+        let (repo, pr) = sk.strip_prefix(prefix)?.rsplit_once('#')?;
+        Some(format!("{repo}#{}", pr.parse::<u64>().ok()?))
+    };
+    for it in live {
+        if let Some(k) = key(&s(it, "sk"), rl::SK_PREFIX) {
+            let raw = s(it, "phase");
+            let step = rl::effective_phase(&raw, n(it, "expires_at"), now);
+            let e = out.entry(k).or_default();
+            e.reviewing = rl::in_flight(step);
+            e.session_id = s(it, "job");
+        }
+    }
+    for it in gates {
+        if let Some(k) = key(&s(it, "sk"), common::merge_gate::SK_PREFIX) {
+            let st = s(it, "state");
+            let armed = matches!(
+                st.as_str(),
+                common::merge_gate::STATE_WAITING_APPROVAL | common::merge_gate::STATE_WAITING_CI
+            );
+            out.entry(k).or_default().gate_armed = armed;
+        }
+    }
+    out
+}
+
+async fn runs_by_id(state: &AppState, team_id: &str, ids: &[String]) -> HashMap<String, RunJoin> {
+    let mut out = HashMap::new();
+    let table = &state.config.runs_table_name;
+    for chunk in ids.chunks(100) {
+        let mut ka = KeysAndAttributes::builder();
+        for id in chunk {
+            ka = ka.keys(HashMap::from([
+                (
+                    "team_id".to_string(),
+                    AttributeValue::S(team_id.to_string()),
+                ),
+                ("run_id".to_string(), AttributeValue::S(id.clone())),
+            ]));
+        }
+        let Ok(ka) = ka.build() else { continue };
+        let mut request = HashMap::from([(table.clone(), ka)]);
+        for _ in 0..2 {
+            match state
+                .dynamo
+                .batch_get_item()
+                .set_request_items(Some(request.clone()))
+                .send()
+                .await
+            {
+                Ok(res) => {
+                    for item in res
+                        .responses()
+                        .and_then(|r| r.get(table))
+                        .into_iter()
+                        .flatten()
+                    {
+                        // The key names the team; a row of another team is
+                        // never joined.
+                        if s(item, "team_id") != team_id {
+                            continue;
+                        }
+                        let j = run_join(item);
+                        out.insert(j.run_id.clone(), j);
+                    }
+                    match res.unprocessed_keys().filter(|u| !u.is_empty()) {
+                        Some(left) => request = left.clone(),
+                        None => break,
+                    }
+                }
+                Err(e) => {
+                    warn!(team_id, error = %e, "Pull requests: runs not read");
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The team's records and joins, from the short cache or the tables.
+async fn read_all(
+    state: &AppState,
+    team_id: &str,
+) -> Result<(Snapshot, Vec<Value>), StatusCode> {
+    let installation_id = super::api::get_team_installation_id(state, team_id)
+        .await
+        .unwrap_or(0);
+    let key = read_key(installation_id, &format!("prs#{team_id}"));
+    let at = Instant::now();
+    if let Some(hit) = LIST.get(&key, at) {
+        return Ok((
+            hit,
+            vec![json!({"name": "records", "read": "ok", "detail": "cached"})],
+        ));
+    }
+    let items = items_under(state, team_id, pr_record::SK_PREFIX)
+        .await
+        .map_err(|e| {
+            error!(team_id, error = %e, "Pull requests: records not read");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let mut sources = vec![json!({"name": "records", "read": "ok", "detail": ""})];
+    let t = now();
+    let (live, gates) = match (
+        items_under(state, team_id, common::review_live::SK_PREFIX).await,
+        items_under(state, team_id, common::merge_gate::SK_PREFIX).await,
+    ) {
+        (Ok(l), Ok(g)) => (l, g),
+        (l, g) => {
+            sources.push(json!({"name": "reviewer", "read": "failed", "detail": "the reviewer's records couldn't be read; its work isn't shown"}));
+            (l.unwrap_or_default(), g.unwrap_or_default())
+        }
+    };
+    let recs = pr_view::records_of(team_id, &items);
+    let mut ids: Vec<String> = recs
+        .iter()
+        .map(|r| r.coderhelm.run_id.clone())
+        .filter(|r| !r.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let joins = Joins {
+        runs: runs_by_id(state, team_id, &ids).await,
+        reviews: review_joins(&live, &gates, t),
+    };
+    let v = Arc::new((items, joins));
+    LIST.put(key, v.clone(), LIST_TTL, at);
+    Ok((v, sources))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    org: Option<String>,
+    repo: Option<String>,
+    turn: Option<String>,
+    state: Option<String>,
+    person: Option<String>,
+    q: Option<String>,
+    view: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn clean(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn valid_word(v: &str) -> bool {
+    v.len() <= 100
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.,/@".contains(c))
+}
+
+/// Pure: the query's filters, or 400 for a word outside the vocabulary.
+pub fn query_of(q: ListQuery) -> Result<(pr_view::Query, usize, Option<String>), StatusCode> {
+    let org = clean(q.org);
+    let repo = clean(q.repo);
+    if let Some(r) = &repo {
+        super::reviewer::validate_repo(r)?;
+    }
+    for v in [&org, &q.person, &q.turn, &q.state, &q.view]
+        .into_iter()
+        .flatten()
+    {
+        if !valid_word(v) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let turn = clean(q.turn);
+    if turn
+        .as_deref()
+        .is_some_and(|t| !["you", "person", "coderhelm", "machines", "done"].contains(&t))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let states: Vec<String> = clean(q.state)
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+    if states
+        .iter()
+        .any(|s| common::pr_needs::State::from_code(s).is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let view = clean(q.view);
+    if view
+        .as_deref()
+        .is_some_and(|v| !pr_view::VIEWS.contains(&v))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let text = clean(q.q).map(|t| common::truncate_str(&t, 200).to_string());
+    Ok((
+        pr_view::Query {
+            org,
+            repo,
+            turn,
+            states,
+            person: clean(q.person),
+            q: text,
+            view,
+        },
+        q.limit.unwrap_or(100).clamp(1, 200),
+        clean(q.cursor),
+    ))
+}
+
+fn synced_at(items: &[Item], team_id: &str, q: &pr_view::Query) -> Option<String> {
+    let recs = pr_view::records_of(team_id, items);
+    recs.iter()
+        .filter(|r| {
+            q.org
+                .as_deref()
+                .is_none_or(|o| r.org().eq_ignore_ascii_case(o))
+        })
+        .filter(|r| {
+            q.repo
+                .as_deref()
+                .is_none_or(|x| r.repo.eq_ignore_ascii_case(x))
+        })
+        .map(|r| r.synced_at.max(r.event_at))
+        .filter(|t| *t > 0)
+        .min()
+        .and_then(pr_view::rfc3339)
+}
+
+/// GET /api/prs — every open pull request of the team, its one state and
+/// what it needs next from whom; filters, counts over the scope, paging.
+pub async fn list_prs(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    let (query, limit, cursor) = query_of(q)?;
+    let (data, sources) = read_all(&state, &claims.team_id).await?;
+    let (items, joins) = (&data.0, &data.1);
+    let viewer = claims.github_login.as_deref();
+    let rows = pr_view::rows(&claims.team_id, items, joins, viewer, now());
+    let synced = synced_at(items, &claims.team_id, &query);
+    let page = pr_view::page(rows, &query, limit, cursor.as_deref());
+    Ok(Json(json!({
+        "prs": page.rows,
+        "total": page.total,
+        "next": page.next,
+        "counts": page.counts,
+        "viewer": viewer,
+        "synced_at": synced,
+        "sources": sources,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct DetailQuery {
+    repo: String,
+    number: u64,
+}
+
+/// GET /api/prs/detail?repo=&number= — one pull request: its row, the path
+/// to merge, the wait ledger and the timeline with CoderHelm's runs.
+pub async fn get_pr(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(q): Query<DetailQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    super::reviewer::validate_repo(&q.repo)?;
+    let (data, _) = read_all(&state, &claims.team_id).await?;
+    let (items, joins) = (&data.0, &data.1);
+    let t = now();
+    let viewer = claims.github_login.as_deref();
+    let key = format!("{}#{}", q.repo, q.number);
+    let rows = pr_view::rows(&claims.team_id, items, joins, viewer, t);
+    let row = rows
+        .into_iter()
+        .find(|r| r.key.eq_ignore_ascii_case(&key))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let recs = pr_view::records_of(&claims.team_id, items);
+    let rec: PrRecord = recs
+        .into_iter()
+        .find(|r| r.repo.eq_ignore_ascii_case(&q.repo) && r.number == q.number)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let open_keys = Default::default();
+    let run = joins.runs.get(&rec.coderhelm.run_id);
+    let facts = pr_view::facts_of(&rec, run, joins.reviews.get(&row.key), &open_keys);
+    let needs = common::pr_needs::decide(&rec.repo, &facts);
+    let runs: Vec<RunJoin> = run.cloned().into_iter().collect();
+    let runs_out: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            json!({
+                "run_id": r.run_id,
+                "title": r.title,
+                "status": r.status,
+                "started_at": (!r.created_at.is_empty()).then_some(&r.created_at),
+                "ended_at": (!common::pr_view::RUN_ACTIVE.contains(&r.status.as_str()) && !r.updated_at.is_empty()).then_some(&r.updated_at),
+                "url": format!("/runs/detail?id={}", r.run_id),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "pr": row,
+        "checklist": common::pr_needs::checklist(&facts),
+        "ledger": pr_view::ledger(&rec, &needs, t),
+        "timeline": pr_view::timeline(&rec, &runs),
+        "runs": runs_out,
+        "synced_at": pr_view::rfc3339(rec.synced_at.max(rec.event_at)),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(f: impl FnOnce(&mut ListQuery)) -> ListQuery {
+        let mut l = ListQuery::default();
+        f(&mut l);
+        l
+    }
+
+    #[test]
+    fn the_query_takes_only_its_own_words() {
+        assert!(query_of(q(|l| l.turn = Some("you".into()))).is_ok());
+        assert!(query_of(q(|l| l.turn = Some("everyone".into()))).is_err());
+        assert!(query_of(q(|l| l.state = Some("needs_review,draft".into()))).is_ok());
+        assert!(query_of(q(|l| l.state = Some("mergeable".into()))).is_err());
+        assert!(query_of(q(|l| l.view = Some("my_turn".into()))).is_ok());
+        assert!(query_of(q(|l| l.repo = Some("acme/../web".into()))).is_err());
+        let (_, limit, _) = query_of(q(|l| l.limit = Some(9_999))).unwrap();
+        assert_eq!(limit, 200);
+    }
+
+    #[test]
+    fn a_waiting_run_is_its_hand_off_and_a_paused_one_is_not() {
+        let mut item = Item::new();
+        item.insert("run_id".into(), AttributeValue::S("01AAAA".into()));
+        item.insert("status".into(), AttributeValue::S("needs_input".into()));
+        item.insert(
+            "waiting_on".into(),
+            AttributeValue::S(
+                r#"{"action":"Choose how stock counts migrate","handback":"product_decision"}"#
+                    .into(),
+            ),
+        );
+        let j = run_join(&item);
+        assert_eq!(
+            j.stop.as_ref().map(|s| s.code.as_str()),
+            Some("product_decision")
+        );
+        assert!(j.stop.unwrap().text.contains("stock counts"));
+    }
+
+    #[test]
+    fn the_reviewers_records_join_by_pull_request() {
+        let mut live = Item::new();
+        live.insert(
+            "sk".into(),
+            AttributeValue::S(common::review_live::record_sk("acme", "web", 318)),
+        );
+        live.insert("phase".into(), AttributeValue::S("reviewing".into()));
+        live.insert("job".into(), AttributeValue::S("job-1".into()));
+        let j = review_joins(&[live], &[], 0);
+        assert!(j["acme/web#318"].reviewing);
+        assert_eq!(j["acme/web#318"].session_id, "job-1");
+    }
+}

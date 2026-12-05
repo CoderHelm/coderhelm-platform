@@ -691,6 +691,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/reviewer/review", get(routes::reviewer::get_review))
         .route("/reviewer/session", get(routes::reviewer::get_session))
         .route("/reviewer/live", get(routes::reviewer::live_prs))
+        .route("/prs", get(routes::prs::list_prs))
+        .route("/prs/detail", get(routes::prs::get_pr))
         .route("/reviewer/open-prs", get(routes::reviewer::open_prs))
         .route(
             "/reviewer/gate",

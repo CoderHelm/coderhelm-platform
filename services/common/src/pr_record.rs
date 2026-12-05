@@ -1,0 +1,1545 @@
+//! One durable record per open pull request in the team's repositories,
+//! people's as much as CoderHelm's, written from the GitHub events
+//! CoderHelm already receives and kept honest by a bounded sync.
+//!
+//! The gateway once dropped every event of a pull request CoderHelm hadn't
+//! opened ("Only track our PRs"), so nothing could say which pull requests
+//! were open in a team's repositories, who worked on them, or what each one
+//! needed next. The reviewer's and the merge gate's records cover only the
+//! pull requests they handle, and they expire after 30 days.
+//!
+//! - One settings-table item per pull request (`pk` = team id, `sk` =
+//!   [`record_sk`]), its body a JSON document ([`PrRecord`]) written with a
+//!   version check, so two events at once never lose each other's facts.
+//! - Every webhook of a pull request updates it: `pull_request`,
+//!   `pull_request_review`, review and issue comments, `check_run`,
+//!   `check_suite`, `status` and `push` (the last two find their pull
+//!   request through a pointer item by head commit or branch).
+//! - The sync (one GraphQL search per organization, under the shared GitHub
+//!   budget) fills what events don't carry: the review decision, the
+//!   branch's rules, conflicts, open conversations; it also adds pull
+//!   requests opened before the install, and removes the ones no longer
+//!   open.
+//! - No expiry while the pull request is open: a closed or merged one is
+//!   kept for [`CLOSED_KEEP_SECS`], so "recently merged" can be shown.
+//!
+//! The pure parts ([`PrRecord::apply_event`], [`PrRecord::apply_node`],
+//! [`PrRecord::facts`], [`PrRecord::note_needs`]) are what the tests and the
+//! incident cases drive.
+
+use std::collections::BTreeMap;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::Client as DynamoClient;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::pr_needs::{self, Facts, Needs};
+
+/// Sort-key prefix of every record.
+pub const SK_PREFIX: &str = "PRREC#";
+/// Pointer from a head commit to its pull request (`status` events).
+pub const HEAD_PREFIX: &str = "PRRECHEAD#";
+/// Pointer from a branch to its pull request (`push` events).
+pub const REF_PREFIX: &str = "PRRECREF#";
+/// How long a closed or merged pull request's record is kept.
+pub const CLOSED_KEEP_SECS: i64 = 3 * 86_400;
+/// How long a pointer item is kept after its last write.
+pub const POINTER_KEEP_SECS: i64 = 30 * 86_400;
+/// Most timeline events kept on a record (the newest).
+pub const MAX_EVENTS: usize = 120;
+/// Most wait-ledger spans kept on a record (the newest).
+pub const MAX_SPANS: usize = 80;
+/// Most check names kept for one head.
+pub const MAX_CHECKS: usize = 100;
+
+/// Settings-table sort key of a pull request's record.
+pub fn record_sk(repo: &str, number: u64) -> String {
+    format!("{SK_PREFIX}{repo}#{number:06}")
+}
+
+/// `owner/repo` and the number from a record's sort key.
+pub fn parse_sk(sk: &str) -> Option<(String, u64)> {
+    let (repo, n) = sk.strip_prefix(SK_PREFIX)?.rsplit_once('#')?;
+    Some((repo.to_string(), n.parse().ok()?))
+}
+
+pub fn head_sk(repo: &str, sha: &str) -> String {
+    format!("{HEAD_PREFIX}{repo}#{sha}")
+}
+
+pub fn ref_sk(repo: &str, branch: &str) -> String {
+    format!("{REF_PREFIX}{repo}#{branch}")
+}
+
+/// A GitHub login is CoderHelm's own (its app, under any install's name).
+pub fn is_coderhelm(login: &str) -> bool {
+    login.to_ascii_lowercase().contains("coderhelm")
+}
+
+/// One person's latest review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`.
+    pub state: String,
+    pub sha: String,
+    pub at: i64,
+}
+
+/// One check on the head.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    /// `queued`, `in_progress`, `completed`.
+    pub status: String,
+    /// GitHub's conclusion once completed (`success`, `failure`, ...).
+    #[serde(default)]
+    pub conclusion: String,
+    pub at: i64,
+}
+
+impl Check {
+    fn failed(&self) -> bool {
+        self.status == "completed"
+            && matches!(
+                self.conclusion.as_str(),
+                "failure" | "timed_out" | "startup_failure" | "action_required" | "error"
+            )
+    }
+    fn running(&self) -> bool {
+        self.status != "completed"
+    }
+}
+
+/// A link to another pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    /// `stack_base` (this one is based on it), `plan` (the same run's plan,
+    /// in merge order), `depends` (merges after it), `contract` (named
+    /// under the description's Compatibility heading).
+    pub kind: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+/// CoderHelm's work on the pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoderHelmLink {
+    /// The run that opened it or worked on it last.
+    #[serde(default)]
+    pub run_id: String,
+    /// The reviewer's latest session on it.
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// One timeline event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub at: i64,
+    /// A GitHub login, `coderhelm`, or `ci`.
+    pub actor: String,
+    /// opened, pushed, review, comment, check, queue, run, label, ready,
+    /// draft, merged, closed, reviewers, state.
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+}
+
+/// One span of the wait ledger: who held the turn from `from` until the
+/// next span began.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    /// `person:<login>`, `team:<slug>`, `coderhelm`, `ci`, `queue`,
+    /// `nobody` (the first actor of the step).
+    pub who: String,
+    pub state: String,
+    pub from: i64,
+}
+
+/// The record's body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrRecord {
+    pub repo: String,
+    pub number: u64,
+    /// The pull request itself was read (an event that carries it, or the
+    /// sync).
+    pub known: bool,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    /// `open`, `closed` or `merged`.
+    pub status: String,
+    pub draft: bool,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub closed_at: i64,
+    pub merged_by: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub labels: Vec<String>,
+    pub requested: Vec<String>,
+    pub requested_teams: Vec<String>,
+    /// Each person's latest review that took a side (approved or changes),
+    /// or their latest comment review when they took none.
+    pub reviews: BTreeMap<String, Review>,
+    /// CoderHelm's latest verdict (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`)
+    /// and the commit it is on.
+    pub coderhelm_verdict: Option<(String, String)>,
+    pub review_decision: Option<String>,
+    pub approvals_required: u32,
+    pub codeowners_required: bool,
+    pub threads_required: bool,
+    pub required_checks: Vec<String>,
+    /// The commit `checks` are for.
+    pub checks_sha: String,
+    pub checks: BTreeMap<String, Check>,
+    pub conflict: Option<bool>,
+    /// GitHub's `mergeStateStatus` / `mergeable_state`, lower case.
+    pub merge_state: String,
+    pub open_threads: u32,
+    pub thread_authors: Vec<String>,
+    pub auto_merge: bool,
+    pub in_queue: bool,
+    pub left_queue: Option<String>,
+    /// Who worked on it: login to roles (author, committer, reviewer,
+    /// commenter, requester, requested).
+    pub people: BTreeMap<String, Vec<String>>,
+    /// The person who asked CoderHelm for it.
+    pub requester: String,
+    pub links: Vec<Link>,
+    pub coderhelm: CoderHelmLink,
+    pub events: Vec<Event>,
+    pub spans: Vec<Span>,
+    /// When the sync last read it (epoch seconds; 0 never).
+    pub synced_at: i64,
+    /// When an event last changed it.
+    pub event_at: i64,
+}
+
+fn ts(v: &Value) -> i64 {
+    v.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or(0)
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn login(v: &Value) -> String {
+    v["login"].as_str().unwrap_or("").to_string()
+}
+
+fn push_unique(list: &mut Vec<String>, v: &str) {
+    if !v.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+        list.push(v.to_string());
+    }
+}
+
+/// `owner/repo#n` references under the description's `## Compatibility`
+/// heading (the contracts index's link between pull requests).
+pub fn compatibility_links(body: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            inside = t
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case("compatibility");
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        for word in t.split(|c: char| c.is_whitespace() || "()[],;`".contains(c)) {
+            let word = word
+                .trim_start_matches("https://github.com/")
+                .replace("/pull/", "#");
+            let Some((repo, n)) = word.rsplit_once('#') else {
+                continue;
+            };
+            let ok = repo.split('/').count() == 2
+                && repo
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+            if let (true, Ok(n)) = (ok, n.parse::<u64>()) {
+                if !out.contains(&(repo.to_string(), n)) {
+                    out.push((repo.to_string(), n));
+                }
+            }
+        }
+    }
+    out.truncate(10);
+    out
+}
+
+impl PrRecord {
+    pub fn new(repo: &str, number: u64) -> PrRecord {
+        PrRecord {
+            repo: repo.to_string(),
+            number,
+            status: "open".into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn org(&self) -> &str {
+        self.repo.split('/').next().unwrap_or("")
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.status == "open"
+    }
+
+    pub fn author_is_coderhelm(&self) -> bool {
+        is_coderhelm(&self.author)
+    }
+
+    fn role(&mut self, who: &str, role: &str) {
+        if who.is_empty() {
+            return;
+        }
+        let who = if is_coderhelm(who) { "coderhelm" } else { who };
+        let roles = self.people.entry(who.to_string()).or_default();
+        if !roles.iter().any(|r| r == role) {
+            roles.push(role.to_string());
+        }
+        if self.people.len() > 40 {
+            // Keep the author and the first people seen.
+            let keep: Vec<String> = self.people.keys().take(40).cloned().collect();
+            self.people.retain(|k, _| keep.contains(k));
+        }
+    }
+
+    fn event(&mut self, at: i64, actor: &str, kind: &str, text: String) {
+        let actor = if is_coderhelm(actor) {
+            "coderhelm".to_string()
+        } else {
+            actor.to_string()
+        };
+        // A redelivered event is the same event.
+        if self
+            .events
+            .iter()
+            .rev()
+            .take(5)
+            .any(|e| e.at == at && e.kind == kind && e.text == text && e.actor == actor)
+        {
+            return;
+        }
+        self.events.push(Event {
+            at,
+            actor,
+            kind: kind.into(),
+            text,
+            run_id: String::new(),
+        });
+        self.events.sort_by_key(|e| e.at);
+        if self.events.len() > MAX_EVENTS {
+            let cut = self.events.len() - MAX_EVENTS;
+            self.events.drain(..cut);
+        }
+    }
+
+    fn new_head(&mut self, sha: &str) {
+        if !sha.is_empty() && sha != self.head_sha {
+            self.head_sha = sha.to_string();
+            self.left_queue = None;
+        }
+    }
+
+    /// The pull request object (webhook or REST shape).
+    fn take_pr(&mut self, pr: &Value) {
+        if pr["number"].as_u64().is_none() {
+            return;
+        }
+        self.known = true;
+        self.title = s(&pr["title"]);
+        self.url = s(&pr["html_url"]);
+        let author = login(&pr["user"]);
+        if !author.is_empty() {
+            self.author = author.clone();
+            self.role(&author, "author");
+        }
+        self.draft = pr["draft"].as_bool().unwrap_or(false);
+        let merged = pr["merged"].as_bool().unwrap_or(false) || !pr["merged_at"].is_null();
+        self.status = match (pr["state"].as_str(), merged) {
+            (_, true) => "merged",
+            (Some("closed"), _) => "closed",
+            _ => "open",
+        }
+        .into();
+        self.new_head(pr["head"]["sha"].as_str().unwrap_or(""));
+        self.head_ref = s(&pr["head"]["ref"]);
+        self.base_ref = s(&pr["base"]["ref"]);
+        self.created_at = ts(&pr["created_at"]);
+        self.updated_at = ts(&pr["updated_at"]).max(self.updated_at);
+        if let Some(t) = [ts(&pr["merged_at"]), ts(&pr["closed_at"])]
+            .into_iter()
+            .find(|t| *t > 0)
+        {
+            self.closed_at = t;
+        }
+        if let Some(by) = pr["merged_by"]["login"].as_str() {
+            self.merged_by = by.to_string();
+        }
+        if let Some(a) = pr["additions"].as_u64() {
+            self.additions = a as u32;
+            self.deletions = pr["deletions"].as_u64().unwrap_or(0) as u32;
+        }
+        if let Some(labels) = pr["labels"].as_array() {
+            self.labels = labels.iter().map(|l| s(&l["name"])).collect();
+        }
+        if let Some(r) = pr["requested_reviewers"].as_array() {
+            self.requested = r.iter().map(login).filter(|l| !l.is_empty()).collect();
+        }
+        if let Some(t) = pr["requested_teams"].as_array() {
+            let org = self.org().to_string();
+            self.requested_teams = t
+                .iter()
+                .map(|t| format!("{org}/{}", s(&t["slug"])))
+                .collect();
+        }
+        for r in self.requested.clone() {
+            self.role(&r, "requested");
+        }
+        if let Some(m) = pr["mergeable"].as_bool() {
+            self.conflict = Some(!m);
+        }
+        if let Some(st) = pr["mergeable_state"].as_str() {
+            self.merge_state = st.to_ascii_lowercase();
+            if st == "dirty" {
+                self.conflict = Some(true);
+            }
+        }
+        if pr.get("auto_merge").is_some() {
+            self.auto_merge = !pr["auto_merge"].is_null();
+        }
+        if let Some(body) = pr["body"].as_str() {
+            self.links.retain(|l| l.kind != "contract");
+            for (repo, n) in compatibility_links(body) {
+                self.links.push(Link {
+                    kind: "contract".into(),
+                    repo,
+                    number: n,
+                });
+            }
+        }
+    }
+
+    /// Apply one GitHub webhook. Returns false when it says nothing about
+    /// this pull request.
+    pub fn apply_event(&mut self, event_type: &str, payload: &Value, now: i64) -> bool {
+        let action = payload["action"].as_str().unwrap_or("");
+        let sender = login(&payload["sender"]);
+        let at = |v: &Value| {
+            let t = ts(v);
+            if t > 0 {
+                t
+            } else {
+                now
+            }
+        };
+        match event_type {
+            "pull_request" => {
+                let pr = &payload["pull_request"];
+                let before = self.head_sha.clone();
+                self.take_pr(pr);
+                let when = at(&pr["updated_at"]);
+                match action {
+                    "opened" => self.event(
+                        at(&pr["created_at"]),
+                        &self.author.clone(),
+                        "opened",
+                        "opened it".into(),
+                    ),
+                    "reopened" => self.event(when, &sender, "opened", "reopened it".into()),
+                    "closed" if self.status == "merged" => {
+                        let by = if self.merged_by.is_empty() {
+                            sender.clone()
+                        } else {
+                            self.merged_by.clone()
+                        };
+                        self.event(when, &by, "merged", "merged it".into())
+                    }
+                    "closed" => {
+                        self.event(when, &sender, "closed", "closed it without merging".into())
+                    }
+                    "synchronize" => {
+                        let short = self.head_sha.get(..7).unwrap_or("").to_string();
+                        self.role(&sender, "committer");
+                        self.event(
+                            when,
+                            &sender,
+                            "pushed",
+                            format!("pushed; the head is now {short}"),
+                        );
+                        if before != self.head_sha {
+                            self.checks.clear();
+                            self.checks_sha = self.head_sha.clone();
+                        }
+                    }
+                    "ready_for_review" => {
+                        self.event(when, &sender, "ready", "marked it ready for review".into())
+                    }
+                    "converted_to_draft" => {
+                        self.event(when, &sender, "draft", "turned it back into a draft".into())
+                    }
+                    "review_requested" => {
+                        let who = payload["requested_reviewer"]["login"]
+                            .as_str()
+                            .map(|l| format!("@{l}"))
+                            .or_else(|| {
+                                payload["requested_team"]["slug"]
+                                    .as_str()
+                                    .map(|t| format!("@{}/{t}", self.org()))
+                            })
+                            .unwrap_or_default();
+                        self.event(when, &sender, "reviewers", format!("asked {who} to review"))
+                    }
+                    "review_request_removed" => self.event(
+                        when,
+                        &sender,
+                        "reviewers",
+                        "removed a review request".into(),
+                    ),
+                    "labeled" => self.event(
+                        when,
+                        &sender,
+                        "label",
+                        format!("added the label `{}`", s(&payload["label"]["name"])),
+                    ),
+                    "unlabeled" => self.event(
+                        when,
+                        &sender,
+                        "label",
+                        format!("took the label `{}` off", s(&payload["label"]["name"])),
+                    ),
+                    "enqueued" => {
+                        self.in_queue = true;
+                        self.left_queue = None;
+                        self.event(when, &sender, "queue", "added it to the merge queue".into())
+                    }
+                    "dequeued" => {
+                        self.in_queue = false;
+                        let reason = payload["reason"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .replace('_', " ");
+                        if self.status == "open" && reason != "merged" {
+                            self.left_queue = Some(if reason.is_empty() {
+                                "removed from the queue".into()
+                            } else {
+                                reason.clone()
+                            });
+                        }
+                        self.event(
+                            when,
+                            "ci",
+                            "queue",
+                            format!(
+                                "left the merge queue{}",
+                                if reason.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(": {reason}")
+                                }
+                            ),
+                        )
+                    }
+                    "auto_merge_enabled" => {
+                        self.auto_merge = true;
+                        self.event(
+                            when,
+                            &sender,
+                            "state",
+                            "turned GitHub's auto-merge on".into(),
+                        )
+                    }
+                    "auto_merge_disabled" => {
+                        self.auto_merge = false;
+                        self.event(
+                            when,
+                            &sender,
+                            "state",
+                            "turned GitHub's auto-merge off".into(),
+                        )
+                    }
+                    _ => {}
+                }
+                if !self.head_sha.is_empty() && self.checks_sha.is_empty() {
+                    self.checks_sha = self.head_sha.clone();
+                }
+                self.event_at = now;
+                true
+            }
+            "pull_request_review" => {
+                let r = &payload["review"];
+                let who = login(&r["user"]);
+                if who.is_empty() {
+                    return false;
+                }
+                if !self.known {
+                    self.take_pr(&payload["pull_request"]);
+                }
+                let state = r["state"].as_str().unwrap_or("").to_ascii_uppercase();
+                let sha = s(&r["commit_id"]);
+                let when = at(&r["submitted_at"]);
+                if is_coderhelm(&who) {
+                    let verdict = match state.as_str() {
+                        "APPROVED" => "APPROVE",
+                        "CHANGES_REQUESTED" => "REQUEST_CHANGES",
+                        _ => "COMMENT",
+                    };
+                    if action != "dismissed" {
+                        self.coderhelm_verdict = Some((verdict.into(), sha.clone()));
+                    } else {
+                        self.coderhelm_verdict = None;
+                    }
+                } else {
+                    let keep = match self.reviews.get(&who) {
+                        // A comment never replaces a side taken.
+                        Some(prev) if state == "COMMENTED" => prev.state == "COMMENTED",
+                        _ => true,
+                    };
+                    if keep || action == "dismissed" {
+                        self.reviews.insert(
+                            who.clone(),
+                            Review {
+                                state: if action == "dismissed" {
+                                    "DISMISSED".into()
+                                } else {
+                                    state.clone()
+                                },
+                                sha,
+                                at: when,
+                            },
+                        );
+                    }
+                    self.requested.retain(|p| !p.eq_ignore_ascii_case(&who));
+                }
+                self.role(&who, "reviewer");
+                let words = match (action, state.as_str()) {
+                    ("dismissed", _) => "had a review dismissed".to_string(),
+                    (_, "APPROVED") => "approved".to_string(),
+                    (_, "CHANGES_REQUESTED") => "asked for changes".to_string(),
+                    _ => "commented in a review".to_string(),
+                };
+                self.event(when, &who, "review", words);
+                self.event_at = now;
+                true
+            }
+            "pull_request_review_comment" | "issue_comment" => {
+                if action != "created" {
+                    return false;
+                }
+                let c = &payload["comment"];
+                let who = login(&c["user"]);
+                if who.is_empty() {
+                    return false;
+                }
+                if event_type == "pull_request_review_comment" && !self.known {
+                    self.take_pr(&payload["pull_request"]);
+                }
+                let body = c["body"].as_str().unwrap_or("");
+                if !is_coderhelm(&who) && body.to_ascii_lowercase().contains("@coderhelm") {
+                    self.role(&who, "requester");
+                    if self.requester.is_empty() {
+                        self.requester = who.clone();
+                    }
+                    self.event(
+                        at(&c["created_at"]),
+                        &who,
+                        "comment",
+                        "asked CoderHelm".into(),
+                    );
+                } else {
+                    self.role(&who, "commenter");
+                    self.event(at(&c["created_at"]), &who, "comment", "commented".into());
+                }
+                self.event_at = now;
+                true
+            }
+            "check_run" => {
+                let run = &payload["check_run"];
+                let sha = s(&run["head_sha"]);
+                if !self.take_check_sha(&sha) {
+                    return false;
+                }
+                let name = s(&run["name"]);
+                self.checks.retain(|k, _| !k.starts_with("suite:"));
+                let c = Check {
+                    status: s(&run["status"]),
+                    conclusion: s(&run["conclusion"]),
+                    at: at(&run["completed_at"]).max(at(&run["started_at"])),
+                };
+                if c.failed() && self.checks.get(&name).is_none_or(|p| !p.failed()) {
+                    self.event(c.at, "ci", "check", format!("`{name}` failed"));
+                }
+                self.put_check(name, c);
+                self.event_at = now;
+                true
+            }
+            "check_suite" => {
+                let suite = &payload["check_suite"];
+                let sha = s(&suite["head_sha"]);
+                if !self.take_check_sha(&sha) {
+                    return false;
+                }
+                // Named checks come from check runs; a suite stands in only
+                // while no run is known for the head.
+                if self.checks.keys().all(|k| k.starts_with("suite:")) {
+                    let app = suite["app"]["name"].as_str().unwrap_or("checks");
+                    self.put_check(
+                        format!("suite:{app}"),
+                        Check {
+                            status: s(&suite["status"]),
+                            conclusion: s(&suite["conclusion"]),
+                            at: at(&suite["updated_at"]),
+                        },
+                    );
+                }
+                if action == "completed" {
+                    let concl = s(&suite["conclusion"]);
+                    self.event(
+                        at(&suite["updated_at"]),
+                        "ci",
+                        "check",
+                        format!("a check suite finished: {concl}"),
+                    );
+                }
+                self.event_at = now;
+                true
+            }
+            "status" => {
+                let sha = s(&payload["sha"]);
+                if !self.take_check_sha(&sha) {
+                    return false;
+                }
+                let state = payload["state"].as_str().unwrap_or("");
+                let (status, conclusion) = match state {
+                    "pending" => ("in_progress", ""),
+                    "success" => ("completed", "success"),
+                    "failure" => ("completed", "failure"),
+                    _ => ("completed", "error"),
+                };
+                self.put_check(
+                    s(&payload["context"]),
+                    Check {
+                        status: status.into(),
+                        conclusion: conclusion.into(),
+                        at: at(&payload["updated_at"]),
+                    },
+                );
+                self.event_at = now;
+                true
+            }
+            "push" => {
+                let after = s(&payload["after"]);
+                let pusher = payload["pusher"]["name"].as_str().unwrap_or("").to_string();
+                let mut authors: Vec<String> = Vec::new();
+                for c in payload["commits"].as_array().into_iter().flatten().take(50) {
+                    let a = c["author"]["username"].as_str().unwrap_or("");
+                    push_unique(&mut authors, a);
+                }
+                for a in &authors {
+                    self.role(a, "committer");
+                }
+                if !pusher.is_empty() {
+                    self.role(&pusher, "committer");
+                }
+                if !after.is_empty() && !after.starts_with("0000000") {
+                    if after != self.head_sha {
+                        self.checks.clear();
+                        self.checks_sha = after.clone();
+                    }
+                    self.new_head(&after);
+                }
+                self.event_at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take_check_sha(&mut self, sha: &str) -> bool {
+        if sha.is_empty() {
+            return false;
+        }
+        if self.head_sha.is_empty() {
+            self.head_sha = sha.to_string();
+        }
+        if sha != self.head_sha {
+            return false;
+        }
+        if self.checks_sha != sha {
+            self.checks.clear();
+            self.checks_sha = sha.to_string();
+        }
+        true
+    }
+
+    fn put_check(&mut self, name: String, c: Check) {
+        if name.is_empty() {
+            return;
+        }
+        if self.checks.len() >= MAX_CHECKS && !self.checks.contains_key(&name) {
+            return;
+        }
+        // An older report never replaces a newer one.
+        if self
+            .checks
+            .get(&name)
+            .is_some_and(|p| p.at > c.at && c.at > 0)
+        {
+            return;
+        }
+        self.checks.insert(name, c);
+    }
+
+    /// Apply one pull request node from the sync's GraphQL search
+    /// ([`SEARCH_QUERY`]); it is the authority for everything it names.
+    pub fn apply_node(&mut self, n: &Value, now: i64) {
+        self.known = true;
+        self.title = s(&n["title"]);
+        self.url = s(&n["url"]);
+        let author = login(&n["author"]);
+        if !author.is_empty() {
+            self.author = author.clone();
+            self.role(&author, "author");
+        }
+        self.draft = n["isDraft"].as_bool().unwrap_or(false);
+        self.status = match n["state"].as_str() {
+            Some("MERGED") => "merged",
+            Some("CLOSED") => "closed",
+            _ => "open",
+        }
+        .into();
+        let head = s(&n["headRefOid"]);
+        if head != self.head_sha {
+            self.checks.clear();
+        }
+        self.new_head(&head);
+        self.checks_sha = self.head_sha.clone();
+        self.head_ref = s(&n["headRefName"]);
+        self.base_ref = s(&n["baseRefName"]);
+        self.created_at = ts(&n["createdAt"]);
+        self.updated_at = ts(&n["updatedAt"]);
+        self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
+        self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
+        self.labels = n["labels"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| s(&l["name"]))
+            .collect();
+        self.requested.clear();
+        self.requested_teams.clear();
+        for r in n["reviewRequests"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let rv = &r["requestedReviewer"];
+            if let Some(l) = rv["login"].as_str() {
+                push_unique(&mut self.requested, l);
+            } else if let Some(slug) = rv["slug"].as_str() {
+                let t = format!("{}/{slug}", self.org());
+                push_unique(&mut self.requested_teams, &t);
+            }
+        }
+        for r in self.requested.clone() {
+            self.role(&r, "requested");
+        }
+        for r in n["latestOpinionatedReviews"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let who = login(&r["author"]);
+            if who.is_empty() {
+                continue;
+            }
+            let state = s(&r["state"]);
+            let sha = s(&r["commit"]["oid"]);
+            if is_coderhelm(&who) {
+                let v = match state.as_str() {
+                    "APPROVED" => "APPROVE",
+                    "CHANGES_REQUESTED" => "REQUEST_CHANGES",
+                    _ => "COMMENT",
+                };
+                self.coderhelm_verdict = Some((v.into(), sha));
+            } else {
+                self.reviews.insert(
+                    who.clone(),
+                    Review {
+                        state,
+                        sha,
+                        at: ts(&r["submittedAt"]),
+                    },
+                );
+            }
+            self.role(&who, "reviewer");
+        }
+        for p in n["participants"]["nodes"].as_array().into_iter().flatten() {
+            let l = login(p);
+            if !self.people.contains_key(&l) && !l.is_empty() {
+                self.role(&l, "commenter");
+            }
+        }
+        self.review_decision = n["reviewDecision"].as_str().map(str::to_string);
+        self.conflict = match n["mergeable"].as_str() {
+            Some("CONFLICTING") => Some(true),
+            Some("MERGEABLE") => Some(false),
+            _ => None,
+        };
+        self.merge_state = n["mergeStateStatus"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.auto_merge = !n["autoMergeRequest"].is_null();
+        self.in_queue = n["isInMergeQueue"].as_bool().unwrap_or(false);
+        let rule = &n["baseRef"]["branchProtectionRule"];
+        if rule.is_object() {
+            self.approvals_required =
+                rule["requiredApprovingReviewCount"].as_u64().unwrap_or(0) as u32;
+            self.codeowners_required = rule["requiresCodeOwnerReviews"].as_bool().unwrap_or(false);
+            self.threads_required = rule["requiresConversationResolution"]
+                .as_bool()
+                .unwrap_or(false);
+            self.required_checks = rule["requiredStatusCheckContexts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect();
+        }
+        let mut open = 0;
+        let mut authors = Vec::new();
+        for t in n["reviewThreads"]["nodes"].as_array().into_iter().flatten() {
+            if t["isResolved"].as_bool() == Some(false) {
+                open += 1;
+                let a = login(&t["comments"]["nodes"][0]["author"]);
+                push_unique(&mut authors, &a);
+            }
+        }
+        self.open_threads = open;
+        self.thread_authors = authors;
+        let contexts =
+            &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+        if let Some(list) = contexts.as_array() {
+            self.checks.clear();
+            for c in list.iter().take(MAX_CHECKS) {
+                let (name, check) = if c["__typename"] == "StatusContext" {
+                    let (status, concl) = match c["state"].as_str() {
+                        Some("PENDING") | Some("EXPECTED") => ("in_progress", ""),
+                        Some("SUCCESS") => ("completed", "success"),
+                        Some("FAILURE") => ("completed", "failure"),
+                        _ => ("completed", "error"),
+                    };
+                    (
+                        s(&c["context"]),
+                        Check {
+                            status: status.into(),
+                            conclusion: concl.into(),
+                            at: now,
+                        },
+                    )
+                } else {
+                    (
+                        s(&c["name"]),
+                        Check {
+                            status: s(&c["status"]).to_ascii_lowercase(),
+                            conclusion: s(&c["conclusion"]).to_ascii_lowercase(),
+                            at: now,
+                        },
+                    )
+                };
+                if !name.is_empty() {
+                    self.checks.insert(name, check);
+                }
+            }
+        }
+        self.synced_at = now;
+    }
+
+    /// The facts the needs function reads, from this record alone; the
+    /// reader adds CoderHelm's run, its reviewer and stacked pull requests.
+    pub fn facts(&self) -> Facts {
+        let head = &self.head_sha;
+        let mut changes = Vec::new();
+        let mut approved = Vec::new();
+        for (who, r) in &self.reviews {
+            match r.state.as_str() {
+                "CHANGES_REQUESTED" => changes.push(who.clone()),
+                // An approval of an older commit counts when GitHub's own
+                // decision keeps it, or it is on the head.
+                "APPROVED"
+                    if &r.sha == head || self.review_decision.as_deref() == Some("APPROVED") =>
+                {
+                    approved.push(who.clone())
+                }
+                _ => {}
+            }
+        }
+        let pushed_since = !changes.is_empty()
+            && self.reviews.iter().any(|(_, r)| {
+                r.state == "CHANGES_REQUESTED" && !r.sha.is_empty() && &r.sha != head
+            });
+        let mut checks = pr_needs::Checks {
+            known: !self.checks.is_empty() && self.checks_sha == *head,
+            required: self.required_checks.clone(),
+            ..Default::default()
+        };
+        if checks.known {
+            for (name, c) in &self.checks {
+                let name = name.trim_start_matches("suite:").to_string();
+                checks.total += 1;
+                if c.running() {
+                    checks.running.push(name);
+                } else if c.failed() {
+                    checks.failed.push(name);
+                } else {
+                    checks.passed += 1;
+                }
+            }
+        }
+        // A required check not reported yet is still to run.
+        if checks.known {
+            for r in &self.required_checks {
+                if !self.checks.keys().any(|k| k.eq_ignore_ascii_case(r)) {
+                    checks.total += 1;
+                    checks.running.push(r.clone());
+                }
+            }
+        }
+        let blocked = self.merge_state == "blocked";
+        Facts {
+            known: self.known,
+            merged: self.status == "merged",
+            closed: self.status == "closed",
+            draft: self.draft,
+            head: head.clone(),
+            base: self.base_ref.clone(),
+            author: self.author.clone(),
+            author_is_coderhelm: self.author_is_coderhelm(),
+            merged_by: self.merged_by.clone(),
+            in_queue: self.in_queue,
+            left_queue: self.left_queue.clone(),
+            coderhelm_verdict: self.coderhelm_verdict.clone(),
+            conflict: self.conflict,
+            checks,
+            review_decision: self.review_decision.clone(),
+            changes_requested_by: changes,
+            pushed_since_changes: pushed_since,
+            approved_by: approved,
+            requested: self
+                .requested
+                .iter()
+                .filter(|p| !is_coderhelm(p))
+                .cloned()
+                .collect(),
+            requested_teams: self.requested_teams.clone(),
+            approvals_required: self.approvals_required,
+            codeowners_required: self.codeowners_required,
+            threads_required: self.threads_required,
+            open_threads: self.open_threads,
+            thread_authors: self.thread_authors.clone(),
+            auto_merge: self.auto_merge,
+            blocked_by_rules: blocked,
+            since: self.spans.last().map(|s| s.from).unwrap_or(self.created_at),
+            ..Default::default()
+        }
+    }
+
+    /// Record the decision on the wait ledger: a new span when the step or
+    /// who holds it changed. Returns whether it changed.
+    pub fn note_needs(&mut self, n: &Needs, now: i64) -> bool {
+        let who = n
+            .next
+            .from
+            .first()
+            .cloned()
+            .unwrap_or_else(|| pr_needs::NOBODY.to_string());
+        let state = n.state.code().to_string();
+        if self
+            .spans
+            .last()
+            .is_some_and(|s| s.who == who && s.state == state)
+        {
+            return false;
+        }
+        let from = if self.spans.is_empty() && self.created_at > 0 {
+            self.created_at.min(now)
+        } else {
+            now
+        };
+        self.spans.push(Span { who, state, from });
+        if self.spans.len() > MAX_SPANS {
+            let cut = self.spans.len() - MAX_SPANS;
+            self.spans.drain(..cut);
+        }
+        true
+    }
+
+    /// When the record expires: never while open.
+    pub fn ttl(&self) -> Option<i64> {
+        (!self.is_open()).then(|| self.closed_at.max(self.event_at) + CLOSED_KEEP_SECS)
+    }
+}
+
+/// Totals of the wait ledger: seconds each holder held the turn, up to
+/// `now` (or when it closed), largest first.
+pub fn ledger_totals(spans: &[Span], end: i64) -> Vec<(String, i64)> {
+    let mut by: BTreeMap<String, i64> = BTreeMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        let to = spans.get(i + 1).map(|n| n.from).unwrap_or(end);
+        *by.entry(s.who.clone()).or_default() += (to - s.from).max(0);
+    }
+    let mut out: Vec<(String, i64)> = by.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// The sync's search: open pull requests of one owner, newest first, with
+/// everything the needs function reads. `$q` is the search, `$after` the
+/// page cursor.
+pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
+  search(type: ISSUE, query: $q, first: 30, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number title url state isDraft createdAt updatedAt additions deletions
+        headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus
+        isInMergeQueue
+        repository { nameWithOwner }
+        author { login }
+        autoMergeRequest { enabledAt }
+        labels(first: 20) { nodes { name } }
+        reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+        latestOpinionatedReviews(first: 20) { nodes { state submittedAt author { login } commit { oid } } }
+        participants(first: 20) { nodes { login } }
+        reviewThreads(first: 50) { nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
+        baseRef { branchProtectionRule { requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiredStatusCheckContexts } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
+      }
+    }
+  }
+}";
+
+/// Pages of [`SEARCH_QUERY`] one sync reads per owner at most (30 pull
+/// requests a page): the bound of one owner's sync.
+pub const MAX_PAGES: u32 = 10;
+
+/// The search for an owner's open pull requests.
+pub fn search_text(owner: &str, org: bool) -> String {
+    let q = if org { "org" } else { "user" };
+    format!("is:pr is:open archived:false {q}:{owner} sort:updated-desc")
+}
+
+// ─── Storage ────────────────────────────────────────────────────────────────
+
+type Err = Box<dyn std::error::Error + Send + Sync>;
+pub type Item = std::collections::HashMap<String, AttributeValue>;
+
+/// The record in `item`, with its version.
+pub fn from_item(item: &Item) -> Option<(PrRecord, i64)> {
+    let doc = item.get("doc")?.as_s().ok()?;
+    let rec: PrRecord = serde_json::from_str(doc).ok()?;
+    let ver = item
+        .get("ver")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Some((rec, ver))
+}
+
+/// Read one record.
+pub async fn load(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Option<(PrRecord, i64)>, Err> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(record_sk(repo, number)))
+        .consistent_read(true)
+        .send()
+        .await?;
+    Ok(out.item().and_then(from_item))
+}
+
+/// Write a record when its version is still `ver` (0: not there yet).
+/// False when another writer got there first.
+async fn put(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    rec: &PrRecord,
+    needs: &Needs,
+    ver: i64,
+) -> Result<bool, Err> {
+    let mut req = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team_id.into()))
+        .item("sk", AttributeValue::S(record_sk(&rec.repo, rec.number)))
+        .item("doc", AttributeValue::S(serde_json::to_string(rec)?))
+        .item("ver", AttributeValue::N((ver + 1).to_string()))
+        .item("repo", AttributeValue::S(rec.repo.clone()))
+        .item("status", AttributeValue::S(rec.status.clone()))
+        .item("state", AttributeValue::S(needs.state.code().into()))
+        .item("turn", AttributeValue::S(needs.turn.code().into()));
+    if let Some(t) = rec.ttl() {
+        req = req.item("ttl", AttributeValue::N(t.to_string()));
+    }
+    req = if ver == 0 {
+        req.condition_expression("attribute_not_exists(sk)")
+    } else {
+        req.condition_expression("ver = :v")
+            .expression_attribute_values(":v", AttributeValue::N(ver.to_string()))
+    };
+    match req.send().await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let lost = e
+                .as_service_error()
+                .is_some_and(|s| s.is_conditional_check_failed_exception());
+            if lost {
+                Ok(false)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Read, change and write one record, again from a fresh read when
+/// another writer got there first (a few times). `change` returns false to
+/// write nothing.
+pub async fn update<F>(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+    now: i64,
+    mut change: F,
+) -> Result<Option<PrRecord>, Err>
+where
+    F: FnMut(&mut PrRecord) -> bool,
+{
+    for _ in 0..4 {
+        let (mut rec, ver) = load(dynamo, table, team_id, repo, number)
+            .await?
+            .unwrap_or_else(|| (PrRecord::new(repo, number), 0));
+        if !change(&mut rec) {
+            return Ok(None);
+        }
+        let needs = pr_needs::decide(repo, &rec.facts());
+        rec.note_needs(&needs, now);
+        if put(dynamo, table, team_id, &rec, &needs, ver).await? {
+            return Ok(Some(rec));
+        }
+    }
+    Err("the pull request's record kept changing under this write".into())
+}
+
+/// Remove a record (the sync found it no longer open).
+pub async fn delete(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<(), Err> {
+    dynamo
+        .delete_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(record_sk(repo, number)))
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// Point a head commit and a branch at their pull request.
+pub async fn point(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    rec: &PrRecord,
+    now: i64,
+) -> Result<(), Err> {
+    for sk in [
+        (!rec.head_sha.is_empty()).then(|| head_sk(&rec.repo, &rec.head_sha)),
+        (!rec.head_ref.is_empty()).then(|| ref_sk(&rec.repo, &rec.head_ref)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        dynamo
+            .put_item()
+            .table_name(table)
+            .item("pk", AttributeValue::S(team_id.into()))
+            .item("sk", AttributeValue::S(sk))
+            .item("pr_number", AttributeValue::N(rec.number.to_string()))
+            .item(
+                "ttl",
+                AttributeValue::N((now + POINTER_KEEP_SECS).to_string()),
+            )
+            .send()
+            .await?;
+    }
+    Ok(())
+}
+
+/// The pull request a pointer names.
+pub async fn pointed(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<u64>, Err> {
+    let out = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.into()))
+        .key("sk", AttributeValue::S(sk.into()))
+        .send()
+        .await?;
+    Ok(out
+        .item()
+        .and_then(|i| i.get("pr_number"))
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse().ok()))
+}
+
+/// Every record of a team (one query, paged).
+pub async fn all(dynamo: &DynamoClient, table: &str, team_id: &str) -> Result<Vec<PrRecord>, Err> {
+    let mut out = Vec::new();
+    let mut start: Option<Item> = None;
+    loop {
+        let page = dynamo
+            .query()
+            .table_name(table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", AttributeValue::S(team_id.into()))
+            .expression_attribute_values(":p", AttributeValue::S(SK_PREFIX.into()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        for item in page.items() {
+            // DynamoDB deletes expired items late.
+            let expired = item
+                .get("ttl")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|t| t < now);
+            if expired {
+                continue;
+            }
+            if let Some((rec, _)) = from_item(item) {
+                out.push(rec);
+            }
+        }
+        start = page.last_evaluated_key().cloned();
+        if start.is_none() {
+            return Ok(out);
+        }
+    }
+}
+
+/// The pull requests one webhook is about, in `repo`: `None` when the
+/// event names none directly (a `status` or `push`: found by pointer).
+pub fn event_prs(event_type: &str, payload: &Value) -> Option<Vec<u64>> {
+    let one = |v: &Value| v.as_u64().map(|n| vec![n]);
+    match event_type {
+        "pull_request" | "pull_request_review" | "pull_request_review_comment" => {
+            one(&payload["pull_request"]["number"])
+        }
+        "issue_comment" => payload["issue"]["pull_request"]
+            .is_object()
+            .then(|| one(&payload["issue"]["number"]))
+            .flatten(),
+        "check_run" => Some(
+            payload["check_run"]["pull_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["number"].as_u64())
+                .take(5)
+                .collect(),
+        ),
+        "check_suite" => Some(
+            payload["check_suite"]["pull_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["number"].as_u64())
+                .take(5)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn opened() -> Value {
+        json!({
+            "action": "opened",
+            "sender": {"login": "octocat"},
+            "pull_request": {
+                "number": 318, "title": "Round cart totals per currency",
+                "html_url": "https://github.com/acme/web/pull/318",
+                "user": {"login": "octocat"}, "draft": false, "state": "open", "merged": false,
+                "head": {"sha": "aaaaaaa1111111", "ref": "fix/cart-rounding"},
+                "base": {"ref": "main"},
+                "created_at": "2026-01-10T10:00:00Z", "updated_at": "2026-01-10T10:00:00Z",
+                "requested_reviewers": [{"login": "mara"}], "requested_teams": [],
+                "labels": [{"name": "bookstore"}],
+                "body": "Fixes rounding.\n\n## Compatibility\n- acme/api#12 adds the field\n"
+            }
+        })
+    }
+
+    #[test]
+    fn a_persons_pull_request_is_recorded_from_its_events() {
+        let mut r = PrRecord::new("acme/web", 318);
+        assert!(r.apply_event("pull_request", &opened(), NOW));
+        assert!(r.known);
+        assert_eq!(r.author, "octocat");
+        assert_eq!(r.requested, vec!["mara"]);
+        assert_eq!(
+            r.links,
+            vec![Link {
+                kind: "contract".into(),
+                repo: "acme/api".into(),
+                number: 12
+            }]
+        );
+        // A check run on the head, then a review asking for changes.
+        let run = json!({"action": "completed", "check_run": {"name": "lint", "head_sha": "aaaaaaa1111111",
+            "status": "completed", "conclusion": "failure", "completed_at": "2026-01-10T10:05:00Z",
+            "pull_requests": [{"number": 318}]}});
+        assert!(r.apply_event("check_run", &run, NOW));
+        let f = r.facts();
+        assert_eq!(f.checks.failed, vec!["lint"]);
+        let review = json!({"action": "submitted", "review": {"user": {"login": "mara"}, "state": "changes_requested",
+            "commit_id": "aaaaaaa1111111", "submitted_at": "2026-01-10T11:00:00Z"}, "pull_request": {"number": 318}});
+        assert!(r.apply_event("pull_request_review", &review, NOW));
+        assert_eq!(r.facts().changes_requested_by, vec!["mara"]);
+        assert!(r.requested.is_empty());
+        assert!(r.people["mara"].contains(&"reviewer".to_string()));
+        // A check on another commit says nothing about the head.
+        let other =
+            json!({"check_run": {"name": "unit", "head_sha": "bbbbbbb", "status": "queued"}});
+        assert!(!r.apply_event("check_run", &other, NOW));
+    }
+
+    #[test]
+    fn a_push_after_changes_requested_asks_for_a_re_review() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        r.reviews.insert(
+            "mara".into(),
+            Review {
+                state: "CHANGES_REQUESTED".into(),
+                sha: "aaaaaaa1111111".into(),
+                at: NOW,
+            },
+        );
+        let mut sync = opened();
+        sync["action"] = json!("synchronize");
+        sync["pull_request"]["head"]["sha"] = json!("ccccccc2222222");
+        r.apply_event("pull_request", &sync, NOW);
+        assert!(r.facts().pushed_since_changes);
+        assert!(r.checks.is_empty(), "checks belong to the old head");
+        assert!(r.people["octocat"].contains(&"committer".to_string()));
+    }
+
+    #[test]
+    fn asking_coderhelm_in_a_comment_names_the_requester() {
+        let mut r = PrRecord::new("acme/web", 318);
+        let c = json!({"action": "created", "issue": {"number": 318, "pull_request": {}},
+            "comment": {"user": {"login": "theo"}, "body": "@coderhelm fix ci", "created_at": "2026-01-10T12:00:00Z"}});
+        assert!(r.apply_event("issue_comment", &c, NOW));
+        assert_eq!(r.requester, "theo");
+        assert_eq!(event_prs("issue_comment", &c), Some(vec![318]));
+    }
+
+    #[test]
+    fn the_sync_node_fills_what_events_dont_carry() {
+        let node = json!({
+            "number": 318, "title": "Round cart totals", "url": "https://github.com/acme/web/pull/318",
+            "state": "OPEN", "isDraft": false, "createdAt": "2026-01-10T10:00:00Z",
+            "updatedAt": "2026-01-10T12:00:00Z", "additions": 40, "deletions": 3,
+            "headRefName": "fix/cart-rounding", "headRefOid": "aaaaaaa1111111", "baseRefName": "main",
+            "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED",
+            "isInMergeQueue": false, "author": {"login": "octocat"}, "autoMergeRequest": null,
+            "labels": {"nodes": []},
+            "reviewRequests": {"nodes": [{"requestedReviewer": {"slug": "payments"}}]},
+            "latestOpinionatedReviews": {"nodes": []},
+            "participants": {"nodes": [{"login": "jun"}]},
+            "reviewThreads": {"nodes": [{"isResolved": false, "comments": {"nodes": [{"author": {"login": "jun"}}]}}]},
+            "baseRef": {"branchProtectionRule": {"requiredApprovingReviewCount": 1, "requiresCodeOwnerReviews": true,
+                "requiresConversationResolution": true, "requiredStatusCheckContexts": ["unit"]}},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]}}}}]}
+        });
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_node(&node, NOW);
+        assert_eq!(r.requested_teams, vec!["acme/payments"]);
+        assert_eq!(r.open_threads, 1);
+        assert_eq!(r.thread_authors, vec!["jun"]);
+        assert_eq!(r.conflict, Some(false));
+        let n = pr_needs::decide("acme/web", &r.facts());
+        assert_eq!(n.state, pr_needs::State::NeedsReview, "{n:?}");
+        assert!(n.next.text.contains("@acme/payments"), "{}", n.next.text);
+        assert_eq!(r.synced_at, NOW);
+    }
+
+    #[test]
+    fn the_ledger_counts_who_held_the_turn() {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.created_at = NOW - 100;
+        let mut n = pr_needs::decide("acme/web", &Facts::default());
+        assert!(r.note_needs(&n, NOW));
+        assert!(!r.note_needs(&n, NOW + 5), "the same step is one span");
+        n.next.from = vec!["person:mara".into()];
+        assert!(r.note_needs(&n, NOW + 50));
+        let t = ledger_totals(&r.spans, NOW + 80);
+        assert_eq!(t[0], ("nobody".to_string(), 150));
+        assert_eq!(t[1], ("person:mara".to_string(), 30));
+    }
+
+    #[test]
+    fn an_open_record_never_expires_and_a_closed_one_does() {
+        let mut r = PrRecord::new("acme/web", 318);
+        assert_eq!(r.ttl(), None);
+        r.status = "merged".into();
+        r.closed_at = NOW;
+        assert_eq!(r.ttl(), Some(NOW + CLOSED_KEEP_SECS));
+    }
+}

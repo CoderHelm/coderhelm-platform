@@ -84,6 +84,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "role_reads_wait",
     // A team's runs waiting for another change read it again.
     "change_wait_check",
+    // A team's open pull requests read into their records, at install.
+    "pr_records_sync",
     // A model call's usage, held because its counters couldn't be written.
     "usage_record",
     // Knowledge sources: the scheduled sweep, and one source's sync.

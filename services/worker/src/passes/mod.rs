@@ -1403,6 +1403,7 @@ pub mod plugins;
 mod pr;
 mod pr_holder;
 pub mod pr_outcomes;
+pub mod pr_records;
 mod pr_risk;
 pub mod pr_watch;
 pub mod preview;

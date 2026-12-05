@@ -652,6 +652,18 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
         }
         Ci::Green => {
             lines.push((Mark::Done, "CI green".to_string()));
+            // The shared needs function has the last word: the gate merges
+            // only what the pull requests view shows as ready.
+            let needs = common::pr_needs::decide("", &gate_facts(v, Some(&Ci::Green)));
+            if !needs.state.is_ready() {
+                lines.push((Mark::Waiting, needs.next.text));
+                return GateDecision {
+                    state: STATE_WAITING_APPROVAL,
+                    lines,
+                    note: None,
+                    action: Action::WaitForPeople,
+                };
+            }
             GateDecision {
                 state: STATE_WAITING_CI,
                 lines,
@@ -659,6 +671,66 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
                 action: Action::Merge,
             }
         }
+    }
+}
+
+/// Pure: what the gate knows, as the shared needs function
+/// (`common::pr_needs::decide`) reads it. `ci` is the gate's reading of the
+/// head's checks, `None` before it reads them. Conflicts are read by the
+/// merge itself (`MergeOutcome::BaseMoved`), so the gate's facts say none.
+pub(crate) fn gate_facts(v: &GateView, ci: Option<&Ci>) -> common::pr_needs::Facts {
+    use common::pr_needs::{Checks, Facts};
+    let human = person_key(v);
+    let mut checks = Checks::default();
+    match ci {
+        Some(Ci::Green) => {
+            checks.known = true;
+            checks.total = 1;
+            checks.passed = 1;
+        }
+        Some(Ci::Pending(names)) => {
+            checks.known = true;
+            checks.total = names.len().max(1) as u32;
+            checks.running = names.clone();
+        }
+        Some(Ci::Failing(names)) => {
+            checks.known = true;
+            checks.total = names.len().max(1) as u32;
+            checks.failed = names.clone();
+        }
+        None => {}
+    }
+    let approved_by = if !human {
+        Vec::new()
+    } else if v.approvals.approved_at_head.is_empty() {
+        v.approvals.approved_by.clone()
+    } else {
+        v.approvals.approved_at_head.clone()
+    };
+    Facts {
+        known: true,
+        draft: v.draft,
+        head: v.head.clone(),
+        base: v.base.clone(),
+        coderhelm_verdict: v
+            .bot_verdict
+            .clone()
+            .filter(|_| !v.approvals.bot_dismissed_at_head)
+            .map(|verdict| (verdict, v.head.clone())),
+        changes_requested_by: v.approvals.blocking_by.clone(),
+        approved_by,
+        requested: v.requested.clone(),
+        review_decision: v.review_decision.clone(),
+        approvals_required: v
+            .rules
+            .required_approvals
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32,
+        team_requires_approval: v.require_human,
+        conflict: Some(false),
+        checks,
+        coderhelm_merges: true,
+        ..Default::default()
     }
 }
 
