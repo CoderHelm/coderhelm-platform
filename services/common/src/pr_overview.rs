@@ -995,7 +995,7 @@ pub fn build(i: &Input) -> Value {
     let conc = top20(&rev30);
     let conc_prev = top20(&rev30_prev);
     if conc.is_none() {
-        miss("review.concentration", "history", "Not enough history yet: concentration needs 10 or more human reviews by 5 or more reviewers in 30 days.");
+        miss("review.concentration", "history", "Not enough history yet: concentration needs 10 or more reviews by people, from 5 or more reviewers, in 30 days.");
     }
     miss("review.concentration.where", "not_recorded", "Not recorded yet: CoderHelm doesn't keep which paths or CODEOWNERS entries a review covered.");
     let requests_w = open
@@ -2016,7 +2016,9 @@ fn summary(c: &SummaryCtx, b: &mut Builder) -> Value {
     let reworked = c.merged_30.iter().filter(|h| h.reworked()).count();
     match share(reworked, c.merged_30.len()) {
         Some(sh) => {
-            st.push(t("; merged PRs later reverted or hotfixed, 30 days: "));
+            st.push(t(
+                "; merged PRs later reverted or hotfixed over the last month: ",
+            ));
             st.push(b.num("proxy", scope, round3(sh), "share", merged_link.clone()));
             st.push(t("."));
         }

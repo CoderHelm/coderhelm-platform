@@ -168,7 +168,7 @@ pub async fn get_overview(
         }
     }
     let mut names: Vec<(String, usize)> = busy.into_iter().collect();
-    names.sort_by(|a, b| b.1.cmp(&a.1));
+    names.sort_by_key(|b| std::cmp::Reverse(b.1));
     let reads = names.iter().take(MAX_REPO_SNAPS).map(|(n, _)| {
         let n = n.clone();
         let st = state.clone();

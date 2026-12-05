@@ -75,9 +75,11 @@ fn merged(repo: &str, n: u64, author: &str, reviewer: &str, ready_ago: i64, took
         number: n,
         title: format!("Cache the bestseller list, part {n}"),
         author: author.into(),
-        author_type: pr_record::is_coderhelm(author)
-            .then(|| "coderhelm".to_string())
-            .unwrap_or_else(|| "person".into()),
+        author_type: if pr_record::is_coderhelm(author) {
+            "coderhelm".to_string()
+        } else {
+            "person".into()
+        },
         created_at: NOW - ready_ago - H,
         ready_at: NOW - ready_ago,
         first_human_review_at: NOW - ready_ago + took / 2,
@@ -335,17 +337,26 @@ fn one_team_never_sees_another() {
 
     // The route reads only the session's team, and the cache names the
     // installation and the team.
-    let r = src("gateway/src/routes/prs_overview.rs");
-    assert!(r.contains("let team_id = claims.team_id.as_str();"));
-    assert!(r.contains("read_all(&state, team_id)"));
-    assert!(r.contains("pr_view::records_of(team_id, items)"));
-    assert!(r.contains("pr_history::all_since(&state.dynamo, table, team_id,"));
-    assert!(r.contains("pr_history::snapshots_of(&state.dynamo, table, team_id,"));
-    assert!(r.contains("items_under(&state, team_id, pr_history::BACKFILL_PREFIX)"));
+    // Compared without whitespace, so formatting never hides a read.
+    let flat = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let r = flat(&src("gateway/src/routes/prs_overview.rs"));
+    assert!(r.contains(&flat("let team_id = claims.team_id.as_str();")));
+    assert!(r.contains(&flat("read_all(&state, team_id)")));
+    assert!(r.contains(&flat("pr_view::records_of(team_id, items)")));
+    assert!(r.contains(&flat(
+        "pr_history::all_since(&state.dynamo, table, team_id,"
+    )));
+    assert!(r.contains(&flat(
+        "pr_history::snapshots_of(&state.dynamo, table, team_id,"
+    )));
+    assert!(r.contains(&flat(
+        "items_under(&state, team_id, pr_history::BACKFILL_PREFIX)"
+    )));
     assert!(
-        r.contains("read_key(\n        installation_id,") && r.contains("prs_overview#{team_id}#")
+        r.contains(&flat("read_key(installation_id,"))
+            && r.contains(&flat("prs_overview#{team_id}#"))
     );
-    assert!(!r.contains("q.team") && !r.contains("team: Option"));
+    assert!(!r.contains(&flat("q.team")) && !r.contains(&flat("team: Option")));
     let perms = src("gateway/src/permissions.rs");
     let view = &perms[perms.find("\"prs::list_prs\"").expect("view list")..];
     assert!(
