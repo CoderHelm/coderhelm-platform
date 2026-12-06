@@ -67,7 +67,8 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
     if matches!(
         event_type,
         "check_run" | "check_suite" | "status" | "workflow_job"
-    ) {
+    ) && common::pr_ci::may_change(event_type, payload)
+    {
         let t = now();
         if let Err(e) = common::pr_ci::update(&state.dynamo, table, team_id, repo, |m| {
             m.apply_event(event_type, payload, t)
@@ -76,9 +77,9 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
         {
             warn!(repo, event_type, error = %e, "Default-branch CI record not written");
         }
-        if event_type == "workflow_job" {
-            return;
-        }
+    }
+    if event_type == "workflow_job" {
+        return;
     }
     let numbers = match pr_record::event_prs(event_type, payload) {
         Some(n) => n,

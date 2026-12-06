@@ -133,6 +133,15 @@ pub fn is_over(f: &RunFacts) -> bool {
     crate::run_ending::is_ending(&f.status) || f.status == st::ARCHIVED
 }
 
+/// A pull request's runs, ready to settle: every run read and every one
+/// over. `None` (a read failed, a run is missing, or one is still working)
+/// leaves the row for a later night, so a partial cost or an early end
+/// state is never stored for good.
+pub fn complete(reads: Vec<Option<RunFacts>>) -> Option<Vec<RunFacts>> {
+    let facts: Vec<RunFacts> = reads.into_iter().collect::<Option<_>>()?;
+    (!facts.is_empty() && facts.iter().all(is_over)).then_some(facts)
+}
+
 /// The outcome of a pull request's runs (the last one that ended), and
 /// their cost together.
 pub fn of_runs(runs: &[RunFacts]) -> (Option<(&'static str, String)>, f64) {
@@ -153,6 +162,38 @@ mod tests {
             reason: reason.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_row_settles_only_once_every_run_is_read_and_over() {
+        let done = || {
+            f(
+                st::ALL
+                    .iter()
+                    .copied()
+                    .find(|x| crate::run_ending::is_ending(x) && *x != st::RETRIED)
+                    .unwrap(),
+                "done",
+                "merged",
+            )
+        };
+        let cheap = RunFacts {
+            cost_usd: 1.0,
+            ..done()
+        };
+        let dear = RunFacts {
+            cost_usd: 3.0,
+            ..done()
+        };
+        assert_eq!(
+            complete(vec![Some(cheap.clone()), Some(dear.clone())]).map(|v| of_runs(&v).1),
+            Some(4.0)
+        );
+        // A read that failed or a run not found: not settled, nothing partial.
+        assert!(complete(vec![Some(cheap.clone()), None]).is_none());
+        // A run still working.
+        assert!(complete(vec![Some(cheap), Some(f("running", "", ""))]).is_none());
+        assert!(complete(vec![]).is_none());
     }
 
     #[test]

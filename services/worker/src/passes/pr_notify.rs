@@ -141,8 +141,12 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
         if !super::review_pr::claim_once_ttl(state, &team, &claim, 14 * 86_400).await {
             continue;
         }
-        let overview = match pr_overview_read::read(&t, &team, None, None, 7, now, None).await {
-            Ok(o) => o,
+        let digests = match digests_of(&t, &team, now).await {
+            Ok(d) if !d.is_empty() => d,
+            Ok(_) => {
+                common::claim::release(&state.dynamo, t.settings, &team, &claim).await;
+                continue;
+            }
             Err(e) => {
                 warn!(team_id = %team, error = %e, "Digest: overview not read");
                 // Free the week's claim, so a later tick tries again.
@@ -150,13 +154,8 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
                 continue;
             }
         };
-        let scope = overview["scope"]["org"]
-            .as_str()
-            .unwrap_or("your repositories")
-            .to_string();
-        let d = pr_notify::digest(&overview, &scope);
-        let link = format!("{}/prs/overview", common::public_urls::app_url_from_env());
-        let ok = match settings.digest.channel.as_str() {
+        let mut ok = false;
+        match settings.digest.channel.as_str() {
             "email" => {
                 // Only the team's own members: never an address outside it.
                 let team_emails: Vec<String> = members(state, &team)
@@ -164,7 +163,6 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
                     .into_iter()
                     .map(|m| m.email.to_ascii_lowercase())
                     .collect();
-                let mut any = false;
                 let members_listed: Vec<&String> = settings
                     .digest
                     .to
@@ -174,29 +172,32 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
                 if members_listed.is_empty() {
                     warn!(team_id = %team, "Digest: none of the listed addresses belongs to a team member");
                 }
-                for to in members_listed {
-                    any |=
-                        send_email(state, &team, "pr_digest", to, &d.subject, &d.text(&link)).await;
+                for (d, link) in &digests {
+                    for to in &members_listed {
+                        ok |= send_email(state, &team, "pr_digest", to, &d.subject, &d.text(link))
+                            .await;
+                    }
                 }
-                any
             }
             _ => {
                 let channels = super::security_fixes::team_channels(state, &team)
                     .await
                     .get(common::notify::route::Kind::Update);
-                common::notify::deliver_recorded(
-                    &common::notify::Http(&state.http),
-                    &channels,
-                    &d.message(&link),
-                    "pr_digest",
-                    &state.dynamo,
-                    t.settings,
-                    &team,
-                )
-                .await
-                .any_ok()
+                for (d, link) in &digests {
+                    ok |= common::notify::deliver_recorded(
+                        &common::notify::Http(&state.http),
+                        &channels,
+                        &d.message(link),
+                        "pr_digest",
+                        &state.dynamo,
+                        t.settings,
+                        &team,
+                    )
+                    .await
+                    .any_ok();
+                }
             }
-        };
+        }
         if ok {
             sent += 1;
             info!(team_id = %team, "Pull request digest sent");
@@ -206,6 +207,57 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
         }
     }
     sent
+}
+
+/// The week's digests for one team, each with its page link: one per org
+/// the team has open pull requests in, so a team across several orgs gets
+/// every one of them, never only the org that sorts first.
+async fn digests_of(
+    t: &pr_overview_read::Tables<'_>,
+    team: &str,
+    now: i64,
+) -> Result<Vec<(pr_notify::Digest, String)>, String> {
+    let loaded = pr_overview_read::records_and_joins(t, team, now)
+        .await
+        .map_err(|e| e.to_string())?;
+    let records = || Some((loaded.0.as_slice(), &loaded.1, loaded.2.clone()));
+    let first = pr_overview_read::read(t, team, None, None, 7, now, records())
+        .await
+        .map_err(|e| e.to_string())?;
+    let orgs: Vec<String> = first["scope"]["orgs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.as_str().map(str::to_string))
+        .collect();
+    let mut overviews = Vec::new();
+    if orgs.len() <= 1 {
+        overviews.push(first);
+    } else {
+        for org in &orgs {
+            match pr_overview_read::read(t, team, Some(org), None, 7, now, records()).await {
+                Ok(o) => overviews.push(o),
+                Err(e) => {
+                    warn!(team_id = %team, org = %org, error = %e, "Digest: org overview not read")
+                }
+            }
+        }
+    }
+    let base = format!("{}/prs/overview", common::public_urls::app_url_from_env());
+    Ok(overviews
+        .iter()
+        .map(|o| {
+            let org = o["scope"]["org"].as_str();
+            let link = match org {
+                Some(org) => format!("{base}?org={org}"),
+                None => base.clone(),
+            };
+            (
+                pr_notify::digest(o, org.unwrap_or("your repositories")),
+                link,
+            )
+        })
+        .collect())
 }
 
 /// Each team that turned nudges on: the open pull requests whose

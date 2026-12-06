@@ -274,7 +274,26 @@ impl MainCi {
         }
         true
     }
+}
 
+/// Whether an event can change the record at all, read from the payload
+/// alone: check runs and suites off the default branch, and job events
+/// other than a start, never do, so they cost no read.
+pub fn may_change(event_type: &str, payload: &Value) -> bool {
+    let default = payload["repository"]["default_branch"]
+        .as_str()
+        .unwrap_or("");
+    let on_default = |b: &Value| b.as_str().is_some_and(|b| !b.is_empty() && b == default);
+    match event_type {
+        "check_run" => on_default(&payload["check_run"]["check_suite"]["head_branch"]),
+        "check_suite" => on_default(&payload["check_suite"]["head_branch"]),
+        "workflow_job" => payload["action"] == "in_progress",
+        "status" => true,
+        _ => false,
+    }
+}
+
+impl MainCi {
     /// One webhook. True when the record changed.
     pub fn apply_event(&mut self, event_type: &str, payload: &Value, now: i64) -> bool {
         let default = payload["repository"]["default_branch"]
@@ -326,7 +345,10 @@ impl MainCi {
                     .into_iter()
                     .find(|t| *t > 0)
                     .unwrap_or(now);
-                if sha.is_empty() || id.is_empty() || !self.head(sha, at) {
+                // Only a suite that has had a check run on this head: an app
+                // that opens a suite on every push but never runs one must
+                // not hold an episode open.
+                if sha.is_empty() || sha != self.sha || !self.suites.contains_key(&id) {
                     return false;
                 }
                 let changed = self.note_suite(&id, suite["status"] == "completed");
@@ -637,6 +659,49 @@ mod tests {
         assert_eq!(m.episodes.len(), 1);
         assert_eq!(m.episodes[0].fixed_sha, "d4");
         assert_eq!(m.episodes[0].secs(0), 2 * 3600 + 31 * 60);
+    }
+
+    #[test]
+    fn a_suite_with_no_check_run_never_holds_an_episode_open() {
+        let mut m = MainCi::new("acme/web");
+        m.apply_event(
+            "check_run",
+            &run("b2", "test", Some("failure"), "2026-01-05T11:00:00Z"),
+            0,
+        );
+        // Another app opens a suite on the fixing head and never runs it.
+        let idle = json!({"action": "requested", "repository": {"default_branch": "main"},
+                          "check_suite": {"id": 99, "head_sha": "c3", "head_branch": "main", "status": "queued",
+                                          "updated_at": "2026-01-05T11:59:00Z"}});
+        assert!(!m.apply_event("check_suite", &idle, 0));
+        let mut r = run("c3", "test", Some("success"), "2026-01-05T12:00:00Z");
+        r["check_run"]["check_suite"] =
+            json!({"id": 7, "head_branch": "main", "status": "completed"});
+        m.apply_event("check_run", &r, 0);
+        assert!(m.red_now().is_none(), "the idle suite doesn't count");
+        assert_eq!(m.episodes[0].fixed_sha, "c3");
+    }
+
+    #[test]
+    fn events_that_cant_change_the_record_are_known_from_the_payload() {
+        let mut off = run("e5", "test", Some("success"), "2026-01-05T12:00:00Z");
+        off["check_run"]["check_suite"]["head_branch"] = json!("feature/cart");
+        assert!(!may_change("check_run", &off));
+        assert!(may_change(
+            "check_run",
+            &run("e5", "test", Some("success"), "2026-01-05T12:00:00Z")
+        ));
+        let suite = json!({"repository": {"default_branch": "main"}, "check_suite": {"head_branch": "feature/cart"}});
+        assert!(!may_change("check_suite", &suite));
+        assert!(!may_change("workflow_job", &json!({"action": "queued"})));
+        assert!(may_change(
+            "workflow_job",
+            &json!({"action": "in_progress"})
+        ));
+        assert!(may_change("status", &json!({})));
+        // And whatever it says no to, apply_event leaves alone.
+        let mut m = MainCi::new("acme/web");
+        assert!(!m.apply_event("check_run", &off, 0));
     }
 
     #[test]

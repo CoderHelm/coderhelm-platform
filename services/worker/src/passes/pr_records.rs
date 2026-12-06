@@ -120,32 +120,32 @@ async fn reconcile_runs(
         .filter(|h| h.closed_at > now - 30 * 86_400)
         .take(200)
     {
-        let mut facts = Vec::new();
-        for id in h.run_ids.iter().take(10) {
-            match state
+        // Every run, each read or `None`: one failed or missing read keeps
+        // the row for a later night, never a partial cost.
+        let mut reads = Vec::with_capacity(h.run_ids.len());
+        for id in &h.run_ids {
+            let got = state
                 .dynamo
                 .get_item()
                 .table_name(&state.config.runs_table_name)
                 .key("team_id", AttributeValue::S(team.to_string()))
                 .key("run_id", AttributeValue::S(id.clone()))
                 .send()
-                .await
-            {
-                Ok(o) => {
-                    if let Some(item) = o.item() {
-                        facts.push(common::pr_runs::facts_of(item));
-                    }
-                }
+                .await;
+            match got {
+                Ok(o) => reads.push(o.item().map(common::pr_runs::facts_of)),
                 Err(e) => {
-                    warn!(team_id = %team, run_id = %id, error = %e, "Run outcome: run not read")
+                    warn!(team_id = %team, run_id = %id, error = %e, "Run outcome: run not read");
+                    reads.push(None);
                 }
             }
+            if reads.last().is_some_and(Option::is_none) {
+                break;
+            }
         }
-        // A run still working: its end state and cost aren't final yet;
-        // a later night picks the row up again.
-        if facts.iter().any(|f| !common::pr_runs::is_over(f)) {
+        let Some(facts) = common::pr_runs::complete(reads) else {
             continue;
-        }
+        };
         let (ended, cost) = common::pr_runs::of_runs(&facts);
         let Some((outcome, reason)) = ended else {
             continue;
