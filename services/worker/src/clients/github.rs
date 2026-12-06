@@ -890,7 +890,7 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
 }
 
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
-    common::person_lines::is_bot_commit(c)
+    common::person_lines::is_bot_commit(c, None)
 }
 
 /// Whether a run's existing branch may be restarted from its base: never
@@ -5142,7 +5142,7 @@ impl GitHubClient {
     }
 
     /// Whether `sha` is a commit CoderHelm's app made (its author or its
-    /// committer is the app's bot), for why a merge stays blocked
+    /// committer is the app's bot, `person_lines::is_bot_commit`), for why a merge stays blocked
     /// (`common::own_push::blocked`).
     pub async fn commit_by_app(
         &self,
@@ -5154,7 +5154,7 @@ impl GitHubClient {
         let c = self
             .get(&format!("{API_BASE}/repos/{owner}/{repo}/commits/{sha}"))
             .await?;
-        Ok(commit_is_by(&c, &bot))
+        Ok(common::person_lines::is_bot_commit(&c, Some(&bot)))
     }
 
     /// Whether the customer details guard checks `owner`'s public
@@ -7122,14 +7122,6 @@ pub fn replay_steps(compare: &serde_json::Value) -> Option<Vec<ReplayStep>> {
 
 /// Whether a compare's commits (merge commits aside) were all committed by
 /// `login`. A truncated list is `false`: an unseen commit may be someone's.
-/// Whether one commit (`GET /repos/{o}/{r}/commits/{sha}`) is `login`'s:
-/// its author or its committer.
-pub fn commit_is_by(commit: &serde_json::Value, login: &str) -> bool {
-    ["/author/login", "/committer/login"]
-        .iter()
-        .any(|p| commit.pointer(p).and_then(|v| v.as_str()) == Some(login))
-}
-
 pub fn commits_all_by(compare: &serde_json::Value, login: &str) -> bool {
     let Some(commits) = compare["commits"].as_array() else {
         return false;

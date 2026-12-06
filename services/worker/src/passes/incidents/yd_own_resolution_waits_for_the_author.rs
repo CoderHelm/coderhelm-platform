@@ -204,4 +204,9 @@ fn the_run_page_names_the_reason_the_watcher_derived() {
     let standing = fn_src(watch, "async fn standing(");
     assert!(standing.contains("blocked_reason("));
     assert!(standing.contains("blocked_why,"));
+    // A later look that reuses the stored standing keeps the reason.
+    assert!(standing.contains("kept_blocked_why("));
+    let stored = common::merge_standing::Standing::from_json(&s.to_json()).unwrap();
+    f.blocked_why = common::merge_standing::kept_blocked_why(Some(&stored), true);
+    assert_eq!(common::pr_needs::run_standing("acme/web", &f).text, s.text);
 }

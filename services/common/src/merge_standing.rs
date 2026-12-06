@@ -87,6 +87,11 @@ pub struct Standing {
     /// when not known.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub approvals: u32,
+    /// The reason GitHub holds a blocked merge, when this standing says one
+    /// ([`Facts::blocked_why`]). Kept with the standing so a later look that
+    /// reuses this one's reads says it again ([`kept_blocked_why`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_why: Option<crate::own_push::Blocked>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -138,11 +143,17 @@ impl Standing {
             needs_person,
             link,
             approvals: 0,
+            blocked_why: None,
         }
     }
 
     fn with_approvals(mut self, n: u32) -> Standing {
         self.approvals = n;
+        self
+    }
+
+    fn with_blocked(mut self, why: crate::own_push::Blocked) -> Standing {
+        self.blocked_why = Some(why);
         self
     }
 
@@ -157,6 +168,16 @@ impl Standing {
 
 fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
+}
+
+/// The blocked reason the last look derived (`prev`, the stored standing),
+/// for a look that reuses its reads instead of reading the rules again:
+/// kept only while GitHub still reports the merge blocked.
+pub fn kept_blocked_why(
+    prev: Option<&Standing>,
+    blocked: bool,
+) -> Option<crate::own_push::Blocked> {
+    prev.filter(|_| blocked).and_then(|s| s.blocked_why.clone())
 }
 
 /// The dashboard page where a repository's reviewer and auto-merge are set.
@@ -393,7 +414,8 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
                 true,
                 branch_rules_url(repo),
             )
-            .with_approvals(why.approvals());
+            .with_approvals(why.approvals())
+            .with_blocked(why.clone());
         }
         return if f.approvals_required > 0 {
             Standing::new(
@@ -633,6 +655,19 @@ mod tests {
         );
         assert_eq!(s.approvals, 1);
         assert_eq!(s.link, "https://github.com/acme/shop/settings/branches");
+        // A later look reuses the stored standing's reads: the reason is
+        // kept, never the generic sentence, while GitHub still says blocked.
+        let stored = Standing::from_json(&s.to_json()).unwrap();
+        assert_eq!(stored.blocked_why, Some(crate::own_push::Blocked::LastPush));
+        let mut again = clear();
+        again.blocked_by_rules = true;
+        again.blocked_why = kept_blocked_why(Some(&stored), true);
+        let second = decide("acme/shop", &again);
+        assert_eq!(second.text, s.text);
+        assert_eq!(second.approvals, 1);
+        // No longer blocked: nothing kept.
+        assert_eq!(kept_blocked_why(Some(&stored), false), None);
+        assert_eq!(kept_blocked_why(None, true), None);
         // Nothing derived: the rules are named as before.
         f.blocked_why = Some(crate::own_push::Blocked::Unnamed);
         assert!(decide("acme/shop", &f)

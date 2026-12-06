@@ -1148,7 +1148,10 @@ async fn standing(
             }
             required
         } else {
-            Standing::from_json(&c.standing).map_or(0, |s| s.approvals)
+            // A look that reuses the last one's reads keeps its reason.
+            let prev = Standing::from_json(&c.standing);
+            blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
+            prev.map_or(0, |s| s.approvals)
         };
     let (plan_owed, plan_person) = match &c.plan {
         Some(p) => (

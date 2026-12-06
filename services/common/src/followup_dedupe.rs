@@ -206,7 +206,7 @@ pub fn keeper(cands: &[Candidate], members: &[usize], kept: &[Kept]) -> Option<(
 /// `reviews` are GitHub's lists for the pull request.
 pub fn person_holds(commits: &[serde_json::Value], reviews: &[serde_json::Value]) -> bool {
     let committed = commits.iter().any(|c| {
-        !crate::person_lines::is_bot_commit(c)
+        !crate::person_lines::is_bot_commit(c, None)
             && c["parents"].as_array().map_or(0, |p| p.len()) <= 1
     });
     let asked = reviews.iter().any(|r| {
