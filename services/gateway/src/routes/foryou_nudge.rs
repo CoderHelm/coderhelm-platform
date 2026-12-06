@@ -212,7 +212,9 @@ pub async fn nudge(
         .bearer_auth(&token)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "coderhelm")
-        .json(&json!({"body": text}))
+        .json(&common::outbound_text::scrub_payload(
+            &json!({"body": text}),
+        ))
         .send()
         .await;
     let comment = match sent {
