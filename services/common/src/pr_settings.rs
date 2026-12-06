@@ -136,7 +136,9 @@ impl PrSettings {
             if self.digest.channel == "email"
                 && (self.digest.to.is_empty() || self.digest.to.len() > 20)
             {
-                return Err("an email digest needs between 1 and 20 team members' addresses".into());
+                return Err(
+                    "an email digest needs between 1 and 20 team members' addresses".into(),
+                );
             }
         }
         Ok(self)
@@ -263,12 +265,18 @@ mod tests {
         s.digest.enabled = true;
         assert!(s.clone().validated().is_err(), "a digest needs a channel");
         s.digest.channel = "email".into();
-        assert!(s.clone().validated().is_err(), "an email digest needs someone");
+        assert!(
+            s.clone().validated().is_err(),
+            "an email digest needs someone"
+        );
         s.digest.to = vec!["octocat@example.com".into()];
         assert!(s.clone().validated().is_ok());
         s.digest.channel = "slack".into();
         s.digest.to.clear();
-        assert!(s.clone().validated().is_ok(), "Slack uses the team's channels");
+        assert!(
+            s.clone().validated().is_ok(),
+            "Slack uses the team's channels"
+        );
         s.sla.critical = 0;
         assert!(s.validated().is_err());
     }

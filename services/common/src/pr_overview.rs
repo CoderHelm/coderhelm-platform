@@ -1159,8 +1159,9 @@ pub fn build(i: &Input) -> Value {
     // levels), the busiest reviewer's share of human reviews on 10 or more
     // pull requests. The path is shown, never the person.
     let single_paths: Vec<Value> = {
-        let mut per: BTreeMap<(String, String), (BTreeSet<u64>, BTreeMap<String, usize>)> =
-            BTreeMap::new();
+        // (repo, directory): the pull requests, and human reviews per reviewer.
+        type PathReviews = (BTreeSet<u64>, BTreeMap<String, usize>);
+        let mut per: BTreeMap<(String, String), PathReviews> = BTreeMap::new();
         for h in hist
             .iter()
             .filter(|h| h.merged && h.merged_at > now - 90 * DAY)
