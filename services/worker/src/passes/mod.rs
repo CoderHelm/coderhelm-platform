@@ -1403,6 +1403,7 @@ pub mod plan_sync;
 pub mod plugins;
 mod pr;
 mod pr_holder;
+pub mod pr_notify;
 pub mod pr_outcomes;
 pub mod pr_records;
 mod pr_risk;

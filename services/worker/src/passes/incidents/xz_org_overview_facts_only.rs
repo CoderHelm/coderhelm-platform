@@ -186,6 +186,10 @@ fn overview(w: &World) -> Value {
         window_days: 7,
         sla: Sla::default(),
         now: NOW,
+        main_ci: &[],
+        findings: &[],
+        settings: &Default::default(),
+        alerts: &Default::default(),
     })
 }
 
@@ -331,6 +335,10 @@ fn one_team_never_sees_another() {
         window_days: 7,
         sla: Sla::default(),
         now: NOW,
+        main_ci: &[],
+        findings: &[],
+        settings: &Default::default(),
+        alerts: &Default::default(),
     });
     assert!(!o.to_string().contains("Another team's"));
     assert_eq!(o["aging"]["total"], 1);
@@ -342,20 +350,30 @@ fn one_team_never_sees_another() {
     let r = flat(&src("gateway/src/routes/prs_overview.rs"));
     assert!(r.contains(&flat("let team_id = claims.team_id.as_str();")));
     assert!(r.contains(&flat("read_all(&state, team_id)")));
-    assert!(r.contains(&flat("pr_view::records_of(team_id, items)")));
-    assert!(r.contains(&flat(
-        "pr_history::all_since(&state.dynamo, table, team_id,"
-    )));
-    assert!(r.contains(&flat(
-        "pr_history::snapshots_of(&state.dynamo, table, team_id,"
-    )));
-    assert!(r.contains(&flat(
-        "items_under(&state, team_id, pr_history::BACKFILL_PREFIX)"
-    )));
+    assert!(r.contains(&flat("common::pr_overview_read::read(")));
     assert!(
         r.contains(&flat("read_key(installation_id,"))
             && r.contains(&flat("prs_overview#{team_id}#"))
     );
+    // The shared reader (the page and the digest alike) keys every read by
+    // the team.
+    let reader = flat(&src("common/src/pr_overview_read.rs"));
+    for read in [
+        "pr_view::records_of(team_id, items)",
+        "pr_history::all_since(t.dynamo, t.settings, team_id,",
+        "pr_history::snapshots_of(t.dynamo, t.settings, team_id,",
+        "items_under(t, team_id, pr_history::BACKFILL_PREFIX)",
+        "items_under(t, team_id, crate::pr_ci::MAIN_PREFIX)",
+        "items_under(t, team_id, crate::pr_findings::PREFIX)",
+        "crate::pr_settings::load(t.dynamo, t.settings, team_id)",
+        "items_under(t, team_id, sec::FINDING_PREFIX)",
+        r#"if s(item, "team_id") != team_id {"#,
+    ] {
+        assert!(
+            reader.contains(&flat(read)),
+            "the overview's read {read} isn't keyed by the team"
+        );
+    }
     assert!(!r.contains(&flat("q.team")) && !r.contains(&flat("team: Option")));
     let perms = src("gateway/src/permissions.rs");
     let view = &perms[perms.find("\"prs::list_prs\"").expect("view list")..];

@@ -526,6 +526,7 @@ async fn dispatch(
             | "check_suite"
             | "status"
             | "push"
+            | "workflow_job"
     ) {
         super::prs::on_webhook(state, team_id, event_type, payload).await;
     }
