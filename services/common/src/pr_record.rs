@@ -2835,6 +2835,10 @@ mod tests {
         assert!(r.threads_partial, "and reads as unknown");
         r.threads_required = true;
         r.required_checks.clear();
+        // Two known open still hold it; none known is unknown, never clear.
+        let n = pr_needs::decide("acme/web", &r.facts());
+        assert_eq!(n.state, pr_needs::State::OpenThreads, "{n:?}");
+        r.open_threads = 0;
         let n = pr_needs::decide("acme/web", &r.facts());
         assert_eq!(n.state, pr_needs::State::Unknown, "{n:?}");
     }
