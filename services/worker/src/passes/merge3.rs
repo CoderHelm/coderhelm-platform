@@ -31,11 +31,37 @@ const DP_CELLS: usize = 4_000_000;
 /// A merge CoderHelm refused to commit, with why. The branch is left as it
 /// was.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused(pub String);
+pub struct Refused {
+    pub why: String,
+    /// The hunk both sides changed with incompatible intent, when the
+    /// model's merge of it was refused on both tries (`None` for any other
+    /// failure, which is CoderHelm's own).
+    pub contested: Option<Contested>,
+}
+
+impl Refused {
+    /// A refusal that is CoderHelm's own, with no contested hunk.
+    pub fn own(why: impl Into<String>) -> Refused {
+        Refused {
+            why: why.into(),
+            contested: None,
+        }
+    }
+}
+
+/// The two competing versions of one hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contested {
+    pub path: String,
+    /// The branch's lines.
+    pub ours: String,
+    /// The other side's lines.
+    pub theirs: String,
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.why)
     }
 }
 
@@ -810,6 +836,23 @@ fn context_after(pieces: &[Piece<'_>], k: usize) -> String {
     }
 }
 
+/// Why one try at the conflicts failed: the whole hunk whose reply was
+/// refused (its ours and theirs), when the model replied and the reply was
+/// refused.
+struct Failed {
+    why: String,
+    refused_hunk: Option<(String, String)>,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed {
+            why,
+            refused_hunk: None,
+        }
+    }
+}
+
 /// Every conflict of `pieces` resolved by the model at `scope`.
 async fn resolve_all<M: HunkModel + ?Sized>(
     path: &str,
@@ -817,7 +860,7 @@ async fn resolve_all<M: HunkModel + ?Sized>(
     pieces: &[Piece<'_>],
     scope: Scope,
     model: &mut M,
-) -> Result<(String, usize), String> {
+) -> Result<(String, usize), Failed> {
     let mut text = String::new();
     let mut asked = 0;
     for (k, piece) in pieces.iter().enumerate() {
@@ -858,9 +901,18 @@ async fn resolve_all<M: HunkModel + ?Sized>(
                 .resolve(&ask)
                 .await
                 .map_err(|e| format!("the model couldn't merge a hunk ({e})"))?;
-            let out = hunk_reply(path, &raw, small)?;
-            echoed(&out, &before, &after, small)?;
-            text.push_str(&out);
+            let checked = hunk_reply(path, &raw, small)
+                .and_then(|out| echoed(&out, &before, &after, small).map(|()| out));
+            match checked {
+                Ok(out) => text.push_str(&out),
+                // The whole hunk is what a person would be asked about.
+                Err(why) => {
+                    return Err(Failed {
+                        why,
+                        refused_hunk: Some((join(&h.ours), join(&h.theirs))),
+                    })
+                }
+            }
         }
     }
     Ok((text, asked))
@@ -914,22 +966,41 @@ pub async fn merge_text<M: HunkModel + ?Sized>(
             .collect();
         return check_merged(path, &base, ours, theirs, &text)
             .map(|()| Merged { text, by_model: 0 })
-            .map_err(|e| Refused(format!("the mechanical merge failed its checks: {e}")));
+            .map_err(|e| Refused::own(format!("the mechanical merge failed its checks: {e}")));
     }
     let mut why = Vec::new();
+    // The hunk each try's reply was refused on (`None`: the try failed some
+    // other way, which is CoderHelm's own).
+    let mut refused_on = Vec::new();
     for scope in [Scope::Hunk, Scope::Split] {
         let tried = match resolve_all(path, their_label, &pieces, scope, model).await {
-            Ok((text, by_model)) => {
-                check_merged(path, &base, ours, theirs, &text).map(|()| Merged { text, by_model })
-            }
+            Ok((text, by_model)) => check_merged(path, &base, ours, theirs, &text)
+                .map(|()| Merged { text, by_model })
+                .map_err(Failed::from),
             Err(e) => Err(e),
         };
         match tried {
             Ok(m) => return Ok(m),
-            Err(e) => why.push(format!("{}: {e}", scope.words())),
+            Err(f) => {
+                why.push(format!("{}: {}", scope.words(), f.why));
+                refused_on.push(f.refused_hunk);
+            }
         }
     }
-    Err(Refused(why.join("; then ")))
+    // Both tries had the model's reply refused, on the same hunk: its two
+    // sides changed the same lines with incompatible intent.
+    let contested = match (&refused_on[0], &refused_on[1]) {
+        (Some(a), Some(b)) if a == b => Some(Contested {
+            path: path.to_string(),
+            ours: a.0.clone(),
+            theirs: a.1.clone(),
+        }),
+        _ => None,
+    };
+    Err(Refused {
+        why: why.join("; then "),
+        contested,
+    })
 }
 
 #[cfg(test)]
@@ -1101,8 +1172,25 @@ mod tests {
             &mut m,
         ))
         .unwrap_err();
-        assert!(err.0.contains("merging each conflicting hunk"));
-        assert!(err.0.contains("smaller pieces"));
+        assert!(err.why.contains("merging each conflicting hunk"));
+        assert!(err.why.contains("smaller pieces"));
+        // Both replies were refused on the same hunk: its two sides are
+        // contested.
+        let c = err.contested.expect("contested");
+        assert_eq!(c.ours, "b1\nkeep\nc1\n");
+        assert_eq!(c.theirs, "b2\nkeep\nc2\n");
+        // A model that never answered is CoderHelm's own problem.
+        let mut m = scripted(&[]);
+        let err = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(err.contested, None);
     }
 
     #[test]
