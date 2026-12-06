@@ -13,9 +13,13 @@
 //!   bands stand beside them, labeled as external.
 //! - No rate is shown on fewer than [`MIN_EVENTS`] events.
 //! - What isn't stored yet is `null` and named in `missing`, with
-//!   `history` (the store is younger than the comparison, or nothing has
-//!   reported since recording began). A source CoderHelm lacks the
-//!   permission for says so where it appears. Nothing is estimated.
+//!   `history` (data CoderHelm records going forward, such as main's
+//!   checks, findings and run costs, hasn't reported yet; the text says
+//!   which) or `few` (recorded, but too few events to rate). Anything the
+//!   backfilled history can answer is answered from it: the trends, the
+//!   strip's week-over-week change and the review flow need no snapshots.
+//!   A source CoderHelm lacks the permission for says so where it appears.
+//!   Nothing is estimated.
 //! - No per-person count, ranking or duration is ever returned. A GitHub
 //!   login appears only as `summary.attention[].owner`, the owner of one
 //!   pull request's next move ([`owner_of`]).
@@ -603,8 +607,8 @@ pub fn build(i: &Input) -> Value {
     if lines.cycle.is_none() {
         miss(
             "thresholds.cycle",
-            "history",
-            "Not enough history yet: no merged pull requests in 90 days to take percentiles from.",
+            "few",
+            "Too few yet: no merged pull requests in 90 days to take percentiles from.",
         );
     }
     let thresholds = json!({
@@ -632,19 +636,41 @@ pub fn build(i: &Input) -> Value {
         ("approved", "Approved, not merged"),
     ];
     let week_ago = snap_at(i.snaps, now, 7);
+    // The trends, from history alone; the strip's week-over-week change and
+    // its 8 weeks fall back to them when no snapshot is that old.
+    let open_recs: Vec<&PrRecord> = open.iter().map(|o| &o.rec).collect();
+    let (trends, flow_days) = crate::pr_trends::trends(&hist, &open_recs, now);
+    let split_ix = flow_days
+        .iter()
+        .rposition(|d| d.unknown > 0)
+        .map(|x| x + 1)
+        .unwrap_or(0);
+    let flow_back = |back: usize| -> Option<&crate::pr_trends::FlowDay> {
+        let ix = flow_days.len().checked_sub(1 + back)?;
+        (ix >= split_ix).then(|| &flow_days[ix])
+    };
     let mut strip = Vec::new();
     for (code, label) in STAGES {
         let n = open.iter().filter(|o| stage(o) == code).count() as u32;
-        let delta = week_ago.map(|s| n as i64 - *s.stages.get(code).unwrap_or(&0) as i64);
+        let delta = week_ago
+            .map(|s| n as i64 - *s.stages.get(code).unwrap_or(&0) as i64)
+            .or_else(|| flow_back(7).map(|d| n as i64 - *d.stages.get(code).unwrap_or(&0) as i64));
         if delta.is_none() {
-            miss(&format!("strip.{code}.delta"), "history", "Not enough history yet: the week-over-week change needs a snapshot from 7 days ago.");
+            miss(
+                &format!("strip.{code}.delta"),
+                "history",
+                "Not enough history yet: the stage change log doesn't reach back 7 days.",
+            );
         }
         strip.push(json!({
             "stage": code,
             "label": label,
             "count": n,
             "delta": delta,
-            "spark": weekly(i.snaps, now, |s| *s.stages.get(code).unwrap_or(&0)),
+            "spark": weekly(i.snaps, now, |s| *s.stages.get(code).unwrap_or(&0)).or_else(|| {
+                let v: Vec<u32> = (0..8).rev().filter_map(|w| flow_back(w * 7).map(|d| *d.stages.get(code).unwrap_or(&0))).collect();
+                (v.len() >= 2).then_some(v)
+            }),
             "past_p85": open.iter().filter(|o| stage(o) == code && past_p85(o, &lines, now)).count(),
             "link": list(&format!("stage={code}")),
         }));
@@ -686,13 +712,13 @@ pub fn build(i: &Input) -> Value {
     if zombie.is_none() {
         miss(
             "conditions.zombie",
-            "history",
-            "Not enough history yet: a zombie is open past the p95 cycle time.",
+            "few",
+            "Too few yet: a zombie is open past the p95 cycle time.",
         );
         miss(
             "stale.zombie",
-            "history",
-            "Not enough history yet: a zombie is open past the p95 cycle time.",
+            "few",
+            "Too few yet: a zombie is open past the p95 cycle time.",
         );
     }
     let overlaps: Vec<i64> = hist
@@ -712,8 +738,16 @@ pub fn build(i: &Input) -> Value {
     };
     drifting.sort_by_key(|o| std::cmp::Reverse(o.rec.drift_overlap));
     if drift_p85.is_none() {
-        miss("conditions.high_drift", "history", "Not enough history yet: drift is judged against the p85 at merge, over 10 or more merges.");
-        miss("stale.drift", "history", "Not enough history yet: drift is judged against the p85 at merge, over 10 or more merges.");
+        miss(
+            "conditions.high_drift",
+            "few",
+            "Too few yet: drift is judged against the p85 at merge, over 10 or more merges.",
+        );
+        miss(
+            "stale.drift",
+            "few",
+            "Too few yet: drift is judged against the p85 at merge, over 10 or more merges.",
+        );
     }
     let stale_prev = week_ago.map(|_| Value::Null);
     let _ = stale_prev;
@@ -1036,7 +1070,7 @@ pub fn build(i: &Input) -> Value {
     let conc = top20(&rev30);
     let conc_prev = top20(&rev30_prev);
     if conc.is_none() {
-        miss("review.concentration", "history", "Not enough history yet: concentration needs 10 or more reviews by people, from 5 or more reviewers, in 30 days.");
+        miss("review.concentration", "few", "Too few yet: concentration needs 10 or more reviews by people, from 5 or more reviewers, in 30 days.");
     }
     let requests_w = open
         .iter()
@@ -1052,11 +1086,30 @@ pub fn build(i: &Input) -> Value {
             .map(|(k, (r, d))| json!({"week": day_of(now - (a.len() as i64 - 1 - k as i64) * 7 * DAY), "requests": r, "done": d}))
             .collect::<Vec<_>>()
     });
+    // Without snapshots, the same weekly counts from the pull requests' own
+    // request and review logs (closed ones included, so the backfill counts).
+    let flow = flow.or_else(|| {
+        let weeks: Vec<Value> = (0..8i64)
+            .rev()
+            .map(|k| {
+                let (b, a) = (now - k * 7 * DAY, now - (k + 1) * 7 * DAY);
+                let requests = open
+                    .iter()
+                    .flat_map(|o| o.rec.request_log.iter())
+                    .chain(hist.iter().flat_map(|h| h.request_log.iter()))
+                    .filter(|r| r.at > a && r.at <= b)
+                    .count();
+                json!({"week": day_of(b), "requests": requests, "done": human_reviews_in(a, b).len()})
+            })
+            .collect();
+        let any = weeks.iter().any(|w| w["requests"].as_u64().unwrap_or(0) + w["done"].as_u64().unwrap_or(0) > 0);
+        any.then_some(weeks)
+    });
     if flow.is_none() {
         miss(
             "review.flow",
-            "history",
-            "Not enough history yet: the weekly flow needs 2 weeks of nightly snapshots.",
+            "few",
+            "Too few yet: no review requests or reviews by people in 8 weeks.",
         );
     }
     let mut cov = BTreeMap::from([
@@ -1256,15 +1309,15 @@ pub fn build(i: &Input) -> Value {
     if merged_w.is_empty() {
         miss(
             "review.coverage",
-            "history",
-            "Not enough history yet: no merges in the window.",
+            "few",
+            "Too few yet: no merges in the window.",
         );
     }
     if stamp.is_empty() {
         miss(
             "review.rubber_stamp_by_size",
-            "history",
-            "Not enough history yet: fewer than 10 qualifying approvals.",
+            "few",
+            "Too few yet: fewer than 10 qualifying approvals.",
         );
     }
 
@@ -1413,8 +1466,8 @@ pub fn build(i: &Input) -> Value {
     if ci_hist.len() < MIN_EVENTS {
         miss(
             "failures.ci_first_try",
-            "history",
-            "Not enough history yet: fewer than 10 closed PRs with checks in 8 weeks.",
+            "few",
+            "Too few yet: fewer than 10 closed PRs with checks in 8 weeks.",
         );
     }
 
@@ -1654,8 +1707,8 @@ pub fn build(i: &Input) -> Value {
     if runs.is_none() {
         miss(
             "coderhelm.runs",
-            "history",
-            "Not enough history yet: no CoderHelm run on a pull request ended in this window.",
+            "few",
+            "Too few yet: no CoderHelm run on a pull request ended in this window.",
         );
     }
     let ch_merged_w: Vec<&History> = merged_w
@@ -1790,6 +1843,7 @@ pub fn build(i: &Input) -> Value {
         "conditions": conditions,
         "needs_decision": needs_decision,
         "aging": {"dots": dots, "total": open.len(), "shown": open.len().min(MAX_DOTS)},
+        "trends": trends,
         "repos": repos,
         "rollup": {"health": org_health.0, "repo": Value::Null, "rule": ROLLUP_RULE},
         "review": review,

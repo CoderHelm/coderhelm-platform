@@ -124,3 +124,33 @@ fn the_digest_and_nudges_are_off_until_turned_on_and_go_only_where_they_should()
         None
     );
 }
+
+#[test]
+fn the_trends_and_week_over_week_come_from_history_not_snapshots() {
+    use common::pr_history::History;
+    use common::pr_trends::{flow, Life};
+    let now = 1_767_614_400; // Monday 2026-01-05 12:00 UTC
+    let day = 86_400;
+    // A backfilled row: opened and merged dates only, no change log.
+    let h = History {
+        repo: "acme/web".into(),
+        number: 412,
+        merged: true,
+        created_at: now - 20 * day,
+        ready_at: now - 19 * day,
+        merged_at: now - 3 * day,
+        ..Default::default()
+    };
+    let days = flow(&[Life::of_history(&h)], now);
+    assert!(
+        days.iter().any(|d| d.total == 1),
+        "open days rebuilt from opened and merged dates"
+    );
+    assert_eq!(common::pr_trends::cycle_points(&[&h], now).len(), 1);
+    let o = flat(&src("common/src/pr_overview.rs"));
+    assert!(o.contains(&flat("crate::pr_trends::trends(&hist, &open_recs, now)")));
+    assert!(o.contains(&flat(r#""trends": trends,"#)));
+    // The strip and the review flow fall back to history when no snapshot is old enough.
+    assert!(o.contains(&flat(".or_else(|| flow_back(7)")));
+    assert!(o.contains(&flat("let flow = flow.or_else(||")));
+}

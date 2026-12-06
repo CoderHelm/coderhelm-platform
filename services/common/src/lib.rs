@@ -296,6 +296,7 @@ pub mod pr_settings;
 pub mod pr_steps;
 /// A repository's pull request template as the description's structure.
 pub mod pr_template;
+pub mod pr_trends;
 pub mod pr_view;
 pub mod preview;
 pub mod preview_access;
