@@ -112,6 +112,9 @@ pub fn plan(
 pub enum Cause {
     /// The merge commit's deploy failed on checks that passed before it.
     DeployFailed,
+    /// The merge turned the default branch red, and a person asked for the
+    /// revert from For you.
+    MainRed,
 }
 
 /// The revert pull request's title, in GitHub's own shape so tools that
@@ -148,6 +151,11 @@ pub fn body(
         Cause::DeployFailed => format!(
             "The deploy of `{}` (the merge of #{pr_number}) failed on checks that were not \
              failing before the merge.",
+            short(merge_sha)
+        ),
+        Cause::MainRed => format!(
+            "The default branch turned red at `{}` (the merge of #{pr_number}), on checks that \
+             were not failing before it.",
             short(merge_sha)
         ),
     };

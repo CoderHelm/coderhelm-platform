@@ -28,6 +28,39 @@ Every route reads the session's team and the session's user. None takes a user, 
 - **Good fit**: acceptance criteria, one repository known (a `coderhelm:<owner/repo>` label, a repository the ticket names, or where the project's earlier runs went), 3 points or less (or a short description with no estimate), files or an area named, and tests not known to be missing (a repository read with neither a CI test step nor test files has none CoderHelm can run).
 - **Maybe (plan first)**: the rest.
 
+## Signals
+
+What changed that concerns one person, built by `common::foryou_signals::compute` from the records the page already reads (the default branches' red episodes in `pr_ci`, `pr_records`, `pr_needs`' state, the deploy records, the open security alerts, and the standing a CoderHelm run's merge watch stored). An item exists only for the people it concerns: it is built for the signed-in user and nobody else, never built for everyone and hidden on the page. Each has one primary action, a "someone's on it" line once a fix starts, and appears in one section only (a pull request a signal carries is dropped from the others).
+
+| Signal (`kind`) | Section | Shown to | Primary action |
+| --- | --- | --- | --- |
+| `main_red` | Needs a fix | who merged or pushed the change that turned main red, the repository's owners (admin rights on GitHub), and the code owners of the files that change touched | Open failing check; more: Ask CoderHelm to fix, Revert |
+| `deploy_failed` | Needs a fix | the authors and mergers of the changes in a failed deploy, until a later deploy of the environment succeeds | Open failed deploy; more: Revert (one merge only) |
+| `security_sla` | Needs a fix | the repository's owners for an alert or security pull request past its deadline (`pr_overview::Sla`), and the person such a pull request waits on | Open alert or pull request |
+| `sprint_risk` | Needs a fix | the assignee, in the last two days of the sprint, with no pull request naming the ticket | Give to CoderHelm (good or maybe fit), else Open ticket |
+| `re_review` | Reviews | the reviewer whose review is on an older head after the author pushed; says what changed since (commits and files, read from GitHub's compare for at most five) | Review the changes |
+| `checks_failing` | Returned to you | the author, only for checks failing on the head they last pushed, and not flaky, and not what main fails | Open failing check; more: Ask CoderHelm to fix (CoderHelm's own pull request) |
+| `needs_merge_main` | Returned to you | the author, for a conflict, or a base that moved 10 or more commits under files the pull request changes; names the files (`drift_files`) | Update from main |
+| `approval_dismissed` | Returned to you | the author; says who approves again | Open pull request |
+| `ready_to_merge` | Returned to you | the author, when the repository needs a person to merge | Open pull request; more: Merge |
+| `update_held`, `merge_blocked` | CoderHelm asks | team admins only (`admin: true`): an install update waiting in review, and merges CoderHelm holds with GitHub's reason (`merge_standing` `blocked_why`) | Review the update, Open pull request |
+
+CoderHelm runs waiting on a person stay in CoderHelm asks as before.
+
+- **Main is red for someone else's blocked pull requests.** A person whose own open pull requests fail what main fails, and who is not shown the task, gets one line under Waiting on others ("3 of your PRs wait on red main in acme/api", `waiting_summary`), and those pull requests lose their Checks failing row.
+- **A flaky check is a note, not a task.** A check that failed and then passed on the same head (`pr_record::flaky_checks`) is a muted line (`notes`) on the row the pull request already has.
+- **Someone's on it.** An open pull request made after the red that reverts or names the failure, or a person's ask from the page (below), sets `on_it`; the primary action becomes Open their fix and the other actions go.
+
+### `POST /api/foryou/act`
+
+`{ key, op }`, with `op` one of `fix`, `revert`, `merge`. The request names no repository, pull request or commit: the item is read again from the person's own signals (the same function as the page), the op must be one the item offers, and the repository, pull request and merge commit come from the item and the team's records. Answers `{ effect, href? }`.
+
+- `fix`: for a red main, a CoderHelm run on the default branch (the alert-run path, `trigger_gate` keeps it to one run per red head); for failing checks on CoderHelm's own pull request, a CI round on its run (the feedback path).
+- `revert`: the worker (`passes::foryou_revert`, through `deploy_revert::propose`) opens CoderHelm's revert pull request with the evidence. CoderHelm never merges it. When later commits changed the same files it says so and opens nothing.
+- `merge`: re-arms CoderHelm's auto-merge for the pull request (`merge_control::apply`, the path the pull request page uses), so the gate reads every condition again.
+
+`fix` and `revert` need the runs capability; `merge` needs a member of the team that owns the repository. A person's ask is kept six hours (`FORYOU#ACT#<key>#<op>`, claimed with a conditional write): a second ask is refused while the first is live, and every row of that item says someone is on it. Incident: `docs/incidents/yg_for_you_signals_reach_only_who_they_concern.md`.
+
 ## Give to CoderHelm
 
 - `GET /api/foryou/give?key=` previews: the fit, the repositories, the files named, the criteria, and the plan the ticket's newest run wrote (`plan.view`, from its `tasks.md` and `design.md`), or what happens when there is none yet.
@@ -59,10 +92,11 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
   "viewer": {"name": "Dana Ortiz", "github": "dana-ortiz"},
   "header": {"needs": 6, "working": 2, "waiting": 3},
   "needs": {
-    "reviews": [NeedItem], "suggested_reviews": [NeedItem], "returned": [NeedItem], "asks": [NeedItem]
+    "fix": [NeedItem], "reviews": [NeedItem], "suggested_reviews": [NeedItem], "returned": [NeedItem], "asks": [NeedItem]
   },
   "sprint": {"state": "ok|not_linked|not_connected|app_old|failed", "detail": "", "meta": {"name": "Sprint 24", "project": "ENG", "end_date": "...", "days_left": 6, "points": 21}, "tickets": [Ticket]},
   "working": [{"run_id": "...", "ticket": "ENG-142", "repo": "acme/web", "title": "...", "started_at": "...", "stage": "planning|coding|ci|waiting", "stage_label": "CI", "note": "...", "waiting_on_you": false, "plan_first": false, "owner": "you", "delegate": "CoderHelm", "pr": {"url": "...", "number": "491"}, "href": "/runs/detail?id=..."}],
+  "waiting_summary": [{"key": "red:acme/api", "text": "3 of your PRs wait on red main in acme/api", "repo": "acme/api", "count": 3, "href": "/prs?repo=acme/api"}],
   "waiting": [{"key": "pr:acme/api#477", "where": "acme/api#477", "title": "...", "next": {"who": "mara", "what": "needs review", "text": "...", "turn": "person"}, "since": "...", "by_coderhelm": false, "href": "...", "nudge_href": "...", "pr": {"repo": "acme/api", "number": 477}, "nudge": {"to": "mara", "sent": null}}],
   "later": [{"key": "...", "later": "snoozed|not_in_sprint|fyi", "title": "...", "where": "...", "snoozed_until": "...", "href": "..."}],
   "stats": {

@@ -198,6 +198,9 @@ pub struct CheckAttempt {
     pub at: i64,
 }
 
+/// Most of a pull request's files kept as the ones the base moved.
+pub const MAX_DRIFT_FILES: usize = 20;
+
 /// Checks that failed and then passed on the same commit.
 pub fn flaky_checks(attempts: &[CheckAttempt]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -376,6 +379,8 @@ pub struct PrRecord {
     pub files: Vec<String>,
     pub drift_behind: u32,
     pub drift_overlap: u32,
+    /// Which of its files the base moved (the first [`MAX_DRIFT_FILES`]).
+    pub drift_files: Vec<String>,
     /// `feature`, `dependency` or `security`, and a severity when the
     /// labels or title name one (`critical`, `high`, `moderate`, `low`).
     pub category: String,
@@ -808,6 +813,7 @@ impl PrRecord {
                             // most of the time: the drift counts again.
                             self.drift_behind = 0;
                             self.drift_overlap = 0;
+                            self.drift_files.clear();
                         }
                     }
                     "ready_for_review" => {
@@ -1178,12 +1184,24 @@ impl PrRecord {
             .take(100)
         {
             self.drift_behind += 1;
-            let touched = ["added", "modified", "removed"].iter().any(|k| {
-                c[*k].as_array().into_iter().flatten().any(|f| {
-                    f.as_str()
-                        .is_some_and(|f| self.files.iter().any(|mine| mine == f))
-                })
-            });
+            let mut touched = false;
+            for k in ["added", "modified", "removed"] {
+                for f in c[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f.as_str())
+                {
+                    if self.files.iter().any(|mine| mine == f) {
+                        touched = true;
+                        if self.drift_files.len() < MAX_DRIFT_FILES
+                            && !self.drift_files.iter().any(|d| d == f)
+                        {
+                            self.drift_files.push(f.to_string());
+                        }
+                    }
+                }
+            }
             if touched {
                 self.drift_overlap += 1;
             }
