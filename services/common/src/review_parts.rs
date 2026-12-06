@@ -37,7 +37,11 @@
 //! byte for byte the same files takes those answers instead of reading them
 //! again ([`Checkpoint::reuse_unchanged`]), without the earlier findings'
 //! status: at least one part is always read fresh, and it checks every
-//! earlier finding at the new head.
+//! earlier finding at the new head. A reading with a finding whose truth
+//! rests outside the part's own files ([`rests_outside`]: a tests finding,
+//! or one on or citing another file) is never taken: that part is read
+//! again, with the pull request's changed tests in front of it
+//! ([`tests_outside`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -272,6 +276,237 @@ pub fn file_contents(compare: &Value) -> std::collections::HashMap<String, Strin
                 format!("{blob}:{}", &hex::encode(patch)[..16]),
             ))
         })
+        .collect()
+}
+
+/// Extensions a bare file name in backticks is read as a file by. Outside
+/// backticks a name is a file only with a directory or a line number.
+const FILE_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "kts", "rb", "cs",
+    "swift", "php", "c", "h", "cc", "cpp", "hpp", "scala", "css", "scss", "less", "html", "vue",
+    "svelte", "json", "yaml", "yml", "toml", "md", "mdx", "sql", "sh", "tf", "graphql", "proto",
+    "xml", "gradle", "snap",
+];
+
+/// One place `text` cites: the path as written, and its lines when given
+/// (`path:12` or `path:12-18`).
+type Citation = (String, Option<(u64, u64)>);
+
+/// The file a token names, with its lines: `None` when it isn't one.
+fn citation(raw: &str, in_code: bool) -> Option<Citation> {
+    if raw.contains("://") {
+        return None;
+    }
+    let tok = raw.trim_end_matches(['.', ':', '!', '?']);
+    let tok = tok.split('#').next().unwrap_or(tok);
+    let (path, line) = tok.split_once(':').unwrap_or((tok, ""));
+    let path = path.trim_start_matches("./");
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ext_ok = !ext.is_empty()
+        && ext.len() <= 8
+        && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    if stem.is_empty() || !ext_ok || path.starts_with('.') || path.contains("..") {
+        return None;
+    }
+    let lines = {
+        let (a, b) = line.split_once('-').unwrap_or((line, line));
+        match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+            (Ok(a), Ok(b)) if a > 0 => Some((a, b.max(a))),
+            (Ok(a), Err(_)) if a > 0 => Some((a, a)),
+            _ => None,
+        }
+    };
+    let known = FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str());
+    (path.contains('/') || lines.is_some() || (in_code && known)).then(|| (path.to_string(), lines))
+}
+
+/// Every place `text` cites, in order, and the code it quotes: the spans in
+/// backticks that aren't themselves a file.
+fn citations_and_quotes(text: &str) -> (Vec<Citation>, Vec<String>) {
+    let mut cites: Vec<Citation> = Vec::new();
+    let mut quotes: Vec<String> = Vec::new();
+    for (n, span) in text.split('`').enumerate() {
+        let in_code = n % 2 == 1;
+        let mut any = false;
+        for raw in span.split(|c: char| c.is_whitespace() || "()[]{}<>,;\"'|".contains(c)) {
+            if let Some(c) = citation(raw, in_code) {
+                any = true;
+                cites.push(c);
+            }
+        }
+        let quote = span.trim().trim_end_matches("()");
+        if in_code && !any && quote.chars().filter(|c| !c.is_whitespace()).count() >= 3 {
+            quotes.push(quote.to_string());
+        }
+    }
+    (cites, quotes)
+}
+
+/// The files `text` cites, without their lines: a `path:line`, a path with
+/// a directory, or a file name in backticks. Links are not files.
+pub fn cited_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (path, _) in citations_and_quotes(text).0 {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Lines either side of a cited line its quoted code may sit on: a line a
+/// model cites drifts by a few, never by a screen.
+pub const CITED_LINE_SLACK: u64 = 8;
+
+/// Why a finding's words don't hold at the head: a `path:line` it cites
+/// where none of the code it quotes is, while that code is elsewhere in the
+/// file (moved off the line, or left only on other elements). `content`
+/// gives a cited path's file at the head (`None` when it can't be read,
+/// which is never taken as proof). Code it quotes that the file doesn't
+/// hold anywhere (a fix it proposes, a name from another file) proves
+/// nothing either way, so such a finding stands.
+pub fn misquoted(text: &str, content: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let (cites, quotes) = citations_and_quotes(text);
+    if quotes.is_empty() {
+        return None;
+    }
+    for (path, lines) in cites {
+        let Some((from, to)) = lines else {
+            continue;
+        };
+        let Some(file) = content(&path) else {
+            continue;
+        };
+        let all: Vec<&str> = file.lines().collect();
+        let in_file: Vec<&String> = quotes
+            .iter()
+            .filter(|q| file.contains(q.as_str()))
+            .collect();
+        if in_file.is_empty() {
+            continue;
+        }
+        let lo = from.saturating_sub(CITED_LINE_SLACK).max(1) as usize;
+        let hi = (to + CITED_LINE_SLACK) as usize;
+        let near = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (lo..=hi).contains(&(i + 1)))
+            .any(|(_, l)| in_file.iter().any(|q| l.contains(q.as_str())));
+        if !near {
+            let at: Vec<String> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.contains(in_file[0].as_str()))
+                .map(|(i, _)| (i + 1).to_string())
+                .take(5)
+                .collect();
+            let line = if from == to {
+                from.to_string()
+            } else {
+                format!("{from}-{to}")
+            };
+            return Some(format!(
+                "`{path}:{line}` doesn't hold `{}` at the head (it is at line {})",
+                in_file[0],
+                at.join(", ")
+            ));
+        }
+    }
+    None
+}
+
+/// The one of `files` that `cited` names: the same path, or the only one it
+/// is the tail of (a file name alone, as findings often cite it).
+pub fn resolve_cited<'a>(files: &'a [String], cited: &str) -> Option<&'a String> {
+    let hits: Vec<&String> = files
+        .iter()
+        .filter(|f| {
+            *f == cited || f.ends_with(&format!("/{cited}")) || cited.ends_with(&format!("/{f}"))
+        })
+        .collect();
+    (hits.len() == 1).then(|| hits[0])
+}
+
+/// `cited` names one of `files`: the same path, or its tail (a file name
+/// alone, as findings often cite it).
+fn names_one_of(files: &[String], cited: &str) -> bool {
+    files.iter().any(|f| {
+        f == cited || f.ends_with(&format!("/{cited}")) || cited.ends_with(&format!("/{f}"))
+    })
+}
+
+/// The pull request's changed files that `texts` (earlier findings still
+/// open) cite, other than `own`: what a part checking those findings again
+/// must see, since its own files may not hold them.
+pub fn cited_changed(texts: &[&str], changed: &[String], own: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        for c in cited_paths(t) {
+            if let Some(p) = resolve_cited(changed, &c) {
+                if !own.contains(p) && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Why an earlier reading of a part's `files` can't be taken at a new head
+/// although those files are byte for byte the same: one of its findings
+/// rests on something outside them. A tests finding ("no test asserts
+/// this") is a claim about the pull request's tests and the repository's;
+/// a finding anchored on another file, or citing one in its words, is about
+/// code the part's key doesn't cover, and a line it cites may be gone.
+/// Such a reading is read again, so the finding is checked at the head.
+/// `None` when every finding rests on the part's own files.
+pub fn rests_outside(files: &[String], answers: &[Value]) -> Option<String> {
+    let s = |v: &Value| v.as_str().unwrap_or("").trim().to_ascii_lowercase();
+    for a in answers {
+        for f in a["findings"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let title = f["title"].as_str().unwrap_or("");
+            if s(&f["category"]) == "tests" || s(&f["basis"]) == "tests" {
+                return Some(format!("a tests finding, \"{title}\""));
+            }
+            let file = f["file"].as_str().unwrap_or("").trim();
+            if file.is_empty() || !names_one_of(files, file) {
+                return Some(format!("\"{title}\" is on `{file}`, outside the part"));
+            }
+            let words = ["title", "body", "suggestion", "source"]
+                .iter()
+                .filter_map(|k| f[*k].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(other) = cited_paths(&words)
+                .into_iter()
+                .find(|c| !names_one_of(files, c))
+            {
+                return Some(format!("\"{title}\" cites `{other}`, outside the part"));
+            }
+        }
+    }
+    None
+}
+
+/// The pull request's changed test files part `index` doesn't hold, when it
+/// holds code: what a tests finding there, new or earlier, is checked
+/// against. Empty for a review in one part (it reads every file).
+pub fn tests_outside(ck: &Checkpoint, index: usize) -> Vec<String> {
+    let Some(part) = ck.parts.get(index) else {
+        return Vec::new();
+    };
+    if ck.whole() || !part.files.iter().any(|f| kind_of(f) == Kind::Logic) {
+        return Vec::new();
+    }
+    ck.parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .flat_map(|(_, p)| p.files.iter())
+        .filter(|f| kind_of(f) == Kind::Test)
+        .cloned()
         .collect()
 }
 
@@ -516,9 +751,12 @@ impl Checkpoint {
     /// and take, for each part not read yet whose files an earlier review of
     /// the pull request read byte for byte, that reading's answers, without
     /// the earlier findings' status (`prior`, `change_of_mind`), which only a
-    /// reading at this head can give. A review in one part is always read,
-    /// and at least one part of every review is read fresh at this head. How
-    /// many parts were taken.
+    /// reading at this head can give. A reading with a finding whose truth
+    /// rests on files outside the part ([`rests_outside`]: a tests finding,
+    /// one anchored or citing another file) is never taken: the key says only
+    /// that the part's own files are the same, so the part is read again. A
+    /// review in one part is always read, and at least one part of every
+    /// review is read fresh at this head. How many parts were taken.
     pub async fn reuse_unchanged(
         &mut self,
         store: &dyn AnswerStore,
@@ -537,7 +775,12 @@ impl Checkpoint {
                 continue;
             };
             match store.get(key).await {
-                Ok(Some(a)) if !a.is_empty() => found.push((i, a)),
+                Ok(Some(a)) if !a.is_empty() => match rests_outside(&p.files, &a) {
+                    Some(why) => {
+                        tracing::info!(part = i, why = %why, "An earlier reading of a part has a finding resting on files outside it; the part is read again at this head");
+                    }
+                    None => found.push((i, a)),
+                },
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(key = %key, error = %e, "An earlier reading of a part couldn't be read; the part is read again");
@@ -1078,5 +1321,170 @@ mod tests {
         }
         assert!(continuing_title(head, &ck).contains("9fceb02"));
         assert!(part_note(&ck, ck.total() - 1).contains(LIGHT_NOTE));
+    }
+
+    const MODEL: &str = "src/shelf/rating.ts";
+    const CHART: &str = "src/shelf/stars.tsx";
+    const SPEC: &str = "src/shelf/rating.spec.ts";
+
+    /// A shelf change read in three parts: the rating code, the star chart,
+    /// and the rating's spec (light). `spec` and `chart` are those files'
+    /// blob shas at the head.
+    fn shelf(spec: &str, chart: &str) -> (Vec<Changed>, std::collections::HashMap<String, String>) {
+        let files = vec![file(MODEL, 400), file(CHART, 400), file(SPEC, 60)];
+        let contents = [(MODEL, "m1"), (CHART, chart), (SPEC, spec)]
+            .into_iter()
+            .map(|(p, b)| (p.to_string(), format!("{b}:0")))
+            .collect();
+        (files, contents)
+    }
+
+    /// The first review at the head with spec `s1` and chart `c1`: every
+    /// part read, the rating part answering `rating`.
+    async fn first_review(store: &MemoryAnswers, rating: Value) {
+        let (files, contents) = shelf("s1", "c1");
+        let mut ck = Checkpoint::new("h1", plan(&files));
+        assert_eq!(ck.total(), 3, "{:?}", ck.parts);
+        assert_eq!(ck.reuse_unchanged(store, &contents, "build").await, 0);
+        for i in 0..ck.total() {
+            let answer = if ck.parts[i].files == [MODEL] {
+                rating.clone()
+            } else {
+                serde_json::json!({"findings": []})
+            };
+            ck.finish(i, vec![answer]);
+            ck.keep(i, store).await.unwrap();
+        }
+    }
+
+    /// The next review, at a head where the spec is `spec` and the chart
+    /// `chart`: whether the rating part was taken from the first.
+    async fn rating_reused(store: &MemoryAnswers, spec: &str, chart: &str) -> bool {
+        let (files, contents) = shelf(spec, chart);
+        let mut ck = Checkpoint::new("h2", plan(&files));
+        ck.reuse_unchanged(store, &contents, "build").await;
+        ck.parts.iter().find(|p| p.files == [MODEL]).unwrap().reused
+    }
+
+    #[tokio::test]
+    async fn a_tests_finding_is_never_taken_when_only_the_spec_changed() {
+        let store = MemoryAnswers::default();
+        first_review(
+            &store,
+            serde_json::json!({"findings": [{"file": MODEL, "line": 12, "severity": "blocking",
+                "category": "tests", "title": "No spec asserts the too-few-to-rate case",
+                "body": "Add a case for a book with one rating."}]}),
+        )
+        .await;
+        // The spec now asserts the case; the rating code is byte for byte
+        // the same. The earlier "no test" claim is checked again, not posted.
+        assert!(!rating_reused(&store, "s2", "c1").await);
+        let (files, contents) = shelf("s2", "c1");
+        let mut ck = Checkpoint::new("h2", plan(&files));
+        ck.reuse_unchanged(&store, &contents, "build").await;
+        assert!(ck
+            .answers()
+            .iter()
+            .all(|a| !a.to_string().contains("too-few-to-rate")));
+    }
+
+    #[tokio::test]
+    async fn a_finding_on_another_file_is_read_again() {
+        let store = MemoryAnswers::default();
+        first_review(
+            &store,
+            serde_json::json!({"findings": [{"file": CHART, "line": 40, "severity": "blocking",
+                "category": "bug", "title": "Stars round the rating down",
+                "body": "The chart floors the average the rating code returns."}]}),
+        )
+        .await;
+        assert!(!rating_reused(&store, "s1", "c1").await);
+    }
+
+    #[tokio::test]
+    async fn a_finding_citing_a_line_elsewhere_is_never_posted_from_the_cache() {
+        let store = MemoryAnswers::default();
+        first_review(
+            &store,
+            serde_json::json!({"findings": [{"file": MODEL, "line": 20, "severity": "blocking",
+                "category": "bug", "title": "Rating marks drawn twice",
+                "body": "`stars.tsx:318` sets `data-marks` on the root svg as well as here."}]}),
+        )
+        .await;
+        // The chart moved on and line 318 is gone: the finding is read again.
+        assert!(!rating_reused(&store, "s1", "c2").await);
+    }
+
+    #[tokio::test]
+    async fn a_finding_on_the_parts_own_lines_is_still_taken() {
+        let store = MemoryAnswers::default();
+        first_review(
+            &store,
+            serde_json::json!({"findings": [{"file": MODEL, "line": 20, "severity": "blocking",
+                "category": "bug", "title": "Average divides by zero",
+                "body": "`rating.ts:20` divides by `count` before checking it (see `src/shelf/rating.ts:18`). Node.js returns NaN; e.g. a new book."}]}),
+        )
+        .await;
+        assert!(rating_reused(&store, "s2", "c2").await);
+    }
+
+    #[test]
+    fn a_cited_line_without_its_quoted_code_is_misquoted() {
+        let file: String = (1..=60)
+            .map(|n| {
+                if n == 50 {
+                    "<rect data-marks />".to_string()
+                } else {
+                    format!("// {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = |p: &str| (p == "stars.tsx").then(|| file.clone());
+        let why = misquoted("`stars.tsx:10` sets `data-marks` on the svg", &content).unwrap();
+        assert!(why.contains("line 50"), "{why}");
+        // A line a few off still holds it.
+        assert_eq!(
+            misquoted("`stars.tsx:46` sets `data-marks`", &content),
+            None
+        );
+        // Code the file holds nowhere is a proposal, not a claim on the line.
+        assert_eq!(
+            misquoted("`stars.tsx:10` should use `isFinite`", &content),
+            None
+        );
+        // A file that can't be read proves nothing.
+        assert_eq!(
+            misquoted("`other.tsx:10` sets `data-marks`", &content),
+            None
+        );
+    }
+
+    #[test]
+    fn cited_paths_reads_files_not_words() {
+        assert_eq!(
+            cited_paths(
+                "`stars.tsx:318` and src/shelf/rating.ts:4-9, see `util.rs`; e.g. Node.js, \
+                 `data.length`, 1.5/2.0, https://example.com/a.ts and `./lib/x.py#L3`."
+            ),
+            vec!["stars.tsx", "src/shelf/rating.ts", "util.rs", "lib/x.py"]
+        );
+    }
+
+    #[test]
+    fn a_code_part_is_shown_the_tests_other_parts_hold() {
+        let (files, _) = shelf("s1", "c1");
+        let ck = Checkpoint::new("h", plan(&files));
+        let at = |f: &str| ck.parts.iter().position(|p| p.files[0] == f).unwrap();
+        assert_eq!(tests_outside(&ck, at(MODEL)), vec![SPEC.to_string()]);
+        assert!(
+            tests_outside(&ck, at(SPEC)).is_empty(),
+            "a tests part holds them"
+        );
+        let whole = Checkpoint::new("h", plan(&[file(MODEL, 4), file(SPEC, 4)]));
+        assert!(
+            tests_outside(&whole, 0).is_empty(),
+            "one part reads every file"
+        );
     }
 }
