@@ -384,6 +384,56 @@ pub struct PrRecord {
     pub synced_at: i64,
     /// When an event last changed it.
     pub event_at: i64,
+    /// When an event last wrote each field ([`Field`]): the sync writes a
+    /// field only when its search was read after that.
+    pub field_at: BTreeMap<String, i64>,
+}
+
+/// The fields both events and the sync write, each with its own time, so a
+/// search read before an event never undoes that event's field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    /// Status, when it closed and who merged it.
+    State,
+    /// Title and link.
+    Title,
+    Draft,
+    /// Head commit, branch and the repository it lives in.
+    Head,
+    Base,
+    Labels,
+    /// People and teams asked to review.
+    Requested,
+    /// Each person's latest review and CoderHelm's verdict.
+    Reviews,
+    ReviewDecision,
+    Checks,
+    /// Mergeability and GitHub's merge state.
+    Conflict,
+    AutoMerge,
+    Queue,
+    Size,
+}
+
+impl Field {
+    fn key(self) -> &'static str {
+        match self {
+            Field::State => "state",
+            Field::Title => "title",
+            Field::Draft => "draft",
+            Field::Head => "head",
+            Field::Base => "base",
+            Field::Labels => "labels",
+            Field::Requested => "requested",
+            Field::Reviews => "reviews",
+            Field::ReviewDecision => "review_decision",
+            Field::Checks => "checks",
+            Field::Conflict => "conflict",
+            Field::AutoMerge => "auto_merge",
+            Field::Queue => "queue",
+            Field::Size => "size",
+        }
+    }
 }
 
 fn ts(v: &Value) -> i64 {
@@ -564,6 +614,18 @@ impl PrRecord {
         }
     }
 
+    /// An event wrote `field` at `now`.
+    fn stamp(&mut self, field: Field, now: i64) {
+        let t = self.field_at.entry(field.key().into()).or_insert(0);
+        *t = (*t).max(now);
+    }
+
+    /// A search read at `read_at` may write `field`: no event wrote it at or
+    /// after the read.
+    fn sync_may(&self, field: Field, read_at: i64) -> bool {
+        self.field_at.get(field.key()).is_none_or(|&t| t < read_at)
+    }
+
     fn new_head(&mut self, sha: &str) {
         if !sha.is_empty() && sha != self.head_sha {
             self.head_sha = sha.to_string();
@@ -572,11 +634,14 @@ impl PrRecord {
     }
 
     /// The pull request object (webhook or REST shape).
-    fn take_pr(&mut self, pr: &Value) {
+    fn take_pr(&mut self, pr: &Value, now: i64) {
         if pr["number"].as_u64().is_none() {
             return;
         }
         self.known = true;
+        for f in [Field::State, Field::Title, Field::Draft, Field::Base] {
+            self.stamp(f, now);
+        }
         self.title = s(&pr["title"]);
         self.url = s(&pr["html_url"]);
         let author = login(&pr["user"]);
@@ -593,6 +658,9 @@ impl PrRecord {
         }
         .into();
         self.new_head(pr["head"]["sha"].as_str().unwrap_or(""));
+        if pr["head"].is_object() {
+            self.stamp(Field::Head, now);
+        }
         self.head_ref = s(&pr["head"]["ref"]);
         self.head_repo = s(&pr["head"]["repo"]["full_name"]);
         self.base_ref = s(&pr["base"]["ref"]);
@@ -608,16 +676,19 @@ impl PrRecord {
             self.merged_by = by.to_string();
         }
         if let Some(a) = pr["additions"].as_u64() {
+            self.stamp(Field::Size, now);
             self.additions = a as u32;
             self.deletions = pr["deletions"].as_u64().unwrap_or(0) as u32;
         }
         if let Some(labels) = pr["labels"].as_array() {
+            self.stamp(Field::Labels, now);
             self.labels = labels.iter().map(|l| s(&l["name"])).collect();
         }
         let (category, severity) = category_of(&self.author, &self.labels, &self.title);
         self.category = category.into();
         self.severity = severity.into();
         if let Some(r) = pr["requested_reviewers"].as_array() {
+            self.stamp(Field::Requested, now);
             self.requested = r.iter().map(login).filter(|l| !l.is_empty()).collect();
         }
         if let Some(t) = pr["requested_teams"].as_array() {
@@ -631,15 +702,18 @@ impl PrRecord {
             self.role(&r, "requested");
         }
         if let Some(m) = pr["mergeable"].as_bool() {
+            self.stamp(Field::Conflict, now);
             self.conflict = Some(!m);
         }
         if let Some(st) = pr["mergeable_state"].as_str() {
+            self.stamp(Field::Conflict, now);
             self.merge_state = st.to_ascii_lowercase();
             if st == "dirty" {
                 self.conflict = Some(true);
             }
         }
         if pr.get("auto_merge").is_some() {
+            self.stamp(Field::AutoMerge, now);
             self.auto_merge = !pr["auto_merge"].is_null();
         }
         if let Some(body) = pr["body"].as_str() {
@@ -689,7 +763,7 @@ impl PrRecord {
             "pull_request" => {
                 let pr = &payload["pull_request"];
                 let before = self.head_sha.clone();
-                self.take_pr(pr);
+                self.take_pr(pr, now);
                 let when = at(&pr["updated_at"]);
                 if self.ready_at == 0 {
                     if action == "ready_for_review" {
@@ -727,6 +801,7 @@ impl PrRecord {
                             format!("pushed; the head is now {short}"),
                         );
                         if before != self.head_sha {
+                            self.stamp(Field::Checks, now);
                             self.checks.clear();
                             self.checks_sha = self.head_sha.clone();
                             // A push brings the base in or rebases onto it,
@@ -760,7 +835,7 @@ impl PrRecord {
                             });
                             bounded(&mut self.request_log);
                         }
-                        self.derive_decision(when);
+                        self.derive_decision(when, now);
                         self.event(when, &sender, "reviewers", format!("asked {who} to review"))
                     }
                     "review_request_removed" => {
@@ -781,7 +856,7 @@ impl PrRecord {
                         {
                             r.removed_at = when;
                         }
-                        self.derive_decision(when);
+                        self.derive_decision(when, now);
                         self.event(
                             when,
                             &sender,
@@ -802,11 +877,13 @@ impl PrRecord {
                         format!("took the label `{}` off", s(&payload["label"]["name"])),
                     ),
                     "enqueued" => {
+                        self.stamp(Field::Queue, now);
                         self.in_queue = true;
                         self.left_queue = None;
                         self.event(when, &sender, "queue", "added it to the merge queue".into())
                     }
                     "dequeued" => {
+                        self.stamp(Field::Queue, now);
                         self.in_queue = false;
                         let reason = payload["reason"]
                             .as_str()
@@ -835,6 +912,7 @@ impl PrRecord {
                         )
                     }
                     "auto_merge_enabled" => {
+                        self.stamp(Field::AutoMerge, now);
                         self.auto_merge = true;
                         self.event(
                             when,
@@ -844,6 +922,7 @@ impl PrRecord {
                         )
                     }
                     "auto_merge_disabled" => {
+                        self.stamp(Field::AutoMerge, now);
                         self.auto_merge = false;
                         self.event(
                             when,
@@ -867,11 +946,13 @@ impl PrRecord {
                     return false;
                 }
                 if !self.known {
-                    self.take_pr(&payload["pull_request"]);
+                    self.take_pr(&payload["pull_request"], now);
                 }
                 let state = r["state"].as_str().unwrap_or("").to_ascii_uppercase();
                 let sha = s(&r["commit_id"]);
                 let when = at(&r["submitted_at"]);
+                self.stamp(Field::Reviews, now);
+                self.stamp(Field::Requested, now);
                 if is_coderhelm(&who) {
                     let verdict = match state.as_str() {
                         "APPROVED" => "APPROVE",
@@ -925,7 +1006,7 @@ impl PrRecord {
                     (_, "CHANGES_REQUESTED") => "asked for changes".to_string(),
                     _ => "commented in a review".to_string(),
                 };
-                self.derive_decision(when);
+                self.derive_decision(when, now);
                 self.event(when, &who, "review", words);
                 self.event_at = now;
                 true
@@ -940,7 +1021,7 @@ impl PrRecord {
                     return false;
                 }
                 if event_type == "pull_request_review_comment" && !self.known {
-                    self.take_pr(&payload["pull_request"]);
+                    self.take_pr(&payload["pull_request"], now);
                 }
                 let body = c["body"].as_str().unwrap_or("");
                 if !is_coderhelm(&who) && body.to_ascii_lowercase().contains("@coderhelm") {
@@ -990,6 +1071,7 @@ impl PrRecord {
                     self.event(c.at, "ci", "check", format!("`{name}` failed"));
                 }
                 self.put_check(name, c);
+                self.stamp(Field::Checks, now);
                 self.note_checks(now);
                 self.event_at = now;
                 true
@@ -1013,6 +1095,7 @@ impl PrRecord {
                         },
                     );
                 }
+                self.stamp(Field::Checks, now);
                 if action == "completed" {
                     let concl = s(&suite["conclusion"]);
                     self.event(
@@ -1046,6 +1129,7 @@ impl PrRecord {
                         at: at(&payload["updated_at"]),
                     },
                 );
+                self.stamp(Field::Checks, now);
                 self.note_checks(now);
                 self.event_at = now;
                 true
@@ -1065,6 +1149,8 @@ impl PrRecord {
                     self.role(&pusher, "committer");
                 }
                 if !after.is_empty() && !after.starts_with("0000000") {
+                    self.stamp(Field::Head, now);
+                    self.stamp(Field::Checks, now);
                     if after != self.head_sha {
                         self.checks.clear();
                         self.checks_sha = after.clone();
@@ -1112,7 +1198,7 @@ impl PrRecord {
     /// hourly sync read before it. Code owners can't be told from events:
     /// with them required the decision keeps its last read and its time, so
     /// it reads as stale rather than wrong.
-    fn derive_decision(&mut self, at: i64) {
+    fn derive_decision(&mut self, at: i64, now: i64) {
         if self
             .reviews
             .values()
@@ -1120,6 +1206,7 @@ impl PrRecord {
         {
             self.review_decision = Some("CHANGES_REQUESTED".into());
             self.decision_at = at;
+            self.stamp(Field::ReviewDecision, now);
             return;
         }
         if self.codeowners_required {
@@ -1147,6 +1234,7 @@ impl PrRecord {
         };
         self.review_decision = decision.map(str::to_string);
         self.decision_at = at;
+        self.stamp(Field::ReviewDecision, now);
     }
 
     /// The review decision was read or worked out after the last review,
@@ -1268,72 +1356,112 @@ impl PrRecord {
 
     /// Apply one pull request node from the sync's GraphQL search
     /// ([`SEARCH_QUERY`]), read at `read_at`. The search trails GitHub, so
-    /// it never reopens a record an event closed, and when an event reached
-    /// the record after the search was read it takes only what events never
-    /// carry (the review decision, the branch's rules, mergeability,
-    /// conversations, files). Lists it reads in full (reviews, review
-    /// requests) replace what the record held; a list cut short by its page
-    /// size is marked partial, never read as complete. False when it changed
-    /// nothing.
+    /// it never reopens a record an event closed, and it writes each field
+    /// only when no event wrote that field at or after the read
+    /// ([`Field`]): a queue, auto-merge, review or label change that landed
+    /// while the page was in flight survives it. Lists it reads in full
+    /// (reviews, review requests) replace what the record held; a list cut
+    /// short by its page size is marked partial, never read as complete.
+    /// False when it changed nothing.
     pub fn apply_node(&mut self, n: &Value, read_at: i64, now: i64) -> bool {
         let node_open = !matches!(n["state"].as_str(), Some("MERGED") | Some("CLOSED"));
         if self.known && !self.is_open() && node_open {
             return false;
         }
-        let events_newer = self.known && self.event_at > read_at;
-        if !events_newer {
-            self.take_node_events_part(n, now);
-        }
+        self.take_node_events_part(n, read_at, now);
         self.take_node_sync_part(n, read_at, now);
         true
     }
 
     /// What events also carry: identity, state, head, labels, requests,
-    /// each person's latest review and the checks.
-    fn take_node_events_part(&mut self, n: &Value, now: i64) {
+    /// each person's latest review and the checks; each only when no event
+    /// wrote it after the search was read.
+    fn take_node_events_part(&mut self, n: &Value, read_at: i64, now: i64) {
         self.known = true;
-        self.title = s(&n["title"]);
-        self.url = s(&n["url"]);
+        let may = |f: Field| self.sync_may(f, read_at);
+        let (title, draft, state, head, base, labels, requested, reviews, checks, size) = (
+            may(Field::Title),
+            may(Field::Draft),
+            may(Field::State),
+            may(Field::Head),
+            may(Field::Base),
+            may(Field::Labels),
+            may(Field::Requested),
+            may(Field::Reviews),
+            may(Field::Checks),
+            may(Field::Size),
+        );
+        if title {
+            self.title = s(&n["title"]);
+            self.url = s(&n["url"]);
+        }
         let author = login(&n["author"]);
         if !author.is_empty() {
             self.author = author.clone();
             self.role(&author, "author");
         }
-        self.draft = n["isDraft"].as_bool().unwrap_or(false);
-        self.status = match n["state"].as_str() {
-            Some("MERGED") => "merged",
-            Some("CLOSED") => "closed",
-            _ => "open",
+        if draft {
+            self.draft = n["isDraft"].as_bool().unwrap_or(false);
         }
-        .into();
-        let head = s(&n["headRefOid"]);
-        if head != self.head_sha {
-            self.checks.clear();
+        if state {
+            self.status = match n["state"].as_str() {
+                Some("MERGED") => "merged",
+                Some("CLOSED") => "closed",
+                _ => "open",
+            }
+            .into();
+            if let Some(t) = [ts(&n["mergedAt"]), ts(&n["closedAt"])]
+                .into_iter()
+                .find(|t| *t > 0)
+            {
+                self.closed_at = t;
+            }
+            if let Some(by) = n["mergedBy"]["login"].as_str() {
+                self.merged_by = by.to_string();
+            }
         }
-        self.new_head(&head);
-        self.checks_sha = self.head_sha.clone();
-        self.head_ref = s(&n["headRefName"]);
-        self.head_repo = s(&n["headRepository"]["nameWithOwner"]);
-        self.base_ref = s(&n["baseRefName"]);
+        // The node's checks are for the node's head: they land only with it.
+        let head_sha = s(&n["headRefOid"]);
+        let checks = checks && (head || head_sha == self.head_sha);
+        if head {
+            if head_sha != self.head_sha && checks {
+                self.checks.clear();
+            }
+            self.new_head(&head_sha);
+            self.head_ref = s(&n["headRefName"]);
+            self.head_repo = s(&n["headRepository"]["nameWithOwner"]);
+        }
+        if base {
+            self.base_ref = s(&n["baseRefName"]);
+        }
         self.created_at = ts(&n["createdAt"]);
-        self.updated_at = ts(&n["updatedAt"]);
-        if let Some(t) = [ts(&n["mergedAt"]), ts(&n["closedAt"])]
-            .into_iter()
-            .find(|t| *t > 0)
-        {
-            self.closed_at = t;
+        self.updated_at = ts(&n["updatedAt"]).max(self.updated_at);
+        if size {
+            self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
+            self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
         }
-        if let Some(by) = n["mergedBy"]["login"].as_str() {
-            self.merged_by = by.to_string();
+        if labels {
+            self.labels = n["labels"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| s(&l["name"]))
+                .collect();
         }
-        self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
-        self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
-        self.labels = n["labels"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|l| s(&l["name"]))
-            .collect();
+        if requested {
+            self.take_node_requests(n);
+        }
+        if reviews {
+            self.take_node_reviews(n);
+        }
+        if checks {
+            self.checks_sha = self.head_sha.clone();
+            self.take_node_checks(n, now);
+        }
+    }
+
+    /// The review requests the node lists, replacing the record's.
+    fn take_node_requests(&mut self, n: &Value) {
         self.requested.clear();
         self.requested_teams.clear();
         for r in n["reviewRequests"]["nodes"]
@@ -1352,8 +1480,11 @@ impl PrRecord {
         for r in self.requested.clone() {
             self.role(&r, "requested");
         }
-        // Each person's latest review that took a side, as GitHub has it
-        // now: a review dismissed or gone leaves the record too.
+    }
+
+    /// Each person's latest review that took a side, as GitHub has it now:
+    /// a review dismissed or gone leaves the record too.
+    fn take_node_reviews(&mut self, n: &Value) {
         self.reviews.clear();
         self.coderhelm_verdict = None;
         for r in n["latestOpinionatedReviews"]["nodes"]
@@ -1386,6 +1517,10 @@ impl PrRecord {
             }
             self.role(&who, "reviewer");
         }
+    }
+
+    /// The head's checks the node lists.
+    fn take_node_checks(&mut self, n: &Value, now: i64) {
         let rollup = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
         if let Some(list) = rollup["nodes"].as_array() {
             let partial = rollup["pageInfo"]["hasNextPage"].as_bool() == Some(true);
@@ -1510,19 +1645,27 @@ impl PrRecord {
                 self.role(&l, "commenter");
             }
         }
-        self.review_decision = n["reviewDecision"].as_str().map(str::to_string);
-        self.decision_at = read_at;
-        self.conflict = match n["mergeable"].as_str() {
-            Some("CONFLICTING") => Some(true),
-            Some("MERGEABLE") => Some(false),
-            _ => None,
-        };
-        self.merge_state = n["mergeStateStatus"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        self.auto_merge = !n["autoMergeRequest"].is_null();
-        self.in_queue = n["isInMergeQueue"].as_bool().unwrap_or(false);
+        if self.sync_may(Field::ReviewDecision, read_at) {
+            self.review_decision = n["reviewDecision"].as_str().map(str::to_string);
+            self.decision_at = read_at;
+        }
+        if self.sync_may(Field::Conflict, read_at) {
+            self.conflict = match n["mergeable"].as_str() {
+                Some("CONFLICTING") => Some(true),
+                Some("MERGEABLE") => Some(false),
+                _ => None,
+            };
+            self.merge_state = n["mergeStateStatus"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        }
+        if self.sync_may(Field::AutoMerge, read_at) {
+            self.auto_merge = !n["autoMergeRequest"].is_null();
+        }
+        if self.sync_may(Field::Queue, read_at) {
+            self.in_queue = n["isInMergeQueue"].as_bool().unwrap_or(false);
+        }
         let rule = &n["baseRef"]["branchProtectionRule"];
         if rule.is_object() {
             self.approvals_required =
@@ -2358,6 +2501,75 @@ mod tests {
         r.apply_event("pull_request_review", &review, NOW);
         assert_eq!(r.review_decision.as_deref(), Some("APPROVED"));
         assert!(r.decision_fresh());
+    }
+
+    /// A record opened an hour back, then one event at `NOW`; the sync's
+    /// page was read 30 seconds before that event and written after it.
+    fn event_after_the_read(event_type: &str, payload: Value) -> PrRecord {
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW - 3600);
+        assert!(r.apply_event(event_type, &payload, NOW));
+        r
+    }
+
+    #[test]
+    fn a_queue_event_after_the_read_survives_the_sync() {
+        let mut enqueued = opened();
+        enqueued["action"] = json!("enqueued");
+        let mut r = event_after_the_read("pull_request", enqueued);
+        assert!(r.in_queue);
+        let mut stale = node("OPEN", "APPROVED");
+        stale["isInMergeQueue"] = json!(false);
+        assert!(r.apply_node(&stale, NOW - 30, NOW + 5));
+        assert!(r.in_queue, "the page predates the enqueue");
+        // A page read after the event is the authority again.
+        r.apply_node(&stale, NOW + 60, NOW + 65);
+        assert!(!r.in_queue);
+    }
+
+    #[test]
+    fn an_auto_merge_event_after_the_read_survives_the_sync() {
+        let mut enabled = opened();
+        enabled["action"] = json!("auto_merge_enabled");
+        let mut r = event_after_the_read("pull_request", enabled);
+        assert!(r.auto_merge);
+        let mut stale = node("OPEN", "APPROVED");
+        stale["autoMergeRequest"] = Value::Null;
+        // Labels the same event carried survive too; the decision, which
+        // no event wrote, still lands.
+        stale["labels"] = json!({"nodes": []});
+        assert!(r.apply_node(&stale, NOW - 30, NOW + 5));
+        assert!(r.auto_merge, "the page predates turning auto-merge on");
+        assert_eq!(r.labels, vec!["bookstore"]);
+        assert_eq!(r.review_decision.as_deref(), Some("APPROVED"));
+        r.apply_node(&stale, NOW + 60, NOW + 65);
+        assert!(!r.auto_merge);
+    }
+
+    #[test]
+    fn a_review_decision_from_an_event_after_the_read_survives_the_sync() {
+        let review = json!({"action": "submitted", "pull_request": {"number": 318},
+            "review": {"user": {"login": "mara"}, "state": "approved", "commit_id": "aaaaaaa1111111",
+                "submitted_at": "2026-01-10T11:00:00Z"}});
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW - 3600);
+        r.approvals_required = 1;
+        assert!(r.apply_event("pull_request_review", &review, NOW));
+        assert_eq!(r.review_decision.as_deref(), Some("APPROVED"));
+        let stale = node("OPEN", "REVIEW_REQUIRED");
+        assert!(r.apply_node(&stale, NOW - 30, NOW + 5));
+        assert_eq!(
+            r.review_decision.as_deref(),
+            Some("APPROVED"),
+            "the page predates the approval"
+        );
+        assert!(
+            r.reviews.contains_key("mara"),
+            "and so does its review list"
+        );
+        assert!(r.decision_fresh());
+        r.apply_node(&stale, NOW + 60, NOW + 65);
+        assert_eq!(r.review_decision.as_deref(), Some("REVIEW_REQUIRED"));
     }
 
     #[test]
