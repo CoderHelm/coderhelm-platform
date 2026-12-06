@@ -26,7 +26,12 @@
 //! language as well as the sides do. A failed merge is tried once more with
 //! smaller hunks; failing again, nothing is pushed, the branch stays as it
 //! was, and the failure is CoderHelm's own problem (an internal alert) with
-//! the reason as the stop reason.
+//! the reason as the stop reason. A conflict round on CoderHelm's own pull
+//! request tries again in a fresh step against the base's newest head while
+//! that makes progress; only a hunk both sides changed with incompatible
+//! intent, refused on both tries, becomes one question to a person, with
+//! the two versions (keep A, keep B, or combine). Never "resolve the
+//! conflict".
 
 use crate::passes::merge3::{self, HunkAsk, HunkModel};
 
@@ -282,8 +287,8 @@ fn an_overlapping_hunk_reaches_the_model_alone_and_a_prose_reply_pushes_nothing(
         &mut model,
     ))
     .unwrap_err();
-    assert!(err.0.contains("merging each conflicting hunk"), "{err}");
-    assert!(err.0.contains("smaller pieces"), "{err}");
+    assert!(err.why.contains("merging each conflicting hunk"), "{err}");
+    assert!(err.why.contains("smaller pieces"), "{err}");
     // It saw the hunk, never the whole file.
     assert!(!model.asked.is_empty());
     for ask in &model.asked {
@@ -338,6 +343,17 @@ fn the_conflicted_merge_goes_through_the_three_way_merge() {
     assert!(!pr.contains("Produce the correctly merged file"));
     // The rebuilt stack merges through the same path.
     assert!(include_str!("../restack.rs").contains("super::pr::merge_file("));
+    // The conflict round retries a refused merge and asks only the typed
+    // question; it never hands a person a generic conflict.
+    let resume = include_str!("../resume.rs");
+    let round = super::fixture::fn_src(resume, "async fn run_conflict_round(");
+    assert!(round.contains("after_refused(round, refused, &base_head, &base)"));
+    assert!(!round.contains("Please resolve"));
+    let after = super::fixture::fn_src(resume, "pub(crate) fn after_refused(");
+    assert!(after.contains(".stepped(base_head).parked(true)"));
+    assert!(after.contains("may_continue()"));
+    let ask = super::fixture::fn_src(resume, "pub(crate) fn contested_question(");
+    assert!(ask.contains("person_only::Want::ProductDecision"));
     // A refused merge leaves the conflict standing where it was reported.
     for src in [
         include_str!("../await_merge.rs"),
