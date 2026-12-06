@@ -4796,6 +4796,27 @@ impl GitHubClient {
         Ok(v["data"].clone())
     }
 
+    /// [`Self::graphql_read`] that keeps what GitHub answered beside its
+    /// errors: a field the installation's permissions don't cover comes
+    /// back null with a `FORBIDDEN` error naming its path, and the rest of
+    /// the page is still good. The errors are returned with the data; only
+    /// an answer with no data at all is an error.
+    pub async fn graphql_read_partial(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let read = common::live::graphql::check_read_only(query).map_err(|e| e.message)?;
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({ "query": read.text, "variables": variables }),
+            )
+            .await?;
+        common::pr_record::split_graphql(v).map_err(Into::into)
+    }
+
     // ─── Pull requests ─────────────────────────────────────────
 
     /// Get a single pull request.

@@ -653,9 +653,13 @@ pub async fn list_prs(
         p.counts = counts;
         p
     };
-    let backfill = backfill_progress(&state, &claims.team_id).await;
+    let (backfill, first) = futures::join!(
+        backfill_progress(&state, &claims.team_id),
+        first_read(&state, &claims.team_id)
+    );
     Ok(Json(json!({
         "backfill": backfill,
+        "first_read": first,
         "prs": page.rows,
         "total": page.total,
         "next": page.next,
@@ -712,6 +716,61 @@ pub fn backfill_json(items: &[Item]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// The team's first read of its open pull requests, as the page shows it
+/// ("reading your repositories, n of m"). When it never finished and no ask
+/// is in flight (an install from before the view, whose install event came
+/// long ago), it asks the worker for it now: claimed with a conditional
+/// write so one ask goes out per ten minutes however many pages poll, and
+/// the read itself spends the shared budget like the hourly sweep.
+pub(crate) async fn first_read(state: &AppState, team_id: &str) -> Value {
+    let table = &state.config.settings_table_name;
+    let now = now();
+    let prev = match pr_record::load_first_read(&state.dynamo, table, team_id).await {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(team_id, error = %e, "Pull requests: first read not loaded");
+            return Value::Null;
+        }
+    };
+    if pr_record::first_read_due(prev.as_ref(), now) {
+        ask_first_read(state, team_id, prev.as_ref(), now).await;
+    }
+    let shown = prev.unwrap_or(pr_record::FirstRead {
+        asked_at: now,
+        ..Default::default()
+    });
+    shown.json()
+}
+
+async fn ask_first_read(
+    state: &AppState,
+    team_id: &str,
+    prev: Option<&pr_record::FirstRead>,
+    now: i64,
+) {
+    let Ok(installation_id) = super::api::get_team_installation_id(state, team_id).await else {
+        return;
+    };
+    let table = &state.config.settings_table_name;
+    match pr_record::claim_first_read(&state.dynamo, table, team_id, prev, now).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            warn!(team_id, error = %e, "Pull requests: first read not claimed");
+            return;
+        }
+    }
+    let msg = crate::models::WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+    });
+    if let Err(e) =
+        super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &msg).await
+    {
+        warn!(team_id, error = ?e, "Pull requests: first read not asked");
+    }
 }
 
 async fn backfill_progress(state: &AppState, team_id: &str) -> Vec<Value> {

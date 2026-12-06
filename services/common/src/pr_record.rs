@@ -1440,7 +1440,10 @@ impl PrRecord {
             self.additions = n["additions"].as_u64().unwrap_or(0) as u32;
             self.deletions = n["deletions"].as_u64().unwrap_or(0) as u32;
         }
-        if labels {
+        // A field GitHub refused is absent from the node: what the record
+        // holds for it stays (`strip_refused`).
+        let has = |k: &str| n.get(k).is_some();
+        if labels && has("labels") {
             self.labels = n["labels"]["nodes"]
                 .as_array()
                 .into_iter()
@@ -1448,10 +1451,10 @@ impl PrRecord {
                 .map(|l| s(&l["name"]))
                 .collect();
         }
-        if requested {
+        if requested && has("reviewRequests") {
             self.take_node_requests(n);
         }
-        if reviews {
+        if reviews && has("latestOpinionatedReviews") {
             self.take_node_reviews(n);
         }
         if checks {
@@ -1645,11 +1648,12 @@ impl PrRecord {
                 self.role(&l, "commenter");
             }
         }
-        if self.sync_may(Field::ReviewDecision, read_at) {
+        let has = |k: &str| n.get(k).is_some();
+        if self.sync_may(Field::ReviewDecision, read_at) && has("reviewDecision") {
             self.review_decision = n["reviewDecision"].as_str().map(str::to_string);
             self.decision_at = read_at;
         }
-        if self.sync_may(Field::Conflict, read_at) {
+        if self.sync_may(Field::Conflict, read_at) && has("mergeable") {
             self.conflict = match n["mergeable"].as_str() {
                 Some("CONFLICTING") => Some(true),
                 Some("MERGEABLE") => Some(false),
@@ -1660,10 +1664,10 @@ impl PrRecord {
                 .unwrap_or("")
                 .to_ascii_lowercase();
         }
-        if self.sync_may(Field::AutoMerge, read_at) {
+        if self.sync_may(Field::AutoMerge, read_at) && has("autoMergeRequest") {
             self.auto_merge = !n["autoMergeRequest"].is_null();
         }
-        if self.sync_may(Field::Queue, read_at) {
+        if self.sync_may(Field::Queue, read_at) && has("isInMergeQueue") {
             self.in_queue = n["isInMergeQueue"].as_bool().unwrap_or(false);
         }
         let rule = &n["baseRef"]["branchProtectionRule"];
@@ -1682,6 +1686,12 @@ impl PrRecord {
                 .collect();
         }
         let threads = &n["reviewThreads"];
+        if !has("reviewThreads") {
+            // Refused: the conversations are unknown, never "none open".
+            self.threads_partial = true;
+            self.synced_at = now;
+            return;
+        }
         let mut open = 0;
         let mut authors = Vec::new();
         for t in threads["nodes"].as_array().into_iter().flatten() {
@@ -1883,6 +1893,106 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
   }
 }";
 
+/// Pure: [`SEARCH_QUERY`] without the pull request fields in `omit` (by
+/// their name in the answer): the fields GitHub refused this installation
+/// are left out of its next pages, so a refused field that would null the
+/// whole node never costs a pull request.
+pub fn search_query(omit: &std::collections::BTreeSet<String>) -> String {
+    if omit.is_empty() {
+        return SEARCH_QUERY.to_string();
+    }
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in SEARCH_QUERY.lines() {
+        let t = line.trim_start();
+        if t.starts_with("... on PullRequest") {
+            inside = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if !inside || t == "}" {
+            if t == "}" {
+                inside = false;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        let first = t.split([' ', '(', '{']).next().unwrap_or("");
+        if t.contains('{') || t.contains('(') {
+            if !omit.contains(first) {
+                out.push(line.to_string());
+            }
+        } else {
+            let indent = &line[..line.len() - t.len()];
+            let kept: Vec<&str> = t
+                .split_whitespace()
+                .filter(|f| !omit.contains(*f))
+                .collect();
+            if !kept.is_empty() {
+                out.push(format!("{indent}{}", kept.join(" ")));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Pure: a GraphQL answer as its data and its errors. GitHub answers a
+/// field the installation's permissions don't cover with null and a
+/// `FORBIDDEN` error ("Resource not accessible by integration") beside the
+/// rest of the data; that is a partial answer, not a failed one. Only an
+/// answer with no data is an error.
+pub fn split_graphql(v: Value) -> Result<(Value, Vec<Value>), String> {
+    let errors: Vec<Value> = v["errors"].as_array().cloned().unwrap_or_default();
+    let data = v["data"].clone();
+    if data.is_null()
+        || data
+            .as_object()
+            .is_some_and(|o| o.values().all(Value::is_null))
+    {
+        let msg: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| e["message"].as_str())
+            .collect();
+        return Err(if msg.is_empty() {
+            "GitHub answered with no data".into()
+        } else {
+            msg.join("; ")
+        });
+    }
+    Ok((data, errors))
+}
+
+/// Takes out of the search's nodes each field GitHub refused (its error's
+/// path, `search.nodes.<i>.<field>`), so the field reads as absent, which
+/// [`PrRecord::apply_node`] keeps as it was, rather than as null, which
+/// would read as empty. Returns the refused fields by name, for the log.
+pub fn strip_refused(data: &mut Value, errors: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut refused = std::collections::BTreeSet::new();
+    for e in errors {
+        let Some(path) = e["path"].as_array() else {
+            continue;
+        };
+        let at = |i: usize| path.get(i);
+        if at(0).and_then(Value::as_str) != Some("search")
+            || at(1).and_then(Value::as_str) != Some("nodes")
+        {
+            continue;
+        }
+        let (Some(i), Some(field)) = (at(2).and_then(Value::as_u64), at(3).and_then(Value::as_str))
+        else {
+            continue;
+        };
+        if let Some(node) = data["search"]["nodes"]
+            .get_mut(i as usize)
+            .and_then(Value::as_object_mut)
+        {
+            node.remove(field);
+        }
+        refused.insert(field.to_string());
+    }
+    refused
+}
+
 /// Pages of [`SEARCH_QUERY`] one sync reads per owner at most (30 pull
 /// requests a page): the bound of one owner's sync.
 pub const MAX_PAGES: u32 = 10;
@@ -1951,6 +2061,118 @@ pub async fn get_doc<T: serde::de::DeserializeOwned>(
         .and_then(|i| i.get("doc"))
         .and_then(|v| v.as_s().ok())
         .and_then(|d| serde_json::from_str(d).ok()))
+}
+
+/// The settings-table row of a team's first read of its pull requests.
+pub const FIRST_READ_SK: &str = "PRFIRST";
+/// How long an ask for the first read holds before the page may ask again
+/// (a lost message, or the budget held the read part way).
+pub const FIRST_READ_RETRY_SECS: i64 = 600;
+
+/// A team's first read of every open pull request in the repositories the
+/// installation can see: asked by the pull requests page when it finds the
+/// read never finished, written by the worker as each organization's search
+/// is read to its end, so the page can say how far it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirstRead {
+    pub asked_at: i64,
+    pub repos_total: u32,
+    pub repos_read: u32,
+    pub done: bool,
+    pub updated_at: i64,
+}
+
+impl FirstRead {
+    /// What the API answers: `reading` until the read finished.
+    pub fn json(&self) -> Value {
+        serde_json::json!({
+            "reading": !self.done,
+            "repos_read": self.repos_read.min(self.repos_total),
+            "repos_total": self.repos_total,
+            "done": self.done,
+        })
+    }
+}
+
+/// Pure: the page should ask for the first read now: it never finished, and
+/// no ask or progress is newer than [`FIRST_READ_RETRY_SECS`].
+pub fn first_read_due(f: Option<&FirstRead>, now: i64) -> bool {
+    match f {
+        None => true,
+        Some(f) => !f.done && now - f.asked_at.max(f.updated_at) >= FIRST_READ_RETRY_SECS,
+    }
+}
+
+pub async fn load_first_read(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+) -> Result<Option<FirstRead>, Err> {
+    get_doc(dynamo, table, team_id, FIRST_READ_SK).await
+}
+
+/// Claim the ask: a conditional write that only one caller wins per
+/// [`FIRST_READ_RETRY_SECS`], so two pages (or two gateways) never ask
+/// twice. True when this caller should send the read.
+pub async fn claim_first_read(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    prev: Option<&FirstRead>,
+    now: i64,
+) -> Result<bool, Err> {
+    let mut f = prev.cloned().unwrap_or_default();
+    f.asked_at = now;
+    let r = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team_id.into()))
+        .item("sk", AttributeValue::S(FIRST_READ_SK.into()))
+        .item("doc", AttributeValue::S(serde_json::to_string(&f)?))
+        .item("touched", AttributeValue::N(now.to_string()))
+        .item("done", AttributeValue::Bool(false))
+        .condition_expression("attribute_not_exists(sk) OR (done = :no AND touched < :cut)")
+        .expression_attribute_values(":no", AttributeValue::Bool(false))
+        .expression_attribute_values(
+            ":cut",
+            AttributeValue::N((now - FIRST_READ_RETRY_SECS + 1).to_string()),
+        )
+        .send()
+        .await;
+    match r {
+        Ok(_) => Ok(true),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|s| s.is_conditional_check_failed_exception()) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The worker's progress on the first read.
+pub async fn save_first_read(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    f: &FirstRead,
+) -> Result<(), Err> {
+    dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team_id.into()))
+        .item("sk", AttributeValue::S(FIRST_READ_SK.into()))
+        .item("doc", AttributeValue::S(serde_json::to_string(f)?))
+        .item(
+            "touched",
+            AttributeValue::N(f.updated_at.max(f.asked_at).to_string()),
+        )
+        .item("done", AttributeValue::Bool(f.done))
+        .send()
+        .await?;
+    Ok(())
 }
 
 pub async fn load(
@@ -2570,6 +2792,111 @@ mod tests {
         assert!(r.decision_fresh());
         r.apply_node(&stale, NOW + 60, NOW + 65);
         assert_eq!(r.review_decision.as_deref(), Some("REVIEW_REQUIRED"));
+    }
+
+    /// GitHub's answer when the installation may not read one field: the
+    /// field is null in each node, with one FORBIDDEN error per node.
+    fn forbidden(nodes: Vec<Value>, field: &str) -> Value {
+        let errors: Vec<Value> = (0..nodes.len())
+            .map(|i| {
+                json!({"type": "FORBIDDEN", "path": ["search", "nodes", i, field],
+                    "extensions": {"saml_failure": false}, "locations": [{"line": 1, "column": 1}],
+                    "message": "Resource not accessible by integration"})
+            })
+            .collect();
+        json!({"data": {"search": {"issueCount": nodes.len(),
+            "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": nodes}},
+            "errors": errors})
+    }
+
+    #[test]
+    fn a_refused_field_keeps_the_page_and_reads_as_unknown() {
+        let mut n = node("OPEN", "APPROVED");
+        n["reviewThreads"] = Value::Null;
+        n["labels"] = Value::Null;
+        n["repository"] = json!({"nameWithOwner": "acme/web"});
+        let answer = forbidden(vec![n.clone(), n], "reviewThreads");
+        let (mut data, errors) = split_graphql(answer).expect("a partial answer is an answer");
+        assert_eq!(errors.len(), 2);
+        let refused = strip_refused(&mut data, &errors);
+        assert_eq!(
+            refused.into_iter().collect::<Vec<_>>(),
+            vec!["reviewThreads"]
+        );
+        let nodes = data["search"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2, "no pull request is dropped");
+
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW - 3600);
+        r.open_threads = 2;
+        assert!(r.apply_node(&nodes[0], NOW, NOW));
+        assert_eq!(r.title, "Round cart totals", "the rest of the node lands");
+        assert_eq!(r.open_threads, 2, "a refused field keeps what was stored");
+        assert!(r.threads_partial, "and reads as unknown");
+        r.threads_required = true;
+        r.required_checks.clear();
+        let n = pr_needs::decide("acme/web", &r.facts());
+        assert_eq!(n.state, pr_needs::State::Unknown, "{n:?}");
+    }
+
+    #[test]
+    fn an_answer_with_no_data_is_still_an_error() {
+        let e = split_graphql(json!({"data": null, "errors": [{"type": "FORBIDDEN",
+            "message": "Resource not accessible by integration"}]}))
+        .unwrap_err();
+        assert!(e.contains("Resource not accessible"));
+        assert!(split_graphql(json!({"data": {"search": null}})).is_err());
+    }
+
+    #[test]
+    fn the_next_pages_leave_refused_fields_out() {
+        let omit: std::collections::BTreeSet<String> =
+            ["commits", "reviewRequests", "reviewDecision"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let q = search_query(&omit);
+        assert!(!q.contains("statusCheckRollup"));
+        assert!(!q.contains("reviewRequests("));
+        assert!(!q.contains("reviewDecision"));
+        assert!(q.contains("mergeable mergeStateStatus"), "{q}");
+        assert!(q.contains("latestOpinionatedReviews"));
+        assert!(crate::live::graphql::check_read_only(&q).is_ok());
+        assert_eq!(q.matches('{').count(), q.matches('}').count());
+        assert_eq!(search_query(&Default::default()), SEARCH_QUERY);
+    }
+
+    #[test]
+    fn the_first_read_is_asked_until_it_finishes_and_never_twice_at_once() {
+        assert!(first_read_due(None, NOW), "never read: ask now");
+        let asked = FirstRead {
+            asked_at: NOW,
+            ..Default::default()
+        };
+        assert!(!first_read_due(Some(&asked), NOW + 60), "one ask at a time");
+        assert!(
+            first_read_due(Some(&asked), NOW + FIRST_READ_RETRY_SECS),
+            "a lost ask is made again"
+        );
+        let reading = FirstRead {
+            asked_at: NOW,
+            repos_total: 5,
+            repos_read: 2,
+            updated_at: NOW + FIRST_READ_RETRY_SECS - 1,
+            ..Default::default()
+        };
+        assert!(
+            !first_read_due(Some(&reading), NOW + FIRST_READ_RETRY_SECS),
+            "progress counts as alive"
+        );
+        assert_eq!(reading.json()["repos_read"], 2);
+        assert_eq!(reading.json()["reading"], true);
+        let done = FirstRead {
+            done: true,
+            ..reading
+        };
+        assert!(!first_read_due(Some(&done), NOW + 86_400));
+        assert_eq!(done.json()["reading"], false);
     }
 
     #[test]
