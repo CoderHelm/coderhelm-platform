@@ -322,28 +322,74 @@ fn citation(raw: &str, in_code: bool) -> Option<Citation> {
     (path.contains('/') || lines.is_some() || (in_code && known)).then(|| (path.to_string(), lines))
 }
 
-/// Every place `text` cites, in order, each with the code quoted beside it:
-/// the spans in backticks that aren't themselves a file, in the same clause
-/// (up to a full stop, a semicolon or a line break). In a clause citing more
-/// than one place, a quote belongs to the citation before it (the first
-/// one, for quotes ahead of every citation), never to the others.
+/// Words that make a clause something other than a claim that the cited
+/// line holds the code it quotes: an absence ("never checks `x`"), a
+/// proposal ("use `x`") or a comparison ("instead of `x`").
+const NOT_A_PRESENCE_CLAIM: &[&str] = &[
+    "never", "not", "no", "none", "nothing", "without", "lack", "lacks", "lacking", "missing",
+    "misses", "absent", "nor", "neither", "cannot", "fails", "fail", "instead", "should", "must",
+    "need", "needs", "add", "adds", "use", "replace", "rather", "unlike", "only", "except",
+    "unless", "forgot", "forgets", "omits", "omit", "skips", "skip", "ignores",
+];
+
+/// The clause's words claim the cited line holds what it quotes: none of
+/// them says absent, proposes, or compares.
+fn claims_presence(prose: &str) -> bool {
+    !prose
+        .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+        .map(|w| w.to_ascii_lowercase())
+        .any(|w| w.ends_with("n't") || NOT_A_PRESENCE_CLAIM.contains(&w.as_str()))
+}
+
+/// Every place `text` cites, in order, each with the code its clause says
+/// is there: the spans in backticks that aren't themselves a file, in the
+/// same clause (up to a full stop, a semicolon or a line break), when the
+/// clause claims the line holds them ([`claims_presence`]); a clause saying
+/// the code is absent, or proposing it, quotes nothing for this. In a clause
+/// citing more than one place, a quote belongs to the citation before it
+/// (the first one, for quotes ahead of every citation), never to the others.
 fn citations_with_quotes(text: &str) -> Vec<(Citation, Vec<String>)> {
     let mut out: Vec<(Citation, Vec<String>)> = Vec::new();
-    // Where the current clause's citations start in `out`, and its quotes
-    // seen before any citation.
+    // Where the current clause's citations start in `out`, its quotes seen
+    // before any citation, and its words.
     let mut clause_start = 0;
     let mut leading: Vec<String> = Vec::new();
+    let mut prose = String::new();
+    let end_clause = |out: &mut Vec<(Citation, Vec<String>)>, start: usize, prose: &str| {
+        if !claims_presence(prose) {
+            for (_, quotes) in out.iter_mut().skip(start) {
+                quotes.clear();
+            }
+        }
+    };
     for (n, span) in text.split('`').enumerate() {
         let in_code = n % 2 == 1;
         if !in_code {
-            let breaks = span.contains('\n')
-                || span.contains(". ")
-                || span.contains("; ")
-                || span.trim_end().ends_with('.')
-                || span.trim_end().ends_with(';');
-            if breaks {
-                clause_start = out.len();
-                leading.clear();
+            // Where the last clause break in the span ends: the words before
+            // it close the current clause, the rest open the next.
+            let cut = ['\n', '.', ';']
+                .iter()
+                .filter_map(|b| {
+                    span.char_indices()
+                        .filter(|(i, c)| {
+                            c == b
+                                && (*b == '\n'
+                                    || span[i + 1..].is_empty()
+                                    || span[i + 1..].starts_with(char::is_whitespace))
+                        })
+                        .map(|(i, _)| i + 1)
+                        .last()
+                })
+                .max();
+            match cut {
+                Some(at) => {
+                    prose.push_str(&span[..at]);
+                    end_clause(&mut out, clause_start, &prose);
+                    clause_start = out.len();
+                    leading.clear();
+                    prose = span[at..].to_string();
+                }
+                None => prose.push_str(span),
             }
         }
         let mut any = false;
@@ -365,6 +411,7 @@ fn citations_with_quotes(text: &str) -> Vec<(Citation, Vec<String>)> {
             }
         }
     }
+    end_clause(&mut out, clause_start, &prose);
     out
 }
 
@@ -1530,6 +1577,34 @@ mod tests {
         }
         // Its own citation still answers for it.
         assert!(misquoted("`b.rs:55` calls `parse_x`", &content).is_some());
+    }
+
+    #[test]
+    fn a_line_said_to_lack_some_code_is_never_misquoted() {
+        // `isFinite` is used once, far from line 60.
+        let file: String = (1..=80)
+            .map(|n| {
+                if n == 10 {
+                    "if (!Number.isFinite(v)) return 0;".to_string()
+                } else {
+                    format!("// {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = |p: &str| (p == "rate.ts").then(|| file.clone());
+        for text in [
+            "`rate.ts:60` never checks `isFinite`",
+            "`rate.ts:60` doesn't call `isFinite` before dividing",
+            "`rate.ts:60` divides without `isFinite`",
+            "`rate.ts:60` should use `isFinite` as line 10 does",
+            "`isFinite` is missing at `rate.ts:60`",
+            "Guard `rate.ts:60` with `isFinite` instead of the bare division",
+        ] {
+            assert_eq!(misquoted(text, &content), None, "{text}");
+        }
+        // Saying the line has it, when it doesn't, still is.
+        assert!(misquoted("`rate.ts:60` calls `isFinite` on the average", &content).is_some());
     }
 
     #[test]
