@@ -26,17 +26,27 @@ use std::collections::HashSet;
 /// A commit CoderHelm (or another app) made: its GitHub author is a bot
 /// (an app's `name[bot]`), or, with no linked account, its author email is
 /// a bot's noreply address. Every other commit is a person's.
-pub fn is_bot_commit(c: &serde_json::Value) -> bool {
+///
+/// `app`: only that one app's bot counts (its login, e.g.
+/// `acme-coderhelm[bot]`), as the author or the committer; `None` counts
+/// any app.
+pub fn is_bot_commit(c: &serde_json::Value, app: Option<&str>) -> bool {
     let a = &c["author"];
+    let email = c["commit"]["author"]["email"].as_str();
+    if let Some(login) = app {
+        return ["/author/login", "/committer/login"]
+            .iter()
+            .any(|p| c.pointer(p).and_then(|v| v.as_str()) == Some(login))
+            || (a.is_null()
+                && email
+                    .is_some_and(|e| e.ends_with(&format!("+{login}@users.noreply.github.com"))));
+    }
     if a["type"].as_str() == Some("Bot")
         || a["login"].as_str().is_some_and(|l| l.ends_with("[bot]"))
     {
         return true;
     }
-    a.is_null()
-        && c["commit"]["author"]["email"]
-            .as_str()
-            .is_some_and(|e| e.ends_with("[bot]@users.noreply.github.com"))
+    a.is_null() && email.is_some_and(|e| e.ends_with("[bot]@users.noreply.github.com"))
 }
 
 /// The marker of the one note on a pull request about a person's lines
@@ -434,6 +444,30 @@ mod tests {
 
     fn edit(path: &str, patch: &str) -> PersonEdit {
         PersonEdit::from_patch("abc1234def", "dana", path, patch)
+    }
+
+    #[test]
+    fn one_apps_commits_are_told_from_other_bots_and_people() {
+        let app = "acme-coderhelm[bot]";
+        let by_app = serde_json::json!({"author": {"login": app, "type": "Bot"}});
+        let committed = serde_json::json!({
+            "author": {"login": "pat", "type": "User"},
+            "committer": {"login": app}
+        });
+        let unlinked = serde_json::json!({
+            "author": null,
+            "commit": {"author": {"email": "123+acme-coderhelm[bot]@users.noreply.github.com"}}
+        });
+        let other = serde_json::json!({"author": {"login": "dependabot[bot]", "type": "Bot"}});
+        let person = serde_json::json!({"author": {"login": "pat", "type": "User"}});
+        for c in [&by_app, &committed, &unlinked] {
+            assert!(is_bot_commit(c, Some(app)), "{c}");
+        }
+        assert!(!is_bot_commit(&other, Some(app)));
+        assert!(!is_bot_commit(&person, Some(app)));
+        // Any app at all.
+        assert!(is_bot_commit(&other, None) && is_bot_commit(&unlinked, None));
+        assert!(!is_bot_commit(&person, None));
     }
 
     #[test]
