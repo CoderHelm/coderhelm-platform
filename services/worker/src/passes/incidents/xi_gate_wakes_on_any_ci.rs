@@ -110,6 +110,7 @@ fn view(bot: Option<&str>, dismissed: bool, ci: Option<Vec<Value>>) -> GateView 
         rules: ReviewRules::default(),
         requested: vec![],
         base_merge_at_head: false,
+        blocked: None,
     }
 }
 
