@@ -346,7 +346,17 @@ impl PlanState {
 /// ended: zero when planning made a new plan revision or has fewer open
 /// gaps than the last step's mark (or there is no planning mark), else one
 /// more.
+///
+/// A plan whose checks are done ([`PlanState::checked`]) is final: it makes
+/// no more revisions by design, and the steps after it build its tasks. Its
+/// steps are never planning steps, so they never count as a planning stall:
+/// a run once built 15 of 21 tasks in one step and was stopped two steps
+/// later because its final plan "stayed at revision 2" (the implement
+/// progress mark and the run guard measure those steps).
 pub fn plan_stalled_after(prev: Option<&str>, now: &PlanState, stalled: u32) -> u32 {
+    if now.checked {
+        return 0;
+    }
     let parse = |m: &str| -> Option<(u32, usize)> {
         let at = m.split_once('|')?.1.strip_prefix("plan:r")?;
         let (r, g) = at.split_once(":g")?;
@@ -358,6 +368,27 @@ pub fn plan_stalled_after(prev: Option<&str>, now: &PlanState, stalled: u32) -> 
         }
         _ => 0,
     }
+}
+
+/// What a planning stall leads to. Planning that made no progress in two
+/// steps changes its approach instead of retrying the same step: with a
+/// plan in hand (revision 1 or later) the plan is made final as it stands
+/// and the run builds it, its open gaps carried to the pull request as the
+/// assumptions it was built on (`fix_location`'s open gaps). Only a run
+/// with no plan at all stops (`None`), with [`plan_stall_reason`]
+/// (`run_recovery` reads that as a stall, never an unknown error).
+pub fn settle_plan_stall(now: &mut PlanState) -> Option<String> {
+    if now.revision == 0 {
+        return None;
+    }
+    now.checked = true;
+    Some(format!(
+        "Planning made no progress in two steps, so CoderHelm builds plan revision {} as it \
+         stands: its {} open gap(s) go on the pull request as the assumptions the work was \
+         built on, each one a person can change there.",
+        now.revision,
+        now.open_gaps.len()
+    ))
 }
 
 /// Why a stalled planning run stops, in a sentence.

@@ -210,9 +210,19 @@ fn the_pipeline_keeps_each_repositorys_branch_and_checkpoint_its_own() {
     let start = repo.find(".start_branch(").unwrap();
     let diff = repo.find(".get_diff(").unwrap();
     assert!(start < diff, "the branch is made before it is compared");
+    // Before the empty-work judgement the only checkpoint is the branch's
+    // first start (`implement_started`, so a later step of the run keeps
+    // the branch: `yb_large_plan_keeps_its_work`); the work's own
+    // ("implement") comes after it.
     let judged = repo.find("run_end::judge(").unwrap();
-    let saved = repo.find("save_repo_checkpoint(").unwrap();
-    assert!(judged < saved, "nothing written is no checkpoint");
+    let before = &repo[..judged];
+    assert_eq!(before.matches("save_repo_checkpoint(").count(), 1);
+    assert!(before.contains("\"implement_started\","));
+    let saved = judged + repo[judged..].find("save_repo_checkpoint(").unwrap();
+    assert!(
+        repo[saved..saved + 300].contains("\"implement\","),
+        "nothing written is no checkpoint"
+    );
     // Each repository's coder starts with a step's full time.
     let multi = src
         .find("for (repo_task, repo_branch) in plan_result.repo_tasks.iter().zip(repo_branches)")

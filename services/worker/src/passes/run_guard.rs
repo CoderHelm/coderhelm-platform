@@ -936,6 +936,26 @@ async fn claim_notification(state: &WorkerState, team_id: &str, run_id: &str) ->
         .is_ok()
 }
 
+/// What the run page says when a stop that ships ([`ships_code`]) found no
+/// branch to open its draft from: what stopped, and that nothing was
+/// opened, never "shipped on the pull request".
+pub(crate) fn unshipped_reason(g: &GuardState, why: &str) -> String {
+    format!(
+        "CoderHelm stopped this run: {} continuation(s) in a row finished no further planned task \
+         ({} task(s) done at best), and no pull request was opened because no branch held the \
+         work ({why}). Its plan is kept: a comment on the ticket or Retry goes on from it.",
+        g.continuations.max(g.after_work),
+        g.tasks_done
+    )
+}
+
+/// The branch a stopped run's draft opens from: the run checkpoint's, else
+/// (a multi-repository run) the run repository's own checkpoint's.
+pub(crate) fn stop_branch<'a>(run: Option<&'a str>, repo: Option<&'a str>) -> Option<&'a str> {
+    run.filter(|b| !b.is_empty())
+        .or(repo.filter(|b| !b.is_empty()))
+}
+
 /// A run stopped in a ticket step: when the guard fired, opens the draft (or
 /// finds it) with what the checks left under Open items, and waits on a person. True when the guard had fired, so the caller doesn't
 /// also salvage or fail the run the ordinary way.
@@ -984,7 +1004,19 @@ pub async fn end_if_stopped(
     )
     .await;
     let notify = claim_notification(state, &msg.team_id, run_id).await;
-    let opened = match branch.filter(|b| !b.is_empty()) {
+    // A multi-repository run keeps its work on each repository's own
+    // checkpoint, never the run's: the run repository's branch is the one
+    // its draft opens from. A run once stopped here with 15 files built and
+    // said "shipped on the pull request" with none opened.
+    let repo_branch = if branch.is_none_or(str::is_empty) {
+        super::load_repo_checkpoint(state, &msg.team_id, run_id, &msg.repo_owner, &msg.repo_name)
+            .await
+            .map(|(_, b, _)| b)
+    } else {
+        None
+    };
+    let branch = stop_branch(branch, repo_branch.as_deref());
+    let opened = match branch {
         Some(branch) => {
             super::stop_pr::open_with(state, msg, run_id, branch, &reason, &items, notify, &judged)
                 .await
@@ -993,8 +1025,13 @@ pub async fn end_if_stopped(
     };
     match opened {
         Err(e) => {
-            // Nothing to open (no work yet): still never silent.
+            // Nothing to open (no work yet): still never silent, and never
+            // a claim that the work was shipped on a pull request.
             warn!(run_id, error = %e, "Run guard: no draft pull request for the stopped run");
+            let reason = match load(state, &msg.team_id, run_id).await {
+                Some(l) if ships_code(&l.stop_code) => unshipped_reason(&l.guard, &e.to_string()),
+                _ => reason,
+            };
             super::mark_run_stopped_by_guard(state, msg, run_id, &reason, &judged).await;
         }
         // The work is shipped: a stop that ships ends here, and the pull
