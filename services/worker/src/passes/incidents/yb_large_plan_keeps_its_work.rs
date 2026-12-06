@@ -38,7 +38,7 @@ use crate::passes::plan::RepoTasks;
 use crate::passes::plan_coverage::{self, PlanChanges};
 use crate::passes::run_guard::{self, GuardState, Progress};
 use crate::passes::steps::{self, PlanState};
-use crate::passes::{keeps_repo_branch, repos_with_planned_files};
+use crate::passes::{keeps_repo_branch, repos_with_planned_files, skips_coder};
 use common::run_recovery::{self as rr, Kind, Ledger, Next, Repair, Strategy};
 
 /// The plan's 21 tasks in acme/api.
@@ -174,8 +174,28 @@ fn a_later_step_keeps_the_repository_branch_this_run_started() {
     assert!(kept < reset && reset < started);
     // The coder is skipped only when the kept branch does every task; else
     // it is told the tasks left and gets the step for them.
-    assert!(body.contains("if implemented_before && resume_feedback.is_none() {"));
+    assert!(
+        body.contains("if skips_coder(implemented_before, kept_own, resume_feedback.is_some()) {")
+    );
     assert!(body.contains("resume_feedback.as_deref(),"));
+}
+
+#[test]
+fn a_branch_started_again_runs_its_coder_whatever_its_checkpoint_says() {
+    // Step 3 recorded "implement"; by step 4 the branch was gone, so it
+    // was started again from its base, empty. The checkpoint's word is no
+    // work: the coder runs, with every task.
+    let implemented_before = true;
+    let kept_own = keeps_repo_branch(true, Some("implement"), false);
+    assert!(!kept_own);
+    assert!(!skips_coder(implemented_before, kept_own, false));
+    // A kept branch the plan check finds complete is the only skip.
+    assert!(skips_coder(true, true, false));
+    // A kept branch with tasks left builds them.
+    assert!(!skips_coder(true, true, true));
+    // No earlier work: the coder always runs.
+    assert!(!skips_coder(false, true, false));
+    assert!(!skips_coder(false, false, false));
 }
 
 #[test]

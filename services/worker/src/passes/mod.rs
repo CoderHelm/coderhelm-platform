@@ -8441,6 +8441,16 @@ async fn keep_wip_branch(github: &GitHubClient, owner: &str, repo: &str, branch:
     }
 }
 
+/// Whether a repository's coder is skipped in this step: only when an
+/// earlier step built the work (`implemented_before`), this step kept that
+/// branch as it was (`kept_own`), and the plan check finds no task left
+/// on it (`tasks_left` false). A branch that is gone and started again
+/// holds none of the work whatever its checkpoint says, so its coder runs
+/// with every task.
+pub(crate) fn skips_coder(implemented_before: bool, kept_own: bool, tasks_left: bool) -> bool {
+    implemented_before && kept_own && !tasks_left
+}
+
 /// Whether a multi-repository run's step keeps a repository's branch as it
 /// is: a later step of the same run (`same_run`) whose own checkpoint for
 /// that repository names the branch (`own_pass`: any pass, from the first
@@ -8890,7 +8900,7 @@ async fn run_repo_pipeline(
     } else {
         None
     };
-    let impl_result = if implemented_before && resume_feedback.is_none() {
+    let impl_result = if skips_coder(implemented_before, kept_own, resume_feedback.is_some()) {
         // Its work is on its branch from an earlier step: what the branch
         // holds is the work (a compare of a branch not pushed yet is no
         // diff, never an error).
