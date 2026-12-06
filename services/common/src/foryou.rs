@@ -722,9 +722,9 @@ pub fn fit(t: &TicketFacts) -> Fit {
             kind,
             why,
             missing: vec![if ex.starts_with("it spans") {
-                format!("{}: it needs a person's judgment", capitalize(&ex))
+                format!("{}: it is a judgment call", capitalize(&ex))
             } else {
-                format!("It is {ex} work, which CoderHelm is never suggested for: it needs a person's judgment")
+                format!("It is {ex} work, which CoderHelm is never suggested for: it is a judgment call")
             }],
             excluded: Some(ex),
         };
@@ -1521,7 +1521,7 @@ mod tests {
             assert_eq!(f.band, Band::Not, "{title}");
             assert_eq!(f.excluded.as_deref(), Some(why), "{title}");
             assert!(
-                f.missing[0].contains("needs a person's judgment"),
+                f.missing[0].contains("is a judgment call"),
                 "{:?}",
                 f.missing
             );

@@ -44,6 +44,33 @@ const FILES: &[&str] = &[
     "gateway/src/routes/foryou_link.rs",
 ];
 
+/// Every struct that derives `Deserialize`, from its derive to its closing
+/// brace: the shapes a request can fill.
+fn request_shapes(src: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("#[derive(") {
+        let tail = &rest[i..];
+        let derive_end = tail.find(")]").map(|e| e + 2).unwrap_or(tail.len());
+        let deserialized = tail[..derive_end].contains("Deserialize");
+        let item_end = tail.find("\n}").map(|e| e + 2).unwrap_or(tail.len());
+        if deserialized {
+            out.push_str(&tail[..item_end]);
+            out.push('\n');
+        }
+        rest = &tail[derive_end..];
+    }
+    out
+}
+
+#[test]
+fn a_request_shape_is_found_and_an_internal_one_is_not() {
+    let src = "#[derive(Debug, Deserialize)]\npub struct Q {\n    pub user: String,\n}\n#[derive(Debug, Clone)]\npub struct Viewer {\n    pub login: String,\n}\n";
+    let shapes = request_shapes(src);
+    assert!(shapes.contains("pub user:"));
+    assert!(!shapes.contains("pub login:"));
+}
+
 /// The source without its test module.
 fn code(rel: &str) -> String {
     let src = read(rel);
@@ -59,11 +86,19 @@ fn every_for_you_route_is_the_sessions_and_takes_no_user() {
     let routes: Vec<&str> = main.lines().filter(|l| l.contains("\"/foryou")).collect();
     assert!(routes.len() >= 6, "{routes:?}");
     for r in &routes {
-        assert!(!r.contains(':'), "a For you path takes no parameter: {r}");
+        // The path literal alone: `:name` or `{name}` would take a person.
+        let path = r.split('"').nth(1).unwrap_or_default();
+        assert!(
+            !path.contains(':') && !path.contains('{'),
+            "a For you path takes no parameter: {r}"
+        );
     }
     for f in FILES {
         let src = code(f);
-        // No request shape names a person.
+        // No request shape (a struct read from a query or a body) names a
+        // person. Internal structs, like the page's own viewer, are filled
+        // from the session and are not read here.
+        let shapes = request_shapes(&src);
         for field in [
             "pub user:",
             "pub user_id:",
@@ -73,7 +108,7 @@ fn every_for_you_route_is_the_sessions_and_takes_no_user() {
             "pub sub:",
         ] {
             assert!(
-                !src.contains(field),
+                !shapes.contains(field),
                 "{f} reads a person from the request ({field})"
             );
         }
@@ -212,7 +247,7 @@ fn email_alone_never_links_an_identity() {
                 continue;
             }
             let src = std::fs::read_to_string(&e).unwrap_or_default();
-            if src.contains("jira_link_sk(") && src.contains(".put_item()") {
+            if src.contains("foryou::jira_link_sk(") && src.contains(".put_item()") {
                 assert_eq!(
                     rel, "gateway/src/routes/foryou_link.rs",
                     "{rel} writes a Jira link"

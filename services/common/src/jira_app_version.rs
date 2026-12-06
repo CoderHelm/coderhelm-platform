@@ -511,7 +511,7 @@ mod tests {
             "a self-hosted copy"
         );
         // Behind the latest, but newer than every feature: no Missing sentence.
-        let b = assess(Some(&seen("6.11.0")), Some(&latest("6.12.0")), SITE).unwrap();
+        let b = assess(Some(&seen("7.1.0")), Some(&latest("7.2.0")), SITE).unwrap();
         assert!(b.missing.is_empty());
         assert!(!b.message.contains("Missing"));
     }
