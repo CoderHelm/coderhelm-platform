@@ -61,6 +61,7 @@ fn view(person_state: &str, decision: Option<&str>) -> GateView {
         rules: ReviewRules::default(),
         requested: vec![],
         base_merge_at_head: false,
+        blocked: None,
     }
 }
 

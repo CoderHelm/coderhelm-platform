@@ -5141,6 +5141,22 @@ impl GitHubClient {
             .map(|d| chrono::Utc::now().timestamp() - d.timestamp()))
     }
 
+    /// Whether `sha` is a commit CoderHelm's app made (its author or its
+    /// committer is the app's bot), for why a merge stays blocked
+    /// (`common::own_push::blocked`).
+    pub async fn commit_by_app(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let bot = self.app_bot_login().await?;
+        let c = self
+            .get(&format!("{API_BASE}/repos/{owner}/{repo}/commits/{sha}"))
+            .await?;
+        Ok(commit_is_by(&c, &bot))
+    }
+
     /// Whether the customer details guard checks `owner`'s public
     /// repositories on this deployment (`common::customer_guard::checks_repo`).
     pub async fn customer_guard_checks(
@@ -7106,6 +7122,14 @@ pub fn replay_steps(compare: &serde_json::Value) -> Option<Vec<ReplayStep>> {
 
 /// Whether a compare's commits (merge commits aside) were all committed by
 /// `login`. A truncated list is `false`: an unseen commit may be someone's.
+/// Whether one commit (`GET /repos/{o}/{r}/commits/{sha}`) is `login`'s:
+/// its author or its committer.
+pub fn commit_is_by(commit: &serde_json::Value, login: &str) -> bool {
+    ["/author/login", "/committer/login"]
+        .iter()
+        .any(|p| commit.pointer(p).and_then(|v| v.as_str()) == Some(login))
+}
+
 pub fn commits_all_by(compare: &serde_json::Value, login: &str) -> bool {
     let Some(commits) = compare["commits"].as_array() else {
         return false;

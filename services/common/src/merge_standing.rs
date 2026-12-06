@@ -49,6 +49,10 @@ pub struct Facts {
     /// GitHub reports the merge blocked by the branch's rules although the
     /// checks are green (`mergeable_state` = `blocked`).
     pub blocked_by_rules: bool,
+    /// Why, when CoderHelm could derive it (`own_push::blocked`): its own
+    /// changes its approval can't cover, its last push, or approvals still
+    /// needed. `None` (or `Unnamed`) says the branch's rules hold it.
+    pub blocked_why: Option<crate::own_push::Blocked>,
     /// Approving reviews from people the repository's rules require on the
     /// branch ([`approvals_required`]); 0 when not known.
     pub approvals_required: u32,
@@ -377,6 +381,20 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
         .with_approvals(n);
     }
     if f.blocked_by_rules {
+        if let Some(why) = f
+            .blocked_why
+            .as_ref()
+            .filter(|w| **w != crate::own_push::Blocked::Unnamed)
+        {
+            return Standing::new(
+                "repo_requires_person_review",
+                format!("{}.", why.line(&f.head)),
+                "Once a person approves this commit, CoderHelm merges it and follows the deploy.",
+                true,
+                branch_rules_url(repo),
+            )
+            .with_approvals(why.approvals());
+        }
         return if f.approvals_required > 0 {
             Standing::new(
                 "repo_requires_person_review",
@@ -593,6 +611,33 @@ mod tests {
             .text
             .starts_with("Your repo's branch rules block the merge"));
         assert_eq!(s.link, "https://github.com/acme/shop/settings/branches");
+    }
+
+    #[test]
+    fn a_blocked_merge_names_the_reason_coderhelm_derived() {
+        let mut f = clear();
+        f.blocked_by_rules = true;
+        f.blocked_why = Some(crate::own_push::Blocked::LastPush);
+        let s = decide("acme/shop", &f);
+        assert_eq!(s.code, "repo_requires_person_review");
+        assert!(s.needs_person);
+        assert!(
+            s.text.starts_with("GitHub reports the merge BLOCKED"),
+            "{}",
+            s.text
+        );
+        assert!(
+            s.text.contains("latest push (9f8e7d6) is CoderHelm's"),
+            "{}",
+            s.text
+        );
+        assert_eq!(s.approvals, 1);
+        assert_eq!(s.link, "https://github.com/acme/shop/settings/branches");
+        // Nothing derived: the rules are named as before.
+        f.blocked_why = Some(crate::own_push::Blocked::Unnamed);
+        assert!(decide("acme/shop", &f)
+            .text
+            .starts_with("Your repo's branch rules block the merge"));
     }
 
     #[test]
