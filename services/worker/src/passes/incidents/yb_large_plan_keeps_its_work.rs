@@ -102,50 +102,50 @@ fn the_plan_is_twenty_one_tasks_and_step_three_built_fifteen() {
     assert!(said.contains("- [x] `src/jobs/sync/types.ts`"), "{said}");
 }
 
-#[test]
-fn a_final_plan_is_never_counted_as_a_planning_stall() {
-    // The plan after its checks: revision 2, 12 open gaps, final.
+/// The plan at revision 2 with 12 open gaps, as the run left it.
+fn plan_at_revision_two() -> PlanState {
     let mut p = PlanState::new("acme", "api", "main");
-    p.planned(&vec!["gap".to_string(); 3]);
-    p.planned(&vec!["gap".to_string(); 12]);
-    p.checked = true;
-    let mark = p.mark();
-    // Steps 4 and 5 build its tasks; the plan doesn't move by design.
-    let s4 = steps::plan_stalled_after(Some(&mark), &p, 0);
-    let s5 = steps::plan_stalled_after(Some(&mark), &p, s4);
-    assert_eq!((s4, s5), (0, 0), "a final plan's steps are not planning");
-    assert!(!steps::stops_for_stall(s5));
-    // The step start never measures a final plan as planning.
-    let src = include_str!("../mod.rs");
-    let at = src.find("let plan_resume = if msg.same_run() {").unwrap();
-    let block = &src[at..at + 2500];
-    assert!(
-        block.contains("&& !p.checked"),
-        "the planning-stall check skips a final plan"
-    );
+    p.planned(&vec!["an open gap".to_string(); 12]);
+    p.planned(&vec!["an open gap".to_string(); 12]);
+    p
 }
 
 #[test]
-fn planning_that_truly_stalls_builds_the_plan_in_hand() {
-    let mut p = PlanState::new("acme", "api", "main");
-    p.planned(&vec!["an open gap".to_string(); 12]);
-    p.planned(&vec!["an open gap".to_string(); 12]);
-    let mark = p.mark();
-    let stalled = steps::plan_stalled_after(Some(&mark), &p, 1);
-    assert!(steps::stops_for_stall(stalled));
-    // A different approach, never the same step again: the plan is made
-    // final as it stands and built, its gaps going to the pull request.
-    let note = steps::settle_plan_stall(&mut p).expect("a plan in hand is built");
-    assert!(p.checked);
+fn planning_never_stops_a_run_that_has_a_plan() {
+    // A final plan (its checks done): steps 4 and 5 build its tasks and
+    // the plan doesn't move by design. They are not planning steps.
+    let mut fin = plan_at_revision_two();
+    fin.checked = true;
+    let mark = fin.mark();
+    let s4 = steps::plan_stalled_after(Some(&mark), &fin, 0);
+    let s5 = steps::plan_stalled_after(Some(&mark), &fin, s4);
+    assert_eq!((s4, s5), (0, 0), "a final plan's steps are not planning");
+
+    // Planning that truly stalls changes approach, never the same step
+    // again: the plan is made final as it stands and built, its gaps
+    // going to the pull request.
+    let mut open = plan_at_revision_two();
+    let mark = open.mark();
+    assert!(steps::stops_for_stall(steps::plan_stalled_after(
+        Some(&mark),
+        &open,
+        1
+    )));
+    let note = steps::settle_plan_stall(&mut open).expect("a plan in hand is built");
+    assert!(open.checked);
     assert!(note.contains("revision 2"), "{note}");
     assert!(note.contains("12 open gap(s)"), "{note}");
     assert!(note.contains("assumptions"), "{note}");
     // Only a run with no plan at all stops.
     let mut none = PlanState::new("acme", "api", "main");
     assert!(steps::settle_plan_stall(&mut none).is_none());
-    assert!(!none.checked);
+
+    // The step start skips a final plan and settles a stalled one.
     let src = include_str!("../mod.rs");
-    assert!(src.contains("let Some(note) = steps::settle_plan_stall(ps) else {"));
+    let at = src.find("let plan_resume = if msg.same_run() {").unwrap();
+    let block = &src[at..at + 2500];
+    assert!(block.contains("&& !p.checked"));
+    assert!(block.contains("let Some(note) = steps::settle_plan_stall(ps) else {"));
 }
 
 #[test]
