@@ -261,12 +261,11 @@ fn email_alone_never_links_an_identity() {
     }
     let link = code("gateway/src/routes/foryou_link.rs");
     let verify = link.find("foryou::verify_code(").unwrap();
+    // Used up only while unexpired, in the same conditional delete.
     let used_up = link
-        .find("condition_expression(\"attribute_exists(sk)\")")
+        .find("condition_expression(\"attribute_exists(sk) AND expires_at > :now\")")
         .unwrap();
-    let write = link
-        .find("match link(&state, &team, &user, &account)")
-        .unwrap();
+    let write = link.find("match link(").unwrap();
     assert!(verify < used_up && used_up < write);
     // Chat's "what needs me" reads only the link, never an email match.
     let needs = code("gateway/src/routes/chat_work_needs.rs");
