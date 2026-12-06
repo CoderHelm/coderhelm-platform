@@ -49,6 +49,10 @@ pub struct Facts {
     /// GitHub reports the merge blocked by the branch's rules although the
     /// checks are green (`mergeable_state` = `blocked`).
     pub blocked_by_rules: bool,
+    /// Why, when CoderHelm could derive it (`own_push::blocked`): its own
+    /// changes its approval can't cover, its last push, or approvals still
+    /// needed. `None` (or `Unnamed`) says the branch's rules hold it.
+    pub blocked_why: Option<crate::own_push::Blocked>,
     /// Approving reviews from people the repository's rules require on the
     /// branch ([`approvals_required`]); 0 when not known.
     pub approvals_required: u32,
@@ -83,6 +87,11 @@ pub struct Standing {
     /// when not known.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub approvals: u32,
+    /// The reason GitHub holds a blocked merge, when this standing says one
+    /// ([`Facts::blocked_why`]). Kept with the standing so a later look that
+    /// reuses this one's reads says it again ([`kept_blocked_why`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_why: Option<crate::own_push::Blocked>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -134,11 +143,17 @@ impl Standing {
             needs_person,
             link,
             approvals: 0,
+            blocked_why: None,
         }
     }
 
     fn with_approvals(mut self, n: u32) -> Standing {
         self.approvals = n;
+        self
+    }
+
+    fn with_blocked(mut self, why: crate::own_push::Blocked) -> Standing {
+        self.blocked_why = Some(why);
         self
     }
 
@@ -153,6 +168,16 @@ impl Standing {
 
 fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
+}
+
+/// The blocked reason the last look derived (`prev`, the stored standing),
+/// for a look that reuses its reads instead of reading the rules again:
+/// kept only while GitHub still reports the merge blocked.
+pub fn kept_blocked_why(
+    prev: Option<&Standing>,
+    blocked: bool,
+) -> Option<crate::own_push::Blocked> {
+    prev.filter(|_| blocked).and_then(|s| s.blocked_why.clone())
 }
 
 /// The dashboard page where a repository's reviewer and auto-merge are set.
@@ -377,6 +402,21 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
         .with_approvals(n);
     }
     if f.blocked_by_rules {
+        if let Some(why) = f
+            .blocked_why
+            .as_ref()
+            .filter(|w| **w != crate::own_push::Blocked::Unnamed)
+        {
+            return Standing::new(
+                "repo_requires_person_review",
+                format!("{}.", why.line(&f.head)),
+                "Once a person approves this commit, CoderHelm merges it and follows the deploy.",
+                true,
+                branch_rules_url(repo),
+            )
+            .with_approvals(why.approvals())
+            .with_blocked(why.clone());
+        }
         return if f.approvals_required > 0 {
             Standing::new(
                 "repo_requires_person_review",
@@ -593,6 +633,46 @@ mod tests {
             .text
             .starts_with("Your repo's branch rules block the merge"));
         assert_eq!(s.link, "https://github.com/acme/shop/settings/branches");
+    }
+
+    #[test]
+    fn a_blocked_merge_names_the_reason_coderhelm_derived() {
+        let mut f = clear();
+        f.blocked_by_rules = true;
+        f.blocked_why = Some(crate::own_push::Blocked::LastPush);
+        let s = decide("acme/shop", &f);
+        assert_eq!(s.code, "repo_requires_person_review");
+        assert!(s.needs_person);
+        assert!(
+            s.text.starts_with("GitHub reports the merge BLOCKED"),
+            "{}",
+            s.text
+        );
+        assert!(
+            s.text.contains("latest push (9f8e7d6) is CoderHelm's"),
+            "{}",
+            s.text
+        );
+        assert_eq!(s.approvals, 1);
+        assert_eq!(s.link, "https://github.com/acme/shop/settings/branches");
+        // A later look reuses the stored standing's reads: the reason is
+        // kept, never the generic sentence, while GitHub still says blocked.
+        let stored = Standing::from_json(&s.to_json()).unwrap();
+        assert_eq!(stored.blocked_why, Some(crate::own_push::Blocked::LastPush));
+        let mut again = clear();
+        again.blocked_by_rules = true;
+        again.blocked_why = kept_blocked_why(Some(&stored), true);
+        let second = decide("acme/shop", &again);
+        assert_eq!(second.text, s.text);
+        assert_eq!(second.approvals, 1);
+        // No longer blocked: nothing kept.
+        assert_eq!(kept_blocked_why(Some(&stored), false), None);
+        assert_eq!(kept_blocked_why(None, true), None);
+        // Nothing derived: the rules are named as before.
+        f.blocked_why = Some(crate::own_push::Blocked::Unnamed);
+        assert!(decide("acme/shop", &f)
+            .text
+            .starts_with("Your repo's branch rules block the merge"));
     }
 
     #[test]

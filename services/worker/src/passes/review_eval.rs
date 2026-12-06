@@ -531,6 +531,7 @@ impl Sim {
             rules: Default::default(),
             requested: vec![],
             base_merge_at_head: false,
+            blocked: None,
         };
         let mut d = decide_gate(&view);
         if d.action == Action::ReadCi {

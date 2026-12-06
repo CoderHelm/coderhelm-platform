@@ -1119,6 +1119,8 @@ async fn standing(
     };
     // The approvals the branch's rules require, read with the pull request
     // (not on a look that kept the last one's reads).
+    let blocked_by_rules = seen.blocked && seen.failing.is_empty() && !seen.checks_running;
+    let mut blocked_why = None;
     let approvals_required =
         if known_approval.is_none() && seen.open && (cfg.require_human_approval || seen.blocked) {
             let rules = github
@@ -1129,9 +1131,27 @@ async fn standing(
                 .branch_protection(&c.owner, &c.repo, &c.base_branch)
                 .await
                 .ok();
-            merge_standing::approvals_required(rules.as_ref(), classic.as_ref())
+            let required = merge_standing::approvals_required(rules.as_ref(), classic.as_ref());
+            // GitHub reports the merge blocked with the checks green: the
+            // reason it can derive, never a quiet "blocked".
+            if blocked_by_rules {
+                blocked_why = Some(
+                    blocked_reason(
+                        github,
+                        c,
+                        seen,
+                        &common::own_push::push_rules(rules.as_ref(), classic.as_ref()),
+                        required,
+                    )
+                    .await,
+                );
+            }
+            required
         } else {
-            Standing::from_json(&c.standing).map_or(0, |s| s.approvals)
+            // A look that reuses the last one's reads keeps its reason.
+            let prev = Standing::from_json(&c.standing);
+            blocked_why = merge_standing::kept_blocked_why(prev.as_ref(), blocked_by_rules);
+            prev.map_or(0, |s| s.approvals)
         };
     let (plan_owed, plan_person) = match &c.plan {
         Some(p) => (
@@ -1163,10 +1183,50 @@ async fn standing(
             auto_merge: cfg.auto_merge,
             require_human_approval: cfg.require_human_approval,
             human_approved,
-            blocked_by_rules: seen.blocked && seen.failing.is_empty() && !seen.checks_running,
+            blocked_by_rules,
+            blocked_why,
         },
     );
     (standing, human_approved)
+}
+
+/// Why GitHub holds the run's pull request (`common::own_push::blocked`):
+/// its review decision, the people's approvals of the head, and whether
+/// the head is a commit CoderHelm's app made.
+async fn blocked_reason(
+    github: &GitHubClient,
+    c: &Candidate,
+    seen: &Seen,
+    rules: &common::own_push::PushRules,
+    approvals_required: u32,
+) -> common::own_push::Blocked {
+    let decision = github
+        .pr_review_decision(&c.owner, &c.repo, c.pr)
+        .await
+        .ok()
+        .flatten();
+    let people =
+        super::review_actions::fetch_approvals(github, &c.owner, &c.repo, c.pr, &seen.head)
+            .await
+            .map(|a| a.approved_at_head.len() as u32)
+            .unwrap_or(0);
+    let pushed = github
+        .commit_by_app(&c.owner, &c.repo, &seen.head)
+        .await
+        .unwrap_or(false);
+    common::own_push::blocked(
+        rules,
+        &common::own_push::BlockedFacts {
+            coderhelm_approved_head: seen
+                .own_verdict
+                .as_ref()
+                .is_some_and(|(v, sha)| v == "APPROVE" && sha == &seen.head),
+            coderhelm_pushed_head: pushed,
+            review_required: decision.as_deref() == Some("REVIEW_REQUIRED"),
+            approvals_required,
+            people_approved_head: people,
+        },
+    )
 }
 
 /// Stamps the look, with the standing and the probe when they changed.

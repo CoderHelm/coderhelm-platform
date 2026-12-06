@@ -900,7 +900,7 @@ fn note_mode_changes(branch: &str, changes: &[git_mode::ModeChange]) {
 }
 
 pub fn is_bot_commit(c: &serde_json::Value) -> bool {
-    common::person_lines::is_bot_commit(c)
+    common::person_lines::is_bot_commit(c, None)
 }
 
 /// Whether a run's existing branch may be restarted from its base: never
@@ -5235,6 +5235,22 @@ impl GitHubClient {
             .as_str()
             .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
             .map(|d| chrono::Utc::now().timestamp() - d.timestamp()))
+    }
+
+    /// Whether `sha` is a commit CoderHelm's app made (its author or its
+    /// committer is the app's bot, `person_lines::is_bot_commit`), for why a merge stays blocked
+    /// (`common::own_push::blocked`).
+    pub async fn commit_by_app(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let bot = self.app_bot_login().await?;
+        let c = self
+            .get(&format!("{API_BASE}/repos/{owner}/{repo}/commits/{sha}"))
+            .await?;
+        Ok(common::person_lines::is_bot_commit(&c, Some(&bot)))
     }
 
     /// Whether the customer details guard checks `owner`'s public

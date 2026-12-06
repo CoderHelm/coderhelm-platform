@@ -80,6 +80,7 @@ fn gate(head: &str, ci: CheckSummary) -> GateView {
         rules: ReviewRules::default(),
         requested: vec![],
         base_merge_at_head: head == MERGED_RESULT,
+        blocked: None,
     }
 }
 

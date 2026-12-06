@@ -310,6 +310,10 @@ pub(crate) struct GateView {
     pub requested: Vec<String>,
     /// This head is CoderHelm's own merge of the base into the branch.
     pub base_merge_at_head: bool,
+    /// GitHub reports the merge blocked (`mergeable_state` = `blocked`) and
+    /// this is the reason CoderHelm derived (`common::own_push::blocked`).
+    /// `None` when GitHub doesn't report it blocked, or before it is read.
+    pub blocked: Option<common::own_push::Blocked>,
 }
 
 /// What the base branch's rules (classic protection and rulesets) say
@@ -656,7 +660,12 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
             // only what the pull requests view shows as ready.
             let needs = common::pr_needs::decide("", &gate_facts(v, Some(&Ci::Green)));
             if !needs.state.is_ready() {
-                lines.push((Mark::Waiting, needs.next.text));
+                // GitHub holds the merge with the checks green: its reason,
+                // said as blocked, never a quiet wait.
+                lines.push(match &v.blocked {
+                    Some(b) => (Mark::Blocked, b.line(&v.head)),
+                    None => (Mark::Waiting, needs.next.text),
+                });
                 return GateDecision {
                     state: STATE_WAITING_APPROVAL,
                     lines,
@@ -1754,6 +1763,7 @@ async fn evaluate(
         requested,
         base_merge_at_head: !record.base_merge_head.is_empty()
             && record.base_merge_head == msg.head_sha,
+        blocked: None,
     };
     let adds = view.labels_added_at.is_none()
         && view.want_labels.iter().any(|l| {
@@ -1832,6 +1842,15 @@ async fn evaluate(
         view.ci = Some(summary);
         decision = decide_gate(&view);
     }
+    // Green checks and still not mergeable while GitHub reports the merge
+    // blocked: read the branch's rules and say why.
+    if decision.action == Action::WaitForPeople
+        && view.ci.is_some()
+        && pr["mergeable_state"].as_str() == Some("blocked")
+    {
+        view.blocked = Some(blocked_reason(github, msg, &view).await);
+        decision = decide_gate(&view);
+    }
 
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
@@ -1862,7 +1881,7 @@ async fn evaluate(
             let person_gap = view.require_human
                 && !person_key(&view)
                 && (!view.approvals.approved_by.is_empty() || !view.approvals.dismissed.is_empty());
-            if watched || person_gap {
+            if watched || person_gap || view.blocked.is_some() {
                 publish_status(state, github, msg, record, &status).await;
             }
             Ok(Next::Recheck)
@@ -2079,6 +2098,11 @@ async fn merge(
                     common::truncate_str(&reason, 300)
                 ),
             ));
+            if let Some(line) =
+                declined_blocked_line(state, github, msg, &record.base_merge_head).await
+            {
+                lines.push(line);
+            }
             set_state(state, msg, STATE_DECLINED, &reason).await;
             let body = render_status(
                 &msg.head_sha,
@@ -2485,6 +2509,46 @@ pub(crate) enum BaseMerge {
     Unresolved { files: Vec<String> },
     /// The branch is somewhere CoderHelm can't push (a fork).
     CannotPush,
+    /// A person's pull request conflicts with its base under rules that
+    /// don't let CoderHelm's approval cover changes CoderHelm pushed: only
+    /// a clean merge was tried, nothing was pushed, and the author merges
+    /// the base in (`common::own_push::BaseMerge::CleanOnly`).
+    AuthorMerges {
+        files: Vec<String>,
+        author: String,
+        rules: common::own_push::PushRules,
+    },
+}
+
+/// How the base may come into a pull request's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaseHow {
+    /// Merged in, a conflict resolved by CoderHelm.
+    Resolve,
+    /// A clean merge only; a conflict is `author`'s, under `rules`.
+    CleanOnly {
+        author: String,
+        rules: common::own_push::PushRules,
+    },
+}
+
+/// Pure: how the base may come in, from the pull request (GitHub's JSON),
+/// whether it is CoderHelm's own, and the branch's rules (`None` when they
+/// couldn't be read).
+pub(crate) fn base_how(
+    pr: &serde_json::Value,
+    self_authored: bool,
+    rules: Option<&common::own_push::PushRules>,
+) -> BaseHow {
+    use common::own_push::{base_merge, owner_of, BaseMerge as How, Owner};
+    let owner = owner_of(pr, self_authored);
+    match (base_merge(rules, &owner), owner, rules) {
+        (How::CleanOnly, Owner::Person(author), Some(rules)) => BaseHow::CleanOnly {
+            author,
+            rules: *rules,
+        },
+        _ => BaseHow::Resolve,
+    }
 }
 
 /// Pure: the status line for a base merge.
@@ -2525,6 +2589,14 @@ pub(crate) fn base_merge_line(base: &str, outcome: &BaseMerge) -> (Mark, String)
                 "Merge conflict with `{base}` that the automatic merge couldn't settle. Nothing \
                  was pushed; the review of the commit that resolves it starts auto-merge again"
             ),
+        ),
+        BaseMerge::AuthorMerges {
+            files,
+            author,
+            rules,
+        } => (
+            Mark::Blocked,
+            common::own_push::author_merges_line(base, author, files, rules),
         ),
         BaseMerge::CannotPush => (
             Mark::Blocked,
@@ -2593,7 +2665,8 @@ async fn keep_current(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Stop);
     }
-    let outcome = match bring_base_in(state, github, msg, pr).await {
+    let how = read_base_how(github, msg, pr).await;
+    let outcome = match bring_base_in(state, github, msg, pr, &how).await {
         Ok(o) => o,
         Err(e) => {
             release_base_update(state, msg).await;
@@ -2647,7 +2720,7 @@ async fn keep_current(
             )
             .await;
         }
-        BaseMerge::Unresolved { .. } | BaseMerge::CannotPush => {
+        BaseMerge::Unresolved { .. } | BaseMerge::CannotPush | BaseMerge::AuthorMerges { .. } => {
             set_state(state, msg, common::merge_gate::STATE_CONFLICT, &line.1).await;
             publish_status(state, github, msg, record, &body).await;
             tell_team(state, msg, pr, TeamNotice::Conflict, &line.1).await;
@@ -2656,14 +2729,48 @@ async fn keep_current(
     Ok(Next::Stop)
 }
 
+/// The branch's rules, read for how the base may come in: only on a
+/// person's pull request, the one where they can change it.
+async fn read_base_how(
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    pr: &serde_json::Value,
+) -> BaseHow {
+    use common::own_push::{owner_of, push_rules, Owner};
+    if !matches!(owner_of(pr, msg.self_authored), Owner::Person(_)) {
+        return BaseHow::Resolve;
+    }
+    let (owner, repo, base) = (
+        msg.repo_owner.as_str(),
+        msg.repo_name.as_str(),
+        msg.base_branch.as_str(),
+    );
+    let rules = match github.branch_rules(owner, repo, base).await {
+        Ok(r) => {
+            let classic = github.branch_protection(owner, repo, base).await.ok();
+            Some(push_rules(Some(&r), classic.as_ref()))
+        }
+        Err(e) => {
+            warn!(pr = msg.pr_number, error = %e, "await-merge: could not read the branch's rules");
+            None
+        }
+    };
+    base_how(pr, msg.self_authored, rules.as_ref())
+}
+
 /// Merges the base into the PR's branch through the conflict resolution
 /// every run uses (`pr::resolve_conflicts`: a clean merge, or the
-/// conflicting files merged and checked, one merge commit).
+/// conflicting files merged and checked, one merge commit). With
+/// [`BaseHow::CleanOnly`] only the clean merge is tried
+/// (`pr::merge_base_clean`), and a conflict is the author's: nothing of
+/// CoderHelm's own is pushed to a branch whose rules wouldn't let its
+/// approval cover it.
 async fn bring_base_in(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
     pr: &serde_json::Value,
+    how: &BaseHow,
 ) -> Result<BaseMerge, BoxError> {
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let base = msg.base_branch.as_str();
@@ -2686,14 +2793,26 @@ async fn bring_base_in(
         &format!("Base merge for pull request #{}", msg.pr_number),
     );
     let ticket = gate_ticket(msg)?;
-    let mut usage = crate::models::TokenUsage::default();
-    // A merge that failed its checks pushed nothing: the head is unchanged
-    // and the conflict stands (said below).
-    match super::pr::resolve_conflicts(state, &ticket, github, branch, &provider, &mut usage).await
-    {
-        Err(e) if e.is::<super::merge3::Refused>() => {}
-        other => {
-            other?;
+    if let BaseHow::CleanOnly { author, rules } = how {
+        if !super::pr::merge_base_clean(state, &ticket, github, branch).await? {
+            let files = changed_on_both_sides(github, owner, repo, base, branch).await;
+            return Ok(BaseMerge::AuthorMerges {
+                files,
+                author: author.clone(),
+                rules: *rules,
+            });
+        }
+    } else {
+        let mut usage = crate::models::TokenUsage::default();
+        // A merge that failed its checks pushed nothing: the head is
+        // unchanged and the conflict stands (said below).
+        match super::pr::resolve_conflicts(state, &ticket, github, branch, &provider, &mut usage)
+            .await
+        {
+            Err(e) if e.is::<super::merge3::Refused>() => {}
+            other => {
+                other?;
+            }
         }
     }
     let head = github.get_ref(owner, repo, branch).await?;
@@ -2903,6 +3022,104 @@ async fn earlier_approval_holds(
         }
     }
     false
+}
+
+/// Why GitHub holds a merge with green checks: the branch's rules, whether
+/// CoderHelm pushed the head (its recorded base merge, or a commit its app
+/// made) and the approvals on it (`common::own_push::blocked`).
+async fn blocked_reason(
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    v: &GateView,
+) -> common::own_push::Blocked {
+    let (owner, repo, base) = (
+        msg.repo_owner.as_str(),
+        msg.repo_name.as_str(),
+        msg.base_branch.as_str(),
+    );
+    let rulesets = github.branch_rules(owner, repo, base).await.ok();
+    let classic = github.branch_protection(owner, repo, base).await.ok();
+    let pushed = v.base_merge_at_head
+        || github
+            .commit_by_app(owner, repo, &msg.head_sha)
+            .await
+            .unwrap_or(false);
+    common::own_push::blocked(
+        &common::own_push::push_rules(rulesets.as_ref(), classic.as_ref()),
+        &blocked_facts(
+            v,
+            pushed,
+            common::merge_standing::approvals_required(rulesets.as_ref(), classic.as_ref()),
+        ),
+    )
+}
+
+/// Pure: the facts [`common::own_push::blocked`] reads, from the gate's
+/// view. `pushed`: CoderHelm pushed the head.
+pub(crate) fn blocked_facts(
+    v: &GateView,
+    pushed: bool,
+    approvals_required: u32,
+) -> common::own_push::BlockedFacts {
+    common::own_push::BlockedFacts {
+        coderhelm_approved_head: v.bot_verdict.as_deref() == Some("APPROVE")
+            && !v.approvals.bot_dismissed_at_head,
+        coderhelm_pushed_head: pushed,
+        review_required: v.review_decision.as_deref() == Some("REVIEW_REQUIRED"),
+        approvals_required,
+        people_approved_head: v.approvals.approved_at_head.len() as u32,
+    }
+}
+
+/// GitHub declined the merge and reports it blocked: the reason, read the
+/// way the gate reads it, as a blocked line. `None` when GitHub reports
+/// another state (or can't be read).
+async fn declined_blocked_line(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    base_merge_head: &str,
+) -> Option<(Mark, String)> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let pr = github
+        .get_pull_request(owner, repo, msg.pr_number)
+        .await
+        .ok()?;
+    if pr["mergeable_state"].as_str() != Some("blocked") {
+        return None;
+    }
+    let approvals = fetch_approvals(github, owner, repo, msg.pr_number, &msg.head_sha)
+        .await
+        .ok()?;
+    let bot = bot_verdict_at_head(state, msg).await.ok().flatten();
+    let v = GateView {
+        draft: false,
+        require_human: false,
+        bot_verdict: bot.map(|b| b.verdict),
+        bot_holding: vec![],
+        approvals,
+        want_labels: vec![],
+        present_labels: vec![],
+        labels_added_at: None,
+        taken_off: vec![],
+        preview_ran: vec![],
+        ci: None,
+        now: 0,
+        head: msg.head_sha.clone(),
+        base: msg.base_branch.clone(),
+        review_decision: github
+            .pr_review_decision(owner, repo, msg.pr_number)
+            .await
+            .ok()
+            .flatten(),
+        earlier_approval_holds: false,
+        rules: ReviewRules::default(),
+        requested: vec![],
+        base_merge_at_head: !base_merge_head.is_empty() && base_merge_head == msg.head_sha,
+        blocked: None,
+    };
+    let why = blocked_reason(github, msg, &v).await;
+    Some((Mark::Blocked, why.line(&msg.head_sha)))
 }
 
 /// The base branch's review rules, from classic protection and rulesets.
@@ -3615,6 +3832,7 @@ mod ci_tests {
             rules: ReviewRules::default(),
             requested: vec![],
             base_merge_at_head: false,
+            blocked: None,
         }
     }
 
