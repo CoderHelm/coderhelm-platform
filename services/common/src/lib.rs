@@ -273,12 +273,16 @@ pub mod pr_conventions;
 /// A dependency pull request's facts, from what the pipeline records.
 pub mod pr_dependency;
 pub mod pr_facts;
+pub mod pr_history;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
+pub mod pr_needs;
 /// What happened to a PR CoderHelm opened, read from GitHub.
 pub mod pr_outcome;
+pub mod pr_overview;
 /// The last read of a description before it is saved, verified.
 pub mod pr_reader;
+pub mod pr_record;
 /// The final read of a description before it is posted.
 pub mod pr_review;
 /// The work around a pull request that is not in its diff, each step with
@@ -286,6 +290,7 @@ pub mod pr_review;
 pub mod pr_steps;
 /// A repository's pull request template as the description's structure.
 pub mod pr_template;
+pub mod pr_view;
 pub mod preview;
 pub mod preview_access;
 pub mod preview_find;

@@ -1142,7 +1142,9 @@ async fn standing(
         ),
         None => (Vec::new(), None),
     };
-    let standing = merge_standing::decide(
+    // The one decision the run page, the merge gate and the pull requests
+    // view share (`common::pr_needs`).
+    let standing = common::pr_needs::run_standing(
         &format!("{}/{}", c.owner, c.repo),
         &merge_standing::Facts {
             approvals_required,

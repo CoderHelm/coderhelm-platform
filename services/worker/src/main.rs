@@ -808,6 +808,20 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             if let Err(e) = as_sweep(who::SWEEP_SKILLS, passes::skills::sweep(&state)).await {
                 error!("Skill repository sweep failed: {e:?}");
             }
+            // Every open pull request's record (the pull requests view):
+            // each team at most once an hour, one search per organization.
+            let prs = as_sweep(who::SWEEP_DASHBOARD_PRS, passes::pr_records::sweep(&state)).await;
+            info!(
+                teams = prs.teams,
+                written = prs.written,
+                removed = prs.removed,
+                pages = prs.pages,
+                "Pull request records sync done"
+            );
+            // The overview's nightly snapshot and percentiles, per org and
+            // repository: once a day per team, no GitHub requests.
+            let snaps = passes::pr_records::nightly(&state).await;
+            info!(snapshots = snaps, "Pull request snapshots done");
             // Stale pull requests: each repository at most once an hour.
             let stale = as_sweep(who::SWEEP_STALE_PRS, passes::stale_prs::sweep(&state)).await;
             info!(
@@ -1151,6 +1165,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         }
         models::WorkerMessage::ChangeWaitCheck(msg) => {
             passes::change_wait::check_change(&state, &msg).await;
+        }
+        models::WorkerMessage::PrRecordsSync(msg) => {
+            passes::pr_records::sync_message(&state, &msg).await;
         }
         models::WorkerMessage::RoleReadsWait(msg) => {
             passes::role_wait::check(&state, &msg).await;

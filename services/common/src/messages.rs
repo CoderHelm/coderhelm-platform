@@ -245,6 +245,10 @@ pub enum WorkerMessage {
     /// minutes too).
     #[serde(rename = "change_wait_check")]
     ChangeWaitCheck(ChangeWaitCheckMessage),
+    /// Read a team's open pull requests into their records
+    /// (`pr_record`): at install, and when repositories are added.
+    #[serde(rename = "pr_records_sync")]
+    PrRecordsSync(PrRecordsSyncMessage),
     /// One plugin run: a brief, a schedule or a release (see
     /// `plugins::run`).
     #[serde(rename = "plugin_run")]
@@ -520,6 +524,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::PrRecordsSync(_)
             | WorkerMessage::StackMerged(_)
             | WorkerMessage::LogAutofix
             | WorkerMessage::AwsPermissionsSweep
@@ -603,6 +608,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::PrRecordsSync(_)
             | WorkerMessage::StackMerged(_)
             | WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
@@ -948,6 +954,13 @@ pub struct RunWaitingMessage {
     /// worker goes ahead with its recommended default.
     #[serde(default)]
     pub why: String,
+}
+
+/// Read a team's open pull requests into their records.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrRecordsSyncMessage {
+    pub team_id: String,
+    pub installation_id: u64,
 }
 
 /// Read again the dependency of a team's runs waiting for another change.

@@ -443,6 +443,23 @@ async fn route(
                 .await;
             }
         }
+        // Installed, or repositories added: the team's open pull requests
+        // are read once, in the background (`pr_records` in the worker).
+        if !team.is_empty()
+            && r.is_ok()
+            && matches!(
+                payload["action"].as_str(),
+                Some("created" | "added" | "new_permissions_accepted" | "unsuspend")
+            )
+        {
+            let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
+                team_id: team.clone(),
+                installation_id,
+            });
+            if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
+                warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
+            }
+        }
         d.target = team.clone();
         return (r, team);
     }
@@ -497,6 +514,21 @@ async fn dispatch(
     .await;
     // Activity on a pull request takes CoderHelm's stale label off now.
     super::stale_prs::on_webhook(state, event_type, payload, team_id).await;
+    // Every pull request's record follows its events, people's pull
+    // requests as much as CoderHelm's (the pull requests view).
+    if matches!(
+        event_type,
+        "pull_request"
+            | "pull_request_review"
+            | "pull_request_review_comment"
+            | "issue_comment"
+            | "check_run"
+            | "check_suite"
+            | "status"
+            | "push"
+    ) {
+        super::prs::on_webhook(state, team_id, event_type, payload).await;
+    }
     // A plan task's pull request moved: its plan's state follows.
     if matches!(
         event_type,
@@ -2193,7 +2225,8 @@ async fn handle_pull_request(
         record_revert(state, payload, team_id, installation_id).await;
     }
 
-    // Only track our PRs
+    // The rest is for CoderHelm's own runs; every pull request's record
+    // (people's too) was written in `dispatch` (`prs::on_webhook`).
     let pr_user = payload["pull_request"]["user"]["login"]
         .as_str()
         .unwrap_or("");
@@ -5550,7 +5583,7 @@ async fn trigger_plan_dependents(
 }
 
 /// Look up run_id from the runs table by PR number using the repo-index GSI.
-async fn lookup_run_by_pr(
+pub(super) async fn lookup_run_by_pr(
     state: &AppState,
     team_id: &str,
     owner: &str,
