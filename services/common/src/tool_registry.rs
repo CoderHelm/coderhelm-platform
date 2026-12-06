@@ -63,6 +63,12 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("github__read_file", Risk::Read),
     ("github__search_code", Risk::Read),
     ("github__list_directory", Risk::Read),
+    // Every repository of the team's installation, read only, offered to
+    // every agent (`common::repo_reach`).
+    ("list_repos", Risk::Read),
+    ("read_repo_file", Risk::Read),
+    ("search_repo", Risk::Read),
+    ("find_consumers", Risk::Read),
     ("graph_definition", Risk::Read),
     ("graph_callers", Risk::Read),
     ("graph_impact", Risk::Read),
@@ -130,6 +136,7 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("edit_file", Risk::Write),
     ("batch_write", Risk::Write),
     ("restore_file", Risk::Write),
+    ("set_mode", Risk::Write),
     ("run_codegen", Risk::Write),
     ("run_checks", Risk::Write),
     ("reproduce_on_base", Risk::Write),

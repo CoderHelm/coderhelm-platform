@@ -396,6 +396,18 @@ pub async fn run(
     let mut last_text = String::new();
     let mut retries = 0;
     let has_tools = !tools.defs().is_empty();
+    // Reads a lookup was refused, for the guard on the answer: a claim the
+    // code can't be read stands only beside one of them (`repo_reach`).
+    // With no GitHub access at all the prompt says so, and so may Chat.
+    let mut refusals: Vec<common::repo_reach::Refusal> = Vec::new();
+    let blind = system.contains(super::brain::NO_CODE);
+    let guarded = |text: &str, refusals: &[common::repo_reach::Refusal]| {
+        if blind {
+            text.to_string()
+        } else {
+            common::repo_reach::strip(text, refusals)
+        }
+    };
 
     for turn in 0..limits.turns {
         let elapsed = started.elapsed();
@@ -449,6 +461,7 @@ pub async fn run(
                 } else {
                     last_text.clone()
                 };
+                let text = guarded(&text, &refusals);
                 sink.send("text_reset", json!({})).await;
                 sink.send("text_delta", json!({ "text": text })).await;
                 return Ok(Answered {
@@ -500,6 +513,17 @@ pub async fn run(
                 messages.push(json!({ "role": "user", "content": [{"type": "text", "text": common::chat_evidence::FIRM_UP}] }));
                 sink.send("text_reset", json!({})).await;
                 continue;
+            }
+            // An answer that says it can't see something it never tried to
+            // read looks first.
+            if has_tools && !blind && retries < limits.retries && !must_answer {
+                if let Err(sentence) = common::repo_reach::allowed(&text, &refusals) {
+                    retries += 1;
+                    info!("Chat: the answer claimed it couldn't see something; it looks first");
+                    messages.push(json!({ "role": "user", "content": [{"type": "text", "text": common::repo_reach::look_first(&sentence)}] }));
+                    sink.send("text_reset", json!({})).await;
+                    continue;
+                }
             }
             // An answer. Check it doesn't hand back work the tools can do.
             if has_tools && retries < limits.retries && !must_answer && !text.trim().is_empty() {
@@ -607,6 +631,9 @@ pub async fn run(
             if !is_error && was_cut(&text) {
                 cut.push((name.to_string(), label.clone()));
             }
+            if is_error {
+                refusals.extend(common::repo_reach::refusal_in(name, input, &text));
+            }
             // What this call registered, so the answer's citations show as
             // it streams.
             let found: Vec<_> = (before + 1..=reg.len())
@@ -641,6 +668,7 @@ pub async fn run(
         // The next turn's text replaces what was said before the tools.
         sink.send("text_reset", json!({})).await;
     }
+    let last_text = guarded(&last_text, &refusals);
     Ok(Answered {
         fin: finalize_reply(&last_text, reg, uncited_ok),
         used,

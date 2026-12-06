@@ -130,6 +130,10 @@ pub mod caller {
     pub const SWEEP_QUARANTINE: &str = "sweep:quarantine";
     /// Duplicate follow-ups closing themselves.
     pub const SWEEP_FOLLOWUP_DEDUPE: &str = "sweep:followup_dedupe";
+    /// The dashboard's pull requests view: the sync of every open pull
+    /// request's record (`common::pr_record`), one GraphQL search per
+    /// organization, at install and once an hour.
+    pub const SWEEP_DASHBOARD_PRS: &str = "sweep:dashboard_prs";
 
     /// The security release's reads (a finding's pull request or run)
     /// while `sweep:security` is held: a few each sweep, so the release
@@ -151,7 +155,7 @@ pub mod caller {
         (SWEEP_REVIEW, 120),
         (SWEEP_DRAFTS, 120),
         (SWEEP_PR_WATCH, 240),
-        (SWEEP_DEPLOYS, 270),
+        (SWEEP_DEPLOYS, 210),
         (SWEEP_REVIEW_REMINDER, 120),
         (SWEEP_PR_OUTCOMES, 120),
         (SWEEP_SKILLS, 60),
@@ -166,6 +170,7 @@ pub mod caller {
         (SWEEP_WEEKLY, 100),
         (SWEEP_QUARANTINE, 90),
         (SWEEP_FOLLOWUP_DEDUPE, 30),
+        (SWEEP_DASHBOARD_PRS, 60),
     ];
 }
 

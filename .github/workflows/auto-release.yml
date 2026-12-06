@@ -30,12 +30,17 @@ name: Auto release
 #                      beta needs a post-update watch on a live install
 #                      before it can be promoted, so a burst of merges makes
 #                      one beta. A skip for the gap records when the gap
-#                      ends (the "beta-due" artifact, a minute past it), and
-#                      beta-follow-up.yml, every 30 minutes, starts this mode
-#                      again once that time has come, unless a newer deploy
-#                      or the nightly released the commit first. The run it
-#                      starts plans with the gap too, so no two betas are
-#                      ever cut within it.
+#                      ends (a minute past it; also the "beta-due"
+#                      artifact), and the same run starts the waiter
+#                      (beta-follow-up.yml with that record, job "wait"): it
+#                      sleeps until then and starts this mode again, unless
+#                      a newer deploy or the nightly released the commit
+#                      first, so the beta never waits on GitHub's schedule.
+#                      The waiter's own run sleeps, not this one, so the
+#                      "auto-release" group is never held. Its 30-minute
+#                      schedule is only the backstop. The run it starts
+#                      plans with the gap too, so no two betas are ever cut
+#                      within it.
 #   schedule 06:17     nightly: tonight's beta (once main's head is
 #                      deployed), the fallback when no deploy cut one.
 #   a beta's publish   the promotion, right after each beta is published (a
@@ -155,7 +160,7 @@ jobs:
     outputs:
       reports: ${{ steps.read.outputs.reports }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-evidence
           role-duration-seconds: 900
@@ -185,6 +190,7 @@ jobs:
       releases: ${{ steps.plan.outputs.releases || '[]' }}
       count: ${{ steps.plan.outputs.count || '0' }}
       mode: ${{ steps.guard.outputs.mode }}
+      due_record: ${{ steps.plan.outputs.due_record }}
     steps:
       # A new release's signature names this run's ref and commit, and installs
       # require refs/heads/main and the tag's commit: the run must be on main,
@@ -304,7 +310,8 @@ jobs:
           fi
           [ "$gap" != 0 ] && args+=(--due-file "$RUNNER_TEMP/beta-due/beta-due.json")
           python3 .github/scripts/auto_release.py plan "${args[@]}"
-      # A beta skipped for the gap: when it is due, for beta-follow-up.yml.
+      # A beta skipped for the gap: when it is due, for beta-follow-up.yml's
+      # backstop (the waiter gets the record from job "wait").
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.due != ''
         with:
@@ -319,6 +326,25 @@ jobs:
           path: ${{ runner.temp }}/notes/
           if-no-files-found: error
           retention-days: 3
+
+  # A beta skipped for the gap: start the waiter (beta-follow-up.yml with
+  # this run's skip record), which sleeps in its own run until the gap ends
+  # and then starts mode beta-after-deploy again. Started, not waited for:
+  # this run, and the "auto-release" group, end now.
+  wait:
+    name: Start the waiter for the gap
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.due_record != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # start beta-follow-up.yml
+    steps:
+      - name: Start beta-follow-up.yml with the skip record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECORD: ${{ needs.plan.outputs.due_record }}
+        run: gh workflow run beta-follow-up.yml -R "$GITHUB_REPOSITORY" --ref main -f record="$RECORD"
 
   tag:
     name: Attest and tag ${{ matrix.tag }}
@@ -628,7 +654,7 @@ jobs:
           sparse-checkout-cone-mode: false
       # Same roles and same writes as release.yml's maintainer path: templates
       # are created once and never replaced, the pointers only move forward.
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-publisher
           role-duration-seconds: 900
@@ -662,7 +688,7 @@ jobs:
           bash .github/scripts/publish-once.sh "$L"
           curl --proto =https -fsSL "https://$PUBLIC_BUCKET.s3.amazonaws.com/launch/$TAG/coderhelm.json" | cmp -s - "$d/coderhelm.json" \
             || { echo "::error::the template in S3 is not the signed coderhelm.json"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-release-latest
           role-duration-seconds: 900

@@ -107,6 +107,65 @@ async fn ok_or_body(
     }
 }
 
+/// What a text written into a public repository says when all of it came
+/// from a private one.
+pub const LEFT_OUT: &str =
+    "This concerns code in a private repository of the installation, so the details are left out here.";
+
+/// The repository (`owner/name`) a REST write goes to, from its URL.
+pub fn write_target(url: &str) -> Option<String> {
+    let rest = url.split("/repos/").nth(1)?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let name = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!("{owner}/{name}"))
+}
+
+/// A write's JSON as it may reach a public repository: every text a
+/// person reads there (a `body`, a `title`, a commit or dismissal
+/// `message`, each inline comment's `body`) with what work posting to that
+/// repository read in a private one taken out
+/// (`common::repo_reach::guard_public`). A private repository, or one
+/// nothing private was read for, gets the JSON as it was. Every POST,
+/// PATCH and PUT this client sends goes through here, so code, commits,
+/// pull requests, reviews, comments and releases are held alike.
+pub fn public_payload(installation: u64, url: &str, v: &serde_json::Value) -> serde_json::Value {
+    let Some(target) = write_target(url) else {
+        return v.clone();
+    };
+    if common::repo_reach::private_for(installation, &target).is_empty() {
+        return v.clone();
+    }
+    let mut out = v.clone();
+    let guard = |o: &mut serde_json::Map<String, serde_json::Value>| {
+        for key in ["body", "title", "message"] {
+            if let Some(t) = o.get(key).and_then(|t| t.as_str()) {
+                let kept = common::repo_reach::guard_public(installation, &target, t);
+                if kept != t {
+                    // A text left empty still says something true.
+                    let kept = if kept.trim().is_empty() {
+                        LEFT_OUT.to_string()
+                    } else {
+                        kept
+                    };
+                    o.insert(key.into(), serde_json::Value::String(kept));
+                }
+            }
+        }
+    };
+    if let Some(o) = out.as_object_mut() {
+        guard(o);
+        if let Some(cs) = o.get_mut("comments").and_then(|c| c.as_array_mut()) {
+            for c in cs {
+                if let Some(co) = c.as_object_mut() {
+                    guard(co);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A write's JSON as GitHub takes it: a `body` (and each inline comment's
 /// `body`) within GitHub's 65,536-character limit, fitted by
 /// `common::pr_body_fit` (required sections and CoderHelm's markers kept,
@@ -1791,13 +1850,27 @@ impl GitHubClient {
         Ok(resp.json().await?)
     }
 
+    /// Fills this process with the private reads kept for the repository a
+    /// write goes to (`common::repo_reach::refill`), so a write in a later
+    /// invocation than the read is held to it.
+    async fn refill_for(&self, url: &str) {
+        if let Some(target) = write_target(url) {
+            common::repo_reach::refill(self.installation_id, &target).await;
+        }
+    }
+
     async fn post(
         &self,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -1811,7 +1884,12 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.patch(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.patch(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -3746,6 +3824,111 @@ impl GitHubClient {
         Ok(true)
     }
 
+    /// Sets `path`'s mode on `branch` in one commit that changes nothing
+    /// else (`git_mode::mode_move` decides the entry): `Ok(None)` when the
+    /// path already has that mode, `Err` with why when the move is refused
+    /// or the branch moved meanwhile. `links`: a restore may put a symbolic
+    /// link back whose text is already exactly the source's.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_mode(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        path: &str,
+        want: SetModeTo<'_>,
+        message: &str,
+        links: bool,
+    ) -> Result<Option<(String, git_mode::ModeChange)>, String> {
+        let head = self
+            .get_ref(owner, repo, branch)
+            .await
+            .map_err(|e| format!("couldn't read `{branch}`: {e}"))?;
+        let current = self
+            .entries_at(owner, repo, &head, &[path])
+            .await
+            .map_err(|e| format!("couldn't read `{path}` on `{branch}`: {e}"))?
+            .remove(path);
+        let source = match want {
+            SetModeTo::Executable(_) => None,
+            SetModeTo::Like(rev) => self
+                .entries_at(owner, repo, rev, &[path])
+                .await
+                .map_err(|e| format!("couldn't read `{path}` at `{rev}`: {e}"))?
+                .remove(path),
+        };
+        let wanted = match want {
+            SetModeTo::Executable(x) => git_mode::Want::Executable(x),
+            SetModeTo::Like(_) => git_mode::Want::Like(source.as_ref()),
+        };
+        let Some(entry) = git_mode::mode_move(path, current.as_ref(), wanted, links)? else {
+            return Ok(None);
+        };
+        let change = git_mode::ModeChange {
+            path: path.to_string(),
+            from: current.map(|c| c.mode).unwrap_or_default(),
+            to: entry.mode.clone(),
+        };
+        let fail = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
+        let (tree, _) = self
+            .commit_tree_parents(owner, repo, &head)
+            .await
+            .map_err(fail)?;
+        let tree = self
+            .put_tree(owner, repo, &tree, &[(path.to_string(), Some(entry))])
+            .await
+            .map_err(fail)?;
+        let message = git_mode::with_trailer(message, std::slice::from_ref(&change));
+        let commit = self
+            .put_commit(owner, repo, &message, &tree, std::slice::from_ref(&head))
+            .await
+            .map_err(fail)?;
+        if !self
+            .fast_forward(owner, repo, branch, &head, &commit)
+            .await
+            .map_err(fail)?
+        {
+            return Err(format!(
+                "`{branch}` moved while `{path}`'s mode was being set; nothing was pushed"
+            ));
+        }
+        Ok(Some((commit, change)))
+    }
+
+    /// The merge base of `base` and `head` and the paths the comparison
+    /// changes (first page, up to 300), in one request.
+    pub async fn merge_base_and_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<(String, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}");
+        let data = self.get(&url).await?;
+        let mb = data["merge_base_commit"]["sha"]
+            .as_str()
+            .ok_or("the comparison named no merge base")?
+            .to_string();
+        let files: Vec<String> = data["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f["filename"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if files.len() >= COMPARE_FILES_PAGE {
+            tracing::warn!(
+                owner,
+                repo,
+                files = files.len(),
+                "The comparison lists one page of files; paths past it aren't read"
+            );
+        }
+        Ok((mb, files))
+    }
+
     /// Moves `branch` to `to` only if it still points at `lease`: `false`
     /// (nothing moved) when someone pushed since.
     pub async fn move_with_lease(
@@ -3947,7 +4130,11 @@ impl GitHubClient {
                 body["sha"] = serde_json::json!(s);
             }
             let headers = self.auth_headers().await?;
-            let mut req = self.http.put(&url).json(&body);
+            self.refill_for(&url).await;
+            let mut req =
+                self.http
+                    .put(&url)
+                    .json(&public_payload(self.installation_id, &url, &body));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
@@ -4609,6 +4796,27 @@ impl GitHubClient {
         Ok(v["data"].clone())
     }
 
+    /// [`Self::graphql_read`] that keeps what GitHub answered beside its
+    /// errors: a field the installation's permissions don't cover comes
+    /// back null with a `FORBIDDEN` error naming its path, and the rest of
+    /// the page is still good. The errors are returned with the data; only
+    /// an answer with no data at all is an error.
+    pub async fn graphql_read_partial(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let read = common::live::graphql::check_read_only(query).map_err(|e| e.message)?;
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({ "query": read.text, "variables": variables }),
+            )
+            .await?;
+        common::pr_record::split_graphql(v).map_err(Into::into)
+    }
+
     // ─── Pull requests ─────────────────────────────────────────
 
     /// Get a single pull request.
@@ -5167,10 +5375,12 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
-        let mut req = self
-            .http
-            .put(&url)
-            .json(&serde_json::json!({ "body": body }));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({ "body": body }),
+        ));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -5254,10 +5464,15 @@ impl GitHubClient {
             "{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
         );
         let headers = self.auth_headers().await?;
-        let mut req = self.http.put(&url).json(&serde_json::json!({
-            "message": message,
-            "event": "DISMISS",
-        }));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({
+                "message": message,
+                "event": "DISMISS",
+            }),
+        ));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -5276,10 +5491,12 @@ impl GitHubClient {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}");
         let headers = self.auth_headers().await?;
-        let mut req = self
-            .http
-            .put(&url)
-            .json(&bounded_payload(&serde_json::json!({ "body": body })));
+        self.refill_for(&url).await;
+        let mut req = self.http.put(&url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({ "body": body }),
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -6313,7 +6530,12 @@ impl GitHubClient {
         body: &serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(url).json(&bounded_payload(body));
+        self.refill_for(url).await;
+        let mut req = self.http.post(url).json(&bounded_payload(&public_payload(
+            self.installation_id,
+            url,
+            body,
+        )));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -6768,6 +6990,18 @@ pub struct DirEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub path: String,
+}
+
+/// The most files GitHub's comparison lists in one reply.
+pub const COMPARE_FILES_PAGE: usize = 300;
+
+/// What [`GitHubClient::set_mode`] sets a path to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetModeTo<'a> {
+    /// An executable file (true) or a plain file (false).
+    Executable(bool),
+    /// The mode the path has at this ref.
+    Like(&'a str),
 }
 
 /// A path's entry in a git tree: its mode, type (`blob`, `commit` for a
@@ -7740,7 +7974,16 @@ mod body_limit_tests {
         for send in ["async fn post(", "async fn patch(", "async fn post_empty("] {
             let at = src.find(send).unwrap();
             let rest = &src[at..at + 600];
-            assert!(rest.contains("bounded_payload(body)"), "{send}");
+            // Bounded, and held for a public repository first.
+            let flat: String = rest.split_whitespace().collect();
+            assert!(flat.contains("self.refill_for(url).await;"), "{send}");
+            assert!(
+                flat.contains("bounded_payload(body)")
+                    || flat.contains(
+                        "bounded_payload(&public_payload(self.installation_id,url,body,))"
+                    ),
+                "{send}"
+            );
         }
     }
 }

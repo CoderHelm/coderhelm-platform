@@ -374,8 +374,9 @@ def decide(now_utc, settings, current, releases, state, model_check=None, last_i
     quiet = {"action": "notify" if notify else "none", "version": v}
     if v in (state.get("failed_versions") or []):
         return {**quiet, "reason": "this version failed before; an admin can retry it"}
-    if blocking(model_check, v):
-        return {**quiet, "reason": "a model this release calls was refused; checking again daily"}
+    hold = check_hold(model_check, v)
+    if hold:
+        return {**quiet, "reason": hold[1], "check": hold[0]}
     if not settings["auto"]:
         return {**quiet, "reason": "auto-update is off"}
     if latest["breaking"] and settings["majors"] == "ask":
@@ -1929,11 +1930,34 @@ def invoke_worker(env, payload):
     return json.loads(r["Payload"].read() or b"{}")
 
 
+# Why the release check holds an update, by what it is: a wait (the
+# release's signature still being checked) passes by itself within minutes;
+# a check that didn't finish is started again; only a model the release
+# calls that was refused needs a person, and is told once.
+CHECK_PENDING = "waiting for the release check; trying again next hour"
+CHECK_STALLED = "the release check didn't finish; starting it again, trying again next hour"
+CHECK_REFUSED = "a model this release calls was refused; checking again daily"
+
+
+def check_hold(record, version):
+    """(kind, reason) when the check for `version` holds the update, else
+    None. kind: "pending" (still checking), "stalled" (didn't finish, started
+    again) or "refused" (a model the release calls was refused)."""
+    if not record or record.get("version") != version:
+        return None
+    if failures(record, required=True) and not record.get("pending"):
+        return "refused", CHECK_REFUSED
+    if record.get("stalled"):
+        return "stalled", CHECK_STALLED
+    if record.get("pending"):
+        return "pending", CHECK_PENDING
+    return None
+
+
 def blocking(record, version):
-    """True when the check for `version` found a model the release calls
-    refused, or hasn't run yet because the release's signature is being checked."""
-    return bool(record and record.get("version") == version
-                and (record.get("pending") or record.get("stalled") or failures(record, required=True)))
+    """True when the check for `version` holds the update (check_hold): a
+    model the release calls was refused, or the check hasn't finished."""
+    return check_hold(record, version) is not None
 
 
 def failures(record, required=None):
@@ -2115,7 +2139,9 @@ def checked(record):
 
 
 def notify_blocked(store, env, record):
-    if record.get("notified") or not failures(record, required=True):
+    """Tells the admins once that a model the release calls was refused.
+    Never for a check that is still running or didn't finish: that is a wait."""
+    if record.get("notified") or record.get("pending") or record.get("stalled") or not failures(record, required=True):
         return
     notify_once(store, f"blocked:{record.get('version')}", checked(record),
                 f"update to {record['version']} needs your OK", blocked_text(record, env), env, what="blocked", version=record.get("version"),
@@ -6976,7 +7002,9 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             close_window(env)
         rel, latest, behind = releases(CACHE_SECONDS)
         mc = store.get("MODEL_CHECK")
-        # First sight of a release, and daily while a model is refused.
+        # A check that didn't finish is started over by this one, and the reason says so.
+        stalled = bool(latest and mc and mc.get("version") == latest["version"] and mc.get("stalled"))
+        # First sight of a release, every hour while its check runs, and daily while a model is refused.
         if latest and not running(state, now) and needs_check(mc, latest["version"], now):
             mc = model_check(store, env, now, latest["version"], repo, probe)
             notify_blocked(store, env, mc)
@@ -6990,6 +7018,8 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
             d = {"action": "none", "version": behind["version"], "reason": behind["reason"]}
         else:
             d = decide(now, settings, current, rel, state, mc, last_install=last_install_at(store))
+            if stalled and d.get("check") == "pending":
+                d = dict(d, reason=CHECK_STALLED, check="stalled")
         if d["action"] in ("notify", "update") and state.get("notified_version") != d.get("version"):
             # Seen once. No email: Settings, System shows a new release
             # (a major one too), and the digest sums them up.
@@ -6999,10 +7029,11 @@ def handle(event, env, store, now, fetch=fetch_releases, probe=None, hint=None, 
         if d["action"] == "update":
             # Proven again right before applying, whatever the last check said.
             mc = model_check(store, env, now, d["version"], repo, probe)
-            if blocking(mc, d["version"]):
+            hold = check_hold(mc, d["version"])
+            if hold:
+                # Only a refused model is told (once); a check still running is a wait.
                 notify_blocked(store, env, mc)
-                d = {"action": "none", "version": d["version"],
-                     "reason": "a model this release calls was refused; checking again daily"}
+                d = {"action": "none", "version": d["version"], "reason": hold[1], "check": hold[0]}
             else:
                 try:
                     started = begin(store, env, now, d["version"], "auto", "update", scheduled=True) or {}

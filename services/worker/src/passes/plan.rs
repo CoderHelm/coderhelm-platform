@@ -923,6 +923,19 @@ Then the ```fix_location.json block described above."#,
         }
         None => prompt,
     };
+    // The installation's contract index in short: what the likely files
+    // expose to the team's other repositories and use from them (`xrepo`).
+    let prompt = match graphs.contracts() {
+        Some(c) => {
+            let likely: Vec<String> = found
+                .iter()
+                .flat_map(|(_, hits)| hits.iter())
+                .filter_map(|h| h.lines().next().map(|p| p.trim().to_string()))
+                .collect();
+            format!("{prompt}{}", c.planner_section(&likely))
+        }
+        None => prompt,
+    };
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =
@@ -1126,6 +1139,22 @@ Then the ```fix_location.json block described above."#,
         back.extend(m.plan_gaps(
             &super::run_map::planned(&default_repo, &draft.tasks, &groups),
             &draft.design,
+        ));
+    }
+    // A plan whose files carry contracts other repositories use changes
+    // those repositories too, or says how it stays compatible (`xrepo`).
+    if let Some(c) = graphs.contracts() {
+        let groups: Vec<(String, String)> = draft
+            .repo_tasks
+            .iter()
+            .map(|r| (format!("{}/{}", r.owner, r.name), r.tasks.clone()))
+            .collect();
+        let mut work: Vec<String> = vec![default_repo.clone()];
+        work.extend(groups.iter().map(|(r, _)| r.clone()));
+        back.extend(c.plan_gaps(
+            &super::run_map::planned(&default_repo, &draft.tasks, &groups),
+            &draft.design,
+            &work,
         ));
     }
     // The repository's files, once the repository is settled (`check_files`:

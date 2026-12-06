@@ -172,6 +172,12 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("get_diff", Risk::Read),
     ("github_history", Risk::Read),
     ("search_org", Risk::Read),
+    // Every repository of the team's installation, offered to every agent
+    // (`repo_reach`).
+    ("list_repos", Risk::Read),
+    ("read_repo_file", Risk::Read),
+    ("search_repo", Risk::Read),
+    ("find_consumers", Risk::Read),
     ("github__read_file", Risk::Read),
     ("github__search_code", Risk::Read),
     ("github__list_directory", Risk::Read),
@@ -262,6 +268,7 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("edit_file", Risk::Write),
     ("batch_write", Risk::Write),
     ("restore_file", Risk::Write),
+    ("set_mode", Risk::Write),
     ("run_codegen", Risk::Write),
     ("run_checks", Risk::Write),
     ("reproduce_on_base", Risk::Write),
@@ -446,6 +453,15 @@ mod tests {
         );
         assert_eq!(kind_of("github__read_file").0, CallKind::Tool);
         assert_eq!(kind_of("confluence_append").0, CallKind::Outbound);
+    }
+
+    /// The cross-repository tools every agent is offered are reads the
+    /// engine knows (their names are constants, out of the scan below).
+    #[test]
+    fn cross_repo_tools_are_reads() {
+        for t in crate::repo_reach::TOOLS {
+            assert_eq!(Builtin.risk(t), Some(Risk::Read), "{t}");
+        }
     }
 
     #[test]

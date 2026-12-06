@@ -760,6 +760,25 @@ pub async fn run(
         &mut tools,
         &mut full_system,
     );
+    // The code in the team's other repositories that uses what this work
+    // changes, read up front (`xrepo`): the coder, and every CI and fix
+    // round through here, starts knowing its consumers.
+    let related = match graphs.contracts() {
+        Some(c) => {
+            let groups: Vec<(String, String)> = plan
+                .repo_tasks
+                .iter()
+                .map(|r| (format!("{}/{}", r.owner, r.name), r.tasks.clone()))
+                .collect();
+            let files = super::run_map::planned(
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                &plan.tasks,
+                &groups,
+            );
+            c.coder_context(github, &files).await
+        }
+        None => String::new(),
+    };
     // `check_url` on the team's own public pages.
     let web = super::web_check::WebCheck::load(
         state,
@@ -956,6 +975,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
+    let prompt = format!("{prompt}{related}");
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =
@@ -2031,6 +2051,7 @@ fn all_tools() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
+        super::mode_repair::set_mode_tool(),
     ]
 }
 
@@ -2356,7 +2377,7 @@ fn checks_outcome(passed: bool, codes: &[Option<i32>]) -> LogOutcome {
 fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "batch_write" | "restore_file"
+        "write_file" | "edit_file" | "batch_write" | "restore_file" | "set_mode"
     )
 }
 
@@ -3092,11 +3113,53 @@ impl<'a> WriteToolExecutor<'a> {
                     .insert(format!("{}:{}", self.branch, path), content.clone())
                     .await;
                 self.task_tracker.mark_files_done(&[path]).await;
+                // The mode comes from the same ref as the bytes.
+                let mode = super::mode_repair::restore_mode(
+                    self.github,
+                    (&self.owner, &self.repo, &self.branch),
+                    path,
+                    from_ref,
+                    &self.commit_message(&format!("Restore the mode of {path} from {from_ref}")),
+                )
+                .await
+                .unwrap_or_default();
                 note(LogOutcome::ok(format!("restored from {from_ref}")));
                 Ok(json!(format!(
-                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context",
+                    "Restored {path} from '{from_ref}' ({} bytes) — exact copy, content not loaded into context.{mode}",
                     content.len()
                 )))
+            }
+            super::mode_repair::SET_MODE => {
+                let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if is_protected_path(path) {
+                    note(LogOutcome::soft_fail(
+                        "mode not set: a protected CI/CD file",
+                    ));
+                    return Ok(json!(format!(
+                        "Cannot modify {path}: CI/CD workflow files are protected."
+                    )));
+                }
+                let message = self.commit_message(&format!("Set the mode of {path}"));
+                match super::mode_repair::set_mode_call(
+                    self.github,
+                    (&self.owner, &self.repo, &self.branch, &self.base_branch),
+                    input,
+                    &message,
+                )
+                .await
+                {
+                    Ok(said) => {
+                        if said.starts_with("Committed") {
+                            self.mark_written(path.to_string());
+                        }
+                        note(LogOutcome::ok("mode set"));
+                        Ok(json!(said))
+                    }
+                    Err(why) => {
+                        note(LogOutcome::soft_fail(format!("mode not set: {path}")));
+                        Ok(json!(why))
+                    }
+                }
             }
             "run_checks" => self.run_checks_impl().await,
             "run_codegen" => self.run_codegen_impl().await,

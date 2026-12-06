@@ -5,7 +5,7 @@
         [--commit SHA] [--version vX.Y.Z] [--evidence FILE] [--min-gap-hours H] \\
         [--due-file FILE] --notes-dir DIR [--github-output "$GITHUB_OUTPUT"]
     python3 .github/scripts/auto_release.py follow-up --repo OWNER/NAME \\
-        [--record FILE] [--github-output "$GITHUB_OUTPUT"]
+        [--record FILE] [--wait-minutes M] [--github-output "$GITHUB_OUTPUT"]
 
 Run in a full clone of main (all tags fetched). Two update channels
 (docs/self-host/updates.md, "Channels"):
@@ -75,18 +75,30 @@ refuse it), so it neither sets the base nor blocks the plan; the version
 skips past its name instead. The tag it names never exists yet: a tag is
 never re-cut or moved.
 
-follow-up (.github/workflows/beta-follow-up.yml, every 30 minutes) reads the
-newest skip record (the "beta-due" artifact of a run of auto-release.yml on
-main, or --record) and says due=true once its time has come, while the
-commit it skipped is in no release yet and no run of auto-release.yml is
-queued or running; that workflow then starts auto-release.yml in mode
-beta-after-deploy, which plans again with the gap, so a follow-up never cuts
-a second beta within it and a commit released meanwhile is skipped. A record
-older than FOLLOW_UP_HOURS past its time is left to the nightly.
+follow-up (.github/workflows/beta-follow-up.yml) reads a skip record and
+says due=true once its time has come, while the commit it skipped is in no
+release yet and no run of auto-release.yml is queued or running; that
+workflow then starts auto-release.yml in mode beta-after-deploy, which plans
+again with the gap, so a follow-up never cuts a second beta within it and a
+commit released meanwhile is skipped. A record older than FOLLOW_UP_HOURS
+past its time is left to the nightly. Two ways it runs:
+
+  the waiter   the run that skipped starts beta-follow-up.yml with its own
+               record (--record) and --wait-minutes: it sleeps until the
+               record is due, checks, and while a run of auto-release.yml is
+               queued or running checks again every POLL_SECONDS. When the
+               minutes run out first it writes again=true, and the workflow
+               starts a new waiter with the same record. So the beta never
+               waits on GitHub's schedule. A newer skip's waiter replaces it;
+  the backstop every 30 minutes (when GitHub runs the schedule), or by
+               hand: one check of the newest record (the "beta-due" artifact
+               of a run of auto-release.yml on main).
 
 Outputs (GITHUB_OUTPUT): releases (a JSON list of {kind, channel, tag,
 commit, previous, stable_tag, beta}), count, summary, and due (when the gap
-ends) on a skip for the gap; follow-up writes due (true or false) and why. Notes for each release
+ends) and due_record (the skip record, JSON) on a skip for the gap;
+follow-up writes due (true or false), why, and again (true when a waiter ran
+out of minutes before an answer). Notes for each release
 go to DIR/<tag>.md. Only the standard library is used; git and gh must be on
 PATH.
 """
@@ -98,6 +110,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +129,9 @@ STABLE_END = "-----END CODERHELM STABLE ATTESTATION-----"
 DUE_ARTIFACT = "beta-due"
 DUE_MARGIN = timedelta(minutes=1)
 FOLLOW_UP_HOURS = 24
+# How often a waiter checks again while a run of auto-release.yml is queued or
+# running.
+POLL_SECONDS = 120
 
 # What a self-host release is built from (.github/workflows/release.yml, build
 # job): the Rust Lambdas (services/), the MCP proxy and the updater (lambda/),
@@ -512,29 +528,54 @@ def skip_record(commit, published, now, hours):
 
 
 def follow_up(record, now, released_in, busy=False):
-    """Whether the follow-up starts the beta a skip left: {due, reason}.
+    """Whether the follow-up starts the beta a skip left: {due, reason, wait}.
 
     record       the newest skip record ({commit, skipped_at, due}), or None;
     released_in  f(commit, skipped_at) -> the release tag that already holds
                  the commit (published since the skip), or None;
-    busy         a run of auto-release.yml is queued or running: it plans
-                 again itself, and a new run would only replace a queued one.
+    busy         a run of auto-release.yml is queued or running (a bool, or
+                 f() -> bool, asked only when it matters): it plans again
+                 itself, and a new run would only replace a queued one.
+    wait         seconds after which checking again may answer otherwise
+                 (not due yet, or busy); None when the answer is final.
     """
     if not record:
-        return {"due": False, "reason": "no beta was skipped for the gap"}
+        return {"due": False, "reason": "no beta was skipped for the gap", "wait": None}
     commit, due, skipped = record.get("commit"), _when(record.get("due")), _when(record.get("skipped_at"))
     if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)) or not due or not skipped:
-        return {"due": False, "reason": "the skip record can't be read"}
+        return {"due": False, "reason": "the skip record can't be read", "wait": None}
     if now < due:
-        return {"due": False, "reason": "%s waits for the gap: due at %s" % (commit[:12], _iso(due))}
+        return {"due": False, "reason": "%s waits for the gap: due at %s" % (commit[:12], _iso(due)),
+                "wait": max(1, int((due - now).total_seconds() + 0.999))}
     if now > due + timedelta(hours=FOLLOW_UP_HOURS):
-        return {"due": False, "reason": "%s was due at %s, over %d hours ago: left to the nightly" % (commit[:12], _iso(due), FOLLOW_UP_HOURS)}
+        return {"due": False, "reason": "%s was due at %s, over %d hours ago: left to the nightly" % (commit[:12], _iso(due), FOLLOW_UP_HOURS),
+                "wait": None}
     tag = released_in(commit, skipped)
     if tag:
-        return {"due": False, "reason": "%s is already released in %s" % (commit[:12], tag)}
-    if busy:
-        return {"due": False, "reason": "%s is due, but a run of auto-release.yml is queued or running: the next check starts it" % commit[:12]}
-    return {"due": True, "reason": "%s was skipped for the gap and is due since %s" % (commit[:12], _iso(due))}
+        return {"due": False, "reason": "%s is already released in %s" % (commit[:12], tag), "wait": None}
+    if busy() if callable(busy) else busy:
+        return {"due": False, "reason": "%s is due, but a run of auto-release.yml is queued or running: checked again later" % commit[:12],
+                "wait": POLL_SECONDS}
+    return {"due": True, "reason": "%s was skipped for the gap and is due since %s" % (commit[:12], _iso(due)), "wait": None}
+
+
+def wait_for_due(record, released_in, busy, clock, sleep, minutes):
+    """follow_up, checked again as long as waiting may change its answer, for
+    at most `minutes` (a waiter). {due, reason, again}: again is True when the
+    minutes ran out before a final answer, so a new waiter carries on.
+
+    clock  f() -> now (an aware datetime); sleep  f(seconds).
+    """
+    end = clock() + timedelta(minutes=minutes)
+    while True:
+        now = clock()
+        r = follow_up(record, now, released_in, busy)
+        if r["wait"] is None:
+            return {"due": r["due"], "reason": r["reason"], "again": False}
+        left = (end - now).total_seconds()
+        if left <= 0:
+            return {"due": False, "reason": r["reason"] + "; this waiter's time is up, a new one carries on", "again": True}
+        sleep(min(r["wait"], left))
 
 
 def _api_json(path):
@@ -633,6 +674,8 @@ def main(argv):
     f = sub.add_parser("follow-up")
     f.add_argument("--repo", required=True)
     f.add_argument("--record", help="the skip record (JSON); default: the newest %s artifact" % DUE_ARTIFACT)
+    f.add_argument("--wait-minutes", type=float, default=0,
+                   help="a waiter: check again until the record's answer is final, for at most this long")
     f.add_argument("--github-output")
     p = sub.add_parser("plan")
     p.add_argument("--repo", required=True)
@@ -701,6 +744,7 @@ def main(argv):
             f.write("summary=%s\n" % " ".join(summary.split()))
             if due:
                 f.write("due=%s\n" % due["due"])
+                f.write("due_record=%s\n" % json.dumps(due, separators=(",", ":")))
     if failed:
         print("::error::" + summary, file=sys.stderr)
         return 1
@@ -717,11 +761,20 @@ def main_follow_up(a):
             record = None
     else:
         record = _due_record(a.repo)
-    r = follow_up(record, now, lambda c, since: _released_in(a.repo, c, since), busy=_busy(a.repo) if record else False)
+    released = lambda c, since: _released_in(a.repo, c, since)  # noqa: E731
+    busy = lambda: _busy(a.repo)  # noqa: E731
+    if a.wait_minutes > 0:
+        def sleep(s):
+            print("follow-up: checking again in %d second(s)" % s, flush=True)
+            time.sleep(s)
+        r = wait_for_due(record, released, busy, lambda: datetime.now(timezone.utc), sleep, a.wait_minutes)
+    else:
+        r = follow_up(record, now, released, busy)
     print("follow-up: " + r["reason"])
     if a.github_output:
         with open(a.github_output, "a", encoding="utf-8") as f:
             f.write("due=%s\n" % ("true" if r["due"] else "false"))
+            f.write("again=%s\n" % ("true" if r.get("again") else "false"))
             f.write("reason=%s\n" % " ".join(r["reason"].split()))
     return 0
 

@@ -463,16 +463,50 @@ where
     P: Fn(Status, Option<i64>) -> PF,
     PF: std::future::Future<Output = Result<bool, String>>,
 {
-    for _ in 0..5 {
+    match write_versioned(5, read, put, change).await? {
+        Some(Versioned::Written(next)) => Ok(Updated::Written(next)),
+        Some(Versioned::Kept(cur)) => Ok(Updated::Kept(cur)),
+        None => Err("the map's build status kept changing; try again".into()),
+    }
+}
+
+/// What a versioned write came to.
+pub(crate) enum Versioned<T> {
+    /// The new value was written.
+    Written(T),
+    /// The change didn't apply to the value as it is, which is kept.
+    Kept(Option<T>),
+}
+
+/// The one versioned-write loop in `common`: `read` gives the value and
+/// its version, `change` the next value (or `None` to keep it), and `put`
+/// writes it conditioned on the version read (`Ok(false)` when another
+/// write came first, which reads again and asks `change` again). `Ok(None)`
+/// when every one of `tries` lost the race: nothing was written, and the
+/// stored value is the other writer's.
+pub(crate) async fn write_versioned<T, R, RF, P, PF>(
+    tries: usize,
+    read: R,
+    put: P,
+    change: impl Fn(Option<&T>) -> Option<T>,
+) -> Result<Option<Versioned<T>>, String>
+where
+    T: Clone,
+    R: Fn() -> RF,
+    RF: std::future::Future<Output = Result<(Option<T>, Option<i64>), String>>,
+    P: Fn(T, Option<i64>) -> PF,
+    PF: std::future::Future<Output = Result<bool, String>>,
+{
+    for _ in 0..tries {
         let (cur, version) = read().await?;
         let Some(next) = change(cur.as_ref()) else {
-            return Ok(Updated::Kept(cur));
+            return Ok(Some(Versioned::Kept(cur)));
         };
         if put(next.clone(), version).await? {
-            return Ok(Updated::Written(next));
+            return Ok(Some(Versioned::Written(next)));
         }
     }
-    Err("the map's build status kept changing; try again".into())
+    Ok(None)
 }
 
 /// Writes `next` if the status is still at `version` (`Ok(false)` if not).

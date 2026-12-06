@@ -622,6 +622,9 @@ pub async fn run(
     msg: GraphIndexMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use common::code_graph::{self as cg, BuildState};
+    if msg.contracts_only {
+        return contracts_pass(state, msg).await;
+    }
     let table = &state.config.settings_table_name;
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     if !cg::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
@@ -696,6 +699,17 @@ async fn index_pass(
     let snapshot = crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&bytes)?;
     let all_paths: Vec<String> = snapshot.tree().await;
     let file_set: HashSet<String> = all_paths.iter().cloned().collect();
+
+    // The installation's contract index follows the same pass
+    // (`common::contracts`): a first build reads every file, a push only
+    // the changed ones.
+    let branch_head = GithubBranch {
+        github: &github,
+        owner,
+        repo,
+        branch: &branch,
+    };
+    refresh_contracts(state, &msg, &snapshot, &all_paths, &head, &branch_head).await;
 
     // Which files to (re)extract this pass.
     let targets: Vec<String> = match &msg.changed_files {
@@ -937,6 +951,286 @@ async fn index_pass(
     Ok(())
 }
 
+/// Brings the repository's record in the installation's contract index
+/// (`common::contracts`) to `head`: on a push, only the changed files'
+/// entries are replaced (a deleted file's go); a first build, or a push to
+/// a repository with no record yet, reads every file. A package this pass
+/// newly exposes has the repositories that depend on it read again in
+/// full, at most [`REQUEUE_CAP`], so their imports of it are kept.
+async fn refresh_contracts(
+    state: &WorkerState,
+    msg: &GraphIndexMessage,
+    snapshot: &crate::clients::repo_snapshot::RepoSnapshot,
+    all_paths: &[String],
+    head: &str,
+    branch: &dyn common::contracts::BranchHead,
+) {
+    use common::contracts as xc;
+    let table = &state.config.settings_table_name;
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let team = xc::team_index(&state.dynamo, table, &msg.team_id).await;
+    let exposed: std::collections::BTreeSet<String> = team
+        .as_ref()
+        .map(|i| i.exposed_packages())
+        .unwrap_or_default();
+    let stored = match &msg.changed_files {
+        Some(_) => xc::load_record(&state.dynamo, table, &msg.team_id, &repo).await,
+        None => None,
+    };
+    // A push onto a record read at some commit touches only its files;
+    // anything else (no record, or one emptied when the graph was turned
+    // off) is a full read, whose tree also says which files are gone.
+    let (record, files, tree): (xc::Record, Vec<String>, Option<_>) =
+        match (stored, &msg.changed_files) {
+            (Some(r), Some(changed)) if !r.commit.is_empty() => (r, changed.clone(), None),
+            _ => (
+                xc::Record {
+                    repo: repo.clone(),
+                    ..Default::default()
+                },
+                all_paths.to_vec(),
+                Some(all_paths.iter().cloned().collect()),
+            ),
+        };
+    let before: std::collections::BTreeSet<String> =
+        record.packages().into_iter().map(|(p, _)| p).collect();
+    let mut scanned: Vec<String> = Vec::new();
+    let mut fresh = Vec::new();
+    for path in files
+        .iter()
+        .filter(|p| xc::scans(p))
+        .take(xc::MAX_SCAN_FILES)
+    {
+        scanned.push(path.clone());
+        let Some(src) = snapshot.read_file(path).await else {
+            continue; // deleted or binary: its entries go
+        };
+        fresh.extend(xc::extract(path, &src, &|p| exposed.contains(p)));
+    }
+    // Written only at the branch's current head: a pass whose head moved
+    // (forward, or reset back) reads what changed and writes there, and the
+    // write is conditioned on the record's version, so a pass on the same
+    // repository that wrote in between keeps its entries
+    // (`common::contracts::write_pass`).
+    let mut pass = xc::Pass {
+        repo: repo.clone(),
+        commit: head.to_string(),
+        replaced: scanned.clone(),
+        fresh,
+        tree,
+    };
+    let store = xc::DynamoRecords {
+        dynamo: &state.dynamo,
+        table,
+    };
+    let keep = |p: &str| exposed.contains(p);
+    let record = match xc::write_pass(&store, branch, &msg.team_id, &mut pass, &keep).await {
+        Ok(xc::Wrote::Saved(r)) => r,
+        Ok(xc::Wrote::Conflict) => {
+            warn!(repo = %repo, tries = xc::WRITE_TRIES, "Contract index: other passes or a moving branch kept this pass from writing; it wrote nothing and the stored record is intact");
+            return;
+        }
+        Err(e) => {
+            // What changed since this pass's head couldn't be told: the
+            // repository is read again in full at its head.
+            warn!(repo = %repo, error = %e, "Contract index: the record could not be written; a full read is queued");
+            queue_contract_read(state, &msg.team_id, &repo, msg.installation_id).await;
+            return;
+        }
+    };
+    info!(repo = %repo, files = scanned.len(), entries = record.entries.len(), "Contract index: repository brought to its head");
+    let Some(team) = team else {
+        return;
+    };
+    // Dependents are read for their contracts only, whatever state their
+    // graph is in.
+    for other in xc::dependents_of_new(&team, &record, &before, &exposed, REQUEUE_CAP) {
+        queue_contract_read(state, &msg.team_id, &other, msg.installation_id).await;
+    }
+}
+
+/// Queues a read of `repo`'s contracts only (`GraphIndexMessage::
+/// contracts_only`), unless one is queued already (`common::contracts::
+/// mark_read_queued`, which never reads the graph's own status). Returns
+/// whether this call queued it.
+pub async fn queue_contract_read(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    installation_id: u64,
+) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if state.config.ticket_queue_url.is_empty() {
+        return false;
+    }
+    let table = &state.config.settings_table_name;
+    match common::contracts::mark_read_queued(&state.dynamo, table, team_id, repo).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            warn!(error = %e, repo, "Contract index: could not mark a read queued");
+            return false;
+        }
+    }
+    let installation_id = if installation_id > 0 {
+        installation_id
+    } else {
+        team_installation_id(state, team_id).await.unwrap_or(0)
+    };
+    let msg = crate::models::WorkerMessage::GraphIndex(GraphIndexMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        branch: String::new(),
+        changed_files: None,
+        contracts_only: true,
+    });
+    let sent = match (installation_id, serde_json::to_string(&msg)) {
+        (0, _) => Err("no GitHub installation for the team".to_string()),
+        (_, Ok(body)) => state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (_, Err(e)) => Err(e.to_string()),
+    };
+    match sent {
+        Ok(()) => {
+            info!(repo, "Contract index: read queued");
+            true
+        }
+        Err(e) => {
+            warn!(error = %e, repo, "Contract index: could not queue a read");
+            common::contracts::unmark_read_queued(&state.dynamo, table, team_id, repo).await;
+            false
+        }
+    }
+}
+
+/// A contracts-only read: the repository's contracts in full, its graph
+/// and build status untouched. A repository whose graph was turned off
+/// gets an empty record, so it isn't queued again.
+async fn contracts_pass(
+    state: &WorkerState,
+    msg: GraphIndexMessage,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let table = &state.config.settings_table_name;
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    if !common::code_graph::is_enabled(&state.dynamo, table, &msg.team_id, &repo).await {
+        // Emptied, with no commit: once the graph is on again, its first
+        // read writes every file as the head has it.
+        let store = common::contracts::DynamoRecords {
+            dynamo: &state.dynamo,
+            table,
+        };
+        if let common::contracts::Wrote::Conflict =
+            common::contracts::write_off(&store, &msg.team_id, &repo).await?
+        {
+            warn!(repo = %repo, "Contract index: another pass kept writing this record; it is left as it is");
+        }
+        return Ok(());
+    }
+    let github = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    )?;
+    let branch = if msg.branch.is_empty() {
+        github
+            .get_default_branch(&msg.repo_owner, &msg.repo_name)
+            .await?
+    } else {
+        msg.branch.clone()
+    };
+    let head = github
+        .get_ref(&msg.repo_owner, &msg.repo_name, &branch)
+        .await?;
+    let bytes = github
+        .download_tarball(&msg.repo_owner, &msg.repo_name, &head)
+        .await?;
+    let snapshot = crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&bytes)?;
+    let all_paths: Vec<String> = snapshot.tree().await;
+    let full = GraphIndexMessage {
+        changed_files: None,
+        ..msg
+    };
+    let branch_head = GithubBranch {
+        github: &github,
+        owner: &full.repo_owner,
+        repo: &full.repo_name,
+        branch: &branch,
+    };
+    refresh_contracts(state, &full, &snapshot, &all_paths, &head, &branch_head).await;
+    Ok(())
+}
+
+/// A repository's branch on GitHub, as the contract index follows it.
+struct GithubBranch<'a> {
+    github: &'a GitHubClient,
+    owner: &'a str,
+    repo: &'a str,
+    branch: &'a str,
+}
+
+impl common::contracts::BranchHead for GithubBranch<'_> {
+    fn head(&self) -> common::contracts::StoreFut<'_, Result<String, String>> {
+        Box::pin(async move {
+            self.github
+                .get_ref(self.owner, self.repo, self.branch)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn changed<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> common::contracts::StoreFut<'a, Result<common::contracts::Changed, String>> {
+        Box::pin(async move {
+            // Both ways: a branch moved forward, reset back, or both. A
+            // rename or copy names its old path too, so a renamed file's
+            // old entries go (`common::contracts::compare_paths`).
+            let mut paths: std::collections::BTreeSet<String> = Default::default();
+            for (a, b) in [(from, to), (to, from)] {
+                let compare = self
+                    .github
+                    .get_diff(self.owner, self.repo, a, b)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let files = common::contracts::compare_paths(&compare)
+                    .ok_or("too many files changed to compare")?;
+                paths.extend(files);
+            }
+            let mut out = Vec::new();
+            for p in paths
+                .into_iter()
+                .filter(|p| common::contracts::scans(p))
+                .take(common::contracts::MAX_SCAN_FILES)
+            {
+                let src = self
+                    .github
+                    .read_file_if_exists(self.owner, self.repo, &p, to)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                out.push((p, src));
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Repositories read again at most when one pass newly exposes a package.
+const REQUEUE_CAP: usize = 10;
+
 // ─── Query API (what the agent's tools call) ────────────────────────────────
 
 /// A handle to one repo's built graph (see [`availability`]).
@@ -1175,6 +1469,9 @@ pub fn offer(
     if let Some(m) = graphs.map() {
         system.push_str(&m.prompt_line(role));
     }
+    if let Some(c) = graphs.contracts() {
+        system.push_str(&c.prompt_line(role));
+    }
     true
 }
 
@@ -1252,6 +1549,7 @@ pub async fn queue_full_index(
         repo_name: name.to_string(),
         branch: String::new(),
         changed_files: None,
+        contracts_only: false,
     });
     let sent = match (installation_id, serde_json::to_string(&msg)) {
         (0, _) => Err("no GitHub installation for the team".to_string()),
@@ -1348,6 +1646,9 @@ pub struct RepoGraphs {
     /// The team's app map for this step (`run_map`): its lookups ride with
     /// the graph's, so every agent that reads code gets them the same way.
     map: Option<super::run_map::RunMap>,
+    /// The installation's contract index for this step (`xrepo`): which
+    /// other repositories expose and use what the work touches.
+    contracts: Option<super::xrepo::RunContracts>,
 }
 
 impl RepoGraphs {
@@ -1391,6 +1692,7 @@ impl RepoGraphs {
             run: common::live::store::RunRef::default(),
             others: tokio::sync::Mutex::new(HashMap::new()),
             map: None,
+            contracts: None,
         }
     }
 
@@ -1400,11 +1702,32 @@ impl RepoGraphs {
         self
     }
 
-    /// Reads the team's app map for this step and adds it (nothing when
-    /// there is none, or it is stale).
+    /// Adds the installation's contract index (read once for this step).
+    pub fn with_contracts(mut self, contracts: Option<super::xrepo::RunContracts>) -> Self {
+        self.contracts = contracts;
+        self
+    }
+
+    /// Reads the installation's maps for this step and adds them: the team's
+    /// app map (nothing when there is none, or it is stale) and the contract
+    /// index (`xrepo`), so every pass that reads code knows the other
+    /// repositories its change reaches.
     pub async fn load_map(self, state: &WorkerState) -> Self {
         let map = super::run_map::RunMap::load(state, &self.team_id, &self.default_repo).await;
-        self.with_map(map)
+        let contracts = super::xrepo::RunContracts::load(
+            state,
+            &self.team_id,
+            &self.default_repo,
+            self.installation_id,
+            &self.run.run_id,
+        )
+        .await;
+        self.with_map(map).with_contracts(contracts)
+    }
+
+    /// The installation's contract index for this step, when it has one.
+    pub fn contracts(&self) -> Option<&super::xrepo::RunContracts> {
+        self.contracts.as_ref()
     }
 
     /// The team's app map for this step, when it has one.

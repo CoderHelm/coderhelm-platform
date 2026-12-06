@@ -210,11 +210,18 @@ pub mod staging_cms;
 // Anthropic SSE calls, metered per attempt (drops, retries, the deadline)
 pub mod model_stream;
 // Titan embeddings, metered as CoderHelm's own cost
+/// The installation's contract index: which repositories expose and use
+/// each endpoint, schema field, event, package and variable.
+pub mod contracts;
 pub mod embed;
 /// Knowledge bases: files a team uploads, read into cited passages that the
 /// brain chat and the team's agents search.
 pub mod knowledge;
+// CI fix rounds for every pull request of a run that spans several
+// repositories.
+pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
+pub mod repo_reach;
 pub mod repo_read;
 // The test that every model call site is a metered helper
 pub mod ci_cover;
@@ -240,6 +247,7 @@ pub mod diff_shape;
 /// Each ticket criterion mapped to an end-to-end test and proven both
 /// ways: failing on staging, passing on the preview.
 pub mod e2e_proof;
+pub mod foryou;
 #[cfg(test)]
 mod model_call_sites;
 /// Which pull requests CoderHelm may push to, edit or close: its own.
@@ -255,6 +263,7 @@ pub mod plan_dependents;
 pub mod plan_repos;
 pub mod plan_state;
 pub mod plan_sync;
+pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;
@@ -266,12 +275,16 @@ pub mod pr_conventions;
 /// A dependency pull request's facts, from what the pipeline records.
 pub mod pr_dependency;
 pub mod pr_facts;
+pub mod pr_history;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
+pub mod pr_needs;
 /// What happened to a PR CoderHelm opened, read from GitHub.
 pub mod pr_outcome;
+pub mod pr_overview;
 /// The last read of a description before it is saved, verified.
 pub mod pr_reader;
+pub mod pr_record;
 /// The final read of a description before it is posted.
 pub mod pr_review;
 /// The work around a pull request that is not in its diff, each step with
@@ -279,6 +292,7 @@ pub mod pr_review;
 pub mod pr_steps;
 /// A repository's pull request template as the description's structure.
 pub mod pr_template;
+pub mod pr_view;
 pub mod preview;
 pub mod preview_access;
 pub mod preview_find;

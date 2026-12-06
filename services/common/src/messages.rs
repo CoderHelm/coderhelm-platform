@@ -238,11 +238,17 @@ pub enum WorkerMessage {
     /// sends one too).
     #[serde(rename = "role_reads_wait")]
     RoleReadsWait(RoleReadsWaitMessage),
-    /// A pull request of the team merged or closed: its runs waiting for
-    /// another change (`awaiting_change`, `crate::change_wait`) read their
-    /// dependency again (the self-heal sweep checks every 15 minutes too).
+    /// A pull request of the team merged, closed or reopened: its runs
+    /// waiting for another change (`awaiting_change`, `crate::change_wait`)
+    /// read their dependency again, and a run stopped because that change
+    /// closed waits for it again (the self-heal sweep checks every 15
+    /// minutes too).
     #[serde(rename = "change_wait_check")]
     ChangeWaitCheck(ChangeWaitCheckMessage),
+    /// Read a team's open pull requests into their records
+    /// (`pr_record`): at install, and when repositories are added.
+    #[serde(rename = "pr_records_sync")]
+    PrRecordsSync(PrRecordsSyncMessage),
     /// One plugin run: a brief, a schedule or a release (see
     /// `plugins::run`).
     #[serde(rename = "plugin_run")]
@@ -518,6 +524,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::PrRecordsSync(_)
             | WorkerMessage::StackMerged(_)
             | WorkerMessage::LogAutofix
             | WorkerMessage::AwsPermissionsSweep
@@ -601,6 +608,7 @@ impl WorkerMessage {
             | WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::ChangeWaitCheck(_)
+            | WorkerMessage::PrRecordsSync(_)
             | WorkerMessage::StackMerged(_)
             | WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
@@ -778,6 +786,12 @@ pub struct GraphIndexMessage {
     pub branch: String,
     #[serde(default)]
     pub changed_files: Option<Vec<String>>,
+    /// Read only the repository's contracts (`common::contracts`), in full,
+    /// leaving its graph and its build status as they are: the first read
+    /// of a repository that has no record yet, or a dependent of a package
+    /// another repository newly exposes.
+    #[serde(default)]
+    pub contracts_only: bool,
 }
 
 /// One step of a team's app map (`worker::passes::app_map`): `step` empty
@@ -942,10 +956,23 @@ pub struct RunWaitingMessage {
     pub why: String,
 }
 
+/// Read a team's open pull requests into their records.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrRecordsSyncMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+}
+
 /// Read again the dependency of a team's runs waiting for another change.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeWaitCheckMessage {
     pub team_id: String,
+    /// `owner/repo` of the pull request that moved (empty: any).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// The pull request that moved (0: any).
+    #[serde(default)]
+    pub pr: u64,
 }
 
 /// Re-check the role of a run waiting for the install's "AWS role reads"
