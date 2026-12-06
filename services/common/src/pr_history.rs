@@ -130,6 +130,11 @@ pub struct History {
     /// person had to act (`handback` code).
     pub run_outcome: String,
     pub stop_reason: String,
+    /// The files it changed (at most 300): who reviewed which paths, and
+    /// which merges touched a sensitive path.
+    pub files: Vec<String>,
+    /// What CoderHelm's runs on it cost, in millionths of a dollar.
+    pub cost_micro_usd: u64,
     /// Where the row came from: `events` (written when the pull request
     /// closed, from its record) or `search` (the backfill). An events row
     /// is never thinned by a search row ([`merge`]).
@@ -269,6 +274,8 @@ impl History {
             drift_overlap: r.drift_overlap,
             run_outcome: String::new(),
             stop_reason: String::new(),
+            files: r.files.iter().take(300).cloned().collect(),
+            cost_micro_usd: 0,
             source: "events".into(),
         }
     }
