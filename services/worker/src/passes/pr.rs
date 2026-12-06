@@ -1153,6 +1153,40 @@ async fn reopen_prior_pr(
     }
 }
 
+/// The base merge's commit message, in the team's commit convention with
+/// the run's real ticket key.
+async fn merge_commit_message(state: &WorkerState, msg: &TicketMessage, branch: &str) -> String {
+    super::load_git_conventions(state, &msg.team_id, &msg.ticket_id)
+        .await
+        .commit_message(
+            &super::ticket_tokens(msg),
+            &format!("Merge {} into {}", msg.base_branch, branch),
+        )
+}
+
+/// Merges the base into `branch` with GitHub's merges API only: the base's
+/// own commits and nothing of CoderHelm's. True when merged or already up
+/// to date, false on a conflict (nothing pushed). The merge commit follows
+/// the team's commit convention like every other commit the run makes,
+/// with the run's real ticket key.
+pub async fn merge_base_clean(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    github: &GitHubClient,
+    branch: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let merge_message = merge_commit_message(state, msg, branch).await;
+    github
+        .merge_branch(
+            &msg.repo_owner,
+            &msg.repo_name,
+            branch,
+            &msg.base_branch,
+            &merge_message,
+        )
+        .await
+}
+
 /// Attempt to merge main into the feature branch before creating the PR.
 /// If there are conflicts, each file both sides changed is merged three
 /// ways (`merge_file_or_why`): mechanically where the changes don't
@@ -1170,26 +1204,9 @@ pub async fn resolve_conflicts(
     provider: &ModelProvider,
     usage: &mut TokenUsage,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    // The merge commit follows the team's commit convention like every
-    // other commit the run makes, with the run's real ticket key.
-    let merge_message = super::load_git_conventions(state, &msg.team_id, &msg.ticket_id)
-        .await
-        .commit_message(
-            &super::ticket_tokens(msg),
-            &format!("Merge {} into {}", msg.base_branch, branch),
-        );
+    let merge_message = merge_commit_message(state, msg, branch).await;
     // Try to merge main into the feature branch
-    let merged = github
-        .merge_branch(
-            &msg.repo_owner,
-            &msg.repo_name,
-            branch,
-            &msg.base_branch,
-            &merge_message,
-        )
-        .await?;
-
-    if merged {
+    if merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
         return Ok(false);
     }

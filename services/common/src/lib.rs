@@ -253,6 +253,9 @@ pub mod foryou;
 mod model_call_sites;
 /// Which pull requests CoderHelm may push to, edit or close: its own.
 pub mod own_pr;
+/// What a branch's rules say about a push CoderHelm makes itself, and why
+/// a merge stays blocked after CoderHelm approved.
+pub mod own_push;
 /// Paginated DynamoDB lookups (follow LastEvaluatedKey to a match).
 pub mod paged;
 /// Placeholder tokens: never learned, never written into a commit or title.
