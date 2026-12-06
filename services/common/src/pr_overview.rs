@@ -729,8 +729,15 @@ pub fn build(i: &Input) -> Value {
         "abandoned": abandoned.len(),
         "zombie": zombie,
         "high_drift": drift_p85.map(|_| drifting.len()),
-        "blocked_by_main": blocked_main.len(),
+        "blocked_by_main": (!i.main_ci.is_empty()).then_some(blocked_main.len()),
     });
+    if i.main_ci.is_empty() {
+        miss(
+            "conditions.blocked_by_main",
+            "history",
+            "No default-branch checks have reported since CoderHelm began recording them.",
+        );
+    }
     let drafts_ages: Vec<i64> = open
         .iter()
         .filter(|o| o.rec.draft)
@@ -1239,6 +1246,13 @@ pub fn build(i: &Input) -> Value {
             "incorrect": funnel.dismissed,
         })),
     });
+    if funnel.raised == 0 {
+        miss(
+            "review.funnel",
+            "history",
+            "CoderHelm's reviewer hasn't raised a finding in this window since findings began being recorded.",
+        );
+    }
     if merged_w.is_empty() {
         miss(
             "review.coverage",
@@ -1693,6 +1707,14 @@ pub fn build(i: &Input) -> Value {
             }),
         }
     });
+
+    if !ch_merged_w.iter().any(|h| h.cost_micro_usd > 0) {
+        miss(
+            "coderhelm.exceptions.cost_per_merged",
+            "history",
+            "No pull request CoderHelm worked on has merged with its runs' cost recorded in this window.",
+        );
+    }
 
     // ── Summary ──
     let ctx = SummaryCtx {
