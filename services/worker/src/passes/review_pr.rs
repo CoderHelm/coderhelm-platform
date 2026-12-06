@@ -3817,6 +3817,17 @@ async fn run_once(
     // across as many invocations as it needs, from the checkpoint the job
     // carries. One review and one verdict come out of it either way.
     let part_files = common::review_parts::Changed::from_compare(&compare);
+    // The changed files CoderHelm's open findings stand on: whichever part
+    // checks a finding again sees them, whatever files it reads itself.
+    let changed_now: Vec<String> = part_files.iter().map(|f| f.path.clone()).collect();
+    let prior_cited = {
+        let texts: Vec<String> = prior_threads
+            .iter()
+            .map(|t| format!("`{}:{}`\n{}", t.path, t.line, t.body))
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        common::review_parts::cited_changed(&texts, &changed_now, &[])
+    };
     let mut checkpoint = common::review_parts::resume_or_plan(
         msg.review_checkpoint.as_ref(),
         &head_sha,
@@ -3857,6 +3868,7 @@ async fn run_once(
             graphs: &graphs,
             extra_context: &extra_context,
             prior_context: &prior_context,
+            prior_cited: &prior_cited,
             history: &history,
             ops: ops.as_ref(),
             live: live.as_ref(),
@@ -3894,6 +3906,44 @@ async fn run_once(
         }
     };
     let acceptance_reads = std::mem::take(&mut output.acceptance);
+    // A finding whose quoted code isn't at the line it cites at this head is
+    // never posted, and an earlier thread it restates is gone.
+    {
+        let mut heads: std::collections::HashMap<String, String> = Default::default();
+        for f in &output.findings {
+            for c in common::review_parts::cited_paths(&format!("{}\n{}", f.title, f.body)) {
+                let Some(p) = common::review_parts::resolve_cited(&changed_now, &c) else {
+                    continue;
+                };
+                if heads.contains_key(p) {
+                    continue;
+                }
+                match github
+                    .read_file(&msg.repo_owner, &msg.repo_name, p, &head_sha)
+                    .await
+                {
+                    Ok(content) => {
+                        heads.insert(p.clone(), content);
+                    }
+                    Err(e) => {
+                        warn!(pr = msg.pr_number, path = %p, error = %e, "A file a finding cites couldn't be read at the head; its citation isn't checked")
+                    }
+                }
+            }
+        }
+        let content = |cited: &str| {
+            common::review_parts::resolve_cited(&changed_now, cited)
+                .and_then(|p| heads.get(p).cloned())
+        };
+        for (title, why) in drop_misquoted(
+            &mut output.findings,
+            &prior_threads,
+            &mut output.prior,
+            &content,
+        ) {
+            warn!(pr = msg.pr_number, finding = %title, why = %why, "A finding citing code no longer at its line was not posted, and the open thread it restates is gone");
+        }
+    }
     let fixed_threads: Vec<&crate::clients::github::BotReviewThread> =
         settled_prior_threads(&prior_threads, &output.prior);
     // Comments the code now fixes (or the author accepted) earned reward;
@@ -6173,13 +6223,17 @@ pub(crate) fn compare_of(compare: &serde_json::Value, paths: &[String]) -> serde
 
 /// The diff part `index` of `ck` reads: the whole review diff when the
 /// review is one part (as it always was), else the part's own files under a
-/// note saying which part it is.
+/// note saying which part it is, then the evidence its findings are judged
+/// against that other parts hold: the pull request's changed tests, and the
+/// changed files CoderHelm's open findings cite (`prior_cited`,
+/// `review_parts::cited_changed`).
 pub(crate) fn part_diff(
     ck: &common::review_parts::Checkpoint,
     index: usize,
     whole_diff: &str,
     prefix: &str,
     compare: &serde_json::Value,
+    prior_cited: &[String],
 ) -> String {
     if ck.whole() {
         return whole_diff.to_string();
@@ -6189,8 +6243,36 @@ pub(crate) fn part_diff(
         .get(index)
         .map(|p| p.files.as_slice())
         .unwrap_or(&[]);
+    let tests = common::review_parts::tests_outside(ck, index);
+    let tests_section = if tests.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## The pull request's changed tests, read in other parts\nA tests finding, \
+             new or an earlier one checked again, is judged against these as they are at this \
+             head: before saying no test covers a behaviour, read them, and an earlier tests \
+             finding one of them now covers is fixed.\n{}",
+            review_agent::format_diff(&compare_of(compare, &tests), 20_000)
+        )
+    };
+    let cited: Vec<String> = prior_cited
+        .iter()
+        .filter(|p| !files.contains(p) && !tests.contains(p))
+        .cloned()
+        .collect();
+    let cited_section = if cited.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Files CoderHelm's open findings cite, read in other parts\nAn earlier \
+             finding is checked against the code it cites as it is at this head: read the \
+             cited line here (or with the tools) before keeping it. One whose quoted code is \
+             no longer at the line it cites is gone or fixed, never restated.\n{}",
+            review_agent::format_diff(&compare_of(compare, &cited), 20_000)
+        )
+    };
     format!(
-        "{prefix}{}\n{}",
+        "{prefix}{}\n{}{tests_section}{cited_section}",
         common::review_parts::part_note(ck, index),
         review_agent::format_diff(&compare_of(compare, files), 40_000)
     )
@@ -6296,6 +6378,9 @@ struct PartsReader<'a> {
     graphs: &'a super::code_graph::RepoGraphs,
     extra_context: &'a str,
     prior_context: &'a str,
+    /// The changed files CoderHelm's open findings cite: shown to every part
+    /// so each can check those findings against them.
+    prior_cited: &'a [String],
     history: &'a super::github_history::GithubHistory,
     ops: Option<&'a super::ops_tools::OpsTools>,
     live: Option<&'a super::live_sources::LiveSources>,
@@ -6364,6 +6449,7 @@ impl common::review_parts::PartReader for PartsReader<'_> {
             self.whole_diff,
             self.diff_prefix,
             self.diff_compare,
+            self.prior_cited,
         );
         let opts = review_agent::PassOpts::for_depth(part.depth);
         let out = review_agent::generate_review(
@@ -7888,6 +7974,49 @@ pub(crate) fn human_comments(comments: &[serde_json::Value], max: usize) -> Vec<
 /// same concern isn't raised again.
 pub(crate) fn settled_by_answer_or_person(t: &crate::clients::github::BotReviewThread) -> bool {
     t.resolved && (t.resolved_by_person || t.replies.iter().any(|r| !r.by_bot))
+}
+
+/// Takes out of `findings` each one whose words cite a `path:line` that no
+/// longer holds the code they quote at this head
+/// (`review_parts::misquoted`; `content` gives a cited file at the head). An
+/// open earlier thread such a finding restates is marked gone in
+/// `statuses`: the review's own reading at this head showed its claim no
+/// longer stands, so it neither holds the merge nor is posted again. Each
+/// finding taken out, with why.
+pub(crate) fn drop_misquoted(
+    findings: &mut Vec<review_agent::Finding>,
+    prior: &[&crate::clients::github::BotReviewThread],
+    statuses: &mut Vec<review_agent::PriorStatus>,
+    content: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    use super::review_one_verdict::Key;
+    let mut out = Vec::new();
+    findings.retain(|f| {
+        let Some(why) =
+            common::review_parts::misquoted(&format!("{}\n{}", f.title, f.body), content)
+        else {
+            return true;
+        };
+        let key = Key::of_finding(f);
+        for (index, t) in prior.iter().enumerate() {
+            let thread = Key::of_line(&super::own_review::thread_line(&t.path, t.line, &t.body));
+            if !key.same(&thread) {
+                continue;
+            }
+            let gone = review_agent::PriorStatus {
+                index,
+                status: review_agent::GONE.to_string(),
+            };
+            match statuses.iter_mut().find(|s| s.index == index) {
+                Some(s) if !s.is_settled() => *s = gone,
+                Some(_) => {}
+                None => statuses.push(gone),
+            }
+        }
+        out.push((f.title.clone(), why));
+        false
+    });
+    out
 }
 
 /// Earlier threads the model reported fixed or answered. Indices that are out
