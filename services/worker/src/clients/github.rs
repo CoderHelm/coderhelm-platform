@@ -129,7 +129,17 @@ pub fn write_target(url: &str) -> Option<String> {
 /// nothing private was read for, gets the JSON as it was. Every POST,
 /// PATCH and PUT this client sends goes through here, so code, commits,
 /// pull requests, reviews, comments and releases are held alike.
+///
+/// On every repository, public or private, the texts then lose any install
+/// id the public text guard flags (`common::outbound_text::scrub_payload`):
+/// an Actions job id, a run's ULID, a team id or an account id.
 pub fn public_payload(installation: u64, url: &str, v: &serde_json::Value) -> serde_json::Value {
+    common::outbound_text::scrub_payload(&held_for_public(installation, url, v))
+}
+
+/// [`public_payload`]'s first half: what was read in a private repository
+/// taken out of a write to a public one.
+fn held_for_public(installation: u64, url: &str, v: &serde_json::Value) -> serde_json::Value {
     let Some(target) = write_target(url) else {
         return v.clone();
     };
@@ -3194,11 +3204,15 @@ impl GitHubClient {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/merges");
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(&url).json(&serde_json::json!({
-            "base": base,
-            "head": head,
-            "commit_message": message,
-        }));
+        let mut req = self.http.post(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({
+                "base": base,
+                "head": head,
+                "commit_message": message,
+            }),
+        ));
         for (k, v) in &headers {
             req = req.header(k.clone(), v.clone());
         }
@@ -3233,11 +3247,15 @@ impl GitHubClient {
     ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/merges");
         let headers = self.auth_headers().await?;
-        let mut req = self.http.post(&url).json(&serde_json::json!({
-            "base": into,
-            "head": head,
-            "commit_message": message,
-        }));
+        let mut req = self.http.post(&url).json(&public_payload(
+            self.installation_id,
+            &url,
+            &serde_json::json!({
+                "base": into,
+                "head": head,
+                "commit_message": message,
+            }),
+        ));
         for (k, v) in &headers {
             req = req.header(k.clone(), v.clone());
         }
@@ -5620,7 +5638,9 @@ impl GitHubClient {
             &url,
             &serde_json::json!({
                 "tag_name": tag,
-                "name": name,
+                // A release title is public text too; `name` isn't scrubbed
+                // by key (labels and check names share it).
+                "name": common::outbound_text::scrub(name),
                 "body": body,
                 "draft": draft,
                 "prerelease": false,
@@ -7985,6 +8005,57 @@ mod body_limit_tests {
                 "{send}"
             );
         }
+    }
+
+    /// Whether `public_payload`, as the client's code (not its tests)
+    /// defines it, ends in `common::outbound_text::scrub_payload`.
+    fn public_payload_scrubs(src: &str) -> bool {
+        let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+        let Some(at) = code.find("pub fn public_payload(") else {
+            return false;
+        };
+        let body = &code[at..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        let flat: String = body.split_whitespace().collect();
+        flat.contains("common::outbound_text::scrub_payload(&held_for_public(installation,url,v))")
+    }
+
+    /// Every write's texts lose an install's ids on any repository, public
+    /// or private: `public_payload` ends in the scrub, and a body sent
+    /// around it carries no text (`common::outbound_text`).
+    #[test]
+    fn every_write_loses_install_ids() {
+        let src = include_str!("github.rs");
+        assert!(
+            public_payload_scrubs(src),
+            "public_payload no longer ends in the scrub"
+        );
+        // The check can fail: a copy whose public_payload skips the scrub
+        // is refused (the tests below this line are not what is read).
+        let bypassed = src.replacen(
+            "common::outbound_text::scrub_payload(&held_for_public(installation, url, v))",
+            "held_for_public(installation, url, v)",
+            1,
+        );
+        assert_ne!(bypassed, src, "the planted bypass found its line");
+        assert!(!public_payload_scrubs(&bypassed));
+        let url = "https://api.github.com/repos/acme/web/pulls";
+        let body = serde_json::json!({
+            "title": "Fix the lint job 314159265358",
+            "head": "fix-lint",
+            "body": "[log](https://github.com/acme/web/actions/runs/31415926535/job/314159265358) · [run log](https://app.example.com/runs/detail?id=01HZX3K9QW7E5R2T8Y4V6P1M0N)",
+        });
+        let sent = bounded_payload(&public_payload(4242, url, &body));
+        assert_eq!(sent["title"], "Fix the lint job (id left out)");
+        assert_eq!(sent["body"], "log · run log");
+        assert_eq!(sent["head"], "fix-lint");
+        // A merge's message too.
+        let merge = public_payload(
+            4242,
+            "https://api.github.com/repos/acme/web/merges",
+            &serde_json::json!({"base": "a", "head": "b", "commit_message": "Merge for TEAM#a1b2c3"}),
+        );
+        assert_eq!(merge["commit_message"], "Merge for (id left out)");
     }
 }
 
