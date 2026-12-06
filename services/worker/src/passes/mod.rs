@@ -1780,6 +1780,7 @@ pub async fn orchestrate_ticket(
                 // pauses the run with its continuation kept.
                 let mut needs_you: Option<common::run_recovery::NeedsYou> = None;
                 let mut parked = false;
+                let mut not_handled = false;
                 let continued = continued
                     || !guard_ended
                         && e.downcast_ref::<stack::Refused>().is_none()
@@ -1795,8 +1796,24 @@ pub async fn orchestrate_ticket(
                                 parked = true;
                                 false
                             }
-                            recover::AfterError::NotHandled => false,
+                            recover::AfterError::NotHandled => {
+                                not_handled = true;
+                                false
+                            }
                         };
+                // The run guard can fire on the very step recovery tried to
+                // queue: its one ending applies (the draft pull request with
+                // the work on the branch), never a plain failure that says
+                // the run goes on by itself while the guard holds it.
+                let guard_ended = guard_ended
+                    || (not_handled
+                        && run_guard::end_if_stopped(
+                            state,
+                            &msg,
+                            &run_id,
+                            checkpoint.as_ref().map(|c| c.1.as_str()),
+                        )
+                        .await);
                 // A pause on the token limit, or CoderHelm's own problem
                 // parked for the self-heal sweep, goes on from its
                 // checkpoint: never a stopped draft.
@@ -2218,28 +2235,44 @@ async fn run_passes(
     // A step that handed off while planning (see `steps::PlanState`)
     // resumes in the repository planning settled on, from its last plan. It
     // first checks that the step before made progress: a new plan revision
-    // or fewer open gaps; two steps in a row without stop the run.
+    // or fewer open gaps. A final plan (its checks done) is never a planning
+    // step: the steps after it build it. Two planning steps in a row without
+    // progress change the approach: the plan in hand is built as it stands,
+    // its open gaps going to the pull request as assumptions
+    // (`steps::settle_plan_stall`); only a run with no plan at all stops.
     let plan_resume = if msg.same_run() {
         let st = steps::load(state, &msg.team_id, run_id).await;
-        let resume = st.planning();
+        let mut resume = st.planning();
         let step = steps::step_number(msg.continuation);
         if let Some(ps) = resume
-            .as_ref()
-            .filter(|_| msg.continuation > 0 && st.mark_step != step)
+            .as_mut()
+            .filter(|p| msg.continuation > 0 && st.mark_step != step && !p.checked)
         {
             let stalled = steps::plan_stalled_after(st.mark.as_deref(), ps, st.stalled);
             steps::save_mark(state, &msg.team_id, run_id, &ps.mark(), stalled, step).await;
             if steps::stops_for_stall(stalled) {
-                return Err(steps::plan_stall_reason(step, ps).into());
+                let Some(note) = steps::settle_plan_stall(ps) else {
+                    return Err(steps::plan_stall_reason(step, ps).into());
+                };
+                steps::save_plan(state, &msg.team_id, run_id, ps).await;
+                info!(
+                    run_id,
+                    step,
+                    revision = ps.revision,
+                    gaps = ps.open_gaps.len(),
+                    "Planning stalled: building the plan in hand"
+                );
+                add_progress_note(state, &msg.team_id, run_id, &note).await;
+            } else {
+                info!(
+                    run_id,
+                    step,
+                    stalled,
+                    revision = ps.revision,
+                    gaps = ps.open_gaps.len(),
+                    "Continuing planning in this step"
+                );
             }
-            info!(
-                run_id,
-                step,
-                stalled,
-                revision = ps.revision,
-                gaps = ps.open_gaps.len(),
-                "Continuing planning in this step"
-            );
         }
         resume
     } else {
@@ -4645,7 +4678,11 @@ async fn run_passes(
     // Steps in a row that changed nothing, after this one started: each
     // one climbs the supervisor's ladder (`continuation_feedback`).
     let mut stall_rung = supervisor::Rung::Continue;
-    if msg.continuation > 0 && step_state.mark_step != step {
+    // A multi-repository plan's work is on each repository's own branch,
+    // never the run branch measured here: its steps' progress is the plan's
+    // task count across them (`run_guard`), and the ladder never defers a
+    // task by measuring a branch that doesn't hold it.
+    if msg.continuation > 0 && step_state.mark_step != step && plan_result.repo_tasks.is_empty() {
         let at = resume_gate
             .map(|g| g.as_str().to_string())
             .or_else(|| checkpoint.as_ref().map(|c| c.0.clone()))
@@ -5699,6 +5736,19 @@ false,
         }
 
         // --- Multi-repo path ---
+        // A repository whose part of the plan names no file to change is
+        // left out of the run before any step is spent on it: its coder has
+        // nothing to build, and the run would owe it forever. Its tasks are
+        // named on the run page.
+        if !plan_result.repo_tasks.is_empty() {
+            let (kept, dropped) =
+                repos_with_planned_files(std::mem::take(&mut plan_result.repo_tasks));
+            plan_result.repo_tasks = kept;
+            for d in &dropped {
+                info!(run_id, repo = %d.repo, "Multi-repo plan: a repository with no planned file is left out");
+                add_progress_note(state, &msg.team_id, run_id, &d.note()).await;
+            }
+        }
         if !plan_result.repo_tasks.is_empty() {
             info!(
                 run_id,
@@ -5861,7 +5911,7 @@ false,
                         test_fix::with_instructions(&repo_msg.team_instructions, ev);
                 }
 
-                match run_repo_pipeline(
+                let piped = run_repo_pipeline(
                     state,
                     &repo_msg,
                     &github,
@@ -5882,8 +5932,36 @@ false,
                     implement_deadline,
                     log_ev.as_ref(),
                 )
+                .await;
+                // What this repository's branch does of its tasks, whatever
+                // the pipeline ended with: the plan's record and the run
+                // guard read real progress, so a step that built tasks is
+                // never counted as a step that built nothing.
+                if let Some(done) = repo_tasks_done(
+                    &github,
+                    &repo_task.owner,
+                    &repo_task.name,
+                    &repo_msg.base_branch,
+                    &repo_branch,
+                    &repo_task.tasks,
+                )
                 .await
                 {
+                    if let Some(part) = plan_repos.part_mut(&full) {
+                        part.done = part.done.max(done);
+                    }
+                    // The whole plan's count, across its repositories: one
+                    // number, so one repository's smaller count never reads
+                    // as work lost. Reported before any hand-off below.
+                    run_guard::progress(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        run_guard::Progress::TasksDone(plan_repos.counts().0 as usize),
+                    )
+                    .await;
+                }
+                match piped {
                     Ok(pr) => pr_results.push(pr),
                     Err(e) => {
                         warn!(
@@ -6158,6 +6236,7 @@ false,
                 &plan_result,
                 &branch_name,
                 stall_rung,
+                true,
             )
             .await
         } else {
@@ -8364,6 +8443,117 @@ async fn keep_wip_branch(github: &GitHubClient, owner: &str, repo: &str, branch:
     }
 }
 
+/// Whether a repository's coder is skipped in this step: only when an
+/// earlier step built the work (`implemented_before`), this step kept that
+/// branch as it was (`kept_own`), and the plan check finds no task left
+/// on it (`tasks_left` false). A branch that is gone and started again
+/// holds none of the work whatever its checkpoint says, so its coder runs
+/// with every task.
+pub(crate) fn skips_coder(implemented_before: bool, kept_own: bool, tasks_left: bool) -> bool {
+    implemented_before && kept_own && !tasks_left
+}
+
+/// Whether a multi-repository run's step keeps a repository's branch as it
+/// is: a later step of the same run (`same_run`) whose own checkpoint for
+/// that repository names the branch (`own_pass`: any pass, from the first
+/// start on), while the branch is still there. Such a branch holds this
+/// run's commits; only a first start resets a leftover branch.
+pub(crate) fn keeps_repo_branch(
+    same_run: bool,
+    own_pass: Option<&str>,
+    branch_there: bool,
+) -> bool {
+    same_run && own_pass.is_some_and(|p| !p.is_empty()) && branch_there
+}
+
+/// A repository a multi-repository plan names with no file to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DroppedRepo {
+    /// `owner/name`.
+    pub repo: String,
+    /// Its task lines as the plan wrote them.
+    pub tasks: Vec<String>,
+}
+
+impl DroppedRepo {
+    /// The run page's line: why the repository is left out, and what its
+    /// part of the plan said.
+    pub fn note(&self) -> String {
+        let said = if self.tasks.is_empty() {
+            "it had no tasks".to_string()
+        } else {
+            format!(
+                "its tasks were: {}",
+                common::truncate_str(&self.tasks.join("; "), 600)
+            )
+        };
+        format!(
+            "Left {} out of this run: its part of the plan names no file to change, so its coder \
+             would have nothing to build ({said}).",
+            self.repo
+        )
+    }
+}
+
+/// Splits a multi-repository plan into the repositories whose part names
+/// at least one file to change (the plan check's own measure,
+/// `plan_coverage::plan_tasks`) and the ones whose part names none. A run
+/// once spent a step's coder on a repository with no planned file, which
+/// ended "No files modified, and its plan names no file to change", and the
+/// plan kept owing it.
+///
+/// When no repository names a file, nothing is left out: the plan goes on
+/// as a whole, as before, and a plan with no file task is judged once
+/// there (`run_end`), never by dropping every part.
+pub(crate) fn repos_with_planned_files(
+    repo_tasks: Vec<plan::RepoTasks>,
+) -> (Vec<plan::RepoTasks>, Vec<DroppedRepo>) {
+    if repo_tasks
+        .iter()
+        .all(|rt| plan_coverage::plan_tasks(&rt.tasks).is_empty())
+    {
+        return (repo_tasks, Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for rt in repo_tasks {
+        if plan_coverage::plan_tasks(&rt.tasks).is_empty() {
+            dropped.push(DroppedRepo {
+                repo: format!("{}/{}", rt.owner, rt.name),
+                tasks: rt
+                    .tasks
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("- [") || l.starts_with("* ["))
+                    .map(str::to_string)
+                    .collect(),
+            });
+        } else {
+            kept.push(rt);
+        }
+    }
+    (kept, dropped)
+}
+
+/// How many of a repository's planned tasks its branch does, by the plan
+/// check's measure. `None` when the plan has no file tasks or GitHub
+/// couldn't show the branch.
+async fn repo_tasks_done(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+    branch: &str,
+    tasks_md: &str,
+) -> Option<u32> {
+    let tasks = plan_coverage::tasks_for(github, owner, repo, branch, tasks_md).await;
+    if tasks.is_empty() {
+        return None;
+    }
+    let changes = plan_coverage::plan_changes(github, owner, repo, base, branch).await?;
+    Some(changes.coverage(&tasks).done.len() as u32)
+}
+
 /// A compare of `<run branch>...<WIP branch>` says the WIP branch has
 /// commits the run branch doesn't: moving it would lose them.
 fn wip_holds_other_work(compare: &serde_json::Value) -> bool {
@@ -8480,6 +8670,9 @@ async fn supervise_stall(
 /// After a step that changed nothing (`stalled` > 0) the approach changes:
 /// one task, the branch's files so far, and the two ways to finish it
 /// (`plan_coverage::narrowed_feedback`), never the same ask again.
+/// `guard`: report the count to the run guard (a single-repository run; a
+/// multi-repository run reports the whole plan's count itself).
+#[allow(clippy::too_many_arguments)]
 async fn continuation_feedback(
     state: &WorkerState,
     run_id: &str,
@@ -8488,6 +8681,7 @@ async fn continuation_feedback(
     plan: &plan::PlanResult,
     branch: &str,
     rung: supervisor::Rung,
+    guard: bool,
 ) -> Option<String> {
     let tasks =
         plan_coverage::tasks_for(github, &msg.repo_owner, &msg.repo_name, branch, &plan.tasks)
@@ -8509,13 +8703,15 @@ async fn continuation_feedback(
     )
     .await?;
     let cov = changes.coverage(&tasks);
-    run_guard::progress(
-        state,
-        &msg.team_id,
-        run_id,
-        run_guard::Progress::TasksDone(cov.done.len()),
-    )
-    .await;
+    if guard {
+        run_guard::progress(
+            state,
+            &msg.team_id,
+            run_id,
+            run_guard::Progress::TasksDone(cov.done.len()),
+        )
+        .await;
+    }
     if cov.required_missing().is_empty() {
         return None;
     }
@@ -8609,22 +8805,66 @@ async fn run_repo_pipeline(
         .as_ref()
         .is_some_and(|(pass, _, _)| matches!(pass.as_str(), "implement" | "security" | "pr"));
 
-    // Create working branch (a branch with an open pull request keeps its
-    // head; the note says which). It is made before anything compares it.
-    let (_, started) = github
-        .start_branch(repo_owner, repo_name, branch_name, base_branch)
-        .await?;
-    info!(run_id, repo = %format!("{repo_owner}/{repo_name}"), branch = %branch_name, ?started, "Working branch ready");
-    add_progress_note(
-        state,
-        &msg.team_id,
-        run_id,
-        &format!(
-            "{} in {repo_owner}/{repo_name}",
-            started.note(branch_name, base_branch)
-        ),
-    )
-    .await;
+    // A later step of this run keeps the branch this run already started
+    // here (its own checkpoint names it): the branch holds this run's
+    // commits. Starting it again reset it to its base whenever it had no
+    // pull request yet, and a run once lost 15 built files that way and then
+    // stopped "the coder made no write". Only a first start (or a branch
+    // that is gone) goes through `start_branch`, which resets a leftover of
+    // an earlier run.
+    // Only GitHub saying the branch isn't there counts as gone: a lookup
+    // that fails for a while never resets the branch it protects.
+    let branch_there = own.is_some()
+        && msg.same_run()
+        && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
+    let kept_own = keeps_repo_branch(
+        msg.same_run(),
+        own.as_ref().map(|(p, _, _)| p.as_str()),
+        branch_there,
+    );
+    if kept_own {
+        info!(run_id, repo = %format!("{repo_owner}/{repo_name}"), branch = %branch_name, "Continuation: keeping this repository's branch and its commits");
+        add_progress_note(
+            state,
+            &msg.team_id,
+            run_id,
+            &format!(
+                "Continuing on {branch_name} in {repo_owner}/{repo_name} from this run's earlier steps; nothing reset"
+            ),
+        )
+        .await;
+    } else {
+        // Create working branch (a branch with an open pull request keeps
+        // its head; the note says which). It is made before anything
+        // compares it.
+        let (_, started) = github
+            .start_branch(repo_owner, repo_name, branch_name, base_branch)
+            .await?;
+        info!(run_id, repo = %format!("{repo_owner}/{repo_name}"), branch = %branch_name, ?started, "Working branch ready");
+        add_progress_note(
+            state,
+            &msg.team_id,
+            run_id,
+            &format!(
+                "{} in {repo_owner}/{repo_name}",
+                started.note(branch_name, base_branch)
+            ),
+        )
+        .await;
+        // From here the branch is this run's: a step that runs out of time
+        // while building keeps it (see above), never resets it.
+        save_repo_checkpoint(
+            state,
+            &msg.team_id,
+            run_id,
+            repo_owner,
+            repo_name,
+            "implement_started",
+            branch_name,
+            usage,
+        )
+        .await;
+    }
 
     // Build a per-repo plan with overridden tasks
     let mut repo_plan = plan::PlanResult {
@@ -8642,7 +8882,27 @@ async fn run_repo_pipeline(
 
     let pass_start = std::time::Instant::now();
     let usage_before = usage.clone();
-    let impl_result = if implemented_before {
+    // A kept branch is measured against the plan first: the coder of this
+    // step is told exactly the tasks the branch doesn't do yet, and gets a
+    // full step for them. The checkpoint alone ("implemented") is never
+    // taken as the work being done: a run once skipped its coder on that
+    // word over a branch that held none of the work.
+    let resume_feedback = if kept_own {
+        continuation_feedback(
+            state,
+            run_id,
+            github,
+            msg,
+            &repo_plan,
+            branch_name,
+            supervisor::Rung::Continue,
+            false,
+        )
+        .await
+    } else {
+        None
+    };
+    let impl_result = if skips_coder(implemented_before, kept_own, resume_feedback.is_some()) {
         // Its work is on its branch from an earlier step: what the branch
         // holds is the work (a compare of a branch not pushed yet is no
         // diff, never an error).
@@ -8682,7 +8942,7 @@ async fn run_repo_pipeline(
             branch_name,
             rules,
             repo_instructions,
-            None,
+            resume_feedback.as_deref(),
             complexity,
             provider,
             usage,
@@ -11454,6 +11714,10 @@ async fn end_with(
         let c = common::run_recovery::classify(e);
         if c.kind == common::run_recovery::Kind::Unknown {
             own_problems::alert(state, &msg.team_id, run_id, "unclassified_error", &c.plain).await;
+        } else if c.repair == Some(common::run_recovery::Repair::Stalled) {
+            // Classified, and still CoderHelm's own: its steps stopped
+            // making progress after the repair changed where it resumes.
+            own_problems::alert(state, &msg.team_id, run_id, "run_stalled", &c.plain).await;
         }
     }
     if decided.resumable || paused {

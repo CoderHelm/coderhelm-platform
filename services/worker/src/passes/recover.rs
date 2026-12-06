@@ -333,6 +333,17 @@ async fn repair_with(
             host.refresh_token().await;
             did("fetched a new access token".into())
         }
+        (Repair::Stalled, _) => {
+            // The resume point the stalled steps kept meeting is cleared:
+            // the next step goes on from the run's own plan to its work,
+            // never into the same stop again.
+            store.back_to_plan().await;
+            did(
+                "the stalled steps' resume point is cleared, so the next step goes on from the \
+                 run's own plan to the work"
+                    .into(),
+            )
+        }
         (_, _) => {
             store.back_to_plan().await;
             did("the pass starts again from the plan".into())
