@@ -23,6 +23,15 @@ modules:
       function: getSiteUrlHandler
     - key: get-issues-trigger
       function: getIssuesHandler
+  # Any issue's "..." menu: a person links their Jira account to their
+  # CoderHelm user with a one-time code from the For you page (src/link.js).
+  jira:issueAction:
+    - key: coderhelm-link-account
+      title: Link my CoderHelm account
+      resource: link
+      render: native
+      resolver:
+        function: linkResolver
   jira:adminPage:
     - key: coderhelm-admin-page
       resource: adminPage
@@ -46,9 +55,13 @@ modules:
       handler: release.getIssuesHandler
     - key: lifecycleHandler
       handler: register.lifecycleHandler
+    - key: linkResolver
+      handler: link-resolver.handler
 resources:
   - key: adminPage
     path: resources/admin/build
+  - key: link
+    path: src/frontend/link.jsx
 permissions:
   scopes:
     - read:jira-work

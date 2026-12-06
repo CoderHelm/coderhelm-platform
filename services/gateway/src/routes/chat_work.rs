@@ -721,6 +721,7 @@ async fn needs_me(
         budget: needs::SOURCE_BUDGET,
     };
     let me = needs::Me {
+        user: ctx.claims.sub.clone(),
         email: ctx.claims.email.trim().to_string(),
         github: ctx
             .claims

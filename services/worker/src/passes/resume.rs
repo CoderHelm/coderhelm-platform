@@ -32,6 +32,22 @@ const MAX_RESUME_POLLS: i64 = 720;
 /// UNDER the coarse MAX_CI_FIX_CYCLES ceiling and fires much sooner.
 const MAX_STALL_CYCLES: u32 = 2;
 
+/// What every CI fix round is told before its failure: the single
+/// repository loop's and each pull request's of a run that spans several
+/// (`resume_multi_repo`).
+pub(crate) const CI_FIX_RULES: &str = "Rules:\n\
+             - Only fix what CI is complaining about. Don't refactor or add features.\n\
+             - Fix ONLY failures caused by this PR's own changes. NEVER fix pre-existing \
+               lint warnings/unused imports/style issues in files this PR does not touch, \
+               even when CI logs mention them — they pre-date this PR; note them in your \
+               summary instead.\n\
+             - If the failure is in a test, fix the code (not the test) unless the test itself is wrong.\n\
+             - If tests need updating because the feature changed behavior intentionally, update the tests.\n\
+             - For lint/formatting failures (Prettier, ESLint): read the existing file first, match its style exactly (trailing commas, line length, quote style, indentation). Write the COMPLETE file content.\n\
+             - NEVER replace a real file with a stub or placeholder to make an error go away — write the complete, working implementation. If you broke a file, use restore_file to recover it, then fix it properly.\n\
+             - Before you finish, call run_checks to verify your fix builds and type-checks against real output. Do not finish on a red result if run_checks is available.\n\
+             - You may create new test files or edit existing ones if needed.\n\n";
+
 /// Deterministic FNV-1a hash — stable across processes/deploys (unlike a
 /// randomized hasher), so a stored signature compares correctly next invocation.
 fn stable_hash(s: &str) -> u64 {
@@ -1812,15 +1828,16 @@ pub async fn run(
         .map(|t| t.with_timezone(&chrono::Utc));
 
     // A run that opened pull requests in several repositories waits on each
-    // pull request's own CI: its record holds one repo and one branch, which
-    // needn't belong together (see `resume_multi_repo`).
+    // pull request's own CI and fixes each red one in rounds of its own
+    // (`resume_multi_repo`, `common::repo_ci`): its record's one repo and
+    // branch describe only its primary pull request.
     let pr_urls: Vec<String> = run_record
         .get("pr_urls")
         .and_then(|v| v.as_l().ok())
         .map(|l| l.iter().filter_map(|x| x.as_s().ok().cloned()).collect())
         .unwrap_or_default();
     if pr_urls.len() > 1 {
-        return resume_multi_repo(state, &msg, &pr_urls, created_at).await;
+        return resume_multi_repo(state, &msg, &run_record, created_at, &start).await;
     }
 
     // A fix round parked for a fresh invocation runs first, with its whole
@@ -2973,6 +2990,33 @@ pub async fn run(
                 repair.note()
             );
         }
+        // Red on a check that is green on the base: before any model round,
+        // the files the pull request changes are compared with the base, and
+        // a mode CoderHelm's own commits dropped is put back in one commit
+        // (`mode_repair::on_red`). A sandbox `chmod` never reached the
+        // commit, and a restore once wrote every file plain.
+        if failing_wf.iter().any(|c| !on_base.contains(c)) {
+            if let Some(done) = mode_cause(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &PrRef {
+                    owner: &repo_owner,
+                    repo: &repo_name,
+                    branch: &branch,
+                    number: pr_number,
+                    url: &pr_url,
+                },
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+            )
+            .await
+            {
+                return done;
+            }
+        }
         // A red check that names missing content, data or a migration is
         // read before any fix round, so it never spends the budget
         // (`common::content_gap`): a failing test that waits only on the
@@ -3245,18 +3289,7 @@ pub async fn run(
 
         let mut feedback = format!(
             "CI workflow failed on PR #{pr_number} (branch: {branch}). Fix the failures.\n\n\
-             Rules:\n\
-             - Only fix what CI is complaining about. Don't refactor or add features.\n\
-             - Fix ONLY failures caused by this PR's own changes. NEVER fix pre-existing \
-               lint warnings/unused imports/style issues in files this PR does not touch, \
-               even when CI logs mention them — they pre-date this PR; note them in your \
-               summary instead.\n\
-             - If the failure is in a test, fix the code (not the test) unless the test itself is wrong.\n\
-             - If tests need updating because the feature changed behavior intentionally, update the tests.\n\
-             - For lint/formatting failures (Prettier, ESLint): read the existing file first, match its style exactly (trailing commas, line length, quote style, indentation). Write the COMPLETE file content.\n\
-             - NEVER replace a real file with a stub or placeholder to make an error go away — write the complete, working implementation. If you broke a file, use restore_file to recover it, then fix it properly.\n\
-             - Before you finish, call run_checks to verify your fix builds and type-checks against real output. Do not finish on a red result if run_checks is available.\n\
-             - You may create new test files or edit existing ones if needed.\n\n\
+             {CI_FIX_RULES}\
              Failure summary:\n{failure_logs}{repro_brief}{logs_brief}\n\n\
              Full logs:\n{logs}{review_context}{base_note}{lock_context}"
         );
@@ -5213,6 +5246,11 @@ async fn run_fix_round(
             // The round asked for the description through its tool, or
             // handed it to a person: either way it is rebuilt now.
             let rebuild_description = handed_off || r.description_rebuild;
+            // A CI round's account says where the fix lives: what runs the
+            // next round reads it (`common::red_reach`).
+            if round.kind == run_round::Kind::CiFix {
+                save_fix_account(state, &msg.team_id, &msg.run_id, &r.evidence.notes).await;
+            }
             *refused = std::mem::take(&mut r.refused);
             let outside_plan = std::mem::take(&mut r.outside_plan);
             // What this round was asked and looked up reaches the next one.
@@ -5560,29 +5598,7 @@ async fn run_pending_round(
         return Ok(());
     }
     // Claim the run, as every resume that works does.
-    let claimed = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&msg.team_id))
-        .key("run_id", attr_s(&msg.run_id))
-        .update_expression(
-            "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t",
-        )
-        .condition_expression("#s = :expected")
-        .expression_attribute_names("#s", "status")
-        .expression_attribute_values(":expected", attr_s("awaiting_ci"))
-        .expression_attribute_values(":new_s", attr_s("running"))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(common::run_ending::Working::Running, &msg.run_id)
-                .sri_attr(),
-        )
-        .expression_attribute_values(":cp", attr_s("implement"))
-        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await
-        .is_ok();
+    let claimed = claim_for_round(state, msg).await;
     if !claimed {
         info!(
             run_id = msg.run_id,
@@ -5629,7 +5645,7 @@ async fn run_pending_round(
     let planned = (kind == run_round::Kind::PlannedWork).then(|| round.clone());
     let mut refused = Vec::new();
     let end = if kind == run_round::Kind::Conflict {
-        run_conflict_round(state, msg, &mut ctx, &pr, &round).await
+        run_conflict_round(state, msg, &mut ctx, &pr, &round, created_at, start).await
     } else {
         run_fix_round(
             state,
@@ -5860,27 +5876,37 @@ pub(crate) async fn start_conflict_round(
 }
 
 /// The conflict round: the base branch merged into the pull request's
-/// branch, the conflicting files resolved, one commit. A conflict that
-/// can't be resolved that way is handed to a person with one comment.
+/// branch, the conflicting files resolved, one commit. A merge that fails
+/// its checks pushes nothing and is CoderHelm's own problem: the round runs
+/// again in a fresh step against the base's newest head while that makes
+/// progress (`after_refused`). Only when both sides changed the same lines
+/// with incompatible intent, and the model's merge of them was refused on
+/// both tries, is a person asked: one question with the two versions.
+#[allow(clippy::too_many_arguments)]
 async fn run_conflict_round(
     state: &WorkerState,
     msg: &ResumeMessage,
     ctx: &mut FixContext,
     pr: &PrRef<'_>,
     round: &run_round::Round,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
 ) -> RoundEnd {
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "conflict_fix").await;
     let base = ctx.ticket_msg.base_branch.clone();
-    match super::pr::resolve_conflicts(
+    // The run's id rides along, so a refused merge is recorded on this run.
+    let mut ticket = ctx.ticket_msg.clone();
+    ticket.continuation_run_id = Some(msg.run_id.clone());
+    let merged = super::pr::resolve_conflicts(
         state,
-        &ctx.ticket_msg,
+        &ticket,
         &ctx.github,
         pr.branch,
         &ctx.provider,
         &mut ctx.usage,
     )
-    .await
-    {
+    .await;
+    let e = match merged {
         Ok(resolved) => {
             super::round::clear(state, &msg.team_id, &msg.run_id).await;
             super::add_progress_note(
@@ -5897,31 +5923,81 @@ async fn run_conflict_round(
             )
             .await;
             // A new head: CI runs, the review of that commit re-arms auto-merge.
-            RoundEnd::Done { files: 1 }
+            return RoundEnd::Done { files: 1 };
         }
-        Err(e) => {
-            let why = common::run_fail::error_text(&*e);
-            let gh = super::round::Pr {
-                github: &ctx.github,
-                owner: pr.owner,
-                repo: pr.repo,
-                branch: pr.branch,
-            };
+        Err(e) => e,
+    };
+    let gh = super::round::Pr {
+        github: &ctx.github,
+        owner: pr.owner,
+        repo: pr.repo,
+        branch: pr.branch,
+    };
+    let Some(refused) = e.downcast_ref::<super::merge3::Refused>() else {
+        // Any other failure is CoderHelm's own: recorded, never a person's.
+        let why = format!(
+            "merging `{base}` into the branch failed: {}",
+            common::run_fail::error_text(&*e)
+        );
+        let own = common::person_only::OwnProblem {
+            subject: common::person_only::OwnSubject::Tooling,
+            text: why.clone(),
+        };
+        super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+        super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why).await;
+        return RoundEnd::Incomplete;
+    };
+    let base_head = ctx
+        .github
+        .get_ref(pr.owner, pr.repo, &base)
+        .await
+        .unwrap_or_default();
+    match after_refused(round, refused, &base_head, &base) {
+        AfterRefused::Retry(next) => {
+            super::round::record(state, &msg.team_id, &msg.run_id, &next).await;
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &format!(
+                    "The merge of `{base}` failed its checks, so nothing was pushed; CoderHelm \
+                     merges again in a fresh step against `{base}`'s newest head (step {} of at \
+                     most {}).",
+                    next.attempt,
+                    run_round::MAX_STEPS
+                ),
+            )
+            .await;
+            let still_active = set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.url,
+                pr.number,
+                pr.branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                warn!(run_id = msg.run_id, error = %e, "Could not park the conflict round");
+                false
+            });
+            if still_active {
+                send_delayed_resume(state, msg, CONFLICT_RETRY_SECS).await;
+            }
+            RoundEnd::Parked
+        }
+        AfterRefused::Ask { question, comment } => {
             super::round::finish_incomplete(
                 state,
                 &msg.team_id,
                 &msg.run_id,
                 &gh,
                 round,
-                &format!("the conflict with `{base}` couldn't be resolved automatically ({why})"),
+                &question.line(),
             )
             .await;
-            let comment = format!(
-                "This pull request conflicts with `{base}` and CoderHelm couldn't resolve it on its \
-                 own ({}). Please resolve the conflict on this branch; auto-merge starts again with \
-                 the review of the new commit.",
-                common::truncate_str(&why, 300)
-            );
             if let Err(e) = crate::passes::conversation::github(
                 &ctx.github,
                 pr.owner,
@@ -5931,9 +6007,207 @@ async fn run_conflict_round(
             )
             .await
             {
-                warn!(run_id = msg.run_id, error = %e, "Could not hand the conflict off on the PR");
+                warn!(run_id = msg.run_id, error = %e, "Could not ask the conflict's question on the PR");
             }
             RoundEnd::Incomplete
+        }
+        AfterRefused::Stop(why) => {
+            let own = common::person_only::OwnProblem {
+                subject: common::person_only::OwnSubject::Tooling,
+                text: why.clone(),
+            };
+            super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+            super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why)
+                .await;
+            RoundEnd::Incomplete
+        }
+    }
+}
+
+/// The wait before a refused merge is tried again: time for the base to
+/// move on.
+const CONFLICT_RETRY_SECS: i32 = 60;
+
+/// What a conflict round does after its merge was refused.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum AfterRefused {
+    /// Tried again in a fresh step, against the base's newest head.
+    Retry(run_round::Round),
+    /// Both sides changed the same lines with incompatible intent and the
+    /// model's merge was refused on both tries: one question, with the two
+    /// versions in the pull request's comment.
+    Ask {
+        question: common::person_only::PersonOnly,
+        comment: String,
+    },
+    /// CoderHelm's own problem, out of tries: the round ends unfinished with
+    /// the reason, and nobody is handed anything.
+    Stop(String),
+}
+
+/// Only the variant and the question's reason code: a hand-off's named
+/// thing (a credential's name, say) never reaches a log.
+impl std::fmt::Debug for AfterRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AfterRefused::Retry(r) => write!(f, "Retry(attempt {})", r.attempt),
+            AfterRefused::Ask { question, .. } => write!(f, "Ask({})", question.code()),
+            AfterRefused::Stop(_) => write!(f, "Stop"),
+        }
+    }
+}
+
+/// After a refused merge: tried again while the tries make progress (the
+/// base's head moved since the last try, `Round::stepped`) and under the
+/// round's ceiling (`Round::may_continue`). Out of tries, a contested hunk
+/// is one question to a person (a typed `PersonOnly`); anything else stops
+/// as CoderHelm's own problem.
+pub(crate) fn after_refused(
+    round: &run_round::Round,
+    refused: &super::merge3::Refused,
+    base_head: &str,
+    base: &str,
+) -> AfterRefused {
+    let next = round.stepped(base_head).parked(true);
+    if next.may_continue() {
+        return AfterRefused::Retry(next);
+    }
+    let tries = next.attempt - 1;
+    let own = format!(
+        "the merge of `{base}` failed its checks on all {tries} tries, so nothing was pushed and \
+         the branch is unchanged ({})",
+        common::truncate_str(&refused.why, 400)
+    );
+    let Some(c) = &refused.contested else {
+        return AfterRefused::Stop(own);
+    };
+    match contested_question(c, base) {
+        Ok((question, comment)) => AfterRefused::Ask { question, comment },
+        Err(p) => AfterRefused::Stop(format!("{own}; {}", p.text)),
+    }
+}
+
+/// The one question for a contested hunk (a product decision only a person
+/// makes: which intent stands), and the comment that shows both versions.
+pub(crate) fn contested_question(
+    c: &super::merge3::Contested,
+    base: &str,
+) -> Result<(common::person_only::PersonOnly, String), common::person_only::OwnProblem> {
+    let path = &c.path;
+    let ask = format!(
+        "In `{path}`, this branch and `{base}` changed the same lines in different ways: keep \
+         this branch's version (A), keep `{base}`'s version (B), or combine them?"
+    );
+    let question = common::person_only::admit(common::person_only::Want::ProductDecision, &ask)?;
+    let block = |text: &str| {
+        let fence = if text.contains("```") { "~~~~" } else { "```" };
+        format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
+    };
+    let comment = format!(
+        "This pull request conflicts with `{base}` in `{path}`. CoderHelm merged everything \
+         else, but here both sides changed the same lines with different intent, and its merge \
+         of them failed its checks on every try, so nothing was pushed and the branch is \
+         unchanged.\n\n**A, this branch:**\n\n{}\n\n**B, `{base}`:**\n\n{}\n\n{} Reply \
+         with A, B, or how to combine them, and CoderHelm makes the merge.",
+        block(&c.ours),
+        block(&c.theirs),
+        question.line()
+    );
+    Ok((question, comment))
+}
+
+#[cfg(test)]
+mod conflict_retry_tests {
+    use super::*;
+    use crate::passes::merge3::{Contested, Refused};
+
+    fn round() -> run_round::Round {
+        run_round::Round::start(
+            run_round::Kind::Conflict,
+            1,
+            "",
+            "Merge the base branch.",
+            true,
+            chrono::Utc::now(),
+        )
+    }
+
+    fn contested() -> Refused {
+        Refused {
+            why: "merging each conflicting hunk: the reply drops what the other side added".into(),
+            contested: Some(Contested {
+                path: "web/src/app-frame.tsx".into(),
+                ours: "  <Link href=\"/reviews\">Reviews</Link>\n".into(),
+                theirs: "  <Link href=\"/queue\">Queue</Link>\n".into(),
+            }),
+        }
+    }
+
+    /// Steps of the round until it stops retrying, the base's head moving
+    /// (or not) between tries.
+    fn until_done(refused: &Refused, heads: &[&str]) -> (u32, AfterRefused) {
+        let mut r = round();
+        let mut tries = 0;
+        for head in heads.iter().cycle() {
+            tries += 1;
+            match after_refused(&r, refused, head, "main") {
+                AfterRefused::Retry(next) => r = next,
+                end => return (tries, end),
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_refused_merge_is_retried_against_a_fresh_base_while_that_makes_progress() {
+        let refused = Refused::own("the merged file doesn't parse");
+        // The first refusal always retries.
+        assert!(matches!(
+            after_refused(&round(), &refused, "base-1", "main"),
+            AfterRefused::Retry(_)
+        ));
+        // A base that stays put: two tries without progress stop it.
+        let (tries, end) = until_done(&refused, &["base-1"]);
+        assert_eq!(tries, 3);
+        // CoderHelm's own problem: no person is handed anything.
+        let AfterRefused::Stop(why) = end else {
+            panic!("expected a stop")
+        };
+        assert!(why.contains("nothing was pushed"));
+        // A base that keeps moving retries up to the round's ceiling, never
+        // past it.
+        let heads: Vec<String> = (0..40).map(|i| format!("base-{i}")).collect();
+        let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
+        let (tries, end) = until_done(&refused, &heads);
+        assert!(tries > 3 && tries < run_round::MAX_STEPS + 1);
+        assert!(matches!(end, AfterRefused::Stop(_)));
+        // A contested hunk is retried first too.
+        assert!(matches!(
+            after_refused(&round(), &contested(), "base-1", "main"),
+            AfterRefused::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn a_contested_hunk_out_of_tries_is_one_question_with_both_versions() {
+        let (_, end) = until_done(&contested(), &["base-1"]);
+        let AfterRefused::Ask { question, comment } = end else {
+            panic!("expected one question")
+        };
+        assert_eq!(question.code(), "product_decision");
+        let line = question.line();
+        assert!(line.contains("keep this branch's version (A)"));
+        assert!(line.contains("keep `main`'s version (B), or combine them?"));
+        assert!(line.contains("web/src/app-frame.tsx"));
+        // The comment shows the two competing versions.
+        assert!(comment.contains("**A, this branch:**\n\n```\n  <Link href=\"/reviews\">"));
+        assert!(comment.contains("**B, `main`:**\n\n```\n  <Link href=\"/queue\">"));
+        // Never a generic ask, never a hand-off phrase.
+        let lower = comment.to_lowercase();
+        assert!(!lower.contains("resolve the conflict"));
+        assert!(!lower.contains("please"));
+        for phrase in crate::passes::ownership::HAND_OFF_PHRASES {
+            assert!(!lower.contains(phrase), "a hand-off phrase");
         }
     }
 }
@@ -8819,6 +9093,13 @@ async fn hand_off_red_ci(
     // with why, and CI decides again. Nothing else ever comes out: a ticket
     // run's branch keeps its work, and the pull request says exactly what
     // fails (`wait_on_person`), never as a wait.
+    // A mode CoderHelm's own commits dropped is its own cause: put back,
+    // and CI decides again; never a person's to look at.
+    if let Some(done) =
+        mode_cause(state, msg, ticket_msg, github, pr, usage, duration, events).await
+    {
+        return done;
+    }
     if let Some(note) = take_out_failing_bumps(state, msg, ticket_msg, github, pr, excerpt).await {
         mark_events_processed(state, &msg.run_id, events).await;
         super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
@@ -10526,6 +10807,227 @@ async fn send_resume_message(state: &WorkerState, msg: &ResumeMessage, delay: u6
         .is_ok()
 }
 
+/// The mode diagnosis of a red pull request (`mode_repair::on_red`), as
+/// the CI loop acts on it: `None` when CoderHelm dropped no mode on the
+/// branch, so the loop goes on. Modes put back: the run waits on CI for
+/// the restore commit. Modes CoderHelm dropped and couldn't put back yet:
+/// its own problem (an internal alert and the run page's line), the run
+/// waits on CI and is resumed to try again. Never `failed`, never a
+/// person's to-do.
+#[allow(clippy::too_many_arguments)]
+async fn mode_cause(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    ticket_msg: &TicketMessage,
+    github: &GitHubClient,
+    pr: &PrRef<'_>,
+    usage: &TokenUsage,
+    duration: u64,
+    events: &[RunEvent],
+) -> Option<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    let base = github
+        .get_pull_request(pr.owner, pr.repo, pr.number)
+        .await
+        .ok()?["base"]["ref"]
+        .as_str()?
+        .to_string();
+    let prev = read_stuck(state, &msg.team_id, &msg.run_id).await;
+    let (read, keep) = read_modes(state, msg, github, pr, &base, prev.as_ref()).await;
+    if read == ModeRead::Nothing {
+        return None;
+    }
+    save_stuck(state, &msg.team_id, &msg.run_id, keep.as_ref()).await;
+    mark_events_processed(state, &msg.run_id, events).await;
+    let waiting = set_run_awaiting_ci(
+        state,
+        ticket_msg,
+        &msg.run_id,
+        pr.url,
+        pr.number,
+        pr.branch,
+        usage,
+        duration,
+    )
+    .await;
+    if read == ModeRead::Retry && matches!(waiting, Ok(true)) {
+        send_delayed_resume(state, msg, 300).await;
+    }
+    Some(waiting.map(|_| ()))
+}
+
+/// What a mode diagnosis came to, for either CI loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeRead {
+    /// CoderHelm dropped no mode on the branch.
+    Nothing,
+    /// The modes were put back in one commit: CI decides again on it.
+    Fixed,
+    /// Modes CoderHelm dropped and couldn't put back yet: tried again
+    /// later while the tries make progress.
+    Retry,
+    /// Its tries made no progress: it stopped retrying, with why. Its own
+    /// problem, recorded once.
+    Stopped(String),
+}
+
+/// Diagnoses a red pull request's modes against `base` and puts back what
+/// CoderHelm's own commits dropped (`mode_repair::on_red`), with `prev` the
+/// pull request's stuck record. Returns what it came to and the stuck
+/// record to keep (`None` clears it). A stuck repair is CoderHelm's own
+/// problem, alerted and on the run page, never a person's.
+async fn read_modes(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    github: &GitHubClient,
+    pr: &PrRef<'_>,
+    base: &str,
+    prev: Option<&super::mode_repair::StuckState>,
+) -> (ModeRead, Option<super::mode_repair::StuckState>) {
+    use super::mode_repair::{self as mr, ModeFix, StuckStep};
+    match mr::on_red(github, pr.owner, pr.repo, base, pr.branch).await {
+        ModeFix::Nothing => (ModeRead::Nothing, prev.cloned()),
+        ModeFix::Fixed(note) => {
+            super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+            (ModeRead::Fixed, None)
+        }
+        ModeFix::Stuck { why, paths } => {
+            let own = |text: String| common::person_only::OwnProblem {
+                subject: common::person_only::OwnSubject::Tooling,
+                text,
+            };
+            match mr::stuck_step(prev, paths, why) {
+                StuckStep::Retry(s) => {
+                    let p = own(format!(
+                        "{} (try {} of {})",
+                        s.why,
+                        s.tries,
+                        mr::MAX_STUCK_TRIES
+                    ));
+                    super::own_problems::record(state, &msg.team_id, &msg.run_id, &p).await;
+                    (ModeRead::Retry, Some(s))
+                }
+                StuckStep::Stop { state: s, first } => {
+                    let why = format!(
+                        "{}. {} tries made no progress, so CoderHelm stopped retrying",
+                        s.why,
+                        mr::MAX_STUCK_TRIES
+                    );
+                    if first {
+                        super::own_problems::record(
+                            state,
+                            &msg.team_id,
+                            &msg.run_id,
+                            &own(why.clone()),
+                        )
+                        .await;
+                    }
+                    (ModeRead::Stopped(why), Some(s))
+                }
+            }
+        }
+    }
+}
+
+/// A stuck mode repair's record on the run (`mode_repair::StuckState`).
+async fn read_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<super::mode_repair::StuckState> {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let raw = item.get(super::mode_repair::STUCK_FIELD)?.as_s().ok()?;
+    serde_json::from_str(raw).ok()
+}
+
+/// Saves (or, with `None`, clears) a stuck mode repair's record.
+async fn save_stuck(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    s: Option<&super::mode_repair::StuckState>,
+) {
+    let base = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#f", super::mode_repair::STUCK_FIELD);
+    let req = match s.and_then(|s| serde_json::to_string(s).ok()) {
+        Some(json) => base
+            .update_expression("SET #f = :v")
+            .expression_attribute_values(":v", attr_s(&json)),
+        None => base.update_expression("REMOVE #f"),
+    };
+    if let Err(e) = req.send().await {
+        warn!(run_id, error = %e, "Could not keep the stuck mode repair's record");
+    }
+}
+
+/// A run that ended on red CI (its error kind `red_ci`) whose pull
+/// request just got back the file modes CoderHelm's own commits dropped
+/// (`mode_repair`) goes back to `awaiting_ci` and is resumed, so CI on the
+/// repaired head decides again. False when the run isn't such a run any
+/// more (one conditional write: two sweeps never resume it twice).
+pub(crate) async fn resume_after_mode_repair(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    installation_id: u64,
+) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    let back = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :failed AND #k = :red")
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, current_pass = :s, updated_at = :t REMOVE #e, #k",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#e", common::run_ending::FIELD_ENDING)
+        .expression_attribute_names("#k", common::run_recovery::FIELD_ERROR_KIND)
+        .expression_attribute_values(":failed", attr_s(common::run_status::FAILED))
+        .expression_attribute_values(":red", attr_s(RED_CI_KIND))
+        .expression_attribute_values(":s", attr_s(common::run_status::AWAITING_CI))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&now))
+        .send()
+        .await;
+    if back.is_err() {
+        return false;
+    }
+    let msg = ResumeMessage {
+        team_id: team_id.to_string(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    };
+    // CI starts on the restore commit; the resume reads its result.
+    send_resume_message(state, &msg, 120).await
+}
+
+/// The `run_ending` kind a red CI hand-off is written with.
+pub(crate) const RED_CI_KIND: &str = "red_ci";
+
 /// A fix that failed on a transient model error is sent again later (the
 /// one requeue policy, [`common::model_retry::requeue_delay`]) instead of
 /// completing the run with the fix unapplied. False when the error isn't
@@ -10548,86 +11050,712 @@ async fn requeue_after_model_error(
     true
 }
 
-/// Send a delayed resume message to the CI fix queue.
-/// `delay_seconds` can be 0 (immediate) or up to 900 (15 min, SQS max).
-/// CI for a run that opened pull requests in several repositories. Each
-/// pull request's own head is checked: all green, every one is marked ready
-/// and the run completes; any failure, the run is handed to a person (this
-/// loop fixes CI in one repository, not across several); otherwise it checks
-/// again later, within [`MAX_RESUME_POLLS`].
+/// Claims a waiting run for a round (`awaiting_ci` to `running`), as every
+/// resume that works does. False when it isn't waiting (another invocation
+/// has it, or it ended).
+async fn claim_for_round(state: &WorkerState, msg: &ResumeMessage) -> bool {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression(
+            "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t",
+        )
+        .condition_expression("#s = :expected")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":expected", attr_s("awaiting_ci"))
+        .expression_attribute_values(":new_s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, &msg.run_id)
+                .sri_attr(),
+        )
+        .expression_attribute_values(":cp", attr_s("implement"))
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// CI for a run that opened pull requests in several repositories
+/// (`common::repo_ci`). Each pull request's own head is read. A red one gets
+/// the CI fix round a single repository's run takes (the mode diagnosis
+/// first, `read_modes`, with a stuck record of its own; then `run_fix_round` on
+/// that pull request's branch),
+/// counted on its own entry of the ledger, and the run waits for CI on what
+/// it pushed. A pull request whose change builds on another repository's
+/// waits while that one is red or its CI runs. Rounds on a pull request go
+/// on while they make progress; past the bound they stop as CoderHelm's own
+/// problem. The run ends only when every pull request is settled: all green
+/// (or merged), each is offered in the plan's order and the run completes; a
+/// stop ends it with CoderHelm's typed stop and the checks named; a red one
+/// only a person can clear (a typed `PersonOnly`) is named as such.
+/// Otherwise it checks again later.
 async fn resume_multi_repo(
     state: &WorkerState,
     msg: &ResumeMessage,
-    pr_urls: &[String],
+    run_record: &RunRecord,
     created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use common::repo_ci::{Begin, Ci, Next, RepoCi};
     let github = GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
         msg.installation_id,
         &state.http,
     )?;
-    let mut open = Vec::new();
-    let mut failed = Vec::new();
-    let mut waiting = Vec::new();
-    for url in pr_urls {
-        let Some((owner, name, number)) = common::pr_outcome::parse_pr_url(url) else {
-            continue;
-        };
-        let pr = match github.get_pull_request(&owner, &name, number).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(run_id = %msg.run_id, pr = %url, error = %e, "Could not read a pull request — checking again later");
-                waiting.push(url.clone());
+    let text = |k: &str| {
+        run_record
+            .get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    // The plan's repositories in its order: the merge order, and what
+    // builds on what.
+    let order: Vec<String> =
+        common::plan_repos::PlanRepos::from_json(&text(common::plan_repos::FIELD))
+            .map(|p| p.parts.into_iter().map(|p| p.repo).collect())
+            .unwrap_or_default();
+    let prev = RepoCi::from_json(&text(common::repo_ci::FIELD));
+    let mut ledger = RepoCi::of(
+        &common::run_prs::from_item(run_record),
+        &order,
+        prev.as_ref(),
+    );
+
+    // The round this step runs: a round parked for one of them first, with
+    // its whole budget; else the next red one's (`RepoCi::next`).
+    let (p, mut ctx, round) = 'pick: {
+        if let Some(pending) =
+            run_round::Round::from_item(run_record).filter(|r| r.state == run_round::State::Pending)
+        {
+            if let Some(p) = ledger.entry(&ledger.fixing).cloned() {
+                let base = pr_base(&github, &p).await;
+                let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await else {
+                    return Ok(());
+                };
+                if !claim_for_round(state, msg).await {
+                    info!(run_id = %msg.run_id, "Could not claim the run for its parked round, skipping");
+                    return Ok(());
+                }
+                info!(run_id = %msg.run_id, pr = %p.url, "Multi-repo run: running a parked CI fix round");
+                break 'pick (p, ctx, pending.resumed(chrono::Utc::now()));
+            }
+        }
+        let mut seen = std::collections::HashMap::new();
+        let mut heads = std::collections::HashMap::new();
+        let mut bases = std::collections::HashMap::new();
+        for p in &ledger.prs {
+            let Some((owner, name)) = p.repo.split_once('/') else {
+                continue;
+            };
+            let pr = match github.get_pull_request(owner, name, p.number).await {
+                Ok(pr) => pr,
+                Err(e) => {
+                    warn!(run_id = %msg.run_id, pr = %p.url, error = %e, "Could not read a pull request — checking again later");
+                    seen.insert(p.url.clone(), Ci::Pending);
+                    continue;
+                }
+            };
+            if pr["state"].as_str() == Some("closed") {
+                let merged = pr["merged"].as_bool() == Some(true) || pr["merged_at"].is_string();
+                seen.insert(p.url.clone(), if merged { Ci::Merged } else { Ci::Closed });
                 continue;
             }
-        };
-        if pr["state"].as_str() == Some("closed") {
+            let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
+            bases.insert(
+                p.url.clone(),
+                pr["base"]["ref"].as_str().unwrap_or("main").to_string(),
+            );
+            let ci = match evaluate_ci_verdict(&github, owner, name, &head).await {
+                CiVerdict::Failed => Ci::Red,
+                CiVerdict::Pending => Ci::Pending,
+                // CI's green result settles the checks the PR opened without.
+                CiVerdict::Green => {
+                    super::pr::settle_unverified_by_ci(&github, owner, name, p.number).await;
+                    Ci::Green
+                }
+                CiVerdict::NoChecks => Ci::Green,
+            };
+            heads.insert(p.url.clone(), head);
+            seen.insert(p.url.clone(), ci);
+        }
+        let events = load_unprocessed_events(state, &msg.team_id, &msg.run_id)
+            .await
+            .unwrap_or_default();
+        // What was read of each red pull request stopped in this invocation.
+        let mut reds: std::collections::HashMap<String, RepoRed> = Default::default();
+        loop {
+            match ledger.next(&seen) {
+                Next::Fix(url) => {
+                    let Some(p) = ledger.entry(&url).cloned() else {
+                        return Ok(());
+                    };
+                    let head = heads.get(&url).cloned().unwrap_or_default();
+                    let base = bases
+                        .get(&url)
+                        .cloned()
+                        .unwrap_or_else(|| "main".to_string());
+                    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+                    let pr_ref = PrRef {
+                        owner,
+                        repo,
+                        branch: &p.branch,
+                        number: p.number,
+                        url: &p.url,
+                    };
+                    // A mode CoderHelm's own commits dropped is put back first,
+                    // as on a single repository's pull request: not a round. Its
+                    // stuck record is this pull request's own, and whatever the
+                    // repair came to, the step goes on to the others: CI runs on
+                    // a restore commit, a retry waits for the next look, and a
+                    // repair that stopped making progress stops this pull
+                    // request's work as CoderHelm's own problem.
+                    let prev = serde_json::from_str(&p.mode_stuck).ok();
+                    let (read, keep) =
+                        read_modes(state, msg, &github, &pr_ref, &base, prev.as_ref()).await;
+                    if read != ModeRead::Nothing {
+                        ledger.keep_mode(
+                            &url,
+                            &keep
+                                .and_then(|k| serde_json::to_string(&k).ok())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    match read {
+                        ModeRead::Nothing => {}
+                        ModeRead::Fixed | ModeRead::Retry => {
+                            seen.insert(url, Ci::Pending);
+                            save_repo_ci(state, msg, &ledger).await;
+                            continue;
+                        }
+                        ModeRead::Stopped(why) => {
+                            warn!(run_id = %msg.run_id, pr = %url, reason = %why, "Multi-repo run: the mode repair on this pull request stopped");
+                            ledger.stop(&url, &format!("{}: {why}", p.label()));
+                            save_repo_ci(state, msg, &ledger).await;
+                            continue;
+                        }
+                    }
+                    // What the round works with is built before anything
+                    // is claimed or counted: a failure here leaves the run
+                    // waiting and the ledger as it was, and the next step
+                    // picks the same pull request again.
+                    let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await
+                    else {
+                        return Ok(());
+                    };
+                    let red = repo_red(&github, &p, &head).await;
+                    match ledger.begin(&url, &red.sig, MAX_CI_FIX_CYCLES as u32) {
+                        Begin::Stop(why) => {
+                            let p = ledger.entry(&url).cloned().unwrap_or(p);
+                            warn!(run_id = %msg.run_id, pr = %url, reason = %why, "Multi-repo run: CI fix rounds on this pull request stop");
+                            stop_repo_rounds(state, msg, &github, &p, &head, &red, &why).await;
+                            save_repo_ci(state, msg, &ledger).await;
+                            reds.insert(url, red);
+                            // The next red one, or the run's ending.
+                            continue;
+                        }
+                        Begin::Go(number) => {
+                            if !claim_for_round(state, msg).await {
+                                info!(run_id = %msg.run_id, "Could not claim the run for a CI fix round, skipping");
+                                return Ok(());
+                            }
+                            save_repo_ci(state, msg, &ledger).await;
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            super::record_ci_outcome(
+                                state,
+                                &msg.team_id,
+                                &msg.run_id,
+                                super::CiOutcome::FixAttempt,
+                            )
+                            .await;
+                            let mut feedback = format!(
+                            "CI workflow failed on PR #{} (branch: {}) in {}. Fix the failures.\n\n\
+                             {CI_FIX_RULES}{}\n\nFailure summary:\n{}\n\nFull logs:\n{}",
+                            p.number,
+                            p.branch,
+                            p.repo,
+                            ledger.brief(&url).trim_start(),
+                            red.excerpt,
+                            red.logs
+                        );
+                            // The same failure met again: this round is told what
+                            // the last one concluded and takes another approach.
+                            let idle = ledger.entry(&url).map_or(0, |e| e.idle);
+                            if idle > 0 {
+                                let last =
+                                    run_text(state, &msg.team_id, &msg.run_id, "last_fix_account")
+                                        .await;
+                                let gap = common::content_gap::names_gap(&format!(
+                                    "{}\n{}",
+                                    red.excerpt, red.logs
+                                ));
+                                feedback.push_str(&common::content_gap::repeat_brief(
+                                    idle,
+                                    &last,
+                                    gap.as_ref(),
+                                ));
+                            }
+                            feedback.push_str(common::content_gap::CAUSE_ASK);
+                            feedback.push_str(common::red_reach::ASK);
+                            // A round that didn't finish on this head left its
+                            // work on its WIP branch: this one goes on from it.
+                            let carried =
+                                super::round::carried(&github, owner, repo, &p.branch).await;
+                            if !carried.is_empty() {
+                                feedback = format!("{feedback}\n\n{}", super::round::CONTINUING);
+                            }
+                            let mut round = run_round::Round::start(
+                                run_round::Kind::CiFix,
+                                number,
+                                &head,
+                                &feedback,
+                                true,
+                                chrono::Utc::now(),
+                            );
+                            round.wip_branch = carried;
+                            info!(run_id = %msg.run_id, pr = %url, number, "Multi-repo run: CI fix round on this pull request");
+                            break 'pick (p, ctx, round);
+                        }
+                    }
+                }
+                Next::Wait(waiting) => {
+                    save_repo_ci(state, msg, &ledger).await;
+                    info!(run_id = %msg.run_id, waiting = ?waiting, "Multi-repo run: CI still running, or waiting on the repositories it builds on — checking again later");
+                    send_delayed_resume(state, msg, 120).await;
+                    return Ok(());
+                }
+                Next::Done => {
+                    info!(run_id = %msg.run_id, prs = ledger.prs.len(), "Multi-repo run: CI green on every pull request — completing");
+                    save_repo_ci(state, msg, &ledger).await;
+                    ready_in_merge_order(state, msg, &github, &ledger, &seen).await;
+                    mark_events_processed(state, &msg.run_id, &events).await;
+                    set_run_complete(state, &msg.team_id, &msg.run_id, created_at).await;
+                    return Ok(());
+                }
+                Next::Settled { stopped, person } => {
+                    save_repo_ci(state, msg, &ledger).await;
+                    ready_in_merge_order(state, msg, &github, &ledger, &seen).await;
+                    mark_events_processed(state, &msg.run_id, &events).await;
+                    let held = ledger.lines(&person, |p| format!("{}: {}", p.url, p.person));
+                    if let Some(url) = stopped.first() {
+                        // CoderHelm's own stop, already recorded as its own
+                        // problem: the run ends with its typed stop and the
+                        // checks named, never a person's to-do.
+                        let Some(p) = ledger.entry(url).cloned() else {
+                            return Ok(());
+                        };
+                        let head = heads.get(url).cloned().unwrap_or_default();
+                        let red = match reds.remove(url) {
+                            Some(r) => r,
+                            None => repo_red(&github, &p, &head).await,
+                        };
+                        let base = bases
+                            .get(url)
+                            .cloned()
+                            .unwrap_or_else(|| "main".to_string());
+                        let Some(ctx) = context_or_retry(state, msg, run_record, &p, &base).await
+                        else {
+                            return Ok(());
+                        };
+                        let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+                        let mut context = ledger.lines(&stopped, |e| e.stopped.clone()).join(". ");
+                        if !held.is_empty() {
+                            context.push_str(&format!(
+                                ". Only a person can clear {}",
+                                held.join("; ")
+                            ));
+                        }
+                        let tried = vec![format!("{} CI fix round(s) on {}", p.rounds, p.label())];
+                        return stop_red(
+                            state,
+                            &ctx.ticket_msg,
+                            &msg.run_id,
+                            &github,
+                            &PrRef {
+                                owner,
+                                repo,
+                                branch: &p.branch,
+                                number: p.number,
+                                url: &p.url,
+                            },
+                            (&red.checks, &red.excerpt, &tried),
+                            &context,
+                            &ctx.usage,
+                            wall_clock_secs(created_at, start),
+                        )
+                        .await;
+                    }
+                    // Only a typed person-only reason keeps these red: the run
+                    // says so, named, and nothing else.
+                    info!(run_id = %msg.run_id, held = ?held, "Multi-repo run: what is left red waits on a person-only reason");
+                    super::add_progress_note(
+                        state,
+                        &msg.team_id,
+                        &msg.run_id,
+                        &format!(
+                        "CI is green on every other pull request of this run. Only a person can \
+                         clear what keeps the rest red: {}. The ready decision holds each red one \
+                         while its checks fail.",
+                        held.join("; ")
+                    ),
+                    )
+                    .await;
+                    set_run_complete(state, &msg.team_id, &msg.run_id, created_at).await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    // The round every CI fix takes (`run_fix_round`), on this pull
+    // request's branch; what it came to is kept on its entry. A round that
+    // changed no code and found the fix needs a GitHub permission only a
+    // person grants holds that pull request for them (`common::red_reach`,
+    // typed by `common::person_only::admit`); any other round is read by
+    // CI on its head next.
+    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+    let pr = PrRef {
+        owner,
+        repo,
+        branch: &p.branch,
+        number: p.number,
+        url: &p.url,
+    };
+    let mut refused = Vec::new();
+    let end = run_fix_round(
+        state,
+        msg,
+        &mut ctx,
+        &pr,
+        round,
+        &mut refused,
+        created_at,
+        start,
+    )
+    .await;
+    // The record names its primary pull request again: a round that
+    // waited wrote this one's number and branch.
+    restore_primary(state, msg, run_record).await;
+    match end? {
+        // Parked for a fresh step: the round stays this pull request's.
+        RoundEnd::Parked => {
+            save_repo_ci(state, msg, &ledger).await;
+            return Ok(());
+        }
+        RoundEnd::Limited(why) => {
+            ledger.after_round(&p.url);
+            save_repo_ci(state, msg, &ledger).await;
+            return super::end_at_usage_limit(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                &why,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await;
+        }
+        RoundEnd::Done { files: 0 } => {
+            let account = run_text(state, &msg.team_id, &msg.run_id, "last_fix_account").await;
+            let reach = common::red_reach::after_round(
+                &common::red_reach::Red {
+                    repo: &p.repo,
+                    ..Default::default()
+                },
+                &account,
+            );
+            if let common::red_reach::Reach::Permission { grant, what } = reach {
+                use common::person_only::{admit, Grantor, Want};
+                match admit(
+                    Want::Grant(Grantor::RepoAdmin),
+                    &format!("{grant} for the GitHub App on {}, to {what}", p.repo),
+                ) {
+                    Ok(person) => ledger.hold_for_person(&p.url, &person),
+                    // Words that name what CoderHelm owns: its own problem,
+                    // and the bound decides its next round.
+                    Err(own) => {
+                        super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await
+                    }
+                }
+            }
+            ledger.after_round(&p.url);
+        }
+        RoundEnd::Done { .. } => {
+            super::record_ci_outcome(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                super::CiOutcome::FixCommitted,
+            )
+            .await;
+            ledger.after_round(&p.url);
+        }
+        // A round at a dead end: CI on the head says whether anything moved,
+        // and the bound decides the next one.
+        RoundEnd::Incomplete => ledger.after_round(&p.url),
+    }
+    save_repo_ci(state, msg, &ledger).await;
+    let waiting = set_run_awaiting_ci(
+        state,
+        &ctx.ticket_msg,
+        &msg.run_id,
+        &p.url,
+        p.number,
+        &p.branch,
+        &ctx.usage,
+        wall_clock_secs(created_at, start),
+    )
+    .await;
+    restore_primary(state, msg, run_record).await;
+    if waiting? {
+        send_delayed_resume(state, msg, 120).await;
+    }
+    Ok(())
+}
+
+/// What a red pull request's CI says: its failing checks, their logs (the
+/// failing step's own output, the checks' annotations and what CI
+/// reporters posted), the one line that names the failure, and that
+/// failure's signature (as the single repository loop reads it).
+struct RepoRed {
+    checks: Vec<String>,
+    logs: String,
+    excerpt: String,
+    sig: String,
+}
+
+async fn repo_red(github: &GitHubClient, p: &common::repo_ci::PrCi, head: &str) -> RepoRed {
+    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+    let git_ref = if head.is_empty() { &p.branch } else { head };
+    let failing = failing_now(github, owner, repo, git_ref).await;
+    let checks: Vec<String> = failing
+        .iter()
+        .map(|(c, w)| w.clone().unwrap_or_else(|| c.name.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let run_ids: std::collections::BTreeSet<u64> = failing
+        .iter()
+        .filter_map(|(c, _)| c.workflow_run_id)
+        .collect();
+    let mut all = Vec::new();
+    for id in &run_ids {
+        match github.get_workflow_run_logs(owner, repo, *id).await {
+            Ok(l) => all.push(focus_failing_log(&l, MAX_LOG_CHARS / run_ids.len().max(1))),
+            Err(e) => {
+                warn!(owner, repo, workflow_run_id = id, error = %e, "Could not read a failing job's log")
+            }
+        }
+    }
+    let logs = ci_evidence(
+        github,
+        owner,
+        repo,
+        &p.branch,
+        p.number,
+        &all.join("\n\n--- Next workflow ---\n\n"),
+    )
+    .await;
+    let excerpt = failure_excerpt(&logs);
+    let sig = ci_failure_signature(&format!("{}\n{excerpt}\n{logs}", checks.join("\n")));
+    RepoRed {
+        checks,
+        logs,
+        excerpt,
+        sig,
+    }
+}
+
+/// The base branch of a pull request of the run.
+async fn pr_base(github: &GitHubClient, p: &common::repo_ci::PrCi) -> String {
+    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+    github
+        .get_pull_request(owner, repo, p.number)
+        .await
+        .ok()
+        .and_then(|pr| pr["base"]["ref"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "main".to_string())
+}
+
+/// [`repo_fix_context`], or `None` when it can't be built now (the team's
+/// model settings or GitHub didn't answer): nothing is claimed or counted
+/// yet, the run stays waiting, and a resume shortly tries the same step
+/// again. Never an error that leaves the run stranded.
+async fn context_or_retry(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &RunRecord,
+    p: &common::repo_ci::PrCi,
+    base: &str,
+) -> Option<FixContext> {
+    match repo_fix_context(state, msg, run_record, p, base).await {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            warn!(run_id = %msg.run_id, pr = %p.url, error = %e, "Multi-repo run: could not build what the round works with — trying the step again shortly");
+            send_delayed_resume(state, msg, 120).await;
+            None
+        }
+    }
+}
+
+/// What a round on one pull request of the run works with: its repository,
+/// with the run's ticket.
+async fn repo_fix_context(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &RunRecord,
+    p: &common::repo_ci::PrCi,
+    base: &str,
+) -> Result<FixContext, Box<dyn std::error::Error + Send + Sync>> {
+    let text = |k: &str| {
+        run_record
+            .get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let issue_number = run_record
+        .get("issue_number")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+    fix_context(
+        state,
+        msg,
+        run_record,
+        &FixTarget {
+            owner,
+            repo,
+            base_branch: base,
+            ticket_id: &text("ticket_id"),
+            title: &text("title"),
+            issue_number,
+        },
+    )
+    .await
+}
+
+/// A pull request's CI fix rounds stopped: CoderHelm's own problem, typed
+/// and alerted, and the pull request says what fails, with the checks and
+/// the rounds it took. Never a person's to-do.
+async fn stop_repo_rounds(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    github: &GitHubClient,
+    p: &common::repo_ci::PrCi,
+    head: &str,
+    red: &RepoRed,
+    why: &str,
+) {
+    let gave_up = if p.idle > 0 {
+        super::GaveUp::Stalled
+    } else {
+        super::GaveUp::Budget
+    };
+    if let Some(problem) = gave_up.own_problem(why) {
+        super::own_problems::record(state, &msg.team_id, &msg.run_id, &problem).await;
+    }
+    let (owner, repo) = p.repo.split_once('/').unwrap_or_default();
+    let tried = vec![format!("{} CI fix round(s) on this pull request", p.rounds)];
+    let section = ci_failing_section(head, &red.checks, &red.excerpt, &tried, why);
+    match github.get_pull_request(owner, repo, p.number).await {
+        Ok(pr) => {
+            let body = with_ci_failing(pr["body"].as_str().unwrap_or(""), &section);
+            if let Err(e) =
+                crate::passes::description::save(github, owner, repo, p.number, &body).await
+            {
+                warn!(run_id = %msg.run_id, error = %e, "Could not write what fails on the pull request");
+            }
+        }
+        Err(e) => {
+            warn!(run_id = %msg.run_id, error = %e, "Could not read the pull request to say what fails")
+        }
+    }
+}
+
+/// Every open pull request of the run goes through the one ready decision,
+/// in the plan's order (the merge order): a green one is offered, a red
+/// one stays a draft with what fails named.
+async fn ready_in_merge_order(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    github: &GitHubClient,
+    ledger: &common::repo_ci::RepoCi,
+    seen: &std::collections::HashMap<String, common::repo_ci::Ci>,
+) {
+    use common::repo_ci::Ci;
+    for p in &ledger.prs {
+        if matches!(seen.get(&p.url), Some(Ci::Merged | Ci::Closed)) {
             continue;
         }
-        let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
-        match evaluate_ci_verdict(&github, &owner, &name, &head).await {
-            CiVerdict::Failed => failed.push(url.clone()),
-            CiVerdict::Pending => waiting.push(url.clone()),
-            // CI's green result settles the checks the PR opened without.
-            CiVerdict::Green => {
-                super::pr::settle_unverified_by_ci(&github, &owner, &name, number).await
-            }
-            CiVerdict::NoChecks => {}
+        if let Some((owner, repo)) = p.repo.split_once('/') {
+            mark_pr_ready(state, &msg.team_id, github, owner, repo, p.number).await;
         }
-        open.push((owner, name, number));
     }
-    let events = load_unprocessed_events(state, &msg.team_id, &msg.run_id)
+}
+
+/// Keeps the ledger on the run record (`common::repo_ci::FIELD`).
+async fn save_repo_ci(state: &WorkerState, msg: &ResumeMessage, ledger: &common::repo_ci::RepoCi) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .update_expression("SET #f = :v")
+        .expression_attribute_names("#f", common::repo_ci::FIELD)
+        .expression_attribute_values(":v", attr_s(&ledger.to_json()))
+        .send()
         .await
-        .unwrap_or_default();
-    let n_open = open.len();
-    let finish = |note: Option<String>| async move {
-        if let Some(n) = note {
-            super::add_progress_note(state, &msg.team_id, &msg.run_id, &n).await;
-        }
-        for (o, n, num) in &open {
-            mark_pr_ready(state, &msg.team_id, &github, o, n, *num).await;
-        }
-        mark_events_processed(state, &msg.run_id, &events).await;
-        set_run_complete(state, &msg.team_id, &msg.run_id, created_at).await;
+    {
+        warn!(run_id = %msg.run_id, error = %e, "Could not keep the run's CI ledger");
+    }
+}
+
+/// A round on one pull request of a run that spans several repositories
+/// waits with that pull request's number and branch on the record
+/// (`set_run_awaiting_ci`): the record's `pr_url`, `pr_number` and `branch`
+/// are put back to its primary pull request's (`common::run_prs::primary`),
+/// so they keep describing one pull request with its `repo`.
+async fn restore_primary(state: &WorkerState, msg: &ResumeMessage, run_record: &RunRecord) {
+    let text = |k: &str| {
+        run_record
+            .get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
     };
-    if !failed.is_empty() {
-        info!(run_id = %msg.run_id, failed = ?failed, "Multi-repo run: CI failed — finishing with the failing checks named");
-        finish(Some(format!(
-            "CI failed on {}. CoderHelm fixes CI one repository at a time and this run spans several, so it finished with the pull requests open; the ready decision holds each one while its checks fail.",
-            failed.join(", ")
-        )))
-        .await;
-        return Ok(());
+    let url = text("pr_url");
+    let number = run_record
+        .get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    if url.is_empty() || number == 0 {
+        return;
     }
-    if waiting.is_empty() {
-        info!(run_id = %msg.run_id, prs = n_open, "Multi-repo run: CI green on every pull request — completing");
-        finish(None).await;
-        return Ok(());
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .update_expression("SET pr_url = :u, pr_number = :n, branch = :b")
+        .expression_attribute_values(":u", attr_s(&url))
+        .expression_attribute_values(":n", attr_n(number))
+        .expression_attribute_values(":b", attr_s(&text("branch")))
+        .send()
+        .await
+    {
+        warn!(run_id = %msg.run_id, error = %e, "Could not put the run's primary pull request back on its record");
     }
-    info!(run_id = %msg.run_id, waiting = ?waiting, "Multi-repo run: CI still running — checking again later");
-    send_delayed_resume(state, msg, 120).await;
-    Ok(())
 }
 
 /// The CI wait kept for the pull request's current head while something
@@ -11046,6 +12174,8 @@ pub(crate) fn poll_delay(
     }
 }
 
+/// Send a delayed resume message to the CI fix queue.
+/// `delay_seconds` can be 0 (immediate) or up to 900 (15 min, SQS max).
 async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
     let delay_seconds = poll_delay(
         delay_seconds,

@@ -7,7 +7,7 @@
 
 const api = require("@forge/api");
 const { storage, route } = api;
-const { jqlFor, mineJql, issueOf, MAX_SEARCH, MAX_MINE } = require("./issues");
+const { jqlFor, mineJql, issueOf, MAX_SEARCH, MAX_MINE, sprintJql, fieldIds, sprintIssueOf, sprintFields, MAX_SPRINT, giveRequest, labelSteps } = require("./issues");
 
 const json = (statusCode, obj) => ({
   statusCode,
@@ -90,9 +90,81 @@ async function mineHandler(mine) {
   });
 }
 
+/** Where the site's story point and sprint field ids are kept, and for how long. */
+const FIELDS_KEY = "coderhelm-fields";
+const FIELDS_FOR_MS = 24 * 3600 * 1000;
+
+/** The site's story point and sprint field ids, read once a day. */
+async function siteFields() {
+  const kept = await storage.get(FIELDS_KEY).catch(() => null);
+  if (kept && kept.at && Date.now() - kept.at < FIELDS_FOR_MS) return kept.ids;
+  const res = await api.asApp().requestJira(route`/rest/api/3/field`);
+  if (!res.ok) return { points: null, sprint: null };
+  const ids = fieldIds(await res.json());
+  await storage.set(FIELDS_KEY, { at: Date.now(), ids }).catch(() => {});
+  return ids;
+}
+
+/**
+ * The "my open sprint" read (CoderHelm's For you page): the person's
+ * unfinished issues in open sprints, with status, points, labels,
+ * components and the description, one search.
+ */
+async function sprintHandler(sprint) {
+  const accountId = String((sprint && sprint.account_id) || "");
+  const jql = sprintJql(accountId);
+  if (!jql) {
+    return json(200, { issues: [], sprint: { found: false, why: "no Jira account id was sent" } });
+  }
+  const ids = await siteFields();
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jql, maxResults: MAX_SPRINT, fields: sprintFields(ids) }),
+  });
+  if (!res.ok) {
+    return json(200, { issues: [], sprint: { found: false, why: `Jira answered ${res.status} to the sprint search` } });
+  }
+  const found = await res.json();
+  const issues = ((found && found.issues) || []).map((raw) => sprintIssueOf(raw, ids));
+  return json(200, {
+    issues,
+    sprint: { found: true, account_id: accountId, points_field: Boolean(ids.points), sprint_field: Boolean(ids.sprint) },
+  });
+}
+
+/**
+ * "Give to CoderHelm" from the For you page: the issue gets the team's
+ * trigger label, exactly as a person adding it in Jira would, so the run
+ * starts through the same path (the label's event). Only an issue assigned
+ * to the giver: the app checks the assignee itself before it writes.
+ */
+async function giveHandler(give) {
+  const req = giveRequest(give);
+  if (!req) return json(200, { given: { ok: false, why: "the request was not a valid issue, label and account" } });
+  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${req.key}?fields=assignee,labels`);
+  if (!res.ok) return json(200, { given: { ok: false, why: `Jira answered ${res.status} for ${req.key}` } });
+  const fields = ((await res.json()) || {}).fields || {};
+  const assignee = (fields.assignee && fields.assignee.accountId) || "";
+  if (assignee !== req.accountId) {
+    return json(200, { given: { ok: false, why: `${req.key} isn't assigned to you` } });
+  }
+  for (const step of labelSteps(fields.labels, req.label)) {
+    const put = await api.asApp().requestJira(route`/rest/api/3/issue/${req.key}`, {
+      method: "PUT",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ update: { labels: [step] } }),
+    });
+    if (!put.ok) return json(200, { given: { ok: false, why: `Jira answered ${put.status} when adding the label` } });
+  }
+  return json(200, { given: { ok: true, key: req.key } });
+}
+
 /**
  * POST { forge_secret, keys: ["ABC-1", ...] } or { forge_secret, query: "words" }
  * or { forge_secret, mine: { account_id?, email? } }
+ * or { forge_secret, sprint: { account_id } }
+ * or { forge_secret, give: { key, label, account_id } }
  * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, links}] }
  *
  * By keys: each issue the app can read (release notes, Chat). By query: the
@@ -105,6 +177,8 @@ exports.getIssuesHandler = async (request) => {
     const body = JSON.parse(request.body || "{}");
     if (!(await authorized(body))) return json(403, { error: "forbidden" });
     if (body.mine && typeof body.mine === "object") return await mineHandler(body.mine);
+    if (body.sprint && typeof body.sprint === "object") return await sprintHandler(body.sprint);
+    if (body.give && typeof body.give === "object") return await giveHandler(body.give);
     let keys = (Array.isArray(body.keys) ? body.keys : [])
       .filter((k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k))
       .slice(0, 50);

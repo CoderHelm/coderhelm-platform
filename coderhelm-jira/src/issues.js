@@ -112,12 +112,118 @@ function issueOf(raw, links) {
 /** The most issues one "what is waiting on me" read returns, of each kind. */
 const MAX_MINE = 15;
 
+// ── The person's open sprint (CoderHelm's For you page) ─────────────────────
+
+/** The most sprint issues one read returns. */
+const MAX_SPRINT = 50;
+/** The characters of a description sent back (the fit checklist reads it). */
+const MAX_DESCRIPTION_CHARS = 4000;
+
+/**
+ * The JQL for "my open sprint": the person's unfinished issues in every open
+ * sprint, in board order. The app runs as itself (asApp), where
+ * currentUser() would be the app, so the account id is written in; it is
+ * checked to be an account id first, so it can't end the string.
+ */
+function sprintJql(accountId) {
+  const id = String(accountId || "");
+  if (!/^[A-Za-z0-9:-]{8,128}$/.test(id)) return null;
+  return `assignee = "${id}" AND sprint in openSprints() AND statusCategory != Done ORDER BY rank ASC`;
+}
+
+/**
+ * The site's story point and sprint fields, from GET /rest/api/3/field.
+ * Their ids differ per site (customfield_10016 on one, 10026 on another), so
+ * they are found by their type: Jira Software's story points (or a number
+ * field named "Story points" / "Story point estimate") and its sprint field.
+ */
+function fieldIds(fields) {
+  const list = Array.isArray(fields) ? fields : [];
+  const custom = (f) => (f && f.schema && f.schema.custom) || "";
+  const points =
+    list.find((f) => custom(f).endsWith(":jsw-story-points")) ||
+    list.find((f) => /^story points?( estimate)?$/i.test(String((f && f.name) || "").trim()) && f.schema && f.schema.type === "number") ||
+    null;
+  const sprint = list.find((f) => custom(f) === "com.pyxis.greenhopper.jira:gh-sprint") || null;
+  return { points: points ? points.id : null, sprint: sprint ? sprint.id : null };
+}
+
+/** The open sprint an issue is in (the active one when it is in several). */
+function openSprintOf(value) {
+  const all = (Array.isArray(value) ? value : []).filter((s) => s && typeof s === "object");
+  const open = all.filter((s) => s.state === "active");
+  const s = open[0] || all.find((x) => x.state === "future") || null;
+  if (!s) return null;
+  return { id: s.id || null, name: String(s.name || ""), state: String(s.state || ""), end_date: String(s.endDate || "") };
+}
+
+/** One sprint issue as the fit checklist reads it. */
+function sprintIssueOf(raw, ids) {
+  const f = (raw && raw.fields) || {};
+  const pts = ids && ids.points ? f[ids.points] : null;
+  return {
+    key: raw.key,
+    summary: f.summary || "",
+    type: (f.issuetype && f.issuetype.name) || "",
+    status: (f.status && f.status.name) || "",
+    status_category: (f.status && f.status.statusCategory && f.status.statusCategory.key) || "",
+    priority: (f.priority && f.priority.name) || "",
+    assignee_id: accountIdOf(f.assignee),
+    labels: Array.isArray(f.labels) ? f.labels.filter((l) => typeof l === "string").slice(0, 30) : [],
+    components: (Array.isArray(f.components) ? f.components : []).map((c) => (c && c.name) || "").filter(Boolean).slice(0, 10),
+    points: typeof pts === "number" && Number.isFinite(pts) ? pts : null,
+    description: adfText(f.description).trim().slice(0, MAX_DESCRIPTION_CHARS),
+    sprint: ids && ids.sprint ? openSprintOf(f[ids.sprint]) : null,
+    updated: f.updated || "",
+  };
+}
+
+/**
+ * What "Give to CoderHelm" may do to an issue, checked before any call: a
+ * real key, the team's trigger label (letters, digits and : / . _ -), and
+ * the giver's account id. `null` when any is wrong.
+ */
+function giveRequest(give) {
+  const key = String((give && give.key) || "");
+  const label = String((give && give.label) || "");
+  const accountId = String((give && give.account_id) || "");
+  if (!/^[A-Z][A-Z0-9_]{0,19}-\d{1,7}$/.test(key)) return null;
+  if (!/^[A-Za-z0-9_:\/.-]{1,100}$/.test(label)) return null;
+  if (!/^[A-Za-z0-9:-]{8,128}$/.test(accountId)) return null;
+  return { key, label, accountId };
+}
+
+/**
+ * The label updates that make Jira send the change CoderHelm starts on: an
+ * add, or (when the label is already there, from an earlier run) a remove
+ * then an add, since an unchanged label sends no event.
+ */
+function labelSteps(labels, label) {
+  const has = (Array.isArray(labels) ? labels : []).includes(label);
+  return has ? [{ remove: label }, { add: label }] : [{ add: label }];
+}
+
+/** The fields a sprint read asks Jira for. */
+function sprintFields(ids) {
+  const base = ["summary", "issuetype", "status", "priority", "assignee", "labels", "components", "description", "updated"];
+  return [...base, ...[ids && ids.points, ids && ids.sprint].filter(Boolean)];
+}
+
 module.exports = {
   adfText,
   adfMentions,
   jqlFor,
   mineJql,
   issueOf,
+  sprintJql,
+  giveRequest,
+  labelSteps,
+  fieldIds,
+  openSprintOf,
+  sprintIssueOf,
+  sprintFields,
+  MAX_SPRINT,
+  MAX_DESCRIPTION_CHARS,
   MAX_SEARCH,
   MAX_MINE,
   MAX_ISSUE_COMMENTS,

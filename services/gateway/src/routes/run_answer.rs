@@ -215,6 +215,12 @@ pub async fn answer(
     // history (the worker merges them in).
     ticket.answers = answers.clone();
     ticket.new_run_id = Some(new_run_id.clone());
+    // An approved plan (For you's "Draft a plan first") is coded as shown:
+    // the new run takes up this run's plan instead of planning again with
+    // the answer in its key.
+    if common::foryou::plan_approved(&answers) {
+        ticket.resume_from = Some(run_id.to_string());
+    }
 
     claim(
         state,

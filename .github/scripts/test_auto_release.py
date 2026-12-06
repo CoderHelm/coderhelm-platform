@@ -505,12 +505,15 @@ class FollowUp(unittest.TestCase):
         want = ar._iso(last + timedelta(hours=4, minutes=1))
         self.assertEqual((record["commit"], record["due"], outputs["due"]), (SHA, want, want))
         self.assertIn("the follow-up at %s releases this" % want, outputs["summary"])
+        # The same record, for the waiter the run starts.
+        self.assertEqual(json.loads(outputs["due_record"]), record)
 
     def test_a_beta_past_the_gap_records_nothing(self):
         rc, outputs, record = self.run_plan([datetime.now(timezone.utc) - timedelta(hours=5)])
         self.assertEqual((rc, outputs["count"]), (0, "1"))
         self.assertIsNone(record)
         self.assertNotIn("due", outputs)
+        self.assertNotIn("due_record", outputs)
 
     def test_the_record_is_due_a_minute_past_the_gap(self):
         last = self.now - timedelta(hours=3, minutes=42)
@@ -543,6 +546,90 @@ class FollowUp(unittest.TestCase):
         self.assertFalse(r["due"])
         self.assertIn("queued or running", r["reason"])
 
+    def test_busy_is_asked_only_when_it_matters(self):
+        never = lambda: self.fail("busy asked")  # noqa: E731
+        self.assertFalse(ar.follow_up(self.record(due_in_minutes=10), self.now, lambda c, s: None, never)["due"])
+        self.assertFalse(ar.follow_up(self.record(), self.now, lambda c, s: "v0.9.1-beta.20261204", never)["due"])
+        self.assertTrue(ar.follow_up(self.record(), self.now, lambda c, s: None, lambda: False)["due"])
+        r = ar.follow_up(self.record(), self.now, lambda c, s: None, lambda: True)
+        self.assertEqual((r["due"], r["wait"]), (False, ar.POLL_SECONDS))
+
+    def test_how_long_waiting_may_change_the_answer(self):
+        rel = lambda c, s: None  # noqa: E731
+        self.assertEqual(ar.follow_up(self.record(due_in_minutes=10), self.now, rel)["wait"], 600)
+        # Final answers: due, released, unreadable, none, too old.
+        self.assertIsNone(ar.follow_up(self.record(), self.now, rel)["wait"])
+        self.assertIsNone(ar.follow_up(self.record(), self.now, lambda c, s: "v0.9.1-beta.20261204")["wait"])
+        self.assertIsNone(ar.follow_up({"commit": "x"}, self.now, rel)["wait"])
+        self.assertIsNone(ar.follow_up(None, self.now, rel)["wait"])
+        self.assertIsNone(ar.follow_up(self.record(due_in_minutes=-25 * 60), self.now, rel)["wait"])
+
+    class Clock:
+        """A fake clock that sleeping moves forward."""
+
+        def __init__(self, now):
+            self.now, self.slept = now, []
+
+        def __call__(self):
+            return self.now
+
+        def sleep(self, s):
+            self.slept.append(s)
+            self.now += timedelta(seconds=s)
+
+    def test_the_waiter_sleeps_until_due_then_releases(self):
+        clock = self.Clock(self.now)
+        asked = []
+        r = ar.wait_for_due(self.record(due_in_minutes=230), lambda c, s: asked.append(clock()) or None,
+                            lambda: False, clock, clock.sleep, 330)
+        self.assertEqual((r["due"], r["again"]), (True, False), r["reason"])
+        # One sleep, to the minute it is due: never a schedule's half hour.
+        self.assertEqual(clock.slept, [230 * 60])
+        self.assertEqual(asked, [self.now + timedelta(minutes=230)])
+
+    def test_the_waiter_waits_out_a_busy_release_run(self):
+        clock = self.Clock(self.now)
+        busy = iter([True, True, False])
+        r = ar.wait_for_due(self.record(due_in_minutes=1), lambda c, s: None, lambda: next(busy), clock, clock.sleep, 330)
+        self.assertTrue(r["due"], r["reason"])
+        self.assertEqual(clock.slept, [60, ar.POLL_SECONDS, ar.POLL_SECONDS])
+
+    def test_the_waiter_stops_once_the_commit_is_released(self):
+        clock = self.Clock(self.now)
+        answers = iter([None, "v0.9.1-beta.20261204"])
+        r = ar.wait_for_due(self.record(), lambda c, s: next(answers), lambda: True, clock, clock.sleep, 330)
+        self.assertEqual((r["due"], r["again"]), (False, False))
+        self.assertIn("already released", r["reason"])
+        self.assertEqual(clock.slept, [ar.POLL_SECONDS])
+
+    def test_a_waiter_out_of_minutes_hands_over(self):
+        clock = self.Clock(self.now)
+        r = ar.wait_for_due(self.record(), lambda c, s: None, lambda: True, clock, clock.sleep, 5)
+        self.assertEqual((r["due"], r["again"]), (False, True))
+        # Never sleeps past its minutes.
+        self.assertEqual(sum(clock.slept), 300)
+        clock = self.Clock(self.now)
+        r = ar.wait_for_due(self.record(due_in_minutes=400), lambda c, s: None, lambda: False, clock, clock.sleep, 330)
+        self.assertEqual((r["due"], r["again"], clock.slept), (False, True, [330 * 60]))
+
+    def test_the_waiter_command(self):
+        d = tempfile.mkdtemp()
+        rec, out = os.path.join(d, "rec.json"), os.path.join(d, "out")
+        now = datetime.now(timezone.utc)
+        with open(rec, "w") as f:
+            json.dump({"commit": SHA, "skipped_at": ar._iso(now - timedelta(hours=4)), "due": ar._iso(now - timedelta(minutes=1))}, f)
+        real = ar._released_in, ar._busy, ar.time.sleep
+        ar._released_in, ar._busy = lambda repo, c, since: None, lambda repo: False
+        ar.time.sleep = lambda s: self.fail("a due record never sleeps")
+        try:
+            self.assertEqual(ar.main(["follow-up", "--repo", "o/r", "--record", rec, "--wait-minutes", "330", "--github-output", out]), 0)
+        finally:
+            ar._released_in, ar._busy, ar.time.sleep = real
+        with open(out) as f:
+            lines = f.read().splitlines()
+        self.assertIn("due=true", lines)
+        self.assertIn("again=false", lines)
+
     def test_follow_up_writes_its_answer(self):
         d = tempfile.mkdtemp()
         rec, out = os.path.join(d, "rec.json"), os.path.join(d, "out")
@@ -558,22 +645,51 @@ class FollowUp(unittest.TestCase):
         on = doc.get("on", doc.get(True))
         self.assertEqual([s["cron"] for s in on["schedule"]], ["7,37 * * * *"])
         self.assertEqual(doc["permissions"], {})
-        self.assertEqual(doc["concurrency"]["group"], "beta-follow-up")
-        due, start = doc["jobs"]["due"], doc["jobs"]["start"]
+        # A waiter (started with a record) and the backstop never cancel each other;
+        # a newer waiter replaces an older one.
+        self.assertEqual(doc["concurrency"]["group"],
+                         "${{ inputs.record != '' && 'beta-follow-up-wait' || 'beta-follow-up' }}")
+        self.assertTrue(doc["concurrency"]["cancel-in-progress"])
+        self.assertEqual(on["workflow_dispatch"]["inputs"]["record"]["default"], "")
+        due, start, again = doc["jobs"]["due"], doc["jobs"]["start"], doc["jobs"]["again"]
         self.assertEqual(due["permissions"], {"contents": "read", "actions": "read"})
-        self.assertIn("auto_release.py follow-up", due["steps"][-1]["run"])
+        step = due["steps"][-1]
+        self.assertIn("auto_release.py follow-up", step["run"])
+        self.assertIn('--record "$RUNNER_TEMP/record.json" --wait-minutes "$WAIT"', step["run"])
+        self.assertEqual(step["env"]["RECORD"], "${{ inputs.record }}")
+        # The waiter outlasts the gap and its margin, inside GitHub's 6-hour job limit.
+        wait = float(step["env"]["WAIT"])
+        _, auto = Wiring.load("auto-release.yml")
+        self.assertGreater(wait, float(auto["env"]["BETA_GAP_HOURS"]) * 60 + ar.DUE_MARGIN.total_seconds() / 60 + 30)
+        self.assertGreater(due["timeout-minutes"], wait)
+        self.assertLess(due["timeout-minutes"], 360)
+        # Out of minutes: a new waiter with the same record.
+        self.assertEqual(again["if"], "success() && needs.due.outputs.again == 'true'")
+        self.assertEqual(again["permissions"], {"actions": "write"})
+        self.assertEqual(again["steps"][-1]["env"]["RECORD"], "${{ inputs.record }}")
+        self.assertEqual(again["steps"][-1]["run"],
+                         'gh workflow run beta-follow-up.yml -R "$GITHUB_REPOSITORY" --ref main -f record="$RECORD"')
         self.assertEqual(start["permissions"], {"actions": "write"})
         self.assertEqual(start["if"], "success() && needs.due.outputs.due == 'true'")
         # The same run a deploy starts, so the gap holds: never two betas within it.
         self.assertEqual(start["steps"][-1]["run"],
                          'gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy')
-        _, auto = Wiring.load("auto-release.yml")
         steps = auto["jobs"]["plan"]["steps"]
         plan = next(s for s in steps if s.get("id") == "plan")["run"]
         self.assertIn('[ "$gap" != 0 ] && args+=(--due-file "$RUNNER_TEMP/beta-due/beta-due.json")', plan)
         up = next(s for s in steps if (s.get("with") or {}).get("name") == ar.DUE_ARTIFACT)
         self.assertEqual(up["if"], "steps.plan.outputs.due != ''")
         self.assertEqual(up["with"]["path"], "${{ runner.temp }}/beta-due/beta-due.json")
+        # The run that skipped starts the waiter itself, without sleeping in the "auto-release" group.
+        self.assertEqual(auto["jobs"]["plan"]["outputs"]["due_record"], "${{ steps.plan.outputs.due_record }}")
+        w = auto["jobs"]["wait"]
+        self.assertEqual(w["needs"], "plan")
+        self.assertEqual(w["if"], "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.due_record != '' }}")
+        self.assertEqual(w["permissions"], {"actions": "write"})
+        self.assertLessEqual(w["timeout-minutes"], 5)
+        self.assertEqual(w["steps"][-1]["env"]["RECORD"], "${{ needs.plan.outputs.due_record }}")
+        self.assertEqual(w["steps"][-1]["run"],
+                         'gh workflow run beta-follow-up.yml -R "$GITHUB_REPOSITORY" --ref main -f record="$RECORD"')
 
 
 class WithGit(unittest.TestCase):

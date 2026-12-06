@@ -156,6 +156,8 @@ impl HandBack {
                 }
             }
             P::DivergentReadings => HumanOnly::AmbiguousTicket,
+            // The person asked to see the plan before any code.
+            P::PlanApproval => HumanOnly::Approval,
         };
         HandBack::new(why, question)
     }

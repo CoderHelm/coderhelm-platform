@@ -443,6 +443,23 @@ async fn route(
                 .await;
             }
         }
+        // Installed, or repositories added: the team's open pull requests
+        // are read once, in the background (`pr_records` in the worker).
+        if !team.is_empty()
+            && r.is_ok()
+            && matches!(
+                payload["action"].as_str(),
+                Some("created" | "added" | "new_permissions_accepted" | "unsuspend")
+            )
+        {
+            let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
+                team_id: team.clone(),
+                installation_id,
+            });
+            if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
+                warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
+            }
+        }
         d.target = team.clone();
         return (r, team);
     }
@@ -497,6 +514,21 @@ async fn dispatch(
     .await;
     // Activity on a pull request takes CoderHelm's stale label off now.
     super::stale_prs::on_webhook(state, event_type, payload, team_id).await;
+    // Every pull request's record follows its events, people's pull
+    // requests as much as CoderHelm's (the pull requests view).
+    if matches!(
+        event_type,
+        "pull_request"
+            | "pull_request_review"
+            | "pull_request_review_comment"
+            | "issue_comment"
+            | "check_run"
+            | "check_suite"
+            | "status"
+            | "push"
+    ) {
+        super::prs::on_webhook(state, team_id, event_type, payload).await;
+    }
     // A plan task's pull request moved: its plan's state follows.
     if matches!(
         event_type,
@@ -1983,6 +2015,25 @@ pub(crate) fn rerequest_key(delivery_id: &str, payload: &Value) -> String {
 }
 
 /// Track PR merges for CoderHelm branches — updates run status to "merged".
+/// The worker message that has a team's runs waiting on another change read
+/// the pull request of `payload` again, for an event that moves it (a
+/// close, merged or not, or a reopen). `None` for any other action.
+pub fn change_wait_check(action: &str, payload: &Value, team_id: &str) -> Option<WorkerMessage> {
+    if !common::change_wait::event_moves_change(action) {
+        return None;
+    }
+    Some(WorkerMessage::ChangeWaitCheck(
+        common::messages::ChangeWaitCheckMessage {
+            team_id: team_id.to_string(),
+            repo: payload["repository"]["full_name"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            pr: payload["pull_request"]["number"].as_u64().unwrap_or(0),
+        },
+    ))
+}
+
 async fn handle_pull_request(
     state: &AppState,
     payload: &Value,
@@ -2064,6 +2115,17 @@ async fn handle_pull_request(
         return send_review_job(state, message, head, 0).await;
     }
 
+    // Runs waiting on this change read it again at once
+    // (`common::change_wait`): a merge resumes them, a close stops them for
+    // a person, and a reopen takes a run that close stopped back to waiting.
+    // Before the returns below, since a reopen goes on to the review
+    // triggers. The worker's 15-minute sweep is the backstop.
+    if let Some(check) = change_wait_check(action, payload, team_id) {
+        if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &check).await {
+            warn!(error = ?e, "Could not ask waiting runs to read their change again");
+        }
+    }
+
     // The scorecard: one of CoderHelm's pull requests opened or reopened.
     if action == "opened" || action == "reopened" {
         super::scorecard::on_pull_request(state, team_id, payload, action, None).await;
@@ -2107,15 +2169,6 @@ async fn handle_pull_request(
     let merged = payload["pull_request"]["merged"].as_bool().unwrap_or(false);
     if action != "closed" {
         return Ok(StatusCode::OK);
-    }
-    // Runs waiting for another change to merge read their dependency again
-    // (`common::change_wait`): a merge resumes them, a close stops them for
-    // a person. The worker does nothing for a team with no waiting run.
-    let check = WorkerMessage::ChangeWaitCheck(common::messages::ChangeWaitCheckMessage {
-        team_id: team_id.to_string(),
-    });
-    if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &check).await {
-        warn!(error = ?e, "Could not ask waiting runs to read their dependency again");
     }
     // A merge: the open pull requests based on its branch move to its base
     // (the worker reads the pull request and the repository's setting).
@@ -2172,7 +2225,8 @@ async fn handle_pull_request(
         record_revert(state, payload, team_id, installation_id).await;
     }
 
-    // Only track our PRs
+    // The rest is for CoderHelm's own runs; every pull request's record
+    // (people's too) was written in `dispatch` (`prs::on_webhook`).
     let pr_user = payload["pull_request"]["user"]["login"]
         .as_str()
         .unwrap_or("");
@@ -4844,6 +4898,7 @@ async fn handle_push(
         repo_name: name.to_string(),
         branch: default_branch.to_string(),
         changed_files,
+        contracts_only: false,
     });
     send_to_queue(state, &state.config.ticket_queue_url, &message).await
 }
@@ -5528,7 +5583,7 @@ async fn trigger_plan_dependents(
 }
 
 /// Look up run_id from the runs table by PR number using the repo-index GSI.
-async fn lookup_run_by_pr(
+pub(super) async fn lookup_run_by_pr(
     state: &AppState,
     team_id: &str,
     owner: &str,
@@ -6904,5 +6959,52 @@ mod ci_wake_tests {
         ]);
         assert_eq!(prs_headed_at(&list, "c0ffee1"), vec![7]);
         assert!(prs_headed_at(&json!({"message": "Not Found"}), "c0ffee1").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod change_wait_check_tests {
+    use super::{change_wait_check, WorkerMessage};
+    use serde_json::json;
+
+    fn event(action: &str) -> serde_json::Value {
+        json!({
+            "action": action,
+            "repository": {"full_name": "acme/bookstore-web", "name": "bookstore-web",
+                           "owner": {"login": "acme"}},
+            "pull_request": {"number": 12, "merged": false},
+        })
+    }
+
+    /// A reopened change reaches the runs waiting on it as GitHub reports
+    /// it, not at the next sweep; a close (merged or not) does too.
+    #[test]
+    fn a_reopen_or_close_asks_the_waiting_runs_at_once() {
+        for action in ["reopened", "closed"] {
+            match change_wait_check(action, &event(action), "T1") {
+                Some(WorkerMessage::ChangeWaitCheck(m)) => {
+                    assert_eq!(m.team_id, "T1");
+                    assert_eq!(m.repo, "acme/bookstore-web");
+                    assert_eq!(m.pr, 12);
+                }
+                other => panic!("{action}: {other:?}"),
+            }
+        }
+        for action in ["opened", "synchronize", "labeled", "edited"] {
+            assert!(change_wait_check(action, &event(action), "T1").is_none());
+        }
+    }
+
+    /// The check is sent before the reopen goes on to the review triggers
+    /// (which return), so no early return skips it.
+    #[test]
+    fn the_check_is_sent_before_any_return_a_reopen_reaches() {
+        let src = include_str!("github_webhook.rs");
+        let handler = src.split("async fn handle_pull_request(").nth(1).unwrap();
+        let check = handler
+            .find("change_wait_check(action, payload, team_id)")
+            .unwrap();
+        let review = handler.find("return handle_review_trigger(").unwrap();
+        assert!(check < review);
     }
 }

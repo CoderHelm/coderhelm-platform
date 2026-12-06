@@ -250,6 +250,125 @@ pub async fn put_back(
     }
 }
 
+/// The ticket id of an alert's runs for its fingerprint (stable across
+/// repeats), as the gateway gives it when the alert starts a run.
+pub fn alert_ticket_id(fingerprint: &str) -> String {
+    format!(
+        "ALERT-{}",
+        crate::content_hash(fingerprint)[..8].to_uppercase()
+    )
+}
+
+fn text<'a>(item: &'a HashMap<String, AttributeValue>, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+/// The newest run of `ticket_id` for the team.
+pub async fn newest_of_ticket(
+    dynamo: &aws_sdk_dynamodb::Client,
+    runs_table: &str,
+    team_id: &str,
+    ticket_id: &str,
+) -> Option<HashMap<String, AttributeValue>> {
+    let out = dynamo
+        .query()
+        .table_name(runs_table)
+        .index_name("ticket-index")
+        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
+        .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
+        .expression_attribute_values(":ticket", AttributeValue::S(ticket_id.to_string()))
+        .send()
+        .await
+        .ok()?;
+    out.items()
+        .iter()
+        .max_by(|a, b| text(a, "run_id").cmp(text(b, "run_id")))
+        .cloned()
+}
+
+/// Why a waiting alert run closes when its alert cleared.
+pub const ALERT_CLEARED_WHY: &str = "the alert cleared by itself, so nothing is left to fix";
+
+/// Closes the waiting alert run `item` whose alert cleared by itself (only
+/// while it still waits). Returns whether it closed.
+pub async fn close_cleared(
+    dynamo: &aws_sdk_dynamodb::Client,
+    runs_table: &str,
+    team_id: &str,
+    item: &HashMap<String, AttributeValue>,
+) -> bool {
+    use crate::run_ending::EndWrite;
+    let run_id = text(item, "run_id").to_string();
+    let why = ALERT_CLEARED_WHY;
+    let now = chrono::Utc::now().to_rfc3339();
+    let closed = dynamo
+        .update_item()
+        .table_name(runs_table)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.clone()))
+        .update_expression(
+            "SET #status = :s, status_run_id = :sri, updated_at = :t, \
+             progress_notes = list_append(if_not_exists(progress_notes, :empty), :n)",
+        )
+        .condition_expression("#status = :waiting")
+        .expression_attribute_names("#status", "status")
+        .run_status(
+            ":s",
+            &crate::run_ending::gate(
+                &run_id,
+                &crate::run_ending::RunEnd::Stopped(crate::run_ending::Stopped {
+                    reason: crate::run_ending::Stop::ClosedBy {
+                        who: "CoderHelm".into(),
+                        why: why.into(),
+                    },
+                    tried: Default::default(),
+                }),
+            ),
+        )
+        .expression_attribute_values(":waiting", AttributeValue::S(WAITING.into()))
+        .expression_attribute_values(":empty", AttributeValue::L(vec![]))
+        .expression_attribute_values(
+            ":n",
+            AttributeValue::L(vec![AttributeValue::M(HashMap::from([
+                (
+                    "message".to_string(),
+                    AttributeValue::S(format!("Closed: {why}.")),
+                ),
+                ("timestamp".to_string(), AttributeValue::S(now.clone())),
+            ]))]),
+        )
+        .expression_attribute_values(":t", AttributeValue::S(now))
+        .send()
+        .await;
+    if closed.is_ok() {
+        tracing::info!(run_id, "Alert cleared: its waiting run closed");
+    }
+    closed.is_ok()
+}
+
+/// The alert whose runs' ticket is `ticket_id` cleared: its newest run, when
+/// it waits on a person, closes ([`alert_wake`] with `cleared`, then
+/// [`close_cleared`]). The one path every recovery takes, whether it posts
+/// at once or after a route's quiet window. Returns whether a run closed.
+pub async fn alert_cleared(
+    dynamo: &aws_sdk_dynamodb::Client,
+    runs_table: &str,
+    team_id: &str,
+    ticket_id: &str,
+) -> bool {
+    let Some(item) = newest_of_ticket(dynamo, runs_table, team_id, ticket_id).await else {
+        return false;
+    };
+    let wait = crate::run_wait::WaitingOn::of_item(&item).unwrap_or_default();
+    match alert_wake(text(&item, "status"), &wait.handback, true) {
+        Some(AlertWake::Close) => close_cleared(dynamo, runs_table, team_id, &item).await,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +399,30 @@ mod tests {
             alert_wake("needs_input", "person_action", true),
             Some(AlertWake::Close)
         );
+    }
+
+    /// A recovery closes its waiting run whatever the run waits on, and
+    /// whichever way it posts (at once, or after the route's quiet window):
+    /// both find the run by the same ticket.
+    #[test]
+    fn a_cleared_alert_closes_its_waiting_run_however_the_recovery_posts() {
+        for why in crate::handback::HUMAN_ONLY {
+            assert_eq!(
+                alert_wake(WAITING, why.code(), true),
+                Some(AlertWake::Close),
+                "{why:?}"
+            );
+        }
+        assert_eq!(alert_wake(WAITING, "", true), Some(AlertWake::Close));
+        // Only a run that waits: a finished or running one is left alone.
+        assert_eq!(alert_wake("completed", "", true), None);
+        assert_eq!(alert_wake("running", "", true), None);
+        let fp = "cloudwatch:example-alarm:eu-west-1";
+        let t = alert_ticket_id(fp);
+        assert!(t.starts_with("ALERT-") && t.len() == 14, "{t}");
+        assert_eq!(t, alert_ticket_id(fp));
+        assert_ne!(t, alert_ticket_id("cloudwatch:other-alarm:eu-west-1"));
+        assert_eq!(crate::rendered::person_text(ALERT_CLEARED_WHY), None);
     }
 
     #[test]

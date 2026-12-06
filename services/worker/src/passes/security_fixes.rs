@@ -2524,6 +2524,7 @@ async fn track_prs(cx: &Ctx<'_>, findings: &mut [(Finding, FindingState)]) {
     };
     let io = release::Live::new(cx, release::TEAM_BUDGET_SECS);
     let mut facts: HashMap<(String, u64), common::security_release::PrNow> = HashMap::new();
+    let mut asked: HashMap<(String, u64), ApprovalRead> = HashMap::new();
     for (f, st) in findings.iter_mut() {
         if cx.out_of_time() {
             return;
@@ -2601,6 +2602,29 @@ async fn track_prs(cx: &Ctx<'_>, findings: &mut [(Finding, FindingState)]) {
                         refresh_ci_sections(cx, &f.repo, p.number, &ticket).await;
                     }
                 }
+                // Branch rules that hold the merge for a person's approval,
+                // which CoderHelm's own review can't give: said once on the
+                // pull request and once on each finding (incident xo).
+                if sec::approval_unread(&p) && cx.cfg.acts() {
+                    let read = match asked.get(&key) {
+                        Some(v) => v.clone(),
+                        None => {
+                            let v = read_approval_rule(cx, &f.repo, p.number).await;
+                            asked.insert(key.clone(), v.clone());
+                            v
+                        }
+                    };
+                    if let Some((required, ask)) = read {
+                        if let Some(a) = &ask {
+                            add_event(cx.state, cx.team_id, &f.id, &a.line, Some(&p.url)).await;
+                        }
+                        // A person's approval already there: read again on a
+                        // later tick (a push can dismiss it).
+                        if required == 0 || ask.is_some() {
+                            p.person_approvals = Some(required);
+                        }
+                    }
+                }
             }
         }
         if p.state == "open" {
@@ -2625,6 +2649,58 @@ async fn track_prs(cx: &Ctx<'_>, findings: &mut [(Finding, FindingState)]) {
             }
         }
     }
+}
+
+/// What [`read_approval_rule`] found: the approvals the rules require and
+/// the ask, `None` when it could not be read.
+type ApprovalRead = Option<(u32, Option<sec::ApprovalAsk>)>;
+
+/// The approving reviews from people that an open fix pull request's base
+/// branch requires (`merge_standing::approvals_required`), and the ask when
+/// no person has approved its head yet. The ask's comment goes on the pull
+/// request once, through the conversation layer: a comment with
+/// `sec::APPROVAL_ASK_MARKER` already there is not posted again. `None` when
+/// something could not be read or the comment could not be posted: the next
+/// tick tries again.
+async fn read_approval_rule(cx: &Ctx<'_>, repo: &str, number: u64) -> ApprovalRead {
+    let (o, n) = repo.split_once('/')?;
+    let pr = cx.gh.get_pull_request(o, n, number).await.ok()?;
+    let base = pr["base"]["ref"].as_str()?.to_string();
+    let head = pr["head"]["sha"].as_str().unwrap_or_default().to_string();
+    let rules = cx.gh.branch_rules(o, n, &base).await.ok()?;
+    // Classic protection needs read access to administration: an error is
+    // "not known", and the rulesets still count.
+    let classic = cx.gh.branch_protection(o, n, &base).await.ok();
+    let required = common::merge_standing::approvals_required(Some(&rules), classic.as_ref());
+    if required == 0 {
+        return Some((0, None));
+    }
+    let approved = super::review_actions::fetch_approvals(&cx.gh, o, n, number, &head)
+        .await
+        .ok()?
+        .human_key_at_head();
+    let ask = sec::approval_ask(number, &base, required, approved);
+    if let Some(a) = &ask {
+        let said = cx
+            .gh
+            .list_issue_comments(o, n, number)
+            .await
+            .ok()?
+            .iter()
+            .any(|c| {
+                c["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains(sec::APPROVAL_ASK_MARKER))
+            });
+        if !said {
+            let say = common::conversation::Say::note("security-approval", &a.comment);
+            if let Err(e) = crate::passes::conversation::github(&cx.gh, o, n, number, say).await {
+                warn!(repo, pr = number, error = %e, "security: could not say the approval the rules need");
+                return None;
+            }
+        }
+    }
+    Some((required, ask))
 }
 
 /// A pull request's state (`open`, `merged`, `closed`) and its CI.

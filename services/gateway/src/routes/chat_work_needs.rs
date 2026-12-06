@@ -14,7 +14,9 @@
 //!   mention them they haven't answered.
 //!
 //! The person is who signed in: their email, their GitHub login, and the
-//! Jira account CoderHelm has seen with their email. Every read is of the
+//! Jira account they linked themselves (`common::foryou`: a one-time code
+//! redeemed from the Jira app). An email match never stands in for that
+//! link: Atlassian emails can be hidden or differ from the sign-in email. Every read is of the
 //! asker's team only. The sources are read side by side, each within
 //! [`SOURCE_BUDGET`]; one that fails, times out or isn't connected is named
 //! in the result, never skipped quietly. Items are grouped by urgency and
@@ -29,6 +31,10 @@ use super::chat_work::clip;
 use super::chat_work_prs::{scoped_queries, Client};
 use super::chat_work_runs::Item;
 use super::chat_work_tickets::JiraApp;
+
+/// Why Jira isn't read for someone who hasn't linked their Jira account.
+pub const NOT_LINKED: &str =
+    "your Jira account isn't linked to CoderHelm yet: link it on the For you page (Connect Jira)";
 
 /// How long one source may take before it's reported as not answering.
 pub const SOURCE_BUDGET: Duration = Duration::from_secs(12);
@@ -133,9 +139,11 @@ pub struct SourceNote {
 /// Who is asking.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Me {
+    /// Their dashboard user id (`claims.sub`).
+    pub user: String,
     pub email: String,
     pub github: Option<String>,
-    /// Their Jira account, once known ([`Store::jira_accounts`]).
+    /// Their Jira account, once they linked it ([`Store::jira_link`]).
     pub jira_id: Option<String>,
     /// An admin or owner: decides held tool calls.
     pub is_admin: bool,
@@ -148,8 +156,9 @@ pub trait Store: Send + Sync {
     async fn runs(&self, team: &str) -> Result<Vec<Item>, String>;
     /// The team's tool calls held for a person's yes, pending only.
     async fn approvals(&self, team: &str) -> Result<Vec<Value>, String>;
-    /// The Jira account ids CoderHelm has seen with this email.
-    async fn jira_accounts(&self, team: &str, email: &str) -> Vec<String>;
+    /// The Jira account this dashboard user linked themselves, if any. Never
+    /// guessed from an email.
+    async fn jira_link(&self, team: &str, user: &str) -> Option<String>;
 }
 
 /// GitHub through the team's installation.
@@ -254,22 +263,6 @@ fn run_what(item: &Item) -> String {
     } else {
         format!("{ticket} {title}")
     }
-}
-
-/// The Jira account ids runs recorded with this email (who assigned them).
-pub fn jira_ids_from_runs(items: &[Item], email: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for i in items {
-        if email.is_empty() || !st(i, "requester_email").eq_ignore_ascii_case(email) {
-            continue;
-        }
-        if let Some(id) = st(i, "requester_key").strip_prefix("jira:") {
-            if !id.is_empty() && !out.iter().any(|o| o == id) {
-                out.push(id.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// What a `needs_input` run waits on, from the evidence its record holds.
@@ -1068,16 +1061,17 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
             }
         },
         async {
-            if me.email.is_empty() {
-                Vec::new()
+            if me.jira_id.is_some() || me.user.is_empty() {
+                None
             } else {
                 timed(
                     src.budget,
-                    "Jira users",
-                    src.store.jira_accounts(src.team, &me.email),
+                    "Jira link",
+                    src.store.jira_link(src.team, &me.user),
                 )
                 .await
-                .unwrap_or_default()
+                .ok()
+                .flatten()
             }
         },
     );
@@ -1086,12 +1080,9 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
         Some(Err(e)) => Err(e),
         None => Ok(Vec::new()),
     };
+    // Only the link the person made; never an account seen with their email.
     if me.jira_id.is_none() {
-        me.jira_id = known.into_iter().next().or_else(|| {
-            runs.as_ref()
-                .ok()
-                .and_then(|r| jira_ids_from_runs(r, &me.email).into_iter().next())
-        });
+        me.jira_id = known.filter(|id| common::foryou::valid_account_id(id));
     }
 
     // Then the outside systems, side by side.
@@ -1117,15 +1108,7 @@ pub async fn gather(src: &Sources<'_>, mut me: Me, now: Time) -> Report {
             );
         };
         let Some(account) = me.jira_id.clone() else {
-            return (
-                Vec::new(),
-                Vec::new(),
-                0,
-                Read::Off(format!(
-                    "CoderHelm hasn't seen a Jira account with your email ({}) yet",
-                    me.email
-                )),
-            );
+            return (Vec::new(), Vec::new(), 0, Read::Off(NOT_LINKED.into()));
         };
         match timed(src.budget, "Jira", ask_jira_mine(src.http, app, &account)).await {
             Ok(Ok(resp)) => {
@@ -1512,41 +1495,8 @@ impl Store for Dynamo<'_> {
             .collect())
     }
 
-    async fn jira_accounts(&self, team: &str, email: &str) -> Vec<String> {
-        use aws_sdk_dynamodb::types::AttributeValue;
-        let prefix = common::requester::JIRA_USER_PREFIX;
-        let mut out: Vec<String> = Vec::new();
-        let mut start: Option<Item> = None;
-        for _ in 0..5 {
-            let r = self
-                .state
-                .dynamo
-                .query()
-                .table_name(&self.state.config.settings_table_name)
-                .key_condition_expression("pk = :p AND begins_with(sk, :s)")
-                .expression_attribute_values(":p", AttributeValue::S(team.to_string()))
-                .expression_attribute_values(":s", AttributeValue::S(prefix.to_string()))
-                .set_exclusive_start_key(start.take())
-                .send()
-                .await;
-            let Ok(r) = r else {
-                tracing::warn!("Chat: Jira users couldn't be read for what needs the asker");
-                break;
-            };
-            for i in r.items() {
-                if st(i, "email").eq_ignore_ascii_case(email) {
-                    let id = st(i, "sk").trim_start_matches(prefix).to_string();
-                    if !id.is_empty() && !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
-            match r.last_evaluated_key() {
-                Some(k) if !k.is_empty() => start = Some(k.clone()),
-                _ => break,
-            }
-        }
-        out
+    async fn jira_link(&self, team: &str, user: &str) -> Option<String> {
+        super::foryou_link::linked_jira(self.state, team, user).await
     }
 }
 
@@ -1601,13 +1551,13 @@ pub(crate) mod tests {
                 .map(|(_, a)| a.clone())
                 .collect())
         }
-        async fn jira_accounts(&self, team: &str, email: &str) -> Vec<String> {
+        async fn jira_link(&self, team: &str, user: &str) -> Option<String> {
             self.asked.lock().unwrap().push(team.into());
+            // (team, account id, user): links people made, never emails.
             self.jira_users
                 .iter()
-                .filter(|(t, _, e)| t == team && e.eq_ignore_ascii_case(email))
+                .find(|(t, _, u)| t == team && u == user)
                 .map(|(_, id, _)| id.clone())
-                .collect()
         }
     }
 
@@ -1800,6 +1750,7 @@ pub(crate) mod tests {
 
     pub fn me() -> Me {
         Me {
+            user: ME.into(),
             email: ME.into(),
             github: Some("dana".into()),
             jira_id: None,
@@ -1920,6 +1871,47 @@ pub(crate) mod tests {
             r.sources
         );
         assert!(r.who.contains("GitHub @dana") && r.who.contains("Jira"));
+    }
+
+    #[tokio::test]
+    async fn an_email_match_never_links_a_jira_account() {
+        // Dana's email is on a Jira account CoderHelm has seen, and a run
+        // she asked for recorded that account, but she never linked it.
+        let mut s = store();
+        s.jira_users = vec![(TEAM.into(), JIRA_ME.into(), "USER#someone-else".into())];
+        s.runs.push((
+            TEAM.into(),
+            crate::routes::chat_work_runs::tests::run(
+                "01J",
+                "completed",
+                "ABC-9",
+                "Old",
+                "acme/web",
+            )
+            .into_iter()
+            .chain([
+                (
+                    "requester_key".to_string(),
+                    AttributeValue::S(format!("jira:{JIRA_ME}")),
+                ),
+                ("requester_email".to_string(), AttributeValue::S(ME.into())),
+            ])
+            .collect(),
+        ));
+        let h = http();
+        let a = app();
+        let r = report_with(&s, &h, Some(&a), None).await;
+        let jira = r.sources.iter().find(|x| x.name == "Jira").unwrap();
+        assert_eq!(jira.read, Read::Off(NOT_LINKED.into()));
+        assert!(r.needs.iter().all(|n| n.loc != "Jira"), "{:?}", r.needs);
+        assert!(
+            h.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|x| !x.url.contains("jira-app")),
+            "Jira is never asked for an account the person didn't link"
+        );
     }
 
     #[tokio::test]

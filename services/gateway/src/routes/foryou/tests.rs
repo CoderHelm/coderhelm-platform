@@ -1,0 +1,759 @@
+//! For you: the page, built from fake reads (invented data: acme, BOOK).
+
+use super::*;
+use common::pr_record::{PrRecord, RequestEvent, ReviewEvent};
+use common::pr_view::{Author, NextOut, Row, SizeOut};
+
+pub const NOW: i64 = 1_800_000_000;
+const DAY: i64 = 86_400;
+
+pub fn row(repo: &str, number: u64, author: &str, state: &str, turn: &str, from: &[&str]) -> Row {
+    Row {
+        key: format!("{repo}#{number}"),
+        org: "acme".into(),
+        repo: repo.into(),
+        number,
+        title: format!("Change {number}"),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        author: Author {
+            login: author.into(),
+            coderhelm: author.ends_with("[bot]"),
+        },
+        for_person: None,
+        draft: false,
+        base: "main".into(),
+        head: format!("branch-{number}"),
+        created_at: iso(NOW - DAY),
+        updated_at: iso(NOW - 3600),
+        state: state.into(),
+        state_label: state.replace('_', " "),
+        stage: Some("in_review".into()),
+        ready_at: iso(NOW - DAY),
+        turn: turn.into(),
+        next: NextOut {
+            code: state.into(),
+            text: format!("{state} sentence"),
+            from: from.iter().map(|s| s.to_string()).collect(),
+            since: iso(NOW - 2 * 3600),
+            rule: None,
+        },
+        modifiers: vec![],
+        people: vec![],
+        checks: Default::default(),
+        reviews: Default::default(),
+        conflict: None,
+        open_threads: 0,
+        labels: vec![],
+        size: Some(SizeOut {
+            additions: 70,
+            deletions: 14,
+        }),
+        last_action: None,
+        coderhelm: None,
+        links: vec![],
+        waiting_since: iso(NOW - 2 * 3600),
+        rank: (0, 0, 0),
+        involves: vec![],
+        stale: false,
+    }
+}
+
+pub fn reads() -> Reads {
+    Reads {
+        report: needs::Report::default(),
+        runs: Vec::new(),
+        sprint: Sprint::Ok(Vec::new()),
+        history: Vec::new(),
+        given: BTreeMap::new(),
+        seen_users: Vec::new(),
+        sources: Vec::new(),
+        site: "https://acme.atlassian.net".into(),
+        read_at: NOW,
+    }
+}
+
+pub fn dana() -> Viewer {
+    Viewer {
+        user: "USER#dana".into(),
+        name: "Dana Ortiz".into(),
+        email: "dana@example.com".into(),
+        github: Some("dana-ortiz".into()),
+        jira: Some("557058:dana0001".into()),
+        jira_name: "Dana Ortiz".into(),
+    }
+}
+
+pub fn page(v: &Viewer, rows: &[Row], records: &[PrRecord], r: &Reads, prefs: &mut Prefs) -> Value {
+    build(
+        &Input {
+            viewer: v,
+            rows,
+            records,
+            reads: r,
+            team_repos: &[
+                "acme/web".to_string(),
+                "acme/api".to_string(),
+                "acme/billing".to_string(),
+            ],
+            layout: prefs.layout.normalized(),
+            now: NOW,
+            repo_tests: &BTreeMap::new(),
+            nudges: &BTreeMap::new(),
+        },
+        prefs,
+    )
+}
+
+fn ticket(
+    key: &str,
+    title: &str,
+    desc: &str,
+    points: f64,
+    category: &str,
+    labels: &[&str],
+) -> Value {
+    json!({
+        "key": key, "summary": title, "status": if category == "new" { "To Do" } else { "In Progress" },
+        "status_category": category, "type": "Story", "priority": "Medium",
+        "labels": labels, "components": [], "points": points, "description": desc,
+        "sprint": {"name": "Sprint 24", "end_date": iso(NOW + 3 * DAY)},
+    })
+}
+
+const GOOD: &str =
+    "Acceptance criteria\n- [ ] The list says it is empty\nChange web/src/carts/SavedCartsList.tsx";
+
+fn keys(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["key"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn needs_are_grouped_by_whose_turn_it_is_and_counted() {
+    let rows = vec![
+        row(
+            "acme/web",
+            482,
+            "theo",
+            "needs_review",
+            "you",
+            &["person:dana-ortiz"],
+        ),
+        row(
+            "acme/api",
+            479,
+            "dana-ortiz",
+            "checks_failing",
+            "you",
+            &["person:dana-ortiz"],
+        ),
+        row(
+            "acme/api",
+            477,
+            "dana-ortiz",
+            "needs_review",
+            "person",
+            &["person:mara"],
+        ),
+        row(
+            "acme/web",
+            1,
+            "theo",
+            "needs_review",
+            "person",
+            &["person:mara"],
+        ),
+    ];
+    let mut p = Prefs::default();
+    let out = page(&dana(), &rows, &[], &reads(), &mut p);
+    assert_eq!(keys(&out["needs"]["reviews"]), vec!["pr:acme/web#482"]);
+    assert_eq!(out["needs"]["reviews"][0]["label"], "Review requested");
+    assert_eq!(out["needs"]["reviews"][0]["who"], "theo");
+    assert!(out["needs"]["reviews"][0]["action"]["href"]
+        .as_str()
+        .unwrap()
+        .starts_with("/foryou/pr?repo=acme%2Fweb&number=482"));
+    assert_eq!(keys(&out["needs"]["returned"]), vec!["pr:acme/api#479"]);
+    assert_eq!(
+        out["needs"]["returned"][0]["action"]["label"],
+        "Open checks"
+    );
+    assert_eq!(keys(&out["waiting"]), vec!["pr:acme/api#477"]);
+    assert_eq!(out["waiting"][0]["next"]["who"], "mara");
+    assert_eq!(out["header"]["needs"], 2);
+    assert_eq!(out["stats"]["waiting_on_you"]["count"], 2);
+    assert_eq!(out["stats"]["waiting_on_others"]["count"], 1);
+    assert!(
+        !out.to_string().contains("acme/web#1\""),
+        "someone else's pull request that isn't your turn stays off your page"
+    );
+    // Only the three numbers: no streaks, counts of lines or rankings.
+    let stats = out["stats"].as_object().unwrap();
+    assert_eq!(
+        stats.keys().cloned().collect::<Vec<_>>(),
+        vec!["review_turnaround", "waiting_on_others", "waiting_on_you"]
+    );
+}
+
+#[test]
+fn snoozed_items_go_to_later_and_done_ones_stay_gone_until_they_come_back() {
+    let rows = vec![
+        row(
+            "acme/web",
+            482,
+            "theo",
+            "needs_review",
+            "you",
+            &["person:dana-ortiz"],
+        ),
+        row(
+            "acme/billing",
+            215,
+            "jun",
+            "needs_review",
+            "you",
+            &["person:dana-ortiz"],
+        ),
+    ];
+    let mut p = Prefs::default();
+    p.set_mark(
+        "pr:acme/web#482",
+        Mark {
+            snoozed_until: NOW + 3600,
+            at: NOW,
+            ..Default::default()
+        },
+    );
+    let since = iso(NOW - 2 * 3600).unwrap();
+    p.set_mark(
+        "pr:acme/billing#215",
+        Mark {
+            done_since: since,
+            at: NOW,
+            ..Default::default()
+        },
+    );
+    let out = page(&dana(), &rows, &[], &reads(), &mut p);
+    assert!(keys(&out["needs"]["reviews"]).is_empty());
+    assert_eq!(keys(&out["later"]), vec!["pr:acme/web#482"]);
+    assert_eq!(out["later"][0]["later"], "snoozed");
+    // A new wait on the done one brings it back.
+    let mut moved = rows.clone();
+    moved[1].waiting_since = iso(NOW - 60);
+    let out = page(&dana(), &moved, &[], &reads(), &mut p);
+    assert_eq!(keys(&out["needs"]["reviews"]), vec!["pr:acme/billing#215"]);
+}
+
+#[test]
+fn coderhelm_asks_come_from_gather_with_their_question() {
+    let mut r = reads();
+    r.report.needs = vec![
+        needs::Need {
+            urgency: needs::Urgency::Now,
+            rank: 60,
+            kind: "run",
+            what: "BOOK-101 Store stock counts as whole numbers".into(),
+            action: "Answer the run's question".into(),
+            link: "/runs/detail?id=01RUN".into(),
+            since: iso(NOW - 1500).unwrap(),
+            detail: "Should counts stored as 2.5 round down to 2 or up to 3?".into(),
+            loc: "acme/api".into(),
+        },
+        needs::Need {
+            urgency: needs::Urgency::Now,
+            rank: 60,
+            kind: "run",
+            what: "BOOK-112 Add an empty state".into(),
+            action: "Answer the run's question".into(),
+            link: "/runs/detail?id=02RUN".into(),
+            since: iso(NOW - 600).unwrap(),
+            detail: format!("{}\n  - {}", foryou::PLAN_QUESTION, foryou::PLAN_APPROVE),
+            loc: "acme/web".into(),
+        },
+    ];
+    let mut p = Prefs::default();
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    let asks = &out["needs"]["asks"];
+    assert_eq!(asks[0]["label"], "Question");
+    assert_eq!(asks[0]["where"], "BOOK-101 \u{b7} acme/api");
+    assert_eq!(asks[0]["title"], "Store stock counts as whole numbers");
+    assert_eq!(
+        asks[0]["why"],
+        "CoderHelm asks: Should counts stored as 2.5 round down to 2 or up to 3?"
+    );
+    assert_eq!(asks[0]["action"]["href"], "/foryou/answer?run=01RUN");
+    assert_eq!(asks[1]["label"], "Plan to approve");
+    assert_eq!(asks[1]["action"]["label"], "Review plan");
+}
+
+#[test]
+fn the_sprint_carries_fit_bands_and_a_good_fit_gets_one_inline_suggestion() {
+    let mut r = reads();
+    r.sprint = Sprint::Ok(vec![
+        ticket(
+            "BOOK-112",
+            "Add an empty state to the saved carts list",
+            GOOD,
+            2.0,
+            "new",
+            &["coderhelm:acme/web"],
+        ),
+        ticket(
+            "BOOK-118",
+            "Fix the broken help link in the refund email",
+            GOOD,
+            1.0,
+            "new",
+            &["coderhelm:acme/web"],
+        ),
+        ticket(
+            "BOOK-115",
+            "Retry failed webhook deliveries with backoff",
+            "Retry them in acme/api and acme/billing.",
+            3.0,
+            "new",
+            &[],
+        ),
+        ticket(
+            "BOOK-121",
+            "Rotate the payment provider signing keys",
+            GOOD,
+            5.0,
+            "new",
+            &["coderhelm:acme/billing"],
+        ),
+        ticket(
+            "BOOK-109",
+            "Split invoice PDFs by billing period",
+            "",
+            5.0,
+            "indeterminate",
+            &[],
+        ),
+    ]);
+    let mut p = Prefs::default();
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    let t = &out["sprint"]["tickets"];
+    assert_eq!(out["sprint"]["state"], "ok");
+    assert_eq!(out["sprint"]["meta"]["name"], "Sprint 24");
+    assert_eq!(out["sprint"]["meta"]["points"], 16.0);
+    assert_eq!(out["sprint"]["meta"]["days_left"], 3);
+    assert_eq!(t[0]["fit"]["band"], "good");
+    assert_eq!(t[2]["fit"]["band"], "maybe");
+    assert_eq!(t[2]["repos"], json!(["acme/api", "acme/billing"]));
+    assert_eq!(t[3]["fit"]["band"], "not");
+    assert_eq!(t[3]["fit"]["excluded"], "security");
+    assert!(t[4]["fit"].is_null(), "only tickets not started get a band");
+    assert_eq!(t[0]["url"], "https://acme.atlassian.net/browse/BOOK-112");
+    // One suggestion per good-fit row, with the reason on the line.
+    let s = &out["suggestions"];
+    assert_eq!(keys(s), vec!["give:BOOK-112", "give:BOOK-118"]);
+    assert_eq!(s[0]["target"], "ticket:BOOK-112");
+    assert_eq!(
+        s[0]["reason"],
+        "Acceptance criteria and the files are named; 2 points"
+    );
+    for f in [
+        "reason",
+        "evidence",
+        "effect",
+        "effort",
+        "deadline",
+        "as_of",
+        "dismiss_reasons",
+    ] {
+        assert!(!s[0][f].is_null(), "{f}");
+    }
+    assert!(s[0]["deadline"]
+        .as_str()
+        .unwrap()
+        .starts_with("Sprint ends "));
+    assert_eq!(
+        s[0]["dismiss_reasons"][3]["label"],
+        "Don't suggest UI changes"
+    );
+    // The summary under the heading, with a batch behind a preview.
+    assert_eq!(out["suggestion_summary"]["count"], 2);
+    assert_eq!(
+        out["suggestion_summary"]["kinds"][0]["text"],
+        "2 tickets CoderHelm can take"
+    );
+    assert_eq!(
+        out["suggestion_summary"]["batch"]["keys"],
+        json!(["BOOK-112", "BOOK-118"])
+    );
+    assert_eq!(
+        out["suggestion_summary"]["batch"]["text"],
+        "Give both to CoderHelm"
+    );
+    // No percentages or scores anywhere in a fit or suggestion.
+    let text = format!("{}{}", t, s);
+    assert!(!text.contains('%') && !text.contains("confidence") && !text.contains("score"));
+}
+
+#[test]
+fn a_suggestion_is_withdrawn_when_its_ticket_goes_to_coderhelm() {
+    let mut r = reads();
+    r.sprint = Sprint::Ok(vec![ticket(
+        "BOOK-118",
+        "Fix the broken help link in the refund email",
+        GOOD,
+        1.0,
+        "new",
+        &["coderhelm:acme/web"],
+    )]);
+    let mut p = Prefs::default();
+    page(&dana(), &[], &[], &r, &mut p);
+    assert!(p.shown.contains_key("give:BOOK-118"));
+    r.given.insert(
+        "BOOK-118".into(),
+        foryou::Given {
+            ticket: "BOOK-118".into(),
+            owner: "USER#dana".into(),
+            given_at: NOW - 10,
+            ..Default::default()
+        },
+    );
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    assert!(keys(&out["suggestions"]).is_empty());
+    assert_eq!(
+        out["withdrawn"][0]["withdrawn_reason"],
+        "BOOK-118 is already with CoderHelm"
+    );
+    assert_eq!(
+        out["sprint"]["tickets"][0]["delegated"]["stage"],
+        "starting"
+    );
+    assert!(out["sprint"]["tickets"][0]["fit"].is_null());
+}
+
+fn rec(repo: &str, number: u64, author: &str, files: &[&str]) -> PrRecord {
+    PrRecord {
+        repo: repo.into(),
+        number,
+        author: author.into(),
+        files: files.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn merged_by(login: &str, n: u64, files: &[&str]) -> History {
+    History {
+        repo: "acme/billing".into(),
+        number: n,
+        author: login.into(),
+        merged: true,
+        merged_at: NOW - 5 * DAY,
+        closed_at: NOW - 5 * DAY,
+        files: files.iter().map(|f| f.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_review_nobody_was_asked_for_is_suggested_on_its_own_row_and_withdrawn_when_taken() {
+    let mut r = reads();
+    r.history = vec![
+        merged_by("dana-ortiz", 200, &["invoice/tax.ts"]),
+        merged_by("dana-ortiz", 201, &["invoice/tax.ts", "invoice/pdf.ts"]),
+        merged_by("dana-ortiz", 202, &["README.md"]),
+        merged_by("mara", 203, &["invoice/tax.ts"]),
+    ];
+    let mut open = row(
+        "acme/billing",
+        218,
+        "jun",
+        "needs_reviewer",
+        "person",
+        &["nobody"],
+    );
+    open.stage = Some("first_review".into());
+    let records = vec![rec("acme/billing", 218, "jun", &["invoice/tax.ts"])];
+    let mut p = Prefs::default();
+    let out = page(&dana(), &[open.clone()], &records, &r, &mut p);
+    let s = &out["suggestions"][0];
+    assert_eq!(s["key"], "review:acme/billing#218");
+    assert_eq!(s["action"], "Add to my reviews");
+    assert_eq!(
+        s["reason"],
+        "You changed invoice/tax.ts in 2 of your 3 merged pull requests here; no reviewer yet"
+    );
+    assert_eq!(s["effort"], "84 lines, about 8 min");
+    assert_eq!(
+        s["effect"],
+        "Adds you as a reviewer on GitHub. No comment is posted."
+    );
+    let row_out = &out["needs"]["suggested_reviews"][0];
+    assert_eq!(row_out["label"], "Not requested of you");
+    assert_eq!(row_out["why"], "Opened by @jun \u{b7} no reviewer yet");
+    assert_eq!(
+        out["header"]["needs"], 0,
+        "a suggested review isn't counted as waiting on you"
+    );
+    // Mara takes the review: withdrawn, saying who.
+    open.reviews.requested = vec!["mara".into()];
+    let out = page(&dana(), &[open], &records, &r, &mut p);
+    assert!(keys(&out["suggestions"]).is_empty());
+    assert!(keys(&out["needs"]["suggested_reviews"]).is_empty());
+    assert_eq!(
+        out["withdrawn"][0]["withdrawn_reason"],
+        "Someone else picked it up: @mara took the review of acme/billing#218"
+    );
+    assert_eq!(out["withdrawn"][0]["target"], "pr:acme/billing#218");
+}
+
+#[test]
+fn review_turnaround_is_only_yours() {
+    let mut r = reads();
+    let mut h = merged_by("jun", 300, &[]);
+    h.request_log = vec![
+        RequestEvent {
+            who: "dana-ortiz".into(),
+            at: NOW - 3 * DAY,
+            removed_at: 0,
+        },
+        RequestEvent {
+            who: "mara".into(),
+            at: NOW - 3 * DAY,
+            removed_at: 0,
+        },
+    ];
+    h.review_log = vec![
+        ReviewEvent {
+            who: "dana-ortiz".into(),
+            state: "APPROVED".into(),
+            sha: String::new(),
+            at: NOW - 3 * DAY + 15_000,
+            human: true,
+            has_body: false,
+        },
+        ReviewEvent {
+            who: "mara".into(),
+            state: "APPROVED".into(),
+            sha: String::new(),
+            at: NOW - 3 * DAY + 60,
+            human: true,
+            has_body: false,
+        },
+    ];
+    r.history = vec![h];
+    let mut p = Prefs::default();
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    assert_eq!(out["stats"]["review_turnaround"]["median_secs"], 15_000);
+    assert_eq!(out["stats"]["review_turnaround"]["reviews"], 1);
+    assert_eq!(out["stats"]["review_turnaround"]["days"], 28);
+    let mut mara = dana();
+    mara.github = Some("mara".into());
+    let out = page(&mara, &[], &[], &r, &mut Prefs::default());
+    assert_eq!(out["stats"]["review_turnaround"]["median_secs"], 60);
+}
+
+#[test]
+fn an_unlinked_person_gets_a_suggestion_never_a_link() {
+    let mut r = reads();
+    r.sprint = Sprint::NotLinked;
+    r.seen_users = vec![foryou::SeenJiraUser {
+        account_id: "557058:dana0001".into(),
+        name: "Dana Ortiz".into(),
+        email: "dana@example.com".into(),
+        linked: false,
+        seen_on: vec!["BOOK-112".into()],
+    }];
+    let mut v = dana();
+    v.jira = None;
+    let mut p = Prefs::default();
+    let out = page(&v, &[], &[], &r, &mut p);
+    assert_eq!(out["accounts"]["jira"]["state"], "not_linked");
+    assert_eq!(
+        out["accounts"]["jira"]["suggestion"]["seen_on"],
+        json!(["BOOK-112"])
+    );
+    assert_eq!(out["accounts"]["jira"]["suggestion"]["name"], "Dana Ortiz");
+    assert_eq!(out["sprint"]["state"], "not_linked");
+    assert!(out["sprint"]["tickets"].as_array().unwrap().is_empty());
+    // "No" makes it go.
+    p.identity_no.insert("557058:dana0001".into());
+    let out = page(&v, &[], &[], &r, &mut p);
+    assert!(out["accounts"]["jira"]["suggestion"].is_null());
+}
+
+#[test]
+fn snoozes_end_later_today_tomorrow_or_after_the_sprint() {
+    assert_eq!(snooze_until("later_today", NOW, 0), Some(NOW + 4 * 3600));
+    assert_eq!(
+        snooze_until("tomorrow", NOW, 0),
+        Some(foryou::tomorrow_nine(NOW))
+    );
+    assert_eq!(
+        snooze_until("after_sprint", NOW, NOW + 2 * DAY),
+        Some(NOW + 2 * DAY + 3600)
+    );
+    assert_eq!(snooze_until("after_sprint", NOW, 0), Some(NOW + 7 * DAY));
+    assert_eq!(snooze_until("someday", NOW, 0), None);
+}
+
+#[test]
+fn repositories_are_known_from_a_label_the_ticket_or_past_runs() {
+    let t = |labels: &[&str], desc: &str| SprintTicket {
+        key: "BOOK-7".into(),
+        labels: labels.iter().map(|s| s.to_string()).collect(),
+        description: desc.into(),
+        ..Default::default()
+    };
+    let repos = vec!["acme/web".to_string(), "acme/api".to_string()];
+    assert_eq!(
+        repo_hints(&t(&["coderhelm:acme/web"], ""), &repos, &[]),
+        (vec!["acme/web".into()], "label")
+    );
+    assert_eq!(
+        repo_hints(&t(&[], "In acme/api, retry"), &repos, &[]),
+        (vec!["acme/api".into()], "ticket")
+    );
+    let run = |tk: &str, repo: &str| -> Item {
+        HashMap::from([
+            ("ticket_id".to_string(), AttributeValue::S(tk.into())),
+            ("repo".to_string(), AttributeValue::S(repo.into())),
+        ])
+    };
+    let runs = vec![
+        run("BOOK-1", "acme/web"),
+        run("BOOK-2", "acme/web"),
+        run("OTHER-1", "acme/api"),
+    ];
+    assert_eq!(
+        repo_hints(&t(&[], ""), &repos, &runs),
+        (vec!["acme/web".into()], "history")
+    );
+    assert_eq!(
+        repo_hints(&t(&[], ""), &repos, &runs[..1]),
+        (Vec::new(), "")
+    );
+}
+
+fn page_with(
+    rows: &[Row],
+    r: &Reads,
+    repo_tests: &BTreeMap<String, foryou::RepoTests>,
+    nudges: &BTreeMap<String, foryou::Nudged>,
+) -> Value {
+    let mut prefs = Prefs::default();
+    build(
+        &Input {
+            viewer: &dana(),
+            rows,
+            records: &[],
+            reads: r,
+            team_repos: &["acme/web".to_string()],
+            layout: prefs.layout.normalized(),
+            now: NOW,
+            repo_tests,
+            nudges,
+        },
+        &mut prefs,
+    )
+}
+
+#[test]
+fn a_waiting_pull_request_offers_a_nudge_to_the_one_person_and_shows_one_sent() {
+    let rows = vec![
+        row(
+            "acme/api",
+            477,
+            "dana-ortiz",
+            "needs_review",
+            "person",
+            &["person:mara"],
+        ),
+        row(
+            "acme/api",
+            478,
+            "dana-ortiz",
+            "needs_review",
+            "person",
+            &["team:acme/api"],
+        ),
+    ];
+    let none = BTreeMap::new();
+    let out = page_with(&rows, &reads(), &BTreeMap::new(), &none);
+    let by = |k: &str| {
+        out["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["key"] == k)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by("pr:acme/api#477")["nudge"]["to"], "mara");
+    assert!(by("pr:acme/api#477")["nudge"]["sent"].is_null());
+    assert!(
+        by("pr:acme/api#478")["nudge"]["to"].is_null(),
+        "a team has no one person to nudge"
+    );
+
+    let mut sent = BTreeMap::new();
+    sent.insert(
+        "acme/api#477".to_string(),
+        foryou::Nudged {
+            by_user: dana().user,
+            by_login: "dana-ortiz".into(),
+            to: "mara".into(),
+            at: NOW - 600,
+            comment_id: 9,
+            comment_url: "https://github.com/acme/api/pull/477#issuecomment-9".into(),
+        },
+    );
+    let out = page_with(&rows, &reads(), &BTreeMap::new(), &sent);
+    let w = out["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["key"] == "pr:acme/api#477")
+        .cloned()
+        .unwrap();
+    assert_eq!(w["nudge"]["sent"]["to"], "mara");
+    assert_eq!(w["nudge"]["sent"]["mine"], true);
+    assert_eq!(w["nudge"]["sent"]["until"], NOW - 600 + 86_400);
+}
+
+#[test]
+fn the_tests_signal_comes_from_the_repository_not_check_names() {
+    let mut r = reads();
+    r.sprint = Sprint::Ok(vec![ticket(
+        "BOOK-118",
+        "Fix the broken help link in the refund email",
+        "Acceptance criteria\n- [ ] The link opens /help/refunds\nChange web/src/emails/refund.tsx\nRepo: acme/web",
+        1.0,
+        "new",
+        &["coderhelm:acme/web"],
+    )]);
+    let mut tests = BTreeMap::new();
+    tests.insert(
+        "acme/web".to_string(),
+        foryou::RepoTests {
+            command: Some("npm test".into()),
+            ci: "ci.yml test".into(),
+            test_paths: vec!["web/src/emails/refund.test.tsx".into()],
+        },
+    );
+    let out = page_with(&[], &r, &tests, &BTreeMap::new());
+    let why = out["sprint"]["tickets"][0]["fit"]["why"].to_string();
+    assert!(
+        why.contains("Tests run in acme/web's CI (`npm test`)"),
+        "{why}"
+    );
+    assert!(why.contains("web/src/emails/refund.test.tsx"), "{why}");
+
+    let mut none = BTreeMap::new();
+    none.insert("acme/web".to_string(), foryou::RepoTests::default());
+    let out = page_with(&[], &r, &none, &BTreeMap::new());
+    let missing = out["sprint"]["tickets"][0]["fit"]["missing"].to_string();
+    assert!(
+        missing.contains("has no tests CoderHelm can run"),
+        "{missing}"
+    );
+    assert_ne!(out["sprint"]["tickets"][0]["fit"]["band"], "good");
+}

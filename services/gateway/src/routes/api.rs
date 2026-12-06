@@ -2661,14 +2661,32 @@ pub async fn get_run_openspec(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    read_run_openspec(&state, &claims.team_id, &run_id)
+        .await
+        .map(|(files, _)| Json(Value::Object(files)))
+}
+
+/// A run's planner files (`proposal`, `design`, `tasks`, `spec`, each when
+/// present) and its run row, for a run of this team. `NOT_FOUND` for a run
+/// that isn't the team's.
+pub(crate) async fn read_run_openspec(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<
+    (
+        serde_json::Map<String, Value>,
+        std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+    ),
+    StatusCode,
+> {
     // First verify the run belongs to this team
     let result = state
         .dynamo
         .get_item()
         .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
-        .projection_expression("ticket_id, repo")
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
         .send()
         .await
         .map_err(|e| {
@@ -2676,7 +2694,7 @@ pub async fn get_run_openspec(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+    let item = result.item().ok_or(StatusCode::NOT_FOUND)?.clone();
     let ticket_id = item
         .get("ticket_id")
         .and_then(|v| v.as_s().ok())
@@ -2691,13 +2709,13 @@ pub async fn get_run_openspec(
         .map(|(owner, name)| {
             format!(
                 "teams/{}/runs/{}/openspec/{owner}__{name}",
-                claims.team_id,
+                team_id,
                 ticket_id.to_lowercase()
             )
         });
     let legacy = format!(
         "teams/{}/runs/{}/openspec",
-        claims.team_id,
+        team_id,
         ticket_id.to_lowercase()
     );
     let prefixes: Vec<String> = repo_scoped.into_iter().chain([legacy]).collect();
@@ -2728,7 +2746,7 @@ pub async fn get_run_openspec(
         }
     }
 
-    Ok(Json(Value::Object(files)))
+    Ok((files, item))
 }
 
 /// What a run action did.

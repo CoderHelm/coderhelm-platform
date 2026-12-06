@@ -307,6 +307,66 @@ pub struct PrRef {
     /// A person closed it (false: CoderHelm did, for a reason of its own).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub closed_by_person: bool,
+    /// The approving reviews from people that the base branch's rules
+    /// require, read once while it is open ([`approval_ask`]). `None`: not
+    /// read yet. When it is above 0 and no person had approved, the pull
+    /// request and the finding were told so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_approvals: Option<u32>,
+}
+
+/// Marks CoderHelm's one comment on a security fix pull request saying what
+/// the repository's rules need from a person.
+pub const APPROVAL_ASK_MARKER: &str = "<!-- coderhelm:security-needs-approval -->";
+
+/// What a security fix pull request needs from a person before it can merge,
+/// said once on the pull request and once on each of its findings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalAsk {
+    pub approvals: u32,
+    /// The finding's event: "Needs 1 approval from a person (repo rule) on
+    /// #12.", the run page's own words for the same wait.
+    pub line: String,
+    /// The pull request comment, with [`APPROVAL_ASK_MARKER`].
+    pub comment: String,
+}
+
+/// Whether the branch rules of an open fix pull request are still to be
+/// read. A pull request CoderHelm adopted is someone else's: its author's
+/// rules are theirs to read.
+pub fn approval_unread(pr: &PrRef) -> bool {
+    pr.state == "open" && !pr.adopted && pr.person_approvals.is_none()
+}
+
+/// The ask for a fix pull request whose base branch's rules require
+/// `required` approving reviews (`merge_standing::approvals_required`).
+/// CoderHelm opened the pull request and pushed its commits, so its own
+/// review never counts toward them: the rules wait on a person. `None` when
+/// the rules require no approval, or a person already approved the head.
+pub fn approval_ask(
+    number: u64,
+    base: &str,
+    required: u32,
+    person_approved: bool,
+) -> Option<ApprovalAsk> {
+    if required == 0 || person_approved {
+        return None;
+    }
+    let words = crate::merge_standing::approvals_words(required);
+    let reviews = if required == 1 {
+        "1 approving review".to_string()
+    } else {
+        format!("{required} approving reviews")
+    };
+    Some(ApprovalAsk {
+        approvals: required,
+        line: format!("Needs {words} from a person (repo rule) on #{number}."),
+        comment: format!(
+            "{APPROVAL_ASK_MARKER}\nNeeds {words} from a person (repo rule). The branch rules on \
+             `{base}` require {reviews} before this merges, and CoderHelm opened this pull \
+             request, so its own review can't count."
+        ),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -6234,6 +6294,65 @@ pub fn prs_to_close_on_withdraw(findings: &[(Finding, FindingState)]) -> Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_requiring_approval_is_said_with_the_exact_count() {
+        let ask = approval_ask(12, "main", 1, false).unwrap();
+        assert_eq!(ask.approvals, 1);
+        assert_eq!(
+            ask.line,
+            "Needs 1 approval from a person (repo rule) on #12."
+        );
+        assert!(ask.comment.starts_with(APPROVAL_ASK_MARKER));
+        assert!(ask
+            .comment
+            .contains("Needs 1 approval from a person (repo rule)."));
+        assert!(ask
+            .comment
+            .contains("`main` require 1 approving review before"));
+        let two = approval_ask(12, "release", 2, false).unwrap();
+        assert_eq!(
+            two.line,
+            "Needs 2 approvals from a person (repo rule) on #12."
+        );
+        assert!(two.comment.contains("require 2 approving reviews"));
+        // No rule, or a person already approved: nothing to ask.
+        assert_eq!(approval_ask(12, "main", 0, false), None);
+        assert_eq!(approval_ask(12, "main", 1, true), None);
+    }
+
+    #[test]
+    fn the_rules_are_read_once_per_open_pull_request_coderhelm_opened() {
+        let mut pr = PrRef {
+            number: 12,
+            state: "open".into(),
+            ..Default::default()
+        };
+        assert!(approval_unread(&pr));
+        pr.person_approvals = Some(0);
+        assert!(!approval_unread(&pr), "read with no rule: never again");
+        pr.person_approvals = Some(1);
+        assert!(!approval_unread(&pr), "said once: never again");
+        let adopted = PrRef {
+            state: "open".into(),
+            adopted: true,
+            ..Default::default()
+        };
+        assert!(!approval_unread(&adopted));
+        let merged = PrRef {
+            state: "merged".into(),
+            ..Default::default()
+        };
+        assert!(!approval_unread(&merged));
+        // A record saved before the field reads as not read yet.
+        let old: PrRef =
+            serde_json::from_str(r#"{"number":12,"url":"u","state":"open","adopted":false}"#)
+                .unwrap();
+        assert!(approval_unread(&old));
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("person_approvals"));
+    }
 
     #[test]
     fn a_private_report_is_a_finding_that_never_goes_public() {
