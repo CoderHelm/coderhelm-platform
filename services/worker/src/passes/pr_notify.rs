@@ -145,6 +145,8 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
             Ok(o) => o,
             Err(e) => {
                 warn!(team_id = %team, error = %e, "Digest: overview not read");
+                // Free the week's claim, so a later tick tries again.
+                common::claim::release(&state.dynamo, t.settings, &team, &claim).await;
                 continue;
             }
         };
@@ -163,12 +165,16 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
                     .map(|m| m.email.to_ascii_lowercase())
                     .collect();
                 let mut any = false;
-                for to in settings
+                let members_listed: Vec<&String> = settings
                     .digest
                     .to
                     .iter()
                     .filter(|a| team_emails.contains(&a.to_ascii_lowercase()))
-                {
+                    .collect();
+                if members_listed.is_empty() {
+                    warn!(team_id = %team, "Digest: none of the listed addresses belongs to a team member");
+                }
+                for to in members_listed {
                     any |=
                         send_email(state, &team, "pr_digest", to, &d.subject, &d.text(&link)).await;
                 }
@@ -194,6 +200,9 @@ pub async fn digest_sweep(state: &WorkerState) -> usize {
         if ok {
             sent += 1;
             info!(team_id = %team, "Pull request digest sent");
+        } else {
+            // Nothing reached anyone: a later tick this Monday tries again.
+            common::claim::release(&state.dynamo, t.settings, &team, &claim).await;
         }
     }
     sent
@@ -327,6 +336,8 @@ async fn nudge_team(state: &WorkerState, t: &Tables<'_>, team: &str, now: i64) -
             n,
         );
         if !send_email(state, team, "pr_nudge", &member.email, &subject, &body).await {
+            // Not sent: free this step's claim so the next tick tries again.
+            common::claim::release(&state.dynamo, t.settings, team, &claim).await;
             continue;
         }
         sent += 1;
@@ -337,7 +348,10 @@ async fn nudge_team(state: &WorkerState, t: &Tables<'_>, team: &str, now: i64) -
             last_at: now,
         };
         if let Ok(doc) = serde_json::to_string(&next) {
-            let _ = state
+            // Sent. If the state isn't written, the step's claim (kept 60
+            // days) still stops a second copy; the warning says the state
+            // is behind.
+            if let Err(e) = state
                 .dynamo
                 .put_item()
                 .table_name(t.settings)
@@ -349,7 +363,10 @@ async fn nudge_team(state: &WorkerState, t: &Tables<'_>, team: &str, now: i64) -
                     AttributeValue::N((now + pr_notify::NUDGE_KEEP_SECS).to_string()),
                 )
                 .send()
-                .await;
+                .await
+            {
+                warn!(team_id = %team, repo = %row.repo, number = row.number, error = %e, "Nudge state not written");
+            }
         }
     }
     sent

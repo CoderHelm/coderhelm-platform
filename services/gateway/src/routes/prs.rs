@@ -64,7 +64,10 @@ pub async fn on_webhook(state: &AppState, team_id: &str, event_type: &str, paylo
     let table = &state.config.settings_table_name;
     // The default branch's CI and every job's wait for a runner: its own
     // record, whatever pull request the event belongs to.
-    if matches!(event_type, "check_run" | "status" | "workflow_job") {
+    if matches!(
+        event_type,
+        "check_run" | "check_suite" | "status" | "workflow_job"
+    ) {
         let t = now();
         if let Err(e) = common::pr_ci::update(&state.dynamo, table, team_id, repo, |m| {
             m.apply_event(event_type, payload, t)

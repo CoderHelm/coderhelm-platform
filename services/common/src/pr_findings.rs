@@ -19,8 +19,13 @@ pub const KEEP_SECS: i64 = 400 * 86_400;
 /// Most findings kept per pull request.
 pub const MAX_FINDINGS: usize = 300;
 
+/// The sort key of a per-pull-request item: `<prefix>owner/repo#000318`.
+pub fn pr_sk(prefix: &str, repo: &str, number: u64) -> String {
+    format!("{prefix}{repo}#{number:06}")
+}
+
 pub fn findings_sk(repo: &str, number: u64) -> String {
-    format!("{PREFIX}{repo}#{number:06}")
+    pr_sk(PREFIX, repo, number)
 }
 
 /// `p0` (blocking), `p1` (high) or `p2` (everything else).
@@ -101,12 +106,16 @@ impl PrFindings {
         }
     }
 
+    /// The finding a thread is about: its title's words appear in the
+    /// thread's first line as whole words; the longest such title wins, so
+    /// "missing index" never takes "missing index on orders"'s thread.
     fn matching(&mut self, p: &Prior) -> Option<&mut FindingState> {
-        let body = words(p.body);
+        let body = format!(" {} ", words(p.body));
         self.findings
             .values_mut()
             .filter(|f| f.path == p.path.trim())
-            .find(|f| !f.title.is_empty() && body.contains(&f.title))
+            .filter(|f| !f.title.is_empty() && body.contains(&format!(" {} ", f.title)))
+            .max_by_key(|f| f.title.len())
     }
 
     /// One stored review: earlier findings move on, new ones are raised.
@@ -337,6 +346,59 @@ mod tests {
                 fun.p1
             ),
             (1, 1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_thread_moves_the_finding_its_whole_title_names_the_longest_first() {
+        let mut f = PrFindings::new("acme/web", 9);
+        let r = [
+            Raised {
+                path: "db/schema.sql",
+                title: "Missing index",
+                severity: "high",
+            },
+            Raised {
+                path: "db/schema.sql",
+                title: "Missing index on orders",
+                severity: "blocking",
+            },
+            Raised {
+                path: "db/schema.sql",
+                title: "Ink",
+                severity: "low",
+            },
+        ];
+        f.apply_review("a1", 100, &r, &[]);
+        f.apply_review(
+            "b2",
+            200,
+            &[],
+            &[Prior {
+                path: "db/schema.sql",
+                body: "**Missing index on orders.** Reads scan the table; think about it.",
+                status: "fixed",
+                outdated: true,
+                replied: false,
+            }],
+        );
+        let by_title = |t: &str| {
+            f.findings
+                .values()
+                .find(|x| x.title == t)
+                .unwrap()
+                .verified_at
+        };
+        assert_eq!(by_title("missing index on orders"), 200);
+        assert_eq!(
+            by_title("missing index"),
+            0,
+            "the shorter title is a different finding"
+        );
+        assert_eq!(
+            by_title("ink"),
+            0,
+            "a title inside a longer word never matches"
         );
     }
 

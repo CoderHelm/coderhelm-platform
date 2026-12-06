@@ -430,7 +430,8 @@ fn author_kind(login: &str) -> &'static str {
     pr_history::author_type(login)
 }
 
-fn day_of(t: i64) -> String {
+/// "2026-01-05" for a time (UTC); the one day format the overview's parts share.
+pub(crate) fn day_of(t: i64) -> String {
     chrono::DateTime::from_timestamp(t, 0)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -1218,6 +1219,17 @@ pub fn build(i: &Input) -> Value {
     // Paths one reviewer covers: 90 days of merges, per directory (two
     // levels), the busiest reviewer's share of human reviews on 10 or more
     // pull requests. The path is shown, never the person.
+    // Changed files are kept from now on; older rows have none, and their
+    // zero would read as "none found".
+    let files_known = merged_w.iter().any(|h| !h.files.is_empty());
+    if !files_known {
+        for path in [
+            "review.single_reviewer_paths",
+            "security.sensitive_without_owner",
+        ] {
+            miss(path, "history", "Not enough history yet: the files a merged pull request changed are kept from this release on.");
+        }
+    }
     let single_paths: Vec<Value> = {
         // (repo, directory): the pull requests, and human reviews per reviewer.
         type PathReviews = (BTreeSet<u64>, BTreeMap<String, usize>);
@@ -1290,7 +1302,7 @@ pub fn build(i: &Input) -> Value {
             "d1_3": queue_open.iter().filter(|a| **a >= DAY && **a < 3 * DAY).count(),
             "over_3d": queue_open.iter().filter(|a| **a >= 3 * DAY).count(),
         },
-        "single_reviewer_paths": single_paths,
+        "single_reviewer_paths": files_known.then_some(single_paths),
         "funnel": (funnel.raised > 0).then(|| json!({
             "raised": funnel.raised,
             "acknowledged": funnel.acknowledged,
@@ -1551,11 +1563,11 @@ pub fn build(i: &Input) -> Value {
             "coderhelm": no_human.iter().filter(|h| h.author_type == "coderhelm").count(),
             "bot": no_human.iter().filter(|h| h.author_type == "bot").count(),
         },
-        "sensitive_without_owner": merged_w
+        "sensitive_without_owner": files_known.then(|| merged_w
             .iter()
             .filter(|h| i.settings.touches_sensitive(&h.repo, &h.files))
             .filter(|h| matches!(h.coverage.as_str(), "non_owner_on_owned" | "ai_only" | "bypass_or_exempt" | "no_review"))
-            .count(),
+            .count()),
         "alerts": {
             "open_without_pr": {
                 "critical": alerts_np.iter().filter(|a| a.severity == "critical").count(),
@@ -1726,6 +1738,15 @@ pub fn build(i: &Input) -> Value {
         .copied()
         .filter(|o| o.row.state == "needs_decision")
         .collect();
+    // Over the merged PRs whose runs' cost was recorded: 0 means "not
+    // recorded", never "free", so those stay out of the average.
+    let costed: Vec<u64> = ch_merged_w
+        .iter()
+        .map(|h| h.cost_micro_usd)
+        .filter(|c| *c > 0)
+        .collect();
+    let cost_per_merged = (!costed.is_empty())
+        .then(|| round3(costed.iter().sum::<u64>() as f64 / 1_000_000.0 / costed.len() as f64));
     let coderhelm = json!({
         "author": {
             "opened": ch_opened,
@@ -1754,10 +1775,7 @@ pub fn build(i: &Input) -> Value {
                 "own_authority": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && !h.review_log.iter().any(|r| r.human && r.state == "APPROVED")).count(),
                 "exempt": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && h.bypass.is_some()).count(),
             },
-            "cost_per_merged": (!ch_merged_w.is_empty() && ch_merged_w.iter().any(|h| h.cost_micro_usd > 0)).then(|| {
-                let total: u64 = ch_merged_w.iter().map(|h| h.cost_micro_usd).sum();
-                round3(total as f64 / 1_000_000.0 / ch_merged_w.len() as f64)
-            }),
+            "cost_per_merged": cost_per_merged,
         }
     });
 

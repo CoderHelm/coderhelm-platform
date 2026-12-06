@@ -8,10 +8,13 @@
 //!   `workflow_job` events GitHub already sends for every repository the
 //!   app is installed on. No GitHub read is spent.
 //! - An episode starts when the default branch's newest head has a failing
-//!   check and ends when a later head has its checks green again
-//!   ([`MainCi::rollup`]). Episodes are kept [`EPISODE_KEEP_SECS`].
-//! - Queue samples are job waits (queued to started) on any branch:
-//!   capacity, never counted as a failure.
+//!   check and ends only when a later head is green as a whole: every check
+//!   suite on it has completed and nothing failed ([`rollup`]). A fast check
+//!   passing while a slower one hasn't been created yet doesn't end it.
+//!   Episodes are kept [`EPISODE_KEEP_SECS`].
+//! - Queue samples are one per job, from `workflow_job`: the job's own
+//!   queued (`created_at`) to `started_at`, so a wait on `needs:` or an
+//!   approval isn't counted. Capacity, never counted as a failure.
 //!
 //! The pure parts ([`MainCi::apply_event`], [`blocked_by_main`]) are what the
 //! tests and the incident cases drive.
@@ -93,6 +96,8 @@ impl Episode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QueueSample {
+    /// The job's id: one sample per job, however often it's delivered.
+    pub id: String,
     pub at: i64,
     pub secs: i64,
     /// The runner label it asked for (`ubuntu-latest`, a self-hosted label).
@@ -109,6 +114,9 @@ pub struct MainCi {
     pub sha: String,
     pub sha_at: i64,
     pub checks: BTreeMap<String, MainCheck>,
+    /// The head's check suites, by id: true once the suite has completed.
+    /// A head is green only when every suite on it has completed.
+    pub suites: BTreeMap<String, bool>,
     pub episodes: Vec<Episode>,
     pub queue: Vec<QueueSample>,
     pub updated_at: i64,
@@ -121,11 +129,19 @@ fn ts(v: &Value) -> i64 {
         .unwrap_or(0)
 }
 
-/// `red`, `green` or `pending` for a set of checks.
-pub fn rollup(checks: &BTreeMap<String, MainCheck>) -> &'static str {
+/// `red`, `green` or `pending` for a head: red on any failing check; green
+/// only when every check reported is done and every suite known on the head
+/// has completed (so a check not created yet still holds it pending).
+pub fn rollup(
+    checks: &BTreeMap<String, MainCheck>,
+    suites: &BTreeMap<String, bool>,
+) -> &'static str {
     if checks.values().any(MainCheck::failing) {
         "red"
-    } else if !checks.is_empty() && checks.values().all(MainCheck::done) {
+    } else if !checks.is_empty()
+        && checks.values().all(MainCheck::done)
+        && suites.values().all(|done| *done)
+    {
         "green"
     } else {
         "pending"
@@ -154,34 +170,64 @@ impl MainCi {
             .collect()
     }
 
-    fn note_check(&mut self, sha: &str, at: i64, name: &str, c: MainCheck) -> bool {
-        if sha.is_empty() || name.is_empty() {
+    /// Moves to `sha` when it's newer than the head held; false for an
+    /// older head's late report.
+    fn head(&mut self, sha: &str, at: i64) -> bool {
+        if sha == self.sha {
+            return true;
+        }
+        if at > 0 && at < self.sha_at && !self.sha.is_empty() {
             return false;
         }
-        if sha != self.sha {
-            // An older head's late report changes nothing.
-            if at > 0 && at < self.sha_at && !self.sha.is_empty() {
-                return false;
-            }
-            self.sha = sha.to_string();
-            self.sha_at = at;
-            self.checks.clear();
-        }
-        if self.checks.get(name) == Some(&c) {
-            return false;
-        }
-        if self.checks.len() >= MAX_CHECKS && !self.checks.contains_key(name) {
-            return false;
-        }
-        self.checks.insert(name.to_string(), c);
-        self.settle(at);
+        self.sha = sha.to_string();
+        self.sha_at = at;
+        self.checks.clear();
+        self.suites.clear();
         true
+    }
+
+    /// A suite seen on the head: pending until it completes.
+    fn note_suite(&mut self, id: &str, completed: bool) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let was = self.suites.get(id).copied();
+        let now = completed || was == Some(true);
+        self.suites.insert(id.to_string(), now);
+        was != Some(now)
+    }
+
+    fn note_check(
+        &mut self,
+        sha: &str,
+        at: i64,
+        name: &str,
+        c: MainCheck,
+        suite: Option<(String, bool)>,
+    ) -> bool {
+        if sha.is_empty() || name.is_empty() || !self.head(sha, at) {
+            return false;
+        }
+        let mut changed = match suite {
+            Some((id, completed)) => self.note_suite(&id, completed),
+            None => false,
+        };
+        if self.checks.get(name) != Some(&c)
+            && (self.checks.len() < MAX_CHECKS || self.checks.contains_key(name))
+        {
+            self.checks.insert(name.to_string(), c);
+            changed = true;
+        }
+        if changed {
+            self.settle(at);
+        }
+        changed
     }
 
     /// Opens an episode when the head turns red, closes it when a head is
     /// green again.
     fn settle(&mut self, at: i64) {
-        match rollup(&self.checks) {
+        match rollup(&self.checks, &self.suites) {
             "red" => {
                 let failing = self.failing_now();
                 match self.episodes.last_mut().filter(|e| e.to == 0) {
@@ -218,7 +264,7 @@ impl MainCi {
     }
 
     fn note_queue(&mut self, s: QueueSample) -> bool {
-        if s.secs < 0 || s.at == 0 || self.queue.iter().any(|q| q == &s) {
+        if s.secs < 0 || s.at == 0 || s.id.is_empty() || self.queue.iter().any(|q| q.id == s.id) {
             return false;
         }
         self.queue.push(s);
@@ -242,35 +288,52 @@ impl MainCi {
         match event_type {
             "check_run" => {
                 let run = &payload["check_run"];
-                let mut changed = false;
-                // Capacity: queued (its suite created) to started, any branch.
-                let started = ts(&run["started_at"]);
-                let created = ts(&run["check_suite"]["created_at"]);
-                if started > 0 && created > 0 && payload["action"] == "created" {
-                    changed |= self.note_queue(QueueSample {
-                        at: started,
-                        secs: started - created,
-                        label: String::new(),
-                    });
+                let suite = &run["check_suite"];
+                if !on_default(suite["head_branch"].as_str().unwrap_or("")) {
+                    return false;
                 }
-                if !on_default(run["check_suite"]["head_branch"].as_str().unwrap_or("")) {
-                    return changed;
-                }
-                let at = [ts(&run["completed_at"]), started, now]
+                let at = [ts(&run["completed_at"]), ts(&run["started_at"]), now]
                     .into_iter()
                     .find(|t| *t > 0)
                     .unwrap_or(now);
-                changed
-                    | self.note_check(
-                        run["head_sha"].as_str().unwrap_or(""),
+                let suite_id = suite["id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                self.note_check(
+                    run["head_sha"].as_str().unwrap_or(""),
+                    at,
+                    run["name"].as_str().unwrap_or(""),
+                    MainCheck {
+                        status: run["status"].as_str().unwrap_or("").to_string(),
+                        conclusion: run["conclusion"].as_str().unwrap_or("").to_string(),
                         at,
-                        run["name"].as_str().unwrap_or(""),
-                        MainCheck {
-                            status: run["status"].as_str().unwrap_or("").to_string(),
-                            conclusion: run["conclusion"].as_str().unwrap_or("").to_string(),
-                            at,
-                        },
-                    )
+                    },
+                    (!suite_id.is_empty()).then(|| (suite_id, suite["status"] == "completed")),
+                )
+            }
+            "check_suite" => {
+                let suite = &payload["check_suite"];
+                if !on_default(suite["head_branch"].as_str().unwrap_or("")) {
+                    return false;
+                }
+                let sha = suite["head_sha"].as_str().unwrap_or("");
+                let id = suite["id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let at = [ts(&suite["updated_at"]), ts(&suite["created_at"]), now]
+                    .into_iter()
+                    .find(|t| *t > 0)
+                    .unwrap_or(now);
+                if sha.is_empty() || id.is_empty() || !self.head(sha, at) {
+                    return false;
+                }
+                let changed = self.note_suite(&id, suite["status"] == "completed");
+                if changed {
+                    self.settle(at);
+                }
+                changed
             }
             "status" => {
                 let on = payload["branches"].as_array().is_some_and(|b| {
@@ -299,6 +362,7 @@ impl MainCi {
                         conclusion: conclusion.into(),
                         at,
                     },
+                    None,
                 )
             }
             "workflow_job" => {
@@ -315,6 +379,10 @@ impl MainCi {
                     .unwrap_or("")
                     .to_string();
                 self.note_queue(QueueSample {
+                    id: job["id"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
                     at: started,
                     secs: started - created,
                     label,
@@ -445,7 +513,7 @@ mod tests {
                 "status": if conclusion.is_some() { "completed" } else { "in_progress" },
                 "conclusion": conclusion,
                 "started_at": at, "completed_at": conclusion.map(|_| at),
-                "check_suite": {"head_branch": "main", "created_at": "2026-01-05T10:00:00Z"}
+                "check_suite": {"id": 1, "head_branch": "main", "status": if conclusion.is_some() { "completed" } else { "in_progress" }, "created_at": "2026-01-05T10:00:00Z"}
             }
         })
     }
@@ -515,7 +583,7 @@ mod tests {
     fn a_job_wait_is_a_queue_sample_on_any_branch() {
         let mut m = MainCi::new("acme/web");
         let p = json!({"action": "in_progress", "repository": {"default_branch": "main"},
-                       "workflow_job": {"created_at": "2026-01-05T10:00:00Z", "started_at": "2026-01-05T10:04:00Z",
+                       "workflow_job": {"id": 9001, "created_at": "2026-01-05T10:00:00Z", "started_at": "2026-01-05T10:04:00Z",
                                          "labels": ["ubuntu-latest"], "head_branch": "feature/cart"}});
         assert!(m.apply_event("workflow_job", &p, 0));
         assert_eq!(m.queue[0].secs, 240);
@@ -523,6 +591,86 @@ mod tests {
         assert!(
             !m.apply_event("workflow_job", &p, 0),
             "a redelivery is the same sample"
+        );
+    }
+
+    #[test]
+    fn an_episode_stays_open_while_the_fixing_head_still_has_checks_to_come() {
+        let mut m = MainCi::new("acme/web");
+        m.apply_event(
+            "check_run",
+            &run("b2", "test", Some("failure"), "2026-01-05T11:00:00Z"),
+            0,
+        );
+        // The next head: lint passes first while its suite is still running
+        // (test hasn't been created yet: it needs lint).
+        let mut lint = run("c3", "lint", Some("success"), "2026-01-05T12:00:00Z");
+        lint["check_run"]["check_suite"] =
+            json!({"id": 7, "head_branch": "main", "status": "in_progress"});
+        m.apply_event("check_run", &lint, 0);
+        assert!(
+            m.red_now().is_some(),
+            "a subset of the head's checks is not green"
+        );
+        // Its test fails later: the same episode, not a second one.
+        let mut test = run("c3", "test", Some("failure"), "2026-01-05T12:20:00Z");
+        test["check_run"]["check_suite"] =
+            json!({"id": 7, "head_branch": "main", "status": "in_progress"});
+        m.apply_event("check_run", &test, 0);
+        assert_eq!(m.episodes.len(), 1);
+        // A later head: both pass, then its suite completes; only then it ends.
+        for (name, at) in [
+            ("lint", "2026-01-05T13:00:00Z"),
+            ("test", "2026-01-05T13:30:00Z"),
+        ] {
+            let mut r = run("d4", name, Some("success"), at);
+            r["check_run"]["check_suite"] =
+                json!({"id": 8, "head_branch": "main", "status": "in_progress"});
+            m.apply_event("check_run", &r, 0);
+        }
+        assert!(m.red_now().is_some(), "its suite hasn't completed");
+        let done = json!({"action": "completed", "repository": {"default_branch": "main"},
+                          "check_suite": {"id": 8, "head_sha": "d4", "head_branch": "main", "status": "completed",
+                                          "conclusion": "success", "updated_at": "2026-01-05T13:31:00Z"}});
+        assert!(m.apply_event("check_suite", &done, 0));
+        assert!(m.red_now().is_none());
+        assert_eq!(m.episodes.len(), 1);
+        assert_eq!(m.episodes[0].fixed_sha, "d4");
+        assert_eq!(m.episodes[0].secs(0), 2 * 3600 + 31 * 60);
+    }
+
+    #[test]
+    fn queue_samples_are_one_per_job_from_its_own_queued_time() {
+        let mut m = MainCi::new("acme/web");
+        // A check run's suite was created long before: never a queue sample.
+        m.apply_event(
+            "check_run",
+            &run("a1", "test", None, "2026-01-05T10:30:00Z"),
+            0,
+        );
+        assert!(m.queue.is_empty());
+        let job = |action: &str, started: &str| {
+            json!({"action": action, "repository": {"default_branch": "main"},
+                   "workflow_job": {"id": 42, "created_at": "2026-01-05T10:28:00Z", "started_at": started,
+                                     "labels": ["ubuntu-latest"]}})
+        };
+        assert!(m.apply_event(
+            "workflow_job",
+            &job("in_progress", "2026-01-05T10:30:00Z"),
+            0
+        ));
+        assert!(
+            !m.apply_event(
+                "workflow_job",
+                &job("in_progress", "2026-01-05T10:30:05Z"),
+                0
+            ),
+            "the same job counts once"
+        );
+        assert_eq!(m.queue.len(), 1);
+        assert_eq!(
+            m.queue[0].secs, 120,
+            "from the job's queued time, not the suite's"
         );
     }
 

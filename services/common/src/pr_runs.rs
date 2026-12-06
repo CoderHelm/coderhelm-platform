@@ -31,7 +31,7 @@ pub struct RunFacts {
     /// `run_ending.reason`: the done, waiting or stop code.
     pub reason: String,
     pub fix_commits: u32,
-    /// CI went green only after a rerun, with no fix.
+    /// CI went green only after a rerun, with no fix (`ci_flaky`, a BOOL).
     pub flaky: bool,
     pub cost_usd: f64,
     pub updated_at: String,
@@ -69,7 +69,12 @@ pub fn facts_of(item: &Item) -> RunFacts {
         kind: field("kind"),
         reason: field("reason"),
         fix_commits: n(item, "ci_fix_commits").max(0.0) as u32,
-        flaky: matches!(s(item, "ci_flaky").as_str(), "yes" | "true"),
+        // Written as a BOOL (`ci_flaky = :yes`, `:yes` = true); a string
+        // from an older writer still reads.
+        flaky: item.get("ci_flaky").is_some_and(|v| {
+            v.as_bool().copied().unwrap_or(false)
+                || v.as_s().is_ok_and(|x| matches!(x.as_str(), "yes" | "true"))
+        }),
         cost_usd: n(item, "cost_usd").max(0.0),
         updated_at: s(item, "updated_at"),
     }
@@ -121,6 +126,11 @@ pub fn outcome(f: &RunFacts) -> Option<(&'static str, String)> {
         }
         _ => ("gave_up", reason),
     })
+}
+
+/// Whether a run is over: ended for good, or taken over by a later run.
+pub fn is_over(f: &RunFacts) -> bool {
+    crate::run_ending::is_ending(&f.status) || f.status == st::ARCHIVED
 }
 
 /// The outcome of a pull request's runs (the last one that ended), and
@@ -211,6 +221,36 @@ mod tests {
             "rerun_only",
             "green only on a rerun is flaky, not fixed"
         );
+    }
+
+    #[test]
+    fn a_run_stored_green_only_after_a_rerun_reads_as_rerun_only() {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        // The item as the worker writes it: `ci_flaky` a BOOL, no fix pushed.
+        let ending = std::collections::HashMap::from([
+            ("kind".to_string(), A::S("done".into())),
+            ("reason".to_string(), A::S("merged".into())),
+        ]);
+        let mut item: Item = Item::from([
+            ("run_id".to_string(), A::S("run-7".into())),
+            ("status".to_string(), A::S("merged".into())),
+            ("ci_flaky".to_string(), A::Bool(true)),
+            ("ci_fix_commits".to_string(), A::N("0".into())),
+            ("cost_usd".to_string(), A::N("1.25".into())),
+            (crate::run_ending::FIELD_ENDING.to_string(), A::M(ending)),
+        ]);
+        let f = facts_of(&item);
+        assert!(f.flaky);
+        assert_eq!(outcome(&f).unwrap().0, "rerun_only");
+        // A fix pushed wins over the rerun; no flag reads first try.
+        item.insert("ci_fix_commits".into(), A::N("2".into()));
+        assert_eq!(outcome(&facts_of(&item)).unwrap().0, "after_fixes");
+        item.insert("ci_fix_commits".into(), A::N("0".into()));
+        item.insert("ci_flaky".into(), A::Bool(false));
+        assert_eq!(outcome(&facts_of(&item)).unwrap().0, "first_try");
+        // An older string value still reads.
+        item.insert("ci_flaky".into(), A::S("true".into()));
+        assert!(facts_of(&item).flaky);
     }
 
     #[test]

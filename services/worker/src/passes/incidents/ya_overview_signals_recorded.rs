@@ -53,7 +53,7 @@ fn main_turning_red_is_an_episode_and_blocks_the_pull_requests_failing_the_same_
     // The webhook sends every default-branch check, status and job wait here.
     let w = flat(&src("gateway/src/routes/prs.rs"));
     assert!(w.contains(&flat(
-        r#"if matches!(event_type, "check_run" | "status" | "workflow_job") {"#
+        r#"if matches!(event_type, "check_run" | "check_suite" | "status" | "workflow_job") {"#
     )));
     assert!(w.contains(&flat(
         "common::pr_ci::update(&state.dynamo, table, team_id, repo,"

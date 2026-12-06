@@ -146,28 +146,38 @@ impl PrSettings {
 }
 
 /// Pure: a path pattern against a repository path. `**` is any number of
-/// directories (none included), `*` any characters within one name.
+/// directories (none included), `*` any characters within one name, and a
+/// pattern with no `/` matches a file of that name at any depth.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
+    // A pattern with no '/' names a file anywhere, as in .gitignore.
+    if !pattern.trim_matches('/').contains('/') {
+        return glob_match(&format!("**/{}", pattern.trim_matches('/')), path);
+    }
     let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let p: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     fn seg(pat: &str, name: &str) -> bool {
         if !pat.contains('*') {
             return pat.eq_ignore_ascii_case(name);
         }
-        let parts: Vec<&str> = pat.split('*').collect();
+        let parts: Vec<String> = pat.split('*').map(str::to_ascii_lowercase).collect();
         let lower = name.to_ascii_lowercase();
-        let mut at = 0;
-        for (i, part) in parts.iter().enumerate() {
-            let part = part.to_ascii_lowercase();
-            if part.is_empty() {
-                continue;
-            }
-            match lower[at..].find(&part) {
-                Some(found) if i > 0 || found == 0 => at += found + part.len(),
-                _ => return false,
+        let (first, last) = (&parts[0], &parts[parts.len() - 1]);
+        // The ends are anchored: the name starts with the first part and
+        // ends with the last; the middle parts appear in order between.
+        if !lower.starts_with(first.as_str())
+            || !lower.ends_with(last.as_str())
+            || first.len() + last.len() > lower.len()
+        {
+            return false;
+        }
+        let mut rest = &lower[first.len()..lower.len() - last.len()];
+        for part in &parts[1..parts.len() - 1] {
+            match rest.find(part.as_str()) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
             }
         }
-        parts.last().is_some_and(|l| l.is_empty()) || at == lower.len()
+        true
     }
     fn go(pat: &[&str], p: &[&str]) -> bool {
         match pat.first() {
@@ -250,6 +260,10 @@ mod tests {
         assert!(s.touches_sensitive("acme/checkout", &["cart/rounding/currency.ts".into()]));
         assert!(s.touches_sensitive("acme/checkout", &["store.pem".into()]));
         assert!(
+            s.touches_sensitive("acme/checkout", &["certs/live/server.pem".into()]),
+            "a pattern with no '/' matches at any depth"
+        );
+        assert!(
             !s.touches_sensitive("acme/checkout", &["services/auth/x.rs".into()]),
             "its own list replaces the defaults"
         );
@@ -257,6 +271,15 @@ mod tests {
             s.touches_sensitive("acme/web", &["services/auth/x.rs".into()]),
             "other repos keep the defaults"
         );
+    }
+
+    #[test]
+    fn a_wildcard_matches_to_the_end_of_the_name() {
+        assert!(glob_match("src/*.rs", "src/a.rs.rs"));
+        assert!(glob_match("**/*_test.go", "pkg/a_test_test.go"));
+        assert!(glob_match("x*y*z", "xzyzz"));
+        assert!(!glob_match("src/*.rs", "src/a.rs.bak"));
+        assert!(!glob_match("ab*ba", "aba"), "the ends can't overlap");
     }
 
     #[test]

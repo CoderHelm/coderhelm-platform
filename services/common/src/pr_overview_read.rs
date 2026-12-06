@@ -309,12 +309,6 @@ pub async fn security_alerts(t: &Tables<'_>, team_id: &str, now: i64) -> pr_over
     out
 }
 
-fn day(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
 /// The whole overview for one scope, from the tables.
 pub async fn read(
     t: &Tables<'_>,
@@ -371,7 +365,7 @@ pub async fn read(
     let scope = repo
         .map(str::to_string)
         .unwrap_or_else(|| org_scope.clone());
-    let since_day = day(now - 63 * 86_400);
+    let since_day = crate::pr_overview::day_of(now - 63 * 86_400);
     let snaps: Vec<Snapshot> = if scope.is_empty() {
         Vec::new()
     } else {

@@ -12,10 +12,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
 
 use crate::pr_history::History;
+use crate::pr_overview::day_of;
 use crate::pr_record::{PrRecord, Span};
 
 const DAY: i64 = 86_400;
@@ -64,13 +64,6 @@ impl<'a> Life<'a> {
             .map(|s| s.stage.as_str())
             .filter(|s| !s.is_empty())
     }
-}
-
-fn day_of(t: i64) -> String {
-    Utc.timestamp_opt(t, 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
 }
 
 /// One day of the open-by-stage trend.
@@ -155,8 +148,15 @@ pub fn cycle_points(hist: &[&History], now: i64) -> Vec<Value> {
 
 /// The `trends` part of the overview answer.
 pub fn trends(hist: &[&History], open: &[&PrRecord], now: i64) -> (Value, Vec<FlowDay>) {
+    // A pull request closed, then reopened, is open now: its open record
+    // stands for it, not its earlier history row.
+    let open_keys: std::collections::BTreeSet<(String, u64)> = open
+        .iter()
+        .map(|r| (r.repo.to_ascii_lowercase(), r.number))
+        .collect();
     let lives: Vec<Life> = hist
         .iter()
+        .filter(|h| !open_keys.contains(&(h.repo.to_ascii_lowercase(), h.number)))
         .map(|h| Life::of_history(h))
         .chain(open.iter().map(|r| Life::of_record(r)))
         .collect();

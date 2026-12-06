@@ -141,6 +141,11 @@ async fn reconcile_runs(
                 }
             }
         }
+        // A run still working: its end state and cost aren't final yet;
+        // a later night picks the row up again.
+        if facts.iter().any(|f| !common::pr_runs::is_over(f)) {
+            continue;
+        }
         let (ended, cost) = common::pr_runs::of_runs(&facts);
         let Some((outcome, reason)) = ended else {
             continue;

@@ -26,7 +26,7 @@ pub const NUDGE_KEEP_SECS: i64 = 60 * 86_400;
 pub const NUDGES_PER_STAGE: u8 = 3;
 
 pub fn nudge_sk(repo: &str, number: u64) -> String {
-    format!("{NUDGE_PREFIX}{repo}#{number:06}")
+    crate::pr_findings::pr_sk(NUDGE_PREFIX, repo, number)
 }
 
 /// One summary part as words: a number in its unit, or the words themselves.
