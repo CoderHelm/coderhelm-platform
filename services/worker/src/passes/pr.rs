@@ -1426,7 +1426,10 @@ async fn refuse_merge(
             super::own_problems::alert(state, &msg.team_id, "", own.subject.code(), &own.text).await
         }
     }
-    merge3::Refused(text)
+    merge3::Refused {
+        why: text,
+        contested: why.contested.clone(),
+    }
 }
 
 /// A path both sides changed whose two versions are text files: merged
