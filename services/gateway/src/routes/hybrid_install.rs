@@ -2095,10 +2095,10 @@ pub async fn intake(
                         )
                     })?;
                     let (code, words) = if event == "link" {
-                        payload["coderhelm"]["team_id"] = json!(team);
-                        let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+                        let req = super::foryou_link::LinkRequest::from_relayed(&payload, &team);
                         let (c, Json(v)) =
-                            super::foryou_link::forge_link(State(state.clone()), bytes).await;
+                            super::foryou_link::forge_link(State(state.clone()), Ok(Json(req)))
+                                .await;
                         (c, v["message"].as_str().unwrap_or_default().to_string())
                     } else {
                         if let Err((code, reason)) = ensure_jira_synced(&state).await {

@@ -20,10 +20,10 @@
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use common::foryou;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -184,36 +184,57 @@ pub const MAX_LINK_BODY: usize = 2048;
 
 /// The team's proof, as the Jira app sends it (`linkBody` in
 /// `coderhelm-jira/src/link.js`). Nothing else is accepted.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LinkProof {
-    team_id: String,
-    forge_secret: String,
+pub(crate) struct LinkProof {
+    pub(crate) team_id: String,
+    pub(crate) forge_secret: String,
     #[serde(default)]
-    app_version: Option<String>,
+    pub(crate) app_version: Option<String>,
     #[serde(default)]
-    app_id: Option<String>,
+    pub(crate) app_id: Option<String>,
 }
 
 /// A link request: plain strings only, every field known, nothing dynamic.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LinkRequest {
-    coderhelm: LinkProof,
+pub(crate) struct LinkRequest {
+    pub(crate) coderhelm: LinkProof,
     #[serde(default)]
-    account_id: String,
+    pub(crate) account_id: String,
     #[serde(default)]
-    code: String,
+    pub(crate) code: String,
+}
+
+impl LinkRequest {
+    /// The request as the install receives it relayed: read field by field
+    /// from the event the relay checked, unknown fields dropped.
+    pub(crate) fn from_relayed(v: &Value, team: &str) -> LinkRequest {
+        let s = |p: &str| {
+            v.pointer(p)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let o = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
+        LinkRequest {
+            coderhelm: LinkProof {
+                team_id: team.to_string(),
+                forge_secret: s("/coderhelm/forge_secret"),
+                app_version: o("/coderhelm/app_version"),
+                app_id: o("/coderhelm/app_id"),
+            },
+            account_id: s("/account_id"),
+            code: s("/code"),
+        }
+    }
 }
 
 /// What the Jira app sent, checked: the team, its proof, the account and
-/// the code. Over-long bodies and any field this doesn't know are refused
-/// before anything is read; each string is bounded.
-fn read_link(body: &[u8]) -> Result<(String, String, String, String), StatusCode> {
-    if body.is_empty() || body.len() > MAX_LINK_BODY {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    let req: LinkRequest = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+/// the code. The body was read by axum into [`LinkRequest`] (no field it
+/// doesn't know, at most [`MAX_LINK_BODY`] bytes); each string is bounded
+/// here before anything is read.
+fn read_link(req: &LinkRequest) -> Result<(String, String, String, String), StatusCode> {
     let short = |v: &Option<String>| v.as_deref().is_none_or(|x| x.len() <= 128);
     if !short(&req.coderhelm.app_version) || !short(&req.coderhelm.app_id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -256,8 +277,11 @@ fn answer(code: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
 /// and used up here.
 pub async fn forge_link(
     State(state): State<Arc<AppState>>,
-    body: Bytes,
+    body: Result<Json<LinkRequest>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
+    let Ok(Json(body)) = body else {
+        return answer(StatusCode::BAD_REQUEST, "That request couldn't be read.");
+    };
     let (team, secret, account, code) = match read_link(&body) {
         Ok(x) => x,
         Err(c) => return answer(c, "That request is missing what CoderHelm needs."),
@@ -266,7 +290,8 @@ pub async fn forge_link(
     // the code and the people, and checks the Forge secret itself.
     let bare = team.trim_start_matches("TEAM#");
     if common::hybrid::sign::is_install_id(bare) {
-        let (c, m) = super::hybrid::relay_now(&state, bare, "link", &body).await;
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        let (c, m) = super::hybrid::relay_now(&state, bare, "link", &raw).await;
         return answer(c, &relayed_words(c, &m));
     }
     let config = state
@@ -291,7 +316,8 @@ pub async fn forge_link(
     // made there, so the install checks it and keeps the link. The secret
     // stays here.
     if let Some(install) = super::hybrid_jira::standing_route(&state, &team).await {
-        let fwd = super::hybrid_jira::without_secret(&body);
+        let fwd =
+            super::hybrid_jira::without_secret(&serde_json::to_vec(&body).unwrap_or_default());
         let (c, m) = super::hybrid::relay_now(&state, &install, "site_link", &fwd).await;
         return answer(c, &relayed_words(c, &m));
     }
@@ -510,46 +536,29 @@ pub async fn seen_jira_users(state: &AppState, team: &str) -> Vec<foryou::SeenJi
 mod tests {
     use super::*;
 
+    fn req(v: Value) -> Result<LinkRequest, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
     #[test]
     fn a_link_request_needs_the_team_its_proof_an_account_and_a_code() {
-        let b = |v: Value| serde_json::to_vec(&v).unwrap();
-        let ok = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x", "app_version": "7.1.0"}, "account_id": "557058:a1b2c3d4", "code": "ABCD-EFGH-JKMN-PQRS"}),
-        );
+        let ok = req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x", "app_version": "7.1.0"}, "account_id": "557058:a1b2c3d4", "code": "ABCD-EFGH-JKMN-PQRS"})).unwrap();
         let (team, _, account, _) = read_link(&ok).unwrap();
         assert_eq!(team, "TEAM#acme1");
         assert_eq!(account, "557058:a1b2c3d4");
-        let no_secret = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": ""}, "account_id": "557058:a1b2c3d4", "code": "x"}),
-        );
+        let no_secret = req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": ""}, "account_id": "557058:a1b2c3d4", "code": "x"})).unwrap();
         assert_eq!(read_link(&no_secret).unwrap_err(), StatusCode::UNAUTHORIZED);
-        let bad_id = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "x\" OR 1=1", "code": "c"}),
-        );
+        let bad_id = req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "x\" OR 1=1", "code": "c"})).unwrap();
         assert_eq!(read_link(&bad_id).unwrap_err(), StatusCode::BAD_REQUEST);
-        let no_code = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4"}),
-        );
+        let no_code = req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4"})).unwrap();
         assert_eq!(read_link(&no_code).unwrap_err(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
-    fn a_link_request_is_small_plain_and_has_no_field_it_doesnt_know() {
-        let b = |v: Value| serde_json::to_vec(&v).unwrap();
-        let extra = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4", "code": "c", "user": "u_other"}),
-        );
-        assert_eq!(read_link(&extra).unwrap_err(), StatusCode::BAD_REQUEST);
-        let nested = b(
-            json!({"coderhelm": {"team_id": {"$ne": ""}, "forge_secret": "x"}, "account_id": "557058:a1b2c3d4", "code": "c"}),
-        );
-        assert_eq!(read_link(&nested).unwrap_err(), StatusCode::BAD_REQUEST);
-        let big = vec![b' '; MAX_LINK_BODY + 1];
-        assert_eq!(read_link(&big).unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(read_link(b"").unwrap_err(), StatusCode::PAYLOAD_TOO_LARGE);
-        let long_version = b(
-            json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x", "app_version": "9".repeat(200)}, "account_id": "557058:a1b2c3d4", "code": "c"}),
-        );
+    fn a_link_request_is_plain_and_has_no_field_it_doesnt_know() {
+        assert!(req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x"}, "account_id": "557058:a1b2c3d4", "code": "c", "user": "u_other"})).is_err());
+        assert!(req(json!({"coderhelm": {"team_id": {"$ne": ""}, "forge_secret": "x"}, "account_id": "557058:a1b2c3d4", "code": "c"})).is_err());
+        let long_version = req(json!({"coderhelm": {"team_id": "acme1", "forge_secret": "x", "app_version": "9".repeat(200)}, "account_id": "557058:a1b2c3d4", "code": "c"})).unwrap();
         assert_eq!(
             read_link(&long_version).unwrap_err(),
             StatusCode::BAD_REQUEST
