@@ -2252,7 +2252,7 @@ async fn run_passes(
                     return Err(steps::plan_stall_reason(step, ps).into());
                 };
                 steps::save_plan(state, &msg.team_id, run_id, ps).await;
-                warn!(
+                info!(
                     run_id,
                     step,
                     revision = ps.revision,
@@ -8488,9 +8488,19 @@ impl DroppedRepo {
 /// once spent a step's coder on a repository with no planned file, which
 /// ended "No files modified, and its plan names no file to change", and the
 /// plan kept owing it.
+///
+/// When no repository names a file, nothing is left out: the plan goes on
+/// as a whole, as before, and a plan with no file task is judged once
+/// there (`run_end`), never by dropping every part.
 pub(crate) fn repos_with_planned_files(
     repo_tasks: Vec<plan::RepoTasks>,
 ) -> (Vec<plan::RepoTasks>, Vec<DroppedRepo>) {
+    if repo_tasks
+        .iter()
+        .all(|rt| plan_coverage::plan_tasks(&rt.tasks).is_empty())
+    {
+        return (repo_tasks, Vec::new());
+    }
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     for rt in repo_tasks {
@@ -8789,12 +8799,11 @@ async fn run_repo_pipeline(
     // stopped "the coder made no write". Only a first start (or a branch
     // that is gone) goes through `start_branch`, which resets a leftover of
     // an earlier run.
+    // Only GitHub saying the branch isn't there counts as gone: a lookup
+    // that fails for a while never resets the branch it protects.
     let branch_there = own.is_some()
         && msg.same_run()
-        && github
-            .get_ref(repo_owner, repo_name, branch_name)
-            .await
-            .is_ok_and(|head| !head.is_empty());
+        && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
     let kept_own = keeps_repo_branch(
         msg.same_run(),
         own.as_ref().map(|(p, _, _)| p.as_str()),

@@ -164,6 +164,10 @@ impl Repair {
 /// (`steps::plan_stall_reason` and the implement stall's reason).
 const STALL_MARKS: &[&str] = &["made no progress"];
 
+/// How such a stop begins ("Stopped: steps 3 and 4 made no progress ..."),
+/// lowercased as `classify` reads it.
+const STALL_LEAD: &str = "stopped: steps ";
+
 /// One way to repair a [`Repair`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -353,7 +357,9 @@ pub fn classify(text: &str) -> Classified {
     // The run's own steps stopped making progress: a state CoderHelm
     // changes (where the run resumes), never a retry of the same step and
     // never an unknown error.
-    if http.is_none() && contains_any(&t, STALL_MARKS) {
+    // Only the steps' own stop, which leads the error: never the words
+    // somewhere in a cause or a quoted output.
+    if http.is_none() && t.starts_with(STALL_LEAD) && contains_any(&t, STALL_MARKS) {
         return mk(Kind::Repairable, Some(Repair::Stalled), None);
     }
 

@@ -163,6 +163,9 @@ fn a_later_step_keeps_the_repository_branch_this_run_started() {
     let src = include_str!("../mod.rs");
     let at = src.find("\nasync fn run_repo_pipeline(").unwrap();
     let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+    // Only GitHub saying the branch is gone counts: a lookup that fails for
+    // a while never resets it.
+    assert!(body.contains("!recover::branch_missing(github, repo_owner, repo_name, branch_name)"));
     // `start_branch` (which resets a branch with no pull request) runs only
     // when the branch is not kept, and the start is recorded at once.
     let kept = body.find("if kept_own {").unwrap();
@@ -199,6 +202,22 @@ fn a_repository_whose_part_names_no_file_is_left_out() {
     let note = dropped[0].note();
     assert!(note.contains("names no file to change"), "{note}");
     assert!(note.contains("environment variables"), "{note}");
+    // With no repository naming a file, nothing is left out: the plan goes
+    // on as a whole, never with every part dropped.
+    let none = vec![
+        RepoTasks {
+            owner: "acme".into(),
+            name: "api".into(),
+            tasks: "- [ ] Decide the retry policy with the team".into(),
+        },
+        RepoTasks {
+            owner: "acme".into(),
+            name: "infra".into(),
+            tasks: "- [ ] Add the job's environment variables".into(),
+        },
+    ];
+    let (kept, dropped) = repos_with_planned_files(none);
+    assert_eq!((kept.len(), dropped.len()), (2, 0));
     // The pipeline drops them before any step is spent on them.
     let src = include_str!("../mod.rs");
     let drop_at = src
@@ -265,6 +284,11 @@ fn a_stall_is_classified_and_changes_where_the_run_resumes() {
     ledger.record(&c, "restart_from_plan", &mark, "2026-01-05T10:00:00Z");
     assert_eq!(rr::next(&c, &ledger, &mark), Next::Park);
     assert!(matches!(rr::ending(the_stall()), rr::Ending::Parked(_)));
+    // Only the steps' own stop is a stall: the words inside another error
+    // (a cause, a quoted output) never are.
+    let other =
+        rr::classify("the sandbox exited 1: the job log says the importer made no progress in 60s");
+    assert_ne!(other.repair, Some(Repair::Stalled));
     // The repair clears the resume point the stalled steps kept meeting.
     let src = include_str!("../recover.rs");
     let at = src.find("(Repair::Stalled, _) => {").unwrap();
