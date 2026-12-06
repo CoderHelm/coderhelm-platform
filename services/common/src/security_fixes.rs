@@ -427,6 +427,11 @@ pub struct Finding {
     /// advisory still in triage or draft): never posted to a channel, and
     /// never fixed in a public pull request or issue.
     pub private_report: bool,
+    /// The package whose published tarball ships this copy inside it (npm
+    /// `inBundle`): no override or range in the repository reaches it, so
+    /// its fix waits on a release of that package ([`bundled_wait`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundled_in: Option<String>,
 }
 
 /// What CoderHelm keeps about a finding beyond what the API shows.
@@ -1207,6 +1212,9 @@ pub struct Observation {
     pub private_report: bool,
     /// A runtime line's next build takes the fix (see `Finding::next_build`).
     pub next_build: Option<String>,
+    /// The package that ships this copy inside its own tarball (see
+    /// `Finding::bundled_in`).
+    pub bundled_in: Option<String>,
 }
 
 /// Applies an observation: a new finding, or the existing one updated with
@@ -1309,6 +1317,8 @@ pub fn apply(
     }
     if !o.path.is_empty() {
         f.path = o.path.clone();
+        // Read with the path: a parent that stops bundling it frees it.
+        f.bundled_in = o.bundled_in.clone();
     }
     if o.alert.is_some() {
         f.dependabot_alert = o.alert.clone();
@@ -1682,6 +1692,7 @@ pub fn card(f: &Finding, stage: Stage, finding_url: &str, now: DateTime<Utc>) ->
             "Fixed on next build: a rebuild and redeploy takes {}",
             f.next_build.as_deref().unwrap_or_default()
         ),
+        (None, _) if f.bundled_in.is_some() => bundled_wait(f).unwrap_or_default(),
         (None, Status::NoFix) => "No fixed version yet".to_string(),
         (None, Status::Fixing) => "A fix is being prepared".to_string(),
         _ => "Not opened yet".to_string(),
@@ -2200,6 +2211,9 @@ pub fn manual_units_as(
                 Some("fixed on next build: rebuild and redeploy (this file can't pin a build)")
             }
             _ if f.fixed_version.is_none() => Some("no fixed version"),
+            _ if f.bundled_in.is_some() => Some(
+                "it ships inside its parent package's tarball: no override reaches it, the fix waits on the parent's release",
+            ),
             _ if f.private_report || f.ecosystem == OWN_CODE => {
                 Some("a private report is never fixed in a public PR")
             }
@@ -2575,9 +2589,30 @@ pub fn fixable(f: &Finding, st: &FindingState, cfg: &SecurityConfig, now: DateTi
         && f.fixed_version.is_some()
         // A line a rebuild fixes: its pin is optional, opened when asked.
         && f.next_build.is_none()
+        // A copy its parent bundles: a pull request could not change it.
+        && f.bundled_in.is_none()
         && cfg.repos.includes(&f.repo)
         && cfg.ignored(f, now).is_none()
         && f.tier.is_some_and(|t| cfg.open_prs.get(t) != Cadence::Off)
+}
+
+/// Why a finding whose copy ships inside its parent's tarball gets no pull
+/// request, in plain words: npm installs a bundled dependency from the
+/// parent's own tarball, so an `overrides` entry, a resolution or a range
+/// in the repository never reaches it, and a pull request that adds one
+/// leaves the advisory open. The fix is a release of the parent that
+/// bundles the fixed version. None for any other finding.
+pub fn bundled_wait(f: &Finding) -> Option<String> {
+    let parent = f.bundled_in.as_deref()?;
+    let to = f
+        .fixed_version
+        .as_deref()
+        .map(|v| format!(" {v} or later"))
+        .unwrap_or_else(|| " a fixed version".to_string());
+    Some(format!(
+        "Waits on {parent}: it ships {} {} inside its own package, where no override reaches it. The fix is a {parent} release that bundles{to}.",
+        f.package, f.version
+    ))
 }
 
 /// The fix units the findings make. Per package (`bundle: per_package`): P0
@@ -4142,6 +4177,10 @@ pub struct Dep {
     /// one entry for a direct dependency, empty when not known.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
+    /// The package that ships this copy inside its tarball (see
+    /// [`LockCopy::bundled_in`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundled_in: Option<String>,
 }
 
 /// OSV's ecosystem for a package URL type.
@@ -4294,6 +4333,7 @@ pub fn inventory_from_sbom(sbom: &Value) -> (Vec<Dep>, usize) {
             manifest: SBOM_MANIFEST.to_string(),
             scope: Scope::Unknown,
             path: vec![],
+            bundled_in: None,
         };
         if !out.contains(&d) {
             out.push(d);
@@ -4423,6 +4463,9 @@ pub struct LockCopy {
     pub scope: Scope,
     /// From the direct dependency to this package (see [`Dep::path`]).
     pub path: Vec<String>,
+    /// The package whose tarball ships this copy (npm marks it
+    /// `inBundle`); None for a copy npm installs on its own.
+    pub bundled_in: Option<String>,
 }
 
 /// The package name at an npm lockfile location
@@ -4461,6 +4504,16 @@ pub(crate) fn npm_resolve<'a>(
             None => String::new(),
         };
     }
+}
+
+/// The package that ships a lockfile location inside its own tarball:
+/// the nearest package above it, when npm marks the copy `inBundle`.
+fn npm_bundled_in(loc: &str, p: &Value) -> Option<String> {
+    if p["inBundle"].as_bool() != Some(true) {
+        return None;
+    }
+    let parent = &loc[..loc.rfind("/node_modules/")?];
+    npm_location_name(parent).map(str::to_string)
 }
 
 /// Every installed copy in npm's `package-lock.json` (v2 and v3
@@ -4533,6 +4586,7 @@ pub fn npm_lock_copies(lock: &Value) -> Vec<LockCopy> {
             version: version.to_string(),
             scope: if dev { Scope::Dev } else { Scope::Runtime },
             path,
+            bundled_in: npm_bundled_in(loc, p),
         });
     }
     out
@@ -4562,15 +4616,24 @@ pub fn place_npm_copies(deps: &mut Vec<Dep>, manifest: &str, copies: &[LockCopy]
             Scope::Dev
         };
         let path = mine[0].path.clone();
+        // Bundled only when every copy is: one npm installs itself takes an
+        // override.
+        let bundled_in = if mine.iter().all(|c| c.bundled_in.is_some()) {
+            mine[0].bundled_in.clone()
+        } else {
+            None
+        };
         if d.manifest == SBOM_MANIFEST || d.manifest == manifest {
             d.manifest = manifest.to_string();
             d.scope = scope;
             d.path = path;
+            d.bundled_in = bundled_in;
         } else {
             extra.push(Dep {
                 manifest: manifest.to_string(),
                 scope,
                 path,
+                bundled_in,
                 ..d.clone()
             });
         }
@@ -4855,6 +4918,7 @@ pub fn observation_from_alert(repo: &str, alert: &Value) -> Option<Observation> 
         alert_dismissed: dismissed,
         private_report: false,
         next_build: None,
+        bundled_in: None,
     })
 }
 
@@ -7352,6 +7416,7 @@ mod tests {
                 manifest: "sbom".into(),
                 scope: Scope::Unknown,
                 path: vec![],
+                bundled_in: None,
             },
             Dep {
                 ecosystem: "npm".into(),
@@ -7360,6 +7425,7 @@ mod tests {
                 manifest: "web/package-lock.json".into(),
                 scope: Scope::Runtime,
                 path: vec![],
+                bundled_in: None,
             },
         ];
         let adv = json!({"ghsa_id": "GHSA-q9fx-2w5c-8m4r", "vulnerabilities": [{"package": {"ecosystem": "npm", "name": "undici"}, "vulnerable_version_range": "< 6.21.1", "first_patched_version": "6.21.1"}]});
@@ -7427,6 +7493,7 @@ mod tests {
             manifest: "sbom".into(),
             scope: Scope::Unknown,
             path: vec![],
+            bundled_in: None,
         };
         assert!(fixed_by_inventory(&f, &[dep("6.21.1")]));
         assert!(!fixed_by_inventory(&f, &[dep("6.21.1"), dep("6.19.2")]));
@@ -9633,5 +9700,122 @@ mod tests {
         assert!(next.starts_with("<!-- coderhelm:draft-status -->"));
         assert!(crate::pr_body_fit::fits(&next));
         assert_eq!(next.matches("## What to check").count(), 1);
+    }
+
+    /// A copy npm installs from inside its parent's tarball (`inBundle`):
+    /// the lockfile says which package ships it, and a dependency keeps
+    /// that only when every copy of its version is bundled.
+    #[test]
+    fn a_bundled_copy_names_the_package_that_ships_it() {
+        let lock = json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"dependencies": {"cloud-kit": "^2.278.0"}},
+                "node_modules/cloud-kit": {"version": "2.278.0", "bundleDependencies": ["glob-match"], "dependencies": {"glob-match": "^11.0.9"}},
+                "node_modules/cloud-kit/node_modules/glob-match": {"version": "11.0.9", "inBundle": true},
+                "node_modules/glob": {"version": "11.0.0", "dependencies": {"glob-match": "^10.0.0"}},
+                "node_modules/glob-match": {"version": "10.0.1"}
+            }
+        });
+        let copies = npm_lock_copies(&lock);
+        let of = |v: &str| {
+            copies
+                .iter()
+                .find(|c| c.name == "glob-match" && c.version == v)
+                .unwrap()
+        };
+        assert_eq!(of("11.0.9").bundled_in.as_deref(), Some("cloud-kit"));
+        assert_eq!(of("10.0.1").bundled_in, None);
+        let mut deps = vec![
+            Dep {
+                ecosystem: "npm".into(),
+                name: "glob-match".into(),
+                version: "11.0.9".into(),
+                manifest: SBOM_MANIFEST.into(),
+                ..Default::default()
+            },
+            Dep {
+                ecosystem: "npm".into(),
+                name: "glob-match".into(),
+                version: "10.0.1".into(),
+                manifest: SBOM_MANIFEST.into(),
+                ..Default::default()
+            },
+        ];
+        place_npm_copies(&mut deps, "infra/package-lock.json", &copies);
+        assert_eq!(deps[0].bundled_in.as_deref(), Some("cloud-kit"));
+        assert_eq!(deps[0].path, vec!["cloud-kit", "glob-match"]);
+        assert_eq!(deps[1].bundled_in, None);
+    }
+
+    /// The advisory path never opens a pull request it knows can't work: a
+    /// bundled copy gets no unit, a person's request for it is skipped with
+    /// why, and the finding says what its fix waits on.
+    #[test]
+    fn a_bundled_finding_waits_on_its_parent_instead_of_a_pull_request() {
+        let now = Utc::now();
+        let cfg = SecurityConfig {
+            bundle: Bundle::PerPackage,
+            ..Default::default()
+        };
+        let (mut bundled, st) = adv_finding(
+            "mm",
+            "glob-match",
+            "11.0.9",
+            Some("11.0.10"),
+            Tier::P1,
+            "2026-12-10T00:00:00Z",
+        );
+        bundled.manifest = "infra/package-lock.json".into();
+        let o = Observation {
+            repo: bundled.repo.clone(),
+            manifest: bundled.manifest.clone(),
+            ecosystem: "npm".into(),
+            package: "glob-match".into(),
+            version: "11.0.9".into(),
+            path: vec!["cloud-kit".into(), "glob-match".into()],
+            bundled_in: Some("cloud-kit".into()),
+            ..Default::default()
+        };
+        let (bundled, st, _) = apply(Some((bundled, st)), &o, now);
+        assert_eq!(bundled.bundled_in.as_deref(), Some("cloud-kit"));
+        let (free, free_st) = adv_finding(
+            "ok",
+            "tar",
+            "6.2.1",
+            Some("6.2.2"),
+            Tier::P1,
+            "2026-12-10T00:00:00Z",
+        );
+        assert!(!fixable(&bundled, &st, &cfg, now));
+        assert!(fixable(&free, &free_st, &cfg, now));
+        let all = vec![(bundled.clone(), st.clone()), (free, free_st)];
+        let units = plan_units(&all, &cfg, now);
+        assert!(
+            units
+                .iter()
+                .all(|u| !u.finding_ids.contains(&"mm".to_string())),
+            "{units:?}"
+        );
+        assert!(units
+            .iter()
+            .any(|u| u.finding_ids.contains(&"ok".to_string())));
+        let (asked_units, skipped) = manual_units(&all, &ids(&["mm"]), &cfg, now);
+        assert!(asked_units.is_empty());
+        assert!(
+            skipped[0].reason.contains("no override reaches it"),
+            "{skipped:?}"
+        );
+        assert_eq!(
+            bundled_wait(&bundled).unwrap(),
+            "Waits on cloud-kit: it ships glob-match 11.0.9 inside its own package, where no override reaches it. The fix is a cloud-kit release that bundles 11.0.10 or later."
+        );
+        // Once the parent stops bundling it, the next read frees it.
+        let o2 = Observation {
+            bundled_in: None,
+            ..o
+        };
+        let (freed, freed_st, _) = apply(Some((bundled, st)), &o2, now);
+        assert!(fixable(&freed, &freed_st, &cfg, now));
     }
 }
