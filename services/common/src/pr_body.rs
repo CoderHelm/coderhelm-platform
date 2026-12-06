@@ -1234,20 +1234,30 @@ fn finish(b: &Body, visible: String) -> Rendered {
         let from = ticket
             .map(|t| format!(" from {}", t.link()))
             .unwrap_or_default();
-        let run = if b.run_url.starts_with("https://") {
+        // A run's address carries its id: never in GitHub text, so the
+        // run is named in words (`crate::outbound_text`).
+        let run = if !b.run_url.starts_with("https://") {
+            String::new()
+        } else if crate::outbound_text::is_clean(&b.run_url) {
             format!(" · [run log]({})", b.run_url)
         } else {
-            String::new()
+            " · its run log is on CoderHelm's Runs page".to_string()
         };
         format!("Opened by CoderHelm{from}{run}")
     };
     let built = {
         let mut s = String::new();
         if b.run_url.starts_with("https://") {
-            s.push_str(&format!(
-                "Plan, steps and logs: [the run page]({}).",
-                b.run_url
-            ));
+            if crate::outbound_text::is_clean(&b.run_url) {
+                s.push_str(&format!(
+                    "Plan, steps and logs: [the run page]({}).",
+                    b.run_url
+                ));
+            } else {
+                s.push_str(
+                    "Plan, steps and logs: this run's page in CoderHelm (Runs, opened from this pull request).",
+                );
+            }
         }
         let extra = b.built.trim();
         if !extra.is_empty() {

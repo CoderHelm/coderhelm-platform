@@ -545,6 +545,7 @@ async fn refresh_inventory(
                     manifest: p.clone(),
                     scope: Scope::Runtime,
                     path: vec![],
+                    bundled_in: None,
                 };
                 if !deps.contains(&d) {
                     deps.push(d);
@@ -744,6 +745,7 @@ fn fill_version(o: &mut Observation, deps: &[Dep]) {
                 && !d.path.is_empty()
         }) {
             o.path = d.path.clone();
+            o.bundled_in = d.bundled_in.clone();
             if o.relation == sec::Relation::Unknown {
                 o.relation = relation_of(&d.path);
             }
@@ -1052,6 +1054,7 @@ async fn osv_observations(
             scope: d.scope,
             relation: relation_of(&d.path),
             path: d.path.clone(),
+            bundled_in: d.bundled_in.clone(),
             ..Default::default()
         });
     }
@@ -5262,6 +5265,7 @@ mod tests {
                 manifest: sec::SBOM_MANIFEST.into(),
                 scope: Scope::Unknown,
                 path: vec![],
+                bundled_in: None,
             },
             Dep {
                 ecosystem: "PyPI".into(),
@@ -5270,6 +5274,7 @@ mod tests {
                 manifest: sec::SBOM_MANIFEST.into(),
                 scope: Scope::Unknown,
                 path: vec![],
+                bundled_in: None,
             },
         ];
         let scopes = HashMap::from([("jest".to_string(), Scope::Dev)]);

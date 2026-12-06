@@ -1194,7 +1194,7 @@ async fn sync_alert(state: &AppState, team_id: &str, f: &Finding, body: &Value) 
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "Coderhelm-bot")
-        .json(body)
+        .json(&common::outbound_text::scrub_payload(body))
         .send()
         .await
     {

@@ -9,7 +9,6 @@
 //! backfill progress). The short cache is keyed by the installation, the
 //! team and the scope.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -18,22 +17,18 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use common::pr_history::{self, Backfill, History, Snapshot};
-use common::pr_overview::{self, Input, Open, Sla};
-use common::pr_view;
+use common::pr_overview;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tracing::{error, warn};
+use tracing::error;
 
-use super::prs::{items_under, read_all};
+use super::prs::read_all;
 use super::run_checks::{read_key, TtlCache};
 use crate::models::Claims;
 use crate::AppState;
 
 /// How long one scope's overview is reused (the page polls every minute).
 const OVERVIEW_TTL: Duration = Duration::from_secs(60);
-/// Most repositories whose own snapshots are read for sparklines and ranges.
-const MAX_REPO_SNAPS: usize = 30;
 
 /// The built overview, keyed by
 /// `read_key(installation_id, "prs_overview#<team>#<org>#<repo>#<window>")`.
@@ -71,12 +66,6 @@ pub fn scope_of(q: OverviewQuery) -> Result<(Option<String>, Option<String>, i64
     Ok((org, repo, days))
 }
 
-fn day(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
 /// GET /api/prs/overview — computed facts only; what isn't stored yet is
 /// null and named in `missing`.
 pub async fn get_overview(
@@ -108,135 +97,78 @@ pub async fn get_overview(
     }
 
     let now = chrono::Utc::now().timestamp();
-    let table = &state.config.settings_table_name;
-    let (data, mut sources) = read_all(&state, team_id).await?;
-    let (items, joins) = (&data.0, &data.1);
-    let recs = pr_view::records_of(team_id, items);
-    let rows = pr_view::rows(team_id, items, joins, None, now);
-    let open: Vec<Open> = recs
-        .into_iter()
-        .filter(|r| r.is_open())
-        .filter_map(|rec| {
-            let k = format!("{}#{}", rec.repo, rec.number);
-            let row = rows
-                .iter()
-                .find(|r| r.key.eq_ignore_ascii_case(&k))?
-                .clone();
-            Some(Open { rec, row })
-        })
-        .collect();
-
-    let hist: Vec<History> = match pr_history::all_since(
-        &state.dynamo,
-        table,
+    let (data, sources) = read_all(&state, team_id).await?;
+    let out = common::pr_overview_read::read(
+        &super::prs::tables(&state),
         team_id,
-        now - pr_history::HISTORY_KEEP_SECS,
+        org.as_deref(),
+        repo.as_deref(),
+        days,
+        now,
+        Some((&data.0, &data.1, sources)),
     )
     .await
-    {
-        Ok(h) => h,
-        Err(e) => {
-            warn!(team_id, error = %e, "Overview: history not read");
-            sources.push(json!({"name": "history", "read": "failed", "detail": "merged and closed pull requests couldn't be read; numbers that need them say so"}));
-            Vec::new()
-        }
-    };
-    let org_scope = repo
-        .as_deref()
-        .and_then(|r| r.split('/').next())
-        .map(str::to_string)
-        .or(org.clone())
-        .or_else(|| open.first().map(|o| o.rec.org().to_string()))
-        .unwrap_or_default();
-    let scope = repo.clone().unwrap_or_else(|| org_scope.clone());
-    let since_day = day(now - 63 * 86_400);
-    let snaps: Vec<Snapshot> = if scope.is_empty() {
-        Vec::new()
-    } else {
-        pr_history::snapshots_of(&state.dynamo, table, team_id, &scope, &since_day)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(team_id, error = %e, "Overview: snapshots not read");
-                Vec::new()
-            })
-    };
-    // Each repository's own snapshots, for its sparkline and 8-week range:
-    // the busiest first, bounded.
-    let mut busy: BTreeMap<String, usize> = BTreeMap::new();
-    for o in &open {
-        if repo
-            .as_deref()
-            .is_none_or(|r| o.rec.repo.eq_ignore_ascii_case(r))
-            && (org_scope.is_empty() || o.rec.org().eq_ignore_ascii_case(&org_scope))
-        {
-            *busy.entry(o.rec.repo.clone()).or_default() += 1;
-        }
-    }
-    let mut names: Vec<(String, usize)> = busy.into_iter().collect();
-    names.sort_by_key(|b| std::cmp::Reverse(b.1));
-    let reads = names.iter().take(MAX_REPO_SNAPS).map(|(n, _)| {
-        let n = n.clone();
-        let st = state.clone();
-        let since = since_day.clone();
-        let team = team_id.to_string();
-        async move {
-            let t = st.config.settings_table_name.clone();
-            let s = pr_history::snapshots_of(&st.dynamo, &t, &team, &n, &since)
-                .await
-                .unwrap_or_default();
-            (n, s)
-        }
-    });
-    let repo_snaps: BTreeMap<String, Vec<Snapshot>> =
-        futures::future::join_all(reads).await.into_iter().collect();
-    let backfill: Vec<Backfill> =
-        match items_under(&state, team_id, pr_history::BACKFILL_PREFIX).await {
-            Ok(items) => items
-                .iter()
-                .filter(|i| {
-                    i.get("pk").and_then(|v| v.as_s().ok()).map(String::as_str) == Some(team_id)
-                })
-                .filter_map(|i| i.get("doc").and_then(|v| v.as_s().ok()))
-                .filter_map(|d| serde_json::from_str(d).ok())
-                .collect(),
-            Err(e) => {
-                error!(team_id, error = %e, "Overview: backfill progress not read");
-                Vec::new()
-            }
-        };
-
-    let mut out = pr_overview::build(&Input {
-        open: &open,
-        hist: &hist,
-        snaps: &snaps,
-        repo_snaps: &repo_snaps,
-        backfill: &backfill,
-        org: if org_scope.is_empty() {
-            None
-        } else {
-            Some(org_scope.as_str())
-        },
-        repo: repo.as_deref(),
-        window_days: days,
-        sla: Sla::default(),
-        now,
-    });
-    let mut orgs: Vec<String> = open.iter().map(|o| o.rec.org().to_string()).collect();
-    orgs.sort();
-    orgs.dedup();
-    out["scope"]["orgs"] = json!(orgs);
-    out["synced_at"] = json!(open
-        .iter()
-        .map(|o| o.rec.synced_at.max(o.rec.event_at))
-        .filter(|t| *t > 0)
-        .min()
-        .and_then(pr_view::rfc3339));
-    out["sources"] = json!(sources);
+    .map_err(|e| {
+        error!(team_id, error = %e, "Overview not read");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let out = Arc::new(out);
     OVERVIEW.put(key, out.clone(), OVERVIEW_TTL, at);
     let mut out = (*out).clone();
     out["first_read"] = first;
     Ok(Json(out))
+}
+
+/// GET /api/prs/settings — the team's sensitive paths, security deadlines,
+/// digest and nudges (everything that reaches people off by default).
+pub async fn get_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let s = common::pr_settings::load(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await
+    .map_err(|e| {
+        error!(team_id = %claims.team_id, error = %e, "Pull request settings not read");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(json!({
+        "settings": s,
+        "default_sensitive": common::pr_settings::DEFAULT_SENSITIVE,
+    })))
+}
+
+/// PUT /api/prs/settings — an admin's change; the whole document, checked.
+pub async fn put_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<common::pr_settings::PrSettings>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    let mut s = body
+        .validated()
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    s.updated_at = chrono::Utc::now().timestamp();
+    s.updated_by = claims
+        .github_login
+        .clone()
+        .unwrap_or_else(|| claims.email.clone());
+    common::pr_settings::save(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &s,
+    )
+    .await
+    .map_err(|e| {
+        error!(team_id = %claims.team_id, error = %e, "Pull request settings not written");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    // The next read rebuilds the overview with the new settings.
+    Ok(Json(json!({"settings": s})))
 }
 
 #[cfg(test)]
