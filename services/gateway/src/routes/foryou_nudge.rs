@@ -115,7 +115,7 @@ async fn target(
     login: &str,
     repo: &str,
     number: u64,
-) -> Result<(String, String), Refusal> {
+) -> Result<(String, String, String), Refusal> {
     let (data, _) = super::prs::read_all(state, &claims.team_id)
         .await
         .map_err(|c| refuse(c, "Pull requests couldn't be read."))?;
@@ -147,7 +147,8 @@ async fn target(
             "It isn't waiting on one person right now, so there's no one to nudge.",
         )
     })?;
-    Ok((to, row.next.text.clone()))
+    // The address GitHub is asked at is the record's, never the request's.
+    Ok((to, row.next.text.clone(), row.repo.clone()))
 }
 
 /// `POST /api/foryou/nudge`
@@ -163,7 +164,7 @@ pub async fn nudge(
     };
     let repo = body.repo.trim();
     super::reviewer::validate_repo(repo).map_err(|c| refuse(c, "No such pull request."))?;
-    let (to, waiting) = target(&state, &claims, &login, repo, body.number).await?;
+    let (to, waiting, known_repo) = target(&state, &claims, &login, repo, body.number).await?;
 
     let team = claims.team_id.as_str();
     let table = &state.config.settings_table_name;
@@ -205,7 +206,7 @@ pub async fn nudge(
     let sent = state
         .http
         .post(format!(
-            "https://api.github.com/repos/{repo}/issues/{}/comments",
+            "https://api.github.com/repos/{known_repo}/issues/{}/comments",
             body.number
         ))
         .bearer_auth(&token)
@@ -241,7 +242,7 @@ pub async fn nudge(
         .key("pk", s(team))
         .key("sk", s(&sk))
         .update_expression(
-            "SET by_user = :u, by_login = :l, #to = :t, #at = :a, comment_id = :c, comment_url = :w",
+            "SET by_user = :u, by_login = :l, #to = :t, #at = :a, comment_id = :c, comment_url = :w, repo = :r",
         )
         .expression_attribute_names("#to", "to")
         .expression_attribute_names("#at", "at")
@@ -251,6 +252,7 @@ pub async fn nudge(
         .expression_attribute_values(":a", n(at))
         .expression_attribute_values(":c", n(id))
         .expression_attribute_values(":w", s(&url))
+        .expression_attribute_values(":r", s(&known_repo))
         .send()
         .await;
     if let Err(e) = kept {
@@ -298,17 +300,19 @@ pub async fn undo(
             "Only the person who sent a nudge can undo it.",
         ));
     }
-    if was.comment_id > 0 {
+    let sent_in = get_s(&item, "repo");
+    if was.comment_id > 0 && super::reviewer::validate_repo(&sent_in).is_ok() {
         let Some(token) = super::brain::github_token(&state, team).await else {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "CoderHelm can't reach GitHub for this team right now.",
             ));
         };
+        // The repository the comment was made in, as kept when it was sent.
         let r = state
             .http
             .delete(format!(
-                "https://api.github.com/repos/{repo}/issues/comments/{}",
+                "https://api.github.com/repos/{sent_in}/issues/comments/{}",
                 was.comment_id
             ))
             .bearer_auth(&token)
