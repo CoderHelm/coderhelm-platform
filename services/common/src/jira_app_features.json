@@ -4,5 +4,8 @@
   { "since": "6.9.0", "feature": "mentions", "commit": "0a1e381f" },
   { "since": "6.9.0", "feature": "in-place edits", "commit": "0a1e381f" },
   { "since": "6.9.0", "feature": "extended issue fields", "commit": "0a1e381f" },
-  { "since": "6.10.0", "feature": "threaded replies", "commit": "e9f25b6d" }
+  { "since": "6.10.0", "feature": "threaded replies", "commit": "e9f25b6d" },
+  { "since": "7.1.0", "feature": "open sprint for For you", "commit": "29dc1560" },
+  { "since": "7.1.0", "feature": "Link my CoderHelm account", "commit": "29dc1560" },
+  { "since": "7.1.0", "feature": "Give to CoderHelm from For you", "commit": "29dc1560" }
 ]

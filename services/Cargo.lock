@@ -1916,6 +1916,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "sqlparser",
+ "subtle",
  "tokio",
  "tracing",
  "ulid",

@@ -24,6 +24,7 @@ Team comes from the session only. 404 from an older backend means "not served ye
     "views": {"my_turn": 2, "coderhelm_working": 4, "needs_decision": 1, "ready": 3, "stale": 2}
   },
   "viewer": "octocat",
+    "first_read": {"reading": true, "repos_read": 3, "repos_total": 7, "done": false, "outcome": null},
   "backfill": [{"owner": "acme", "months_read": 9, "months_total": 14, "done": false, "paused_until": null, "paused_why": null, "repos": {"acme/web": 212, "acme/api": 97}, "updated_at": "..."}],
   "synced_at": "2026-01-10T12:00:00Z",
   "sources": [{"name": "webhooks", "read": "ok", "detail": ""}, {"name": "reconcile", "read": "ok", "detail": "acme: 37 open pull requests read"}]
@@ -114,8 +115,11 @@ All settings-table rows, `pk` = team id, body JSON in `doc`. Types live in `serv
   pct {cycle: [p50,p85,p95] secs over 90 days, first_review: [p50,p85] over 8 weeks, stage_p85 {stage: secs}, merged}, inherited (repo under 30 merges uses the org's), young (org under 8 weeks: show external bands)`.
   Weekly counts are the 7 days to the snapshot. `pr_history::snapshots_of(team, scope, since_day)` reads them oldest first.
 
+## First read (`first_read`)
+`GET /api/prs` and `GET /api/prs/overview` return `first_read {reading, repos_read, repos_total, done, outcome}`: the team's first read of every open pull request in every repository the installation can see (`PRFIRST`, `pr_record::FirstRead`). While `reading`, the page says "reading your repositories (repos_read of repos_total)"; `repos_read` moves an organization at a time. A read with nothing to read ends done with `outcome` saying why (`no repositories to read`, `GitHub is not connected`), and the page says that instead of reading. A page GitHub answered only in part (a pull request returned null, or an error not naming one refused field) never counts the listing complete: those pull requests are read from the REST list of each repository's open pull requests, and nothing is removed unless the listing is whole. When the read never finished and nothing asked for it in the last ten minutes (an install from before this view), the request asks the worker for it (`PrRecordsSync`), claimed with a conditional write so one ask goes out at a time.
+
 ## History backfill (every pull request, whoever wrote it)
-At install and on every hourly reconcile, the worker reads each organization's closed and merged pull requests, a month at a time from the newest, 14 months back (`PRBACKFILL#<owner>` holds the progress, `pr_history::Backfill`), into history rows. People's, bots' and CoderHelm's pull requests alike: the only filter is the team's connected repositories. At most 5 search pages per organization per sweep under `sweep:dashboard_prs` (60 requests an hour); a held budget or GitHub's rate limit pauses it (`paused_until`, `paused_why`) and the next sweep resumes from the stored page cursor. `GET /api/prs` returns the progress as `backfill`, with history rows written per repository.
+At install and on every hourly reconcile, the worker reads each organization's closed and merged pull requests, a month at a time from the newest, 14 months back (`PRBACKFILL#<owner>` holds the progress, `pr_history::Backfill`), into history rows. People's, bots' and CoderHelm's pull requests alike: the only filter is the repositories the installation can see (every repository row of the team, enabled for CoderHelm's work or not). At most 5 search pages per organization per sweep under `sweep:dashboard_prs` (60 requests an hour); a held budget or GitHub's rate limit pauses it (`paused_until`, `paused_why`) and the next sweep resumes from the stored page cursor. `GET /api/prs` returns the progress as `backfill`, with history rows written per repository.
 
 ## Health signals (from "Org pull request health signals")
 On the current row (`PrRecord`):

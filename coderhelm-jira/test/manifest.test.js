@@ -25,3 +25,13 @@ test("no source file calls Confluence", () => {
     assert.doesNotMatch(fs.readFileSync(path.join(root, "src", f), "utf8"), /requestConfluence/, f);
   }
 });
+
+test("Link my CoderHelm account is an issue action that adds no scope or web trigger", () => {
+  assert.match(manifest, /jira:issueAction:\n\s+- key: coderhelm-link-account\n\s+title: Link my CoderHelm account/);
+  assert.match(manifest, /handler: link-resolver\.handler/);
+  // A new web trigger or scope would make a major version every site admin
+  // must accept; linking needs neither (it posts to the gateway the app
+  // already reaches).
+  const triggers = manifest.split("webtrigger:")[1].split("jira:issueAction:")[0];
+  assert.equal((triggers.match(/- key:/g) || []).length, 5);
+});
