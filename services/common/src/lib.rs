@@ -221,6 +221,7 @@ pub mod knowledge;
 // repositories.
 pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
+pub mod outbound_text;
 pub mod repo_reach;
 pub mod repo_read;
 // The test that every model call site is a metered helper
@@ -267,6 +268,7 @@ pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;
+pub mod pr_ci;
 /// A description checked against the recorded facts, sentence by sentence.
 pub mod pr_claims;
 /// What is recorded about a pull request at one head, and the lead rendered
@@ -275,23 +277,29 @@ pub mod pr_conventions;
 /// A dependency pull request's facts, from what the pipeline records.
 pub mod pr_dependency;
 pub mod pr_facts;
+pub mod pr_findings;
 pub mod pr_history;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
 pub mod pr_needs;
+pub mod pr_notify;
 /// What happened to a PR CoderHelm opened, read from GitHub.
 pub mod pr_outcome;
 pub mod pr_overview;
+pub mod pr_overview_read;
 /// The last read of a description before it is saved, verified.
 pub mod pr_reader;
 pub mod pr_record;
 /// The final read of a description before it is posted.
 pub mod pr_review;
+pub mod pr_runs;
+pub mod pr_settings;
 /// The work around a pull request that is not in its diff, each step with
 /// one owner and one state.
 pub mod pr_steps;
 /// A repository's pull request template as the description's structure.
 pub mod pr_template;
+pub mod pr_trends;
 pub mod pr_view;
 pub mod preview;
 pub mod preview_access;

@@ -81,7 +81,7 @@ pub(crate) async fn gh_post(state: &AppState, token: &str, url: &str, body: &Val
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "Coderhelm-bot")
-        .json(body)
+        .json(&common::outbound_text::scrub_payload(body))
         .send()
         .await;
     match res {

@@ -5148,6 +5148,49 @@ async fn run_once(
     )
     .await;
     record_review_usage(state, &msg.team_id, &record_sk, &usage).await;
+    // What became of each finding: the new ones raised on this head, and
+    // the earlier ones moved on by this review's judgment of their threads
+    // (the overview's findings funnel).
+    {
+        let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+        let at = chrono::Utc::now().timestamp();
+        let raised: Vec<common::pr_findings::Raised> = findings
+            .iter()
+            .map(|f| common::pr_findings::Raised {
+                path: &f.file,
+                title: &f.title,
+                severity: &f.severity,
+            })
+            .collect();
+        let priors: Vec<common::pr_findings::Prior> = output
+            .prior
+            .iter()
+            .filter_map(|p| {
+                prior_threads
+                    .get(p.index)
+                    .map(|t| common::pr_findings::Prior {
+                        path: &t.path,
+                        body: &t.body,
+                        status: &p.status,
+                        outdated: t.outdated,
+                        replied: t.replies.iter().any(|r| !r.by_bot),
+                    })
+            })
+            .collect();
+        if let Err(e) = common::pr_findings::update(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &msg.team_id,
+            &repo,
+            msg.pr_number,
+            at,
+            |p| p.apply_review(&head_sha, at, &raised, &priors),
+        )
+        .await
+        {
+            warn!(pr = msg.pr_number, error = %e, "Review findings record not written");
+        }
+    }
     if let Some(s) = &skills {
         note_review_standards(state, &msg.team_id, &record_sk, &s.applied_names()).await;
     }

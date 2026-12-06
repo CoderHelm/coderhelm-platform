@@ -355,7 +355,8 @@ fn no_pull_request_of_another_team_reaches_a_row() {
     assert!(prs.contains("read_all(&state, &claims.team_id)"));
     assert!(prs.contains("pr_view::rows(&claims.team_id, items, joins, viewer"));
     assert!(prs.contains("read_key(installation_id, &format!(\"prs#{team_id}\"))"));
-    assert!(prs.contains("if s(item, \"team_id\") != team_id {"));
+    // The run join (shared with the overview) skips another team's run.
+    assert!(src("common/src/pr_overview_read.rs").contains("if s(item, \"team_id\") != team_id {"));
     assert!(!prs.contains("q.team"));
     let perms = src("gateway/src/permissions.rs");
     assert!(perms.contains("\"prs::list_prs\"") && perms.contains("\"prs::get_pr\""));
