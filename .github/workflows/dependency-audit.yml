@@ -2,8 +2,10 @@ name: Dependency audit
 
 # Fails on a known advisory in what the repository depends on: npm (high or
 # critical), Rust crates and the lambdas' Python requirements (any
-# vulnerability). Runs on every pull request and push to main, and every
-# Monday, since an advisory can be published against code nobody changed.
+# vulnerability). Runs on every pull request and push to main, on each group
+# GitHub's merge queue tests (merge_group: its checks report there under the
+# same names, so any of them can be required), and every Monday, since an
+# advisory can be published against code nobody changed.
 # An advisory that does not apply goes in .github/audit-ignore.json with its
 # reason and an expiry (.github/scripts/dep_audit.py).
 on:
@@ -11,6 +13,8 @@ on:
     branches: [main]
   push:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:

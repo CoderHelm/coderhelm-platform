@@ -133,13 +133,29 @@ fn coderhelm_never_merges_while_the_guard_fails() {
         json!({"name": guard::CHECK_NAME, "id": 1, "started_at": "t", "status": "completed", "conclusion": "failure"}),
     ];
     assert!(merge_refusal(guard_state(&failing), true, Some(0)).is_some());
-    // The one merge call checks the guard before it merges.
+    // The one merge call, and the merge queue's entry, check the guard
+    // before they merge or queue anything.
     let client = include_str!("../../clients/github.rs");
     let merge = client
         .split("pub async fn merge_pull_request(")
         .nth(1)
         .unwrap();
     let put = merge.find("self.http.put(").unwrap();
-    let refusal = merge.find("customer_guard::merge_refusal(").unwrap();
+    let refusal = merge
+        .find("self.guard_refusal(owner, repo, &pr, sha)")
+        .unwrap();
     assert!(refusal < put);
+    let guard = client.split("async fn guard_refusal(").nth(1).unwrap();
+    let guard = &guard[..guard.find("\n    }\n").unwrap()];
+    assert!(guard.contains("customer_guard::merge_refusal("));
+    let queue = client
+        .split("pub async fn enqueue_pull_request(")
+        .nth(1)
+        .unwrap();
+    assert!(
+        queue
+            .find("self.guard_refusal(owner, repo, &pr, sha)")
+            .unwrap()
+            < queue.find("enqueuePullRequest").unwrap()
+    );
 }

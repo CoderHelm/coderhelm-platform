@@ -641,3 +641,264 @@ mod tests {
         }
     }
 }
+
+// ─── Merge queue ────────────────────────────────────────────────────────────
+//
+// Where a branch's rules put merges through GitHub's merge queue, the queue
+// itself tests each pull request merged with the base and the entries ahead
+// of it, and merges only when those checks pass. CoderHelm then adds an
+// approved, green pull request to the queue instead of merging the base into
+// its branch, and reads the queue's answer as the proof that the merged
+// result passed.
+
+/// Whether the branch's rules (`GET /repos/{o}/{r}/rules/branches/{b}`) put
+/// merges through GitHub's merge queue: a rule of type `merge_queue`.
+pub fn merge_queue_on(rules: Option<&serde_json::Value>) -> bool {
+    rules
+        .and_then(|r| r.as_array())
+        .is_some_and(|a| a.iter().any(|r| r["type"].as_str() == Some("merge_queue")))
+}
+
+/// How GitHub answered `enqueuePullRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enqueued {
+    /// In the queue (added now, or already there).
+    Queued,
+    /// The head is no longer the one asked for; GitHub's message.
+    HeadMoved(String),
+    /// GitHub refused; its message.
+    Refused(String),
+}
+
+/// Reads GitHub's answer to `enqueuePullRequest` (the whole GraphQL
+/// response, `data` and `errors`).
+pub fn enqueue_outcome(v: &serde_json::Value) -> Enqueued {
+    let errors: Vec<&str> = v["errors"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|e| e["message"].as_str()).collect())
+        .unwrap_or_default();
+    if errors.is_empty() {
+        return if v["data"]["enqueuePullRequest"]["mergeQueueEntry"].is_object() {
+            Enqueued::Queued
+        } else {
+            Enqueued::Refused("GitHub did not add it to the merge queue".into())
+        };
+    }
+    let msg = errors.join("; ");
+    let low = msg.to_ascii_lowercase();
+    if low.contains("already") && low.contains("queue") {
+        Enqueued::Queued
+    } else if low.contains("head") && (low.contains("expected") || low.contains("oid")) {
+        Enqueued::HeadMoved(msg)
+    } else {
+        Enqueued::Refused(msg)
+    }
+}
+
+/// A pull request's place in the merge queue, as GitHub answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueRead {
+    pub merged: bool,
+    /// The pull request's head (`headRefOid`).
+    pub head: String,
+    /// Its entry's state (`QUEUED`, `AWAITING_CHECKS`, `MERGEABLE`,
+    /// `UNMERGEABLE`, `LOCKED`) and position, while it is in the queue.
+    pub entry: Option<(String, Option<u64>)>,
+    /// Why it last left the queue (GitHub's `reason`, possibly empty), when
+    /// it has.
+    pub removed: Option<String>,
+}
+
+/// Reads a pull request's `merged`, `headRefOid`, `mergeQueueEntry` and its
+/// newest `RemovedFromMergeQueueEvent` (`timelineItems.nodes`).
+pub fn queue_read(pr: &serde_json::Value) -> QueueRead {
+    let entry = pr["mergeQueueEntry"].as_object().map(|e| {
+        (
+            e.get("state")
+                .and_then(|s| s.as_str())
+                .unwrap_or("QUEUED")
+                .to_string(),
+            e.get("position").and_then(|p| p.as_u64()),
+        )
+    });
+    let removed = pr["timelineItems"]["nodes"]
+        .as_array()
+        .and_then(|n| n.last())
+        .filter(|n| n.is_object())
+        .map(|n| n["reason"].as_str().unwrap_or("").to_string());
+    QueueRead {
+        merged: pr["merged"].as_bool().unwrap_or(false),
+        head: pr["headRefOid"].as_str().unwrap_or("").to_string(),
+        entry,
+        removed,
+    }
+}
+
+/// What the gate does on a branch with a merge queue, once the pull request
+/// is approved and green.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueStep {
+    /// Not in the queue, and CoderHelm hasn't sent this head: add it.
+    Enqueue,
+    /// In the queue: GitHub merges it once the merged result passes.
+    InQueue {
+        state: String,
+        position: Option<u64>,
+    },
+    /// The queue merged it.
+    Merged,
+    /// CoderHelm sent this head and it left the queue unmerged: the queue's
+    /// reason holds the merge until a new commit, or a person adds it again.
+    Dequeued { reason: String },
+}
+
+/// Pure: the gate's step from the queue's answer. `sent_head` is the head
+/// CoderHelm last added to the queue (empty for none); `head` the head the
+/// gate is bound to. The merge base is never brought into the branch here:
+/// the queue tests the merged result itself.
+pub fn queue_step(read: &QueueRead, head: &str, sent_head: &str) -> QueueStep {
+    if read.merged {
+        return QueueStep::Merged;
+    }
+    if let Some((state, position)) = &read.entry {
+        return QueueStep::InQueue {
+            state: state.clone(),
+            position: *position,
+        };
+    }
+    if !sent_head.is_empty() && sent_head == head {
+        return QueueStep::Dequeued {
+            reason: read.removed.clone().unwrap_or_default(),
+        };
+    }
+    QueueStep::Enqueue
+}
+
+/// Plain words for why the queue let a pull request go (GitHub's `reason`,
+/// a code such as `CI_FAILURE` or a sentence); a sentence is kept as it is.
+pub fn dequeue_words(reason: &str) -> String {
+    let code = reason.trim().to_ascii_uppercase().replace([' ', '-'], "_");
+    let known = match code.as_str() {
+        "" => "GitHub gave no reason",
+        "CI_FAILURE" | "FAILED_CHECKS" | "CHECKS_FAILED" => {
+            "a required check failed on the merged result"
+        }
+        "CI_TIMEOUT" | "TIMED_OUT" => {
+            "the required checks didn't finish in time on the merged result"
+        }
+        "MERGE_CONFLICT" | "CONFLICT" => {
+            "it conflicts with the base or with a pull request ahead of it in the queue"
+        }
+        "MANUAL" | "REMOVED_BY_USER" => "a person took it out of the queue",
+        "QUEUE_CLEARED" => "the queue was cleared",
+        "ROLL_BACK" | "ROLLBACK" => "the queue rolled back a group it was part of",
+        "BRANCH_PROTECTIONS" | "BRANCH_PROTECTION" => "the branch's rules no longer let it merge",
+        "GIT_TREE_INVALID" | "INVALID_MERGE_COMMIT" => "GitHub couldn't build its merge commit",
+        "ALREADY_MERGED" => "it was already merged",
+        _ => "",
+    };
+    if known.is_empty() {
+        crate::truncate_str(reason.trim(), 200).to_string()
+    } else {
+        known.to_string()
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use serde_json::json;
+
+    const HEAD: &str = "c0ffee11c0ffee11c0ffee11c0ffee11c0ffee11";
+    const OLD: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
+    #[test]
+    fn a_merge_queue_rule_turns_the_queue_on() {
+        let rules = json!([
+            {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+            {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}},
+        ]);
+        assert!(merge_queue_on(Some(&rules)));
+        let without = json!([{"type": "required_status_checks"}]);
+        assert!(!merge_queue_on(Some(&without)));
+        assert!(!merge_queue_on(None));
+        assert!(!merge_queue_on(Some(&json!({"message": "Not Found"}))));
+    }
+
+    #[test]
+    fn github_s_answer_to_the_enqueue_is_read() {
+        let ok = json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}});
+        assert_eq!(enqueue_outcome(&ok), Enqueued::Queued);
+        let again = json!({"data": null, "errors": [{"message": "Pull request is already queued to merge"}]});
+        assert_eq!(enqueue_outcome(&again), Enqueued::Queued);
+        let moved = json!({"errors": [{"message": "Head ref was modified; expected head oid does not match"}]});
+        assert!(matches!(enqueue_outcome(&moved), Enqueued::HeadMoved(_)));
+        let refused = json!({"errors": [{"message": "Pull request is not mergeable"}]});
+        assert_eq!(
+            enqueue_outcome(&refused),
+            Enqueued::Refused("Pull request is not mergeable".into())
+        );
+        assert!(matches!(
+            enqueue_outcome(&json!({"data": {"enqueuePullRequest": null}})),
+            Enqueued::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn the_queue_s_answer_maps_to_one_step() {
+        let read = |v: serde_json::Value| queue_read(&v);
+        // Never sent, not queued: add it.
+        let idle = read(
+            json!({"merged": false, "headRefOid": HEAD, "mergeQueueEntry": null,
+            "timelineItems": {"nodes": []}}),
+        );
+        assert_eq!(queue_step(&idle, HEAD, ""), QueueStep::Enqueue);
+        // A head sent earlier says nothing about this one.
+        assert_eq!(queue_step(&idle, HEAD, OLD), QueueStep::Enqueue);
+        // In the queue: wait for GitHub.
+        let queued = read(json!({"merged": false, "headRefOid": HEAD,
+            "mergeQueueEntry": {"state": "AWAITING_CHECKS", "position": 2}}));
+        assert_eq!(
+            queue_step(&queued, HEAD, HEAD),
+            QueueStep::InQueue {
+                state: "AWAITING_CHECKS".into(),
+                position: Some(2)
+            }
+        );
+        // Merged by the queue.
+        let merged = read(json!({"merged": true, "headRefOid": HEAD, "mergeQueueEntry": null}));
+        assert_eq!(queue_step(&merged, HEAD, HEAD), QueueStep::Merged);
+        // Sent at this head and gone without a merge: the reason blocks.
+        let gone = read(
+            json!({"merged": false, "headRefOid": HEAD, "mergeQueueEntry": null,
+            "timelineItems": {"nodes": [{"reason": "CI_FAILURE", "createdAt": "t"}]}}),
+        );
+        assert_eq!(
+            queue_step(&gone, HEAD, HEAD),
+            QueueStep::Dequeued {
+                reason: "CI_FAILURE".into()
+            }
+        );
+        // No event readable: still a dequeue, with no reason.
+        assert_eq!(
+            queue_step(&idle, HEAD, HEAD),
+            QueueStep::Dequeued {
+                reason: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_dequeue_reason_reads_as_words() {
+        assert_eq!(
+            dequeue_words("CI_FAILURE"),
+            "a required check failed on the merged result"
+        );
+        assert!(dequeue_words("merge conflict").contains("conflicts"));
+        assert_eq!(dequeue_words(""), "GitHub gave no reason");
+        assert_eq!(
+            dequeue_words("Removed because the base changed"),
+            "Removed because the base changed"
+        );
+    }
+}

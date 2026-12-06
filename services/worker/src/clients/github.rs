@@ -5048,6 +5048,10 @@ impl GitHubClient {
     /// is kept so the caller can show the actual reason. Any other status is a
     /// hard error so the caller never treats a failure as a merge.
     /// `merge_method` is "squash" | "merge" | "rebase".
+    ///
+    /// `judged_base`: the base tip the gate judged unable to change this
+    /// head's build (`passes::base_change::judge`), or `None`. A moved base
+    /// merges only when its tip is still exactly that commit.
     pub async fn merge_pull_request(
         &self,
         owner: &str,
@@ -5055,39 +5059,32 @@ impl GitHubClient {
         pr_number: u64,
         sha: &str,
         merge_method: &str,
+        judged_base: Option<&str>,
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        // The customer details guard holds every merge CoderHelm makes, the
-        // armed auto-merge and any other: a failing or running guard on the
-        // head, or none yet on a public repository, and nothing is merged.
-        // A failed read is an error, never a merge.
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
-        let public = pr["base"]["repo"]["private"].as_bool() == Some(false);
-        let guarded = public && self.customer_guard_checks(owner).await?;
-        let runs = self.customer_guard_runs(owner, repo, sha).await?;
-        let guard = common::customer_guard::guard_state(&runs);
-        let head_age = if guarded && guard == common::customer_guard::GuardState::Missing {
-            self.commit_age_secs(owner, repo, sha).await?
-        } else {
-            None
-        };
-        if let Some(why) = common::customer_guard::merge_refusal(guard, guarded, head_age) {
-            return Ok(MergeOutcome::NotMergeable(why.to_string()));
+        if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
+            return Ok(MergeOutcome::NotMergeable(why));
         }
         // The head's checks ran on the base as it was then. When the base
         // has commits the head lacks, those checks never saw the merged
         // result (two pull requests can each pass and break the base
         // together), so nothing is merged until the base is brought in and
-        // CI passes on that commit. GitHub's "branch must be up to date"
-        // rule does this only where a repository turned it on, and an admin
-        // merge skips it: this holds on every repository CoderHelm merges
-        // in. An unreadable comparison is an error, never a merge.
+        // CI passes on that commit, unless the gate judged that exact base
+        // tip unable to change what the head builds (its files, the packages
+        // they build with, lockfiles, the toolchain and CI config untouched).
+        // GitHub's "branch must be up to date" rule does this only where a
+        // repository turned it on, and an admin merge skips it: this holds
+        // on every repository CoderHelm merges in. An unreadable comparison
+        // is an error, never a merge.
         let base = pr["base"]["ref"]
             .as_str()
             .filter(|b| !b.is_empty())
             .ok_or("the pull request has no base branch")?;
-        let compared = self.compare_status(owner, repo, base, sha).await?;
+        let (compared, base_tip) = self.compare_status_and_tip(owner, repo, base, sha).await?;
         match common::merge_gate::base_standing(&compared) {
             Some(common::merge_gate::BaseStanding::Current) => {}
+            Some(common::merge_gate::BaseStanding::Moved)
+                if judged_base.is_some_and(|t| !t.is_empty() && t == base_tip) => {}
             Some(common::merge_gate::BaseStanding::Moved) => {
                 return Ok(MergeOutcome::BaseMoved(base.to_string()));
             }
@@ -5122,6 +5119,87 @@ impl GitHubClient {
             409 => Ok(MergeOutcome::HeadMoved(reason)),
             _ => Err(format!("merge failed ({status}): {text}").into()),
         }
+    }
+
+    /// The customer details guard holds every merge CoderHelm makes, the
+    /// armed auto-merge, a merge queue entry and any other: a failing or
+    /// running guard on the head, or none yet on a public repository, and
+    /// nothing is merged or queued. A failed read is an error, never a merge.
+    async fn guard_refusal(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr: &serde_json::Value,
+        sha: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let public = pr["base"]["repo"]["private"].as_bool() == Some(false);
+        let guarded = public && self.customer_guard_checks(owner).await?;
+        let runs = self.customer_guard_runs(owner, repo, sha).await?;
+        let guard = common::customer_guard::guard_state(&runs);
+        let head_age = if guarded && guard == common::customer_guard::GuardState::Missing {
+            self.commit_age_secs(owner, repo, sha).await?
+        } else {
+            None
+        };
+        Ok(common::customer_guard::merge_refusal(guard, guarded, head_age).map(str::to_string))
+    }
+
+    /// Adds a PR to its base branch's merge queue (GraphQL
+    /// `enqueuePullRequest`), but ONLY at head `sha` (`expectedHeadOid`:
+    /// GitHub refuses a head that moved). The queue then tests the PR merged
+    /// with the base and the entries ahead of it, and merges it when those
+    /// checks pass. `Queued` when it is in the queue (already, or now); the
+    /// customer details guard holds it like any merge.
+    pub async fn enqueue_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        sha: &str,
+    ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        if let Some(why) = self.guard_refusal(owner, repo, &pr, sha).await? {
+            return Ok(MergeOutcome::NotMergeable(why));
+        }
+        if pr["head"]["sha"].as_str() != Some(sha) {
+            return Ok(MergeOutcome::HeadMoved(format!(
+                "the head is no longer {sha}"
+            )));
+        }
+        let id = pr["node_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("the pull request has no node id")?;
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({
+                    "query": "mutation($id:ID!,$sha:GitObjectID!){ enqueuePullRequest(input:{pullRequestId:$id, expectedHeadOid:$sha}){ mergeQueueEntry{ state position } } }",
+                    "variables": { "id": id, "sha": sha },
+                }),
+            )
+            .await?;
+        Ok(common::merge_standing::enqueue_outcome(&v).into())
+    }
+
+    /// The PR's place in its base branch's merge queue, and the reason it
+    /// last left it (GraphQL `mergeQueueEntry` and the newest
+    /// `RemovedFromMergeQueueEvent`), as GitHub answers it, for
+    /// `common::merge_standing::queue_read`. A reason GitHub doesn't answer
+    /// reads as unknown; no answer at all is an error.
+    pub async fn merge_queue_state(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let (data, _errors) = self
+            .graphql_read_partial(
+                "query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ merged headRefOid mergeQueueEntry{ state position headCommit{ oid } } timelineItems(last:1, itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){ nodes{ ... on RemovedFromMergeQueueEvent{ reason createdAt beforeCommit{ oid } } } } } } }",
+                serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number }),
+            )
+            .await?;
+        Ok(data["repository"]["pullRequest"].clone())
     }
 
     /// Seconds since `sha` was committed (its committer date); None when
@@ -5550,11 +5628,30 @@ impl GitHubClient {
         base: &str,
         head: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self
+            .compare_status_and_tip(owner, repo, base, head)
+            .await?
+            .0)
+    }
+
+    /// [`Self::compare_status`] and the commit `base` stood at for that
+    /// comparison (`base_commit.sha`; empty when GitHub doesn't say).
+    pub async fn compare_status_and_tip(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}?per_page=1");
-        Ok(self.get(&url).await?["status"]
-            .as_str()
-            .unwrap_or("")
-            .to_string())
+        let v = self.get(&url).await?;
+        let text = |p: &str| {
+            v.pointer(p)
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        Ok((text("/status"), text("/base_commit/sha")))
     }
 
     /// Recent commits on `sha` (newest first) — used when there is no previous
@@ -7220,6 +7317,20 @@ pub enum MergeOutcome {
     /// The base branch (named) has commits the head lacks, so the head's
     /// checks never ran on the merged result. Nothing was merged.
     BaseMoved(String),
+    /// In the base branch's merge queue: GitHub merges it once the queue's
+    /// checks pass on the merged result. Nothing merged yet.
+    Queued,
+}
+
+impl From<common::merge_standing::Enqueued> for MergeOutcome {
+    fn from(e: common::merge_standing::Enqueued) -> Self {
+        use common::merge_standing::Enqueued;
+        match e {
+            Enqueued::Queued => MergeOutcome::Queued,
+            Enqueued::HeadMoved(r) => MergeOutcome::HeadMoved(r),
+            Enqueued::Refused(r) => MergeOutcome::NotMergeable(r),
+        }
+    }
 }
 
 /// Did a person (not a bot) convert this PR back to draft after it was last
