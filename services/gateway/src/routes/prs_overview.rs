@@ -98,8 +98,13 @@ pub async fn get_overview(
         ),
     );
     let at = Instant::now();
+    // Outside the cache: the first read is asked, and its progress shown, on
+    // every visit.
+    let first = super::prs::first_read(&state, team_id).await;
     if let Some(hit) = OVERVIEW.get(&key, at) {
-        return Ok(Json((*hit).clone()));
+        let mut out = (*hit).clone();
+        out["first_read"] = first;
+        return Ok(Json(out));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -229,7 +234,9 @@ pub async fn get_overview(
     out["sources"] = json!(sources);
     let out = Arc::new(out);
     OVERVIEW.put(key, out.clone(), OVERVIEW_TTL, at);
-    Ok(Json((*out).clone()))
+    let mut out = (*out).clone();
+    out["first_read"] = first;
+    Ok(Json(out))
 }
 
 #[cfg(test)]
