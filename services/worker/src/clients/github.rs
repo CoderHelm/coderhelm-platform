@@ -5654,7 +5654,9 @@ impl GitHubClient {
             &url,
             &serde_json::json!({
                 "tag_name": tag,
-                "name": name,
+                // A release title is public text too; `name` isn't scrubbed
+                // by key (labels and check names share it).
+                "name": common::outbound_text::scrub(name),
                 "body": body,
                 "draft": draft,
                 "prerelease": false,
@@ -8021,15 +8023,38 @@ mod body_limit_tests {
         }
     }
 
+    /// Whether `public_payload`, as the client's code (not its tests)
+    /// defines it, ends in `common::outbound_text::scrub_payload`.
+    fn public_payload_scrubs(src: &str) -> bool {
+        let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+        let Some(at) = code.find("pub fn public_payload(") else {
+            return false;
+        };
+        let body = &code[at..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        let flat: String = body.split_whitespace().collect();
+        flat.contains("common::outbound_text::scrub_payload(&held_for_public(installation,url,v))")
+    }
+
     /// Every write's texts lose an install's ids on any repository, public
     /// or private: `public_payload` ends in the scrub, and a body sent
     /// around it carries no text (`common::outbound_text`).
     #[test]
     fn every_write_loses_install_ids() {
-        let flat: String = include_str!("github.rs").split_whitespace().collect();
-        assert!(flat.contains(
-            "common::outbound_text::scrub_payload(&held_for_public(installation,url,v))"
-        ));
+        let src = include_str!("github.rs");
+        assert!(
+            public_payload_scrubs(src),
+            "public_payload no longer ends in the scrub"
+        );
+        // The check can fail: a copy whose public_payload skips the scrub
+        // is refused (the tests below this line are not what is read).
+        let bypassed = src.replacen(
+            "common::outbound_text::scrub_payload(&held_for_public(installation, url, v))",
+            "held_for_public(installation, url, v)",
+            1,
+        );
+        assert_ne!(bypassed, src, "the planted bypass found its line");
+        assert!(!public_payload_scrubs(&bypassed));
         let url = "https://api.github.com/repos/acme/web/pulls";
         let body = serde_json::json!({
             "title": "Fix the lint job 314159265358",
