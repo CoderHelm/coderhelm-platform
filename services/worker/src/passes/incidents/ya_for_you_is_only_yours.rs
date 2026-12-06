@@ -42,6 +42,9 @@ const FILES: &[&str] = &[
     "gateway/src/routes/foryou.rs",
     "gateway/src/routes/foryou_give.rs",
     "gateway/src/routes/foryou_link.rs",
+    "gateway/src/routes/foryou_nudge.rs",
+    "gateway/src/routes/foryou_plan.rs",
+    "gateway/src/routes/foryou_tests.rs",
 ];
 
 /// Every struct that derives `Deserialize`, from its derive to its closing
@@ -227,6 +230,7 @@ fn email_alone_never_links_an_identity() {
         name: "Dana Ortiz".into(),
         email: "dana@example.com".into(),
         linked: false,
+        seen_on: vec!["BOOK-112".into()],
     }];
     assert!(foryou::identity_suggestion(&seen, "dana@example.com", &Default::default()).is_some());
     // A link needs a code signed for the team: no email in it, and another

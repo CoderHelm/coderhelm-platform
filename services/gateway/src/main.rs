@@ -703,6 +703,11 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/foryou/give",
             get(routes::foryou_give::preview).post(routes::foryou_give::give),
         )
+        .route("/foryou/plan", get(routes::foryou_plan::plan))
+        .route(
+            "/foryou/nudge",
+            post(routes::foryou_nudge::nudge).delete(routes::foryou_nudge::undo),
+        )
         .route(
             "/foryou/link/jira",
             post(routes::foryou_link::make_code).delete(routes::foryou_link::unlink),

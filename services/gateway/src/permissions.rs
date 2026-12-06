@@ -129,6 +129,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "prs::get_pr",
             "foryou::get_for_you",
             "foryou_give::preview",
+            "foryou_plan::plan",
             "prs_overview::get_overview",
             "review_lessons::list_lessons",
             "learning::get_learning",
@@ -307,7 +308,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "reviews",
-        label: "Ask for a re-review, rate reviews, send release notes and release now",
+        label: "Ask for a re-review, nudge whoever your pull request waits on, rate reviews, send release notes and release now",
 
         short_label: "Act on reviews and releases",
         min_role: "member",
@@ -317,6 +318,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "reviewer::send_release",
             "reviewer::release_now",
             "reviewer::control_gate",
+            "foryou_nudge::nudge",
+            "foryou_nudge::undo",
         ],
     },
     Capability {

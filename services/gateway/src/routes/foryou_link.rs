@@ -232,11 +232,12 @@ pub async fn forge_link(
         Ok(x) => x,
         Err(c) => return answer(c, "That request is missing what CoderHelm needs."),
     };
-    if common::hybrid::sign::is_install_id(team.trim_start_matches("TEAM#")) {
-        return answer(
-            StatusCode::CONFLICT,
-            "This Jira site sends its work to a self-hosted CoderHelm: link your account there.",
-        );
+    // A Forge app set up with a self-hosted install's id: the install holds
+    // the code and the people, and checks the Forge secret itself.
+    let bare = team.trim_start_matches("TEAM#");
+    if common::hybrid::sign::is_install_id(bare) {
+        let (c, m) = super::hybrid::relay_now(&state, bare, "link", &body).await;
+        return answer(c, &relayed_words(c, &m));
     }
     let config = state
         .dynamo
@@ -256,6 +257,43 @@ pub async fn forge_link(
         warn!(team_id = %team, "Jira link: invalid or missing forge_secret");
         return answer(StatusCode::FORBIDDEN, "");
     }
+    // A hosted team's site linked to a self-hosted install: the code was
+    // made there, so the install checks it and keeps the link. The secret
+    // stays here.
+    if let Some(install) = super::hybrid_jira::standing_route(&state, &team).await {
+        let fwd = super::hybrid_jira::without_secret(&body);
+        let (c, m) = super::hybrid::relay_now(&state, &install, "site_link", &fwd).await;
+        return answer(c, &relayed_words(c, &m));
+    }
+    let (c, m) = link_with_code(&state, &team, &account, &code).await;
+    answer(c, &m)
+}
+
+/// The words for an install's answer to a relayed link.
+fn relayed_words(c: StatusCode, words: &str) -> String {
+    if c.is_success() {
+        "Linked. Your sprint now shows on your CoderHelm's For you page.".into()
+    } else if words.trim().is_empty() {
+        "Your self-hosted CoderHelm didn't take the link. Try again in a minute.".into()
+    } else {
+        words.trim().to_string()
+    }
+}
+
+/// Links the account to the dashboard user the code was made for, on this
+/// deployment: the code's signature for the team, then the code used up,
+/// then both rows. Hosted calls it for its own teams; a self-hosted install
+/// for the links CoderHelm relays to it.
+pub(crate) async fn link_with_code(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    code: &str,
+) -> (StatusCode, String) {
+    let answer = |c: StatusCode, m: &str| (c, m.to_string());
+    let team = team.to_string();
+    let account = account.to_string();
+    let code = code.to_string();
     // The signature first: a guessed code, or another team's, costs no read.
     if !foryou::verify_code(state.secrets.jwt_secret.as_bytes(), &team, &code) {
         return answer(
@@ -301,10 +339,10 @@ pub async fn forge_link(
             "That code has expired or was already used. Make a new one on the For you page.",
         );
     }
-    match link(&state, &team, &user, &account).await {
+    match link(state, &team, &user, &account).await {
         Ok(()) => {
             info!(team_id = %team, "For you: a person linked their Jira account");
-            let name = user_name(&state, &team, &user).await;
+            let name = user_name(state, &team, &user).await;
             answer(
                 StatusCode::OK,
                 &match name {
@@ -419,6 +457,11 @@ pub async fn seen_jira_users(state: &AppState, team: &str) -> Vec<foryou::SeenJi
                 name: get_s(i, "name"),
                 email: get_s(i, "email"),
                 linked: !get_s(i, foryou::FIELD_LINKED_USER).is_empty(),
+                seen_on: i
+                    .get("seen_on")
+                    .and_then(|v| v.as_ss().ok())
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
         match r.last_evaluated_key() {

@@ -104,7 +104,16 @@ pub async fn preview(
         repos: hint.clone(),
         repo_source: source.into(),
         tests: None,
+        tests_why: String::new(),
     };
+    let mut facts = facts;
+    if hint.len() == 1 {
+        let read = super::foryou_tests::for_repos(&state, &claims.team_id, &hint).await;
+        let named = foryou::named_files(&t.description);
+        let (has, why) = foryou::tests_signal(&hint[0], read.get(&hint[0]), &named);
+        facts.tests = has;
+        facts.tests_why = why;
+    }
     let fit = foryou::fit(&facts);
     let criteria: Vec<String> = t
         .description
@@ -121,6 +130,45 @@ pub async fn preview(
         .filter(|l| !l.is_empty())
         .take(8)
         .collect();
+    // A plan this ticket's newest run already wrote (a "Draft a plan first"
+    // run, or one at work): shown as written, steps, files and tests.
+    let newest = r
+        .runs
+        .iter()
+        .filter(|x| x.get("ticket_id").and_then(|v| v.as_s().ok()) == Some(&t.key))
+        .max_by_key(|x| {
+            x.get("created_at")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .and_then(|x| x.get("run_id").and_then(|v| v.as_s().ok()).cloned());
+    let written = match &newest {
+        Some(run) => match super::api::read_run_openspec(&state, &claims.team_id, run).await {
+            Ok((files, _)) => {
+                let text = |k: &str| files.get(k).and_then(Value::as_str).unwrap_or_default();
+                Some((
+                    run.clone(),
+                    common::plan_view::parse(text("tasks"), text("design")),
+                ))
+            }
+            Err(_) => None,
+        },
+        None => None,
+    }
+    .filter(|(_, v)| !v.is_empty());
+    let plan = match &written {
+        Some((run, view)) => json!({
+            "available": true,
+            "run_id": run,
+            "text": "The plan CoderHelm's planner wrote for this ticket, before any code.",
+            "view": view,
+        }),
+        None => json!({
+            "available": false,
+            "text": "CoderHelm writes its plan from the ticket and the code before any change. With \"Pause after the plan\" it plans only, then shows you every step, file and test for your OK before it codes.",
+        }),
+    };
     Ok(Json(json!({
         "key": t.key,
         "title": t.title,
@@ -130,12 +178,7 @@ pub async fn preview(
         "repo_source": source,
         "files": foryou::named_files(&t.description),
         "criteria": criteria,
-        // No dry-run planner exists: say what is known, and that the plan
-        // comes first.
-        "plan": {
-            "available": false,
-            "text": "CoderHelm writes its plan first, from the ticket and the code, before any change. With \"Pause after the plan\" it waits for your OK on the run page before it codes.",
-        },
+        "plan": plan,
         "plan_first_default": fit.band != foryou::Band::Good,
         "owner": "you",
         "delegate": "CoderHelm",

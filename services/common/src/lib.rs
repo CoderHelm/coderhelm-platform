@@ -263,6 +263,7 @@ pub mod plan_dependents;
 pub mod plan_repos;
 pub mod plan_state;
 pub mod plan_sync;
+pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;

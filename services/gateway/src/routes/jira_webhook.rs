@@ -1613,6 +1613,45 @@ async fn remember_jira_users(state: &AppState, team_id: &str, payload: &Value) {
         if let Err(e) = update.send().await {
             warn!(team_id, error = %e, "Could not keep a Jira user's name");
         }
+        // Where this account was seen, for For you's "Is this you?": a few
+        // ticket keys, never more (a full set or one already there is left).
+        let Some(key) = payload
+            .pointer("/issue/key")
+            .and_then(Value::as_str)
+            .filter(|k| common::foryou::is_ticket_key(k))
+        else {
+            continue;
+        };
+        let seen = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", attr_s(team_id))
+            .key("sk", attr_s(&common::requester::jira_user_sk(id)))
+            .update_expression("ADD seen_on :k")
+            .condition_expression(
+                "attribute_exists(pk) AND (attribute_not_exists(seen_on) OR size(seen_on) < :max)",
+            )
+            .expression_attribute_values(
+                ":k",
+                aws_sdk_dynamodb::types::AttributeValue::Ss(vec![key.to_string()]),
+            )
+            .expression_attribute_values(
+                ":max",
+                aws_sdk_dynamodb::types::AttributeValue::N(
+                    common::foryou::SEEN_ON_KEEP.to_string(),
+                ),
+            )
+            .send()
+            .await;
+        if let Err(e) = seen {
+            let full = e
+                .as_service_error()
+                .is_some_and(|s| s.is_conditional_check_failed_exception());
+            if !full {
+                warn!(team_id, error = %e, "Could not keep where a Jira user was seen");
+            }
+        }
     }
 }
 

@@ -359,6 +359,7 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/permissions.rs::ROUTES", "route table; no data"),
     ("gateway/src/routes/chat_work_prs.rs::CACHE", "URL, reused only on a 304 to the team's own token; repo checked against the team's repos first"),
     ("gateway/src/routes/github_webhook.rs::SEEN", "installation id; log throttle"),
+    ("gateway/src/routes/foryou_tests.rs::TESTS", "installation id plus the repository (read_key(installation_id, \"foryou-tests#<repo>\")): what the repository holds for tests, read with that installation's own token"),
     ("gateway/src/routes/foryou.rs::READS", "installation id plus the team and the session user (read_key(installation_id, \"foryou#<team>#<user>\")): one person's own reads, never another's"),
     (
         "gateway/src/routes/prs_overview.rs::OVERVIEW",

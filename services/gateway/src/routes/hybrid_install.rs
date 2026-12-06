@@ -2079,6 +2079,52 @@ pub async fn intake(
                             fail(code, "handler_error", "Handling the Jira event failed.")
                         });
                 }
+                // For you's "Link my CoderHelm account", relayed while the
+                // person waits: the code was made on this install, so it is
+                // checked and the link kept here. `link`: the app was set up
+                // with this install's id and the Forge secret came along
+                // (checked by the link route against this install's copy).
+                // `site_link`: a hosted team's site; CoderHelm checked the
+                // secret and signed the forward.
+                if event == "link" || event == "site_link" {
+                    let team = only_team(&state).await.ok_or_else(|| {
+                        fail(
+                            StatusCode::CONFLICT,
+                            "no_team",
+                            "This install has no team yet. Sign up first.",
+                        )
+                    })?;
+                    let (code, words) = if event == "link" {
+                        payload["coderhelm"]["team_id"] = json!(team);
+                        let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+                        let (c, Json(v)) =
+                            super::foryou_link::forge_link(State(state.clone()), bytes).await;
+                        (c, v["message"].as_str().unwrap_or_default().to_string())
+                    } else {
+                        if let Err((code, reason)) = ensure_jira_synced(&state).await {
+                            let msg = deliveries::reason(reason).message;
+                            return Err(fail(code, reason, msg));
+                        }
+                        let account = payload["account_id"].as_str().unwrap_or("").trim();
+                        let code = payload["code"].as_str().unwrap_or("").trim();
+                        if !common::foryou::valid_account_id(account)
+                            || code.is_empty()
+                            || code.len() > 40
+                        {
+                            return Err(fail(
+                                StatusCode::BAD_REQUEST,
+                                "bad_payload",
+                                "That link request is missing what CoderHelm needs.",
+                            ));
+                        }
+                        super::foryou_link::link_with_code(&state, &team, account, code).await
+                    };
+                    return if code.is_success() {
+                        Ok(StatusCode::OK)
+                    } else {
+                        Err(fail(code, "link_refused", &words))
+                    };
+                }
                 // The Forge app was set up with this install's id as its team id:
                 // the install's own team takes the event.
                 if payload

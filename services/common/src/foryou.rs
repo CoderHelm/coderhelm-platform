@@ -154,6 +154,39 @@ pub struct SeenJiraUser {
     pub email: String,
     /// Already linked to someone.
     pub linked: bool,
+    /// Tickets this account was seen on (the first few), so "Is this you?"
+    /// shows where the match came from.
+    pub seen_on: Vec<String>,
+}
+
+/// How many tickets a seen Jira account keeps as where it was seen.
+pub const SEEN_ON_KEEP: usize = 5;
+
+/// The tickets to show for a match: valid keys only, sorted, at most
+/// [`SEEN_ON_KEEP`].
+pub fn seen_on_shown(keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = keys
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| is_ticket_key(k))
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(SEEN_ON_KEEP);
+    out
+}
+
+/// A Jira issue key: a project key (a letter, then letters, digits or `_`)
+/// and a number.
+pub fn is_ticket_key(k: &str) -> bool {
+    let Some((p, n)) = k.split_once('-') else {
+        return false;
+    };
+    p.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && p.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !n.is_empty()
+        && n.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The one Jira user that may be offered as "Is this you?": seen with this
@@ -174,6 +207,67 @@ pub fn identity_suggestion<'a>(
     let first = hits.next()?;
     // Two accounts with one email: no guess at all.
     hits.next().is_none().then_some(first)
+}
+
+// ── Nudges ──────────────────────────────────────────────────────────────────
+
+/// One nudge per pull request per team at a time: `pk` = team, this + the
+/// pull request, with a `ttl` a day out ([`NUDGE_SECS`]).
+pub const NUDGE_PREFIX: &str = "FORYOU#NUDGE#";
+/// How long a nudge holds the pull request: at most one a day.
+pub const NUDGE_SECS: u64 = 86_400;
+
+pub fn nudge_sk(repo: &str, number: u64) -> String {
+    format!("{NUDGE_PREFIX}{}#{number}", repo.to_ascii_lowercase())
+}
+
+/// A nudge sent, as the page shows it and Undo needs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nudged {
+    /// The CoderHelm user who asked for it (only they can undo it).
+    pub by_user: String,
+    /// Their GitHub login, named in the comment.
+    pub by_login: String,
+    /// Who was reminded.
+    pub to: String,
+    /// When (unix seconds).
+    pub at: i64,
+    /// The comment on the pull request.
+    pub comment_id: u64,
+    pub comment_url: String,
+}
+
+/// The reminder's words: polite, names who asked, says what is waiting,
+/// and how to stop it.
+pub fn nudge_text(to: &str, by: &str, waiting_for: &str) -> String {
+    let what = waiting_for.trim().trim_end_matches('.');
+    let what = if what.is_empty() {
+        "it's waiting on you".to_string()
+    } else {
+        let mut c = what.chars();
+        match c.next() {
+            Some(f) => format!("{}{}", f.to_lowercase(), c.as_str()),
+            None => String::new(),
+        }
+    };
+    format!(
+        "Hi @{to}, a friendly reminder from @{by}: this pull request is waiting on you ({what}). \
+         No rush if it's already on your list, and thank you!\n\n\
+         <sub>Sent by CoderHelm when @{by} pressed Nudge. One reminder a day at most; @{by} can undo it.</sub>"
+    )
+}
+
+/// Whether a nudge can go: the pull request is the person's own, waiting on
+/// one other person (not a team, CoderHelm or a check).
+pub fn nudge_target(turn: &str, next_from: &[String], me: &str) -> Option<String> {
+    if turn != "person" {
+        return None;
+    }
+    next_from
+        .iter()
+        .find_map(|f| f.strip_prefix("person:"))
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(me))
+        .map(str::to_string)
 }
 
 // ── The person's own settings ───────────────────────────────────────────────
@@ -411,8 +505,106 @@ pub struct TicketFacts {
     /// empty.
     pub repo_source: String,
     /// Whether the (single) repository has tests CoderHelm can run, when
-    /// known.
+    /// known ([`tests_signal`]).
     pub tests: Option<bool>,
+    /// What was found, in words, for the "why" line.
+    pub tests_why: String,
+}
+
+// ── Tests, read from the repository ─────────────────────────────────────────
+
+/// What a repository holds for tests, read from its default branch: the
+/// test step its CI runs and its test files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoTests {
+    /// The first test command CI runs (`test_env`), if any.
+    pub command: Option<String>,
+    /// The workflow and job it is in.
+    pub ci: String,
+    /// The test files (`setup::facts::is_test_path`), at most [`TEST_PATHS_KEPT`].
+    pub test_paths: Vec<String>,
+}
+
+pub const TEST_PATHS_KEPT: usize = 5_000;
+
+/// Reads a repository's tests from its workflow files (`(path, text)`) and
+/// its file tree.
+pub fn repo_tests(workflows: &[(String, String)], tree: &[String]) -> RepoTests {
+    let env = crate::test_env::from_workflows(workflows, tree);
+    RepoTests {
+        command: env
+            .as_ref()
+            .and_then(|e| e.test.first().cloned())
+            .filter(|c| !c.trim().is_empty()),
+        ci: env.map(|e| e.source).unwrap_or_default(),
+        test_paths: tree
+            .iter()
+            .filter(|p| crate::setup::facts::is_test_path(p))
+            .take(TEST_PATHS_KEPT)
+            .cloned()
+            .collect(),
+    }
+}
+
+/// The test files beside the files a ticket names: in the same folder, a
+/// `__tests__` or `tests` folder next to it, or named after it.
+pub fn tests_near(rt: &RepoTests, named: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in named {
+        let f = f.trim_start_matches("./");
+        let (dir, file) = f.rsplit_once('/').unwrap_or(("", f));
+        let stem = file.split('.').next().unwrap_or(file).to_ascii_lowercase();
+        for t in &rt.test_paths {
+            let (tdir, tfile) = t.rsplit_once('/').unwrap_or(("", t.as_str()));
+            let beside = tdir == dir
+                || tdir == format!("{dir}/__tests__").trim_start_matches('/')
+                || tdir == format!("{dir}/tests").trim_start_matches('/');
+            let named_after =
+                !stem.is_empty() && tfile.to_ascii_lowercase().starts_with(&format!("{stem}."));
+            if (beside || named_after) && !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+    }
+    out.sort();
+    out.truncate(5);
+    out
+}
+
+/// Whether a repository has tests CoderHelm can run, and why, from what was
+/// read. `None` when the repository wasn't read.
+pub fn tests_signal(
+    repo: &str,
+    rt: Option<&RepoTests>,
+    named: &[String],
+) -> (Option<bool>, String) {
+    let Some(rt) = rt else {
+        return (None, String::new());
+    };
+    let near = tests_near(rt, named);
+    let near_words = match near.as_slice() {
+        [] => String::new(),
+        [one] => format!(", with {one} beside the files the ticket names"),
+        [first, rest @ ..] => format!(
+            ", with {first} and {} more beside the files the ticket names",
+            rest.len()
+        ),
+    };
+    match &rt.command {
+        Some(c) => (
+            Some(true),
+            format!("Tests run in {repo}'s CI (`{c}`){near_words}"),
+        ),
+        None if !rt.test_paths.is_empty() => (
+            Some(true),
+            format!(
+                "{repo} has {} test file{}{near_words}; CI runs none of them",
+                rt.test_paths.len(),
+                if rt.test_paths.len() == 1 { "" } else { "s" }
+            ),
+        ),
+        None => (Some(false), String::new()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -789,7 +981,11 @@ pub fn fit(t: &TicketFacts) -> Fit {
         )),
     }
     match (t.tests, repo_one) {
-        (Some(true), true) => why.push(format!("Tests exist in {}", t.repos[0])),
+        (Some(true), true) => why.push(if t.tests_why.is_empty() {
+            format!("Tests exist in {}", t.repos[0])
+        } else {
+            t.tests_why.clone()
+        }),
         (Some(false), true) => missing.push(format!(
             "{} has no tests CoderHelm can run, so the change can't be proven",
             t.repos[0]
@@ -1291,6 +1487,113 @@ mod tests {
     const AC: &str = "The refund email links to the help page.\n\nAcceptance criteria\n- [ ] The link opens /help/refunds\n\nChange web/src/emails/refund.tsx";
 
     #[test]
+    fn tests_are_read_from_the_repo_and_found_beside_the_named_files() {
+        let tree: Vec<String> = [
+            "src/checkout/Note.tsx",
+            "src/checkout/Note.test.tsx",
+            "src/emails/__tests__/confirmation.test.ts",
+            "src/emails/confirmation.html",
+            "README.md",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rt = RepoTests {
+            command: Some("npm test".into()),
+            ci: "ci.yml test".into(),
+            test_paths: tree
+                .iter()
+                .filter(|p| crate::setup::facts::is_test_path(p))
+                .cloned()
+                .collect(),
+        };
+        assert_eq!(
+            tests_near(
+                &rt,
+                &[
+                    "src/checkout/Note.tsx".into(),
+                    "src/emails/confirmation.html".into()
+                ]
+            ),
+            vec![
+                "src/checkout/Note.test.tsx",
+                "src/emails/__tests__/confirmation.test.ts"
+            ]
+        );
+        let (has, why) = tests_signal("acme/web", Some(&rt), &["src/checkout/Note.tsx".into()]);
+        assert_eq!(has, Some(true));
+        assert_eq!(
+            why,
+            "Tests run in acme/web's CI (`npm test`), with src/checkout/Note.test.tsx beside the files the ticket names"
+        );
+        let files_only = RepoTests {
+            command: None,
+            ..rt.clone()
+        };
+        let (has, why) = tests_signal("acme/web", Some(&files_only), &[]);
+        assert_eq!(has, Some(true));
+        assert!(why.ends_with("CI runs none of them"), "{why}");
+        let (has, _) = tests_signal("acme/web", Some(&RepoTests::default()), &[]);
+        assert_eq!(has, Some(false));
+        assert_eq!(tests_signal("acme/web", None, &[]).0, None);
+    }
+
+    #[test]
+    fn a_nudge_names_who_asked_what_waits_and_how_to_undo() {
+        let t = nudge_text("mara", "dana-ortiz", "Review requested.");
+        assert!(t.starts_with("Hi @mara, a friendly reminder from @dana-ortiz"));
+        assert!(t.contains("(review requested)"));
+        assert!(t.contains("@dana-ortiz can undo it"));
+        assert!(nudge_text("mara", "dana-ortiz", "").contains("(it's waiting on you)"));
+        assert_eq!(nudge_sk("Acme/Web", 482), "FORYOU#NUDGE#acme/web#482");
+    }
+
+    #[test]
+    fn only_one_other_person_can_be_nudged() {
+        let from = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            nudge_target("person", &from(&["person:mara"]), "dana-ortiz").as_deref(),
+            Some("mara")
+        );
+        assert_eq!(
+            nudge_target("person", &from(&["team:acme/web"]), "dana-ortiz"),
+            None
+        );
+        assert_eq!(
+            nudge_target("coderhelm", &from(&["person:mara"]), "dana-ortiz"),
+            None
+        );
+        assert_eq!(
+            nudge_target("person", &from(&["person:Dana-Ortiz"]), "dana-ortiz"),
+            None
+        );
+    }
+
+    #[test]
+    fn where_a_match_was_seen_is_a_few_real_ticket_keys() {
+        let keys: Vec<String> = [
+            "BOOK-12",
+            "BOOK-3",
+            "not a key",
+            "BOOK-12",
+            "B-",
+            "-1",
+            "BOOK-7",
+            "BOOK-8",
+            "BOOK-9",
+            "BOOK-10",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let shown = seen_on_shown(&keys);
+        assert_eq!(shown.len(), SEEN_ON_KEEP);
+        assert!(shown.iter().all(|k| is_ticket_key(k)));
+        assert!(!is_ticket_key("book-1"));
+        assert!(is_ticket_key("WEB2-42"));
+    }
+
+    #[test]
     fn a_code_is_signed_for_its_team_and_typed_loosely() {
         let (code, sk) = issue_code(SECRET, "TEAM#a", [1, 2, 3, 4, 5]);
         assert_eq!(code.len(), 19, "{code}");
@@ -1327,6 +1630,7 @@ mod tests {
     #[test]
     fn email_alone_is_only_a_suggestion_and_never_a_guess() {
         let u = |id: &str, email: &str, linked: bool| SeenJiraUser {
+            seen_on: vec![],
             account_id: id.into(),
             name: "Dana Ortiz".into(),
             email: email.into(),

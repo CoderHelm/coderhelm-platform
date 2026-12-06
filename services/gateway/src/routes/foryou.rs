@@ -538,24 +538,6 @@ pub fn repo_hints(
     }
 }
 
-/// Repositories whose pull requests run a test check, with that check's
-/// name (from the records' check attempts).
-pub fn test_checks(recs: &[common::pr_record::PrRecord]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for r in recs {
-        for c in &r.check_attempts {
-            let n = c.name.to_ascii_lowercase();
-            if ["test", "spec", "jest", "pytest", "vitest", "e2e"]
-                .iter()
-                .any(|w| n.contains(w))
-            {
-                out.entry(r.repo.clone()).or_insert_with(|| c.name.clone());
-            }
-        }
-    }
-    out
-}
-
 /// A run's stage on the page's bar.
 pub fn stage_of(item: &Item) -> (&'static str, String) {
     let status = st(item, "status");
@@ -568,6 +550,24 @@ pub fn stage_of(item: &Item) -> (&'static str, String) {
         "feedback" | "fix_round" => ("coding", "Addressing review".into()),
         _ => ("coding", "Coding".into()),
     }
+}
+
+/// Whether the row's pull request can be nudged, and the nudge already sent.
+fn nudge_of(row: &Row, v: &Viewer, nudges: &BTreeMap<String, foryou::Nudged>) -> Value {
+    let me = v.github.as_deref().unwrap_or_default();
+    let to = foryou::nudge_target(&row.turn, &row.next.from, me);
+    let key = format!("{}#{}", row.repo.to_ascii_lowercase(), row.number);
+    let sent = nudges.get(&key).map(|n| {
+        json!({
+            "to": n.to,
+            "by": n.by_login,
+            "at": n.at,
+            "mine": n.by_user == v.user,
+            "comment_url": n.comment_url,
+            "until": n.at + foryou::NUDGE_SECS as i64,
+        })
+    });
+    json!({"to": to, "sent": sent})
 }
 
 fn first_person(from: &[String]) -> Option<String> {
@@ -600,8 +600,8 @@ fn pr_href(row: &Row, action: &str) -> String {
                 row.number
             );
             match row.coderhelm.as_ref().and_then(|c| c.run_id.clone()) {
-                Some(run) => format!("/inbox/pr?{q}&run={}", urlencoding::encode(&run)),
-                None => format!("/inbox/pr?{q}"),
+                Some(run) => format!("/foryou/pr?{q}&run={}", urlencoding::encode(&run)),
+                None => format!("/foryou/pr?{q}"),
             }
         }
         "Open checks" => format!("{}/checks", row.url),
@@ -632,6 +632,11 @@ pub struct Input<'a> {
     pub team_repos: &'a [String],
     pub layout: foryou::Layout,
     pub now: i64,
+    /// What each sprint ticket's repository holds for tests, read from it
+    /// (`foryou_tests`).
+    pub repo_tests: &'a BTreeMap<String, foryou::RepoTests>,
+    /// Live nudges by `repo#number` (`foryou_nudge`).
+    pub nudges: &'a BTreeMap<String, foryou::Nudged>,
 }
 
 /// The page, for one person, from what was read. Changes `prefs` only in
@@ -722,6 +727,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     "by_coderhelm": by_coderhelm,
                     "href": row.url,
                     "nudge_href": row.url,
+                    "nudge": nudge_of(row, v, input.nudges),
                     "pr": {"repo": row.repo, "number": row.number},
                 });
                 place("waiting", item, &since, &mut later);
@@ -798,7 +804,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 let href = if run_id.is_empty() {
                     n.link.clone()
                 } else {
-                    format!("/inbox/answer?run={}", urlencoding::encode(&run_id))
+                    format!("/foryou/answer?run={}", urlencoding::encode(&run_id))
                 };
                 let item = json!({
                     "key": format!("run:{run_id}"),
@@ -910,7 +916,6 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     }
 
     // The sprint, with a fit per ticket.
-    let tests = test_checks(input.records);
     let mut sprint_tickets: Vec<Value> = Vec::new();
     let mut facts: Vec<(SprintTicket, foryou::Fit, TicketFacts)> = Vec::new();
     for t in &tickets {
@@ -967,8 +972,17 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             points: t.points,
             repos: repos.clone(),
             repo_source: source.into(),
-            tests: (repos.len() == 1 && tests.contains_key(&repos[0])).then_some(true),
+            tests: None,
+            tests_why: String::new(),
         };
+        let mut tf = tf;
+        if repos.len() == 1 {
+            let named = foryou::named_files(&t.description);
+            let (has, why) =
+                foryou::tests_signal(&repos[0], input.repo_tests.get(&repos[0]), &named);
+            tf.tests = has;
+            tf.tests_why = why;
+        }
         let fit = (t.category == "new" && delegated.is_none()).then(|| foryou::fit(&tf));
         let pr_note = input
             .rows
@@ -1094,12 +1108,6 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 href: None,
             })
             .collect();
-        if let Some(c) = tests.get(&repo) {
-            evidence.push(Evidence {
-                text: format!("{repo} runs the check {c} on its pull requests"),
-                href: None,
-            });
-        }
         if !t.sprint_name.is_empty() {
             evidence.push(Evidence {
                 text: format!(
@@ -1389,7 +1397,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
 
     // Accounts.
     let suggestion = foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
-        json!({"account_id": u.account_id, "name": u.name, "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
+        json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
     });
     let jira_state = match (&v.jira, &reads.sprint) {
         (Some(_), _) => "linked",
@@ -1506,6 +1514,26 @@ pub async fn get_for_you(
         jira_name,
     };
     let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
+    let single: Vec<String> = match &reads.sprint {
+        Sprint::Ok(list) => {
+            let mut v: Vec<String> = list
+                .iter()
+                .map(sprint_ticket)
+                .filter_map(|t| {
+                    let (r, _) = repo_hints(&t, &team_repos, &reads.runs);
+                    (r.len() == 1).then(|| r[0].clone())
+                })
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        }
+        _ => Vec::new(),
+    };
+    let (repo_tests, nudges) = tokio::join!(
+        super::foryou_tests::for_repos(&state, &claims.team_id, &single),
+        super::foryou_nudge::live(&state, &claims.team_id),
+    );
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();
@@ -1519,6 +1547,8 @@ pub async fn get_for_you(
                 team_repos: &team_repos,
                 layout,
                 now: t,
+                repo_tests: &repo_tests,
+                nudges: &nudges,
             },
             &mut prefs,
         );

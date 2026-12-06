@@ -97,6 +97,8 @@ pub fn page(v: &Viewer, rows: &[Row], records: &[PrRecord], r: &Reads, prefs: &m
             ],
             layout: prefs.layout.normalized(),
             now: NOW,
+            repo_tests: &BTreeMap::new(),
+            nudges: &BTreeMap::new(),
         },
         prefs,
     )
@@ -173,7 +175,7 @@ fn needs_are_grouped_by_whose_turn_it_is_and_counted() {
     assert!(out["needs"]["reviews"][0]["action"]["href"]
         .as_str()
         .unwrap()
-        .starts_with("/inbox/pr?repo=acme%2Fweb&number=482"));
+        .starts_with("/foryou/pr?repo=acme%2Fweb&number=482"));
     assert_eq!(keys(&out["needs"]["returned"]), vec!["pr:acme/api#479"]);
     assert_eq!(
         out["needs"]["returned"][0]["action"]["label"],
@@ -282,7 +284,7 @@ fn coderhelm_asks_come_from_gather_with_their_question() {
         asks[0]["why"],
         "CoderHelm asks: Should counts stored as 2.5 round down to 2 or up to 3?"
     );
-    assert_eq!(asks[0]["action"]["href"], "/inbox/answer?run=01RUN");
+    assert_eq!(asks[0]["action"]["href"], "/foryou/answer?run=01RUN");
     assert_eq!(asks[1]["label"], "Plan to approve");
     assert_eq!(asks[1]["action"]["label"], "Review plan");
 }
@@ -558,12 +560,17 @@ fn an_unlinked_person_gets_a_suggestion_never_a_link() {
         name: "Dana Ortiz".into(),
         email: "dana@example.com".into(),
         linked: false,
+        seen_on: vec!["BOOK-112".into()],
     }];
     let mut v = dana();
     v.jira = None;
     let mut p = Prefs::default();
     let out = page(&v, &[], &[], &r, &mut p);
     assert_eq!(out["accounts"]["jira"]["state"], "not_linked");
+    assert_eq!(
+        out["accounts"]["jira"]["suggestion"]["seen_on"],
+        json!(["BOOK-112"])
+    );
     assert_eq!(out["accounts"]["jira"]["suggestion"]["name"], "Dana Ortiz");
     assert_eq!(out["sprint"]["state"], "not_linked");
     assert!(out["sprint"]["tickets"].as_array().unwrap().is_empty());
@@ -624,4 +631,129 @@ fn repositories_are_known_from_a_label_the_ticket_or_past_runs() {
         repo_hints(&t(&[], ""), &repos, &runs[..1]),
         (Vec::new(), "")
     );
+}
+
+fn page_with(
+    rows: &[Row],
+    r: &Reads,
+    repo_tests: &BTreeMap<String, foryou::RepoTests>,
+    nudges: &BTreeMap<String, foryou::Nudged>,
+) -> Value {
+    let mut prefs = Prefs::default();
+    build(
+        &Input {
+            viewer: &dana(),
+            rows,
+            records: &[],
+            reads: r,
+            team_repos: &["acme/web".to_string()],
+            layout: prefs.layout.normalized(),
+            now: NOW,
+            repo_tests,
+            nudges,
+        },
+        &mut prefs,
+    )
+}
+
+#[test]
+fn a_waiting_pull_request_offers_a_nudge_to_the_one_person_and_shows_one_sent() {
+    let rows = vec![
+        row(
+            "acme/api",
+            477,
+            "dana-ortiz",
+            "needs_review",
+            "person",
+            &["person:mara"],
+        ),
+        row(
+            "acme/api",
+            478,
+            "dana-ortiz",
+            "needs_review",
+            "person",
+            &["team:acme/api"],
+        ),
+    ];
+    let none = BTreeMap::new();
+    let out = page_with(&rows, &reads(), &BTreeMap::new(), &none);
+    let by = |k: &str| {
+        out["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["key"] == k)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by("pr:acme/api#477")["nudge"]["to"], "mara");
+    assert!(by("pr:acme/api#477")["nudge"]["sent"].is_null());
+    assert!(
+        by("pr:acme/api#478")["nudge"]["to"].is_null(),
+        "a team has no one person to nudge"
+    );
+
+    let mut sent = BTreeMap::new();
+    sent.insert(
+        "acme/api#477".to_string(),
+        foryou::Nudged {
+            by_user: dana().user,
+            by_login: "dana-ortiz".into(),
+            to: "mara".into(),
+            at: NOW - 600,
+            comment_id: 9,
+            comment_url: "https://github.com/acme/api/pull/477#issuecomment-9".into(),
+        },
+    );
+    let out = page_with(&rows, &reads(), &BTreeMap::new(), &sent);
+    let w = out["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["key"] == "pr:acme/api#477")
+        .cloned()
+        .unwrap();
+    assert_eq!(w["nudge"]["sent"]["to"], "mara");
+    assert_eq!(w["nudge"]["sent"]["mine"], true);
+    assert_eq!(w["nudge"]["sent"]["until"], NOW - 600 + 86_400);
+}
+
+#[test]
+fn the_tests_signal_comes_from_the_repository_not_check_names() {
+    let mut r = reads();
+    r.sprint = Sprint::Ok(vec![ticket(
+        "BOOK-118",
+        "Fix the broken help link in the refund email",
+        "Acceptance criteria\n- [ ] The link opens /help/refunds\nChange web/src/emails/refund.tsx\nRepo: acme/web",
+        1.0,
+        "new",
+        &["coderhelm:acme/web"],
+    )]);
+    let mut tests = BTreeMap::new();
+    tests.insert(
+        "acme/web".to_string(),
+        foryou::RepoTests {
+            command: Some("npm test".into()),
+            ci: "ci.yml test".into(),
+            test_paths: vec!["web/src/emails/refund.test.tsx".into()],
+        },
+    );
+    let out = page_with(&[], &r, &tests, &BTreeMap::new());
+    let why = out["sprint"]["tickets"][0]["fit"]["why"].to_string();
+    assert!(
+        why.contains("Tests run in acme/web's CI (`npm test`)"),
+        "{why}"
+    );
+    assert!(why.contains("web/src/emails/refund.test.tsx"), "{why}");
+
+    let mut none = BTreeMap::new();
+    none.insert("acme/web".to_string(), foryou::RepoTests::default());
+    let out = page_with(&[], &r, &none, &BTreeMap::new());
+    let missing = out["sprint"]["tickets"][0]["fit"]["missing"].to_string();
+    assert!(
+        missing.contains("has no tests CoderHelm can run"),
+        "{missing}"
+    );
+    assert_ne!(out["sprint"]["tickets"][0]["fit"]["band"], "good");
 }
