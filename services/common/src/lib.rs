@@ -247,6 +247,7 @@ pub mod diff_shape;
 /// Each ticket criterion mapped to an end-to-end test and proven both
 /// ways: failing on staging, passing on the preview.
 pub mod e2e_proof;
+pub mod foryou;
 #[cfg(test)]
 mod model_call_sites;
 /// Which pull requests CoderHelm may push to, edit or close: its own.
@@ -262,6 +263,7 @@ pub mod plan_dependents;
 pub mod plan_repos;
 pub mod plan_state;
 pub mod plan_sync;
+pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;

@@ -1,0 +1,93 @@
+# For you
+
+One person's own page in the dashboard: what needs them now (grouped by whose turn it is), their open sprint with a fit band per ticket, what CoderHelm is doing for them, their pull requests waiting on others, Later, three private numbers, and suggestions. The dashboard's **For you** page reads it from `GET /api/foryou`.
+
+## Who it is for
+
+Every route reads the session's team and the session's user. None takes a user, an email or a login (`docs/incidents/ya_for_you_is_only_yours.md`).
+
+- **GitHub**: the login on the session (`claims.github_login`), set by GitHub sign-in.
+- **Jira**: the account the person linked themselves. On the dashboard, `POST /api/foryou/link/jira` makes a one-time code (16 characters, signed for the team, 15 minutes, stored by its hash under `FORYOU#CODE#`). In Jira, the app's **Link my CoderHelm account** issue action (`coderhelm-jira/src/link.js`) sends it with the account id Forge gives for the person who opened it, to `POST /webhooks/jira-link`, proven by the site's Forge secret. The code is checked against its signature first, then used up in the same delete that reads it. The link is two rows on the settings table: `FORYOU#JIRA#<user>` (the account id) and `linked_user` on the account's own `JIRAUSER#<accountId>` row. An account is linked to one person at a time. `DELETE /api/foryou/link/jira` removes both.
+- **Self-hosted installs**: the code is made, checked and kept on the install, where the people are. When the Jira site's app was set up with an install's id, `POST /webhooks/jira-link` forwards the request to that install unchanged (the install checks the Forge secret itself); when a hosted team's site is linked to an install, CoderHelm checks the site's Forge secret, removes it, and forwards the request signed. Either way it is sent once and the install's answer is handed back to the Jira screen (`hybrid::relay_now`, never queued for a retry); the install takes it as a `jira` relay event `link` or `site_link` (`hybrid_install::intake`) and links with `foryou_link::link_with_code`.
+- An email never makes a link. A Jira user seen with the person's sign-in email, linked to nobody, is offered as "Is this you?" (`common::foryou::identity_suggestion`); yes starts the code flow, `POST /api/foryou/link/jira/not-me` stops asking. The suggestion names the tickets the account was seen on (`seen_on`, the first few keys, kept on its `JIRAUSER#` row by the Jira webhook). Chat's "what needs me" (`chat_work_needs::gather`) reads the same link and nothing else.
+
+## What it reads (nothing forked)
+
+- **Pull requests**: the records `GET /api/prs` reads (`prs::read_all`, `pr_view::rows`, the state from `pr_needs::decide`), grouped by `common::foryou::pr_group`: reviews asked of you, your pull requests (and CoderHelm's for you) returned to you, and yours waiting on someone else. No GitHub calls.
+- **Runs, held tool calls, Jira mentions and assigned tickets**: `chat_work_needs::gather`, with the runs read once and the linked account passed in, GitHub left to the records.
+- **The open sprint**: the Jira app's get-issues trigger with `{ "sprint": { "account_id" } }`. The app runs as itself, so the account id is written into the JQL: `assignee = "<id>" AND sprint in openSprints() AND statusCategory != Done ORDER BY rank ASC`. Story points and the sprint field are found per site by type (`fieldIds`). An app without the mode answers without `sprint`: the page says the site's app is older.
+- **History**: `pr_history::all_since` (90 days), for the review turnaround and the files a person changed.
+- **Tests, from the repository**: for each sprint ticket's single repository (at most six a page), the file tree of its default branch and up to eight workflow files, through the team's GitHub app (`foryou_tests`, kept ten minutes per installation and repository). The test step CI runs comes from `common::test_env`, the test files from `setup::facts::is_test_path`; `common::foryou::tests_signal` says which, and the test files beside the files the ticket names.
+- The heavy reads are kept 30 seconds per installation, team and user (`foryou::READS`); the person's settings are read fresh.
+
+## The fit bands
+
+`common::foryou::fit`, a checklist with reasons and what is missing, never a percentage:
+
+- **Not suggested**: on the exclude list by title, type, labels or components (security, auth and permissions, personal data, incidents, production-critical, highest priority, three or more repositories), 8 points or more, or neither a repository nor acceptance criteria.
+- **Good fit**: acceptance criteria, one repository known (a `coderhelm:<owner/repo>` label, a repository the ticket names, or where the project's earlier runs went), 3 points or less (or a short description with no estimate), files or an area named, and tests not known to be missing (a repository read with neither a CI test step nor test files has none CoderHelm can run).
+- **Maybe (plan first)**: the rest.
+
+## Give to CoderHelm
+
+- `GET /api/foryou/give?key=` previews: the fit, the repositories, the files named, the criteria, and the plan the ticket's newest run wrote (`plan.view`, from its `tasks.md` and `design.md`), or what happens when there is none yet.
+- `POST /api/foryou/give {key, plan_first}` (the "runs" capability) accepts only a ticket in the person's own open sprint, writes `FORYOU#GIVE#<ticket>` (the owner, their Jira account, `plan_first`), and asks the Jira app (`{ "give": { key, label, account_id } }`) to add the team's trigger label. The app checks the ticket is assigned to that account first. Jira sends the change like any label, and the run starts on the label path (`jira_webhook::ticket_triggers`); `foryou_give::owner_for_event` credits the person who gave it as the requester, once, within 15 minutes. CoderHelm is the delegate; the ticket stays assigned to the person. Answered `202` at once.
+- With `plan_first`, the worker stops once the plan passes its checks and asks `common::foryou::PLAN_QUESTION`. The stop judge settles it by rule (`Picture::plan_first_for`, `PersonOnly::PlanApproval`): no model call, no default, no deadline. This is the plan-only mode: the run plans, saves the plan and codes nothing. `GET /api/foryou/plan?run=` returns the plan as written (`common::plan_view`: the steps per repository with what is done, the files it names, its test steps) and, while the run waits, the question to answer (`awaiting_ok`). Approving it ("Approve the plan and start coding", `POST /api/runs/:id/answer`) starts the next run on that same plan (`resume_from`), which codes and marks the give approved; asking for a change plans again with the words given.
+- The same `GET /api/foryou/plan` is the step checklist of a run at work: the implement pass ticks `- [x]` as it goes.
+
+## Nudge
+
+`POST /api/foryou/nudge {repo, number}` reminds the one person a pull request of yours waits on, as a GitHub comment that @mentions them and names who asked ("Hi @mara, a friendly reminder from @dana-ortiz ... @dana-ortiz can undo it", `common::foryou::nudge_text`). The pull request, the turn and the person are read again from the team's records; a team, CoderHelm or a check is never nudged. One per pull request a day: `FORYOU#NUDGE#<repo>#<number>` claimed with a `ttl` (`common::claim`). `DELETE` with the same body (only by whoever sent it) deletes the comment and frees the day. Team Slack channels are webhooks, which can neither mention a person nor take a message back, so they aren't used. Each waiting row carries `nudge {to, sent}`.
+
+## Suggestions
+
+One per row, on a new or changed item only (`common::foryou::reconcile`):
+
+- **give**: a good-fit ticket in the sprint. The basis is the ticket's text, estimate, status and repositories.
+- **review**: an open pull request in its first review with no reviewer asked, in files the person changed in at least two of their merged pull requests. Accepting asks GitHub to add them as a reviewer (`POST /api/foryou/suggestions {action: "accept"}`).
+
+A suggestion stays about a week when nothing changes, then rests. A changed basis withdraws the old one with its reason; one no longer computed is withdrawn once with why ("Someone else picked it up: @mara took the review of acme/web#478"). Dismissing is one click; a reason then does one fixed thing (`DISMISS_REASONS`): already handled (hidden until the basis changes), not now (tomorrow 9:00), not me (never for that target), don't suggest this kind (the kind is muted until turned back on in Customize). Snooze: later today, tomorrow, after the sprint. Undo reverses the last change and its reason.
+
+## The person's settings
+
+`FORYOU#USER#<user>` holds the layout (section order, hidden sections, the right side's cards, the landing page), snoozed and done items, the last change per key for Undo, the suggestions shown with their basis, muted kinds, "not me" targets, and "Is this you?" answers. Written with a version check. `PUT /api/foryou/prefs`, `POST /api/foryou/items {key, action: snooze|done|undo}`, `POST /api/foryou/suggestions {key, action: dismiss|reason|snooze|undo|accept}`.
+
+## GET /api/foryou
+
+```json
+{
+  "viewer": {"name": "Dana Ortiz", "github": "dana-ortiz"},
+  "header": {"needs": 6, "working": 2, "waiting": 3},
+  "needs": {
+    "reviews": [NeedItem], "suggested_reviews": [NeedItem], "returned": [NeedItem], "asks": [NeedItem]
+  },
+  "sprint": {"state": "ok|not_linked|not_connected|app_old|failed", "detail": "", "meta": {"name": "Sprint 24", "project": "ENG", "end_date": "...", "days_left": 6, "points": 21}, "tickets": [Ticket]},
+  "working": [{"run_id": "...", "ticket": "ENG-142", "repo": "acme/web", "title": "...", "started_at": "...", "stage": "planning|coding|ci|waiting", "stage_label": "CI", "note": "...", "waiting_on_you": false, "plan_first": false, "owner": "you", "delegate": "CoderHelm", "pr": {"url": "...", "number": "491"}, "href": "/runs/detail?id=..."}],
+  "waiting": [{"key": "pr:acme/api#477", "where": "acme/api#477", "title": "...", "next": {"who": "mara", "what": "needs review", "text": "...", "turn": "person"}, "since": "...", "by_coderhelm": false, "href": "...", "nudge_href": "...", "pr": {"repo": "acme/api", "number": 477}, "nudge": {"to": "mara", "sent": null}}],
+  "later": [{"key": "...", "later": "snoozed|not_in_sprint|fyi", "title": "...", "where": "...", "snoozed_until": "...", "href": "..."}],
+  "stats": {
+    "waiting_on_you": {"count": 6, "oldest": {"where": "acme/web#482", "since": "..."}},
+    "waiting_on_others": {"count": 3, "longest": {"where": "acme/api#477", "since": "..."}},
+    "review_turnaround": {"median_secs": 15000, "reviews": 9, "days": 28}
+  },
+  "suggestions": [Suggestion],
+  "suggestion_summary": {"count": 3, "kinds": [{"kind": "give", "count": 2, "text": "2 tickets CoderHelm can take"}], "top": [], "batch": {"kind": "give", "keys": ["WEB-42", "ENG-142"], "text": "Give both to CoderHelm"}},
+  "withdrawn": [{"key": "review:acme/web#478", "kind": "review", "target": "pr:acme/web#478", "text": "...", "withdrawn_reason": "..."}],
+  "accounts": {"github": {"state": "linked", "login": "dana-ortiz"}, "jira": {"state": "linked|not_linked|not_connected", "name": "Dana Ortiz", "suggestion": null}},
+  "prefs": {"layout": {"order": [], "rail": [], "hidden": [], "landing": ""}, "muted_kinds": []},
+  "synced_at": "...",
+  "sources": [{"name": "Jira", "read": "ok|failed|off|old", "detail": ""}]
+}
+```
+
+`NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|wait|approval|not_requested`), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`.
+
+`Ticket`: `key`, `title`, `url`, `status`, `status_category`, `points`, `type`, `repos`, `repo_source` (`label|ticket|history`), `fit {band, label, kind, why[], missing[], excluded}` (only on a ticket not started and not with CoderHelm), `delegated {run_id, status, stage, label, waiting_on_you, plan_first}` (`stage` `starting` or `not_started` before the run appears), `note`.
+
+`Suggestion`: `key`, `kind` (`give|review`), `target` (`ticket:ENG-142`, `pr:acme/billing#218`), `text`, `action`, `href`, `reason`, `evidence[] {text, href}`, `effect`, `effort`, `deadline`, `as_of`, `kind_words`, `dismiss_reasons[] {code, label, effect}`, `back_because`.
+
+The stats are the session's own; nothing else computes them, and no route reads another person's.
+
+## Permissions
+
+`GET /api/foryou` and the preview need "view". Settings, marks, suggestions and linking are the person's own ("own_account"). Giving a ticket needs "runs"; a nudge and its undo need "reviews". The plan needs "view", like the run page's.

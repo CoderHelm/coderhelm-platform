@@ -2783,6 +2783,83 @@ pub async fn relay_jira(
     Some(StatusCode::OK)
 }
 
+/// A Jira event the person waits on (For you's "Link my CoderHelm
+/// account"): sent to the install once, now, and its answer handed back,
+/// never queued for a retry (the person tries again). `event` is `link`
+/// (the Forge app was set up with the install's id; the install checks the
+/// Forge secret itself) or `site_link` (a hosted team's site linked to the
+/// install; CoderHelm checked the secret and removed it). The answer is the
+/// install's status, and its words on a refusal.
+pub async fn relay_now(
+    state: &AppState,
+    install_id: &str,
+    event: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let unreachable = (
+        StatusCode::BAD_GATEWAY,
+        "Your self-hosted CoderHelm couldn't be reached. Try again in a minute.".to_string(),
+    );
+    let Some(master) = master(state) else {
+        return unreachable;
+    };
+    if !sign::is_install_id(install_id) {
+        return unreachable;
+    }
+    let pk = relay::install_pk(install_id);
+    let mut d = Delivery::new(
+        Direction::Outbound,
+        relay::source_for("jira"),
+        &format!("jira.{event}"),
+        install_id,
+    );
+    d.payload_bytes = body.len();
+    let install = match load_install(state, install_id).await {
+        Ok(Some(i)) if i.verified() && i.integrations.iter().any(|x| x == "jira") => i,
+        _ => {
+            d.finish(Status::Failed, "Not linked", "relay_not_linked");
+            deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
+            return (
+                StatusCode::NOT_FOUND,
+                "This Jira site's self-hosted CoderHelm isn't linked for Jira any more.".into(),
+            );
+        }
+    };
+    let key = sign::relay_key(master, &install.id);
+    let origin = install.origin();
+    let attempt = relay::send(&relay::Forward {
+        origin: &origin,
+        install_id: &install.id,
+        relay_key: &key,
+        source: "jira",
+        event,
+        delivery_id: &d.id.clone(),
+        body,
+    })
+    .await;
+    let (code, words) = (attempt.code, attempt.error.clone());
+    d.push_attempt(attempt);
+    match code {
+        Some(c) if (200..300).contains(&c) => {
+            d.finish(Status::Handled, "Forwarded to the install", "")
+        }
+        _ => d.finish(
+            Status::Failed,
+            "The install refused or didn't answer",
+            "relay_failed",
+        ),
+    }
+    deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
+    match code {
+        Some(c) if (200..300).contains(&c) => (StatusCode::OK, String::new()),
+        Some(c) => (
+            StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_GATEWAY),
+            words,
+        ),
+        None => unreachable,
+    }
+}
+
 // ── Relay and broker deliveries for the install ──────────────────────────
 
 /// GET /hybrid/deliveries (signed): this install's relay and broker records,

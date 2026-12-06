@@ -529,7 +529,7 @@ mod tests {
             ("common/src/deliveries.rs", 2, "email(): the send's time, given by its caller; from_chat(): an attempt with the post's time"),
             ("common/src/webhooks/deliver.rs", 1, "new_record(): each send is an attempt with its time"),
             ("gateway/src/routes/github_webhook.rs", 1, "made at receipt; process() sets the handling time"),
-            ("gateway/src/routes/hybrid.rs", 4, "broker and relay records: attempts with their times, refusals from receipt, the token handout since the request"),
+            ("gateway/src/routes/hybrid.rs", 5, "broker and relay records: attempts with their times (a Jira link sent at once included), refusals from receipt, the token handout since the request"),
             ("gateway/src/routes/hybrid_install.rs", 2, "a refused forward since its arrival; name records: an untimed attempt"),
             ("gateway/src/routes/hybrid_email.rs", 1, "relay_delivery(): since the request"),
             ("gateway/src/routes/hybrid_jira.rs", 1, "relay forward: attempts with their times"),

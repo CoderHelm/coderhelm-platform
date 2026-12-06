@@ -127,6 +127,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "reviewer::open_prs",
             "prs::list_prs",
             "prs::get_pr",
+            "foryou::get_for_you",
+            "foryou_give::preview",
+            "foryou_plan::plan",
             "prs_overview::get_overview",
             "review_lessons::list_lessons",
             "learning::get_learning",
@@ -197,6 +200,12 @@ pub const CAPABILITIES: &[Capability] = &[
             "sign_in::app_verify",
             "sign_in::app_disable",
             "api::update_notification_prefs",
+            "foryou::put_prefs",
+            "foryou::mark_item",
+            "foryou::suggestion_act",
+            "foryou_link::make_code",
+            "foryou_link::unlink",
+            "foryou_link::not_me",
         ],
     },
     Capability {
@@ -283,6 +292,7 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "member",
         handlers: &[
             "run_start::start_run",
+            "foryou_give::give",
             "api::retry_run",
             "decisions::export_decisions",
             "run_answer::answer_run",
@@ -298,7 +308,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "reviews",
-        label: "Ask for a re-review, rate reviews, send release notes and release now",
+        label: "Ask for a re-review, nudge whoever your pull request waits on, rate reviews, send release notes and release now",
 
         short_label: "Act on reviews and releases",
         min_role: "member",
@@ -308,6 +318,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "reviewer::send_release",
             "reviewer::release_now",
             "reviewer::control_gate",
+            "foryou_nudge::nudge",
+            "foryou_nudge::undo",
         ],
     },
     Capability {
