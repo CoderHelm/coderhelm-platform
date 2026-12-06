@@ -132,7 +132,15 @@ impl PrSettings {
             }
             // Slack and Teams go to the team's own connected channels; email
             // to the members listed.
-            self.digest.to.retain(|a| !a.trim().is_empty());
+            // Stored trimmed, so an address typed with a space still
+            // matches the member it names.
+            self.digest.to = self
+                .digest
+                .to
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
             if self.digest.channel == "email"
                 && (self.digest.to.is_empty() || self.digest.to.len() > 20)
             {
@@ -230,6 +238,16 @@ pub async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_addresses_are_stored_trimmed() {
+        let mut s = PrSettings::default();
+        s.digest.enabled = true;
+        s.digest.channel = "email".into();
+        s.digest.to = vec![" octocat@acme.test ".into(), "  ".into()];
+        let s = s.validated().unwrap();
+        assert_eq!(s.digest.to, vec!["octocat@acme.test".to_string()]);
+    }
 
     #[test]
     fn the_defaults_mark_auth_payments_secrets_infra_and_migrations() {

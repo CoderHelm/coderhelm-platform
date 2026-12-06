@@ -116,6 +116,10 @@ async fn reconcile_runs(
     let mut n = 0;
     for h in hist
         .iter()
+        // A row with an outcome is settled for good: at close
+        // (`record_history`, gateway prs.rs) an outcome and cost are written
+        // only once every run was read and is over (`pr_runs::complete`),
+        // so a row with a run unread or still working at close comes here.
         .filter(|h| !h.run_ids.is_empty() && h.run_outcome.is_empty())
         .filter(|h| h.closed_at > now - 30 * 86_400)
         .take(200)
