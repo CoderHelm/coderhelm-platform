@@ -88,6 +88,7 @@ impl Decl {
                 "{DEP_TAG}{}",
                 serde_json::to_string(self).unwrap_or_default()
             )],
+            bundled_in: None,
         }
     }
 

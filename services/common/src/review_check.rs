@@ -310,14 +310,26 @@ const API: &str = "https://api.github.com";
 impl CheckCalls for TokenCalls<'_> {
     async fn create(&self, owner: &str, repo: &str, body: &Value) -> Result<u64, String> {
         let url = format!("{API}/repos/{owner}/{repo}/check-runs");
-        let out = self.send(self.http.post(url).json(body)).await?;
+        let out = self
+            .send(
+                self.http
+                    .post(url)
+                    .json(&crate::outbound_text::scrub_payload(body)),
+            )
+            .await?;
         out["id"]
             .as_u64()
             .ok_or_else(|| "check run created without an id".to_string())
     }
     async fn update(&self, owner: &str, repo: &str, id: u64, body: &Value) -> Result<(), String> {
         let url = format!("{API}/repos/{owner}/{repo}/check-runs/{id}");
-        self.send(self.http.patch(url).json(body)).await.map(|_| ())
+        self.send(
+            self.http
+                .patch(url)
+                .json(&crate::outbound_text::scrub_payload(body)),
+        )
+        .await
+        .map(|_| ())
     }
     async fn list(&self, owner: &str, repo: &str, head: &str) -> Result<Value, String> {
         let url = list_url(owner, repo, head);
