@@ -1373,6 +1373,19 @@ impl PrRecord {
         true
     }
 
+    /// One pull request from GitHub's REST list of open pull requests, read
+    /// at `read_at`: what fills a pull request the search answered as null.
+    /// Never reopens a closed record, and leaves a record an event wrote
+    /// after the read as it is. False when it changed nothing.
+    pub fn apply_rest_pr(&mut self, pr: &Value, read_at: i64) -> bool {
+        if self.known && (!self.is_open() || self.event_at > read_at) {
+            return false;
+        }
+        // Stamped at 0: a list read is not an event.
+        self.take_pr(pr, 0);
+        self.known
+    }
+
     /// What events also carry: identity, state, head, labels, requests,
     /// each person's latest review and the checks; each only when no event
     /// wrote it after the search was read.
@@ -2081,18 +2094,58 @@ pub struct FirstRead {
     pub repos_read: u32,
     pub done: bool,
     pub updated_at: i64,
+    /// Why it ended with nothing read, in words the page shows ("no
+    /// repositories to read", "GitHub is not connected"); empty when it read.
+    pub outcome: String,
 }
 
+/// The first read's ending when the team has no repositories stored.
+pub const NO_REPOSITORIES: &str = "no repositories to read";
+/// The first read's ending when CoderHelm can't reach the team's GitHub.
+pub const NOT_CONNECTED: &str = "GitHub is not connected";
+
 impl FirstRead {
-    /// What the API answers: `reading` until the read finished.
+    /// A read that ended with nothing to read: done, so the page says why
+    /// and stops asking, rather than reading forever.
+    pub fn ended(why: &str, now: i64) -> FirstRead {
+        FirstRead {
+            asked_at: now,
+            done: true,
+            updated_at: now,
+            outcome: why.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// What the API answers: `reading` until the read finished, and why it
+    /// ended with nothing read when it did.
     pub fn json(&self) -> Value {
         serde_json::json!({
             "reading": !self.done,
             "repos_read": self.repos_read.min(self.repos_total),
             "repos_total": self.repos_total,
             "done": self.done,
+            "outcome": (!self.outcome.is_empty()).then_some(&self.outcome),
         })
     }
+}
+
+/// Pure: a search page GitHub answered whole: no pull request came back
+/// null, and every error names one field of one node (a refused field,
+/// already taken out by [`strip_refused`], its node kept). Anything else
+/// means pull requests may be missing from the page, so the listing is not
+/// complete and nothing may be pruned from it.
+pub fn page_whole(data: &Value, errors: &[Value]) -> bool {
+    let nulls = data["search"]["nodes"]
+        .as_array()
+        .is_some_and(|n| n.iter().any(Value::is_null));
+    let unexplained = errors.iter().any(|e| {
+        let p = e["path"].as_array();
+        !p.is_some_and(|p| {
+            p.len() >= 4 && p[0] == "search" && p[1] == "nodes" && p[2].is_u64() && p[3].is_string()
+        })
+    });
+    !nulls && !unexplained
 }
 
 /// Pure: the page should ask for the first read now: it never finished, and
@@ -2841,6 +2894,70 @@ mod tests {
         r.open_threads = 0;
         let n = pr_needs::decide("acme/web", &r.facts());
         assert_eq!(n.state, pr_needs::State::Unknown, "{n:?}");
+    }
+
+    #[test]
+    fn a_page_with_a_null_pull_request_is_never_whole() {
+        let mut n = node("OPEN", "APPROVED");
+        n["reviewThreads"] = Value::Null;
+        // A refused field, its node kept: whole once the field is taken out.
+        let (mut d, errors) = split_graphql(forbidden(vec![n.clone()], "reviewThreads")).unwrap();
+        strip_refused(&mut d, &errors);
+        assert!(page_whole(&d, &errors));
+        // A node GitHub nulled (a timeout, a limit, a non-null field refused).
+        let nulled = json!({"data": {"search": {"pageInfo": {"hasNextPage": false},
+            "nodes": [n, null]}},
+            "errors": [{"type": "FORBIDDEN", "path": ["search", "nodes", 1, "commits"],
+                "message": "Resource not accessible by integration"}]});
+        let (mut d, errors) = split_graphql(nulled).unwrap();
+        strip_refused(&mut d, &errors);
+        assert!(
+            !page_whole(&d, &errors),
+            "a null pull request may be missing"
+        );
+        // An error that names no node's field.
+        let odd = json!({"data": {"search": {"nodes": []}},
+            "errors": [{"type": "MAX_NODE_LIMIT_EXCEEDED", "message": "too many"}]});
+        let (d, errors) = split_graphql(odd).unwrap();
+        assert!(!page_whole(&d, &errors));
+    }
+
+    #[test]
+    fn the_rest_list_fills_a_pull_request_but_never_undoes_one() {
+        let pr = opened()["pull_request"].clone();
+        let mut r = PrRecord::new("acme/web", 318);
+        assert!(r.apply_rest_pr(&pr, NOW));
+        assert!(r.known && r.is_open());
+        assert_eq!(r.requested, vec!["mara"]);
+        assert!(
+            r.sync_may(Field::Title, NOW + 1),
+            "a list read is not an event"
+        );
+        // Closed by an event: the open list never reopens it.
+        let mut closed = opened();
+        closed["action"] = json!("closed");
+        closed["pull_request"]["state"] = json!("closed");
+        r.apply_event("pull_request", &closed, NOW + 10);
+        assert!(!r.apply_rest_pr(&pr, NOW + 20));
+        assert_eq!(r.status, "closed");
+        // An event after the list was read wins.
+        let mut r = PrRecord::new("acme/web", 318);
+        r.apply_event("pull_request", &opened(), NOW);
+        assert!(!r.apply_rest_pr(&pr, NOW - 30));
+    }
+
+    #[test]
+    fn a_first_read_with_nothing_to_read_ends_and_says_why() {
+        let f = FirstRead::ended(NO_REPOSITORIES, NOW);
+        assert!(!first_read_due(Some(&f), NOW + 86_400), "never asked again");
+        let j = f.json();
+        assert_eq!(j["reading"], false, "never shown as reading");
+        assert_eq!(j["outcome"], NO_REPOSITORIES);
+        assert_eq!(
+            FirstRead::ended(NOT_CONNECTED, NOW).json()["outcome"],
+            NOT_CONNECTED
+        );
+        assert!(FirstRead::default().json()["outcome"].is_null());
     }
 
     #[test]

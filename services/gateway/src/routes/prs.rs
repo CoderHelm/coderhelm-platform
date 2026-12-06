@@ -735,7 +735,11 @@ pub(crate) async fn first_read(state: &AppState, team_id: &str) -> Value {
         }
     };
     if pr_record::first_read_due(prev.as_ref(), now) {
-        ask_first_read(state, team_id, prev.as_ref(), now).await;
+        let Ok(installation_id) = super::api::get_team_installation_id(state, team_id).await else {
+            // Nothing to read with: said, never shown as reading.
+            return pr_record::FirstRead::ended(pr_record::NOT_CONNECTED, now).json();
+        };
+        ask_first_read(state, team_id, installation_id, prev.as_ref(), now).await;
     }
     let shown = prev.unwrap_or(pr_record::FirstRead {
         asked_at: now,
@@ -747,12 +751,10 @@ pub(crate) async fn first_read(state: &AppState, team_id: &str) -> Value {
 async fn ask_first_read(
     state: &AppState,
     team_id: &str,
+    installation_id: u64,
     prev: Option<&pr_record::FirstRead>,
     now: i64,
 ) {
-    let Ok(installation_id) = super::api::get_team_installation_id(state, team_id).await else {
-        return;
-    };
     let table = &state.config.settings_table_name;
     match pr_record::claim_first_read(&state.dynamo, table, team_id, prev, now).await {
         Ok(true) => {}

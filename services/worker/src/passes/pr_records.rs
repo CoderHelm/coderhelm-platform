@@ -163,15 +163,16 @@ async fn sync_team(
         .map(|r| r.full_name)
         .collect();
     let (owners, keep) = owners_of(&repos);
+    let table = &state.config.settings_table_name;
     if owners.is_empty() {
         info!(
             team_id,
             repos = 0,
             "Pull request sync: team read (no repositories stored for the team)"
         );
+        end_first_read(state, team_id, pr_record::NO_REPOSITORIES).await;
         return;
     }
-    let table = &state.config.settings_table_name;
     // The first read's progress, for the page: repositories read of all.
     let mut first = match pr_record::load_first_read(&state.dynamo, table, team_id).await {
         Ok(f) => f.unwrap_or_default(),
@@ -180,8 +181,11 @@ async fn sync_team(
             pr_record::FirstRead::default()
         }
     };
-    let tracking = !first.done;
+    // A read that ended with nothing to read starts again once there is.
+    let tracking = !first.done || !first.outcome.is_empty();
     if tracking {
+        first.done = false;
+        first.outcome.clear();
         first.repos_total = keep.len() as u32;
         first.repos_read = 0;
         first.updated_at = chrono::Utc::now().timestamp();
@@ -201,12 +205,17 @@ async fn sync_team(
         Ok(g) => g,
         Err(e) => {
             warn!(team_id, error = %e, "Pull request sync: no GitHub client");
+            if tracking {
+                end_first_read(state, team_id, pr_record::NOT_CONNECTED).await;
+            }
             return;
         }
     };
     for owner in owners.clone() {
         let mut seen: HashSet<String> = HashSet::new();
         let mut complete = false;
+        // Every page answered whole: only then may the listing prune.
+        let mut whole = true;
         let mut after: Option<String> = None;
         let mut as_org = true;
         let mut page = 0;
@@ -231,6 +240,9 @@ async fn sync_team(
                     // page is read again without it (once per new field).
                     if !new.is_empty() && nulled {
                         continue;
+                    }
+                    if !pr_record::page_whole(&d, &errors) {
+                        whole = false;
                     }
                     d
                 }
@@ -279,7 +291,30 @@ async fn sync_team(
             }
             after = info["endCursor"].as_str().map(str::to_string);
         }
-        if !complete {
+        // Pull requests the search answered as null are read from GitHub's
+        // REST list of each repository's open pull requests instead.
+        if complete && !whole {
+            whole = rest_fill(
+                state,
+                team_id,
+                installation_id,
+                &github,
+                &owner,
+                &keep,
+                gate,
+                &mut seen,
+                report,
+            )
+            .await;
+        }
+        if !complete || !whole {
+            warn!(
+                team_id,
+                owner = %owner,
+                complete,
+                whole,
+                "Pull request sync: listing not whole, nothing removed"
+            );
             all_complete = false;
             continue;
         }
@@ -346,6 +381,80 @@ async fn sync_team(
         )
         .await;
     }
+}
+
+/// The first read ended with nothing to read: done, with why, so the page
+/// says it and stops asking.
+async fn end_first_read(state: &WorkerState, team_id: &str, why: &str) {
+    let table = &state.config.settings_table_name;
+    let f = pr_record::FirstRead::ended(why, chrono::Utc::now().timestamp());
+    if let Err(e) = pr_record::save_first_read(&state.dynamo, table, team_id, &f).await {
+        warn!(team_id, error = %e, "Pull request sync: first read's end not written");
+    }
+}
+
+/// Reads each of `owner`'s repositories' open pull requests from the REST
+/// list (up to 300 each), for pull requests the search answered as null;
+/// each one is applied like a page's node and counted as seen. True when
+/// every repository was read in full, so the listing is whole.
+#[allow(clippy::too_many_arguments)]
+async fn rest_fill(
+    state: &WorkerState,
+    team_id: &str,
+    installation_id: u64,
+    github: &GitHubClient,
+    owner: &str,
+    keep: &HashSet<String>,
+    gate: &mut SweepGate,
+    seen: &mut HashSet<String>,
+    report: &mut SweepReport,
+) -> bool {
+    let table = &state.config.settings_table_name;
+    let prefix = format!("{}/", owner.to_ascii_lowercase());
+    let mut all = true;
+    for full in keep.iter().filter(|r| r.starts_with(&prefix)) {
+        let Some((o, name)) = full.split_once('/') else {
+            continue;
+        };
+        if !gate.allows(state, installation_id, 1).await {
+            return false;
+        }
+        let read_at = chrono::Utc::now().timestamp();
+        let prs = match github.list_open_pulls_all(o, name, 3).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(team_id, repo = %full, error = %e, "Pull request sync: REST list failed");
+                all = false;
+                continue;
+            }
+        };
+        if prs.len() >= 300 {
+            all = false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        for pr in &prs {
+            let Some(number) = pr["number"].as_u64() else {
+                continue;
+            };
+            let repo = pr["base"]["repo"]["full_name"].as_str().unwrap_or(full);
+            seen.insert(format!("{}#{number}", repo.to_ascii_lowercase()));
+            match pr_record::update(&state.dynamo, table, team_id, repo, number, now, |r| {
+                r.apply_rest_pr(pr, read_at)
+            })
+            .await
+            {
+                Ok(Some(rec)) => {
+                    report.written += 1;
+                    let _ = pr_record::point(&state.dynamo, table, team_id, &rec, now).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(team_id, repo, number, error = %e, "Pull request record not filled")
+                }
+            }
+        }
+    }
+    all
 }
 
 /// One organization's history backfill, a month at a time from the newest,
@@ -422,6 +531,17 @@ async fn backfill_owner(
                 refused.extend(lost);
                 if new && nulled {
                     continue;
+                }
+                if !pr_record::page_whole(&d, &errors) {
+                    // Pull requests may be missing from it: the window is
+                    // read again next sweep, never passed over.
+                    b.paused_until = now + 3600;
+                    b.paused_why = "GitHub answered only part of a page".into();
+                    warn!(
+                        team_id,
+                        owner, "History backfill paused: a page answered in part"
+                    );
+                    break;
                 }
                 d
             }
