@@ -24,7 +24,13 @@ Fails (exit 1) when a workflow:
   has an `if:` of its own. GitHub then adds `success()`, which is false
   whenever that upstream job was skipped, so the job never runs on the paths
   where it was skipped. Write `!cancelled() && needs.x.result == 'success' && ...`
-  to run after a skipped ancestor, or `success() && ...` to mean the skip.
+  to run after a skipped ancestor, or `success() && ...` to mean the skip;
+- runs on every pull request (`pull_request` with no `types:`, or with
+  `opened`, `synchronize` or `reopened`) but not on `merge_group`. A check
+  such a workflow reports can be made required, and a required check that
+  never reports on the merge queue's commits holds every pull request in
+  the queue until it times out; with `merge_group:` the same check names
+  report there too.
 
     python3 .github/scripts/check_workflows.py [.github/workflows]
 """
@@ -93,6 +99,7 @@ def check_text(name, text):
                 problems.append(f"{name}: job {job_id} has no permissions (set them at the top or on the job)")
 
     problems += _skipped_upstream(name, jobs)
+    problems += _merge_group(name, doc)
 
     for job_id, job in jobs.items():
         for step in (job or {}).get("steps") or []:
@@ -131,6 +138,28 @@ def _workflow_run(name, doc, jobs):
                     "check out main's head, never the triggering run's commit or artifacts"
                 )
     return problems
+
+
+PR_EVERY_PUSH = {"opened", "synchronize", "reopened"}
+
+
+def _merge_group(name, doc):
+    """A workflow that checks every pull request also checks the merge queue's commits."""
+    on = doc.get("on", doc.get(True))
+    if not isinstance(on, (dict, list, str)) or "pull_request" not in _triggers(doc):
+        return []
+    pr = on.get("pull_request") if isinstance(on, dict) else None
+    types = (pr or {}).get("types") if isinstance(pr, dict) else None
+    if types is not None:
+        types = [types] if isinstance(types, str) else list(types)
+        if not PR_EVERY_PUSH & set(types):
+            return []
+    if "merge_group" in _triggers(doc):
+        return []
+    return [
+        f"{name}: runs on every pull request but not on merge_group; add `merge_group:` so its checks "
+        "report on the merge queue's commits under the same names"
+    ]
 
 
 def _needs(job):
@@ -182,7 +211,8 @@ def main(argv):
         print(f"{len(problems)} problem(s) in {len(files)} workflow(s)")
         return 1
     print(f"{len(files)} workflows: every action pinned by SHA, no untrusted triggers or inputs in scripts, "
-          "workflow_run held to this repository's main, no job lost to a skipped ancestor")
+          "workflow_run held to this repository's main, no job lost to a skipped ancestor, "
+          "every pull request check also runs on merge_group")
     return 0
 
 

@@ -1284,6 +1284,8 @@ pub mod app_map_flows;
 pub mod app_map_trace;
 pub mod await_merge;
 pub mod aws_permissions;
+/// Whether a base that moved past an approved head can change what it builds.
+pub mod base_change;
 pub mod base_images;
 pub mod bedrock_sync;
 mod branch_update;

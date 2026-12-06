@@ -948,6 +948,15 @@ struct GateRecord {
     state: String,
     head_sha: String,
     last_touched: i64,
+    /// The head CoderHelm last added to the base branch's merge queue.
+    queue_head: String,
+    /// When CoderHelm last merged the base into the branch (epoch seconds).
+    base_merge_at: Option<i64>,
+    /// The last judgment of a moved base (`base_change::judge_base`): the
+    /// head and base tip it read (`<head>..<tip>`), and how the base's new
+    /// files reach the head's build (empty: they can't).
+    base_judged: String,
+    base_judged_reach: String,
 }
 
 fn num(item: &HashMap<String, AttributeValue>, k: &str) -> Option<i64> {
@@ -992,6 +1001,10 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         state: text(item, "state"),
         head_sha: text(item, "head_sha"),
         last_touched: common::merge_gate::last_touched(item),
+        queue_head: text(item, "queue_head"),
+        base_merge_at: num(item, "base_merge_at"),
+        base_judged: text(item, "base_judged"),
+        base_judged_reach: text(item, "base_judged_reach"),
     })
 }
 
@@ -1217,6 +1230,10 @@ enum Next {
     Recheck,
     /// Nothing to poll for; an event re-arms the gate if needed.
     Stop,
+    /// Waiting on something no CI event on the head announces (the merge
+    /// queue, the base merge's settle window): poll while the window lasts,
+    /// then read again on the slow timer.
+    Watch,
 }
 
 /// What a tick does with the gate record it read.
@@ -1344,6 +1361,12 @@ pub async fn run(state: &WorkerState, mut msg: AwaitMergeMessage) -> Result<(), 
             msg.error_retries = 0;
             if !poll_again(state, &msg, now, record.armed_at).await {
                 pause(state, &github, &msg, &mut record, None).await;
+            }
+        }
+        Ok(Next::Watch) => {
+            msg.error_retries = 0;
+            if !poll_again(state, &msg, now, record.armed_at).await {
+                recheck_people(state, &msg, &mut record, now).await;
             }
         }
         Err(e) => {
@@ -1565,12 +1588,19 @@ async fn evaluate(
 
     if pr["state"].as_str() != Some("open") {
         info!(pr = msg.pr_number, "PR not open — stop await-merge");
-        // Another tick of this gate merged it (two wakes at once): the
-        // record says merged, never "by hand".
+        // Another tick of this gate merged it (two wakes at once), or the
+        // merge queue CoderHelm added this head to: the record says merged,
+        // never "by hand".
+        let queued = !record.queue_head.is_empty() && record.queue_head == msg.head_sha;
         let by_coderhelm = pr["merged"].as_bool() == Some(true)
-            && pr["merged_by"]["login"]
-                .as_str()
-                .is_some_and(|l| l.to_ascii_lowercase().contains("coderhelm"));
+            && (queued
+                || pr["merged_by"]["login"]
+                    .as_str()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains("coderhelm")));
+        // The queue merged it: what follows a merge happens once, here.
+        if by_coderhelm && queued && claim_queue_merged(state, msg).await {
+            return after_merge(state, github, msg, record, &cfg, Vec::new(), None).await;
+        }
         set_state(
             state,
             msg,
@@ -1681,7 +1711,11 @@ async fn evaluate(
     // branch's rules dismiss approvals on push), not at merge time. A review
     // that holds changes is left to its author, who pushes anyway.
     if let Some(need) = needs_base(&pr) {
-        if bot_verdict.as_deref().is_none_or(|v| v == "APPROVE") {
+        // With a merge queue the queue tests the merged result itself: a
+        // branch only behind its base is never brought current.
+        if bot_verdict.as_deref().is_none_or(|v| v == "APPROVE")
+            && !(need == BaseNeed::Behind && queue_on(github, msg).await?)
+        {
             return keep_current(state, github, msg, record, &pr, need, Vec::new()).await;
         }
     }
@@ -1968,6 +2002,14 @@ async fn merge(
             return Ok(Next::Stop);
         }
     }
+    // A base branch with a merge queue: the queue tests the pull request
+    // merged with the base and every entry ahead of it, and merges it once
+    // those checks pass. CoderHelm adds it to the queue and reads the
+    // queue's answer as the proof; it never merges the base into the branch
+    // for it, and never calls the merge endpoint.
+    if queue_on(github, msg).await? {
+        return through_queue(state, github, msg, record, lines).await;
+    }
     // One merge attempt per head at a time: two wakes that arrive at once
     // both reach here, and only one asks GitHub to merge. The other reads
     // the PR again on its next poll (merged, or the reason it isn't).
@@ -1988,9 +2030,41 @@ async fn merge(
         );
         return Ok(Next::Poll);
     }
-    let outcome = github
-        .merge_pull_request(owner, repo, msg.pr_number, &msg.head_sha, &cfg.merge_method)
-        .await;
+    // A base that moved past the head is read once per base tip
+    // (`base_change::judge_base`). When none of its new files reach what the
+    // head builds, the head merges as it is: at this exact head (the merge
+    // call sends it) and only while the base is still at that tip.
+    // Otherwise the base is brought in and CI runs on the merged result.
+    let mut judged: Option<String> = None;
+    let mut reach: Vec<String> = Vec::new();
+    let outcome = loop {
+        let outcome = github
+            .merge_pull_request(
+                owner,
+                repo,
+                msg.pr_number,
+                &msg.head_sha,
+                &cfg.merge_method,
+                judged.as_deref(),
+            )
+            .await;
+        if let (Ok(MergeOutcome::BaseMoved(base)), None) = (&outcome, &judged) {
+            match base_reach(state, github, msg, record, base).await {
+                Ok((tip, r)) if r.is_empty() && !tip.is_empty() => {
+                    info!(pr = msg.pr_number, base = %base, tip = %tip, "await-merge: the base moved, but nothing it changed reaches this head's build — merging the head as it is");
+                    lines.push(base_clear_line(base, &tip));
+                    judged = Some(tip);
+                    continue;
+                }
+                Ok((_, r)) => reach = r,
+                Err(e) => {
+                    warn!(pr = msg.pr_number, error = %e, "await-merge: could not read what moved on the base — bringing it in");
+                    reach = vec![format!("what changed on `{base}` couldn't be read")];
+                }
+            }
+        }
+        break outcome;
+    };
     if !matches!(outcome, Ok(MergeOutcome::Merged)) {
         // Not merged: the next attempt need not wait out the claim.
         common::claim::release(
@@ -2003,38 +2077,7 @@ async fn merge(
     }
     match outcome? {
         MergeOutcome::Merged => {
-            set_state(state, msg, STATE_MERGED, "").await;
-            let mut merged_lines = post_merge_actions(
-                state,
-                github,
-                cfg,
-                &msg.team_id,
-                msg.installation_id,
-                owner,
-                repo,
-                msg.pr_number,
-                &msg.head_sha,
-                &msg.base_branch,
-            )
-            .await;
-            if let Some(tests) = &quarantined {
-                merged_lines.push(crate::passes::quarantine::passing_line(tests));
-            }
-            lines.push((Mark::Done, format!("Merged into `{}`", msg.base_branch)));
-            let mut body = render_status(&msg.head_sha, &msg.base_branch, &lines, None, None);
-            if !merged_lines.is_empty() {
-                // The merge report lives in the same comment: one comment per PR.
-                body = with_note(
-                    &body,
-                    &msg.head_sha,
-                    &msg.base_branch,
-                    &format!("**After merging**\n\n{}", merged_lines.join("\n")),
-                    None,
-                );
-            }
-            publish_status(state, github, msg, record, &body).await;
-            info!(pr = msg.pr_number, "Armed auto-merge: merged");
-            Ok(Next::Stop)
+            after_merge(state, github, msg, record, cfg, lines, quarantined).await
         }
         MergeOutcome::NotMergeable(reason) => {
             // A conflict, or a branch the rules want current, never clears by
@@ -2076,11 +2119,53 @@ async fn merge(
             set_state(state, msg, STATE_HEAD_MOVED, &reason).await;
             Ok(Next::Stop)
         }
+        MergeOutcome::BaseMoved(base) if judged.is_some() => {
+            // The base moved again after it was read: nothing merged, and
+            // the next read judges its new tip.
+            info!(pr = msg.pr_number, base = %base, "await-merge: the base moved again while merging — reading it again");
+            lines.pop();
+            let line = (
+                Mark::Waiting,
+                format!(
+                    "`{base}` moved again while CoderHelm merged; it reads what changed once more"
+                ),
+            );
+            set_state(state, msg, STATE_WAITING_CI, &line.1).await;
+            lines.push(line);
+            let body = render_status(
+                &msg.head_sha,
+                &msg.base_branch,
+                &lines,
+                None,
+                Some(&control_url(state, msg, Control::Stop)),
+            );
+            publish_status(state, github, msg, record, &body).await;
+            Ok(Next::Poll)
+        }
         MergeOutcome::BaseMoved(base) => {
             // The base moved since this head's checks ran, whether or not
-            // the branch's rules ask for it to be current: CoderHelm brings
-            // the base in, and the gate goes on on that commit, where CI
-            // runs on the merged result and is read again before merging.
+            // the branch's rules ask for it to be current, and what moved
+            // reaches what the head builds: CoderHelm brings the base in,
+            // and the gate goes on on that commit, where CI runs on the
+            // merged result and is read again before merging. At most once
+            // a settle window, so the checks finish before they restart.
+            lines.push(base_reach_line(&base, &reach));
+            let now = chrono::Utc::now().timestamp();
+            if let Some(left) = super::base_change::settle_wait(record.base_merge_at, now) {
+                info!(pr = msg.pr_number, base = %base, left, "await-merge: the base reaches this head's build, but it was merged in moments ago — settling first");
+                let line = settle_line(&base, left);
+                set_state(state, msg, STATE_WAITING_CI, &line.1).await;
+                lines.push(line);
+                let body = render_status(
+                    &msg.head_sha,
+                    &msg.base_branch,
+                    &lines,
+                    None,
+                    Some(&control_url(state, msg, Control::Stop)),
+                );
+                publish_status(state, github, msg, record, &body).await;
+                return Ok(Next::Watch);
+            }
             info!(
                 pr = msg.pr_number,
                 base = %base,
@@ -2090,7 +2175,274 @@ async fn merge(
             let pr = github.get_pull_request(owner, repo, msg.pr_number).await?;
             keep_current(state, github, msg, record, &pr, BaseNeed::Behind, lines).await
         }
+        MergeOutcome::Queued => Err("GitHub answered a merge as queued with no merge queue".into()),
     }
+}
+
+/// What follows a merge CoderHelm made (or the merge queue it sent the head
+/// to): the record says merged, the post-merge actions run once, and the
+/// status comment carries their report.
+async fn after_merge(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    cfg: &OnApproveConfig,
+    mut lines: Vec<(Mark, String)>,
+    quarantined: Option<Vec<String>>,
+) -> Result<Next, BoxError> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    set_state(state, msg, STATE_MERGED, "").await;
+    let mut merged_lines = post_merge_actions(
+        state,
+        github,
+        cfg,
+        &msg.team_id,
+        msg.installation_id,
+        owner,
+        repo,
+        msg.pr_number,
+        &msg.head_sha,
+        &msg.base_branch,
+    )
+    .await;
+    if let Some(tests) = &quarantined {
+        merged_lines.push(crate::passes::quarantine::passing_line(tests));
+    }
+    lines.push((Mark::Done, format!("Merged into `{}`", msg.base_branch)));
+    let mut body = render_status(&msg.head_sha, &msg.base_branch, &lines, None, None);
+    if !merged_lines.is_empty() {
+        // The merge report lives in the same comment: one comment per PR.
+        body = with_note(
+            &body,
+            &msg.head_sha,
+            &msg.base_branch,
+            &format!("**After merging**\n\n{}", merged_lines.join("\n")),
+            None,
+        );
+    }
+    publish_status(state, github, msg, record, &body).await;
+    info!(pr = msg.pr_number, "Armed auto-merge: merged");
+    Ok(Next::Stop)
+}
+
+/// Whether the base branch's rules put merges through GitHub's merge queue
+/// (`common::merge_standing::merge_queue_on`). Rules that can't be read
+/// leave the gate on its own merge, which still never merges a head whose
+/// base moved in what it builds.
+async fn queue_on(github: &GitHubClient, msg: &AwaitMergeMessage) -> Result<bool, BoxError> {
+    match github
+        .branch_rules(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+        .await
+    {
+        Ok(rules) => Ok(common::merge_standing::merge_queue_on(Some(&rules))),
+        Err(e) => {
+            warn!(pr = msg.pr_number, error = %e, "await-merge: could not read the base branch's rules — merging without the queue");
+            Ok(false)
+        }
+    }
+}
+
+/// The approved, green head on a base branch with a merge queue: added to
+/// the queue once per head, then the queue's answer is the gate's. Merged is
+/// merged; taken out of the queue is the reason the merge is blocked, said
+/// on the pull request and the run page until a new commit, or a person
+/// adding it again.
+async fn through_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    mut lines: Vec<(Mark, String)>,
+) -> Result<Next, BoxError> {
+    use common::merge_standing::{queue_read, queue_step, QueueStep};
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let base = msg.base_branch.as_str();
+    let read = queue_read(&github.merge_queue_state(owner, repo, msg.pr_number).await?);
+    let mut step = queue_step(&read, &msg.head_sha, &record.queue_head);
+    if step == QueueStep::Enqueue {
+        match github
+            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha)
+            .await?
+        {
+            MergeOutcome::Queued => {
+                record_queue_sent(state, msg).await?;
+                record.queue_head = msg.head_sha.clone();
+                info!(pr = msg.pr_number, "await-merge: added to the merge queue");
+                step = QueueStep::InQueue {
+                    state: "QUEUED".into(),
+                    position: None,
+                };
+            }
+            MergeOutcome::HeadMoved(reason) => {
+                info!(pr = msg.pr_number, reason = %reason, "await-merge: head moved at enqueue time — stopping");
+                set_state(state, msg, STATE_HEAD_MOVED, &reason).await;
+                return Ok(Next::Stop);
+            }
+            MergeOutcome::NotMergeable(reason) => {
+                warn!(pr = msg.pr_number, reason = %reason, "await-merge: GitHub declined to queue the merge");
+                lines.push((
+                    Mark::Waiting,
+                    format!(
+                        "GitHub won't add it to `{base}`'s merge queue yet: {}",
+                        common::truncate_str(&reason, 300)
+                    ),
+                ));
+                set_state(state, msg, STATE_DECLINED, &reason).await;
+                let body = render_status(
+                    &msg.head_sha,
+                    base,
+                    &lines,
+                    None,
+                    Some(&control_url(state, msg, Control::Stop)),
+                );
+                publish_status(state, github, msg, record, &body).await;
+                return Ok(Next::Poll);
+            }
+            other => {
+                return Err(format!("unexpected answer from the merge queue: {other:?}").into())
+            }
+        }
+    }
+    let line = queue_line(base, &step);
+    let (gate_state, next) = match &step {
+        QueueStep::Merged => {
+            let cfg = OnApproveConfig::try_load(state, &msg.team_id, owner, repo).await?;
+            return after_merge(state, github, msg, record, &cfg, lines, None).await;
+        }
+        QueueStep::Dequeued { reason } => {
+            info!(pr = msg.pr_number, reason = %reason, "await-merge: taken out of the merge queue — blocked until a new commit");
+            (STATE_DECLINED, Next::Stop)
+        }
+        QueueStep::InQueue { .. } | QueueStep::Enqueue => (STATE_WAITING_CI, Next::Watch),
+    };
+    set_state(state, msg, gate_state, &line.1).await;
+    lines.push(line);
+    let body = render_status(
+        &msg.head_sha,
+        base,
+        &lines,
+        None,
+        Some(&control_url(state, msg, Control::Stop)),
+    );
+    publish_status(state, github, msg, record, &body).await;
+    Ok(next)
+}
+
+/// Pure: the status line for the pull request's place in the merge queue.
+pub(crate) fn queue_line(base: &str, step: &common::merge_standing::QueueStep) -> (Mark, String) {
+    use common::merge_standing::QueueStep;
+    match step {
+        QueueStep::InQueue { state, .. } if state == "UNMERGEABLE" => (
+            Mark::Blocked,
+            format!(
+                "In `{base}`'s merge queue, but GitHub reports it can't merge there as it \
+                 stands; GitHub takes it out, and this says why"
+            ),
+        ),
+        QueueStep::InQueue { position, .. } => (
+            Mark::Waiting,
+            format!(
+                "In `{base}`'s merge queue{}: GitHub tests it merged with `{base}` and the pull \
+                 requests ahead of it, and merges it once those checks pass. CoderHelm doesn't \
+                 merge `{base}` into this branch",
+                position
+                    .map(|p| format!(" (position {p})"))
+                    .unwrap_or_default()
+            ),
+        ),
+        QueueStep::Dequeued { reason } => (
+            Mark::Blocked,
+            format!(
+                "Taken out of `{base}`'s merge queue: {}. Nothing was merged; a new commit, or \
+                 adding it to the queue again on GitHub, moves it on",
+                common::merge_standing::dequeue_words(reason)
+            ),
+        ),
+        QueueStep::Merged => (
+            Mark::Done,
+            format!("Merged into `{base}` by its merge queue"),
+        ),
+        QueueStep::Enqueue => (
+            Mark::Waiting,
+            format!("Adding it to `{base}`'s merge queue"),
+        ),
+    }
+}
+
+/// How the base's new files reach the head's build, in words (empty: they
+/// can't), and the base tip that was read. Read once per head and base tip.
+async fn base_reach(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    base: &str,
+) -> Result<(String, Vec<String>), BoxError> {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let (_, tip) = github
+        .compare_status_and_tip(owner, repo, base, &msg.head_sha)
+        .await?;
+    if !tip.is_empty() && record.base_judged == format!("{}..{tip}", msg.head_sha) {
+        let reach = record
+            .base_judged_reach
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        return Ok((tip, reach));
+    }
+    let judged = super::base_change::judge_base(github, owner, repo, base, &msg.head_sha).await?;
+    let reach: Vec<String> = judged
+        .reach
+        .iter()
+        .take(4)
+        .map(super::base_change::Reach::words)
+        .collect();
+    let key = format!("{}..{}", msg.head_sha, judged.base_tip);
+    record_base_judged(state, msg, &key, &reach.join("\n")).await;
+    record.base_judged = key;
+    record.base_judged_reach = reach.join("\n");
+    Ok((judged.base_tip, reach))
+}
+
+/// Pure: the status line when the base moved but none of it reaches the
+/// head's build.
+pub(crate) fn base_clear_line(base: &str, tip: &str) -> (Mark, String) {
+    (
+        Mark::Done,
+        format!(
+            "`{base}` moved since this head's checks ran (to {}), but none of its new files \
+             reach what this pull request builds (its files, the packages built with them, \
+             lockfiles, the toolchain, CI config): merged as it is, without bringing `{base}` in",
+            short(tip)
+        ),
+    )
+}
+
+/// Pure: the status line naming how the base's new files reach the build.
+pub(crate) fn base_reach_line(base: &str, reach: &[String]) -> (Mark, String) {
+    (
+        Mark::Waiting,
+        format!(
+            "What moved on `{base}` reaches what this pull request builds: {}",
+            reach.join("; ")
+        ),
+    )
+}
+
+/// Pure: the status line while a base merge waits out its settle window.
+pub(crate) fn settle_line(base: &str, left_secs: i64) -> (Mark, String) {
+    let window = super::base_change::BASE_MERGE_SETTLE_SECS / 60;
+    let mins = ((left_secs + 59) / 60).max(1);
+    (
+        Mark::Waiting,
+        format!(
+            "CoderHelm merged `{base}` into this branch less than {window} minutes ago: it \
+             merges `{base}` in again in about {mins} min, so the checks finish before they \
+             restart, and merges once they pass on that commit"
+        ),
+    )
 }
 
 /// Pure: the status line when the base moved past the head that passed.
@@ -2563,12 +2915,69 @@ async fn record_base_merge(state: &WorkerState, msg: &AwaitMergeMessage, sha: &s
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression("SET base_merge_head = :h")
+        .update_expression("SET base_merge_head = :h, base_merge_at = :t")
         .expression_attribute_values(":h", attr_s(sha))
+        .expression_attribute_values(":t", attr_n(chrono::Utc::now().timestamp()))
         .send()
         .await
     {
         warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the base merge");
+    }
+}
+
+/// Records the head CoderHelm added to the merge queue: a later read that
+/// finds it out of the queue, unmerged, is a dequeue.
+async fn record_queue_sent(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<(), BoxError> {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&msg.team_id))
+        .key("sk", attr_s(&record_key(msg)))
+        .update_expression("SET queue_head = :h")
+        .expression_attribute_values(":h", attr_s(&msg.head_sha))
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// Claims what follows the merge queue's merge of this head, once.
+async fn claim_queue_merged(state: &WorkerState, msg: &AwaitMergeMessage) -> bool {
+    let sk = format!(
+        "{}#QUEUE",
+        common::merge_gate::merge_claim_sk(
+            &msg.repo_owner,
+            &msg.repo_name,
+            msg.pr_number,
+            &msg.head_sha
+        )
+    );
+    common::claim::claim(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &sk,
+        RECORD_TTL_SECS,
+    )
+    .await
+    .won_or_failed_open()
+}
+
+/// Records the last judgment of a moved base (`base_reach`).
+async fn record_base_judged(state: &WorkerState, msg: &AwaitMergeMessage, key: &str, reach: &str) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&msg.team_id))
+        .key("sk", attr_s(&record_key(msg)))
+        .update_expression("SET base_judged = :k, base_judged_reach = :r")
+        .expression_attribute_values(":k", attr_s(key))
+        .expression_attribute_values(":r", attr_s(reach))
+        .send()
+        .await
+    {
+        warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the base judgment");
     }
 }
 
