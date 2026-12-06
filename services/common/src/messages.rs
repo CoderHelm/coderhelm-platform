@@ -70,6 +70,11 @@ pub enum WorkerMessage {
     /// rides on the review-reminder tick.
     #[serde(rename = "stale_prs_preview")]
     StalePrsPreview(StalePrsPreviewMessage),
+    /// A person asked, from For you, for CoderHelm's revert pull request of
+    /// a merge that turned the default branch red or failed a deploy
+    /// (`worker::passes::foryou_revert`). Never merged by CoderHelm.
+    #[serde(rename = "foryou_revert")]
+    ForYouRevert(ForYouRevertMessage),
     /// Setup: read one repo of a run and plan its settings (`crate::setup`);
     /// a run in auto mode applies the plan when it is made.
     #[serde(rename = "setup_analyze")]
@@ -494,6 +499,7 @@ impl WorkerMessage {
             | WorkerMessage::ReviewTidy(_)
             | WorkerMessage::CustomerGuard(_)
             | WorkerMessage::StalePrsPreview(_) => f::REVIEW,
+            WorkerMessage::ForYouRevert(_) => f::RUN,
             WorkerMessage::SecurityEvent(_) => f::SECURITY,
             WorkerMessage::SkillSync(_) => f::SKILL_SYNC,
             WorkerMessage::SkillAsk(_) => f::AGENT_ASK,
@@ -570,6 +576,7 @@ impl WorkerMessage {
             | WorkerMessage::ReviewTidy(_)
             | WorkerMessage::CustomerGuard(_)
             | WorkerMessage::StalePrsPreview(_)
+            | WorkerMessage::ForYouRevert(_)
             | WorkerMessage::SetupAnalyze(_)
             | WorkerMessage::SecurityEvent(_)
             | WorkerMessage::HealthCheck(_)
@@ -763,6 +770,27 @@ pub struct StalePrsPreviewMessage {
     /// What the activity was, in plain words ("a review").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub activity: String,
+}
+
+/// A revert pull request asked for from For you.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ForYouRevertMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    pub repo_owner: String,
+    pub repo_name: String,
+    /// The merged pull request to revert, and its merge commit.
+    pub pr_number: u64,
+    pub merge_sha: String,
+    pub base_branch: String,
+    /// `main_red` or `deploy_failed`.
+    pub cause: String,
+    /// One line each: the failing checks or jobs the revert answers.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// The For you item the person acted on (`main_red:acme/api`), whose
+    /// claim the worker finishes with the revert's link.
+    pub key: String,
 }
 
 /// One repo of a Setup run to analyze.

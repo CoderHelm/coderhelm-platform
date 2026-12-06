@@ -294,6 +294,7 @@ pub const CAPABILITIES: &[Capability] = &[
         handlers: &[
             "run_start::start_run",
             "foryou_give::give",
+            "foryou_signals::act",
             "api::retry_run",
             "decisions::export_decisions",
             "run_answer::answer_run",

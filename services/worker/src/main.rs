@@ -444,6 +444,7 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         M::Onboard(_)
         | M::SetupAnalyze(_)
         | M::StalePrsPreview(_)
+        | M::ForYouRevert(_)
         | M::PluginRun(_)
         | M::PluginPublish(_)
         | M::PluginSync(_)
@@ -912,6 +913,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             } else {
                 passes::security_fixes::on_event(&state, &msg).await;
             }
+        }
+        models::WorkerMessage::ForYouRevert(msg) => {
+            info!(team_id = %msg.team_id, repo = %msg.repo_name, pr = msg.pr_number, "For you revert");
+            passes::foryou_revert::run(&state, msg).await;
         }
         models::WorkerMessage::StalePrsPreview(msg) if msg.pr != 0 => {
             info!(team_id = %msg.team_id, repo = %msg.repo, pr = msg.pr, "Stale PR activity");

@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use common::foryou::{self, Band, Evidence, Mark, Prefs, Standing, Suggestion, TicketFacts};
+use common::foryou_signals;
 use common::pr_history::History;
 use common::pr_view::Row;
 use serde::Deserialize;
@@ -637,6 +638,9 @@ pub struct Input<'a> {
     pub repo_tests: &'a BTreeMap<String, foryou::RepoTests>,
     /// Live nudges by `repo#number` (`foryou_nudge`).
     pub nudges: &'a BTreeMap<String, foryou::Nudged>,
+    /// What the signals read (`foryou_signals::gather`); `None` for a page
+    /// built without them (an older read, a test).
+    pub gathered: Option<&'a super::foryou_signals::Gathered>,
 }
 
 /// The page, for one person, from what was read. Changes `prefs` only in
@@ -1359,13 +1363,111 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         list.sort_by(by_since);
     }
     waiting.sort_by(by_since);
-    let reviews_list = needs_out.remove("reviews").unwrap_or_default();
-    let returned = needs_out.remove("returned").unwrap_or_default();
-    let asks = needs_out.remove("asks").unwrap_or_default();
-    let suggested_rows = needs_out.remove("suggested").unwrap_or_default();
-    let need_count = reviews_list.len() + returned.len() + asks.len();
-    let oldest = reviews_list
+    let mut reviews_list = needs_out.remove("reviews").unwrap_or_default();
+    let mut returned = needs_out.remove("returned").unwrap_or_default();
+    let mut asks = needs_out.remove("asks").unwrap_or_default();
+    let mut suggested_rows = needs_out.remove("suggested").unwrap_or_default();
+    let mut fix_list: Vec<Value> = Vec::new();
+    let mut waiting_summary: Vec<Value> = Vec::new();
+    if let Some(g) = input.gathered {
+        let risk: Vec<foryou_signals::RiskTicket> = tickets
+            .iter()
+            .map(|t| {
+                let end = parse_time(&t.sprint_end);
+                foryou_signals::RiskTicket {
+                    key: t.key.clone(),
+                    title: t.title.clone(),
+                    url: if reads.site.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/browse/{}", reads.site.trim_end_matches('/'), t.key)
+                    },
+                    category: t.category.clone(),
+                    secs_left: if end > 0 { end - now } else { i64::MAX },
+                    fit: facts
+                        .iter()
+                        .find(|(ft, _, _)| ft.key == t.key)
+                        .map(|(_, f, _)| match f.band {
+                            Band::Good => "good",
+                            Band::Maybe => "maybe",
+                            Band::Not => "not",
+                        })
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            })
+            .collect();
+        let sig = foryou_signals::compute(&foryou_signals::Ctx {
+            login: &login,
+            is_admin: g.is_admin,
+            now,
+            rows: input.rows,
+            records: input.records,
+            mains: &g.mains,
+            repos: &g.repos,
+            deploys: &g.deploys,
+            alerts: &g.alerts,
+            sla: common::pr_overview::Sla::default(),
+            risk: &risk,
+            blocked: &g.blocked,
+            held_update: g.held.as_ref(),
+            claims: &g.claims,
+            changed: &g.changed,
+        });
+        // One section only: a pull request a signal carries loses its
+        // ordinary row.
+        let drop_claimed = |list: &mut Vec<Value>| {
+            list.retain(|i| !i["key"].as_str().is_some_and(|k| sig.claimed.contains(k)));
+        };
+        drop_claimed(&mut reviews_list);
+        drop_claimed(&mut returned);
+        drop_claimed(&mut suggested_rows);
+        drop_claimed(&mut waiting);
+        // The person's snoozes and done marks apply to a signal as to any row.
+        let keep = |group: &mut Vec<Value>, items: &[Value], later: &mut Vec<Value>| {
+            for item in items {
+                let key = item["key"].as_str().unwrap_or("").to_string();
+                let since = item["since"].as_str().unwrap_or("").to_string();
+                match foryou::standing(prefs.marks.get(&key), &since, now) {
+                    Standing::Open => group.push(item.clone()),
+                    Standing::Snoozed(until) => {
+                        let mut it = item.clone();
+                        it["snoozed_until"] = json!(iso(until));
+                        it["later"] = json!("snoozed");
+                        later.push(it);
+                    }
+                    Standing::Done => {}
+                }
+            }
+        };
+        keep(&mut fix_list, &sig.fix, &mut later);
+        keep(&mut reviews_list, &sig.reviews, &mut later);
+        keep(&mut returned, &sig.returned, &mut later);
+        keep(&mut asks, &sig.asks, &mut later);
+        waiting_summary = sig.waiting_summary.clone();
+        // A flaky failure and the like are muted lines on whichever row the
+        // pull request has.
+        for list in [
+            &mut fix_list,
+            &mut reviews_list,
+            &mut returned,
+            &mut asks,
+            &mut waiting,
+        ] {
+            for item in list.iter_mut() {
+                if let Some(n) = item["key"].as_str().and_then(|k| sig.notes.get(k)) {
+                    item["notes"] = json!(n);
+                }
+            }
+        }
+    }
+    for list in [&mut fix_list, &mut reviews_list, &mut returned, &mut asks] {
+        list.sort_by(by_since);
+    }
+    let need_count = fix_list.len() + reviews_list.len() + returned.len() + asks.len();
+    let oldest = fix_list
         .iter()
+        .chain(&reviews_list)
         .chain(&returned)
         .chain(&asks)
         .min_by(|a, b| by_since(a, b))
@@ -1408,10 +1510,11 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     json!({
         "viewer": {"name": v.name, "github": v.github},
         "header": {"needs": need_count, "working": working.len(), "waiting": waiting.len()},
-        "needs": {"reviews": reviews_list, "suggested_reviews": suggested_rows, "returned": returned, "asks": asks},
+        "needs": {"fix": fix_list, "reviews": reviews_list, "suggested_reviews": suggested_rows, "returned": returned, "asks": asks},
         "sprint": sprint_out,
         "working": working,
         "waiting": waiting,
+        "waiting_summary": waiting_summary,
         "later": later,
         "stats": {
             "waiting_on_you": {"count": need_count, "oldest": oldest},
@@ -1481,6 +1584,7 @@ pub async fn get_for_you(
         super::brain::load_repos(&state, &claims.team_id),
     );
     let t = now();
+    let signal_source = prs.as_ref().ok().map(|(d, _)| d.clone());
     let (rows, records, mut sources) = match prs {
         Ok((data, _)) => {
             let viewer = claims.github_login.as_deref();
@@ -1530,9 +1634,19 @@ pub async fn get_for_you(
         }
         _ => Vec::new(),
     };
-    let (repo_tests, nudges) = tokio::join!(
+    let (repo_tests, nudges, gathered) = tokio::join!(
         super::foryou_tests::for_repos(&state, &claims.team_id, &single),
         super::foryou_nudge::live(&state, &claims.team_id),
+        async {
+            // The signals read the team's own records; a page whose pull
+            // requests couldn't be read has none.
+            match &signal_source {
+                Some(data) => Some(
+                    super::foryou_signals::gather(&state, &claims, &records, &data.1, false).await,
+                ),
+                None => None,
+            }
+        },
     );
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
@@ -1549,6 +1663,7 @@ pub async fn get_for_you(
                 now: t,
                 repo_tests: &repo_tests,
                 nudges: &nudges,
+                gathered: gathered.as_ref(),
             },
             &mut prefs,
         );

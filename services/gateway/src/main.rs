@@ -707,6 +707,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::foryou_give::preview).post(routes::foryou_give::give),
         )
         .route("/foryou/plan", get(routes::foryou_plan::plan))
+        .route("/foryou/act", post(routes::foryou_signals::act))
         .route(
             "/foryou/nudge",
             post(routes::foryou_nudge::nudge).delete(routes::foryou_nudge::undo),
