@@ -221,6 +221,7 @@ pub mod knowledge;
 // repositories.
 pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
+pub mod outbound_text;
 pub mod repo_reach;
 pub mod repo_read;
 // The test that every model call site is a metered helper

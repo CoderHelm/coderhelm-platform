@@ -458,7 +458,9 @@ impl Channel for GithubRest<'_> {
             .call(
                 self.http
                     .post(url)
-                    .json(&json!({ "body": conversation::with_marker(body, meta) })),
+                    .json(&crate::outbound_text::scrub_payload(
+                        &json!({ "body": conversation::with_marker(body, meta) }),
+                    )),
             )
             .await?;
         Ok(id_of(&v))
@@ -481,7 +483,13 @@ impl Channel for GithubRest<'_> {
                 to.id
             );
             let v = self
-                .call(self.http.post(url).json(&json!({ "body": body })))
+                .call(
+                    self.http
+                        .post(url)
+                        .json(&crate::outbound_text::scrub_payload(
+                            &json!({ "body": body }),
+                        )),
+                )
                 .await?;
             return Ok(id_of(&v));
         }
@@ -493,7 +501,9 @@ impl Channel for GithubRest<'_> {
         self.call(
             self.http
                 .patch(url)
-                .json(&json!({ "body": conversation::with_marker(body, meta) })),
+                .json(&crate::outbound_text::scrub_payload(
+                    &json!({ "body": conversation::with_marker(body, meta) }),
+                )),
         )
         .await?;
         Ok(id.to_string())

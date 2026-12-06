@@ -2542,7 +2542,9 @@ pub fn remaining(run: &DepRun, findings: &[&Finding]) -> Vec<OpenGroup> {
         }
         let why = if let Some(c) = deferred.get(&f.id) {
             Open::of(*c)
-        } else if f.fixed_version.is_none() || f.status == Status::NoFix {
+        } else if f.fixed_version.is_none() || f.status == Status::NoFix || f.bundled_in.is_some() {
+            // A bundled copy waits on its parent's release, as a missing
+            // patch does.
             Open::NoPatch
         } else if f.status == Status::PrOpen {
             Open::OtherPr
