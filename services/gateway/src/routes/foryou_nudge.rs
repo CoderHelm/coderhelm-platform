@@ -115,7 +115,7 @@ async fn target(
     login: &str,
     repo: &str,
     number: u64,
-) -> Result<(String, String, String), Refusal> {
+) -> Result<(String, String, String, u64), Refusal> {
     let (data, _) = super::prs::read_all(state, &claims.team_id)
         .await
         .map_err(|c| refuse(c, "Pull requests couldn't be read."))?;
@@ -148,7 +148,7 @@ async fn target(
         )
     })?;
     // The address GitHub is asked at is the record's, never the request's.
-    Ok((to, row.next.text.clone(), row.repo.clone()))
+    Ok((to, row.next.text.clone(), row.repo.clone(), row.number))
 }
 
 /// `POST /api/foryou/nudge`
@@ -164,7 +164,8 @@ pub async fn nudge(
     };
     let repo = body.repo.trim();
     super::reviewer::validate_repo(repo).map_err(|c| refuse(c, "No such pull request."))?;
-    let (to, waiting, known_repo) = target(&state, &claims, &login, repo, body.number).await?;
+    let (to, waiting, known_repo, known_number) =
+        target(&state, &claims, &login, repo, body.number).await?;
 
     let team = claims.team_id.as_str();
     let table = &state.config.settings_table_name;
@@ -206,8 +207,7 @@ pub async fn nudge(
     let sent = state
         .http
         .post(format!(
-            "https://api.github.com/repos/{known_repo}/issues/{}/comments",
-            body.number
+            "https://api.github.com/repos/{known_repo}/issues/{known_number}/comments"
         ))
         .bearer_auth(&token)
         .header("Accept", "application/vnd.github+json")
