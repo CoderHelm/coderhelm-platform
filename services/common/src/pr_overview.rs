@@ -13,8 +13,13 @@
 //!   bands stand beside them, labeled as external.
 //! - No rate is shown on fewer than [`MIN_EVENTS`] events.
 //! - What isn't stored yet is `null` and named in `missing`, with
-//!   `history` (the store is younger than the comparison) or
-//!   `not_recorded` (CoderHelm doesn't keep it yet). Nothing is estimated.
+//!   `history` (data CoderHelm records going forward, such as main's
+//!   checks, findings and run costs, hasn't reported yet; the text says
+//!   which) or `few` (recorded, but too few events to rate). Anything the
+//!   backfilled history can answer is answered from it: the trends, the
+//!   strip's week-over-week change and the review flow need no snapshots.
+//!   A source CoderHelm lacks the permission for says so where it appears.
+//!   Nothing is estimated.
 //! - No per-person count, ranking or duration is ever returned. A GitHub
 //!   login appears only as `summary.attention[].owner`, the owner of one
 //!   pull request's next move ([`owner_of`]).
@@ -104,6 +109,34 @@ pub struct Input<'a> {
     pub window_days: i64,
     pub sla: Sla,
     pub now: i64,
+    /// Each repository's default-branch CI (`pr_ci`).
+    pub main_ci: &'a [crate::pr_ci::MainCi],
+    /// CoderHelm's findings per pull request (`pr_findings`).
+    pub findings: &'a [crate::pr_findings::PrFindings],
+    /// Sensitive paths per repository (`pr_settings`).
+    pub settings: &'a crate::pr_settings::PrSettings,
+    /// Open security alerts and whether they can be read.
+    pub alerts: &'a Alerts,
+}
+
+/// One open security alert (Dependabot), with whether a pull request fixes it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Alert {
+    pub repo: String,
+    pub id: String,
+    /// `critical`, `high`, `medium` or `low`; known-exploited is `critical`.
+    pub severity: String,
+    pub age_secs: i64,
+    pub has_pr: bool,
+}
+
+/// The team's open security alerts and the state of each source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Alerts {
+    pub open: Vec<Alert>,
+    /// Dependabot access: `on`, `off`, `no_permission`, `not_accepted`,
+    /// `error`, or empty when never read.
+    pub dependabot: String,
 }
 
 /// One computed fact the summary may be written from.
@@ -397,7 +430,8 @@ fn author_kind(login: &str) -> &'static str {
     pr_history::author_type(login)
 }
 
-fn day_of(t: i64) -> String {
+/// "2026-01-05" for a time (UTC); the one day format the overview's parts share.
+pub(crate) fn day_of(t: i64) -> String {
     chrono::DateTime::from_timestamp(t, 0)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -574,8 +608,8 @@ pub fn build(i: &Input) -> Value {
     if lines.cycle.is_none() {
         miss(
             "thresholds.cycle",
-            "history",
-            "Not enough history yet: no merged pull requests in 90 days to take percentiles from.",
+            "few",
+            "Too few yet: no merged pull requests in 90 days to take percentiles from.",
         );
     }
     let thresholds = json!({
@@ -603,19 +637,41 @@ pub fn build(i: &Input) -> Value {
         ("approved", "Approved, not merged"),
     ];
     let week_ago = snap_at(i.snaps, now, 7);
+    // The trends, from history alone; the strip's week-over-week change and
+    // its 8 weeks fall back to them when no snapshot is that old.
+    let open_recs: Vec<&PrRecord> = open.iter().map(|o| &o.rec).collect();
+    let (trends, flow_days) = crate::pr_trends::trends(&hist, &open_recs, now);
+    let split_ix = flow_days
+        .iter()
+        .rposition(|d| d.unknown > 0)
+        .map(|x| x + 1)
+        .unwrap_or(0);
+    let flow_back = |back: usize| -> Option<&crate::pr_trends::FlowDay> {
+        let ix = flow_days.len().checked_sub(1 + back)?;
+        (ix >= split_ix).then(|| &flow_days[ix])
+    };
     let mut strip = Vec::new();
     for (code, label) in STAGES {
         let n = open.iter().filter(|o| stage(o) == code).count() as u32;
-        let delta = week_ago.map(|s| n as i64 - *s.stages.get(code).unwrap_or(&0) as i64);
+        let delta = week_ago
+            .map(|s| n as i64 - *s.stages.get(code).unwrap_or(&0) as i64)
+            .or_else(|| flow_back(7).map(|d| n as i64 - *d.stages.get(code).unwrap_or(&0) as i64));
         if delta.is_none() {
-            miss(&format!("strip.{code}.delta"), "history", "Not enough history yet: the week-over-week change needs a snapshot from 7 days ago.");
+            miss(
+                &format!("strip.{code}.delta"),
+                "history",
+                "Not enough history yet: the stage change log doesn't reach back 7 days.",
+            );
         }
         strip.push(json!({
             "stage": code,
             "label": label,
             "count": n,
             "delta": delta,
-            "spark": weekly(i.snaps, now, |s| *s.stages.get(code).unwrap_or(&0)),
+            "spark": weekly(i.snaps, now, |s| *s.stages.get(code).unwrap_or(&0)).or_else(|| {
+                let v: Vec<u32> = (0..8).rev().filter_map(|w| flow_back(w * 7).map(|d| *d.stages.get(code).unwrap_or(&0))).collect();
+                (v.len() >= 2).then_some(v)
+            }),
             "past_p85": open.iter().filter(|o| stage(o) == code && past_p85(o, &lines, now)).count(),
             "link": list(&format!("stage={code}")),
         }));
@@ -657,13 +713,13 @@ pub fn build(i: &Input) -> Value {
     if zombie.is_none() {
         miss(
             "conditions.zombie",
-            "history",
-            "Not enough history yet: a zombie is open past the p95 cycle time.",
+            "few",
+            "Too few yet: a zombie is open past the p95 cycle time.",
         );
         miss(
             "stale.zombie",
-            "history",
-            "Not enough history yet: a zombie is open past the p95 cycle time.",
+            "few",
+            "Too few yet: a zombie is open past the p95 cycle time.",
         );
     }
     let overlaps: Vec<i64> = hist
@@ -683,24 +739,40 @@ pub fn build(i: &Input) -> Value {
     };
     drifting.sort_by_key(|o| std::cmp::Reverse(o.rec.drift_overlap));
     if drift_p85.is_none() {
-        miss("conditions.high_drift", "history", "Not enough history yet: drift is judged against the p85 at merge, over 10 or more merges.");
-        miss("stale.drift", "history", "Not enough history yet: drift is judged against the p85 at merge, over 10 or more merges.");
+        miss(
+            "conditions.high_drift",
+            "few",
+            "Too few yet: drift is judged against the p85 at merge, over 10 or more merges.",
+        );
+        miss(
+            "stale.drift",
+            "few",
+            "Too few yet: drift is judged against the p85 at merge, over 10 or more merges.",
+        );
     }
-    miss(
-        "conditions.blocked_by_main",
-        "not_recorded",
-        "Not recorded yet: CoderHelm doesn't keep the default branch's check history yet.",
-    );
     let stale_prev = week_ago.map(|_| Value::Null);
     let _ = stale_prev;
     let on_author = stale.iter().filter(|(_, w)| *w == "author").count();
+    let main_of = |repo: &str| i.main_ci.iter().find(|m| m.repo.eq_ignore_ascii_case(repo));
+    let blocked_main: BTreeSet<String> = open
+        .iter()
+        .filter(|o| main_of(&o.rec.repo).is_some_and(|m| crate::pr_ci::blocked_by_main(&o.rec, m)))
+        .map(|o| o.row.key.clone())
+        .collect();
     let conditions = json!({
         "stale": {"count": stale.len(), "delta": Value::Null, "author": on_author, "reviewer": stale.len() - on_author},
         "abandoned": abandoned.len(),
         "zombie": zombie,
         "high_drift": drift_p85.map(|_| drifting.len()),
-        "blocked_by_main": Value::Null,
+        "blocked_by_main": (!i.main_ci.is_empty()).then_some(blocked_main.len()),
     });
+    if i.main_ci.is_empty() {
+        miss(
+            "conditions.blocked_by_main",
+            "history",
+            "No default-branch checks have reported since CoderHelm began recording them.",
+        );
+    }
     let drafts_ages: Vec<i64> = open
         .iter()
         .filter(|o| o.rec.draft)
@@ -740,7 +812,7 @@ pub fn build(i: &Input) -> Value {
                 "author_type": author_kind(&o.rec.author),
                 "band": band(a, &lines),
                 "idle": is_stale(o, &lines, now).is_some(),
-                "main_blocked": false,
+                "main_blocked": blocked_main.contains(&o.row.key),
             })
         })
         .collect();
@@ -869,7 +941,11 @@ pub fn build(i: &Input) -> Value {
         let quiet = ro.is_empty() && arrivals == 0 && rm.is_empty();
         let past_range = range8(snaps, now, |s| s.past_p85);
         let merges_range = range8(snaps, now, |s| s.merges);
-        let obligation = sec.iter().any(|(s, _)| *s == "critical") || bypass_unreviewed > 0;
+        let main = main_of(name);
+        let red_now = main.and_then(|m| m.red_now());
+        let red_secs = main.map(|m| m.red_within(since, now).0);
+        let obligation =
+            sec.iter().any(|(s, _)| *s == "critical") || bypass_unreviewed > 0 || red_now.is_some();
         let out_of_range = past_range.is_some_and(|(_, hi)| past > hi)
             || merges_range.is_some_and(|(lo, _)| (rm.len() as u32) < lo);
         let health = if quiet {
@@ -887,6 +963,11 @@ pub fn build(i: &Input) -> Value {
         }
         if bypass_unreviewed > 0 {
             flags.push(format!("{bypass_unreviewed} bypass, no review after"));
+        }
+        if let Some(e) = red_now {
+            flags.push(format!("main red now on {}", e.checks.join(", ")));
+        } else if let Some(secs) = red_secs.filter(|s| *s > 0) {
+            flags.push(format!("main red {}", dur_words(secs)));
         }
         if reverts > 0 {
             flags.push(format!(
@@ -932,7 +1013,7 @@ pub fn build(i: &Input) -> Value {
             "human_reviewed": human_share(&rm).map(round3),
             "human_reviewed_delta": match (human_share(&rm), human_share(&rm_prev)) { (Some(a), Some(b)) => json!(round3(a - b)), _ => Value::Null },
             "ci_first_try": ci_first.map(round3),
-            "main_red_secs": Value::Null,
+            "main_red_secs": red_secs,
             "reverts": reverts,
             "large_share": large.map(round3),
             "security_past_sla": worst.map(|w| json!({"count": sec.len(), "worst": w})),
@@ -954,11 +1035,6 @@ pub fn build(i: &Input) -> Value {
     if obligation_anywhere {
         org_health = ("slipping", 3);
     }
-    miss(
-        "repos.main_red_secs",
-        "not_recorded",
-        "Not recorded yet: CoderHelm doesn't keep the default branch's check history yet.",
-    );
 
     // ── Review health ──
     let human_reviews_in = |a: i64, b: i64| -> Vec<(String, i64)> {
@@ -995,9 +1071,8 @@ pub fn build(i: &Input) -> Value {
     let conc = top20(&rev30);
     let conc_prev = top20(&rev30_prev);
     if conc.is_none() {
-        miss("review.concentration", "history", "Not enough history yet: concentration needs 10 or more reviews by people, from 5 or more reviewers, in 30 days.");
+        miss("review.concentration", "few", "Too few yet: concentration needs 10 or more reviews by people, from 5 or more reviewers, in 30 days.");
     }
-    miss("review.concentration.where", "not_recorded", "Not recorded yet: CoderHelm doesn't keep which paths or CODEOWNERS entries a review covered.");
     let requests_w = open
         .iter()
         .flat_map(|o| o.rec.request_log.iter())
@@ -1012,11 +1087,30 @@ pub fn build(i: &Input) -> Value {
             .map(|(k, (r, d))| json!({"week": day_of(now - (a.len() as i64 - 1 - k as i64) * 7 * DAY), "requests": r, "done": d}))
             .collect::<Vec<_>>()
     });
+    // Without snapshots, the same weekly counts from the pull requests' own
+    // request and review logs (closed ones included, so the backfill counts).
+    let flow = flow.or_else(|| {
+        let weeks: Vec<Value> = (0..8i64)
+            .rev()
+            .map(|k| {
+                let (b, a) = (now - k * 7 * DAY, now - (k + 1) * 7 * DAY);
+                let requests = open
+                    .iter()
+                    .flat_map(|o| o.rec.request_log.iter())
+                    .chain(hist.iter().flat_map(|h| h.request_log.iter()))
+                    .filter(|r| r.at > a && r.at <= b)
+                    .count();
+                json!({"week": day_of(b), "requests": requests, "done": human_reviews_in(a, b).len()})
+            })
+            .collect();
+        let any = weeks.iter().any(|w| w["requests"].as_u64().unwrap_or(0) + w["done"].as_u64().unwrap_or(0) > 0);
+        any.then_some(weeks)
+    });
     if flow.is_none() {
         miss(
             "review.flow",
-            "history",
-            "Not enough history yet: the weekly flow needs 2 weeks of nightly snapshots.",
+            "few",
+            "Too few yet: no review requests or reviews by people in 8 weeks.",
         );
     }
     let mut cov = BTreeMap::from([
@@ -1115,6 +1209,67 @@ pub fn build(i: &Input) -> Value {
             .map(|h| (h.additions + h.deletions) as i64)
             .collect()
     };
+    let funnel = crate::pr_findings::funnel(
+        i.findings
+            .iter()
+            .filter(|f| in_scope(i.org, i.repo, &f.repo)),
+        since,
+        now,
+    );
+    // Paths one reviewer covers: 90 days of merges, per directory (two
+    // levels), the busiest reviewer's share of human reviews on 10 or more
+    // pull requests. The path is shown, never the person.
+    // Changed files are kept from now on; older rows have none, and their
+    // zero would read as "none found".
+    let files_known = merged_w.iter().any(|h| !h.files.is_empty());
+    if !files_known {
+        for path in [
+            "review.single_reviewer_paths",
+            "security.sensitive_without_owner",
+        ] {
+            miss(path, "history", "Not enough history yet: the files a merged pull request changed are kept from this release on.");
+        }
+    }
+    let single_paths: Vec<Value> = {
+        // (repo, directory): the pull requests, and human reviews per reviewer.
+        type PathReviews = (BTreeSet<u64>, BTreeMap<String, usize>);
+        let mut per: BTreeMap<(String, String), PathReviews> = BTreeMap::new();
+        for h in hist
+            .iter()
+            .filter(|h| h.merged && h.merged_at > now - 90 * DAY)
+        {
+            let dirs: BTreeSet<String> = h
+                .files
+                .iter()
+                .filter_map(|f| {
+                    let parts: Vec<&str> = f.split('/').collect();
+                    (parts.len() > 1).then(|| parts[..parts.len().min(3) - 1].join("/"))
+                })
+                .collect();
+            for d in dirs {
+                let e = per.entry((h.repo.clone(), d)).or_default();
+                e.0.insert(h.number);
+                for r in h.review_log.iter().filter(|r| r.human) {
+                    *e.1.entry(r.who.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+        }
+        let mut out: Vec<(String, String, f64)> = per
+            .into_iter()
+            .filter(|(_, (prs, _))| prs.len() >= MIN_EVENTS)
+            .filter_map(|((repo, path), (_, who))| {
+                let total: usize = who.values().sum();
+                let top = who.values().max().copied().unwrap_or(0);
+                (total > 0 && top as f64 / total as f64 >= 0.8)
+                    .then(|| (repo, path, top as f64 / total as f64))
+            })
+            .collect();
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out.into_iter()
+            .take(10)
+            .map(|(repo, path, _)| json!({"repo": repo, "path": path}))
+            .collect()
+    };
     let review = json!({
         "flow": flow,
         "gap": requests_w - done_w,
@@ -1147,28 +1302,36 @@ pub fn build(i: &Input) -> Value {
             "d1_3": queue_open.iter().filter(|a| **a >= DAY && **a < 3 * DAY).count(),
             "over_3d": queue_open.iter().filter(|a| **a >= 3 * DAY).count(),
         },
-        "single_reviewer_paths": Value::Null,
-        "funnel": Value::Null,
+        "single_reviewer_paths": files_known.then_some(single_paths),
+        "funnel": (funnel.raised > 0).then(|| json!({
+            "raised": funnel.raised,
+            "acknowledged": funnel.acknowledged,
+            "changed": funnel.changed,
+            "verified": funnel.verified,
+            "incorrect": funnel.dismissed,
+        })),
     });
+    if funnel.raised == 0 {
+        miss(
+            "review.funnel",
+            "history",
+            "CoderHelm's reviewer hasn't raised a finding in this window since findings began being recorded.",
+        );
+    }
     if merged_w.is_empty() {
         miss(
             "review.coverage",
-            "history",
-            "Not enough history yet: no merges in the window.",
+            "few",
+            "Too few yet: no merges in the window.",
         );
     }
     if stamp.is_empty() {
         miss(
             "review.rubber_stamp_by_size",
-            "history",
-            "Not enough history yet: fewer than 10 qualifying approvals.",
+            "few",
+            "Too few yet: fewer than 10 qualifying approvals.",
         );
     }
-    miss(
-        "review.funnel",
-        "not_recorded",
-        "Not recorded yet: CoderHelm's findings aren't joined to pull requests yet.",
-    );
 
     // ── Failures ──
     let ci_hist: Vec<&History> = hist
@@ -1223,6 +1386,45 @@ pub fn build(i: &Input) -> Value {
             "Not enough history yet: a flaky check needs 10 or more runs.",
         );
     }
+    // The default branch's red time and runner waits, over the scope.
+    let mains: Vec<&crate::pr_ci::MainCi> = i
+        .main_ci
+        .iter()
+        .filter(|m| in_scope(i.org, i.repo, &m.repo))
+        .collect();
+    let main_red = (!mains.is_empty()).then(|| {
+        let per: Vec<(&str, i64, usize)> = mains
+            .iter()
+            .map(|m| {
+                let (secs, eps) = m.red_within(since, now);
+                (m.repo.as_str(), secs, eps.len())
+            })
+            .collect();
+        let secs: i64 = per.iter().map(|p| p.1).sum();
+        let episodes: usize = per.iter().map(|p| p.2).sum();
+        let worst = per.iter().filter(|p| p.1 > 0).max_by_key(|p| p.1).map(|p| p.0.to_string());
+        let closed: Vec<i64> = mains
+            .iter()
+            .flat_map(|m| m.episodes.iter())
+            .filter(|e| e.to > 0 && e.to > now - 56 * DAY)
+            .map(|e| e.secs(now))
+            .collect();
+        json!({
+            "episodes": episodes,
+            "secs": secs,
+            "repo": worst,
+            "mean_to_green_secs": (!closed.is_empty()).then(|| closed.iter().sum::<i64>() / closed.len() as i64),
+        })
+    });
+    let waits: Vec<i64> = mains
+        .iter()
+        .flat_map(|m| m.queue.iter())
+        .filter(|q| q.at > now - 56 * DAY)
+        .map(|q| q.secs)
+        .collect();
+    let queue_p95 = (waits.len() >= MIN_EVENTS)
+        .then(|| pct(&waits, 95))
+        .flatten();
     let reverted_14: Vec<&History> = hist
         .iter()
         .copied()
@@ -1245,7 +1447,7 @@ pub fn build(i: &Input) -> Value {
         "ci_first_try": share(ci_hist.iter().filter(|h| first_try_green(h)).count(), ci_hist.len()).map(|s| json!({"share": round3(s), "lo": Value::Null, "hi": Value::Null, "n": ci_hist.len()})),
         "ci_fail_rate": share(red, red + green).map(|s| json!({"share": round3(s), "n": red + green})),
         "flaky": flaky_value,
-        "main_red": Value::Null,
+        "main_red": main_red,
         "reverts": {
             "count": reverted_14.len(),
             "coderhelm": reverted_14.iter().filter(|h| h.author_type == "coderhelm").count(),
@@ -1255,23 +1457,29 @@ pub fn build(i: &Input) -> Value {
         },
         "proxy": share(merged_30.iter().filter(|h| h.reworked()).count(), merged_30.len()).map(round3),
         "suspects": hist.iter().filter(|h| h.merged_at > now - 30 * DAY).flat_map(|h| h.follow_ups.iter().map(move |f| json!({"kind": "hotfix", "target": format!("{}#{}", h.repo, h.number), "by": format!("{}#{}", f.repo, f.number), "reason": f.reason}))).take(3).collect::<Vec<_>>(),
-        "queue_p95_secs": Value::Null,
+        "queue_p95_secs": queue_p95,
     });
-    miss(
-        "failures.main_red",
-        "not_recorded",
-        "Not recorded yet: CoderHelm doesn't keep the default branch's check history yet.",
-    );
-    miss(
-        "failures.queue_p95_secs",
-        "not_recorded",
-        "Not recorded yet: runner queue times aren't kept.",
-    );
+    // Recorded from the webhook as checks report; empty only until the
+    // default branch's first check, or the first job wait, arrives.
+    if main_red.is_none() {
+        miss(
+            "failures.main_red",
+            "history",
+            "No default-branch checks have reported since CoderHelm began recording them.",
+        );
+    }
+    if queue_p95.is_none() {
+        miss(
+            "failures.queue_p95_secs",
+            "history",
+            &format!("Fewer than {MIN_EVENTS} jobs have waited for a runner since CoderHelm began recording them."),
+        );
+    }
     if ci_hist.len() < MIN_EVENTS {
         miss(
             "failures.ci_first_try",
-            "history",
-            "Not enough history yet: fewer than 10 closed PRs with checks in 8 weeks.",
+            "few",
+            "Too few yet: fewer than 10 closed PRs with checks in 8 weeks.",
         );
     }
 
@@ -1331,6 +1539,18 @@ pub fn build(i: &Input) -> Value {
             .count();
         json!({"group": g, "merge_rate": share(merged, resolved.len()).map(round3), "superseded": share(superseded, resolved.len()).map(round3)})
     };
+    let alerts_np: Vec<&Alert> = i
+        .alerts
+        .open
+        .iter()
+        .filter(|a| !a.has_pr && in_scope(i.org, i.repo, &a.repo))
+        .collect();
+    let alerts_text = match i.alerts.dependabot.as_str() {
+        "on" => "Dependabot alerts are read. Code scanning alerts need the security events permission, which CoderHelm doesn't ask for yet.",
+        "no_permission" | "not_accepted" => "Dependabot alerts need the Dependabot alerts permission: accept it in the GitHub app's settings. Code scanning alerts need the security events permission.",
+        "off" => "Dependabot alerts are off for these repositories. Code scanning alerts need the security events permission.",
+        _ => "Dependabot alerts haven't been read yet. Code scanning alerts need the security events permission.",
+    };
     let security = json!({
         "sla_days": {"critical": i.sla.critical, "high": i.sla.high, "medium": i.sla.medium, "low": i.sla.low},
         "open": sev,
@@ -1343,15 +1563,26 @@ pub fn build(i: &Input) -> Value {
             "coderhelm": no_human.iter().filter(|h| h.author_type == "coderhelm").count(),
             "bot": no_human.iter().filter(|h| h.author_type == "bot").count(),
         },
-        "sensitive_without_owner": Value::Null,
+        "sensitive_without_owner": files_known.then(|| merged_w
+            .iter()
+            .filter(|h| i.settings.touches_sensitive(&h.repo, &h.files))
+            .filter(|h| matches!(h.coverage.as_str(), "non_owner_on_owned" | "ai_only" | "bypass_or_exempt" | "no_review"))
+            .count()),
+        "alerts": {
+            "open_without_pr": {
+                "critical": alerts_np.iter().filter(|a| a.severity == "critical").count(),
+                "high": alerts_np.iter().filter(|a| a.severity == "high").count(),
+                "medium": alerts_np.iter().filter(|a| a.severity == "medium").count(),
+                "low": alerts_np.iter().filter(|a| a.severity == "low").count(),
+            },
+            "past_sla_without_pr": alerts_np.iter().filter(|a| a.age_secs > i.sla.days(&a.severity) * DAY).count(),
+            "oldest_secs": alerts_np.iter().map(|a| a.age_secs).max(),
+            "dependabot": if i.alerts.dependabot.is_empty() { "unknown" } else { i.alerts.dependabot.as_str() },
+            "code_scanning": "needs_permission",
+            "text": alerts_text,
+        },
         "dependency": [dep_group("Dependabot"), dep_group("Renovate"), dep_group("CoderHelm")],
     });
-    miss(
-        "security.sensitive_without_owner",
-        "not_recorded",
-        "Not recorded yet: the org's sensitive-path list isn't set.",
-    );
-    miss("security.alerts", "not_recorded", "Not recorded yet: open security alerts with no pull request aren't read; the counts are security-fix pull requests.");
 
     // ── Events ──
     let mut events: Vec<(u8, i64, Value)> = Vec::new();
@@ -1381,6 +1612,43 @@ pub fn build(i: &Input) -> Value {
         .filter(|h| h.closed_at > since && matches!(h.run_outcome.as_str(), "gave_up" | "stopped"))
     {
         events.push((2, h.closed_at, json!({"at": rfc3339(h.closed_at), "repo": h.repo, "kind": "agent_stopped", "text": format!("CoderHelm {} on #{}{}", if h.run_outcome == "stopped" { "was stopped" } else { "gave up" }, h.number, if h.stop_reason.is_empty() { String::new() } else { format!(": {}", h.stop_reason) }), "link": list(&format!("pr={}#{}", h.repo, h.number)), "severity": 2})));
+    }
+    // A red default branch: an episode longer than the repository's p85
+    // episode, or any episode where there was none in 8 weeks.
+    for m in &mains {
+        let lens: Vec<i64> = m
+            .episodes
+            .iter()
+            .filter(|e| e.to > 0)
+            .map(|e| e.secs(now))
+            .collect();
+        let p85 = pct(&lens, 85);
+        for e in m.episodes.iter().filter(|e| e.from > since) {
+            let earlier = m
+                .episodes
+                .iter()
+                .any(|x| x.from < e.from && x.from > e.from - 56 * DAY);
+            let long = p85.is_some_and(|p| e.secs(now) > p);
+            if !earlier || long {
+                let state = if e.to == 0 {
+                    format!("red for {} so far", dur_words(e.secs(now)))
+                } else {
+                    format!("red {}, green again", dur_words(e.secs(now)))
+                };
+                events.push((
+                    3,
+                    e.from,
+                    json!({
+                        "at": rfc3339(e.from),
+                        "repo": m.repo,
+                        "kind": "main_red",
+                        "text": format!("Main {state} on {}", e.checks.join(", ")),
+                        "link": list(&format!("repo={}&state=checks_failing", m.repo)),
+                        "severity": 3,
+                    }),
+                ));
+            }
+        }
     }
     events.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let events: Vec<Value> = events.into_iter().take(20).map(|e| e.2).collect();
@@ -1451,25 +1719,10 @@ pub fn build(i: &Input) -> Value {
     if runs.is_none() {
         miss(
             "coderhelm.runs",
-            "not_recorded",
-            "Not recorded yet: run end states aren't joined to pull requests yet.",
+            "few",
+            "Too few yet: no CoderHelm run on a pull request ended in this window.",
         );
     }
-    miss(
-        "coderhelm.reviewer.findings",
-        "not_recorded",
-        "Not recorded yet: CoderHelm's findings aren't joined to pull requests yet.",
-    );
-    miss(
-        "coderhelm.reviewer.verified_rate",
-        "not_recorded",
-        "Not recorded yet: CoderHelm's findings aren't joined to pull requests yet.",
-    );
-    miss(
-        "coderhelm.exceptions.cost_per_merged",
-        "not_recorded",
-        "Not recorded yet: run cost isn't joined to pull requests yet.",
-    );
     let ch_merged_w: Vec<&History> = merged_w
         .iter()
         .copied()
@@ -1485,6 +1738,15 @@ pub fn build(i: &Input) -> Value {
         .copied()
         .filter(|o| o.row.state == "needs_decision")
         .collect();
+    // Over the merged PRs whose runs' cost was recorded: 0 means "not
+    // recorded", never "free", so those stay out of the average.
+    let costed: Vec<u64> = ch_merged_w
+        .iter()
+        .map(|h| h.cost_micro_usd)
+        .filter(|c| *c > 0)
+        .collect();
+    let cost_per_merged = (!costed.is_empty())
+        .then(|| round3(costed.iter().sum::<u64>() as f64 / 1_000_000.0 / costed.len() as f64));
     let coderhelm = json!({
         "author": {
             "opened": ch_opened,
@@ -1497,7 +1759,7 @@ pub fn build(i: &Input) -> Value {
             "rule": "Merged / (merged + closed unmerged) for PRs resolved in the window; open PRs excluded; shown on 10 or more.",
         },
         "fixer": {"fixed": fixer.len() + fixer_open, "merged": fixer.iter().filter(|h| h.merged).count(), "closed_unmerged": fixer.iter().filter(|h| !h.merged).count(), "open": fixer_open},
-        "reviewer": {"reviewed": reviewed.len(), "findings": Value::Null, "verified_rate": Value::Null, "p50_first_look_secs": median(&looks)},
+        "reviewer": {"reviewed": reviewed.len(), "findings": (funnel.raised > 0).then(|| json!({"p0": funnel.p0, "p1": funnel.p1, "p2": funnel.p2})), "verified_rate": share(funnel.verified, funnel.raised).map(round3), "p50_first_look_secs": median(&looks)},
         "runs": runs,
         "exceptions": {
             "needs_decision": ch_decisions.len(),
@@ -1513,12 +1775,25 @@ pub fn build(i: &Input) -> Value {
                 "own_authority": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && !h.review_log.iter().any(|r| r.human && r.state == "APPROVED")).count(),
                 "exempt": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && h.bypass.is_some()).count(),
             },
-            "cost_per_merged": Value::Null,
+            "cost_per_merged": cost_per_merged,
         }
     });
 
+    if !ch_merged_w.iter().any(|h| h.cost_micro_usd > 0) {
+        miss(
+            "coderhelm.exceptions.cost_per_merged",
+            "history",
+            "No pull request CoderHelm worked on has merged with its runs' cost recorded in this window.",
+        );
+    }
+
     // ── Summary ──
     let ctx = SummaryCtx {
+        red_now: mains
+            .iter()
+            .filter_map(|m| m.red_now().map(|e| (m.repo.clone(), e.checks.clone())))
+            .collect(),
+        main_red_secs: main_red.as_ref().and_then(|m| m["secs"].as_i64()),
         org: &org_name,
         scope: &scope_name,
         repos_n: repos.len(),
@@ -1586,6 +1861,7 @@ pub fn build(i: &Input) -> Value {
         "conditions": conditions,
         "needs_decision": needs_decision,
         "aging": {"dots": dots, "total": open.len(), "shown": open.len().min(MAX_DOTS)},
+        "trends": trends,
         "repos": repos,
         "rollup": {"health": org_health.0, "repo": Value::Null, "rule": ROLLUP_RULE},
         "review": review,
@@ -1630,6 +1906,11 @@ fn reviewed_after(h: &History) -> bool {
 }
 
 struct SummaryCtx<'a> {
+    /// Repositories whose default branch is red now, with the failing checks.
+    red_now: Vec<(String, Vec<String>)>,
+    /// Seconds the default branches were red in the window; `None` before
+    /// any default-branch check has reported.
+    main_red_secs: Option<i64>,
     org: &'a str,
     scope: &'a str,
     repos_n: usize,
@@ -1730,6 +2011,13 @@ fn summary(c: &SummaryCtx, b: &mut Builder) -> Value {
     let mut parts: Vec<Value> = Vec::new();
     match state {
         "slipping" => {
+            for (repo, checks) in c.red_now.iter().take(2) {
+                parts.push(t(format!(
+                    "{} main is red now on {}. ",
+                    repo.split('/').nth(1).unwrap_or(repo),
+                    checks.join(", ")
+                )));
+            }
             if !critical.is_empty() {
                 parts.push(b.num(
                     "security_past_sla",
@@ -1777,7 +2065,7 @@ fn summary(c: &SummaryCtx, b: &mut Builder) -> Value {
                     }
                 )));
             }
-            if critical.is_empty() && unreviewed_bypass.is_empty() {
+            if critical.is_empty() && unreviewed_bypass.is_empty() && c.red_now.is_empty() {
                 parts.push(t("A repo holding 10% or more of open PRs is slipping. "));
             }
             parts.extend(usual(b));
@@ -1872,7 +2160,7 @@ fn summary(c: &SummaryCtx, b: &mut Builder) -> Value {
     );
     let tiles = json!([
         {"fact": "stale", "label": "Stale: idle past the stage p85", "value": c.stale.len(), "unit": "count", "delta": Value::Null, "link": list("view=stale")},
-        {"fact": "failures", "label": "Failures: main red this week", "value": Value::Null, "unit": "secs", "delta": Value::Null,
+        {"fact": "failures", "label": "Failures: main red this week", "value": c.main_red_secs, "unit": "secs", "delta": Value::Null,
          "second": {"value": reverts, "unit": "count", "label": if reverts == 1 { "revert" } else { "reverts" }, "link": gh_search(c.org, "is:merged revert in:title")},
          "link": list("state=checks_failing")},
         {"fact": "reviewed", "label": "Reviewed: human-approved merges", "value": c.human_now.map(round3), "unit": "share",

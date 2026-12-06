@@ -1,5 +1,5 @@
 {
-  "app": "npx ts-node bin/coderhelm.ts",
+  "app": "npx tsx bin/coderhelm.ts",
   "watch": {
     "include": ["**"],
     "exclude": [
