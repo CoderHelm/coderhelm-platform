@@ -6029,7 +6029,7 @@ async fn run_conflict_round(
 const CONFLICT_RETRY_SECS: i32 = 60;
 
 /// What a conflict round does after its merge was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum AfterRefused {
     /// Tried again in a fresh step, against the base's newest head.
     Retry(run_round::Round),
@@ -6043,6 +6043,18 @@ pub(crate) enum AfterRefused {
     /// CoderHelm's own problem, out of tries: the round ends unfinished with
     /// the reason, and nobody is handed anything.
     Stop(String),
+}
+
+/// Only the variant and the question's reason code: a hand-off's named
+/// thing (a credential's name, say) never reaches a log.
+impl std::fmt::Debug for AfterRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AfterRefused::Retry(r) => write!(f, "Retry(attempt {})", r.attempt),
+            AfterRefused::Ask { question, .. } => write!(f, "Ask({})", question.code()),
+            AfterRefused::Stop(_) => write!(f, "Stop"),
+        }
+    }
 }
 
 /// After a refused merge: tried again while the tries make progress (the
@@ -6159,15 +6171,15 @@ mod conflict_retry_tests {
         assert_eq!(tries, 3);
         // CoderHelm's own problem: no person is handed anything.
         let AfterRefused::Stop(why) = end else {
-            panic!("{end:?}")
+            panic!("expected a stop")
         };
-        assert!(why.contains("nothing was pushed"), "{why}");
+        assert!(why.contains("nothing was pushed"));
         // A base that keeps moving retries up to the round's ceiling, never
         // past it.
         let heads: Vec<String> = (0..40).map(|i| format!("base-{i}")).collect();
         let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
         let (tries, end) = until_done(&refused, &heads);
-        assert!(tries > 3 && tries < run_round::MAX_STEPS + 1, "{tries}");
+        assert!(tries > 3 && tries < run_round::MAX_STEPS + 1);
         assert!(matches!(end, AfterRefused::Stop(_)));
         // A contested hunk is retried first too.
         assert!(matches!(
@@ -6180,25 +6192,22 @@ mod conflict_retry_tests {
     fn a_contested_hunk_out_of_tries_is_one_question_with_both_versions() {
         let (_, end) = until_done(&contested(), &["base-1"]);
         let AfterRefused::Ask { question, comment } = end else {
-            panic!("{end:?}")
+            panic!("expected one question")
         };
         assert_eq!(question.code(), "product_decision");
         let line = question.line();
-        assert!(line.contains("keep this branch's version (A)"), "{line}");
-        assert!(
-            line.contains("keep `main`'s version (B), or combine them?"),
-            "{line}"
-        );
-        assert!(line.contains("web/src/app-frame.tsx"), "{line}");
+        assert!(line.contains("keep this branch's version (A)"));
+        assert!(line.contains("keep `main`'s version (B), or combine them?"));
+        assert!(line.contains("web/src/app-frame.tsx"));
         // The comment shows the two competing versions.
         assert!(comment.contains("**A, this branch:**\n\n```\n  <Link href=\"/reviews\">"));
         assert!(comment.contains("**B, `main`:**\n\n```\n  <Link href=\"/queue\">"));
         // Never a generic ask, never a hand-off phrase.
         let lower = comment.to_lowercase();
-        assert!(!lower.contains("resolve the conflict"), "{comment}");
-        assert!(!lower.contains("please"), "{comment}");
+        assert!(!lower.contains("resolve the conflict"));
+        assert!(!lower.contains("please"));
         for phrase in crate::passes::ownership::HAND_OFF_PHRASES {
-            assert!(!lower.contains(phrase), "{phrase}");
+            assert!(!lower.contains(phrase), "a hand-off phrase");
         }
     }
 }
