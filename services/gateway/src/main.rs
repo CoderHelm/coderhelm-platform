@@ -720,6 +720,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::foryou_link::not_me),
         )
         .route("/prs/overview", get(routes::prs_overview::get_overview))
+        .route(
+            "/prs/settings",
+            get(routes::prs_overview::get_settings).put(routes::prs_overview::put_settings),
+        )
         .route("/reviewer/open-prs", get(routes::reviewer::open_prs))
         .route(
             "/reviewer/gate",

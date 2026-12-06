@@ -101,8 +101,73 @@ pub async fn nightly(state: &WorkerState) -> usize {
             Ok(n) => written += n,
             Err(e) => warn!(team_id = %team, error = %e, "Pull request snapshot not written"),
         }
+        written += reconcile_runs(state, &team, &hist, now).await;
     }
     written
+}
+
+/// Rows whose runs ended after the pull request closed: how they ended and
+/// what they cost, from the runs' own records (`pr_runs::outcome`). At most
+/// 200 rows a night, closed in the last 30 days.
+async fn reconcile_runs(
+    state: &WorkerState,
+    team: &str,
+    hist: &[common::pr_history::History],
+    now: i64,
+) -> usize {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let table = &state.config.settings_table_name;
+    let mut n = 0;
+    for h in hist
+        .iter()
+        // A row with an outcome is settled for good: at close
+        // (`record_history`, gateway prs.rs) an outcome and cost are written
+        // only once every run was read and is over (`pr_runs::complete`),
+        // so a row with a run unread or still working at close comes here.
+        .filter(|h| !h.run_ids.is_empty() && h.run_outcome.is_empty())
+        .filter(|h| h.closed_at > now - 30 * 86_400)
+        .take(200)
+    {
+        // Every run, each read or `None`: one failed or missing read keeps
+        // the row for a later night, never a partial cost.
+        let mut reads = Vec::with_capacity(h.run_ids.len());
+        for id in &h.run_ids {
+            let got = state
+                .dynamo
+                .get_item()
+                .table_name(&state.config.runs_table_name)
+                .key("team_id", AttributeValue::S(team.to_string()))
+                .key("run_id", AttributeValue::S(id.clone()))
+                .send()
+                .await;
+            match got {
+                Ok(o) => reads.push(o.item().map(common::pr_runs::facts_of)),
+                Err(e) => {
+                    warn!(team_id = %team, run_id = %id, error = %e, "Run outcome: run not read");
+                    reads.push(None);
+                }
+            }
+            if reads.last().is_some_and(Option::is_none) {
+                break;
+            }
+        }
+        let Some(facts) = common::pr_runs::complete(reads) else {
+            continue;
+        };
+        let (ended, cost) = common::pr_runs::of_runs(&facts);
+        let Some((outcome, reason)) = ended else {
+            continue;
+        };
+        let mut row = h.clone();
+        row.run_outcome = outcome.to_string();
+        row.stop_reason = reason;
+        row.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+        match common::pr_history::put(&state.dynamo, table, team, &row, now).await {
+            Ok(()) => n += 1,
+            Err(e) => warn!(team_id = %team, error = %e, "Run outcome not written"),
+        }
+    }
+    n
 }
 
 /// One team, now (the install's first read).
