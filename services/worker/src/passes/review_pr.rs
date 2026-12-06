@@ -3941,7 +3941,7 @@ async fn run_once(
             &mut output.prior,
             &content,
         ) {
-            info!(pr = msg.pr_number, finding = %title, why = %why, "A finding citing code no longer at its line was not posted");
+            warn!(pr = msg.pr_number, finding = %title, why = %why, "A finding citing code no longer at its line was not posted, and the open thread it restates is gone");
         }
     }
     let fixed_threads: Vec<&crate::clients::github::BotReviewThread> =

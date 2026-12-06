@@ -322,33 +322,57 @@ fn citation(raw: &str, in_code: bool) -> Option<Citation> {
     (path.contains('/') || lines.is_some() || (in_code && known)).then(|| (path.to_string(), lines))
 }
 
-/// Every place `text` cites, in order, and the code it quotes: the spans in
-/// backticks that aren't themselves a file.
-fn citations_and_quotes(text: &str) -> (Vec<Citation>, Vec<String>) {
-    let mut cites: Vec<Citation> = Vec::new();
-    let mut quotes: Vec<String> = Vec::new();
+/// Every place `text` cites, in order, each with the code quoted beside it:
+/// the spans in backticks that aren't themselves a file, in the same clause
+/// (up to a full stop, a semicolon or a line break). In a clause citing more
+/// than one place, a quote belongs to the citation before it (the first
+/// one, for quotes ahead of every citation), never to the others.
+fn citations_with_quotes(text: &str) -> Vec<(Citation, Vec<String>)> {
+    let mut out: Vec<(Citation, Vec<String>)> = Vec::new();
+    // Where the current clause's citations start in `out`, and its quotes
+    // seen before any citation.
+    let mut clause_start = 0;
+    let mut leading: Vec<String> = Vec::new();
     for (n, span) in text.split('`').enumerate() {
         let in_code = n % 2 == 1;
+        if !in_code {
+            let breaks = span.contains('\n')
+                || span.contains(". ")
+                || span.contains("; ")
+                || span.trim_end().ends_with('.')
+                || span.trim_end().ends_with(';');
+            if breaks {
+                clause_start = out.len();
+                leading.clear();
+            }
+        }
         let mut any = false;
         for raw in span.split(|c: char| c.is_whitespace() || "()[]{}<>,;\"'|".contains(c)) {
             if let Some(c) = citation(raw, in_code) {
                 any = true;
-                cites.push(c);
+                let first = out.len() == clause_start;
+                out.push((c, Vec::new()));
+                if first {
+                    out.last_mut().unwrap().1.append(&mut leading);
+                }
             }
         }
         let quote = span.trim().trim_end_matches("()");
         if in_code && !any && quote.chars().filter(|c| !c.is_whitespace()).count() >= 3 {
-            quotes.push(quote.to_string());
+            match out.get_mut(clause_start..).and_then(|c| c.last_mut()) {
+                Some((_, quotes)) => quotes.push(quote.to_string()),
+                None => leading.push(quote.to_string()),
+            }
         }
     }
-    (cites, quotes)
+    out
 }
 
 /// The files `text` cites, without their lines: a `path:line`, a path with
 /// a directory, or a file name in backticks. Links are not files.
 pub fn cited_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (path, _) in citations_and_quotes(text).0 {
+    for ((path, _), _) in citations_with_quotes(text) {
         if !out.contains(&path) {
             out.push(path);
         }
@@ -360,56 +384,65 @@ pub fn cited_paths(text: &str) -> Vec<String> {
 /// model cites drifts by a few, never by a screen.
 pub const CITED_LINE_SLACK: u64 = 8;
 
+/// Lines of a file a quote may stand on and still say where it is: code
+/// quoted from more of them (`null`, `count`) places nothing.
+const QUOTE_MAX_LINES: usize = 5;
+
 /// Why a finding's words don't hold at the head: a `path:line` it cites
-/// where none of the code it quotes is, while that code is elsewhere in the
-/// file (moved off the line, or left only on other elements). `content`
-/// gives a cited path's file at the head (`None` when it can't be read,
-/// which is never taken as proof). Code it quotes that the file doesn't
-/// hold anywhere (a fix it proposes, a name from another file) proves
-/// nothing either way, so such a finding stands.
+/// where none of the code quoted beside it is, while that code is elsewhere
+/// in the file (moved off the line, or left only on other elements). Only
+/// the quotes in the citation's own clause are held against it, and only
+/// ones the file holds on a few lines; `content` gives a cited path's file
+/// at the head (`None` when it can't be read, which is never taken as
+/// proof). Code the file doesn't hold anywhere (a fix it proposes, a name
+/// from another file) proves nothing either way, so such a finding stands.
 pub fn misquoted(text: &str, content: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let (cites, quotes) = citations_and_quotes(text);
-    if quotes.is_empty() {
-        return None;
-    }
-    for (path, lines) in cites {
+    for ((path, lines), quotes) in citations_with_quotes(text) {
         let Some((from, to)) = lines else {
             continue;
         };
+        if quotes.is_empty() {
+            continue;
+        }
         let Some(file) = content(&path) else {
             continue;
         };
         let all: Vec<&str> = file.lines().collect();
-        let in_file: Vec<&String> = quotes
+        // Each quote with the lines it starts on in the file.
+        let placed: Vec<(&String, Vec<usize>)> = quotes
             .iter()
-            .filter(|q| file.contains(q.as_str()))
+            .map(|q| {
+                let first = q.lines().next().unwrap_or(q);
+                let at: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.contains(first))
+                    .map(|(i, _)| i + 1)
+                    .collect();
+                (q, at)
+            })
+            .filter(|(q, at)| {
+                !at.is_empty() && at.len() <= QUOTE_MAX_LINES && file.contains(q.as_str())
+            })
             .collect();
-        if in_file.is_empty() {
+        if placed.is_empty() {
             continue;
         }
         let lo = from.saturating_sub(CITED_LINE_SLACK).max(1) as usize;
         let hi = (to + CITED_LINE_SLACK) as usize;
-        let near = all
+        let near = placed
             .iter()
-            .enumerate()
-            .filter(|(i, _)| (lo..=hi).contains(&(i + 1)))
-            .any(|(_, l)| in_file.iter().any(|q| l.contains(q.as_str())));
+            .any(|(_, at)| at.iter().any(|n| (lo..=hi).contains(n)));
         if !near {
-            let at: Vec<String> = all
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.contains(in_file[0].as_str()))
-                .map(|(i, _)| (i + 1).to_string())
-                .take(5)
-                .collect();
+            let (q, at) = &placed[0];
             let line = if from == to {
                 from.to_string()
             } else {
                 format!("{from}-{to}")
             };
+            let at: Vec<String> = at.iter().map(|n| n.to_string()).collect();
             return Some(format!(
-                "`{path}:{line}` doesn't hold `{}` at the head (it is at line {})",
-                in_file[0],
+                "`{path}:{line}` doesn't hold `{q}` at the head (it is at line {})",
                 at.join(", ")
             ));
         }
@@ -1456,6 +1489,72 @@ mod tests {
         // A file that can't be read proves nothing.
         assert_eq!(
             misquoted("`other.tsx:10` sets `data-marks`", &content),
+            None
+        );
+    }
+
+    #[test]
+    fn a_quote_is_held_only_against_its_own_citation() {
+        // `parse_x` is called at a.rs:10 and named in b.rs far from line 55.
+        let a: String = (1..=30)
+            .map(|n| {
+                if n == 10 {
+                    "let v = parse_x(raw);".to_string()
+                } else {
+                    format!("// {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let b: String = (1..=300)
+            .map(|n| {
+                if n == 200 {
+                    "// parse_x is defined in a.rs".to_string()
+                } else {
+                    format!("// {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = |p: &str| match p {
+            "a.rs" => Some(a.clone()),
+            "b.rs" => Some(b.clone()),
+            _ => None,
+        };
+        for text in [
+            "`a.rs:10` calls `parse_x` but `b.rs:55` never validates it.",
+            "`a.rs:10` calls `parse_x()`; compare `b.rs:55`.",
+            "It calls `parse_x` at `a.rs:10`. See `b.rs:55` for the check.",
+        ] {
+            assert_eq!(misquoted(text, &content), None, "{text}");
+        }
+        // Its own citation still answers for it.
+        assert!(misquoted("`b.rs:55` calls `parse_x`", &content).is_some());
+    }
+
+    #[test]
+    fn common_and_multi_line_quotes_never_drop_a_finding() {
+        let file: String = (1..=80)
+            .map(|n| match n {
+                10 => "if (count == null) {".to_string(),
+                11 => "  return 0;".to_string(),
+                _ if n % 9 == 0 => "let n = count ?? null;".to_string(),
+                _ => format!("// {n}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = |p: &str| (p == "rate.ts").then(|| file.clone());
+        // A token on many lines places nothing.
+        assert_eq!(
+            misquoted("`rate.ts:60` compares `count` to `null`", &content),
+            None
+        );
+        // A quote across two lines is found where it starts.
+        assert_eq!(
+            misquoted(
+                "`rate.ts:10` has `if (count == null) {\n  return 0;` and returns early",
+                &content
+            ),
             None
         );
     }
