@@ -378,7 +378,7 @@ fn citations_with_quotes(text: &str) -> Vec<(Citation, Vec<String>)> {
                                     || span[i + 1..].starts_with(char::is_whitespace))
                         })
                         .map(|(i, _)| i + 1)
-                        .last()
+                        .next_back()
                 })
                 .max();
             match cut {
