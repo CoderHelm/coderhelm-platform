@@ -81,6 +81,24 @@ class Triggers(unittest.TestCase):
             self.assertTrue(any("never the triggering run's commit" in x for x in p), ref)
 
 
+class MergeQueue(unittest.TestCase):
+    STEP = f"- uses: actions/checkout@{SHA} # v4.4.0"
+
+    def test_a_pull_request_check_without_merge_group_fails(self):
+        for on in ("pull_request:\n  branches: [main]", "pull_request:\n  types: [opened, synchronize]"):
+            p = cw.check_text("w", wf([self.STEP], on=on))
+            self.assertTrue(any("not on merge_group" in x for x in p), on)
+
+    def test_merge_group_beside_it_passes(self):
+        on = "pull_request:\n  branches: [main]\nmerge_group:\n  types: [checks_requested]"
+        self.assertEqual(cw.check_text("w", wf([self.STEP], on=on)), [])
+
+    def test_a_check_on_edits_only_needs_no_merge_group(self):
+        on = "pull_request:\n  branches: [main]\n  types: [edited]"
+        self.assertEqual(cw.check_text("w", wf([self.STEP], on=on)), [])
+        self.assertEqual(cw.check_text("w", wf([self.STEP])), [])
+
+
 class Scripts(unittest.TestCase):
     def test_untrusted_values_in_run_fail(self):
         for expr in ("${{ github.event.pull_request.title }}", "${{ github.head_ref }}", "${{ inputs.tag }}", "${{ github.event.inputs.tag || github.ref_name }}"):
