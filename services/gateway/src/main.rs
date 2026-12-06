@@ -48,6 +48,9 @@ pub struct AppState {
     pub cognito_client_secret: String,
 }
 
+/// The largest Jira link request taken (`routes::foryou_link::MAX_LINK_BODY`).
+const JIRA_LINK_BODY_LIMIT: usize = routes::foryou_link::MAX_LINK_BODY;
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     // Structured JSON logging for CloudWatch
@@ -1734,9 +1737,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         // The Jira app's "Link my CoderHelm account" (a person's one-time code).
         .route(
             "/jira-link",
-            post(routes::foryou_link::forge_link).layer(axum::extract::DefaultBodyLimit::max(
-                routes::foryou_link::MAX_LINK_BODY,
-            )),
+            post(routes::foryou_link::forge_link)
+                .layer(axum::extract::DefaultBodyLimit::max(JIRA_LINK_BODY_LIMIT)),
         )
         .route("/alerts/sns", post(routes::alerts::handle_sns))
         // Knowledge sources: a provider says pages changed (signed).
