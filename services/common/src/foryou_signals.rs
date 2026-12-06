@@ -69,6 +69,9 @@ pub struct RepoFacts {
 pub struct Deploy {
     pub repo: String,
     pub env: String,
+    /// The class `deploy_stats` recorded: `production`, `staging`,
+    /// `preview` or `other`. Only production deploys are signals.
+    pub env_class: String,
     /// `succeeded` or `failed` (`deploy_stats`).
     pub outcome: String,
     pub head_sha: String,
@@ -202,10 +205,12 @@ fn clock(t: i64) -> String {
         .unwrap_or_default()
 }
 
-fn on_it_of(claims: &[ActClaim], key: &str) -> Option<Value> {
+/// What someone asked for on this item, counting only the ops its kind can
+/// start (a claim made for another kind of the same pull request is not it).
+fn on_it_of(claims: &[ActClaim], key: &str, ops: &[&str]) -> Option<Value> {
     claims
         .iter()
-        .filter(|c| c.key == key)
+        .filter(|c| c.key == key && ops.contains(&c.op.as_str()))
         .max_by_key(|c| c.at)
         .map(|c| {
             json!({
@@ -289,9 +294,27 @@ pub fn culprit<'a>(recs: &'a [PrRecord], m: &MainCi) -> Option<&'a PrRecord> {
     near.sort_by_key(|r| r.closed_at);
     near.iter()
         .rev()
-        .find(|r| !ep.sha.is_empty() && r.head_sha == ep.sha)
+        .find(|r| commit_is(r, &ep.sha))
         .or_else(|| near.last())
         .copied()
+}
+
+/// The merged pull request whose commit on the branch is the red head: the
+/// only one a revert is offered for (a pull request matched by time alone
+/// would revert the wrong change).
+pub fn revert_target<'a>(recs: &'a [PrRecord], m: &MainCi) -> Option<&'a PrRecord> {
+    let sha = &m.red_now()?.sha;
+    if sha.is_empty() {
+        return None;
+    }
+    let c = culprit(recs, m)?;
+    commit_is(c, sha).then_some(c)
+}
+
+/// Whether `sha` is the commit this merged pull request made (or, for a
+/// fast-forward or rebase merge, its own head).
+pub fn commit_is(r: &PrRecord, sha: &str) -> bool {
+    !sha.is_empty() && (r.merge_sha == sha || r.head_sha == sha)
 }
 
 /// The pull request someone opened after the red to fix it: a revert, or a
@@ -456,7 +479,7 @@ fn main_red(ctx: &Ctx, out: &mut Signals) {
             format!("https://github.com/{}/commit/{}/checks", m.repo, ep.sha)
         };
         let key = format!("main_red:{}", m.repo);
-        let on_it = on_it_of(ctx.claims, &key).or_else(|| {
+        let on_it = on_it_of(ctx.claims, &key, &["fix", "revert"]).or_else(|| {
             fix_pr(ctx.records, m).map(|p| {
                 let who = if is_bot(&p.author) {
                     "CoderHelm".to_string()
@@ -477,7 +500,7 @@ fn main_red(ctx: &Ctx, out: &mut Signals) {
         if !m.repo.is_empty() {
             more.push(json!({"label": "Ask CoderHelm to fix", "op": "fix"}));
         }
-        if cul.is_some() && !ep.sha.is_empty() {
+        if revert_target(ctx.records, m).is_some() {
             more.push(json!({"label": "Revert", "op": "revert"}));
         }
         let item = json!({
@@ -602,7 +625,7 @@ fn own_prs(ctx: &Ctx, out: &mut Signals) {
                     ),
                     action("Open failing check", &format!("{}/checks", row.url)),
                 );
-                let claim = on_it_of(ctx.claims, &key);
+                let claim = on_it_of(ctx.claims, &key, &["fix"]);
                 if row.author.coderhelm && claim.is_none() {
                     item["more"] = json!([{"label": "Ask CoderHelm to fix", "op": "fix"}]);
                 }
@@ -667,7 +690,7 @@ fn own_prs(ctx: &Ctx, out: &mut Signals) {
 
         // 5. Approved and green, and merging is left to a person.
         if row.state == "ready_to_merge" {
-            let claim = on_it_of(ctx.claims, &key);
+            let claim = on_it_of(ctx.claims, &key, &["merge"]);
             let mut item = base(
                 "ready_to_merge",
                 "Ready to merge",
@@ -822,7 +845,10 @@ fn deploys(ctx: &Ctx, out: &mut Signals) {
     for ((_, env), mut runs) in latest {
         runs.sort_by_key(|d| d.at);
         let Some(last) = runs.last() else { continue };
-        if last.outcome != "failed" || ctx.now - last.at > DEPLOY_KEEP_SECS {
+        if last.outcome != "failed"
+            || last.env_class != "production"
+            || ctx.now - last.at > DEPLOY_KEEP_SECS
+        {
             continue;
         }
         let since_ok = runs
@@ -857,9 +883,9 @@ fn deploys(ctx: &Ctx, out: &mut Signals) {
             "https://github.com/{}/actions/runs/{}",
             last.repo, last.run_id
         );
-        let on_it = on_it_of(ctx.claims, &key);
+        let on_it = on_it_of(ctx.claims, &key, &["revert"]);
         let mut more: Vec<Value> = Vec::new();
-        if merged.len() == 1 && !last.head_sha.is_empty() {
+        if merged.len() == 1 && commit_is(merged[0], &last.head_sha) {
             more.push(json!({"label": "Revert", "op": "revert"}));
         }
         let item = json!({
@@ -906,6 +932,11 @@ fn security(ctx: &Ctx, out: &mut Signals) {
             continue;
         }
         let key = pr_key(&row.repo, row.number);
+        // One section only: a pull request another signal already carries
+        // for this person stays there.
+        if out.claimed.contains(&key) {
+            continue;
+        }
         out.fix.push(json!({
             "key": key,
             "group": "fix",

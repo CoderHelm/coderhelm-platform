@@ -83,16 +83,19 @@ fn a_person_the_red_does_not_concern_has_no_item_to_act_on() {
 #[test]
 fn a_failed_deploy_is_reverted_at_the_commit_the_deploy_ran() {
     let item = json!({"kind": "deploy_failed", "key": "deploy:acme/api:9001", "where": "acme/api", "pr": {"repo": "acme/api", "number": 412}});
+    let mut pr = merged();
+    pr.merge_sha = "c3c3c3c3".into();
     let deploys = [Deploy {
         repo: "acme/api".into(),
         env: "production".into(),
+        env_class: "production".into(),
         outcome: "failed".into(),
         head_sha: "c3c3c3c3".into(),
         run_id: 9001,
         at: NOW - 600,
     }];
     assert_eq!(
-        plan_of(&item, "revert", &[], &[], &deploys),
+        plan_of(&item, "revert", &[], std::slice::from_ref(&pr), &deploys),
         Some(Plan::Revert {
             repo: "acme/api".into(),
             number: 412,
@@ -102,7 +105,14 @@ fn a_failed_deploy_is_reverted_at_the_commit_the_deploy_ran() {
     );
     // A run id the team never recorded is no revert.
     let other = json!({"kind": "deploy_failed", "key": "deploy:acme/api:1", "where": "acme/api", "pr": {"repo": "acme/api", "number": 412}});
-    assert_eq!(plan_of(&other, "revert", &[], &[], &deploys), None);
+    assert_eq!(
+        plan_of(&other, "revert", &[], std::slice::from_ref(&pr), &deploys),
+        None
+    );
+    // A deploy that ran some other commit than the pull request made is no revert of it.
+    pr.merge_sha = "9999999".into();
+    pr.head_sha = "8888888".into();
+    assert_eq!(plan_of(&item, "revert", &[], &[pr], &deploys), None);
 }
 
 #[test]

@@ -316,6 +316,9 @@ pub struct PrRecord {
     pub updated_at: i64,
     pub closed_at: i64,
     pub merged_by: String,
+    /// The commit the merge made on the base branch (GitHub's
+    /// `merge_commit_sha`), once merged.
+    pub merge_sha: String,
     pub additions: u32,
     pub deletions: u32,
     pub labels: Vec<String>,
@@ -679,6 +682,11 @@ impl PrRecord {
         }
         if let Some(by) = pr["merged_by"]["login"].as_str() {
             self.merged_by = by.to_string();
+        }
+        if pr["merged"] == true || !pr["merged_at"].is_null() {
+            if let Some(sha) = pr["merge_commit_sha"].as_str().filter(|s| !s.is_empty()) {
+                self.merge_sha = sha.to_string();
+            }
         }
         if let Some(a) = pr["additions"].as_u64() {
             self.stamp(Field::Size, now);
@@ -1449,6 +1457,9 @@ impl PrRecord {
             }
             if let Some(by) = n["mergedBy"]["login"].as_str() {
                 self.merged_by = by.to_string();
+            }
+            if let Some(sha) = n["mergeCommit"]["oid"].as_str().filter(|s| !s.is_empty()) {
+                self.merge_sha = sha.to_string();
             }
         }
         // The node's checks are for the node's head: they land only with it.

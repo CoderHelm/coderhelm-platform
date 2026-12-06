@@ -53,7 +53,7 @@ CoderHelm runs waiting on a person stay in CoderHelm asks as before.
 
 ### `POST /api/foryou/act`
 
-`{ key, op }`, with `op` one of `fix`, `revert`, `merge`. The request names no repository, pull request or commit: the item is read again from the person's own signals (the same function as the page), the op must be one the item offers, and the repository, pull request and merge commit come from the item and the team's records. Answers `{ effect, href? }`.
+`{ key, op }`, with `op` one of `fix`, `revert`, `merge`. The request names no repository, pull request or commit: the item is read again from the person's own signals (the same function as the page), the op must be one the item offers, and the repository, pull request and merge commit come from the item and the team's records. Answers `{ effect, href? }`, or `410` when the item is no longer on the person's page (a 404 means an older backend without the route, which the dashboard hides the buttons for).
 
 - `fix`: for a red main, a CoderHelm run on the default branch (the alert-run path, `trigger_gate` keeps it to one run per red head); for failing checks on CoderHelm's own pull request, a CI round on its run (the feedback path).
 - `revert`: the worker (`passes::foryou_revert`, through `deploy_revert::propose`) opens CoderHelm's revert pull request with the evidence. CoderHelm never merges it. When later commits changed the same files it says so and opens nothing.

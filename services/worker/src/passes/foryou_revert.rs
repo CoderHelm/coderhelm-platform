@@ -28,6 +28,26 @@ pub fn claim_answer(o: &Outcome) -> (String, String) {
     }
 }
 
+/// Whether the person can ask again: GitHub failed, or something couldn't
+/// be read or written.
+pub fn retryable(o: &Outcome) -> bool {
+    matches!(o, Outcome::Retry(_) | Outcome::Failed(_))
+}
+
+async fn release(state: &WorkerState, msg: &ForYouRevertMessage) {
+    let r = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(msg.team_id.clone()))
+        .key("sk", AttributeValue::S(claim_sk(&msg.key, "revert")))
+        .send()
+        .await;
+    if let Err(e) = r {
+        warn!(team = %msg.team_id, error = %e, "For you revert: claim not released");
+    }
+}
+
 pub fn cause_of(s: &str) -> Cause {
     if s == "main_red" {
         Cause::MainRed
@@ -71,7 +91,13 @@ pub async fn run(state: &WorkerState, msg: ForYouRevertMessage) {
     .await;
     info!(team = %msg.team_id, repo = %msg.repo_name, pr = msg.pr_number, "For you revert: {}", deploy_revert::report_line(&outcome));
     let (what, href) = claim_answer(&outcome);
-    finish(state, &msg, &what, &href).await;
+    // A revert that could not be built for now is not final, and nothing
+    // here looks again: the claim is let go so the person can ask again.
+    if retryable(&outcome) {
+        release(state, &msg).await;
+    } else {
+        finish(state, &msg, &what, &href).await;
+    }
 }
 
 async fn finish(state: &WorkerState, msg: &ForYouRevertMessage, what: &str, href: &str) {
@@ -106,6 +132,18 @@ mod tests {
         let (what, href) = claim_answer(&Outcome::Moved(vec!["api/orders/model.py".into()]));
         assert!(what.contains("later commits changed"), "{what}");
         assert!(href.is_empty());
+    }
+
+    #[test]
+    fn only_a_revert_that_could_not_be_built_for_now_can_be_asked_again() {
+        assert!(retryable(&Outcome::Retry("GitHub 502".into())));
+        assert!(retryable(&Outcome::Failed("no token".into())));
+        assert!(!retryable(&Outcome::AlreadyReverted));
+        assert!(!retryable(&Outcome::Moved(vec!["a.py".into()])));
+        assert!(!retryable(&Outcome::Opened {
+            number: 1,
+            url: String::new()
+        }));
     }
 
     #[test]

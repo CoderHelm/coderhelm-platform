@@ -108,6 +108,7 @@ fn world() -> World {
     merged.merged_by = "mara".into();
     merged.closed_at = NOW - 3600 - 60;
     merged.head_sha = "b2b2b2b2".into();
+    merged.merge_sha = "b2b2b2b2".into();
     merged.files = vec!["api/orders/model.py".into(), "api/orders/views.py".into()];
     World {
         recs: vec![merged],
@@ -554,6 +555,7 @@ fn a_failed_deploy_is_shown_to_the_people_who_merged_into_it_until_a_later_one_s
     let failed = Deploy {
         repo: "acme/api".into(),
         env: "production".into(),
+        env_class: "production".into(),
         outcome: "failed".into(),
         head_sha: "b2b2b2b2".into(),
         run_id: 9001,
@@ -869,4 +871,88 @@ fn the_area_is_the_deepest_folder_the_files_share() {
     );
     assert_eq!(area_of(&["README.md".into()]), "the repository");
     assert_eq!(area_of(&[]), "the repository");
+}
+
+#[test]
+fn a_preview_or_staging_deploy_is_not_a_signal() {
+    let w = World {
+        mains: vec![],
+        ..world()
+    };
+    for class in ["preview", "staging", "other"] {
+        let d = Deploy {
+            repo: "acme/api".into(),
+            env: "pr-412".into(),
+            env_class: class.into(),
+            outcome: "failed".into(),
+            head_sha: "b2b2b2b2".into(),
+            run_id: 7,
+            at: NOW - 600,
+        };
+        assert!(
+            run(&w, "mara", false, &[d], &[], &[], &[], None, &[])
+                .fix
+                .is_empty(),
+            "{class}"
+        );
+    }
+}
+
+#[test]
+fn a_revert_is_offered_only_for_the_pull_request_whose_commit_is_the_red_head() {
+    let mut w = world();
+    // The red head is some other commit than the merge of #412.
+    w.recs[0].head_sha = "1111111".into();
+    w.recs[0].merge_sha = "2222222".into();
+    let s = go(&w, "mara");
+    assert_eq!(
+        keys(&s.fix),
+        ["main_red:acme/api"],
+        "still shown: it was the last merge"
+    );
+    assert!(offers(&s.fix[0], "fix") && !offers(&s.fix[0], "revert"));
+    // A squash merge: the merge commit is the red head.
+    w.recs[0].merge_sha = "b2b2b2b2".into();
+    assert!(offers(&go(&w, "mara").fix[0], "revert"));
+}
+
+#[test]
+fn a_claim_for_another_op_is_not_someone_on_it() {
+    let mut w = World {
+        mains: vec![],
+        ..world()
+    };
+    w.recs.push(rec("acme/web", 82, "mara"));
+    w.rows
+        .push(row("acme/web", 82, "mara", "ready_to_merge", "you"));
+    let fix_claim = [ActClaim {
+        key: "pr:acme/web#82".into(),
+        op: "fix".into(),
+        by: "@mara".into(),
+        at: NOW - 60,
+        href: "/runs".into(),
+        what: claim_words("fix").into(),
+    }];
+    let s = run(&w, "mara", false, &[], &[], &[], &[], None, &fix_claim);
+    assert!(s.returned[0]["on_it"].is_null());
+    assert!(offers(&s.returned[0], "merge"));
+}
+
+#[test]
+fn a_pull_request_one_signal_carries_is_not_carried_again_by_the_security_signal() {
+    let mut w = World {
+        mains: vec![],
+        ..world()
+    };
+    let mut r = rec("acme/api", 95, "dana-ortiz");
+    r.category = "security".into();
+    r.severity = "high".into();
+    r.created_at = NOW - 40 * DAY;
+    r.conflict = Some(true);
+    w.recs.push(r);
+    w.rows
+        .push(row("acme/api", 95, "dana-ortiz", "conflicts", "you"));
+    let s = go(&w, "dana-ortiz");
+    assert_eq!(keys(&s.returned), ["pr:acme/api#95"]);
+    assert!(s.fix.is_empty(), "{:?}", s.fix);
 }

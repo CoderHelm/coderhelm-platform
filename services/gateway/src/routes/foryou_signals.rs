@@ -162,6 +162,7 @@ async fn deploys_since(state: &AppState, team: &str, from: i64) -> Vec<Deploy> {
             out.push(Deploy {
                 repo: st("repo").to_string(),
                 env: st("environment_name").to_string(),
+                env_class: st("environment").to_string(),
                 outcome: outcome.to_string(),
                 head_sha: st("head_sha").to_string(),
                 run_id: i
@@ -609,7 +610,7 @@ pub fn plan_of(
         ("main_red", "revert") => {
             let repo = item["where"].as_str()?;
             let m = mains.iter().find(|m| m.repo.eq_ignore_ascii_case(repo))?;
-            let c = sig::culprit(recs, m)?;
+            let c = sig::revert_target(recs, m)?;
             Some(Plan::Revert {
                 repo: c.repo.clone(),
                 number: c.number,
@@ -620,12 +621,17 @@ pub fn plan_of(
         ("deploy_failed", "revert") => {
             let repo = item["where"].as_str()?;
             let run: u64 = item["key"].as_str()?.rsplit(':').next()?.parse().ok()?;
+            let number = item["pr"]["number"].as_u64()?;
             let d = deploys
                 .iter()
                 .find(|d| d.run_id == run && d.repo.eq_ignore_ascii_case(repo))?;
-            Some(Plan::Revert {
+            // The deploy ran the commit that pull request made.
+            let pr = recs
+                .iter()
+                .find(|r| r.repo.eq_ignore_ascii_case(repo) && r.number == number)?;
+            sig::commit_is(pr, &d.head_sha).then(|| Plan::Revert {
                 repo: repo.to_string(),
-                number: item["pr"]["number"].as_u64()?,
+                number,
                 sha: d.head_sha.clone(),
                 cause: "deploy_failed",
             })
@@ -708,7 +714,7 @@ pub async fn act(
     });
     let Some(item) = sig::find(&signals, &body.key) else {
         return Err(refuse(
-            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
             "That item isn't on your page any more. It may already be handled.",
         ));
     };
@@ -769,7 +775,7 @@ pub async fn act(
                 .mains
                 .iter()
                 .find(|m| m.repo.eq_ignore_ascii_case(&repo))
-                .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "main isn't red any more."))?;
+                .ok_or_else(|| refuse(StatusCode::GONE, "main isn't red any more."))?;
             let sha = m.red_now().map(|e| e.sha.clone()).unwrap_or_default();
             let ticket = format!(
                 "mainred-{}-{}",
@@ -800,7 +806,7 @@ pub async fn act(
             let rec = recs
                 .iter()
                 .find(|r| r.repo.eq_ignore_ascii_case(&repo) && r.number == number)
-                .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That pull request isn't here."))?;
+                .ok_or_else(|| refuse(StatusCode::GONE, "That pull request isn't here."))?;
             let run_id = rec.coderhelm.run_id.clone();
             if run_id.is_empty() {
                 return Err(refuse(
