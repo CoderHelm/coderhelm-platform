@@ -191,19 +191,23 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
     let table = &state.config.settings_table_name;
     let mut h = common::pr_history::History::from_record(rec);
     if !h.run_ids.is_empty() {
-        // How CoderHelm's runs on it ended, and what they cost: one end
-        // state from what the runs recorded (`pr_runs::outcome`).
-        let facts: Vec<common::pr_runs::RunFacts> = run_items(state, team_id, &h.run_ids)
+        // How CoderHelm's runs on it ended, and what they cost, only once
+        // every run was read and is over (`pr_runs::complete`). Otherwise
+        // the outcome stays empty and the nightly reconcile settles the row
+        // when they are: never a partial cost or an early end state.
+        let found: Vec<common::pr_runs::RunFacts> = run_items(state, team_id, &h.run_ids)
             .await
             .iter()
             .map(common::pr_runs::facts_of)
             .collect();
-        let (ended, cost) = common::pr_runs::of_runs(&facts);
-        if let Some((outcome, reason)) = ended {
-            h.run_outcome = outcome.to_string();
-            h.stop_reason = reason;
+        if let Some(facts) = common::pr_runs::complete(common::pr_runs::by_id(&h.run_ids, found)) {
+            let (ended, cost) = common::pr_runs::of_runs(&facts);
+            if let Some((outcome, reason)) = ended {
+                h.run_outcome = outcome.to_string();
+                h.stop_reason = reason;
+                h.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+            }
         }
-        h.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
     }
     if let Err(e) = common::pr_history::put(&state.dynamo, table, team_id, &h, now).await {
         warn!(repo = %rec.repo, number = rec.number, error = %e, "Pull request history not written");

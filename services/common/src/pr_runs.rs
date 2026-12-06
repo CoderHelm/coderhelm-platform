@@ -142,6 +142,15 @@ pub fn complete(reads: Vec<Option<RunFacts>>) -> Option<Vec<RunFacts>> {
     (!facts.is_empty() && facts.iter().all(is_over)).then_some(facts)
 }
 
+/// The runs read for a pull request's ids, in id order: a run id with no
+/// read item is `None`, so `complete` sees what is missing.
+pub fn by_id(run_ids: &[String], found: Vec<RunFacts>) -> Vec<Option<RunFacts>> {
+    run_ids
+        .iter()
+        .map(|id| found.iter().find(|f| &f.run_id == id).cloned())
+        .collect()
+}
+
 /// The outcome of a pull request's runs (the last one that ended), and
 /// their cost together.
 pub fn of_runs(runs: &[RunFacts]) -> (Option<(&'static str, String)>, f64) {
@@ -162,6 +171,35 @@ mod tests {
             reason: reason.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_run_not_read_at_close_leaves_the_row_for_the_reconcile() {
+        let ended = |id: &str, cost: f64| RunFacts {
+            run_id: id.into(),
+            cost_usd: cost,
+            ..f(
+                st::ALL
+                    .iter()
+                    .copied()
+                    .find(|x| crate::run_ending::is_ending(x) && *x != st::RETRIED)
+                    .unwrap(),
+                "done",
+                "merged",
+            )
+        };
+        let ids = vec!["r1".to_string(), "r2".to_string()];
+        // Both read and over: settled, the cost over both.
+        let both = complete(by_id(&ids, vec![ended("r2", 2.0), ended("r1", 1.0)]));
+        assert_eq!(both.map(|v| of_runs(&v).1), Some(3.0));
+        // One not read (a failed batch, another team's row): not settled.
+        assert!(complete(by_id(&ids, vec![ended("r1", 1.0)])).is_none());
+        // One still working at close: not settled, no early outcome.
+        let working = RunFacts {
+            run_id: "r2".into(),
+            ..f("running", "", "")
+        };
+        assert!(complete(by_id(&ids, vec![ended("r1", 1.0), working])).is_none());
     }
 
     #[test]
