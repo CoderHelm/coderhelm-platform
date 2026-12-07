@@ -140,10 +140,14 @@ pub fn cycle_points(hist: &[&History], now: i64) -> Vec<Value> {
                     "merged_at": crate::pr_view::rfc3339(h.merged_at),
                     "cycle_secs": h.merged_at - from,
                     "coderhelm": h.author_type == "coderhelm",
-                    // Who wrote it, so the chart tells people's, CoderHelm's
-                    // and other bots' merges apart.
-                    "author": h.author,
-                    "author_type": if h.author_type.is_empty() { "person" } else { h.author_type.as_str() },
+                    // Only the kind of author, so the chart tells people's,
+                    // CoderHelm's and other bots' merges apart. Never a login:
+                    // a name beside a duration would time a person.
+                    "author_type": match h.author_type.as_str() {
+                        "coderhelm" => "coderhelm",
+                        "bot" | "other_bot" => "other_bot",
+                        _ => "person",
+                    },
                 })
             })
         })
@@ -261,8 +265,8 @@ mod tests {
         let pts = cycle_points(&[&h, &old], NOW);
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0]["cycle_secs"], DAY);
-        assert_eq!(pts[0]["author"], "dependabot[bot]");
-        assert_eq!(pts[0]["author_type"], "bot");
+        assert!(pts[0].get("author").is_none());
+        assert_eq!(pts[0]["author_type"], "other_bot");
         assert_eq!(pts[0]["coderhelm"], false);
         h.ready_at = 0;
         assert_eq!(
