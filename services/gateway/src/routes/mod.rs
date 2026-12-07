@@ -48,6 +48,8 @@ pub mod foryou_signals;
 pub mod foryou_tests;
 pub mod github;
 pub mod github_hybrid;
+#[cfg(test)]
+mod github_link_flows;
 pub mod github_webhook;
 pub mod graph;
 pub mod hybrid;
@@ -73,6 +75,7 @@ pub mod knowledge_builtin;
 pub mod knowledge_sources;
 pub mod knowledge_tokens;
 pub mod learning;
+pub mod link_intent;
 pub mod log_analyzer;
 pub mod log_findings;
 pub mod mcp_oauth;
