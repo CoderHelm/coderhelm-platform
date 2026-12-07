@@ -243,3 +243,32 @@ fn the_question_text_carries_no_terminal_codes() {
     );
     let _ = (dana(), NOW);
 }
+
+#[test]
+fn an_older_run_with_only_a_sender_is_still_its_starters() {
+    let mut r = reads();
+    let mut old: Item = HashMap::new();
+    for (k, v) in [
+        ("run_id", "r-old"),
+        ("status", "needs_input"),
+        ("sender", "dana@example.com"),
+    ] {
+        old.insert(k.into(), s(v));
+    }
+    let mut other = old.clone();
+    other.insert("run_id".into(), s("r-old-theo"));
+    other.insert("sender".into(), s("theo-park"));
+    r.runs = vec![old, other];
+    r.report.needs = vec![
+        need("r-old", "BOOK-7", "Which provider?"),
+        need("r-old-theo", "BOOK-8", "Which currency?"),
+    ];
+    let dana = person(
+        "USER#dana",
+        "Dana Ortiz",
+        "dana@example.com",
+        "dana-ortiz",
+        false,
+    );
+    assert_eq!(ask_ids(&page_for(&dana, &r)), vec!["r-old"]);
+}

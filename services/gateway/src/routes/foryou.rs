@@ -494,7 +494,29 @@ pub fn run_owner(
         Some(r) if r.is_coderhelm() => {
             RunOwner::Unowned("CoderHelm started it on its own, and its ticket has no owner")
         }
-        Some(_) => RunOwner::Other,
+        Some(r) => {
+            // An older run recorded only the free-text `sender`; the
+            // requester read from it is matched like the recorded key.
+            let key = r.key.to_lowercase();
+            let mut mine = [
+                (!v.email.is_empty()).then(|| format!("email:{}", v.email.to_lowercase())),
+                v.github
+                    .as_ref()
+                    .map(|g| format!("github:{}", g.to_lowercase())),
+                v.jira
+                    .as_ref()
+                    .map(|j| format!("jira:{}", j.to_lowercase())),
+            ]
+            .into_iter()
+            .flatten();
+            if mine.any(|k| k == key)
+                || (!r.email.is_empty() && r.email.eq_ignore_ascii_case(&v.email))
+            {
+                RunOwner::Mine
+            } else {
+                RunOwner::Other
+            }
+        }
     }
 }
 
