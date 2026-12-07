@@ -258,10 +258,14 @@ fn an_older_run_with_only_a_sender_is_still_its_starters() {
     let mut other = old.clone();
     other.insert("run_id".into(), s("r-old-theo"));
     other.insert("sender".into(), s("theo-park"));
-    r.runs = vec![old, other];
+    let mut named = old.clone();
+    named.insert("run_id".into(), s("r-old-name"));
+    named.insert("sender".into(), s("Dana Ortiz"));
+    r.runs = vec![old, other, named];
     r.report.needs = vec![
         need("r-old", "BOOK-7", "Which provider?"),
         need("r-old-theo", "BOOK-8", "Which currency?"),
+        need("r-old-name", "BOOK-9", "Which flag?"),
     ];
     let dana = person(
         "USER#dana",
@@ -270,5 +274,5 @@ fn an_older_run_with_only_a_sender_is_still_its_starters() {
         "dana-ortiz",
         false,
     );
-    assert_eq!(ask_ids(&page_for(&dana, &r)), vec!["r-old"]);
+    assert_eq!(ask_ids(&page_for(&dana, &r)), vec!["r-old", "r-old-name"]);
 }

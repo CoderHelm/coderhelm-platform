@@ -511,6 +511,7 @@ pub fn run_owner(
             .flatten();
             if mine.any(|k| k == key)
                 || (!r.email.is_empty() && r.email.eq_ignore_ascii_case(&v.email))
+                || (!r.name.is_empty() && r.name.eq_ignore_ascii_case(v.name.trim()))
             {
                 RunOwner::Mine
             } else {
