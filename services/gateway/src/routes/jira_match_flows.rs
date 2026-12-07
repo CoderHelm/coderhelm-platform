@@ -86,6 +86,7 @@ impl World {
     fn claims(&self, id: &str) -> Claims {
         let email = match id {
             "USER#dana" => "dana-ortiz@acme.example",
+            "USER#dana2" => "d.ortiz@other.example",
             _ => "mara-lin@acme.example",
         };
         let t = jwt::create_session_token(
@@ -195,18 +196,9 @@ async fn one_jira_account_is_never_matched_to_two_people_both_are_asked() {
     assert_eq!(conflict.as_ref().map(|c| c.0.as_str()), Some(DANA));
     assert!(w.link_row("dana").is_none());
     // The other person is asked too.
-    let (a2, _, c2) = w.f_matched_other().await;
+    let (a2, _, c2) = w.matched("USER#dana2").await;
     assert!(a2.is_none());
     assert_eq!(c2.as_ref().map(|c| c.0.as_str()), Some(DANA));
-}
-
-impl World {
-    async fn f_matched_other(&self) -> (Option<String>, String, Option<(String, String)>) {
-        let mut c = self.claims("USER#dana");
-        c.sub = "USER#dana2".into();
-        c.email = "d.ortiz@other.example".into();
-        super::foryou_link::linked_or_matched(&self.state, &c, "dana2").await
-    }
 }
 
 #[tokio::test]
@@ -236,44 +228,97 @@ async fn not_me_removes_a_match_and_it_is_never_made_again() {
     assert_eq!(w.team_records(), before);
 }
 
+impl World {
+    async fn pick(&self, id: &str, account: &str) -> (StatusCode, Json<Value>) {
+        super::foryou_link::pick(
+            State(self.state.clone()),
+            Extension(self.claims(id)),
+            Json(json!({"account_id": account})),
+        )
+        .await
+    }
+
+    /// The person redeems a signed one-time code from Jira as `account`.
+    async fn code_link(&self, id: &str, account: &str) -> (StatusCode, String) {
+        let Json(made) =
+            super::foryou_link::make_code(State(self.state.clone()), Extension(self.claims(id)))
+                .await
+                .expect("a code");
+        let code = made["code"].as_str().unwrap().to_string();
+        super::foryou_link::link_with_code(&self.state, TEAM, account, &code).await
+    }
+
+    async fn proven(&self, id: &str) -> Option<String> {
+        super::foryou_link::proven_jira(&self.state, TEAM, id.trim_start_matches("USER#")).await
+    }
+}
+
 #[tokio::test]
 async fn a_pick_wins_over_a_match_and_never_takes_a_link_a_person_made_themselves() {
     let w = world().await;
     w.jira_user(DANA, "Dana Ortiz", "dana-ortiz@acme.example");
-    w.jira_user(OTHER, "Mara L.", "");
-    // Mara is matched to the account by name... she is not Dana; give Mara a
-    // match on the second account by email instead.
-    w.person("USER#mara", "mara-lin@acme.example", "Mara Lin");
     let (a, m, _) = w.matched("USER#dana").await;
     assert_eq!((a.as_deref(), m.as_str()), (Some(DANA), "email"));
     // Mara picks Dana's account herself: she wins, Dana's match is gone.
     let before = w.team_records();
-    let (code, body) = super::foryou_link::pick(
-        State(w.state.clone()),
-        Extension(w.claims("USER#mara")),
-        Json(json!({"account_id": DANA})),
-    )
-    .await;
+    let (code, body) = w.pick("USER#mara", DANA).await;
     assert_eq!(code, StatusCode::OK, "{}", body.0);
     assert_eq!(w.link_row("mara").unwrap()["method"], "manual");
     assert!(w.link_row("dana").is_none(), "the match was replaced");
     // Dana can't take it back by a pick: Mara linked it herself.
-    let (code, _) = super::foryou_link::pick(
-        State(w.state.clone()),
-        Extension(w.claims("USER#dana")),
-        Json(json!({"account_id": DANA})),
-    )
-    .await;
-    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(w.pick("USER#dana", DANA).await.0, StatusCode::CONFLICT);
     // An id nobody on this site has is refused.
-    let (code, _) = super::foryou_link::pick(
-        State(w.state.clone()),
-        Extension(w.claims("USER#dana")),
-        Json(json!({"account_id": "557058:madeup99"})),
-    )
-    .await;
+    let (code, _) = w.pick("USER#dana", "557058:madeup99").await;
     assert_eq!(code, StatusCode::NOT_FOUND);
     assert_eq!(w.team_records(), before);
+}
+
+#[tokio::test]
+async fn the_signed_code_displaces_a_pick_and_a_pick_never_displaces_a_code() {
+    let w = world().await;
+    w.jira_user(DANA, "Dana Ortiz", "");
+    // Mara picks Dana's account without proof.
+    assert_eq!(w.pick("USER#mara", DANA).await.0, StatusCode::OK);
+    assert!(w.link_row("mara").is_some());
+    // Dana redeems her own code from Jira as that account: she wins.
+    let (code, words) = w.code_link("USER#dana", DANA).await;
+    assert_eq!(code, StatusCode::OK, "{words}");
+    assert_eq!(w.link_row("dana").unwrap()["method"], "code");
+    assert!(w.link_row("mara").is_none(), "the pick was replaced");
+    let acct =
+        w.f.store
+            .get("settings", TEAM, &format!("JIRAUSER#{DANA}"))
+            .unwrap();
+    assert_eq!(
+        (acct["linked_user"].as_str(), acct["link_method"].as_str()),
+        (Some("dana"), Some("code"))
+    );
+    // A pick cannot take a code link back.
+    assert_eq!(w.pick("USER#mara", DANA).await.0, StatusCode::CONFLICT);
+    assert_eq!(w.proven("USER#dana").await.as_deref(), Some(DANA));
+}
+
+#[tokio::test]
+async fn only_a_code_link_opens_actions_a_match_or_a_pick_only_shows_the_sprint() {
+    let w = world().await;
+    w.jira_user(DANA, "D. Ortiz", "dana-ortiz@acme.example");
+    w.jira_user(OTHER, "Mara L.", "");
+    // An automatic match is a link, but no proof.
+    let (a, _, _) = w.matched("USER#dana").await;
+    assert_eq!(a.as_deref(), Some(DANA));
+    assert_eq!(
+        super::foryou_link::linked_jira(&w.state, TEAM, "dana")
+            .await
+            .as_deref(),
+        Some(DANA)
+    );
+    assert!(w.proven("USER#dana").await.is_none());
+    // A pick is no proof either, even of an account nobody else holds.
+    assert_eq!(w.pick("USER#mara", OTHER).await.0, StatusCode::OK);
+    assert!(w.proven("USER#mara").await.is_none());
+    // The code is.
+    assert_eq!(w.code_link("USER#mara", OTHER).await.0, StatusCode::OK);
+    assert_eq!(w.proven("USER#mara").await.as_deref(), Some(OTHER));
 }
 
 #[tokio::test]
@@ -292,7 +337,10 @@ async fn search_finds_the_sites_jira_users_by_name_or_email_and_hides_full_addre
     assert_eq!(r["users"].as_array().unwrap().len(), 1);
     assert_eq!(r["users"][0]["account_id"], DANA);
     assert_eq!(r["users"][0]["email_hint"], "d***@acme.example");
-    let r = ask("mara@acme").await.unwrap().0;
+    // A partial address finds nobody (no probing of addresses); the whole
+    // address the person already knows does.
+    assert_eq!(ask("mara@acme").await.unwrap().0["users"], json!([]));
+    let r = ask("mara@acme.example").await.unwrap().0;
     assert_eq!(r["users"][0]["account_id"], OTHER);
     // Too short a search lists nothing.
     assert_eq!(ask("d").await.unwrap().0["users"], json!([]));

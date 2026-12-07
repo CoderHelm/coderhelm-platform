@@ -60,7 +60,7 @@ async fn own_ticket(
         return Err(refuse(StatusCode::BAD_REQUEST, "That isn't a Jira key."));
     }
     let user = user_of(claims);
-    let Some(account) = super::foryou_link::linked_jira(state, &claims.team_id, &user).await else {
+    let Some(account) = super::foryou_link::proven_jira(state, &claims.team_id, &user).await else {
         return Err(refuse(
             StatusCode::CONFLICT,
             "Link your Jira account first (Connect Jira on the For you page).",

@@ -70,9 +70,20 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The Jira account this user is linked to, if any, by any method.
+/// The Jira account this user is linked to, if any, by any method: enough to
+/// show their sprint, never to act (see [`proven_jira`]).
 pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
     link_of(state, team, user).await.map(|(a, _)| a)
+}
+
+/// The Jira account this user proved is theirs with the signed code. Only
+/// this one opens actions (starting runs, the needs list); a match or a pick
+/// is enough to show a sprint and nothing more.
+pub async fn proven_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
+    link_of(state, team, user)
+        .await
+        .filter(|(_, m)| m.is_proof())
+        .map(|(a, _)| a)
 }
 
 /// The Jira account this user is linked to and how it was linked.
@@ -322,7 +333,8 @@ pub async fn not_me(
 }
 
 /// GET /api/foryou/link/jira/search?q= : "Change". The site's Jira users
-/// CoderHelm has seen whose name or email contains the words, at most
+/// CoderHelm has seen whose name contains the words or whose email is exactly
+/// the words (no partial probing of addresses), at most
 /// [`SEARCH_MAX`], each with the email shown only as its domain's first
 /// letters, never another person's full address. Takes the person's words
 /// and nothing about who is asking: the session decides that.
@@ -339,9 +351,7 @@ pub async fn search(
     let seen = seen_jira_users(&state, &claims.team_id).await;
     let users: Vec<Value> = seen
         .iter()
-        .filter(|u| {
-            u.name.to_lowercase().contains(&words) || u.email.to_lowercase().contains(&words)
-        })
+        .filter(|u| u.name.to_lowercase().contains(&words) || u.email.to_lowercase() == words)
         // Taken by another person's own link: not offered. A match CoderHelm
         // made is offered: a pick takes it.
         .filter(|u| {
@@ -381,8 +391,9 @@ fn email_hint(email: &str) -> String {
 }
 
 /// POST /api/foryou/link/jira/pick {account_id}: the person says which Jira
-/// user is them. Always wins over an automatic match; never takes an account
-/// another person linked themselves.
+/// user is them. Wins over an automatic match; never takes an account another
+/// person linked themselves, and the signed code wins over it. A pick has no
+/// proof, so it shows that person's sprint and opens no action.
 pub async fn pick(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -688,9 +699,7 @@ async fn link(
     account: &str,
     method: foryou::LinkMethod,
 ) -> Result<(), LinkError> {
-    if !method.is_auto() {
-        displace_auto(state, team, account, user).await;
-    }
+    displace_weaker(state, team, account, user, method).await;
     let at = chrono::Utc::now().to_rfc3339();
     let claimed = state
         .dynamo
@@ -738,10 +747,16 @@ async fn link(
     Ok(())
 }
 
-/// A person's own link (a code or a pick) takes an account an automatic match
-/// holds: the match's rows go, so the other person sees "Not linked" and an
-/// "Is this you?" again. A link another person made themselves is left alone.
-async fn displace_auto(state: &AppState, team: &str, account: &str, user: &str) {
+/// A stronger link takes an account a weaker one holds: a code over a pick
+/// over a match. The holder's rows go, so they see "Not linked" and an "Is
+/// this you?" again. An equal or stronger link is left alone.
+async fn displace_weaker(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    user: &str,
+    method: foryou::LinkMethod,
+) {
     let Some(row) = state
         .dynamo
         .get_item()
@@ -759,20 +774,24 @@ async fn displace_auto(state: &AppState, team: &str, account: &str, user: &str) 
     let holder = get_s(&row, foryou::FIELD_LINKED_USER);
     if holder.is_empty()
         || holder == user
-        || !foryou::LinkMethod::parse(&get_s(&row, "link_method")).is_auto()
+        || foryou::LinkMethod::parse(&get_s(&row, "link_method")).rank() >= method.rank()
     {
         return;
     }
+    // Only the holder's row that still names this account: a pick made in
+    // between is kept.
     let _ = state
         .dynamo
         .delete_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", s(team))
         .key("sk", s(&foryou::jira_link_sk(&holder)))
+        .condition_expression("account_id = :a")
+        .expression_attribute_values(":a", s(account))
         .send()
         .await;
     release_account(state, team, account, &holder).await;
-    info!(team_id = %team, "Jira link: an automatic match was replaced by a person's own link");
+    info!(team_id = %team, "Jira link: a weaker link was replaced by a stronger one");
 }
 
 async fn user_name(state: &AppState, team: &str, user: &str) -> Option<String> {

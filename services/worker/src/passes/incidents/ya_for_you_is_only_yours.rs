@@ -22,10 +22,11 @@
 //!   used up once) redeemed from the Jira app as that account, or a pick from
 //!   the site's Jira users. With no link, an email or a unique-name match
 //!   (`foryou::auto_match`) is a suggestion the person can correct: it is
-//!   stored with its method, shown with Change and Not me, replaced by any
-//!   pick or code, never made to two people (both are asked "Is this you?"),
+//!   stored with its method, shown with Change and Not me, replaced by a
+//!   pick or code (a code over a pick), never made to two people (both are asked "Is this you?"),
 //!   and never made again after "Not me". A wrong match shows its person only
-//!   the sprint list that Jira account has; the matching never reads or writes
+//!   the sprint list that Jira account has, and only the code opens actions
+//!   (starting runs, the needs list); the matching never reads or writes
 //!   the team's Jira connection. Chat reads only the stored link.
 
 use std::path::{Path, PathBuf};
@@ -307,8 +308,16 @@ fn email_alone_never_links_an_identity() {
     // An email or name match is made in one place, by the pure rule, with its
     // method kept; a person's own link displaces a match, never the reverse.
     assert!(link.contains("foryou::auto_match("));
-    assert!(link.contains("async fn displace_auto("));
-    assert!(link.contains("if !method.is_auto() {\n        displace_auto("));
+    assert!(link.contains("async fn displace_weaker("));
+    assert!(link.contains("displace_weaker(state, team, account, user, method).await;"));
+    // Only the signed code is proof: the actions read that link, never a
+    // match or a pick.
+    assert!(link.contains("pub async fn proven_jira("));
+    for rel in ["gateway/src/routes/foryou_give.rs", "gateway/src/routes/chat_work_needs.rs"] {
+        let src = read(rel);
+        assert!(src.contains("foryou_link::proven_jira("), "{rel} needs proof");
+        assert!(!src.contains("foryou_link::linked_jira("), "{rel} acts on a match");
+    }
     assert!(
         link.contains("p.identity_no.insert(account.clone())"),
         "Not me is remembered"
@@ -323,7 +332,7 @@ fn email_alone_never_links_an_identity() {
         "pub async fn pick(",
         "pub async fn not_me(",
         "async fn link(",
-        "async fn displace_auto(",
+        "async fn displace_weaker(",
     ] {
         let at = link.find(name).unwrap_or_else(|| panic!("{name}"));
         let body = &link[at..];

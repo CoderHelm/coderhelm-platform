@@ -204,6 +204,22 @@ impl LinkMethod {
     pub fn is_auto(self) -> bool {
         matches!(self, LinkMethod::Email | LinkMethod::Name)
     }
+
+    /// Only a signed one-time code proves the person controls the Jira
+    /// account. A match or a pick shows what is theirs and does nothing more:
+    /// starting runs and the needs list ask for proof.
+    pub fn is_proof(self) -> bool {
+        matches!(self, LinkMethod::Code)
+    }
+
+    /// Who wins an account: a code over a pick over a match.
+    pub fn rank(self) -> u8 {
+        match self {
+            LinkMethod::Code => 3,
+            LinkMethod::Manual => 2,
+            LinkMethod::Email | LinkMethod::Name => 1,
+        }
+    }
 }
 
 /// The person being matched, from their own CoderHelm user.
