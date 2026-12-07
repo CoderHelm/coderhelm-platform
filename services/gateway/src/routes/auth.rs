@@ -2165,6 +2165,23 @@ pub(crate) fn add_intent_cookie(
     }
 }
 
+/// A trip that couldn't start (hybrid): a personal link goes back to its page
+/// with the reason, anything else to the sign-in screen.
+pub(crate) fn start_failed(
+    state: &AppState,
+    q: &GithubLoginQuery,
+    f: SignInFailure,
+    app: &str,
+) -> Response {
+    match link_failure_back(state, q, f.reason) {
+        Some(r) => {
+            warn!(step = f.step, reason = f.reason.code(), detail = %f.detail, "GitHub link did not start");
+            r
+        }
+        None => f.into_redirect(app),
+    }
+}
+
 /// A personal link that can't start or finish: back to the page it began on
 /// with the reason, when it began on one.
 pub(crate) fn link_failure_back(
@@ -2175,13 +2192,13 @@ pub(crate) fn link_failure_back(
     if link_intent::Purpose::parse(q.purpose.as_deref()) != link_intent::Purpose::UserLink {
         return None;
     }
-    let i = link_intent::start("", q.purpose.as_deref(), q.return_to.as_deref(), 0)?;
-    Some(intent_failure_redirect(state, &i, reason))
+    let back = q.return_to.as_deref().and_then(link_intent::safe_return_to);
+    Some(intent_failure_redirect(state, back.as_deref(), reason))
 }
 
-fn intent_failure_redirect(state: &AppState, i: &link_intent::Intent, reason: Reason) -> Response {
+fn intent_failure_redirect(state: &AppState, back: Option<&str>, reason: Reason) -> Response {
     let app = common::public_urls::app_url(&state.config.stage);
-    let to = link_intent::back_url(app, i, "/foryou/", reason.code());
+    let to = link_intent::back_url(app, back, "/foryou/", reason.code());
     let mut resp = (StatusCode::FOUND, [(header::LOCATION, to)]).into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, link_intent::clear_cookie());
@@ -2250,7 +2267,7 @@ pub(crate) fn link_failed_or_redirect(
     match intent {
         Some(i) => {
             warn!(step = f.step, reason = f.reason.code(), detail = %f.detail, "GitHub link did not finish");
-            intent_failure_redirect(state, &i, f.reason)
+            intent_failure_redirect(state, i.return_to.as_deref(), f.reason)
         }
         None => f.into_redirect(app),
     }
@@ -3069,10 +3086,18 @@ pub(crate) async fn finish_user_link(
         .map(|t| jwt::read_proof(t, &state.secrets.jwt_secret))
         .unwrap_or_default();
     let Some(claims) = claims else {
-        return Ok(intent_failure_redirect(state, intent, Reason::Expired));
+        return Ok(intent_failure_redirect(
+            state,
+            intent.return_to.as_deref(),
+            Reason::Expired,
+        ));
     };
     if super::oidc_signin::is_held(&proof, super::setup_checks::self_hosted()) {
-        return Ok(intent_failure_redirect(state, intent, Reason::TeamOnly));
+        return Ok(intent_failure_redirect(
+            state,
+            intent.return_to.as_deref(),
+            Reason::TeamOnly,
+        ));
     }
     let claims = super::oidc_signin::mark_session(claims, &proof);
     if let Err(r) = sign_in::check_member_session(state, &claims).await {
@@ -3081,13 +3106,21 @@ pub(crate) async fn finish_user_link(
         } else {
             Reason::Expired
         };
-        return Ok(intent_failure_redirect(state, intent, reason));
+        return Ok(intent_failure_redirect(
+            state,
+            intent.return_to.as_deref(),
+            reason,
+        ));
     }
     if super::require_sso::check_claims(state, &claims, &proof)
         .await
         .is_err()
     {
-        return Ok(intent_failure_redirect(state, intent, Reason::TeamOnly));
+        return Ok(intent_failure_redirect(
+            state,
+            intent.return_to.as_deref(),
+            Reason::TeamOnly,
+        ));
     }
     let now = chrono::Utc::now().to_rfc3339();
     state
@@ -3126,7 +3159,7 @@ pub(crate) async fn finish_user_link(
     );
     let back = link_intent::back_url(
         common::public_urls::app_url(&state.config.stage),
-        intent,
+        intent.return_to.as_deref(),
         "/foryou/",
         "linked",
     );

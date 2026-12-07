@@ -62,8 +62,8 @@ impl Purpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
-    /// The OAuth `state` this trip was started with.
-    pub nonce: String,
+    /// The OAuth `state` this trip was started with (the cookie opens only for that one).
+    pub bound_state: String,
     pub purpose: Purpose,
     pub return_to: Option<String>,
     pub exp: i64,
@@ -100,7 +100,7 @@ pub fn open(key: &str, raw: &str, now: i64) -> Option<Intent> {
 
 /// A new trip's intent, when it has anything to carry (a purpose or a page).
 pub fn start(
-    nonce: &str,
+    state_param: &str,
     purpose: Option<&str>,
     return_to: Option<&str>,
     now: i64,
@@ -108,7 +108,7 @@ pub fn start(
     let purpose = Purpose::parse(purpose);
     let return_to = return_to.and_then(safe_return_to);
     (purpose != Purpose::Default || return_to.is_some()).then(|| Intent {
-        nonce: nonce.to_string(),
+        bound_state: state_param.to_string(),
         purpose,
         return_to,
         exp: now + TTL_SECS,
@@ -133,13 +133,13 @@ pub fn clear_cookie() -> HeaderValue {
 pub fn read(key: &str, headers: &HeaderMap, state: &str, now: i64) -> Option<Intent> {
     let raw =
         super::oauth_signin::cookie_value(headers.get(header::COOKIE)?.to_str().ok()?, COOKIE)?;
-    open(key, raw, now).filter(|i| !state.is_empty() && i.nonce == state)
+    open(key, raw, now).filter(|i| !state.is_empty() && i.bound_state == state)
 }
 
 /// Where a trip lands: the page it began on (or `fallback`), with one
 /// `github_link=<outcome>` word so the page can say what happened.
-pub fn back_url(app: &str, i: &Intent, fallback: &str, outcome: &str) -> String {
-    let path = i.return_to.as_deref().unwrap_or(fallback);
+pub fn back_url(app: &str, return_to: Option<&str>, fallback: &str, outcome: &str) -> String {
+    let path = return_to.unwrap_or(fallback);
     let (path, hash) = path.split_once('#').unwrap_or((path, ""));
     let sep = if path.contains('?') { '&' } else { '?' };
     let hash = if hash.is_empty() {
@@ -242,12 +242,22 @@ mod tests {
     fn back_url_keeps_the_page_and_query() {
         let i = start("s", Some("user_link"), Some("/foryou/?tab=sprint#x"), 0).unwrap();
         assert_eq!(
-            back_url("https://d1.cloudfront.net/", &i, "/foryou/", "linked"),
+            back_url(
+                "https://d1.cloudfront.net/",
+                i.return_to.as_deref(),
+                "/foryou/",
+                "linked"
+            ),
             "https://d1.cloudfront.net/foryou/?tab=sprint&github_link=linked#x"
         );
         let none = start("s", Some("user_link"), None, 0).unwrap();
         assert_eq!(
-            back_url("https://d1.cloudfront.net", &none, "/foryou/", "linked"),
+            back_url(
+                "https://d1.cloudfront.net",
+                none.return_to.as_deref(),
+                "/foryou/",
+                "linked"
+            ),
             "https://d1.cloudfront.net/foryou/?github_link=linked"
         );
     }

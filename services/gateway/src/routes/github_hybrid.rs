@@ -80,13 +80,17 @@ fn exchange_refusal(e: &client::CallError) -> Reason {
 pub async fn start(state: &AppState, q: &auth::GithubLoginQuery) -> Response {
     let app = app_url(state).to_string();
     let Some(creds) = client::credentials() else {
-        return SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "start",
-            "not registered with CoderHelm",
-        )
-        .into_redirect(&app);
+        return auth::start_failed(
+            state,
+            q,
+            SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "start",
+                "not registered with CoderHelm",
+            ),
+            &app,
+        );
     };
     let (install_state, verifier) = (gs::new_state(), gs::new_verifier());
     let challenge = gs::challenge(&verifier);
@@ -99,19 +103,28 @@ pub async fn start(state: &AppState, q: &auth::GithubLoginQuery) -> Response {
     let v = match client::call(&state.http, &creds, "POST", gs::START_PATH, Some(&body)).await {
         Ok(v) => v,
         Err(e) => {
-            return SignInFailure::new(P, hosted_refusal(&e), "hybrid_start", e).into_redirect(&app)
+            return auth::start_failed(
+                state,
+                q,
+                SignInFailure::new(P, hosted_refusal(&e), "hybrid_start", e),
+                &app,
+            )
         }
     };
     let flow = v["flow"].as_str().unwrap_or("");
     let url = v["authorize_url"].as_str().unwrap_or("");
     if !gs::is_flow(flow) || !gs::authorize_url_ok(url, flow, &challenge) {
-        return SignInFailure::new(
-            P,
-            Reason::Server,
-            "hybrid_start",
-            "CoderHelm answered a sign-in address that isn't GitHub's for this flow",
-        )
-        .into_redirect(&app);
+        return auth::start_failed(
+            state,
+            q,
+            SignInFailure::new(
+                P,
+                Reason::Server,
+                "hybrid_start",
+                "CoderHelm answered a sign-in address that isn't GitHub's for this flow",
+            ),
+            &app,
+        );
     }
     let pending_state = install_state.clone();
     let pending = gs::Pending {

@@ -105,9 +105,9 @@ impl World {
         format!("__Host-coderhelm_session={t}")
     }
 
-    fn intent(&self, nonce: &str, back: Option<&str>) -> Intent {
+    fn intent(&self, state_param: &str, back: Option<&str>) -> Intent {
         Intent {
-            nonce: nonce.into(),
+            bound_state: state_param.into(),
             purpose: Purpose::UserLink,
             return_to: back.map(str::to_string),
             exp: chrono::Utc::now().timestamp() + 600,
@@ -313,7 +313,7 @@ async fn the_start_carries_the_purpose_and_the_page_in_the_state_bound_cookie() 
         chrono::Utc::now().timestamp(),
     )
     .expect("sealed by this install");
-    assert_eq!(i.nonce, state);
+    assert_eq!(i.bound_state, state);
     assert_eq!(i.purpose, Purpose::UserLink);
     assert_eq!(i.return_to.as_deref(), Some("/foryou/?tab=sprint"));
     // Another site is never a return page: dropped.
