@@ -100,7 +100,7 @@ fn the_callback_branches_on_the_purpose_before_any_installation_is_read() {
     let intent = read("gateway/src/routes/link_intent.rs");
     assert!(intent.contains("ct_eq"), "constant-time signature check");
     assert!(
-        intent.contains("i.nonce == state"),
+        intent.contains("i.bound_state == state"),
         "bound to the OAuth state"
     );
 }
