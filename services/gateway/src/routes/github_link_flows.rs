@@ -193,7 +193,6 @@ async fn a_personal_link_stores_the_login_returns_to_the_page_and_touches_no_tea
     let headers = jar(&[&w.session(), &format!("{}={seal}", link_intent::COOKIE)]);
     let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
         .await
-        .ok()
         .expect("finishes");
     assert_eq!(res.status(), StatusCode::FOUND);
     assert_eq!(
@@ -233,7 +232,6 @@ async fn a_personal_link_never_signs_anyone_in_without_a_session() {
     let headers = HeaderMap::new();
     let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
         .await
-        .ok()
         .unwrap();
     assert_eq!(
         location(&res),
