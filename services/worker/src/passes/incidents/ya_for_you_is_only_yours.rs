@@ -313,10 +313,24 @@ fn email_alone_never_links_an_identity() {
     // Only the signed code is proof: the actions read that link, never a
     // match or a pick.
     assert!(link.contains("pub async fn proven_jira("));
-    for rel in ["gateway/src/routes/foryou_give.rs", "gateway/src/routes/chat_work_needs.rs"] {
+    // Whose runs and questions a person owns is read from the proven account
+    // too, never from a match or a pick.
+    let page = read("gateway/src/routes/foryou.rs");
+    assert!(page.contains("v.proven_jira()"));
+    assert!(!page.contains("jira_id: v.jira.clone()"));
+    for rel in [
+        "gateway/src/routes/foryou_give.rs",
+        "gateway/src/routes/chat_work_needs.rs",
+    ] {
         let src = read(rel);
-        assert!(src.contains("foryou_link::proven_jira("), "{rel} needs proof");
-        assert!(!src.contains("foryou_link::linked_jira("), "{rel} acts on a match");
+        assert!(
+            src.contains("foryou_link::proven_jira("),
+            "{rel} needs proof"
+        );
+        assert!(
+            !src.contains("foryou_link::linked_jira("),
+            "{rel} acts on a match"
+        );
     }
     assert!(
         link.contains("p.identity_no.insert(account.clone())"),

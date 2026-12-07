@@ -699,6 +699,13 @@ async fn link(
     account: &str,
     method: foryou::LinkMethod,
 ) -> Result<(), LinkError> {
+    // A weaker method never overwrites the person's own stronger one on the
+    // same account (a pick of the account a code linked keeps the code).
+    if let Some((held, kept)) = link_of(state, team, user).await {
+        if held == account && kept.rank() > method.rank() {
+            return Ok(());
+        }
+    }
     displace_weaker(state, team, account, user, method).await;
     let at = chrono::Utc::now().to_rfc3339();
     let claimed = state

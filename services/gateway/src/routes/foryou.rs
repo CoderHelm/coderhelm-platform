@@ -503,8 +503,7 @@ pub fn run_owner(
                 v.github
                     .as_ref()
                     .map(|g| format!("github:{}", g.to_lowercase())),
-                v.jira
-                    .as_ref()
+                v.proven_jira()
                     .map(|j| format!("jira:{}", j.to_lowercase())),
             ]
             .into_iter()
@@ -540,6 +539,17 @@ pub struct Viewer {
     /// A team admin or owner: sees the runs nobody owns, never other
     /// people's questions.
     pub is_admin: bool,
+}
+
+impl Viewer {
+    /// The Jira account only a signed code proved is theirs. A match or a
+    /// pick shows a sprint list; whose runs and questions a person owns, and
+    /// what they may start, ask for this.
+    pub fn proven_jira(&self) -> Option<&String> {
+        self.jira
+            .as_ref()
+            .filter(|_| foryou::LinkMethod::parse(&self.jira_method).is_proof())
+    }
 }
 
 /// One sprint ticket, read from the Jira app.
@@ -844,7 +854,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         user: v.user.clone(),
         email: v.email.clone(),
         github: v.github.clone(),
-        jira_id: v.jira.clone(),
+        jira_id: v.proven_jira().cloned(),
         is_admin: v.is_admin,
     };
     let ask_tickets: Vec<String> = sprint_keys.iter().cloned().collect();
@@ -1010,7 +1020,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         user: v.user.clone(),
         email: v.email.clone(),
         github: v.github.clone(),
-        jira_id: v.jira.clone(),
+        jira_id: v.proven_jira().cloned(),
         is_admin: false,
     };
     let mine: Vec<String> = sprint_keys.iter().cloned().collect();

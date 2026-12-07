@@ -267,35 +267,21 @@ async fn a_pick_wins_over_a_match_and_never_takes_a_link_a_person_made_themselve
     assert!(w.link_row("dana").is_none(), "the match was replaced");
     // Dana can't take it back by a pick: Mara linked it herself.
     assert_eq!(w.pick("USER#dana", DANA).await.0, StatusCode::CONFLICT);
-    // An id nobody on this site has is refused.
-    let (code, _) = w.pick("USER#dana", "557058:madeup99").await;
-    assert_eq!(code, StatusCode::NOT_FOUND);
-    assert_eq!(w.team_records(), before);
-}
-
-#[tokio::test]
-async fn the_signed_code_displaces_a_pick_and_a_pick_never_displaces_a_code() {
-    let w = world().await;
-    w.jira_user(DANA, "Dana Ortiz", "");
-    // Mara picks Dana's account without proof.
-    assert_eq!(w.pick("USER#mara", DANA).await.0, StatusCode::OK);
-    assert!(w.link_row("mara").is_some());
-    // Dana redeems her own code from Jira as that account: she wins.
+    // Dana redeems her own signed code from Jira as that account: the code
+    // outranks Mara's pick, which goes, and a pick never takes it back.
     let (code, words) = w.code_link("USER#dana", DANA).await;
     assert_eq!(code, StatusCode::OK, "{words}");
     assert_eq!(w.link_row("dana").unwrap()["method"], "code");
     assert!(w.link_row("mara").is_none(), "the pick was replaced");
-    let acct =
-        w.f.store
-            .get("settings", TEAM, &format!("JIRAUSER#{DANA}"))
-            .unwrap();
-    assert_eq!(
-        (acct["linked_user"].as_str(), acct["link_method"].as_str()),
-        (Some("dana"), Some("code"))
-    );
-    // A pick cannot take a code link back.
     assert_eq!(w.pick("USER#mara", DANA).await.0, StatusCode::CONFLICT);
+    // Re-picking her own code-linked account keeps the proof.
+    assert_eq!(w.pick("USER#dana", DANA).await.0, StatusCode::OK);
+    assert_eq!(w.link_row("dana").unwrap()["method"], "code");
     assert_eq!(w.proven("USER#dana").await.as_deref(), Some(DANA));
+    // An id nobody on this site has is refused.
+    let (code, _) = w.pick("USER#dana", "557058:madeup99").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(w.team_records(), before);
 }
 
 #[tokio::test]

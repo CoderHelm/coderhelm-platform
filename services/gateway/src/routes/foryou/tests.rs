@@ -978,3 +978,16 @@ mod signals {
         assert_eq!(out["later"][0]["key"], "main_red:acme/api");
     }
 }
+
+#[test]
+fn only_a_code_link_makes_a_jira_account_the_viewers_for_ownership() {
+    let mut v = dana();
+    assert_eq!(v.proven_jira().map(String::as_str), Some("557058:dana0001"));
+    for method in ["email", "name", "manual"] {
+        v.jira_method = method.into();
+        assert_eq!(v.proven_jira(), None, "{method} is no proof");
+    }
+    v.jira = None;
+    v.jira_method = "code".into();
+    assert_eq!(v.proven_jira(), None);
+}
