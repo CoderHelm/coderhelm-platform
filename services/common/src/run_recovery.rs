@@ -123,6 +123,11 @@ pub enum Repair {
     },
     /// The installation token expired or was refused as bad credentials.
     ExpiredToken,
+    /// The run's own steps stopped making progress ("steps N and N+1 made no
+    /// progress"): trying the same step again meets the same stop, so the
+    /// repair changes where the run resumes, and past that the run is parked
+    /// as CoderHelm's own problem, never handed to a person.
+    Stalled,
 }
 
 impl Repair {
@@ -139,6 +144,7 @@ impl Repair {
             Repair::ClosedOwnPr { .. } => &[Strategy::ReopenPr, Strategy::RestartFromPlan],
             Repair::MissingLabel { .. } => &[Strategy::CreateLabel],
             Repair::ExpiredToken => &[Strategy::RefreshToken, Strategy::RefreshToken],
+            Repair::Stalled => &[Strategy::RestartFromPlan],
         }
     }
 
@@ -149,9 +155,18 @@ impl Repair {
             Repair::ClosedOwnPr { .. } => "closed_own_pr",
             Repair::MissingLabel { .. } => "missing_label",
             Repair::ExpiredToken => "expired_token",
+            Repair::Stalled => "stalled",
         }
     }
 }
+
+/// The words every no-progress stop of the run's own steps carries
+/// (`steps::plan_stall_reason` and the implement stall's reason).
+const STALL_MARKS: &[&str] = &["made no progress"];
+
+/// How such a stop begins ("Stopped: steps 3 and 4 made no progress ..."),
+/// lowercased as `classify` reads it.
+const STALL_LEAD: &str = "stopped: steps ";
 
 /// One way to repair a [`Repair`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +352,15 @@ pub fn classify(text: &str) -> Classified {
         )
     {
         return mk(Kind::Repairable, Some(Repair::ExpiredToken), None);
+    }
+
+    // The run's own steps stopped making progress: a state CoderHelm
+    // changes (where the run resumes), never a retry of the same step and
+    // never an unknown error.
+    // Only the steps' own stop, which leads the error: never the words
+    // somewhere in a cause or a quoted output.
+    if http.is_none() && t.starts_with(STALL_LEAD) && contains_any(&t, STALL_MARKS) {
+        return mk(Kind::Repairable, Some(Repair::Stalled), None);
     }
 
     // A pause.
@@ -527,6 +551,7 @@ pub fn signature(raw: &str, repair: Option<&Repair>) -> String {
                 format!("missing_label:{owner}/{repo}:{name}").to_lowercase()
             }
             Repair::ExpiredToken => "expired_token".into(),
+            Repair::Stalled => "stalled".into(),
         };
     }
     let mut out = String::new();
@@ -628,6 +653,18 @@ fn plain_words(raw: &str, kind: Kind, repair: Option<&Repair>, http: Option<&Htt
         }
         Some(Repair::ExpiredToken) => {
             "GitHub refused CoderHelm's access token (it expired or was revoked).".to_string()
+        }
+        Some(Repair::Stalled) => {
+            let what = without_dumps(raw);
+            format!(
+                "The run's steps stopped making progress: {}.",
+                crate::truncate_str(
+                    what.trim_start_matches("Stopped:")
+                        .trim()
+                        .trim_end_matches('.'),
+                    300
+                )
+            )
         }
         None => match kind {
             Kind::Transient if http.is_some() => {
@@ -817,6 +854,9 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
                     strategy: *s,
                     repair,
                 },
+                // A stall its repair didn't move is CoderHelm's own: parked
+                // with its maintainers alerted, never a person's step.
+                None if repair == Repair::Stalled => Next::Park,
                 None => Next::NeedsYou(unrepaired(c, &repair, repeats)),
             }
         }
@@ -962,6 +1002,10 @@ fn unrepaired(c: &Classified, repair: &Repair, tried: usize) -> NeedsYou {
         Repair::ExpiredToken => "Install the CoderHelm GitHub app again on GitHub if it was \
              removed or suspended; the run continues by itself once GitHub reports the install"
             .to_string(),
+        // Never reached (`next` parks a stall), named for completeness.
+        Repair::Stalled => crate::run_wake::by_comment(
+            "Say on the ticket what should change about the work; CoderHelm goes on from its plan",
+        ),
     };
     NeedsYou {
         kind: c.kind,

@@ -44,6 +44,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     // CoderHelm's own reviews and threads on one pull request tidied.
     "review_tidy",
     "stale_prs_preview",
+    // A revert pull request asked for from For you.
+    "foryou_revert",
     "setup_analyze",
     // Security fixes: an alert, an advisory, a push or a check now.
     "security_event",

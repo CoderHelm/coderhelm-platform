@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use common::foryou::{self, Band, Evidence, Mark, Prefs, Standing, Suggestion, TicketFacts};
+use common::foryou_signals;
 use common::pr_history::History;
 use common::pr_view::Row;
 use serde::Deserialize;
@@ -80,6 +81,10 @@ pub struct Reads {
     pub site: String,
     pub read_at: i64,
 }
+
+/// Longest text of one item's reason; the page cuts it at a word with a
+/// "More" link, and the rest is on the run.
+const WHY_MAX: usize = 1_200;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -436,6 +441,86 @@ fn empty_reads() -> Reads {
     }
 }
 
+/// Whose a run's question is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOwner {
+    /// The viewer started it, is its ticket's assignee, or owns or was
+    /// given it.
+    Mine,
+    /// Another person's.
+    Other,
+    /// Nobody can be named; why.
+    Unowned(&'static str),
+}
+
+/// Whose run this is, for the viewer: matched by the CoderHelm user id, the
+/// linked or matched GitHub and Jira identity (`needs::run_is_mine`), the
+/// ticket's assignee (`tickets`, the viewer's own sprint tickets) and the
+/// person it was given to. A run nobody started and nobody owns is
+/// unowned, never everyone's.
+pub fn run_owner(
+    run: Option<&Item>,
+    v: &Viewer,
+    me: &needs::Me,
+    tickets: &[String],
+    given: Option<&foryou::Given>,
+) -> RunOwner {
+    if let Some(g) = given.filter(|g| !g.owner.is_empty()) {
+        return if g.owner == v.user {
+            RunOwner::Mine
+        } else {
+            RunOwner::Other
+        };
+    }
+    let Some(run) = run else {
+        return RunOwner::Unowned("its run is not among the team's recent runs");
+    };
+    if needs::run_is_mine(run, me, tickets) {
+        return RunOwner::Mine;
+    }
+    let by = st(run, "requester_name").trim();
+    if !by.is_empty() && !v.name.trim().is_empty() && by.eq_ignore_ascii_case(v.name.trim()) {
+        return RunOwner::Mine;
+    }
+    match common::requester::Requester::from_run(
+        st(run, "requester_key"),
+        by,
+        st(run, "requester_email"),
+        st(run, "sender"),
+    ) {
+        None => RunOwner::Unowned(
+            "nobody is recorded as having started it, and its ticket has no owner",
+        ),
+        Some(r) if r.is_coderhelm() => {
+            RunOwner::Unowned("CoderHelm started it on its own, and its ticket has no owner")
+        }
+        Some(r) => {
+            // An older run recorded only the free-text `sender`; the
+            // requester read from it is matched like the recorded key.
+            let key = r.key.to_lowercase();
+            let mut mine = [
+                (!v.email.is_empty()).then(|| format!("email:{}", v.email.to_lowercase())),
+                v.github
+                    .as_ref()
+                    .map(|g| format!("github:{}", g.to_lowercase())),
+                v.jira
+                    .as_ref()
+                    .map(|j| format!("jira:{}", j.to_lowercase())),
+            ]
+            .into_iter()
+            .flatten();
+            if mine.any(|k| k == key)
+                || (!r.email.is_empty() && r.email.eq_ignore_ascii_case(&v.email))
+                || (!r.name.is_empty() && r.name.eq_ignore_ascii_case(v.name.trim()))
+            {
+                RunOwner::Mine
+            } else {
+                RunOwner::Other
+            }
+        }
+    }
+}
+
 // ── The page, pure ──────────────────────────────────────────────────────────
 
 /// Who the page is for.
@@ -447,6 +532,9 @@ pub struct Viewer {
     pub github: Option<String>,
     pub jira: Option<String>,
     pub jira_name: String,
+    /// A team admin or owner: sees the runs nobody owns, never other
+    /// people's questions.
+    pub is_admin: bool,
 }
 
 /// One sprint ticket, read from the Jira app.
@@ -637,6 +725,9 @@ pub struct Input<'a> {
     pub repo_tests: &'a BTreeMap<String, foryou::RepoTests>,
     /// Live nudges by `repo#number` (`foryou_nudge`).
     pub nudges: &'a BTreeMap<String, foryou::Nudged>,
+    /// What the signals read (`foryou_signals::gather`); `None` for a page
+    /// built without them (an older read, a test).
+    pub gathered: Option<&'a super::foryou_signals::Gathered>,
 }
 
 /// The page, for one person, from what was read. Changes `prefs` only in
@@ -744,6 +835,15 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     for t in &tickets {
         sprint_keys.insert(t.key.clone());
     }
+    let me_ask = needs::Me {
+        user: v.user.clone(),
+        email: v.email.clone(),
+        github: v.github.clone(),
+        jira_id: v.jira.clone(),
+        is_admin: v.is_admin,
+    };
+    let ask_tickets: Vec<String> = sprint_keys.iter().cloned().collect();
+    let mut unowned: Vec<Value> = Vec::new();
     for n in &reads.report.needs {
         if !n.urgency.is_need() {
             continue;
@@ -756,9 +856,40 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     .nth(1)
                     .map(|s| s.split('&').next().unwrap_or(s).to_string())
                     .unwrap_or_default();
+                // CoderHelm's own failure is CoderHelm's to mend, never a
+                // question for a person.
+                if common::rendered::is_own_failure(&n.detail)
+                    || common::rendered::is_own_failure(&n.action)
+                {
+                    continue;
+                }
+                let run = reads.runs.iter().find(|r| st(r, "run_id") == run_id);
+                let ticket_id = run.map_or("", |r| st(r, "ticket_id"));
+                let ticket_key = key_of(&n.what).unwrap_or_default();
+                let given = reads
+                    .given
+                    .get(ticket_id)
+                    .or_else(|| reads.given.get(&ticket_key));
+                match run_owner(run, v, &me_ask, &ask_tickets, given) {
+                    RunOwner::Mine => {}
+                    RunOwner::Other => continue,
+                    RunOwner::Unowned(reason) => {
+                        if v.is_admin {
+                            unowned.push(json!({
+                                "key": format!("unowned:{run_id}"),
+                                "title": n.what,
+                                "where": n.loc,
+                                "reason": reason,
+                                "since": n.since,
+                                "href": n.link,
+                            }));
+                        }
+                        continue;
+                    }
+                }
                 let is_plan = n.detail.contains(foryou::PLAN_QUESTION);
-                let question = n
-                    .detail
+                let clean = common::rendered::strip_ansi(&n.detail);
+                let question = clean
                     .lines()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
@@ -794,7 +925,10 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 } else if is_plan {
                     "CoderHelm wrote the plan and waits for your OK before coding.".to_string()
                 } else {
-                    format!("CoderHelm asks: {question}")
+                    format!(
+                        "CoderHelm asks: {}",
+                        common::rendered::clip(&question, WHY_MAX)
+                    )
                 };
                 let action = match kind {
                     "plan" => "Review plan",
@@ -1359,13 +1493,111 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         list.sort_by(by_since);
     }
     waiting.sort_by(by_since);
-    let reviews_list = needs_out.remove("reviews").unwrap_or_default();
-    let returned = needs_out.remove("returned").unwrap_or_default();
-    let asks = needs_out.remove("asks").unwrap_or_default();
-    let suggested_rows = needs_out.remove("suggested").unwrap_or_default();
-    let need_count = reviews_list.len() + returned.len() + asks.len();
-    let oldest = reviews_list
+    let mut reviews_list = needs_out.remove("reviews").unwrap_or_default();
+    let mut returned = needs_out.remove("returned").unwrap_or_default();
+    let mut asks = needs_out.remove("asks").unwrap_or_default();
+    let mut suggested_rows = needs_out.remove("suggested").unwrap_or_default();
+    let mut fix_list: Vec<Value> = Vec::new();
+    let mut waiting_summary: Vec<Value> = Vec::new();
+    if let Some(g) = input.gathered {
+        let risk: Vec<foryou_signals::RiskTicket> = tickets
+            .iter()
+            .map(|t| {
+                let end = parse_time(&t.sprint_end);
+                foryou_signals::RiskTicket {
+                    key: t.key.clone(),
+                    title: t.title.clone(),
+                    url: if reads.site.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/browse/{}", reads.site.trim_end_matches('/'), t.key)
+                    },
+                    category: t.category.clone(),
+                    secs_left: if end > 0 { end - now } else { i64::MAX },
+                    fit: facts
+                        .iter()
+                        .find(|(ft, _, _)| ft.key == t.key)
+                        .map(|(_, f, _)| match f.band {
+                            Band::Good => "good",
+                            Band::Maybe => "maybe",
+                            Band::Not => "not",
+                        })
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            })
+            .collect();
+        let sig = foryou_signals::compute(&foryou_signals::Ctx {
+            login: &login,
+            is_admin: g.is_admin,
+            now,
+            rows: input.rows,
+            records: input.records,
+            mains: &g.mains,
+            repos: &g.repos,
+            deploys: &g.deploys,
+            alerts: &g.alerts,
+            sla: common::pr_overview::Sla::default(),
+            risk: &risk,
+            blocked: &g.blocked,
+            held_update: g.held.as_ref(),
+            claims: &g.claims,
+            changed: &g.changed,
+        });
+        // One section only: a pull request a signal carries loses its
+        // ordinary row.
+        let drop_claimed = |list: &mut Vec<Value>| {
+            list.retain(|i| !i["key"].as_str().is_some_and(|k| sig.claimed.contains(k)));
+        };
+        drop_claimed(&mut reviews_list);
+        drop_claimed(&mut returned);
+        drop_claimed(&mut suggested_rows);
+        drop_claimed(&mut waiting);
+        // The person's snoozes and done marks apply to a signal as to any row.
+        let keep = |group: &mut Vec<Value>, items: &[Value], later: &mut Vec<Value>| {
+            for item in items {
+                let key = item["key"].as_str().unwrap_or("").to_string();
+                let since = item["since"].as_str().unwrap_or("").to_string();
+                match foryou::standing(prefs.marks.get(&key), &since, now) {
+                    Standing::Open => group.push(item.clone()),
+                    Standing::Snoozed(until) => {
+                        let mut it = item.clone();
+                        it["snoozed_until"] = json!(iso(until));
+                        it["later"] = json!("snoozed");
+                        later.push(it);
+                    }
+                    Standing::Done => {}
+                }
+            }
+        };
+        keep(&mut fix_list, &sig.fix, &mut later);
+        keep(&mut reviews_list, &sig.reviews, &mut later);
+        keep(&mut returned, &sig.returned, &mut later);
+        keep(&mut asks, &sig.asks, &mut later);
+        waiting_summary = sig.waiting_summary.clone();
+        // A flaky failure and the like are muted lines on whichever row the
+        // pull request has.
+        for list in [
+            &mut fix_list,
+            &mut reviews_list,
+            &mut returned,
+            &mut asks,
+            &mut waiting,
+        ] {
+            for item in list.iter_mut() {
+                if let Some(n) = item["key"].as_str().and_then(|k| sig.notes.get(k)) {
+                    item["notes"] = json!(n);
+                }
+            }
+        }
+    }
+    for list in [&mut fix_list, &mut reviews_list, &mut returned, &mut asks] {
+        list.sort_by(by_since);
+    }
+    let need_count = fix_list.len() + reviews_list.len() + returned.len() + asks.len();
+    let oldest = fix_list
         .iter()
+        .chain(&reviews_list)
         .chain(&returned)
         .chain(&asks)
         .min_by(|a, b| by_since(a, b))
@@ -1408,11 +1640,13 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     json!({
         "viewer": {"name": v.name, "github": v.github},
         "header": {"needs": need_count, "working": working.len(), "waiting": waiting.len()},
-        "needs": {"reviews": reviews_list, "suggested_reviews": suggested_rows, "returned": returned, "asks": asks},
+        "needs": {"fix": fix_list, "reviews": reviews_list, "suggested_reviews": suggested_rows, "returned": returned, "asks": asks},
         "sprint": sprint_out,
         "working": working,
         "waiting": waiting,
+        "waiting_summary": waiting_summary,
         "later": later,
+        "unowned": {"count": unowned.len(), "items": unowned},
         "stats": {
             "waiting_on_you": {"count": need_count, "oldest": oldest},
             "waiting_on_others": {"count": waiting.len(), "longest": longest},
@@ -1481,6 +1715,7 @@ pub async fn get_for_you(
         super::brain::load_repos(&state, &claims.team_id),
     );
     let t = now();
+    let signal_source = prs.as_ref().ok().map(|(d, _)| d.clone());
     let (rows, records, mut sources) = match prs {
         Ok((data, _)) => {
             let viewer = claims.github_login.as_deref();
@@ -1512,6 +1747,7 @@ pub async fn get_for_you(
         github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
         jira,
         jira_name,
+        is_admin: matches!(claims.role.as_str(), "admin" | "owner"),
     };
     let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
     let single: Vec<String> = match &reads.sprint {
@@ -1530,9 +1766,19 @@ pub async fn get_for_you(
         }
         _ => Vec::new(),
     };
-    let (repo_tests, nudges) = tokio::join!(
+    let (repo_tests, nudges, gathered) = tokio::join!(
         super::foryou_tests::for_repos(&state, &claims.team_id, &single),
         super::foryou_nudge::live(&state, &claims.team_id),
+        async {
+            // The signals read the team's own records; a page whose pull
+            // requests couldn't be read has none.
+            match &signal_source {
+                Some(data) => Some(
+                    super::foryou_signals::gather(&state, &claims, &records, &data.1, false).await,
+                ),
+                None => None,
+            }
+        },
     );
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
@@ -1549,6 +1795,7 @@ pub async fn get_for_you(
                 now: t,
                 repo_tests: &repo_tests,
                 nudges: &nudges,
+                gathered: gathered.as_ref(),
             },
             &mut prefs,
         );
@@ -1844,5 +2091,7 @@ async fn add_reviewer(
     Ok(json!({"added": true, "effect": "You are reviewing it."}))
 }
 
+#[cfg(test)]
+mod owner_tests;
 #[cfg(test)]
 mod tests;

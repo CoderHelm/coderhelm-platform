@@ -461,9 +461,10 @@ pub fn status_line(status: &str, error: &str) -> Option<(String, Tone)> {
             "Finished; the pull request is merged".to_string(),
             Tone::Good,
         ),
-        st::FAILED if !error.trim().is_empty() => {
-            (line(&format!("Stopped: {error}")), Tone::Problem)
-        }
+        st::FAILED if !error.trim().is_empty() => (
+            line(&format!("Stopped: {}", common::rendered::strip_ansi(error))),
+            Tone::Problem,
+        ),
         st::FAILED => ("Stopped with an error".to_string(), Tone::Problem),
         st::CANCELLED => ("Cancelled".to_string(), Tone::Neutral),
         st::NEEDS_INPUT => ("Waiting on a person".to_string(), Tone::Neutral),

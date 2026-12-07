@@ -72,6 +72,21 @@ pub fn reads() -> Reads {
     }
 }
 
+/// A waiting run Dana started (the page asks only the person a run is for).
+pub fn dana_run(id: &str) -> Item {
+    let mut i: Item = HashMap::new();
+    for (k, v) in [
+        ("run_id", id),
+        ("status", "needs_input"),
+        ("requester_key", "github:dana-ortiz"),
+        ("requester_name", "Dana Ortiz"),
+        ("requester_email", "dana@example.com"),
+    ] {
+        i.insert(k.into(), AttributeValue::S(v.into()));
+    }
+    i
+}
+
 pub fn dana() -> Viewer {
     Viewer {
         user: "USER#dana".into(),
@@ -80,6 +95,7 @@ pub fn dana() -> Viewer {
         github: Some("dana-ortiz".into()),
         jira: Some("557058:dana0001".into()),
         jira_name: "Dana Ortiz".into(),
+        is_admin: false,
     }
 }
 
@@ -99,6 +115,7 @@ pub fn page(v: &Viewer, rows: &[Row], records: &[PrRecord], r: &Reads, prefs: &m
             now: NOW,
             repo_tests: &BTreeMap::new(),
             nudges: &BTreeMap::new(),
+            gathered: None,
         },
         prefs,
     )
@@ -250,6 +267,7 @@ fn snoozed_items_go_to_later_and_done_ones_stay_gone_until_they_come_back() {
 #[test]
 fn coderhelm_asks_come_from_gather_with_their_question() {
     let mut r = reads();
+    r.runs = vec![dana_run("01RUN"), dana_run("02RUN")];
     r.report.needs = vec![
         needs::Need {
             urgency: needs::Urgency::Now,
@@ -651,6 +669,7 @@ fn page_with(
             now: NOW,
             repo_tests,
             nudges,
+            gathered: None,
         },
         &mut prefs,
     )
@@ -756,4 +775,203 @@ fn the_tests_signal_comes_from_the_repository_not_check_names() {
         "{missing}"
     );
     assert_ne!(out["sprint"]["tickets"][0]["fit"]["band"], "good");
+}
+
+// ── Signals on the page ─────────────────────────────────────────────────────
+
+mod signals {
+    use super::super::super::foryou_signals::Gathered;
+    use super::*;
+    use common::pr_ci::MainCi;
+
+    fn red(repo: &str) -> MainCi {
+        let mut m = MainCi::new(repo);
+        let ev = json!({"action": "completed", "repository": {"default_branch": "main"},
+            "check_run": {"name": "test (api)", "head_sha": "b2b2b2b2", "status": "completed", "conclusion": "failure",
+                          "completed_at": iso(NOW - 3600), "check_suite": {"head_branch": "main", "id": 1}}});
+        m.apply_event("check_run", &ev, NOW - 3600);
+        m
+    }
+
+    fn merged(n: u64, author: &str, by: &str) -> PrRecord {
+        let mut r = PrRecord::new("acme/api", n);
+        r.known = true;
+        r.status = "merged".into();
+        r.author = author.into();
+        r.merged_by = by.into();
+        r.base_ref = "main".into();
+        r.closed_at = NOW - 3600 - 30;
+        r.head_sha = "b2b2b2b2".into();
+        r.files = vec!["api/orders/model.py".into()];
+        r
+    }
+
+    fn page_for(viewer_login: &str, g: &Gathered, recs: &[PrRecord], rows: &[Row]) -> Value {
+        let mut v = dana();
+        v.github = Some(viewer_login.into());
+        let mut prefs = Prefs::default();
+        build(
+            &Input {
+                viewer: &v,
+                rows,
+                records: recs,
+                reads: &reads(),
+                team_repos: &[],
+                layout: prefs.layout.normalized(),
+                now: NOW,
+                repo_tests: &BTreeMap::new(),
+                nudges: &BTreeMap::new(),
+                gathered: Some(g),
+            },
+            &mut prefs,
+        )
+    }
+
+    #[test]
+    fn a_red_main_is_the_first_group_for_the_person_it_concerns_and_nobody_else() {
+        let g = Gathered {
+            mains: vec![red("acme/api")],
+            ..Default::default()
+        };
+        let recs = [merged(412, "theo", "mara")];
+        let mara = page_for("mara", &g, &recs, &[]);
+        assert_eq!(mara["needs"]["fix"][0]["key"], "main_red:acme/api");
+        assert_eq!(mara["header"]["needs"], 1);
+        assert_eq!(mara["stats"]["waiting_on_you"]["count"], 1);
+        // The server never sends it to a person it doesn't concern.
+        let lena = page_for("lena", &g, &recs, &[]);
+        assert_eq!(lena["needs"]["fix"], json!([]));
+        assert!(!lena.to_string().contains("main_red"), "{lena}");
+    }
+
+    #[test]
+    fn a_pull_request_is_in_one_section_only_and_a_flaky_note_sits_on_its_row() {
+        let mut r = PrRecord::new("acme/api", 77);
+        r.known = true;
+        r.status = "open".into();
+        r.author = "mara".into();
+        r.head_sha = "abc1234".into();
+        r.checks_sha = "abc1234".into();
+        r.checks.insert(
+            "unit".into(),
+            common::pr_record::Check {
+                status: "completed".into(),
+                conclusion: "failure".into(),
+                at: NOW - 60,
+            },
+        );
+        let rows = [row("acme/api", 77, "mara", "checks_failing", "you", &[])];
+        let out = page_for("mara", &Gathered::default(), &[r.clone()], &rows);
+        let all = out["needs"]["returned"].as_array().unwrap();
+        assert_eq!(
+            all.len(),
+            1,
+            "one row, not the ordinary one and the signal: {all:?}"
+        );
+        assert_eq!(all[0]["label"], "Checks failed after your push");
+        assert!(out["waiting"].as_array().unwrap().is_empty());
+        // Flaky: failed then passed on the same head; the row is waiting.
+        for (c, at) in [("failure", NOW - 900), ("success", NOW - 600)] {
+            r.check_attempts.push(common::pr_record::CheckAttempt {
+                name: "e2e/cart".into(),
+                sha: "abc1234".into(),
+                conclusion: c.into(),
+                at,
+            });
+        }
+        r.checks.clear();
+        let rows = [row(
+            "acme/api",
+            77,
+            "mara",
+            "needs_review",
+            "theo",
+            &["person:theo"],
+        )];
+        let out = page_for("mara", &Gathered::default(), &[r], &rows);
+        assert_eq!(
+            out["waiting"][0]["notes"][0]["text"],
+            "e2e/cart failed then passed on retry; known flaky"
+        );
+        assert!(out["needs"]["returned"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_run_waiting_on_you_still_shows_beside_the_signals() {
+        let mut r = reads();
+        r.runs = vec![dana_run("01RUN")];
+        r.report.needs = vec![needs::Need {
+            kind: "run",
+            urgency: needs::Urgency::Now,
+            rank: 60,
+            what: "BOOK-101 Store stock counts as whole numbers".into(),
+            loc: "acme/api".into(),
+            detail: "1. Should counts stored as 2.5 round down to 2 or up to 3?".into(),
+            action: "Answer".into(),
+            link: "/runs/detail?id=01RUN".into(),
+            since: iso(NOW - 600).unwrap_or_default(),
+        }];
+        let g = Gathered {
+            mains: vec![red("acme/api")],
+            ..Default::default()
+        };
+        let mut v = dana();
+        v.github = Some("mara".into());
+        let mut prefs = Prefs::default();
+        let out = build(
+            &Input {
+                viewer: &v,
+                rows: &[],
+                records: &[merged(412, "theo", "mara")],
+                reads: &r,
+                team_repos: &[],
+                layout: prefs.layout.normalized(),
+                now: NOW,
+                repo_tests: &BTreeMap::new(),
+                nudges: &BTreeMap::new(),
+                gathered: Some(&g),
+            },
+            &mut prefs,
+        );
+        assert_eq!(out["needs"]["asks"][0]["key"], "run:01RUN");
+        assert_eq!(out["needs"]["fix"][0]["key"], "main_red:acme/api");
+        assert_eq!(out["header"]["needs"], 2);
+    }
+
+    #[test]
+    fn a_snoozed_signal_goes_to_later_like_any_row() {
+        let g = Gathered {
+            mains: vec![red("acme/api")],
+            ..Default::default()
+        };
+        let recs = [merged(412, "theo", "mara")];
+        let mut v = dana();
+        v.github = Some("mara".into());
+        let mut prefs = Prefs::default();
+        prefs.set_mark(
+            "main_red:acme/api",
+            Mark {
+                snoozed_until: NOW + 3600,
+                at: NOW,
+                ..Default::default()
+            },
+        );
+        let out = build(
+            &Input {
+                viewer: &v,
+                rows: &[],
+                records: &recs,
+                reads: &reads(),
+                team_repos: &[],
+                layout: prefs.layout.normalized(),
+                now: NOW,
+                repo_tests: &BTreeMap::new(),
+                nudges: &BTreeMap::new(),
+                gathered: Some(&g),
+            },
+            &mut prefs,
+        );
+        assert_eq!(out["needs"]["fix"], json!([]));
+        assert_eq!(out["later"][0]["key"], "main_red:acme/api");
+    }
 }

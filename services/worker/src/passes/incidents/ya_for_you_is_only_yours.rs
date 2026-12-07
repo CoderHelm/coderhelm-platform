@@ -44,6 +44,7 @@ const FILES: &[&str] = &[
     "gateway/src/routes/foryou_link.rs",
     "gateway/src/routes/foryou_nudge.rs",
     "gateway/src/routes/foryou_plan.rs",
+    "gateway/src/routes/foryou_signals.rs",
     "gateway/src/routes/foryou_tests.rs",
 ];
 
