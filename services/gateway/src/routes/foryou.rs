@@ -82,6 +82,10 @@ pub struct Reads {
     pub read_at: i64,
 }
 
+/// Longest text of one item's reason; the page cuts it at a word with a
+/// "More" link, and the rest is on the run.
+const WHY_MAX: usize = 1_200;
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -437,6 +441,86 @@ fn empty_reads() -> Reads {
     }
 }
 
+/// Whose a run's question is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOwner {
+    /// The viewer started it, is its ticket's assignee, or owns or was
+    /// given it.
+    Mine,
+    /// Another person's.
+    Other,
+    /// Nobody can be named; why.
+    Unowned(&'static str),
+}
+
+/// Whose run this is, for the viewer: matched by the CoderHelm user id, the
+/// linked or matched GitHub and Jira identity (`needs::run_is_mine`), the
+/// ticket's assignee (`tickets`, the viewer's own sprint tickets) and the
+/// person it was given to. A run nobody started and nobody owns is
+/// unowned, never everyone's.
+pub fn run_owner(
+    run: Option<&Item>,
+    v: &Viewer,
+    me: &needs::Me,
+    tickets: &[String],
+    given: Option<&foryou::Given>,
+) -> RunOwner {
+    if let Some(g) = given.filter(|g| !g.owner.is_empty()) {
+        return if g.owner == v.user {
+            RunOwner::Mine
+        } else {
+            RunOwner::Other
+        };
+    }
+    let Some(run) = run else {
+        return RunOwner::Unowned("its run is not among the team's recent runs");
+    };
+    if needs::run_is_mine(run, me, tickets) {
+        return RunOwner::Mine;
+    }
+    let by = st(run, "requester_name").trim();
+    if !by.is_empty() && !v.name.trim().is_empty() && by.eq_ignore_ascii_case(v.name.trim()) {
+        return RunOwner::Mine;
+    }
+    match common::requester::Requester::from_run(
+        st(run, "requester_key"),
+        by,
+        st(run, "requester_email"),
+        st(run, "sender"),
+    ) {
+        None => RunOwner::Unowned(
+            "nobody is recorded as having started it, and its ticket has no owner",
+        ),
+        Some(r) if r.is_coderhelm() => {
+            RunOwner::Unowned("CoderHelm started it on its own, and its ticket has no owner")
+        }
+        Some(r) => {
+            // An older run recorded only the free-text `sender`; the
+            // requester read from it is matched like the recorded key.
+            let key = r.key.to_lowercase();
+            let mut mine = [
+                (!v.email.is_empty()).then(|| format!("email:{}", v.email.to_lowercase())),
+                v.github
+                    .as_ref()
+                    .map(|g| format!("github:{}", g.to_lowercase())),
+                v.jira
+                    .as_ref()
+                    .map(|j| format!("jira:{}", j.to_lowercase())),
+            ]
+            .into_iter()
+            .flatten();
+            if mine.any(|k| k == key)
+                || (!r.email.is_empty() && r.email.eq_ignore_ascii_case(&v.email))
+                || (!r.name.is_empty() && r.name.eq_ignore_ascii_case(v.name.trim()))
+            {
+                RunOwner::Mine
+            } else {
+                RunOwner::Other
+            }
+        }
+    }
+}
+
 // ── The page, pure ──────────────────────────────────────────────────────────
 
 /// Who the page is for.
@@ -448,6 +532,9 @@ pub struct Viewer {
     pub github: Option<String>,
     pub jira: Option<String>,
     pub jira_name: String,
+    /// A team admin or owner: sees the runs nobody owns, never other
+    /// people's questions.
+    pub is_admin: bool,
 }
 
 /// One sprint ticket, read from the Jira app.
@@ -748,6 +835,15 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     for t in &tickets {
         sprint_keys.insert(t.key.clone());
     }
+    let me_ask = needs::Me {
+        user: v.user.clone(),
+        email: v.email.clone(),
+        github: v.github.clone(),
+        jira_id: v.jira.clone(),
+        is_admin: v.is_admin,
+    };
+    let ask_tickets: Vec<String> = sprint_keys.iter().cloned().collect();
+    let mut unowned: Vec<Value> = Vec::new();
     for n in &reads.report.needs {
         if !n.urgency.is_need() {
             continue;
@@ -760,9 +856,40 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     .nth(1)
                     .map(|s| s.split('&').next().unwrap_or(s).to_string())
                     .unwrap_or_default();
+                // CoderHelm's own failure is CoderHelm's to mend, never a
+                // question for a person.
+                if common::rendered::is_own_failure(&n.detail)
+                    || common::rendered::is_own_failure(&n.action)
+                {
+                    continue;
+                }
+                let run = reads.runs.iter().find(|r| st(r, "run_id") == run_id);
+                let ticket_id = run.map_or("", |r| st(r, "ticket_id"));
+                let ticket_key = key_of(&n.what).unwrap_or_default();
+                let given = reads
+                    .given
+                    .get(ticket_id)
+                    .or_else(|| reads.given.get(&ticket_key));
+                match run_owner(run, v, &me_ask, &ask_tickets, given) {
+                    RunOwner::Mine => {}
+                    RunOwner::Other => continue,
+                    RunOwner::Unowned(reason) => {
+                        if v.is_admin {
+                            unowned.push(json!({
+                                "key": format!("unowned:{run_id}"),
+                                "title": n.what,
+                                "where": n.loc,
+                                "reason": reason,
+                                "since": n.since,
+                                "href": n.link,
+                            }));
+                        }
+                        continue;
+                    }
+                }
                 let is_plan = n.detail.contains(foryou::PLAN_QUESTION);
-                let question = n
-                    .detail
+                let clean = common::rendered::strip_ansi(&n.detail);
+                let question = clean
                     .lines()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
@@ -798,7 +925,10 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 } else if is_plan {
                     "CoderHelm wrote the plan and waits for your OK before coding.".to_string()
                 } else {
-                    format!("CoderHelm asks: {question}")
+                    format!(
+                        "CoderHelm asks: {}",
+                        common::rendered::clip(&question, WHY_MAX)
+                    )
                 };
                 let action = match kind {
                     "plan" => "Review plan",
@@ -1516,6 +1646,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         "waiting": waiting,
         "waiting_summary": waiting_summary,
         "later": later,
+        "unowned": {"count": unowned.len(), "items": unowned},
         "stats": {
             "waiting_on_you": {"count": need_count, "oldest": oldest},
             "waiting_on_others": {"count": waiting.len(), "longest": longest},
@@ -1616,6 +1747,7 @@ pub async fn get_for_you(
         github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
         jira,
         jira_name,
+        is_admin: matches!(claims.role.as_str(), "admin" | "owner"),
     };
     let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
     let single: Vec<String> = match &reads.sprint {
@@ -1959,5 +2091,7 @@ async fn add_reviewer(
     Ok(json!({"added": true, "effect": "You are reviewing it."}))
 }
 
+#[cfg(test)]
+mod owner_tests;
 #[cfg(test)]
 mod tests;

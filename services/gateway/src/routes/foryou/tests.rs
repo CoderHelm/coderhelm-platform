@@ -72,6 +72,21 @@ pub fn reads() -> Reads {
     }
 }
 
+/// A waiting run Dana started (the page asks only the person a run is for).
+pub fn dana_run(id: &str) -> Item {
+    let mut i: Item = HashMap::new();
+    for (k, v) in [
+        ("run_id", id),
+        ("status", "needs_input"),
+        ("requester_key", "github:dana-ortiz"),
+        ("requester_name", "Dana Ortiz"),
+        ("requester_email", "dana@example.com"),
+    ] {
+        i.insert(k.into(), AttributeValue::S(v.into()));
+    }
+    i
+}
+
 pub fn dana() -> Viewer {
     Viewer {
         user: "USER#dana".into(),
@@ -80,6 +95,7 @@ pub fn dana() -> Viewer {
         github: Some("dana-ortiz".into()),
         jira: Some("557058:dana0001".into()),
         jira_name: "Dana Ortiz".into(),
+        is_admin: false,
     }
 }
 
@@ -251,6 +267,7 @@ fn snoozed_items_go_to_later_and_done_ones_stay_gone_until_they_come_back() {
 #[test]
 fn coderhelm_asks_come_from_gather_with_their_question() {
     let mut r = reads();
+    r.runs = vec![dana_run("01RUN"), dana_run("02RUN")];
     r.report.needs = vec![
         needs::Need {
             urgency: needs::Urgency::Now,
@@ -882,6 +899,7 @@ mod signals {
     #[test]
     fn a_run_waiting_on_you_still_shows_beside_the_signals() {
         let mut r = reads();
+        r.runs = vec![dana_run("01RUN")];
         r.report.needs = vec![needs::Need {
             kind: "run",
             urgency: needs::Urgency::Now,
