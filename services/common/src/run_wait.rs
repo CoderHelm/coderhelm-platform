@@ -214,6 +214,13 @@ impl WaitingOn {
             .get(FIELD_WAITING_ON)
             .and_then(|v| v.as_s().ok())
             .and_then(|s| serde_json::from_str(s).ok())?;
+        // CI and log text reaches the run page and For you: never with the
+        // terminal's colour codes.
+        let w = WaitingOn {
+            action: crate::rendered::strip_ansi(&w.action),
+            detail: crate::rendered::strip_ansi(&w.detail),
+            ..w
+        };
         (!w.action.trim().is_empty()).then_some(w)
     }
 }

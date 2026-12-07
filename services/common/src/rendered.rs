@@ -223,6 +223,40 @@ pub fn person_text(text: &str) -> Option<String> {
     None
 }
 
+/// Terminal color and cursor codes: a CSI sequence (`ESC [ ... final`), an
+/// OSC string (`ESC ] ... BEL`), a two-byte escape, and the colour codes
+/// whose escape byte was lost on the way ("[31m", "[0m", "[1;31m").
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\[(?:[0-9]{1,3}(?:;[0-9]{1,3})*)?m",
+    )
+    .expect("regex")
+});
+
+/// `text` without terminal escape codes. CI and log output is written for a
+/// terminal; the codes reach a person as "[31m| [0m [1m".
+pub fn strip_ansi(text: &str) -> String {
+    ANSI.replace_all(text, "").replace('\u{1b}', "")
+}
+
+/// Whether `text` says the run stopped on CoderHelm's own failure, not on
+/// anything a person can do: an error nobody classified, a planning pass or
+/// a CI fix round that got nowhere (`run_recovery::own_problem_line`,
+/// `person_only::OwnProblem`). Said to nobody as a question.
+pub fn is_own_failure(text: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "doesn't know how to repair",
+        "an error it doesn't know",
+        "problem of coderhelm's own",
+        "coderhelm_own_problem",
+        "made no progress in planning",
+        "changed no code",
+        "coderhelm met a limit",
+    ];
+    let t = strip_ansi(text).to_lowercase().replace('\u{2019}', "'");
+    MARKS.iter().any(|m| t.contains(m))
+}
+
 /// `text` cut to at most `max` characters at a word boundary, ending in
 /// "…" when anything was cut: never "chec..." for a word cut in half.
 /// A single word longer than `max` is cut at `max - 1` characters.
@@ -311,6 +345,44 @@ pub fn without_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_codes_are_stripped_even_with_the_escape_lost() {
+        assert_eq!(
+            strip_ansi("\u{1b}[31m| \u{1b}[0m \u{1b}[1mboom\u{1b}[0m"),
+            "|  boom"
+        );
+        assert_eq!(strip_ansi("[31m| [0m [1m error"), "|   error");
+        assert_eq!(strip_ansi("\u{1b}[1;31mred\u{1b}[K"), "red");
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}after"), "after");
+        assert_eq!(
+            strip_ansi("plain [draft] text, list[1]"),
+            "plain [draft] text, list[1]"
+        );
+    }
+
+    #[test]
+    fn a_cut_is_at_a_word_never_in_one() {
+        let c = clip("The check reported nothing useful about it", 20);
+        assert_eq!(c, "The check reported…");
+        assert!(!clip("abc defghij klm", 8).contains("defg…"));
+    }
+
+    #[test]
+    fn coderhelms_own_failures_are_told_apart() {
+        for own in [
+            "CoderHelm met an error it doesn't know how to repair, and stopped",
+            "Planning made no progress in planning after two tries",
+            "2 CI fix rounds changed no code. The pull request stays a draft",
+            "A problem of CoderHelm's own: its maintainers were alerted",
+            "\u{1b}[31mCoderHelm met an error it doesn't know how to repair",
+        ] {
+            assert!(is_own_failure(own), "{own}");
+        }
+        assert!(!is_own_failure(
+            "Which of the two payment providers should it use?"
+        ));
+    }
 
     #[test]
     fn a_handoff_or_a_raw_key_is_caught() {
