@@ -1454,7 +1454,13 @@ impl PrRecord {
             self.mark_unread("reviews");
         }
         if has("commits") {
-            self.mark_read("checks");
+            // Checks come from two reads (check runs, commit statuses); a
+            // node built from one of them is not a read of the checks.
+            if n["_rest"]["checks_partial"].as_bool() == Some(true) {
+                self.mark_unread("checks");
+            } else {
+                self.mark_read("checks");
+            }
         } else if !was_known && self.checks.is_empty() {
             self.mark_unread("checks");
         }
@@ -2200,9 +2206,24 @@ fn json_node(kv: &[(&str, Value)]) -> Value {
     Value::Object(kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
 }
 
-/// Pure: a head's checks as REST gives them (`check-runs` and the combined
-/// `status`) in the shape of the search's `commits` field. None when
-/// neither could be read: the checks are then unknown, never none.
+/// Puts a head's checks, as REST gives them (`check-runs` and the combined
+/// `status`), into `node` in the shape of the search's `commits` field.
+/// False (nothing put) when neither could be read: the checks are then
+/// unknown, never none. When only one of the two was read the node is
+/// marked partial and the record keeps the checks unread.
+pub fn fill_checks(node: &mut Value, runs: Option<&Value>, status: Option<&Value>) -> bool {
+    let Some(commits) = rest_checks_node(runs, status) else {
+        return false;
+    };
+    node["commits"] = commits;
+    if runs.is_none() || status.is_none() {
+        node["_rest"]["checks_partial"] = Value::Bool(true);
+    }
+    true
+}
+
+/// Pure: a head's checks as REST gives them, in the search's shape. None
+/// when neither read is present.
 pub fn rest_checks_node(runs: Option<&Value>, status: Option<&Value>) -> Option<Value> {
     if runs.is_none() && status.is_none() {
         return None;
@@ -3488,6 +3509,32 @@ mod tests {
         r.apply_node(&bare, NOW + 1, NOW + 1);
         assert!(!r.is_unread("reviews"));
         assert_eq!(r.reviews.len(), 1, "what it held stays");
+    }
+
+    #[test]
+    fn checks_from_one_of_the_two_reads_are_never_a_complete_read() {
+        let runs = json!({"total_count": 1, "check_runs": [
+            {"name": "build", "status": "completed", "conclusion": "failure"}]});
+        let status =
+            json!({"state": "success", "statuses": [{"context": "deploy", "state": "success"}]});
+        let read = |runs: Option<&Value>, status: Option<&Value>| {
+            let mut node = merged_node();
+            node["state"] = json!("OPEN");
+            assert!(fill_checks(&mut node, runs, status));
+            let mut r = PrRecord::new("acme/web", 7);
+            r.apply_node(&node, NOW, NOW);
+            r
+        };
+        // Both read: complete.
+        assert!(!read(Some(&runs), Some(&status)).is_unread("checks"));
+        // Statuses alone (check runs refused or failed): unread, not green.
+        assert!(read(None, Some(&status)).is_unread("checks"));
+        // Check runs alone (statuses failed or past the call cap): unread.
+        assert!(read(Some(&runs), None).is_unread("checks"));
+        // Neither: nothing filled.
+        let mut node = merged_node();
+        assert!(!fill_checks(&mut node, None, None));
+        assert!(node.get("commits").is_none());
     }
 
     #[test]

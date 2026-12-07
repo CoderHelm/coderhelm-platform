@@ -1268,7 +1268,8 @@ mod tests {
 
     #[test]
     fn coverage_is_worked_out_the_way_the_search_does() {
-        let cases: [(&[(&str, &str, &str)], &str); 4] = [
+        type Case<'a> = (&'a [(&'a str, &'a str, &'a str)], &'a str);
+        let cases: [Case; 4] = [
             (&[], "no_review"),
             (&[("coderhelm[bot]", "Bot", "APPROVED")], "ai_only"),
             (

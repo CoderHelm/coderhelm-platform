@@ -212,9 +212,7 @@ impl<'a> Filler<'a> {
                         &format!("/repos/{repo}/commits/{head}/status"),
                     )
                     .await;
-                if let Some(commits) = pr_record::rest_checks_node(runs.as_ref(), status.as_ref()) {
-                    node["commits"] = commits;
-                }
+                pr_record::fill_checks(node, runs.as_ref(), status.as_ref());
             }
         }
 
