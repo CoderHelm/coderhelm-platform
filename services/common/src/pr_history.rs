@@ -140,6 +140,14 @@ pub struct History {
     /// closed, from its record) or `search` (the backfill). An events row
     /// is never thinned by a search row ([`merge`]).
     pub source: String,
+    /// What GitHub would not give when the row was written (`reviews`,
+    /// `rules`): what is built from it is "not available", never zero.
+    pub unread: Vec<String>,
+    /// The reviews were read (from the search or from REST) when the row
+    /// was written. Rows from before this field have it false, and an
+    /// empty review log on one of them proves nothing
+    /// ([`History::reviews_unknown`]).
+    pub reviews_checked: bool,
 }
 
 /// A later pull request suspected of fixing an earlier one.
@@ -164,6 +172,10 @@ pub fn coverage_of(r: &PrRecord) -> &'static str {
         .review_log
         .iter()
         .any(|v| !v.human && v.state == "APPROVED" && is_bot(&v.who));
+    // Reviews GitHub didn't give say nothing: not "no review".
+    if r.is_unread("reviews") {
+        return "unknown";
+    }
     // GitHub's decision counts only when it was read or worked out after
     // the last review and request; a stale one never names a bypass.
     let held = r.decision_fresh()
@@ -271,6 +283,8 @@ impl History {
             category: r.category.clone(),
             severity: r.severity.clone(),
             flaky_checks: pr_record::flaky_checks(&r.check_attempts),
+            unread: r.unread.clone(),
+            reviews_checked: !r.is_unread("reviews"),
             drift_behind: r.drift_behind,
             drift_overlap: r.drift_overlap,
             run_outcome: String::new(),
@@ -279,6 +293,73 @@ impl History {
             cost_micro_usd: 0,
             source: "events".into(),
         }
+    }
+
+    /// Whether who reviewed it is unknown: GitHub didn't give its reviews,
+    /// or the row is an old backfilled one with an empty review log that
+    /// was never checked. Its coverage, review times and approvals are then
+    /// "not available", never "no review".
+    pub fn reviews_unknown(&self) -> bool {
+        self.unread.iter().any(|u| u == "reviews")
+            || self.coverage == "unknown"
+            || (self.source == "search" && !self.reviews_checked && self.review_log.is_empty())
+    }
+
+    /// Takes the pull request's reviews as read from GitHub (the REST list
+    /// of reviews), ending what was unknown about them: the log and every
+    /// number worked out from it. The coverage is worked out as
+    /// [`coverage_of`] does, from what the row kept: a merge that went past
+    /// a rule is a bypass.
+    pub fn take_reviews(&mut self, log: Vec<ReviewEvent>) {
+        let mut log = log;
+        log.sort_by_key(|r| r.at);
+        self.review_log = log;
+        self.first_human_review_at = self
+            .review_log
+            .iter()
+            .filter(|r| r.human && r.state != "DISMISSED")
+            .map(|r| r.at)
+            .min()
+            .unwrap_or(0);
+        self.first_coderhelm_review_at = self
+            .review_log
+            .iter()
+            .filter(|r| is_coderhelm(&r.who))
+            .map(|r| r.at)
+            .min()
+            .unwrap_or(0);
+        self.final_approval_at = self
+            .review_log
+            .iter()
+            .filter(|r| r.human && r.state == "APPROVED")
+            .map(|r| r.at)
+            .max()
+            .unwrap_or(0);
+        self.changes_rounds = self
+            .review_log
+            .iter()
+            .filter(|r| r.human && r.state == "CHANGES_REQUESTED")
+            .count() as u32;
+        let human = self
+            .review_log
+            .iter()
+            .any(|v| v.human && v.state == "APPROVED");
+        let bot = self
+            .review_log
+            .iter()
+            .any(|v| !v.human && v.state == "APPROVED" && is_bot(&v.who));
+        self.coverage = if human {
+            "human_approved"
+        } else if self.merged && self.bypass.is_some() {
+            "bypass_or_exempt"
+        } else if bot {
+            "ai_only"
+        } else {
+            "no_review"
+        }
+        .into();
+        self.unread.retain(|u| u != "reviews");
+        self.reviews_checked = true;
     }
 
     /// Ready to merged, in seconds.
@@ -683,6 +764,21 @@ pub fn merge(new: &History, old: &History) -> History {
         }
     }
     let mut h: History = serde_json::from_value(w).unwrap_or_else(|_| win.clone());
+    // What was unread is the winner's own word: a field filled from the
+    // other row may not bring its unread list along, and a row that was
+    // read, when the other was not, keeps its reviews.
+    h.unread = win.unread.clone();
+    h.reviews_checked = win.reviews_checked;
+    if win.reviews_unknown() && !other.reviews_unknown() {
+        h.review_log = other.review_log.clone();
+        h.first_human_review_at = other.first_human_review_at;
+        h.first_coderhelm_review_at = other.first_coderhelm_review_at;
+        h.final_approval_at = other.final_approval_at;
+        h.changes_rounds = other.changes_rounds;
+        h.coverage = other.coverage.clone();
+        h.unread = other.unread.clone();
+        h.reviews_checked = other.reviews_checked;
+    }
     h.reverted_by = new.reverted_by.clone().or_else(|| old.reverted_by.clone());
     h.follow_ups = old.follow_ups.clone();
     for f in &new.follow_ups {
@@ -1112,5 +1208,146 @@ mod tests {
         });
         assert_eq!(bypass_of(&r), None, "approved after the decision was read");
         assert_eq!(coverage_of(&r), "human_approved");
+    }
+
+    // ── Reviews GitHub didn't give: unknown, never "no review" ──
+
+    fn closed_node() -> serde_json::Value {
+        serde_json::json!({"number": 9, "state": "MERGED", "isDraft": false,
+            "createdAt": "2026-01-05T09:00:00Z", "updatedAt": "2026-01-05T12:00:00Z",
+            "mergedAt": "2026-01-05T11:00:00Z", "closedAt": "2026-01-05T11:00:00Z",
+            "baseRefName": "main", "headRefOid": "aaa", "author": {"login": "mara", "__typename": "User"},
+            "repository": {"nameWithOwner": "acme/web"}})
+    }
+
+    fn review(who: &str, kind: &str, state: &str, at: &str) -> serde_json::Value {
+        serde_json::json!({"user": {"login": who, "type": kind}, "state": state, "submitted_at": at,
+            "commit_id": "aaa", "body": ""})
+    }
+
+    #[test]
+    fn a_closed_pull_request_without_its_reviews_is_unknown_not_unreviewed() {
+        let h = history_of_node("acme/web", &closed_node(), 1_800_000_000).unwrap();
+        assert_eq!(h.coverage, "unknown");
+        assert!(h.reviews_unknown());
+        assert_eq!(h.unread, vec!["checks", "reviews", "rules"]);
+        assert_eq!((h.first_human_review_at, h.review_log.len()), (0, 0));
+    }
+
+    #[test]
+    fn rest_reviews_make_the_row_known_with_the_numbers_the_search_would_give() {
+        let reviews = [
+            review("alice", "User", "COMMENTED", "2026-01-05T09:20:00Z"),
+            review("alice", "User", "APPROVED", "2026-01-05T10:00:00Z"),
+            review("coderhelm[bot]", "Bot", "APPROVED", "2026-01-05T09:30:00Z"),
+        ];
+        // The row as the search gave it, then read from REST.
+        let mut h = history_of_node("acme/web", &closed_node(), 1_800_000_000).unwrap();
+        let (all, _) = pr_record::rest_reviews_nodes(&reviews);
+        h.take_reviews(pr_record::review_events(
+            all["nodes"].as_array().unwrap(),
+            &h.author,
+        ));
+        // The same row as the search gives it when it has the reviews itself.
+        let mut node = closed_node();
+        let (all, latest) = pr_record::rest_reviews_nodes(&reviews);
+        node["reviews"] = all;
+        node["latestOpinionatedReviews"] = latest;
+        let whole = history_of_node("acme/web", &node, 1_800_000_000).unwrap();
+        assert!(!h.reviews_unknown() && !whole.reviews_unknown());
+        assert_eq!(h.coverage, "human_approved");
+        assert_eq!(h.coverage, whole.coverage);
+        assert_eq!(h.review_log, whole.review_log);
+        assert_eq!(h.first_human_review_at, whole.first_human_review_at);
+        assert_eq!(h.first_coderhelm_review_at, whole.first_coderhelm_review_at);
+        assert_eq!(h.final_approval_at, whole.final_approval_at);
+        // Twenty minutes after ready: the comment, not the approval.
+        assert_eq!(h.first_review_secs(), Some(20 * 60));
+        assert_eq!(h.unread, vec!["checks", "rules"]);
+    }
+
+    #[test]
+    fn coverage_is_worked_out_the_way_the_search_does() {
+        let cases: [(&[(&str, &str, &str)], &str); 4] = [
+            (&[], "no_review"),
+            (&[("coderhelm[bot]", "Bot", "APPROVED")], "ai_only"),
+            (
+                &[
+                    ("alice", "User", "APPROVED"),
+                    ("coderhelm[bot]", "Bot", "APPROVED"),
+                ],
+                "human_approved",
+            ),
+            // The author's own approval, and a person's comment, are no approval.
+            (
+                &[("mara", "User", "APPROVED"), ("alice", "User", "COMMENTED")],
+                "no_review",
+            ),
+        ];
+        for (reviews, want) in cases {
+            let list: Vec<_> = reviews
+                .iter()
+                .map(|(w, k, st)| review(w, k, st, "2026-01-05T10:00:00Z"))
+                .collect();
+            let mut node = closed_node();
+            let (all, latest) = pr_record::rest_reviews_nodes(&list);
+            node["reviews"] = all.clone();
+            node["latestOpinionatedReviews"] = latest;
+            let whole = history_of_node("acme/web", &node, 1_800_000_000).unwrap();
+            assert_eq!(whole.coverage, want, "{reviews:?}");
+            let mut h = history_of_node("acme/web", &closed_node(), 1_800_000_000).unwrap();
+            h.take_reviews(pr_record::review_events(
+                all["nodes"].as_array().unwrap(),
+                &h.author,
+            ));
+            assert_eq!(h.coverage, want, "{reviews:?} read from REST");
+        }
+    }
+
+    #[test]
+    fn a_later_read_of_the_reviews_is_never_thinned_by_an_older_row_that_lacked_them() {
+        let unread = history_of_node("acme/web", &closed_node(), 1_800_000_000).unwrap();
+        let mut read = unread.clone();
+        read.take_reviews(pr_record::review_events(
+            pr_record::rest_reviews_nodes(&[review(
+                "alice",
+                "User",
+                "APPROVED",
+                "2026-01-05T10:00:00Z",
+            )])
+            .0["nodes"]
+                .as_array()
+                .unwrap(),
+            "mara",
+        ));
+        // Stored unread, new read: the new row wins and carries no unread reviews.
+        let m = merge(&read, &unread);
+        assert_eq!(m.coverage, "human_approved");
+        assert!(!m.reviews_unknown());
+        // Stored read, new unread (a refused page): the stored reviews stay.
+        let m = merge(&unread, &read);
+        assert_eq!(m.coverage, "human_approved");
+        assert!(!m.reviews_unknown());
+        assert_eq!(m.review_log.len(), 1);
+    }
+
+    #[test]
+    fn an_old_backfilled_row_with_an_empty_log_was_never_checked() {
+        let h = History {
+            source: "search".into(),
+            ..Default::default()
+        };
+        assert!(h.reviews_unknown());
+        let events = History {
+            source: "events".into(),
+            ..Default::default()
+        };
+        assert!(!events.reviews_unknown());
+        let checked = History {
+            source: "search".into(),
+            reviews_checked: true,
+            ..Default::default()
+        };
+        assert!(!checked.reviews_unknown());
     }
 }

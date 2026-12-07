@@ -61,6 +61,12 @@ pub fn record(installation: u64, permissions: &Value) {
     });
 }
 
+/// The permissions the installation's newest token carries, by name and
+/// level; None until a token said.
+pub fn token_permissions(installation: u64) -> Option<HashMap<String, String>> {
+    with(|all| all.get(&installation).and_then(|k| k.token.clone()))
+}
+
 /// Whether `installation` may use `permission` (read or more).
 pub fn grant(installation: u64, permission: &str) -> Grant {
     with(|all| {
@@ -148,6 +154,7 @@ pub fn label(permission: &str) -> &'static str {
         "security_events" => "Code scanning alerts",
         "code_quality" => "Code quality",
         "workflows" => "Workflows",
+        "administration" => "Administration",
         _ => "this permission",
     }
 }

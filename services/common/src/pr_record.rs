@@ -395,6 +395,16 @@ pub struct PrRecord {
     /// When an event last wrote each field ([`Field`]): the sync writes a
     /// field only when its search was read after that.
     pub field_at: BTreeMap<String, i64>,
+    /// What GitHub would not give, so a number built from it is "not
+    /// available", never zero: `reviews` (who reviewed), `checks` (the
+    /// head's checks) and `rules` (the base branch's protection rule). Set
+    /// by a read that came without the field and nothing else supplied it;
+    /// cleared by the read that has it ([`Self::mark_unread`]).
+    pub unread: Vec<String>,
+    /// The pull request's `updatedAt` when its reviews were last filled
+    /// from REST ([`rest_reviews`]): the next sync fills them again only
+    /// when GitHub says the pull request changed since.
+    pub rest_updated_at: i64,
 }
 
 /// The fields both events and the sync write, each with its own time, so a
@@ -456,7 +466,16 @@ fn s(v: &Value) -> String {
 }
 
 fn login(v: &Value) -> String {
-    v["login"].as_str().unwrap_or("").to_string()
+    let l = v["login"].as_str().unwrap_or("");
+    // GraphQL names a bot without its `[bot]` suffix ("dependabot") where
+    // webhooks and REST have it ("dependabot[bot]"): one spelling, so a bot
+    // is never counted as a person.
+    let bot = v["__typename"].as_str() == Some("Bot") || v["type"].as_str() == Some("Bot");
+    if bot && !l.is_empty() && !l.ends_with("[bot]") {
+        format!("{l}[bot]")
+    } else {
+        l.to_string()
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, v: &str) {
@@ -1394,9 +1413,56 @@ impl PrRecord {
         if self.known && !self.is_open() && node_open {
             return false;
         }
+        let was_known = self.known;
         self.take_node_events_part(n, read_at, now);
         self.take_node_sync_part(n, read_at, now);
+        self.note_reads(n, was_known);
         true
+    }
+
+    /// Whether the record holds what GitHub would not give: a pull request
+    /// whose reviews, checks or branch rule never came is "not available",
+    /// never "no review" or "no rule" ([`Self::unread`]).
+    pub fn is_unread(&self, what: &str) -> bool {
+        self.unread.iter().any(|u| u == what)
+    }
+
+    fn mark_unread(&mut self, what: &str) {
+        if !self.is_unread(what) {
+            self.unread.push(what.to_string());
+            self.unread.sort();
+        }
+    }
+
+    fn mark_read(&mut self, what: &str) {
+        self.unread.retain(|u| u != what);
+    }
+
+    /// After a node: each kind of data the node carried is read; each one
+    /// it came without (refused, and not filled from REST) is unread when
+    /// the record had never been read before, since events alone don't
+    /// carry what happened before they began. A record an earlier read or
+    /// events filled keeps what it has.
+    fn note_reads(&mut self, n: &Value, was_known: bool) {
+        let has = |k: &str| n.get(k).is_some();
+        if has("latestOpinionatedReviews") || has("reviews") {
+            self.mark_read("reviews");
+            if n["_rest"]["reviews"].as_bool() == Some(true) {
+                self.rest_updated_at = ts(&n["updatedAt"]);
+            }
+        } else if !was_known {
+            self.mark_unread("reviews");
+        }
+        if has("commits") {
+            self.mark_read("checks");
+        } else if !was_known && self.checks.is_empty() {
+            self.mark_unread("checks");
+        }
+        if has("baseRef") {
+            self.mark_read("rules");
+        } else if !was_known {
+            self.mark_unread("rules");
+        }
     }
 
     /// One pull request from GitHub's REST list of open pull requests, read
@@ -1455,8 +1521,9 @@ impl PrRecord {
             {
                 self.closed_at = t;
             }
-            if let Some(by) = n["mergedBy"]["login"].as_str() {
-                self.merged_by = by.to_string();
+            let by = login(&n["mergedBy"]);
+            if !by.is_empty() {
+                self.merged_by = by;
             }
             if let Some(sha) = n["mergeCommit"]["oid"].as_str().filter(|s| !s.is_empty()) {
                 self.merge_sha = sha.to_string();
@@ -1667,21 +1734,11 @@ impl PrRecord {
         // Every review, from GitHub, when no event recorded them.
         if self.review_log.is_empty() {
             let author = self.author.clone();
-            for r in n["reviews"]["nodes"].as_array().into_iter().flatten() {
-                let who = login(&r["author"]);
-                if who.is_empty() {
-                    continue;
-                }
-                self.review_log.push(ReviewEvent {
-                    human: !is_bot(&who) && !who.eq_ignore_ascii_case(&author),
-                    state: s(&r["state"]),
-                    sha: s(&r["commit"]["oid"]),
-                    at: ts(&r["submittedAt"]),
-                    has_body: r["body"].as_str().is_some_and(|b| !b.trim().is_empty()),
-                    who,
-                });
-            }
-            self.review_log.sort_by_key(|r| r.at);
+            let nodes: Vec<Value> = n["reviews"]["nodes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            self.review_log = review_events(&nodes, &author);
             bounded(&mut self.review_log);
         }
         for p in n["participants"]["nodes"].as_array().into_iter().flatten() {
@@ -1906,8 +1963,8 @@ pub fn ledger_totals(spans: &[Span], end: i64) -> Vec<(String, i64)> {
 /// The sync's search: open pull requests of one owner, newest first, with
 /// everything the needs function reads. `$q` is the search, `$after` the
 /// page cursor.
-pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
-  search(type: ISSUE, query: $q, first: 30, after: $after) {
+pub const SEARCH_QUERY: &str = "query($q: String!, $after: String, $first: Int!) {
+  search(type: ISSUE, query: $q, first: $first, after: $after) {
     issueCount
     pageInfo { hasNextPage endCursor }
     nodes {
@@ -1917,14 +1974,14 @@ pub const SEARCH_QUERY: &str = "query($q: String!, $after: String) {
         headRepository { nameWithOwner }
         isInMergeQueue
         repository { nameWithOwner }
-        author { login }
+        author { login __typename }
         autoMergeRequest { enabledAt }
         labels(first: 20) { nodes { name } }
         reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
-        mergedAt closedAt mergedBy { login }
+        mergedAt closedAt mergedBy { login __typename }
         files(first: 100) { nodes { path } }
-        latestOpinionatedReviews(first: 20) { nodes { state submittedAt author { login } commit { oid } } }
-        reviews(first: 40) { nodes { state submittedAt body author { login } commit { oid } } }
+        latestOpinionatedReviews(first: 20) { nodes { state submittedAt author { login __typename } commit { oid } } }
+        reviews(first: 40) { nodes { state submittedAt body author { login __typename } commit { oid } } }
         timelineItems(first: 40, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) { nodes { __typename ... on ReadyForReviewEvent { createdAt } ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } ... on ReviewRequestRemovedEvent { createdAt requestedReviewer { ... on User { login } ... on Team { slug } } } } }
         participants(first: 20) { nodes { login } }
         reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
@@ -1943,6 +2000,21 @@ pub fn search_query(omit: &std::collections::BTreeSet<String>) -> String {
     if omit.is_empty() {
         return SEARCH_QUERY.to_string();
     }
+    // A review's commit refused (it needs the repository's contents) leaves
+    // the review itself: only its commit is left out of the next pages.
+    let no_commit = |line: &str| -> String {
+        let t = line.trim_start();
+        let first = t.split(['(', ' ']).next().unwrap_or("");
+        // Either review list's commit refused is the same cause: both go.
+        let reviews = matches!(first, "reviews" | "latestOpinionatedReviews");
+        if reviews
+            && (omit.contains("reviews.commit") || omit.contains("latestOpinionatedReviews.commit"))
+        {
+            line.replace(" commit { oid }", "")
+        } else {
+            line.to_string()
+        }
+    };
     let mut out = Vec::new();
     let mut inside = false;
     for line in SEARCH_QUERY.lines() {
@@ -1962,7 +2034,7 @@ pub fn search_query(omit: &std::collections::BTreeSet<String>) -> String {
         let first = t.split([' ', '(', '{']).next().unwrap_or("");
         if t.contains('{') || t.contains('(') {
             if !omit.contains(first) {
-                out.push(line.to_string());
+                out.push(no_commit(line));
             }
         } else {
             let indent = &line[..line.len() - t.len()];
@@ -2008,6 +2080,11 @@ pub fn split_graphql(v: Value) -> Result<(Value, Vec<Value>), String> {
 /// path, `search.nodes.<i>.<field>`), so the field reads as absent, which
 /// [`PrRecord::apply_node`] keeps as it was, rather than as null, which
 /// would read as empty. Returns the refused fields by name, for the log.
+///
+/// An error deeper inside the reviews (`reviews.nodes.<k>.commit`: a
+/// review's commit needs the repository's contents) takes out only that
+/// leaf and is named `reviews.commit`: the reviews themselves, who and what
+/// and when, were answered and stay.
 pub fn strip_refused(data: &mut Value, errors: &[Value]) -> std::collections::BTreeSet<String> {
     let mut refused = std::collections::BTreeSet::new();
     for e in errors {
@@ -2024,15 +2101,236 @@ pub fn strip_refused(data: &mut Value, errors: &[Value]) -> std::collections::BT
         else {
             continue;
         };
-        if let Some(node) = data["search"]["nodes"]
+        let Some(node) = data["search"]["nodes"]
             .get_mut(i as usize)
             .and_then(Value::as_object_mut)
-        {
-            node.remove(field);
+        else {
+            continue;
+        };
+        let review_leaf = matches!(field, "reviews" | "latestOpinionatedReviews")
+            && path.len() == 7
+            && at(4).and_then(Value::as_str) == Some("nodes")
+            && at(6).and_then(Value::as_str) == Some("commit");
+        if review_leaf {
+            if let Some(k) = at(5).and_then(Value::as_u64) {
+                if let Some(rv) = node
+                    .get_mut(field)
+                    .and_then(|f| f["nodes"].get_mut(k as usize))
+                    .and_then(Value::as_object_mut)
+                {
+                    rv.remove("commit");
+                }
+                refused.insert(format!("{field}.commit"));
+                continue;
+            }
         }
+        node.remove(field);
         refused.insert(field.to_string());
     }
     refused
+}
+
+/// Pure: the review log of a pull request from its reviews as nodes (the
+/// search's `reviews.nodes`, or [`rest_reviews_nodes`]), oldest first: a
+/// review by a person other than the author is a human's; every bot's, and
+/// the author's own, is not.
+pub fn review_events(nodes: &[Value], author: &str) -> Vec<ReviewEvent> {
+    let mut log = Vec::new();
+    for r in nodes {
+        let who = login(&r["author"]);
+        // A review not yet submitted (pending) is nobody's yet.
+        if who.is_empty() || ts(&r["submittedAt"]) == 0 {
+            continue;
+        }
+        log.push(ReviewEvent {
+            human: !is_bot(&who) && !who.eq_ignore_ascii_case(author),
+            state: s(&r["state"]),
+            sha: s(&r["commit"]["oid"]),
+            at: ts(&r["submittedAt"]),
+            has_body: r["body"].as_str().is_some_and(|b| !b.trim().is_empty()),
+            who,
+        });
+    }
+    log.sort_by_key(|r| r.at);
+    log
+}
+
+/// Pure: GitHub's REST list of a pull request's reviews
+/// (`GET /pulls/{n}/reviews`, which the Pull requests permission covers) as
+/// the two nodes the search would have given: `reviews` (every submitted
+/// review) and `latestOpinionatedReviews` (each reviewer's latest review
+/// that took a side: approved or asked for changes; a dismissed review is
+/// no longer one, as GitHub's own list has it).
+pub fn rest_reviews_nodes(reviews: &[Value]) -> (Value, Value) {
+    let mut all: Vec<Value> = Vec::new();
+    for r in reviews {
+        let at = s(&r["submitted_at"]);
+        let Some(user) = r["user"].as_object().filter(|u| u.contains_key("login")) else {
+            continue;
+        };
+        if at.is_empty() || r["state"].as_str() == Some("PENDING") {
+            continue;
+        }
+        all.push(json_node(&[
+            ("state", r["state"].clone()),
+            ("submittedAt", Value::String(at)),
+            ("body", r["body"].clone()),
+            ("author", Value::Object(user.clone())),
+            ("commit", json_node(&[("oid", r["commit_id"].clone())])),
+        ]));
+    }
+    all.sort_by_key(|r| ts(&r["submittedAt"]));
+    let mut latest: BTreeMap<String, &Value> = BTreeMap::new();
+    for r in &all {
+        if matches!(
+            r["state"].as_str(),
+            Some("APPROVED") | Some("CHANGES_REQUESTED")
+        ) {
+            latest.insert(login(&r["author"]).to_ascii_lowercase(), r);
+        }
+    }
+    let latest: Vec<Value> = latest.into_values().cloned().collect();
+    (
+        json_node(&[("nodes", Value::Array(all))]),
+        json_node(&[("nodes", Value::Array(latest))]),
+    )
+}
+
+fn json_node(kv: &[(&str, Value)]) -> Value {
+    Value::Object(kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+
+/// Pure: a head's checks as REST gives them (`check-runs` and the combined
+/// `status`) in the shape of the search's `commits` field. None when
+/// neither could be read: the checks are then unknown, never none.
+pub fn rest_checks_node(runs: Option<&Value>, status: Option<&Value>) -> Option<Value> {
+    if runs.is_none() && status.is_none() {
+        return None;
+    }
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut partial = false;
+    if let Some(r) = runs {
+        let list = r["check_runs"].as_array().cloned().unwrap_or_default();
+        partial = r["total_count"].as_u64().unwrap_or(0) as usize > list.len();
+        for c in list {
+            nodes.push(json_node(&[
+                ("__typename", Value::String("CheckRun".into())),
+                ("name", c["name"].clone()),
+                ("status", c["status"].clone()),
+                ("conclusion", c["conclusion"].clone()),
+            ]));
+        }
+    }
+    if let Some(st) = status {
+        for c in st["statuses"].as_array().into_iter().flatten() {
+            nodes.push(json_node(&[
+                ("__typename", Value::String("StatusContext".into())),
+                ("context", c["context"].clone()),
+                ("state", Value::String(s(&c["state"]).to_ascii_uppercase())),
+            ]));
+        }
+    }
+    let contexts = json_node(&[
+        (
+            "pageInfo",
+            json_node(&[("hasNextPage", Value::Bool(partial))]),
+        ),
+        ("nodes", Value::Array(nodes)),
+    ]);
+    let rollup = json_node(&[("contexts", contexts)]);
+    let commit = json_node(&[("statusCheckRollup", rollup)]);
+    Some(json_node(&[(
+        "nodes",
+        Value::Array(vec![json_node(&[("commit", commit)])]),
+    )]))
+}
+
+/// Pure: a base branch's protection as REST gives it
+/// (`GET /branches/{b}/protection`, which needs the Administration
+/// permission) in the shape of the search's `baseRef`. `Some(Null)` is a
+/// branch with no protection (GitHub's 404 "Branch not protected"): a read
+/// that says there is no rule. None (not given) is not that: it is unknown.
+pub fn rest_protection_node(protection: &Value) -> Value {
+    if protection.is_null() {
+        return json_node(&[("branchProtectionRule", Value::Null)]);
+    }
+    let rev = &protection["required_pull_request_reviews"];
+    let contexts: Vec<Value> = protection["required_status_checks"]["checks"]
+        .as_array()
+        .map(|c| c.iter().map(|x| x["context"].clone()).collect())
+        .filter(|c: &Vec<Value>| !c.is_empty())
+        .or_else(|| {
+            protection["required_status_checks"]["contexts"]
+                .as_array()
+                .cloned()
+        })
+        .unwrap_or_default();
+    json_node(&[(
+        "branchProtectionRule",
+        json_node(&[
+            (
+                "requiredApprovingReviewCount",
+                rev["required_approving_review_count"].clone(),
+            ),
+            (
+                "requiresCodeOwnerReviews",
+                rev["require_code_owner_reviews"].clone(),
+            ),
+            (
+                "requiresConversationResolution",
+                protection["required_conversation_resolution"]["enabled"].clone(),
+            ),
+            ("requiredStatusCheckContexts", Value::Array(contexts)),
+        ]),
+    )])
+}
+
+/// Which parts of a search node came without what the record needs, by
+/// name: `reviews` (who reviewed), `review_shas` (the reviews are there, the
+/// commits they were on are not), `checks` and `rules`. The sync fills each
+/// from REST.
+pub fn node_lacks(n: &Value) -> Vec<&'static str> {
+    let has = |k: &str| n.get(k).is_some();
+    let mut v = Vec::new();
+    if !(has("latestOpinionatedReviews") && has("reviews")) {
+        v.push("reviews");
+    } else {
+        let bare = |k: &str| {
+            n[k]["nodes"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|x| x.get("commit").is_none()))
+        };
+        if bare("reviews") || bare("latestOpinionatedReviews") {
+            v.push("review_shas");
+        }
+    }
+    if !has("commits") {
+        v.push("checks");
+    }
+    if !has("baseRef") {
+        v.push("rules");
+    }
+    v
+}
+
+/// Pure: what a GraphQL error of the search says, for the log and the page:
+/// `permission` (GitHub's FORBIDDEN, "Resource not accessible by
+/// integration"), `timeout` (a read too heavy for GitHub to finish) or
+/// `other`.
+pub fn error_kind(e: &Value) -> &'static str {
+    let ty = e["type"].as_str().unwrap_or("").to_ascii_uppercase();
+    let msg = e["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    if ty == "FORBIDDEN" || msg.contains("not accessible by integration") {
+        "permission"
+    } else if ty.contains("TIMEOUT")
+        || ty == "RESOURCE_LIMITS"
+        || msg.contains("timeout")
+        || msg.contains("timed out")
+    {
+        "timeout"
+    } else {
+        "other"
+    }
 }
 
 /// Pages of [`SEARCH_QUERY`] one sync reads per owner at most (30 pull
@@ -3062,6 +3360,224 @@ mod tests {
         assert_eq!(
             pointer_sk(Pointer::Base, "acme/web", "main#000318"),
             "PRRECBASE#acme/web#main#000318"
+        );
+    }
+
+    // ── What GitHub would not give: read from REST, or unread, never zero ──
+
+    fn merged_node() -> Value {
+        json!({"number": 7, "state": "MERGED", "isDraft": false, "createdAt": "2026-01-05T09:00:00Z",
+            "updatedAt": "2026-01-05T12:00:00Z", "mergedAt": "2026-01-05T11:00:00Z",
+            "closedAt": "2026-01-05T11:00:00Z", "baseRefName": "main", "headRefOid": "aaa",
+            "author": {"login": "mara", "__typename": "User"},
+            "mergedBy": {"login": "dependabot", "__typename": "Bot"},
+            "repository": {"nameWithOwner": "acme/web"},
+            "title": "Change 7", "url": "https://github.com/acme/web/pull/7"})
+    }
+
+    fn rest_review(who: &str, kind: &str, state: &str, at: &str) -> Value {
+        json!({"user": {"login": who, "type": kind}, "state": state, "submitted_at": at,
+            "commit_id": "aaa", "body": ""})
+    }
+
+    #[test]
+    fn a_bot_is_one_login_whichever_way_github_spells_it() {
+        // GraphQL: "dependabot" with its type; REST and webhooks: "dependabot[bot]".
+        assert_eq!(
+            login(&json!({"login": "dependabot", "__typename": "Bot"})),
+            "dependabot[bot]"
+        );
+        assert_eq!(
+            login(&json!({"login": "dependabot[bot]", "type": "Bot"})),
+            "dependabot[bot]"
+        );
+        assert_eq!(
+            login(&json!({"login": "mara", "__typename": "User"})),
+            "mara"
+        );
+        assert_eq!(login(&json!({"login": "mara"})), "mara");
+        let mut r = PrRecord::new("acme/web", 7);
+        r.apply_node(&merged_node(), NOW, NOW);
+        assert_eq!(r.merged_by, "dependabot[bot]");
+        assert!(is_bot(&r.merged_by));
+    }
+
+    #[test]
+    fn rest_reviews_are_the_searchs_reviews() {
+        let list = vec![
+            rest_review("alice", "User", "COMMENTED", "2026-01-05T09:10:00Z"),
+            rest_review("alice", "User", "APPROVED", "2026-01-05T09:30:00Z"),
+            rest_review(
+                "coderhelm[bot]",
+                "Bot",
+                "CHANGES_REQUESTED",
+                "2026-01-05T09:20:00Z",
+            ),
+            rest_review("coderhelm[bot]", "Bot", "APPROVED", "2026-01-05T10:00:00Z"),
+            // Pending: not submitted, nobody's yet.
+            json!({"user": {"login": "theo", "type": "User"}, "state": "PENDING", "submitted_at": null}),
+            // A deleted user.
+            json!({"user": null, "state": "APPROVED", "submitted_at": "2026-01-05T09:40:00Z"}),
+        ];
+        let (all, latest) = rest_reviews_nodes(&list);
+        assert_eq!(all["nodes"].as_array().unwrap().len(), 4);
+        // Each reviewer's latest review that took a side.
+        let l: Vec<(String, String)> = latest["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (s(&n["author"]["login"]), s(&n["state"])))
+            .collect();
+        assert_eq!(
+            l,
+            vec![
+                ("alice".into(), "APPROVED".into()),
+                ("coderhelm[bot]".into(), "APPROVED".into())
+            ]
+        );
+        let log = review_events(all["nodes"].as_array().unwrap(), "mara");
+        assert_eq!(
+            log.iter().filter(|e| e.human).count(),
+            2,
+            "alice's two reviews"
+        );
+        assert!(log.iter().all(|e| e.human == !is_bot(&e.who)));
+        assert_eq!(log[0].sha, "aaa");
+    }
+
+    #[test]
+    fn a_node_without_reviews_is_unread_and_rest_ends_it() {
+        let mut node = merged_node();
+        let mut r = PrRecord::new("acme/web", 7);
+        r.apply_node(&node, NOW, NOW);
+        assert!(r.is_unread("reviews") && r.is_unread("rules") && r.is_unread("checks"));
+        assert_eq!(node_lacks(&node), vec!["reviews", "checks", "rules"]);
+        // REST gives the reviews: read, and the log holds them.
+        let (all, latest) = rest_reviews_nodes(&[rest_review(
+            "alice",
+            "User",
+            "APPROVED",
+            "2026-01-05T09:30:00Z",
+        )]);
+        node["reviews"] = all;
+        node["latestOpinionatedReviews"] = latest;
+        node["_rest"] = json!({"reviews": true});
+        let mut r = PrRecord::new("acme/web", 7);
+        r.apply_node(&node, NOW, NOW);
+        assert!(!r.is_unread("reviews") && r.is_unread("rules"));
+        assert_eq!(r.review_log.len(), 1);
+        assert_eq!(r.rest_updated_at, ts(&node["updatedAt"]));
+        assert_eq!(r.reviews["alice"].state, "APPROVED");
+    }
+
+    #[test]
+    fn a_record_an_earlier_read_filled_keeps_its_reviews_when_a_later_one_lacks_them() {
+        let mut node = merged_node();
+        let (all, latest) = rest_reviews_nodes(&[rest_review(
+            "alice",
+            "User",
+            "APPROVED",
+            "2026-01-05T09:30:00Z",
+        )]);
+        node["reviews"] = all;
+        node["latestOpinionatedReviews"] = latest;
+        let mut r = PrRecord::new("acme/web", 7);
+        r.apply_node(&node, NOW, NOW);
+        let mut bare = merged_node();
+        bare["updatedAt"] = json!("2026-01-05T13:00:00Z");
+        r.apply_node(&bare, NOW + 1, NOW + 1);
+        assert!(!r.is_unread("reviews"));
+        assert_eq!(r.reviews.len(), 1, "what it held stays");
+    }
+
+    #[test]
+    fn rest_checks_and_branch_rule_take_the_searchs_shape() {
+        let runs = json!({"total_count": 2, "check_runs": [
+            {"name": "build", "status": "completed", "conclusion": "failure"},
+            {"name": "lint", "status": "in_progress", "conclusion": null}]});
+        let status =
+            json!({"state": "success", "statuses": [{"context": "deploy", "state": "success"}]});
+        let mut node = merged_node();
+        node["state"] = json!("OPEN");
+        node["commits"] = rest_checks_node(Some(&runs), Some(&status)).unwrap();
+        let mut r = PrRecord::new("acme/web", 7);
+        r.apply_node(&node, NOW, NOW);
+        assert_eq!(r.checks.len(), 3);
+        assert!(r.checks["build"].failed());
+        assert!(r.checks["lint"].running());
+        assert_eq!(r.checks["deploy"].conclusion, "success");
+        assert!(!r.is_unread("checks"));
+        // Neither read: unknown, not "no checks".
+        assert!(rest_checks_node(None, None).is_none());
+        // A protected branch, and an unprotected one (404): both are answers.
+        let prot = json!({"required_pull_request_reviews": {"required_approving_review_count": 2, "require_code_owner_reviews": true},
+            "required_status_checks": {"contexts": ["build"]}, "required_conversation_resolution": {"enabled": true}});
+        node["baseRef"] = rest_protection_node(&prot);
+        r.apply_node(&node, NOW, NOW);
+        assert_eq!(
+            (
+                r.approvals_required,
+                r.codeowners_required,
+                r.threads_required
+            ),
+            (2, true, true)
+        );
+        assert_eq!(r.required_checks, vec!["build"]);
+        assert!(!r.is_unread("rules"));
+        let none = rest_protection_node(&Value::Null);
+        assert!(none["branchProtectionRule"].is_null());
+    }
+
+    #[test]
+    fn a_refused_review_commit_takes_out_only_the_commit() {
+        let mut node = merged_node();
+        node["reviews"] = json!({"nodes": [{"state": "APPROVED", "submittedAt": "2026-01-05T09:30:00Z",
+            "author": {"login": "alice", "__typename": "User"}, "commit": null}]});
+        node["latestOpinionatedReviews"] = node["reviews"].clone();
+        let mut data = json!({"search": {"nodes": [node]}});
+        let errors = vec![
+            json!({"type": "FORBIDDEN", "path": ["search", "nodes", 0, "reviews", "nodes", 0, "commit"], "message": "Resource not accessible by integration"}),
+            json!({"type": "FORBIDDEN", "path": ["search", "nodes", 0, "baseRef", "branchProtectionRule"], "message": "Resource not accessible by integration"}),
+        ];
+        let refused = strip_refused(&mut data, &errors);
+        assert_eq!(
+            refused.iter().cloned().collect::<Vec<_>>(),
+            vec!["baseRef", "reviews.commit"]
+        );
+        let n = &data["search"]["nodes"][0];
+        assert!(n["reviews"]["nodes"][0].get("commit").is_none());
+        assert_eq!(n["reviews"]["nodes"][0]["state"], "APPROVED");
+        assert!(n.get("baseRef").is_none());
+        assert!(page_whole(&data, &errors));
+        // The next pages ask for the reviews without their commit.
+        let q = search_query(&refused);
+        assert!(q.contains("reviews(first: 40) { nodes { state submittedAt body author { login __typename } } }"), "{q}");
+        assert!(q.contains("latestOpinionatedReviews(first: 20) { nodes { state submittedAt author { login __typename } } }"), "{q}");
+        assert!(!q.contains("baseRef {"));
+        assert!(q.contains("commits(last: 1)"));
+    }
+
+    #[test]
+    fn what_a_graphql_error_says_is_a_permission_a_timeout_or_other() {
+        assert_eq!(
+            error_kind(&json!({"type": "FORBIDDEN", "message": "x"})),
+            "permission"
+        );
+        assert_eq!(
+            error_kind(&json!({"message": "Resource not accessible by integration"})),
+            "permission"
+        );
+        assert_eq!(
+            error_kind(&json!({"type": "RESOURCE_LIMITS", "message": "x"})),
+            "timeout"
+        );
+        assert_eq!(
+            error_kind(&json!({"message": "Something timed out"})),
+            "timeout"
+        );
+        assert_eq!(
+            error_kind(&json!({"type": "NOT_FOUND", "message": "gone"})),
+            "other"
         );
     }
 }
