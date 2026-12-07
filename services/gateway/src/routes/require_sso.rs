@@ -2219,7 +2219,7 @@ mod tests {
     fn every_place_a_session_is_made_is_known() {
         let count = |src: &str| code(src).matches("create_session_token(").count();
         for (file, src, want) in [
-            ("auth.rs", include_str!("auth.rs"), 6),
+            ("auth.rs", include_str!("auth.rs"), 7),
             ("api.rs", include_str!("api.rs"), 1),
             ("sign_in.rs", include_str!("sign_in.rs"), 3),
             ("oidc_signin.rs", include_str!("oidc_signin.rs"), 0),

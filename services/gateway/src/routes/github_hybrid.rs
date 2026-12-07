@@ -77,16 +77,20 @@ fn exchange_refusal(e: &client::CallError) -> Reason {
 
 /// GET /auth/github on a hybrid install: a new state and PKCE pair, a signed
 /// start at CoderHelm, a check of the GitHub address it answers, then GitHub.
-pub async fn start(state: &AppState) -> Response {
+pub async fn start(state: &AppState, q: &auth::GithubLoginQuery) -> Response {
     let app = app_url(state).to_string();
     let Some(creds) = client::credentials() else {
-        return SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "start",
-            "not registered with CoderHelm",
-        )
-        .into_redirect(&app);
+        return auth::start_failed(
+            state,
+            q,
+            SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "start",
+                "not registered with CoderHelm",
+            ),
+            &app,
+        );
     };
     let (install_state, verifier) = (gs::new_state(), gs::new_verifier());
     let challenge = gs::challenge(&verifier);
@@ -99,20 +103,30 @@ pub async fn start(state: &AppState) -> Response {
     let v = match client::call(&state.http, &creds, "POST", gs::START_PATH, Some(&body)).await {
         Ok(v) => v,
         Err(e) => {
-            return SignInFailure::new(P, hosted_refusal(&e), "hybrid_start", e).into_redirect(&app)
+            return auth::start_failed(
+                state,
+                q,
+                SignInFailure::new(P, hosted_refusal(&e), "hybrid_start", e),
+                &app,
+            )
         }
     };
     let flow = v["flow"].as_str().unwrap_or("");
     let url = v["authorize_url"].as_str().unwrap_or("");
     if !gs::is_flow(flow) || !gs::authorize_url_ok(url, flow, &challenge) {
-        return SignInFailure::new(
-            P,
-            Reason::Server,
-            "hybrid_start",
-            "CoderHelm answered a sign-in address that isn't GitHub's for this flow",
-        )
-        .into_redirect(&app);
+        return auth::start_failed(
+            state,
+            q,
+            SignInFailure::new(
+                P,
+                Reason::Server,
+                "hybrid_start",
+                "CoderHelm answered a sign-in address that isn't GitHub's for this flow",
+            ),
+            &app,
+        );
     }
+    let pending_state = install_state.clone();
     let pending = gs::Pending {
         state: install_state,
         flow: flow.to_string(),
@@ -123,6 +137,7 @@ pub async fn start(state: &AppState) -> Response {
     if let Ok(c) = HeaderValue::from_str(&cookie) {
         r.headers_mut().append(header::SET_COOKIE, c);
     }
+    auth::add_intent_cookie(state, &mut r, q, &pending_state);
     r
 }
 
@@ -222,7 +237,7 @@ pub async fn callback(
     }
     match callback_inner(&state, &ip.0, &headers, &q).await {
         Ok(r) => r,
-        Err(f) => f.into_redirect(&app),
+        Err(f) => auth::link_failed_or_redirect(&state, &headers, q.state.as_deref(), f, &app),
     }
 }
 
@@ -251,8 +266,15 @@ async fn callback_inner(
             "no token in CoderHelm's answer",
         )
     })?;
-    let out =
-        auth::github_sign_in_with_token(state, ip, headers, token, TokenFrom::Coderhelm).await;
+    let out = auth::github_sign_in_with_token(
+        state,
+        ip,
+        headers,
+        token,
+        TokenFrom::Coderhelm,
+        &pending.state,
+    )
+    .await;
     // Done with it, whatever the outcome: GitHub takes it back.
     let gone = json!({ "access_token": token });
     let revoked = client::call(&state.http, &creds, "POST", gs::REVOKE_PATH, Some(&gone))
