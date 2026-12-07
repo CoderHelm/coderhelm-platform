@@ -347,7 +347,22 @@ fn is_stale(o: &Open, lines: &Lines, now: i64) -> Option<&'static str> {
         return None;
     }
     let (who, idle) = idle_of(o, now)?;
+    // The reviewers' side can't be judged when GitHub didn't give the
+    // reviews: it is counted apart ([`stale_unjudged`]), never as stale.
+    if who == "reviewer" && o.rec.is_unread("reviews") {
+        return None;
+    }
     (idle > stale_threshold(lines, st)).then_some(who)
+}
+
+/// Idle past the stage's p85 on the reviewers' side, but the reviews are
+/// unknown: whether it is stale can't be said.
+fn stale_unjudged(o: &Open, lines: &Lines, now: i64) -> bool {
+    let st = stage(o);
+    if st.is_empty() || st == "draft" || st == "blocked" || !o.rec.is_unread("reviews") {
+        return false;
+    }
+    matches!(idle_of(o, now), Some(("reviewer", idle)) if idle > stale_threshold(lines, st))
 }
 
 fn is_abandoned(o: &Open, lines: &Lines, now: i64) -> bool {
@@ -750,6 +765,10 @@ pub fn build(i: &Input) -> Value {
             "Too few yet: drift is judged against the p85 at merge, over 10 or more merges.",
         );
     }
+    let stale_unknown = open
+        .iter()
+        .filter(|o| stale_unjudged(o, &lines, now))
+        .count();
     let stale_prev = week_ago.map(|_| Value::Null);
     let _ = stale_prev;
     let on_author = stale.iter().filter(|(_, w)| *w == "author").count();
@@ -760,7 +779,7 @@ pub fn build(i: &Input) -> Value {
         .map(|o| o.row.key.clone())
         .collect();
     let conditions = json!({
-        "stale": {"count": stale.len(), "delta": Value::Null, "author": on_author, "reviewer": stale.len() - on_author},
+        "stale": {"count": stale.len(), "delta": Value::Null, "author": on_author, "reviewer": stale.len() - on_author, "unknown": stale_unknown},
         "abandoned": abandoned.len(),
         "zombie": zombie,
         "high_drift": drift_p85.map(|_| drifting.len()),
@@ -781,6 +800,7 @@ pub fn build(i: &Input) -> Value {
     let past_usual = open.iter().filter(|o| past_p85(o, &lines, now)).count();
     let stale_panel = json!({
         "stale": stale.len(),
+        "unknown": stale_unknown,
         "past_usual": lines.cycle.map(|_| past_usual),
         "on_author": on_author,
         "on_reviewer": stale.len() - on_author,
@@ -829,10 +849,16 @@ pub fn build(i: &Input) -> Value {
         .copied()
         .filter(|h| merged_in(h, prev_since, since))
         .collect();
+    // Over the pull requests whose reviews GitHub gave: one whose reviews
+    // are unknown is neither human-approved nor unreviewed.
     let human_share = |v: &[&History]| {
+        let known: Vec<&&History> = v.iter().filter(|h| !h.reviews_unknown()).collect();
         share(
-            v.iter().filter(|h| h.coverage == "human_approved").count(),
-            v.len(),
+            known
+                .iter()
+                .filter(|h| h.coverage == "human_approved")
+                .count(),
+            known.len(),
         )
     };
 
@@ -936,8 +962,9 @@ pub fn build(i: &Input) -> Value {
         });
         let bypass_unreviewed = rm
             .iter()
-            .filter(|h| h.bypass.is_some() && !reviewed_after(h))
+            .filter(|h| h.bypass.is_some() && !h.reviews_unknown() && !reviewed_after(h))
             .count();
+        let unknown_reviews = rm.iter().filter(|h| h.reviews_unknown()).count();
         let quiet = ro.is_empty() && arrivals == 0 && rm.is_empty();
         let past_range = range8(snaps, now, |s| s.past_p85);
         let merges_range = range8(snaps, now, |s| s.merges);
@@ -1018,6 +1045,7 @@ pub fn build(i: &Input) -> Value {
             "large_share": large.map(round3),
             "security_past_sla": worst.map(|w| json!({"count": sec.len(), "worst": w})),
             "bypasses_unreviewed": bypass_unreviewed,
+            "reviews_unavailable": unknown_reviews,
             "flags": flags,
             "health": health,
             "why": why,
@@ -1066,6 +1094,33 @@ pub fn build(i: &Input) -> Value {
             per.len(),
         ))
     };
+    // What GitHub would not give, over the last 8 weeks and the open pull
+    // requests: counted by kind, never read as zero.
+    let win56 = now - 56 * DAY;
+    let unread_in = |what: &str| -> (usize, BTreeSet<String>) {
+        let mut repos: BTreeSet<String> = BTreeSet::new();
+        let mut n = 0;
+        for h in hist.iter().filter(|h| h.closed_at > win56) {
+            let un = if what == "reviews" {
+                h.reviews_unknown()
+            } else {
+                h.unread.iter().any(|u| u == what)
+            };
+            if un {
+                n += 1;
+                repos.insert(h.repo.clone());
+            }
+        }
+        for o in open.iter().filter(|o| o.rec.is_unread(what)) {
+            n += 1;
+            repos.insert(o.rec.repo.clone());
+        }
+        (n, repos)
+    };
+    let (rev_n, rev_repos) = unread_in("reviews");
+    let (chk_n, chk_repos) = unread_in("checks");
+    let (rul_n, rul_repos) = unread_in("rules");
+    let reviews_unavailable = rev_n > 0;
     let rev30 = human_reviews_in(now - 30 * DAY, now);
     let rev30_prev = human_reviews_in(now - 60 * DAY, now - 30 * DAY);
     let conc = top20(&rev30);
@@ -1120,7 +1175,8 @@ pub fn build(i: &Input) -> Value {
         ("bypass_or_exempt", 0),
         ("no_review", 0),
     ]);
-    for h in &merged_w {
+    let unknown_cov = merged_w.iter().filter(|h| h.reviews_unknown()).count();
+    for h in merged_w.iter().filter(|h| !h.reviews_unknown()) {
         *cov.entry(match h.coverage.as_str() {
             "human_approved" => "human_approved",
             "ai_only" => "ai_only",
@@ -1201,9 +1257,13 @@ pub fn build(i: &Input) -> Value {
     let stamp_of = |b: &str| stamp.get(b).and_then(|(n, d)| share(*n, *d)).map(round3);
     let queue_open: Vec<i64> = open
         .iter()
-        .filter(|o| stage(o) == "first_review")
+        .filter(|o| stage(o) == "first_review" && !o.rec.is_unread("reviews"))
         .map(|o| age(o, now))
         .collect();
+    let queue_unknown = open
+        .iter()
+        .filter(|o| stage(o) == "first_review" && o.rec.is_unread("reviews"))
+        .count();
     let sizes = |v: &[&History]| -> Vec<i64> {
         v.iter()
             .map(|h| (h.additions + h.deletions) as i64)
@@ -1272,7 +1332,7 @@ pub fn build(i: &Input) -> Value {
     };
     let review = json!({
         "flow": flow,
-        "gap": requests_w - done_w,
+        "gap": (!reviews_unavailable).then_some(requests_w - done_w),
         "concentration": {
             "top_share": conc.map(|c| round3(c.0)),
             "reviewers": conc.map(|c| c.1).unwrap_or(0),
@@ -1280,7 +1340,7 @@ pub fn build(i: &Input) -> Value {
             "where": Value::Null,
         },
         "depth": {
-            "merged_without_review": share(cov["no_review"], merged_w.len()).map(round3),
+            "merged_without_review": share(cov["no_review"], merged_w.len() - unknown_cov).map(round3),
             "rubber_stamp": Value::Null,
             "median_size": median(&sizes(&merged_w)),
             "median_size_delta": median(&sizes(&merged_w)).zip(median(&sizes(&merged_prev))).map(|(a, b)| a - b),
@@ -1292,6 +1352,7 @@ pub fn build(i: &Input) -> Value {
             "non_owner": cov["non_owner_on_owned"],
             "bypass": cov["bypass_or_exempt"],
             "none": cov["no_review"],
+            "unknown": unknown_cov,
         })),
         "first_review_human": lines.first_review.map(|c| json!({"p50": c[0], "p85": c[1]})),
         "first_review_any": pct(&any_first, 50).zip(pct(&any_first, 85)).map(|(a, b)| json!({"p50": a, "p85": b})),
@@ -1301,6 +1362,7 @@ pub fn build(i: &Input) -> Value {
             "h4_24": queue_open.iter().filter(|a| **a >= 4 * HOUR && **a < DAY).count(),
             "d1_3": queue_open.iter().filter(|a| **a >= DAY && **a < 3 * DAY).count(),
             "over_3d": queue_open.iter().filter(|a| **a >= 3 * DAY).count(),
+            "unknown": queue_unknown,
         },
         "single_reviewer_paths": files_known.then_some(single_paths),
         "funnel": (funnel.raised > 0).then(|| json!({
@@ -1476,11 +1538,17 @@ pub fn build(i: &Input) -> Value {
         );
     }
     if ci_hist.len() < MIN_EVENTS {
-        miss(
-            "failures.ci_first_try",
-            "few",
-            "Too few yet: fewer than 10 closed PRs with checks in 8 weeks.",
-        );
+        if chk_n > 0 {
+            let text = unavailable_text("checks", chk_n, chk_repos.len());
+            miss("failures.ci_first_try", "unavailable", &text);
+            miss("failures.ci_fail_rate", "unavailable", &text);
+        } else {
+            miss(
+                "failures.ci_first_try",
+                "few",
+                "Too few yet: fewer than 10 closed PRs with checks in 8 weeks.",
+            );
+        }
     }
 
     // ── Security and policy ──
@@ -1512,6 +1580,7 @@ pub fn build(i: &Input) -> Value {
     let no_human: Vec<&History> = merged_w
         .iter()
         .copied()
+        .filter(|h| !h.reviews_unknown())
         .filter(|h| {
             !h.review_log
                 .iter()
@@ -1562,10 +1631,12 @@ pub fn build(i: &Input) -> Value {
             "person": no_human.iter().filter(|h| h.author_type == "person").count(),
             "coderhelm": no_human.iter().filter(|h| h.author_type == "coderhelm").count(),
             "bot": no_human.iter().filter(|h| h.author_type == "bot").count(),
+            "unknown": unknown_cov,
         },
         "sensitive_without_owner": files_known.then(|| merged_w
             .iter()
             .filter(|h| i.settings.touches_sensitive(&h.repo, &h.files))
+            .filter(|h| !h.reviews_unknown())
             .filter(|h| matches!(h.coverage.as_str(), "non_owner_on_owned" | "ai_only" | "bypass_or_exempt" | "no_review"))
             .count()),
         "alerts": {
@@ -1594,7 +1665,7 @@ pub fn build(i: &Input) -> Value {
         }
     }
     for h in &bypass_w {
-        events.push((3, h.merged_at, json!({"at": rfc3339(h.merged_at), "repo": h.repo, "kind": "bypass", "text": format!("Bypass merge #{} ({}){}", h.number, h.bypass.clone().unwrap_or_default(), if reviewed_after(h) { ", reviewed after" } else { ", no review after" }), "link": list(&format!("pr={}#{}", h.repo, h.number)), "severity": 3})));
+        events.push((3, h.merged_at, json!({"at": rfc3339(h.merged_at), "repo": h.repo, "kind": "bypass", "text": format!("Bypass merge #{} ({}){}", h.number, h.bypass.clone().unwrap_or_default(), if h.reviews_unknown() { ", reviews not available" } else if reviewed_after(h) { ", reviewed after" } else { ", no review after" }), "link": list(&format!("pr={}#{}", h.repo, h.number)), "severity": 3})));
     }
     for (o, a) in &past_sla {
         let crossed = now - a + i.sla.days(&o.rec.severity) * DAY;
@@ -1772,7 +1843,8 @@ pub fn build(i: &Input) -> Value {
             },
             "merges": {
                 "on_approval": ch_merged_w.iter().filter(|h| h.review_log.iter().any(|r| r.human && r.state == "APPROVED")).count(),
-                "own_authority": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && !h.review_log.iter().any(|r| r.human && r.state == "APPROVED")).count(),
+                "own_authority": ch_merged_w.iter().filter(|h| !h.reviews_unknown() && h.merged_by_type == "coderhelm" && !h.review_log.iter().any(|r| r.human && r.state == "APPROVED")).count(),
+                "unknown": ch_merged_w.iter().filter(|h| h.reviews_unknown()).count(),
                 "exempt": ch_merged_w.iter().filter(|h| h.merged_by_type == "coderhelm" && h.bypass.is_some()).count(),
             },
             "cost_per_merged": cost_per_merged,
@@ -1784,6 +1856,57 @@ pub fn build(i: &Input) -> Value {
             "coderhelm.exceptions.cost_per_merged",
             "history",
             "No pull request CoderHelm worked on has merged with its runs' cost recorded in this window.",
+        );
+    }
+
+    // ── What GitHub would not give ──
+    let mut unavailable: Vec<Value> = Vec::new();
+    for (what, n, repos) in [
+        ("reviews", rev_n, &rev_repos),
+        ("checks", chk_n, &chk_repos),
+        ("rules", rul_n, &rul_repos),
+    ] {
+        if n == 0 {
+            continue;
+        }
+        let text = unavailable_text(what, n, repos.len());
+        unavailable.push(json!({
+            "what": what,
+            "label": unavailable_label(what),
+            "prs": n,
+            "repos": repos.len(),
+            "repo_names": repos.iter().take(5).collect::<Vec<_>>(),
+            "needs": unavailable_needs(what),
+            "text": text,
+        }));
+    }
+    if reviews_unavailable {
+        let text = unavailable_text("reviews", rev_n, rev_repos.len());
+        for path in [
+            "review.first_review_human",
+            "review.first_review_any",
+            "review.gap",
+            "review.depth.merged_without_review",
+            "security.no_human_approval",
+            "summary.tiles.reviewed",
+        ] {
+            miss(path, "unavailable", &text);
+        }
+        if unknown_cov > 0 {
+            miss("review.coverage", "unavailable", &text);
+        }
+        if stale_unknown > 0 {
+            miss("stale.reviewer", "unavailable", &text);
+        }
+        if queue_unknown > 0 {
+            miss("review.queue", "unavailable", &text);
+        }
+    }
+    if rul_n > 0 {
+        miss(
+            "security.bypasses",
+            "unavailable",
+            &unavailable_text("rules", rul_n, rul_repos.len()),
         );
     }
 
@@ -1872,6 +1995,7 @@ pub fn build(i: &Input) -> Value {
         "coderhelm": coderhelm,
         "facts": facts,
         "summary": summary,
+        "unavailable": unavailable,
         "missing": missing,
     })
 }
@@ -1880,6 +2004,38 @@ pub fn build(i: &Input) -> Value {
 pub const ROLLUP_RULE: &str = "Slipping: any obligation breached (a critical security fix past its SLA, an unreviewed bypass) or main red now. At risk: a headline number outside its 8-week range in the bad direction. Quiet: merges under a quarter of the 8-week median and nothing past usual. Healthy otherwise. The org takes the worst state of any repo holding 10% or more of open PRs, plus any obligation breach anywhere.";
 
 const METHOD: &str = "Facts are computed from CoderHelm's records of every pull request in the installed repos, people's, CoderHelm's and other bots'. Each is ranked by its effect on the org total; a change is mentioned only when it is at least 2 and 10% of the week before, a wait only past 24 hours, and no rate on fewer than 10 events. Each line is a fixed template over one fact; no number is written that isn't in the facts.";
+
+/// What a kind of unread data is called, and the GitHub App permission an
+/// admin adds when GitHub refuses it.
+fn unavailable_label(what: &str) -> &'static str {
+    match what {
+        "reviews" => "reviews",
+        "checks" => "checks",
+        _ => "branch rules",
+    }
+}
+
+fn unavailable_needs(what: &str) -> &'static str {
+    match what {
+        "reviews" => "Pull requests: read",
+        "checks" => "Checks: read and Commit statuses: read",
+        _ => "Administration: read",
+    }
+}
+
+/// "Not available: GitHub didn't return reviews for 3 repos (14 pull
+/// requests). Needs Pull requests: read."
+fn unavailable_text(what: &str, prs: usize, repos: usize) -> String {
+    format!(
+        "Not available: GitHub didn't return {} for {} repo{} ({} pull request{}). The GitHub App needs {} for it; an admin can add it in the app's settings.",
+        unavailable_label(what),
+        repos,
+        if repos == 1 { "" } else { "s" },
+        prs,
+        if prs == 1 { "" } else { "s" },
+        unavailable_needs(what),
+    )
+}
 
 fn sev_rank(s: &str) -> u8 {
     match s {
@@ -1954,8 +2110,12 @@ fn summary(c: &SummaryCtx, b: &mut Builder) -> Value {
     let scope = c.scope;
     let merged_link = gh_search(c.org, &format!("is:merged merged:>={}", day_of(c.since)));
     let merges = c.merged_w.len() as f64;
-    let unreviewed_bypass: Vec<&&History> =
-        c.bypass_w.iter().filter(|h| !reviewed_after(h)).collect();
+    // A bypass whose reviews GitHub didn't give is not "no review after".
+    let unreviewed_bypass: Vec<&&History> = c
+        .bypass_w
+        .iter()
+        .filter(|h| !h.reviews_unknown() && !reviewed_after(h))
+        .collect();
     let critical: Vec<&(&&Open, i64)> = c
         .past_sla
         .iter()
