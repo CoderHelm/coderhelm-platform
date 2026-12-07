@@ -720,6 +720,8 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/foryou/link/jira/not-me",
             post(routes::foryou_link::not_me),
         )
+        .route("/foryou/link/jira/search", get(routes::foryou_link::search))
+        .route("/foryou/link/jira/pick", post(routes::foryou_link::pick))
         .route("/prs/overview", get(routes::prs_overview::get_overview))
         .route(
             "/prs/settings",

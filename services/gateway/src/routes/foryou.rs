@@ -448,6 +448,11 @@ pub struct Viewer {
     pub github: Option<String>,
     pub jira: Option<String>,
     pub jira_name: String,
+    /// How the Jira link was made (`code`, `manual`, `email`, `name`).
+    pub jira_method: String,
+    /// A Jira user that fits this person and another one: both are asked
+    /// "Is this you?" and nobody is linked.
+    pub jira_conflict: Option<(String, String)>,
 }
 
 /// One sprint ticket, read from the Jira app.
@@ -1498,9 +1503,12 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     };
 
     // Accounts.
-    let suggestion = foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
-        json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
-    });
+    let suggestion = match &v.jira_conflict {
+        Some((id, name)) if !prefs.identity_no.contains(id) => Some(json!({"account_id": id, "name": name, "seen_on": [], "why": "More than one person here fits this Jira user, so CoderHelm links nobody. Is this you? Saying yes gives you a code to link it from Jira."})),
+        _ => foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
+            json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
+        }),
+    };
     let jira_state = match (&v.jira, &reads.sprint) {
         (Some(_), _) => "linked",
         (None, Sprint::NotConnected(_)) => "not_connected",
@@ -1532,7 +1540,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         })).collect::<Vec<_>>(),
         "accounts": {
             "github": {"state": if v.github.is_some() { "linked" } else { "not_linked" }, "login": v.github},
-            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "suggestion": suggestion},
+            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "account_id": v.jira, "method": if v.jira.is_some() { json!(v.jira_method) } else { Value::Null }, "suggestion": suggestion},
         },
         "prefs": {
             "layout": input.layout,
@@ -1570,7 +1578,10 @@ pub async fn get_for_you(
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, StatusCode> {
     let user = user_of(&claims);
-    let jira = super::foryou_link::linked_jira(&state, &claims.team_id, &user).await;
+    // A person with no link is matched by their email, then by a name only
+    // one Jira user has (stored with how); a person's own link always wins.
+    let (jira, jira_method, jira_conflict) =
+        super::foryou_link::linked_or_matched(&state, &claims, &user).await;
     let (reads, prs, name, jira_name, repos) = tokio::join!(
         reads(&state, &claims, jira.as_deref()),
         super::prs::read_all(&state, &claims.team_id),
@@ -1616,6 +1627,8 @@ pub async fn get_for_you(
         github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
         jira,
         jira_name,
+        jira_method,
+        jira_conflict,
     };
     let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
     let single: Vec<String> = match &reads.sprint {

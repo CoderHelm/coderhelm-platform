@@ -80,6 +80,8 @@ pub fn dana() -> Viewer {
         github: Some("dana-ortiz".into()),
         jira: Some("557058:dana0001".into()),
         jira_name: "Dana Ortiz".into(),
+        jira_method: "code".into(),
+        jira_conflict: None,
     }
 }
 
@@ -562,6 +564,7 @@ fn an_unlinked_person_gets_a_suggestion_never_a_link() {
         email: "dana@example.com".into(),
         linked: false,
         seen_on: vec!["BOOK-112".into()],
+        linked_method: String::new(),
     }];
     let mut v = dana();
     v.jira = None;
