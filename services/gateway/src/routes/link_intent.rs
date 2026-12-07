@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-pub const COOKIE: &str = "coderhelm_link_intent";
+pub const COOKIE: &str = "__Host-coderhelm_link_intent";
 const TTL_SECS: i64 = 900;
 const MAX_PATH: usize = 2_000;
 
@@ -117,7 +117,7 @@ pub fn start(
 
 pub fn set_cookie(key: &str, i: &Intent) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!(
-        "{COOKIE}={}; HttpOnly; Secure; SameSite=Lax; Path=/auth; Max-Age={TTL_SECS}",
+        "{COOKIE}={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={TTL_SECS}",
         seal(key, i)
     ))
     .ok()
@@ -125,7 +125,7 @@ pub fn set_cookie(key: &str, i: &Intent) -> Option<HeaderValue> {
 
 pub fn clear_cookie() -> HeaderValue {
     HeaderValue::from_static(
-        "coderhelm_link_intent=; HttpOnly; Secure; SameSite=Lax; Path=/auth; Max-Age=0",
+        "__Host-coderhelm_link_intent=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
     )
 }
 
