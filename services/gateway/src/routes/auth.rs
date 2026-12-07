@@ -11,6 +11,7 @@ use sha2::Sha256;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use super::link_intent;
 use super::oauth_signin::{self, CallbackQuery, Provider, Reason, SignInFailure};
 use super::sign_in::{self, Join};
 use crate::auth::jwt::{self, SecondStep, SignInProof};
@@ -2107,18 +2108,26 @@ fn github_not_set_up(state: &AppState, step: &'static str) -> Option<Response> {
     )
 }
 
-/// GET /auth/github — Redirect to GitHub OAuth (sign in, or connect a GitHub
-/// account). Without an OAuth client of its own, a hybrid install goes
-/// through CoderHelm's GitHub App (routes::github_hybrid).
+/// GET /auth/github — Redirect to GitHub OAuth (sign in, an admin linking the
+/// team's installation, or a person linking their own GitHub account with
+/// `purpose=user_link`). Without an OAuth client of its own, a hybrid install
+/// goes through CoderHelm's GitHub App (routes::github_hybrid).
+///
+/// The purpose and the page the person started from (`return_to`, a path on
+/// this dashboard) ride in one sealed cookie bound to the OAuth state
+/// (routes::link_intent), so the callback comes back to that page.
 pub async fn github_login(
     State(state): State<Arc<AppState>>,
     Query(q): Query<GithubLoginQuery>,
 ) -> Response {
     if !own_github_client(&state) && super::github_hybrid::available() {
-        return super::github_hybrid::start(&state).await;
+        return super::github_hybrid::start(&state, &q).await;
     }
     if let Some(r) = github_not_set_up(&state, "start") {
-        return r;
+        // A person linking their own account lands back on their page with
+        // the reason, never on the sign-in screen (which a signed-in person
+        // is sent past, to Runs, without a word).
+        return link_failure_back(&state, &q, Reason::NotSetUp).unwrap_or(r);
     }
     let client_id = &state.secrets.github_client_id;
     let redirect_uri = format!(
@@ -2137,11 +2146,47 @@ pub async fn github_login(
         Redirect::temporary(&url),
     )
         .into_response();
-    // Signing in from an AI tool's consent page: come back to it after.
-    if let Some(back) = q.return_to.as_deref().and_then(safe_return_to) {
-        if let Ok(v) = HeaderValue::from_str(&return_to_cookie(&back)) {
+    add_intent_cookie(&state, &mut resp, &q, &csrf);
+    resp
+}
+
+/// The trip's sealed purpose and return page, when it has either.
+pub(crate) fn add_intent_cookie(
+    state: &AppState,
+    resp: &mut Response,
+    q: &GithubLoginQuery,
+    nonce: &str,
+) {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(i) = link_intent::start(nonce, q.purpose.as_deref(), q.return_to.as_deref(), now) {
+        if let Some(v) = link_intent::set_cookie(&state.secrets.jwt_secret, &i) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
+    }
+}
+
+/// A personal link that can't start or finish: back to the page it began on
+/// with the reason, when it began on one.
+pub(crate) fn link_failure_back(
+    state: &AppState,
+    q: &GithubLoginQuery,
+    reason: Reason,
+) -> Option<Response> {
+    if link_intent::Purpose::parse(q.purpose.as_deref()) != link_intent::Purpose::UserLink {
+        return None;
+    }
+    let i = link_intent::start("", q.purpose.as_deref(), q.return_to.as_deref(), 0)?;
+    Some(intent_failure_redirect(state, &i, reason))
+}
+
+fn intent_failure_redirect(state: &AppState, i: &link_intent::Intent, reason: Reason) -> Response {
+    let app = common::public_urls::app_url(&state.config.stage);
+    let to = link_intent::back_url(app, i, "/foryou/", reason.code());
+    let mut resp = (StatusCode::FOUND, [(header::LOCATION, to)]).into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, link_intent::clear_cookie());
+    if let Ok(v) = HeaderValue::from_str(&oauth_signin::clear_state_cookie(Provider::Github)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
 }
@@ -2150,34 +2195,9 @@ pub async fn github_login(
 pub struct GithubLoginQuery {
     #[serde(default)]
     pub return_to: Option<String>,
-}
-
-const RETURN_TO_COOKIE: &str = "coderhelm_return_to";
-
-/// Where a sign-in may send the person back to: only the consent page of an
-/// AI tool's sign-in, as a path on the dashboard, never another site.
-pub fn safe_return_to(raw: &str) -> Option<String> {
-    let r = raw.trim();
-    let ok = r.starts_with("/authorize/?request=")
-        && r.len() <= 4_000
-        && !r.contains("//")
-        && !r.contains('\\')
-        && r.chars().all(|c| c.is_ascii_graphic());
-    ok.then(|| r.to_string())
-}
-
-fn return_to_cookie(path: &str) -> String {
-    format!(
-        "{RETURN_TO_COOKIE}={}; HttpOnly; Secure; SameSite=Lax; Path=/auth; Max-Age=900",
-        urlencoding::encode(path)
-    )
-}
-
-/// The consent page a sign-in started from, when it did.
-fn return_to_of(headers: &HeaderMap) -> Option<String> {
-    let raw = extract_cookie(cookie_header(headers), RETURN_TO_COOKIE)?;
-    let path = urlencoding::decode(raw).ok()?;
-    safe_return_to(&path)
+    /// `user_link`: the person links their own GitHub account.
+    #[serde(default)]
+    pub purpose: Option<String>,
 }
 
 /// Whether a first GitHub sign-in may join `team` as a reader: the team lets
@@ -2206,7 +2226,33 @@ pub async fn github_callback(
     let app = common::public_urls::app_url(&state.config.stage);
     match github_callback_inner(&state, &ip.0, &headers, &params).await {
         Ok(resp) => resp,
-        Err(f) => f.into_redirect(app),
+        Err(f) => link_failed_or_redirect(&state, &headers, params.state.as_deref(), f, app),
+    }
+}
+
+/// A failed trip: a personal link goes back to the page it began on with the
+/// reason (and is logged like any failure); anything else to the sign-in
+/// screen.
+pub(crate) fn link_failed_or_redirect(
+    state: &AppState,
+    headers: &HeaderMap,
+    returned_state: Option<&str>,
+    f: SignInFailure,
+    app: &str,
+) -> Response {
+    let intent = link_intent::read(
+        &state.secrets.jwt_secret,
+        headers,
+        returned_state.unwrap_or(""),
+        chrono::Utc::now().timestamp(),
+    )
+    .filter(|i| i.purpose == link_intent::Purpose::UserLink);
+    match intent {
+        Some(i) => {
+            warn!(step = f.step, reason = f.reason.code(), detail = %f.detail, "GitHub link did not finish");
+            intent_failure_redirect(state, &i, f.reason)
+        }
+        None => f.into_redirect(app),
     }
 }
 
@@ -2245,7 +2291,15 @@ async fn github_callback_inner(
         SignInFailure::new(P, Reason::Provider, "token_exchange", err)
     })?;
 
-    github_sign_in_with_token(state, ip, headers, access_token, TokenFrom::OwnClient).await
+    github_sign_in_with_token(
+        state,
+        ip,
+        headers,
+        access_token,
+        TokenFrom::OwnClient,
+        params.state.as_deref().unwrap_or(""),
+    )
+    .await
 }
 
 /// Where a GitHub user token came from.
@@ -2270,9 +2324,16 @@ pub(crate) async fn github_sign_in_with_token(
     headers: &HeaderMap,
     access_token: &str,
     from: TokenFrom,
+    returned_state: &str,
 ) -> Result<Response, SignInFailure> {
     const P: Provider = Provider::Github;
     let client = &state.http;
+    let intent = link_intent::read(
+        &state.secrets.jwt_secret,
+        headers,
+        returned_state,
+        chrono::Utc::now().timestamp(),
+    );
 
     // Fetch user profile
     let user_resp = client
@@ -2303,6 +2364,14 @@ pub(crate) async fn github_sign_in_with_token(
             "no login in the GitHub profile",
         )
     })?;
+
+    // A person linking their own account: that and nothing else.
+    if let Some(i) = intent
+        .as_ref()
+        .filter(|i| i.purpose == link_intent::Purpose::UserLink)
+    {
+        return finish_user_link(state, headers, i, github_id, github_login).await;
+    }
 
     // The installations of our app this GitHub user can access, as GitHub
     // reports them for the user's own token.
@@ -2965,16 +3034,105 @@ pub(crate) async fn github_sign_in_with_token(
     .map_err(|e| SignInFailure::new(P, Reason::Server, "session_token", e))?;
 
     let dashboard_url = common::public_urls::app_url(&state.config.stage);
-    let back = match return_to_of(headers) {
-        Some(path) => format!("{dashboard_url}{path}"),
+    // Back to the page the sign-in began on (an AI tool's consent page, or
+    // the page a signed-out person opened), else the dashboard.
+    let back = match intent.as_ref().and_then(|i| i.return_to.as_deref()) {
+        Some(path) => format!("{}{path}", dashboard_url.trim_end_matches('/')),
         None => dashboard_url.to_string(),
     };
     let mut resp = session_redirect(P, &token, &back);
-    if let Ok(v) = HeaderValue::from_str(&format!(
-        "{RETURN_TO_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/auth; Max-Age=0"
-    )) {
-        resp.headers_mut().append(header::SET_COOKIE, v);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, link_intent::clear_cookie());
+    Ok(resp)
+}
+
+/// The end of a personal GitHub link: store the GitHub id and login on the
+/// signed-in person's own user record, renew their session with the login,
+/// and go back to the page they started from.
+///
+/// This touches the person's user record and nothing else: no installation,
+/// no team record, no repository, no Jira connection, and no other person.
+/// An `installation_id` or anything else on the callback is never read. The
+/// session is the one the person already has: a link that finds no standing
+/// session goes back with `expired`, it never signs anyone in.
+pub(crate) async fn finish_user_link(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    intent: &link_intent::Intent,
+    github_id: u64,
+    github_login: &str,
+) -> Result<Response, SignInFailure> {
+    const P: Provider = Provider::Github;
+    let session_token = extract_cookie(cookie_header(headers), "__Host-coderhelm_session");
+    let claims = session_token.and_then(|t| jwt::validate_token(t, &state.secrets.jwt_secret).ok());
+    let proof = session_token
+        .map(|t| jwt::read_proof(t, &state.secrets.jwt_secret))
+        .unwrap_or_default();
+    let Some(claims) = claims else {
+        return Ok(intent_failure_redirect(state, intent, Reason::Expired));
+    };
+    if super::oidc_signin::is_held(&proof, super::setup_checks::self_hosted()) {
+        return Ok(intent_failure_redirect(state, intent, Reason::TeamOnly));
     }
+    let claims = super::oidc_signin::mark_session(claims, &proof);
+    if let Err(r) = sign_in::check_member_session(state, &claims).await {
+        let reason = if r.status().is_server_error() {
+            Reason::Server
+        } else {
+            Reason::Expired
+        };
+        return Ok(intent_failure_redirect(state, intent, reason));
+    }
+    if super::require_sso::check_claims(state, &claims, &proof)
+        .await
+        .is_err()
+    {
+        return Ok(intent_failure_redirect(state, intent, Reason::TeamOnly));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", attr_s(&claims.team_id))
+        .key("sk", attr_s(&claims.sub))
+        .update_expression(
+            "SET github_id = :gid, github_login = :gl, \
+             gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
+        )
+        .condition_expression("attribute_exists(pk)")
+        .expression_attribute_values(":gid", attr_n(github_id))
+        .expression_attribute_values(":gl", attr_s(github_login))
+        .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{github_id}")))
+        .expression_attribute_values(":g1sk", attr_s(&claims.team_id))
+        .expression_attribute_values(":now", attr_s(&now))
+        .send()
+        .await
+        .map_err(|e| SignInFailure::new(P, Reason::Server, "link_store", e))?;
+    let token = jwt::create_session_token(
+        &claims.sub,
+        &claims.team_id,
+        &claims.email,
+        &claims.role,
+        Some(github_login),
+        &proof,
+        &state.secrets.jwt_secret,
+        SESSION_TTL_SECS,
+    )
+    .map_err(|e| SignInFailure::new(P, Reason::Server, "session_token", e))?;
+    info!(
+        github_login,
+        "GitHub linked to the signed-in person's account"
+    );
+    let back = link_intent::back_url(
+        common::public_urls::app_url(&state.config.stage),
+        intent,
+        "/foryou/",
+        "linked",
+    );
+    let mut resp = session_redirect(P, &token, &back);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, link_intent::clear_cookie());
     Ok(resp)
 }
 
@@ -4601,29 +4759,6 @@ mod github_link_tests {
         assert!(crate::routes::auth::may_join_as_reader(true, true));
         assert!(!crate::routes::auth::may_join_as_reader(false, true));
         assert!(!crate::routes::auth::may_join_as_reader(true, false));
-    }
-
-    #[test]
-    fn a_sign_in_returns_only_to_an_ai_tools_consent_page() {
-        let ok = "/authorize/?request=eyJhbGciOi.abc_DEF-123";
-        assert_eq!(crate::routes::auth::safe_return_to(ok).as_deref(), Some(ok));
-        for bad in [
-            "https://evil.example.net/authorize/?request=x",
-            "//evil.example.net/authorize/?request=x",
-            "/settings/",
-            "/authorize/?request=a//b",
-            "/authorize/?request=a b",
-            "/authorize/?request=a\\b",
-        ] {
-            assert!(crate::routes::auth::safe_return_to(bad).is_none(), "{bad}");
-        }
-        assert!(crate::routes::auth::safe_return_to(&format!(
-            "/authorize/?request={}",
-            "a".repeat(5_000)
-        ))
-        .is_none());
-        let c = crate::routes::auth::return_to_cookie(ok);
-        assert!(c.contains("HttpOnly") && c.contains("Secure") && c.contains("Path=/auth"));
     }
 }
 
