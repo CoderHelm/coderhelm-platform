@@ -355,10 +355,22 @@ impl EntryGate for DynamoGate<'_> {
         };
         let state = self.state;
         super::run_guard::record_stop(state, team_id, run_id, over.code(), &over.reason()).await;
-        // The token ceiling is a person's to lift: no judge weighs it (a
-        // judge call is itself a model call), and nothing wakes the run.
+        // The token ceiling is a person's to lift, and nothing wakes the run.
+        // The decision is the judge's rule path (`cannot_proceed`: recorded,
+        // no model call): going on is impossible, so it holds.
         if over == Over::Tokens {
-            super::run_guard::hand_to_person(state, team_id, run_id, &over.reason()).await;
+            let reason = over.reason();
+            let judged = super::stop_judge::cannot_proceed(
+                state,
+                team_id,
+                &super::stop_judge::run_subject(run_id),
+                super::stop_judge::Kind::Stop,
+                "run_ceiling",
+                &reason,
+            )
+            .await;
+            super::stop_judge::hand_to_person_at_ceiling(state, team_id, run_id, &reason, &judged)
+                .await;
             return;
         }
         // Fresh ticket steps have what a draft takes; the rest have their PR.
