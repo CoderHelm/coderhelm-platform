@@ -16,6 +16,22 @@
 //! and the file parsing for its language as well as the two sides did. A
 //! merge that fails is tried once more with smaller hunks; failing again,
 //! it is refused with the reason, and nothing is pushed.
+//!
+//! An ask has a size, measured before it is sent ([`measure`], [`Room`]). A
+//! hunk whose two sides can't fit the reply is never sent whole: it is cut
+//! where its sides agree, and a part that still can't fit is refused as too
+//! large, with no call made. That part is the one contested hunk a person
+//! is asked about. A reply that stops at the output limit is refused at
+//! once, its end missing, and nothing that size is asked again. All the
+//! asks about one file draw on one allowance ([`FILE_ROOM`]).
+//!
+//! A refusal the model had its say in is kept with the three versions it
+//! was about ([`Refusals`]): the same three versions are never put to a
+//! model again, however often the base moves.
+//!
+//! A file a tool writes (a lockfile, a generated file) where no tool can
+//! write it again takes only the merge git makes on its own
+//! ([`merge_clean`]): no model is asked about it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -28,15 +44,53 @@ const CONTEXT: usize = 6;
 /// past it the region is one change, which is never wrong, only coarser.
 const DP_CELLS: usize = 4_000_000;
 
+/// The most tokens the model may write for one hunk (the call's
+/// `max_tokens`).
+pub const REPLY_MAX_TOKENS: usize = 8192;
+/// What of a reply is left for the merged lines: the model's thinking
+/// counts against the same limit, and the lines come between tags.
+pub const REPLY_ROOM: usize = REPLY_MAX_TOKENS / 2;
+/// The most tokens the asks about one file may send, every hunk and both
+/// tries together.
+pub const FILE_ROOM: usize = 8 * REPLY_MAX_TOKENS;
+// A reply always has room for the model's thinking beside the merged lines.
+const _: () = assert!(REPLY_ROOM < REPLY_MAX_TOKENS);
+
+/// The lines of a contested side a person is shown.
+const SHOWN_LINES: usize = 40;
+/// The bytes of a contested side a person is shown.
+const SHOWN_BYTES: usize = 3000;
+
 /// A merge CoderHelm refused to commit, with why. The branch is left as it
 /// was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub why: String,
     /// The hunk both sides changed with incompatible intent, when the
-    /// model's merge of it was refused on both tries (`None` for any other
-    /// failure, which is CoderHelm's own).
+    /// model's merge of it was refused on both tries, or the hunk too
+    /// large to ask about (`None` for any other failure, which is
+    /// CoderHelm's own).
     pub contested: Option<Contested>,
+    /// Whether another try with the same three versions could end
+    /// differently.
+    pub again: Again,
+}
+
+/// Whether another try at a refused merge, with the same three versions of
+/// the file, could end differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Again {
+    /// It could: the model was never reached, or a check of CoderHelm's own
+    /// failed before any model had its say.
+    #[default]
+    MayPass,
+    /// It can't: the model's merge was refused, its reply stopped at the
+    /// output limit, or a hunk is too large to ask about. Kept for these
+    /// three versions ([`Refusals`]).
+    Settled,
+    /// It was settled on an earlier try with these same three versions:
+    /// nothing was asked this time, and nothing is said twice.
+    Known,
 }
 
 impl Refused {
@@ -45,18 +99,66 @@ impl Refused {
         Refused {
             why: why.into(),
             contested: None,
+            again: Again::MayPass,
+        }
+    }
+
+    /// Whether no other try with the same three versions can change it.
+    pub fn settled(&self) -> bool {
+        self.again != Again::MayPass
+    }
+}
+
+/// The two competing versions of one hunk, as a person is shown them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Contested {
+    pub path: String,
+    /// The branch's lines (the first of them, when there are many).
+    pub ours: String,
+    /// The other side's lines, shown the same way.
+    pub theirs: String,
+    /// How many lines the branch's side has in all.
+    #[serde(default)]
+    pub ours_lines: usize,
+    /// How many lines the other side has in all.
+    #[serde(default)]
+    pub theirs_lines: usize,
+    /// The hunk was never put to a model, for its size: its two sides can't
+    /// fit a reply, or the file's asks had no room left for it.
+    #[serde(default)]
+    pub too_large: bool,
+}
+
+impl Contested {
+    /// The contested hunk of `path`, each side cut to what a person is
+    /// shown with its whole length counted.
+    pub fn of(path: &str, ours: &str, theirs: &str, too_large: bool) -> Contested {
+        Contested {
+            path: path.to_string(),
+            ours: shown(ours),
+            theirs: shown(theirs),
+            ours_lines: lines(ours).len(),
+            theirs_lines: lines(theirs).len(),
+            too_large,
         }
     }
 }
 
-/// The two competing versions of one hunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Contested {
-    pub path: String,
-    /// The branch's lines.
-    pub ours: String,
-    /// The other side's lines.
-    pub theirs: String,
+/// The start of `text` a person is shown: whole lines, within
+/// [`SHOWN_LINES`] and [`SHOWN_BYTES`].
+fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for (n, l) in lines(text).into_iter().enumerate() {
+        if n >= SHOWN_LINES || out.len() + l.len() > SHOWN_BYTES {
+            break;
+        }
+        out.push_str(l);
+    }
+    if out.is_empty() {
+        // One line longer than the limit: its start.
+        out = common::truncate_str(text.lines().next().unwrap_or(""), SHOWN_BYTES).to_string();
+    }
+    out
 }
 
 impl std::fmt::Display for Refused {
@@ -98,11 +200,109 @@ pub struct HunkAsk {
     pub after: String,
 }
 
+/// The model's raw reply for one hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HunkReply {
+    pub text: String,
+    /// The reply stopped at the output limit: its end is missing, and it is
+    /// refused without a look at what there is of it.
+    pub cut: bool,
+}
+
+#[cfg(test)]
+impl HunkReply {
+    /// A reply the model finished.
+    pub fn whole(text: impl Into<String>) -> HunkReply {
+        HunkReply {
+            text: text.into(),
+            cut: false,
+        }
+    }
+}
+
 /// Resolves one conflicting hunk: the model's raw reply, or why there is
 /// none.
 #[async_trait::async_trait]
 pub trait HunkModel: Send {
-    async fn resolve(&mut self, ask: &HunkAsk) -> Result<String, String>;
+    async fn resolve(&mut self, ask: &HunkAsk) -> Result<HunkReply, String>;
+}
+
+// ─── What an ask may take ───────────────────────────────────────────
+
+/// An upper estimate of the tokens `text` takes: a token for every three
+/// bytes, where prose runs at about four (code, symbols and long names take
+/// more). A size measured before a call errs high: a hunk said to fit must
+/// fit, and one said too large is split or refused, never sent.
+pub fn tokens_of(text: &str) -> usize {
+    text.len().div_ceil(3)
+}
+
+/// What asking the model about one hunk takes, measured before it is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measure {
+    /// Tokens the reply may need: the lines of both sides (a reply may keep
+    /// every one of them, and never more).
+    pub reply: usize,
+    /// Tokens the ask sends: the ancestor's lines, both sides, and the
+    /// unchanged lines around them.
+    pub ask: usize,
+}
+
+/// The size of asking about `h` with `before` and `after` around it.
+pub fn measure(h: &Hunk<'_>, before: &str, after: &str) -> Measure {
+    let size = |ls: &[&str]| ls.iter().map(|l| l.len()).sum::<usize>().div_ceil(3);
+    let reply = size(&h.ours) + size(&h.theirs);
+    Measure {
+        reply,
+        ask: reply + size(&h.base) + tokens_of(before) + tokens_of(after),
+    }
+}
+
+/// What the asks about one file may still take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// The largest reply one ask may need.
+    pub reply: usize,
+    /// What the file's asks may still send, all together.
+    pub left: usize,
+    /// The smallest ask (by the reply it may need) whose reply stopped at
+    /// the output limit: nothing that size is asked again.
+    pub cut: Option<usize>,
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        Room {
+            reply: REPLY_ROOM,
+            left: FILE_ROOM,
+            cut: None,
+        }
+    }
+}
+
+impl Room {
+    /// Whether a hunk of this size may be asked about: its two sides fit
+    /// the reply, the file has room left for the ask, and no reply to an
+    /// ask that size was cut before.
+    pub fn fits(&self, m: &Measure) -> bool {
+        m.reply <= self.reply && m.ask <= self.left && !self.was_cut(m)
+    }
+
+    /// Whether a reply to an ask this size (or smaller) stopped at the
+    /// output limit before.
+    fn was_cut(&self, m: &Measure) -> bool {
+        self.cut.is_some_and(|size| m.reply >= size)
+    }
+
+    /// An ask of this size was sent.
+    fn spend(&mut self, m: &Measure) {
+        self.left = self.left.saturating_sub(m.ask);
+    }
+
+    /// The reply to an ask of this size stopped at the output limit.
+    fn cut_at(&mut self, m: &Measure) {
+        self.cut = Some(self.cut.map_or(m.reply, |size| size.min(m.reply)));
+    }
 }
 
 /// A merged file.
@@ -836,29 +1036,110 @@ fn context_after(pieces: &[Piece<'_>], k: usize) -> String {
     }
 }
 
-/// Why one try at the conflicts failed: the whole hunk whose reply was
-/// refused (its ours and theirs), when the model replied and the reply was
-/// refused.
+/// Why one try at the conflicts failed.
 struct Failed {
     why: String,
+    /// The whole hunk whose reply was refused (its ours and theirs), when
+    /// the model replied and the reply was refused.
     refused_hunk: Option<(String, String)>,
+    /// The part not asked about (its ours and theirs), and whether that is
+    /// for its size (its two sides can't fit a reply, or the file's asks
+    /// have no room for it) or because a reply to an ask that size was cut
+    /// before. No call was made for it, and no other try can change it.
+    not_asked: Option<(String, String, bool)>,
+    /// The model had its say: its reply was refused or stopped at the
+    /// output limit, or the file its replies made failed the checks.
+    answered: bool,
 }
 
-impl From<String> for Failed {
-    fn from(why: String) -> Failed {
+impl Failed {
+    /// The model was never reached.
+    fn unanswered(why: String) -> Failed {
         Failed {
             why,
             refused_hunk: None,
+            not_asked: None,
+            answered: false,
+        }
+    }
+
+    /// Every reply passed, and the file they made failed its checks.
+    fn checks(why: String) -> Failed {
+        Failed {
+            why,
+            refused_hunk: None,
+            not_asked: None,
+            answered: true,
+        }
+    }
+
+    /// The model's reply for a part of `h` was refused: the whole hunk is
+    /// what a person would be asked about.
+    fn reply(why: String, h: &Hunk<'_>) -> Failed {
+        Failed {
+            why,
+            refused_hunk: Some((join(&h.ours), join(&h.theirs))),
+            not_asked: None,
+            answered: true,
+        }
+    }
+
+    /// `part` is not asked about: its two sides can't fit a reply, the
+    /// file's asks have no room left for it, or a reply to an ask its size
+    /// stopped at the output limit before.
+    fn not_asked(part: &Hunk<'_>, size: &Measure, room: &Room) -> Failed {
+        let lines = format!(
+            "{} lines on the branch, {} on the other side",
+            part.ours.len(),
+            part.theirs.len()
+        );
+        let (why, too_large) = if size.reply > room.reply {
+            (
+                format!(
+                    "a hunk both sides changed ({lines}) is too large for a model to merge: \
+                     its two sides take about {} tokens and a reply holds {}",
+                    size.reply, room.reply
+                ),
+                true,
+            )
+        } else if room.was_cut(size) {
+            (
+                format!(
+                    "a hunk both sides changed ({lines}) is not asked about again: the reply \
+                     to an ask its size stopped at the output limit"
+                ),
+                false,
+            )
+        } else {
+            (
+                format!(
+                    "a hunk both sides changed ({lines}) takes about {} tokens to ask about, \
+                     and the asks about this file have {} left",
+                    size.ask, room.left
+                ),
+                true,
+            )
+        };
+        Failed {
+            why,
+            refused_hunk: None,
+            not_asked: Some((join(&part.ours), join(&part.theirs), too_large)),
+            // A reply cut before was the model's say.
+            answered: !too_large,
         }
     }
 }
 
-/// Every conflict of `pieces` resolved by the model at `scope`.
+/// Every conflict of `pieces` resolved by the model at `scope`, within
+/// `room`. Each ask is measured before it is sent: a hunk that doesn't fit
+/// is cut where its sides agree whatever the scope, and a part that still
+/// doesn't fit is not asked about at all.
 async fn resolve_all<M: HunkModel + ?Sized>(
     path: &str,
     their_label: &str,
     pieces: &[Piece<'_>],
     scope: Scope,
+    room: &mut Room,
     model: &mut M,
 ) -> Result<(String, usize), Failed> {
     let mut text = String::new();
@@ -871,9 +1152,22 @@ async fn resolve_all<M: HunkModel + ?Sized>(
             }
             Piece::Conflict(h) => h,
         };
-        let parts = match scope {
-            Scope::Hunk => vec![Piece::Conflict(h.clone())],
-            Scope::Split => split(h),
+        let around = match scope {
+            Scope::Hunk => (context_before(pieces, k), context_after(pieces, k)),
+            Scope::Split => (String::new(), String::new()),
+        };
+        let whole = scope == Scope::Hunk && room.fits(&measure(h, &around.0, &around.1));
+        let parts = if whole {
+            vec![Piece::Conflict(h.clone())]
+        } else {
+            split(h)
+        };
+        // A part of a hunk stands alone: the lines around the hunk are not
+        // around it.
+        let (before, after) = if whole {
+            (around.0.as_str(), around.1.as_str())
+        } else {
+            ("", "")
         };
         for part in &parts {
             let small = match part {
@@ -883,35 +1177,42 @@ async fn resolve_all<M: HunkModel + ?Sized>(
                 }
                 Piece::Conflict(s) => s,
             };
-            let (before, after) = match scope {
-                Scope::Hunk => (context_before(pieces, k), context_after(pieces, k)),
-                Scope::Split => (String::new(), String::new()),
-            };
+            let size = measure(small, before, after);
+            if !room.fits(&size) {
+                return Err(Failed::not_asked(small, &size, room));
+            }
             let ask = HunkAsk {
                 path: path.to_string(),
                 their_label: their_label.to_string(),
                 base: join(&small.base),
                 ours: join(&small.ours),
                 theirs: join(&small.theirs),
-                before: before.clone(),
-                after: after.clone(),
+                before: before.to_string(),
+                after: after.to_string(),
             };
             asked += 1;
-            let raw = model
-                .resolve(&ask)
-                .await
-                .map_err(|e| format!("the model couldn't merge a hunk ({e})"))?;
-            let checked = hunk_reply(path, &raw, small)
-                .and_then(|out| echoed(&out, &before, &after, small).map(|()| out));
+            room.spend(&size);
+            let reply = model.resolve(&ask).await.map_err(|e| {
+                Failed::unanswered(format!("the model couldn't merge a hunk ({e})"))
+            })?;
+            if reply.cut {
+                // Refused at once, its end missing; nothing this size is
+                // asked again.
+                room.cut_at(&size);
+                return Err(Failed::reply(
+                    format!(
+                        "the reply for a hunk of {} and {} lines stopped at the output limit",
+                        small.ours.len(),
+                        small.theirs.len()
+                    ),
+                    h,
+                ));
+            }
+            let checked = hunk_reply(path, &reply.text, small)
+                .and_then(|out| echoed(&out, before, after, small).map(|()| out));
             match checked {
                 Ok(out) => text.push_str(&out),
-                // The whole hunk is what a person would be asked about.
-                Err(why) => {
-                    return Err(Failed {
-                        why,
-                        refused_hunk: Some((join(&h.ours), join(&h.theirs))),
-                    })
-                }
+                Err(why) => return Err(Failed::reply(why, h)),
             }
         }
     }
@@ -950,6 +1251,30 @@ pub async fn merge_text<M: HunkModel + ?Sized>(
     their_label: &str,
     model: &mut M,
 ) -> Result<Merged, Refused> {
+    merge_text_in(
+        path,
+        ancestor,
+        theirs,
+        ours,
+        their_label,
+        Room::default(),
+        model,
+    )
+    .await
+}
+
+/// [`merge_text`] with the room its asks may take. A hunk that can't be
+/// asked about within it is refused as too large, with no call made for it:
+/// its two sides are the contested hunk, and the refusal is settled.
+pub async fn merge_text_in<M: HunkModel + ?Sized>(
+    path: &str,
+    ancestor: Option<&str>,
+    theirs: &str,
+    ours: &str,
+    their_label: &str,
+    mut room: Room,
+    model: &mut M,
+) -> Result<Merged, Refused> {
     let base = match ancestor {
         Some(a) => a.to_string(),
         None => shared_lines(ours, theirs),
@@ -957,50 +1282,246 @@ pub async fn merge_text<M: HunkModel + ?Sized>(
     let (b, o, t) = (lines(&base), lines(ours), lines(theirs));
     let pieces = merge3(&b, &o, &t);
     if !pieces.iter().any(|p| matches!(p, Piece::Conflict(_))) {
-        let text: String = pieces
-            .iter()
-            .map(|p| match p {
-                Piece::Clean(ls) => join(ls),
-                Piece::Conflict(_) => String::new(),
-            })
-            .collect();
-        return check_merged(path, &base, ours, theirs, &text)
-            .map(|()| Merged { text, by_model: 0 })
-            .map_err(|e| Refused::own(format!("the mechanical merge failed its checks: {e}")));
+        return merged_clean(path, &base, ours, theirs, &pieces).map_err(Refused::own);
     }
     let mut why = Vec::new();
-    // The hunk each try's reply was refused on (`None`: the try failed some
-    // other way, which is CoderHelm's own).
-    let mut refused_on = Vec::new();
+    // Each try as it failed: the hunk its reply was refused on (`None`: the
+    // try failed some other way, which is CoderHelm's own), and whether the
+    // model had its say.
+    let mut tries: Vec<Failed> = Vec::new();
     for scope in [Scope::Hunk, Scope::Split] {
-        let tried = match resolve_all(path, their_label, &pieces, scope, model).await {
+        let tried = match resolve_all(path, their_label, &pieces, scope, &mut room, model).await {
             Ok((text, by_model)) => check_merged(path, &base, ours, theirs, &text)
                 .map(|()| Merged { text, by_model })
-                .map_err(Failed::from),
+                .map_err(Failed::checks),
             Err(e) => Err(e),
         };
         match tried {
             Ok(m) => return Ok(m),
             Err(f) => {
                 why.push(format!("{}: {}", scope.words(), f.why));
-                refused_on.push(f.refused_hunk);
+                // A hunk that is not asked about: the same on any try, so
+                // there is no other, and it is what a person is asked.
+                if let Some((o, t, too_large)) = &f.not_asked {
+                    return Err(Refused {
+                        why: why.join("; then "),
+                        contested: Some(Contested::of(path, o, t, *too_large)),
+                        again: Again::Settled,
+                    });
+                }
+                tries.push(f);
             }
         }
     }
     // Both tries had the model's reply refused, on the same hunk: its two
     // sides changed the same lines with incompatible intent.
-    let contested = match (&refused_on[0], &refused_on[1]) {
-        (Some(a), Some(b)) if a == b => Some(Contested {
-            path: path.to_string(),
-            ours: a.0.clone(),
-            theirs: a.1.clone(),
-        }),
+    let contested = match (&tries[0].refused_hunk, &tries[1].refused_hunk) {
+        (Some(a), Some(b)) if a == b => Some(Contested::of(path, &a.0, &a.1, false)),
         _ => None,
+    };
+    // The model had its say on both tries: the same three versions end the
+    // same way, and are never put to it again.
+    let again = if tries.iter().all(|f| f.answered) {
+        Again::Settled
+    } else {
+        Again::MayPass
     };
     Err(Refused {
         why: why.join("; then "),
         contested,
+        again,
     })
+}
+
+/// The merge git makes on its own: every change only one side made, and
+/// nothing where both sides changed the same lines. For a file a tool
+/// writes (a lockfile, a generated file) where no tool can write it again:
+/// it is never put to a model, and a hunk both sides changed refuses it
+/// (the reason; the caller says whose file it is).
+pub fn merge_clean(
+    path: &str,
+    ancestor: Option<&str>,
+    theirs: &str,
+    ours: &str,
+) -> Result<Merged, String> {
+    let base = match ancestor {
+        Some(a) => a.to_string(),
+        None => shared_lines(ours, theirs),
+    };
+    let (b, o, t) = (lines(&base), lines(ours), lines(theirs));
+    let pieces = merge3(&b, &o, &t);
+    let overlaps = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Conflict(_)))
+        .count();
+    if overlaps > 0 {
+        return Err(format!(
+            "both sides changed the same lines in {overlaps} {}",
+            if overlaps == 1 { "place" } else { "places" }
+        ));
+    }
+    merged_clean(path, &base, ours, theirs, &pieces)
+}
+
+/// The file `pieces` make when none of them is a conflict, checked like
+/// any merge before it is returned.
+fn merged_clean(
+    path: &str,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    pieces: &[Piece<'_>],
+) -> Result<Merged, String> {
+    let text: String = pieces
+        .iter()
+        .map(|p| match p {
+            Piece::Clean(ls) => join(ls),
+            Piece::Conflict(_) => String::new(),
+        })
+        .collect();
+    check_merged(path, base, ours, theirs, &text)
+        .map(|()| Merged { text, by_model: 0 })
+        .map_err(|e| format!("the mechanical merge failed its checks: {e}"))
+}
+
+// ─── Refusals remembered ────────────────────────────────────────────
+
+/// The run record field that keeps the merges of the run's pull request
+/// CoderHelm refused ([`Refusals`], as JSON).
+pub const REFUSED_FIELD: &str = "merge_refused";
+
+/// One file's three versions by their blobs: what a merge of it is a
+/// function of.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Versions {
+    /// The common ancestor's blob ("" when both sides added the path).
+    #[serde(default)]
+    pub ancestor: String,
+    /// The branch's blob.
+    pub ours: String,
+    /// The base's blob.
+    pub theirs: String,
+}
+
+/// A merge CoderHelm refused for good ([`Again::Settled`]), kept with the
+/// three versions it was about.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RefusedMerge {
+    pub path: String,
+    pub versions: Versions,
+    /// The branch's head when it was refused.
+    #[serde(default)]
+    pub head: String,
+    /// The commit the branch and its base parted at.
+    #[serde(default)]
+    pub merge_base: String,
+    /// Why, as the run page said it.
+    pub why: String,
+    /// The hunk a person was asked about, when one was.
+    #[serde(default)]
+    pub contested: Option<Contested>,
+}
+
+impl RefusedMerge {
+    /// The refusal as it is given again for the same three versions: no
+    /// model was asked this time.
+    pub fn again(&self) -> Refused {
+        Refused {
+            why: self.why.clone(),
+            contested: self.contested.clone(),
+            again: Again::Known,
+        }
+    }
+}
+
+/// The merges of one pull request that were refused for good, the newest
+/// of each path. The same three versions of a file are never put to a
+/// model twice: a base that moves without changing them changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Refusals {
+    #[serde(default)]
+    pub files: Vec<RefusedMerge>,
+}
+
+impl Refusals {
+    /// The most paths kept (the newest). Each holds its contested hunk as a
+    /// person is shown it, a few kilobytes on the run record; a merge stops
+    /// at its first refused file, so a pull request rarely has more than
+    /// one or two.
+    pub const MAX_FILES: usize = 8;
+    /// The most of a refusal's reason kept.
+    const WHY_BYTES: usize = 400;
+
+    /// What the run record holds ("" and anything unreadable: none).
+    pub fn parse(json: &str) -> Refusals {
+        serde_json::from_str(json).unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The refusal of `path` with exactly these three versions.
+    pub fn same(&self, path: &str, versions: &Versions) -> Option<&RefusedMerge> {
+        self.files
+            .iter()
+            .find(|f| f.path == path && f.versions == *versions)
+    }
+
+    /// Keeps a settled refusal of `path`, in place of an older one of the
+    /// same path. Any other refusal is not kept: another try may pass.
+    pub fn remember(
+        &mut self,
+        path: &str,
+        versions: Versions,
+        (head, merge_base): (&str, &str),
+        refused: &Refused,
+    ) {
+        if refused.again != Again::Settled {
+            return;
+        }
+        self.files.retain(|f| f.path != path);
+        self.files.push(RefusedMerge {
+            path: path.to_string(),
+            versions,
+            head: head.to_string(),
+            merge_base: merge_base.to_string(),
+            why: common::truncate_str(&refused.why, Self::WHY_BYTES).to_string(),
+            contested: refused.contested.clone(),
+        });
+        let over = self.files.len().saturating_sub(Self::MAX_FILES);
+        self.files.drain(..over);
+    }
+
+    /// Whether a refusal was made with the branch at `head`: no other can
+    /// still stand, since the branch's versions changed.
+    pub fn any_at(&self, head: &str) -> bool {
+        !head.is_empty() && self.files.iter().any(|f| f.head == head)
+    }
+
+    /// The refusals made with the branch at `head`, parted from its base at
+    /// `merge_base`, newest first: the branch's and the ancestor's versions
+    /// are then the ones refused, and only the base's can have changed.
+    pub fn made_at(&self, head: &str, merge_base: &str) -> Vec<&RefusedMerge> {
+        self.files
+            .iter()
+            .rev()
+            .filter(|f| !head.is_empty() && f.head == head && f.merge_base == merge_base)
+            .collect()
+    }
+
+    /// Whether a refusal made at `head` and `merge_base` still stands on a
+    /// base that now holds `theirs` (a path's blob there): the same three
+    /// versions, so a merge would be refused again with no model asked.
+    pub fn stands(&self, head: &str, merge_base: &str, theirs: &HashMap<String, String>) -> bool {
+        self.made_at(head, merge_base)
+            .iter()
+            .any(|f| theirs.get(&f.path) == Some(&f.versions.theirs))
+    }
 }
 
 #[cfg(test)]
@@ -1013,14 +1534,24 @@ mod tests {
         pub asked: Vec<HunkAsk>,
     }
 
+    /// A scripted reply that stopped at the output limit.
+    const CUT: &str = "\u{0}cut";
+
     #[async_trait::async_trait]
     impl HunkModel for Scripted {
-        async fn resolve(&mut self, ask: &HunkAsk) -> Result<String, String> {
+        async fn resolve(&mut self, ask: &HunkAsk) -> Result<HunkReply, String> {
             self.asked.push(ask.clone());
             if self.replies.is_empty() {
                 return Err("no reply left".into());
             }
-            Ok(self.replies.remove(0))
+            let text = self.replies.remove(0);
+            Ok(match text.strip_suffix(CUT) {
+                Some(start) => HunkReply {
+                    text: start.to_string(),
+                    cut: true,
+                },
+                None => HunkReply::whole(text),
+            })
         }
     }
 
@@ -1269,5 +1800,346 @@ mod tests {
             "Title\n=======\n<<<<<<< ours\nbody\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_ask_is_measured_before_it_is_sent() {
+        // Three bytes a token, rounded up: an estimate that errs high.
+        assert_eq!(tokens_of(""), 0);
+        assert_eq!(tokens_of("ab"), 1);
+        assert_eq!(tokens_of("abcd"), 2);
+        let h = Hunk {
+            base: vec!["let x = 1;\n"],
+            ours: vec!["let x = one();\n", "let y = 2;\n"],
+            theirs: vec!["let x = 2;\n"],
+        };
+        let m = measure(&h, "fn a() {\n", "}\n");
+        // The reply may keep every line of both sides, and never more.
+        assert_eq!(m.reply, 26usize.div_ceil(3) + 11usize.div_ceil(3));
+        // The ask sends the ancestor's lines and the lines around them too.
+        assert_eq!(m.ask, m.reply + 4 + 3 + 1);
+        let mut room = Room::default();
+        assert_eq!((room.reply, room.left), (REPLY_ROOM, FILE_ROOM));
+        assert!(room.fits(&m));
+        // After a reply to an ask this size was cut: not that size again,
+        // nor a larger one; a smaller one still.
+        room.cut_at(&m);
+        assert!(!room.fits(&m));
+        let smaller = Measure {
+            reply: m.reply - 1,
+            ask: m.ask - 1,
+        };
+        assert!(room.fits(&smaller));
+        let room = Room::default();
+        // Two sides that can't fit a reply: not asked, whatever is left.
+        let long = "x".repeat(3 * REPLY_ROOM);
+        let wide = Hunk {
+            base: vec![],
+            ours: vec![long.as_str()],
+            theirs: vec!["y\n"],
+        };
+        assert!(!room.fits(&measure(&wide, "", "")));
+    }
+
+    #[test]
+    fn a_hunk_that_cannot_fit_the_reply_is_split_and_never_asked_whole() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nb1\nkeep\nc1\n";
+        let theirs = "a\nb2\nkeep\nc2\n";
+        // The whole hunk needs 8 tokens of reply; each part between the
+        // lines the sides agree on needs 2.
+        let room = Room {
+            reply: 5,
+            left: 1000,
+            cut: None,
+        };
+        let mut m = scripted(&["b1\nb2\n", "c1\nc2\n"]);
+        let got = run(merge_text_in(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            room,
+            &mut m,
+        ))
+        .unwrap();
+        assert_eq!(got.text, "a\nb1\nb2\nkeep\nc1\nc2\n");
+        assert_eq!(m.asked.len(), 2, "the whole hunk was never sent");
+        for ask in &m.asked {
+            assert!(ask.ours.lines().count() == 1 && ask.before.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_part_still_too_large_is_refused_with_no_call_and_is_the_contested_hunk() {
+        let base = "a\nb\nc\n";
+        let ours = format!("a\n{}\nc\n", "ours ".repeat(40));
+        let theirs = format!("a\n{}\nc\n", "theirs ".repeat(40));
+        let room = Room {
+            reply: 20,
+            left: 1000,
+            cut: None,
+        };
+        let mut m = scripted(&["never read"]);
+        let err = run(merge_text_in(
+            "x.txt",
+            Some(base),
+            &theirs,
+            &ours,
+            "main branch",
+            room,
+            &mut m,
+        ))
+        .unwrap_err();
+        assert!(m.asked.is_empty(), "a hunk that can't fit was sent");
+        assert!(err.why.contains("too large for a model to merge"), "{err}");
+        // No second try: it would measure the same.
+        assert!(!err.why.contains("smaller pieces"), "{err}");
+        assert_eq!(err.again, Again::Settled);
+        let c = err.contested.expect("the hunk a person is asked about");
+        assert!(c.too_large);
+        assert!(c.ours.starts_with("ours ours") && c.theirs.starts_with("theirs theirs"));
+        assert_eq!((c.ours_lines, c.theirs_lines), (1, 1));
+    }
+
+    #[test]
+    fn a_long_contested_side_is_shown_by_its_start_with_its_length() {
+        let ours: String = (0..500).map(|n| format!("line {n} of ours\n")).collect();
+        let c = Contested::of("x.txt", &ours, "one\n", true);
+        assert_eq!(c.ours_lines, 500);
+        assert!(c.ours.lines().count() <= SHOWN_LINES && c.ours.len() <= SHOWN_BYTES);
+        assert!(c.ours.starts_with("line 0 of ours\n") && c.ours.ends_with('\n'));
+        assert_eq!((c.theirs.as_str(), c.theirs_lines), ("one\n", 1));
+        // One line longer than the whole limit: its start, never nothing.
+        let c = Contested::of("x.txt", &"z".repeat(2 * SHOWN_BYTES), "", false);
+        assert_eq!(c.ours.len(), SHOWN_BYTES);
+        assert_eq!((c.theirs.as_str(), c.theirs_lines), ("", 0));
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_output_limit_is_refused_at_once_and_not_asked_again_at_that_size() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nb1\nc\n";
+        let theirs = "a\nb2\nc\n";
+        // What there is of the cut reply would pass every check: it is
+        // refused without a look, its end missing.
+        let mut m = scripted(&[&format!("b1\nb2\n{CUT}"), "b1\nb2\n"]);
+        let err = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(m.asked.len(), 1, "asked again at the size that was cut");
+        assert!(err.why.contains("stopped at the output limit"), "{err}");
+        assert!(err.why.contains("is not asked about again"), "{err}");
+        assert_eq!(err.again, Again::Settled);
+        // It is the contested hunk, and not for its size: two lines.
+        let c = err.contested.expect("contested");
+        assert!(!c.too_large);
+        assert_eq!((c.ours.as_str(), c.theirs.as_str()), ("b1\n", "b2\n"));
+
+        // Smaller parts of a hunk whose reply was cut are still asked.
+        let ours = "a\nb1\nkeep\nc1\n";
+        let theirs = "a\nb2\nkeep\nc2\n";
+        let mut m = scripted(&[&format!("b1\nb2\n{CUT}"), "b1\nb2\n", "c1\nc2\n"]);
+        let got = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap();
+        assert_eq!(got.text, "a\nb1\nb2\nkeep\nc1\nc2\n");
+        assert_eq!(m.asked.len(), 3);
+    }
+
+    #[test]
+    fn the_asks_about_one_file_draw_on_one_allowance() {
+        let base = "a\nb\nc\nd\ne\n";
+        let ours = "a\nb1\nc\nd1\ne\n";
+        let theirs = "a\nb2\nc\nd2\ne\n";
+        // Room for the first hunk's ask, not for the second's.
+        let first = measure(
+            &Hunk {
+                base: vec!["b\n"],
+                ours: vec!["b1\n"],
+                theirs: vec!["b2\n"],
+            },
+            "a\n",
+            "c\n",
+        );
+        let room = Room {
+            reply: 1000,
+            left: first.ask + 1,
+            cut: None,
+        };
+        let mut m = scripted(&["b1\nb2\n", "d1\nd2\n"]);
+        let err = run(merge_text_in(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            room,
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(m.asked.len(), 1, "an ask past the file's allowance");
+        assert!(err.why.contains("left"), "{err}");
+        let c = err.contested.expect("contested");
+        assert_eq!((c.ours.as_str(), c.theirs.as_str()), ("d1\n", "d2\n"));
+    }
+
+    #[test]
+    fn a_refusal_is_settled_only_when_the_model_had_its_say() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nb1\nc\n";
+        let theirs = "a\nb2\nc\n";
+        // The model's replies refused on both tries: settled.
+        let mut m = scripted(&["I'll merge it.\n", "I'll merge it.\n"]);
+        let err = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(err.again, Again::Settled);
+        assert!(err.settled());
+        // The model never reached: another try may pass, nothing is kept.
+        let mut m = scripted(&[]);
+        let err = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(err.again, Again::MayPass);
+        // Reached on the first try only: the second may still pass.
+        let mut m = scripted(&["I'll merge it.\n"]);
+        let err = run(merge_text(
+            "x.txt",
+            Some(base),
+            theirs,
+            ours,
+            "main branch",
+            &mut m,
+        ))
+        .unwrap_err();
+        assert_eq!(err.again, Again::MayPass);
+        assert!(!Refused::own("the merged file doesn't parse").settled());
+    }
+
+    #[test]
+    fn a_settled_refusal_is_kept_for_its_three_versions_and_no_other() {
+        let versions = Versions {
+            ancestor: "a0".into(),
+            ours: "o1".into(),
+            theirs: "t1".into(),
+        };
+        let settled = Refused {
+            why: "merging each conflicting hunk: the reply has prose".into(),
+            contested: Some(Contested::of("src/cart.ts", "ours\n", "theirs\n", false)),
+            again: Again::Settled,
+        };
+        let mut kept = Refusals::default();
+        // A failure another try may pass is not kept.
+        kept.remember(
+            "src/cart.ts",
+            versions.clone(),
+            ("head1", "fork1"),
+            &Refused::own("the model couldn't merge a hunk"),
+        );
+        assert!(kept.is_empty());
+        kept.remember(
+            "src/cart.ts",
+            versions.clone(),
+            ("head1", "fork1"),
+            &settled,
+        );
+        let again = kept.same("src/cart.ts", &versions).expect("kept").again();
+        assert_eq!(again.again, Again::Known);
+        assert_eq!(again.why, settled.why);
+        assert_eq!(again.contested, settled.contested);
+        // Another file, or any of the three versions changed: not the same.
+        assert!(kept.same("src/order.ts", &versions).is_none());
+        for changed in [
+            Versions {
+                theirs: "t2".into(),
+                ..versions.clone()
+            },
+            Versions {
+                ours: "o2".into(),
+                ..versions.clone()
+            },
+            Versions {
+                ancestor: "a1".into(),
+                ..versions.clone()
+            },
+        ] {
+            assert!(kept.same("src/cart.ts", &changed).is_none(), "{changed:?}");
+        }
+        // It round trips through the run record.
+        assert_eq!(Refusals::parse(&kept.to_json()), kept);
+        assert!(Refusals::parse("").is_empty() && Refusals::parse("{").is_empty());
+
+        // A base that moved: the refusal stands while the base still holds
+        // the version refused, with the branch and the fork where they were.
+        let at = |sha: &str| HashMap::from([("src/cart.ts".to_string(), sha.to_string())]);
+        assert!(kept.any_at("head1") && !kept.any_at("head2") && !kept.any_at(""));
+        assert!(kept.stands("head1", "fork1", &at("t1")));
+        assert!(!kept.stands("head1", "fork1", &at("t2")));
+        assert!(!kept.stands("head2", "fork1", &at("t1")));
+        assert!(!kept.stands("head1", "fork2", &at("t1")));
+        assert!(!kept.stands("head1", "fork1", &HashMap::new()));
+        assert!(!kept.stands("", "", &at("t1")));
+
+        // The newest refusal of a path replaces the older, and the list is
+        // bounded.
+        let newer = Versions {
+            theirs: "t2".into(),
+            ..versions.clone()
+        };
+        kept.remember("src/cart.ts", newer.clone(), ("head1", "fork1"), &settled);
+        assert_eq!(kept.files.len(), 1);
+        assert!(kept.same("src/cart.ts", &versions).is_none());
+        assert!(kept.same("src/cart.ts", &newer).is_some());
+        for n in 0..(Refusals::MAX_FILES + 5) {
+            kept.remember(&format!("src/f{n}.ts"), newer.clone(), ("h", "f"), &settled);
+        }
+        assert_eq!(kept.files.len(), Refusals::MAX_FILES);
+        let newest = format!("src/f{}.ts", Refusals::MAX_FILES + 4);
+        assert!(kept.same(&newest, &newer).is_some());
+        assert!(kept.same("src/cart.ts", &newer).is_none());
+    }
+
+    /// A file a tool writes, where no tool can write it again: what git
+    /// merges on its own is merged and checked; where both sides changed
+    /// the same lines it is refused. No model is in it at all.
+    #[test]
+    fn a_clean_merge_takes_only_what_does_not_overlap() {
+        let base = "a@1.0.0\nm@1.0.0\nz@1.0.0\n";
+        let ours = "a@1.0.0\nb@2.0.0\nm@1.0.0\nz@1.0.0\n";
+        let theirs = "a@1.0.0\nm@1.0.0\nz@1.1.0\n";
+        let got = merge_clean("pnpm-lock.yaml", Some(base), theirs, ours).unwrap();
+        assert_eq!(got.text, "a@1.0.0\nb@2.0.0\nm@1.0.0\nz@1.1.0\n");
+        assert_eq!(got.by_model, 0);
+        // Both raised the same line: refused with the reason, and no hunk to
+        // put to anyone (the file is its tool's to write).
+        let ours = "a@1.0.0\nm@1.0.0\nz@1.2.0\n";
+        let err = merge_clean("pnpm-lock.yaml", Some(base), theirs, ours).unwrap_err();
+        assert_eq!(err, "both sides changed the same lines in 1 place");
     }
 }
