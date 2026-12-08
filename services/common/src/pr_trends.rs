@@ -140,6 +140,14 @@ pub fn cycle_points(hist: &[&History], now: i64) -> Vec<Value> {
                     "merged_at": crate::pr_view::rfc3339(h.merged_at),
                     "cycle_secs": h.merged_at - from,
                     "coderhelm": h.author_type == "coderhelm",
+                    // Only the kind of author, so the chart tells people's,
+                    // CoderHelm's and other bots' merges apart. Never a login:
+                    // a name beside a duration would time a person.
+                    "author_type": match h.author_type.as_str() {
+                        "coderhelm" => "coderhelm",
+                        "bot" | "other_bot" => "other_bot",
+                        _ => "person",
+                    },
                 })
             })
         })
@@ -241,6 +249,8 @@ mod tests {
         let mut h = History {
             repo: "acme/web".into(),
             number: 7,
+            author: "dependabot[bot]".into(),
+            author_type: "bot".into(),
             merged: true,
             created_at: NOW - 3 * DAY,
             ready_at: NOW - 2 * DAY,
@@ -255,6 +265,9 @@ mod tests {
         let pts = cycle_points(&[&h, &old], NOW);
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0]["cycle_secs"], DAY);
+        assert!(pts[0].get("author").is_none());
+        assert_eq!(pts[0]["author_type"], "other_bot");
+        assert_eq!(pts[0]["coderhelm"], false);
         h.ready_at = 0;
         assert_eq!(
             cycle_points(&[&h], NOW)[0]["cycle_secs"],
