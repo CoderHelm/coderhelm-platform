@@ -92,8 +92,12 @@ pub fn retry_ticket(item: &Item) -> Option<TicketMessage> {
         repo_name: name,
         issue_number: n(item, "issue_number"),
         sender: "CoderHelm".to_string(),
-        resume_from: common::run_status::retry_resumes(s(item, "current_pass"), &error)
-            .then(|| run_id.to_string()),
+        resume_from: common::run_status::retry_resumes_stop(
+            s(item, "current_pass"),
+            s(item, common::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        )
+        .then(|| run_id.to_string()),
         ..Default::default()
     })
 }

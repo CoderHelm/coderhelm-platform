@@ -1449,10 +1449,15 @@ fn default_branch() -> String {
 
 impl TicketMessage {
     /// This message goes on with an existing run (`continuation_run_id`): a
-    /// continuation, a send after a transient model error, or after a wait
-    /// for GitHub.
+    /// continuation, a send after a transient model error, after a wait for
+    /// GitHub, or a look of a run parked while GitHub couldn't be reached
+    /// (`github_wait.looks`; a look keeps the step it was parked in, which
+    /// is the run's first step as often as not).
     pub fn same_run(&self) -> bool {
-        self.continuation > 0 || self.model_retries > 0 || self.github_wait.waits > 0
+        self.continuation > 0
+            || self.model_retries > 0
+            || self.github_wait.waits > 0
+            || self.github_wait.looks > 0
     }
 }
 

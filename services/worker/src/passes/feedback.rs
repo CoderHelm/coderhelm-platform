@@ -1899,7 +1899,13 @@ Rules:
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#err", "error")
         // The round finished.
-        .expression_attribute_names("#round", common::run_round::FIELD)
+        .expression_attribute_names("#round", common::run_round::FIELD);
+    // Every name goes on before the status write, which takes values only
+    // (`common::run_ending::StatusUpdate`).
+    if held.is_empty() {
+        update = update.expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD);
+    }
+    let update = update
         .ended_values()
         .expression_attribute_values(
             ":ti",
@@ -1969,9 +1975,6 @@ Rules:
             ]),
         )
         .expression_attribute_values(":empty", aws_sdk_dynamodb::types::AttributeValue::L(vec![]));
-    if held.is_empty() {
-        update = update.expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD);
-    }
     let update = update.send().await;
     match update {
         Ok(_) => {}
@@ -2043,6 +2046,7 @@ pub(crate) async fn wait_for_github(
         waits: msg.github_wait.waits + 1,
         pass: String::new(),
         cause,
+        looks: msg.github_wait.looks,
     };
     let first =
         common::github_wait::hop(until, now).unwrap_or(common::github_wait::RESET_SLACK_SECS + 1);

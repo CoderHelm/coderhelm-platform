@@ -1029,10 +1029,13 @@ pub async fn reopen_run(
         .table_name(&state.config.runs_table_name)
         .set_key(Some(run_key(&claims.team_id, &run_id)))
         .condition_expression("#s = :closed")
-        .expression_attribute_names("#s", "status");
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":t", attr_s(&now))
+        .expression_attribute_values(":by", attr_s(&claims.email))
+        .expression_attribute_values(":closed", attr_s(run_status::CLOSED));
     // Reopened as waiting on a person: for what it waited on before, else
     // for a Retry by name (a run closed while it worked asked nothing).
-    let update = if to == run_status::NEEDS_INPUT {
+    let res = if to == run_status::NEEDS_INPUT {
         use common::run_wait::NeedsInput;
         update
             .update_expression(
@@ -1045,6 +1048,8 @@ pub async fn reopen_run(
                 &reopened_wait(item.as_ref()),
                 &common::handback::HandBack::of(common::handback::HumanOnly::PersonAction),
             )
+            .send()
+            .await
     } else {
         update
             .update_expression(
@@ -1054,13 +1059,9 @@ pub async fn reopen_run(
             .expression_attribute_values(":to", attr_s(to))
             // Back to the status it had (`common::run_ending::restored`).
             .expression_attribute_values(":sri", common::run_ending::restored_sri(to, &run_id))
+            .send()
+            .await
     };
-    let res = update
-        .expression_attribute_values(":t", attr_s(&now))
-        .expression_attribute_values(":by", attr_s(&claims.email))
-        .expression_attribute_values(":closed", attr_s(run_status::CLOSED))
-        .send()
-        .await;
     match res {
         Ok(_) => {
             info!(run_id, to, "Run reopened by a person");

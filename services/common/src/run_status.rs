@@ -91,14 +91,33 @@ pub fn ended_by_person(status: &str) -> bool {
 /// Start over (`reset`) always starts over. A run that kept no plan of its
 /// own has nothing to take up: the new run plans as usual.
 pub fn retry_resumes(current_pass: &str, error: &str) -> bool {
-    let pass = current_pass.trim().to_ascii_lowercase();
-    if pass.starts_with("triage") || pass.starts_with("plan") {
+    if stopped_planning(current_pass) {
         return false;
     }
     let error = error.to_ascii_lowercase();
     !error
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|w| matches!(w, "plan" | "planning" | "planner"))
+}
+
+/// Whether the run stopped in triage or planning (`current_pass`).
+fn stopped_planning(current_pass: &str) -> bool {
+    let pass = current_pass.trim().to_ascii_lowercase();
+    pass.starts_with("triage") || pass.starts_with("plan")
+}
+
+/// [`retry_resumes`] for a run's record, with the kind its stop was written
+/// under (`run_recovery::FIELD_ERROR_KIND`). A stop CoderHelm's run guard
+/// made (`run_ending::GUARD_STOP`) carries CoderHelm's own sentence about
+/// its steps, never an error about the plan, so its words are not read:
+/// only the pass it stopped in decides. The guard's sentence once said
+/// "Its plan is kept: ... Retry goes on from it", and that word alone made
+/// every Retry of such a run start over and plan again.
+pub fn retry_resumes_stop(current_pass: &str, error_kind: &str, error: &str) -> bool {
+    if error_kind.trim() == crate::run_ending::GUARD_STOP {
+        return !stopped_planning(current_pass);
+    }
+    retry_resumes(current_pass, error)
 }
 
 /// The lesson trigger for a person's answer to "why was this closed?" on
@@ -119,6 +138,13 @@ pub trait EndedValues {
 }
 
 impl EndedValues for UpdateItemFluentBuilder {
+    fn ended_values(self) -> Self {
+        self.expression_attribute_values(":ended_cancelled", AttributeValue::S(CANCELLED.into()))
+            .expression_attribute_values(":ended_closed", AttributeValue::S(CLOSED.into()))
+    }
+}
+
+impl EndedValues for crate::run_ending::StatusUpdate {
     fn ended_values(self) -> Self {
         self.expression_attribute_values(":ended_cancelled", AttributeValue::S(CANCELLED.into()))
             .expression_attribute_values(":ended_closed", AttributeValue::S(CLOSED.into()))
@@ -465,5 +491,35 @@ mod retry_resumes_tests {
         assert!(retry_resumes("done", "Reached the maximum number of steps"));
         // A word that only contains "plan" isn't about the plan.
         assert!(retry_resumes("implement", "the explanation was cut off"));
+    }
+
+    /// The run guard's own sentence is never read for its words: a stop it
+    /// made resumes unless the run was still planning.
+    #[test]
+    fn a_guard_stop_is_never_read_as_an_error_about_the_plan() {
+        use super::retry_resumes_stop;
+        let said = "CoderHelm stopped this run: 3 continuation(s) in a row finished no further \
+                    planned task (1 task(s) done at best), and no pull request was opened because \
+                    no branch held the work. Its plan is kept: a comment on the ticket or Retry \
+                    goes on from it.";
+        // Read by its words, the sentence started every Retry over.
+        assert!(!retry_resumes("implement", said));
+        for pass in ["implement", "review", "pr", "done", ""] {
+            assert!(retry_resumes_stop(pass, "guard", said), "{pass}");
+        }
+        assert!(!retry_resumes_stop("plan", "guard", said));
+        assert!(!retry_resumes_stop("triage", "guard", said));
+        // Any other kind is read as before.
+        assert!(!retry_resumes_stop("implement", "unknown", said));
+        assert!(retry_resumes_stop(
+            "implement",
+            "transient",
+            "GitHub answered 502"
+        ));
+        assert!(!retry_resumes_stop(
+            "implement",
+            "",
+            "The plan names no file"
+        ));
     }
 }

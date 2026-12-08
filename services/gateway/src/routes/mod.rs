@@ -99,6 +99,8 @@ pub mod repo_setup;
 pub mod require_sso;
 #[cfg(test)]
 mod require_sso_flows;
+#[cfg(test)]
+mod retry_flows;
 pub mod review_lessons;
 pub mod reviewer;
 pub mod roles;

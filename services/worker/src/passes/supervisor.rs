@@ -1017,7 +1017,7 @@ mod tests {
             ),
             (
                 "passes/stop_pr.rs",
-                "\npub async fn open_with(",
+                "\nasync fn opened(",
                 "supervisor::end(",
             ),
             (

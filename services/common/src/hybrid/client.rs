@@ -64,6 +64,11 @@ pub struct CallError {
     pub status: Option<u16>,
     pub code: String,
     pub message: String,
+    /// When the client asks CoderHelm's servers again (epoch seconds), for
+    /// an error it holds for an installation ([`token_backoff`]): a call
+    /// made sooner gets this same error back and nobody is asked. `None`
+    /// for an error nothing holds.
+    pub retry_at: Option<i64>,
 }
 
 impl std::fmt::Display for CallError {
@@ -74,24 +79,39 @@ impl std::fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
-/// CoderHelm's servers failed (a 5xx or 429 that carries no reason, such as
-/// a gateway that couldn't start) or never answered: an outage on
-/// CoderHelm's side, not a refusal of this install.
+/// CoderHelm's servers failed to answer for themselves (any status that
+/// carries no reason of CoderHelm's own: a gateway that couldn't start its
+/// function, an address it no longer routes, a proxy): an outage on
+/// CoderHelm's side, not a refusal of this install ([`answer_error`]).
 pub const UNAVAILABLE: &str = "broker_unavailable";
 
 impl CallError {
     /// An outage on CoderHelm's side ([`UNAVAILABLE`], or no answer at all):
     /// asking again later works without anyone changing anything.
     pub fn is_outage(&self) -> bool {
-        matches!(self.code.as_str(), UNAVAILABLE | "broker_unreachable")
+        matches!(self.code.as_str(), UNAVAILABLE | UNREACHABLE)
+    }
+
+    /// Seconds from `now` (epoch) until the client asks again, while it
+    /// holds this error. `None` when nothing holds it or the time has come.
+    pub fn retry_in(&self, now: i64) -> Option<u64> {
+        self.retry_at
+            .filter(|at| *at > now)
+            .map(|at| (at - now) as u64)
     }
 }
 
-/// The error for an answer outside 2xx. CoderHelm's own refusals carry a
-/// `code` and an `error` sentence. An answer without them came from in front
-/// of CoderHelm's handlers (its API gateway answering for a function that
-/// failed, or a proxy): a 5xx or 429 is an outage, anything else a refusal
-/// that names its HTTP status, never a bare "refused".
+/// CoderHelm's servers never answered (no connection, a timeout): an outage
+/// like [`UNAVAILABLE`].
+pub const UNREACHABLE: &str = "broker_unreachable";
+
+/// The error for an answer outside 2xx. Every refusal CoderHelm's handlers
+/// make carries a `code` and an `error` sentence. An answer without them
+/// came from in front of those handlers (its API gateway answering for a
+/// function that failed or for an address it no longer routes, or a proxy),
+/// whatever its status: an outage on CoderHelm's side, never a refusal of
+/// this install. A bare 404 was once read as a refusal, held for minutes and
+/// handed to every caller, and healthy runs ended on it.
 pub fn answer_error(status: u16, v: &Value) -> CallError {
     if let Some(code) = v["code"].as_str().filter(|c| !c.is_empty()) {
         return CallError {
@@ -101,24 +121,29 @@ pub fn answer_error(status: u16, v: &Value) -> CallError {
                 .as_str()
                 .unwrap_or("CoderHelm's servers refused the request.")
                 .to_string(),
-        };
-    }
-    if status >= 500 || status == 429 {
-        return CallError {
-            status: Some(status),
-            code: UNAVAILABLE.into(),
-            message: format!(
-                "CoderHelm's servers failed to answer (HTTP {status}): an outage on CoderHelm's \
-                 side, not a refusal of this install. CoderHelm asks again by itself."
-            ),
+            retry_at: None,
         };
     }
     CallError {
         status: Some(status),
-        code: "broker_refused".into(),
+        code: UNAVAILABLE.into(),
         message: format!(
-            "CoderHelm's servers refused the request (HTTP {status}) without saying why."
+            "CoderHelm's servers failed to answer (HTTP {status}): an outage on CoderHelm's \
+             side, not a refusal of this install. CoderHelm asks again by itself."
         ),
+        retry_at: None,
+    }
+}
+
+/// The error for an answer CoderHelm didn't sign (`refused`, from
+/// [`check_answer`]). Outside 2xx it came from in front of CoderHelm's
+/// handlers, which sign what they answer: an outage, and nothing in it is
+/// used either way. A 2xx nobody signed is refused as it is.
+fn unsigned_error(status: u16, refused: CallError) -> CallError {
+    if (200..300).contains(&status) {
+        refused
+    } else {
+        answer_error(status, &Value::Null)
     }
 }
 
@@ -151,8 +176,9 @@ pub async fn call(
     }
     let resp = req.send().await.map_err(|e| CallError {
         status: None,
-        code: "broker_unreachable".into(),
+        code: UNREACHABLE.into(),
         message: format!("CoderHelm's servers didn't answer: {}", e.without_url()),
+        retry_at: None,
     })?;
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
@@ -170,10 +196,7 @@ pub async fn call(
     );
     let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if let Err(e) = signed {
-        // A failing gateway in front of CoderHelm answers 5xx unsigned: that
-        // is an outage, and nothing in it is used either way.
-        let out = answer_error(status, &Value::Null);
-        return Err(if out.is_outage() { out } else { e });
+        return Err(unsigned_error(status, e));
     }
     if (200..300).contains(&status) {
         return Ok(v);
@@ -210,6 +233,7 @@ pub fn check_answer(
             status: Some(status),
             code: "not_signed_by_coderhelm".into(),
             message: format!("Refused: not signed by CoderHelm. {}", p.message()),
+            retry_at: None,
         }
     };
     let stamp = keys
@@ -308,7 +332,8 @@ pub fn token_backoff(installation_id: u64) -> Option<CallError> {
     token_backoff_at(installation_id, chrono::Utc::now().timestamp())
 }
 
-fn token_backoff_at(installation_id: u64, now: i64) -> Option<CallError> {
+/// [`token_backoff`] at `now` (epoch seconds).
+pub fn token_backoff_at(installation_id: u64, now: i64) -> Option<CallError> {
     let f = FAILING
         .lock()
         .ok()?
@@ -323,15 +348,20 @@ fn token_backoff_at(installation_id: u64, now: i64) -> Option<CallError> {
         .unwrap_or_default();
     let mut e = f.error;
     e.message = format!("{} CoderHelm asks again at {at}.", e.message.trim_end());
+    e.retry_at = Some(f.until);
     Some(e)
 }
 
 /// Records the broker's answer for an installation: a failure starts or
 /// extends its wait (logged once, when it starts or its reason changes), a
-/// token ends it.
-fn note_token_answer(installation_id: u64, answer: Result<(), &CallError>, now: i64) {
+/// token ends it. Returns when the broker is asked again after a failure.
+fn note_token_answer(
+    installation_id: u64,
+    answer: Result<(), &CallError>,
+    now: i64,
+) -> Option<i64> {
     let Ok(mut g) = FAILING.lock() else {
-        return;
+        return None;
     };
     let all = g.get_or_insert_with(HashMap::new);
     match answer {
@@ -343,6 +373,7 @@ fn note_token_answer(installation_id: u64, answer: Result<(), &CallError>, now: 
                     "hybrid: CoderHelm's broker gives tokens again"
                 );
             }
+            None
         }
         Err(e) => {
             let prev = all.get(&installation_id);
@@ -371,6 +402,7 @@ fn note_token_answer(installation_id: u64, answer: Result<(), &CallError>, now: 
                     until: now + wait,
                 },
             );
+            Some(now + wait)
         }
     }
 }
@@ -386,28 +418,21 @@ pub fn forget_token_backoff(installation_id: u64) {
 }
 
 /// A GitHub installation token from the hosted broker (cached until five
-/// minutes before it expires).
+/// minutes before it expires). An error carries when the broker is asked
+/// again ([`CallError::retry_at`]): until then every call gets it back.
 pub async fn github_token(
     http: &reqwest::Client,
     installation_id: u64,
 ) -> Result<String, CallError> {
     let now = chrono::Utc::now().timestamp();
-    if let Some(c) = TOKENS
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&installation_id).cloned()))
-    {
-        if now < c.expires_at - 300 {
-            return Ok(c.token);
-        }
-    }
-    if let Some(e) = token_backoff_at(installation_id, now) {
-        return Err(e);
+    if let Some(known) = cached_or_held(installation_id, now) {
+        return known;
     }
     let creds = credentials().ok_or_else(|| CallError {
         status: None,
         code: "broker_not_linked".into(),
         message: "This install isn't registered with CoderHelm's apps.".into(),
+        retry_at: None,
     })?;
     let answer = call(
         http,
@@ -416,20 +441,68 @@ pub async fn github_token(
         "/hybrid/github/token",
         Some(&serde_json::json!({ "installation_id": installation_id })),
     )
-    .await
-    .and_then(|v| {
+    .await;
+    take_answer(installation_id, answer, now)
+}
+
+/// [`github_token`] at `now`, with the broker's part given: `ask` is called
+/// only when no cached token serves and no earlier failure is held, exactly
+/// as the hosted call is. The incident suite plays a broker's recorded
+/// answers through it on its own clock.
+pub async fn github_token_with<F, Fut>(
+    installation_id: u64,
+    now: i64,
+    ask: F,
+) -> Result<String, CallError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, CallError>>,
+{
+    if let Some(known) = cached_or_held(installation_id, now) {
+        return known;
+    }
+    take_answer(installation_id, ask().await, now)
+}
+
+/// What is known without asking: the cached token while it serves, else the
+/// error held for the installation.
+fn cached_or_held(installation_id: u64, now: i64) -> Option<Result<String, CallError>> {
+    if let Some(c) = TOKENS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&installation_id).cloned()))
+    {
+        if now < c.expires_at - 300 {
+            return Some(Ok(c.token));
+        }
+    }
+    token_backoff_at(installation_id, now).map(Err)
+}
+
+/// Reads the broker's answer: a token is cached and ends any wait; a
+/// failure starts or extends the wait and carries when it ends.
+fn take_answer(
+    installation_id: u64,
+    answer: Result<Value, CallError>,
+    now: i64,
+) -> Result<String, CallError> {
+    let answer = answer.and_then(|v| {
         if v["token"].as_str().unwrap_or_default().is_empty() {
             Err(CallError {
                 status: None,
                 code: "broker_refused".into(),
                 message: "The broker answered without a token.".into(),
+                retry_at: None,
             })
         } else {
             Ok(v)
         }
     });
-    note_token_answer(installation_id, answer.as_ref().map(|_| ()), now);
-    let v = answer?;
+    let retry_at = note_token_answer(installation_id, answer.as_ref().map(|_| ()), now);
+    let v = answer.map_err(|mut e| {
+        e.retry_at = retry_at;
+        e
+    })?;
     let token = v["token"].as_str().unwrap_or_default().to_string();
     let expires_at = v["expires_at"]
         .as_str()
@@ -493,29 +566,32 @@ mod tests {
     /// hours, and its API gateway answered every call `502
     /// {"message":"Internal Server Error"}`. That read as "CoderHelm's servers
     /// refused the request (broker_refused)": a refusal of this install. It
-    /// is an outage, named as one.
+    /// is an outage, named as one. Later the same gateway answered a bare
+    /// `404` for an address it no longer routed, which was still read as a
+    /// refusal: any answer without CoderHelm's own reason is an outage,
+    /// whatever its status.
     #[test]
-    fn an_answer_without_coderhelms_reason_is_an_outage_or_names_its_status() {
+    fn an_answer_without_coderhelms_reason_is_an_outage_whatever_its_status() {
         let gw = serde_json::json!({"message": "Internal Server Error"});
-        for status in [500, 502, 503, 504, 429] {
-            let e = answer_error(status, &gw);
-            assert_eq!(e.code, UNAVAILABLE, "{status}");
-            assert!(e.is_outage());
-            assert!(
-                e.message.contains(&format!("HTTP {status}")),
-                "{}",
-                e.message
-            );
-            assert!(!e.message.contains("refused"), "{}", e.message);
+        for status in [500, 502, 503, 504, 429, 404, 403, 401, 400, 301] {
+            for body in [
+                &gw,
+                &serde_json::json!({"message": "Not Found"}),
+                &Value::Null,
+            ] {
+                let e = answer_error(status, body);
+                assert_eq!(e.code, UNAVAILABLE, "{status}");
+                assert!(e.is_outage());
+                assert!(
+                    e.message.contains(&format!("HTTP {status}")),
+                    "{}",
+                    e.message
+                );
+                assert!(!e.message.contains("refused"), "{}", e.message);
+                // An outage waits from 30 seconds, never a refusal's minutes.
+                assert_eq!(retry_after_secs(&e, 1), 30, "{status}");
+            }
         }
-        let e = answer_error(403, &serde_json::json!({"message": "Forbidden"}));
-        assert_eq!(e.code, "broker_refused");
-        assert!(
-            e.message.contains("HTTP 403") && !e.is_outage(),
-            "{}",
-            e.message
-        );
-        assert!(answer_error(502, &Value::Null).is_outage());
         // CoderHelm's own refusal keeps its code and sentence, whatever the status.
         let own = answer_error(
             403,
@@ -534,10 +610,68 @@ mod tests {
         assert!(!mint.is_outage());
         assert!(CallError {
             status: None,
-            code: "broker_unreachable".into(),
-            message: String::new()
+            code: UNREACHABLE.into(),
+            message: String::new(),
+            retry_at: None,
         }
         .is_outage());
+    }
+
+    /// An answer CoderHelm didn't sign is an outage outside 2xx (a gateway
+    /// in front answered), and refused as unsigned when it claims success.
+    #[test]
+    fn an_unsigned_answer_is_an_outage_unless_it_claims_success() {
+        let refused = CallError {
+            status: Some(200),
+            code: "not_signed_by_coderhelm".into(),
+            message: "Refused: not signed by CoderHelm.".into(),
+            retry_at: None,
+        };
+        for status in [200, 201, 204] {
+            assert_eq!(
+                unsigned_error(status, refused.clone()).code,
+                "not_signed_by_coderhelm"
+            );
+        }
+        for status in [404, 403, 500, 502, 429] {
+            let e = unsigned_error(status, refused.clone());
+            assert!(e.is_outage(), "{status}");
+            assert!(e.message.contains(&format!("HTTP {status}")));
+        }
+    }
+
+    /// The error says when the broker is asked again, on the first failure
+    /// and on every held copy: a caller that tries again sooner gets the
+    /// same error back and nobody is asked.
+    #[tokio::test]
+    async fn a_failed_token_says_when_the_broker_is_asked_again() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let iid = 9_100_044;
+        let asked = AtomicU32::new(0);
+        let down = || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err::<Value, _>(answer_error(404, &Value::Null))
+        };
+        let e = github_token_with(iid, 5_000, down).await.unwrap_err();
+        assert_eq!(e.retry_at, Some(5_030));
+        assert_eq!(e.retry_in(5_000), Some(30));
+        assert_eq!(e.retry_in(5_030), None, "the time has come");
+        // Inside the hold nobody is asked, and the held copy says the same.
+        let held = github_token_with(iid, 5_010, down).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(held.retry_at, Some(5_030));
+        assert!(held.message.contains("asks again at"), "{}", held.message);
+        // At the time the broker is asked again; a token ends the wait.
+        let up = || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"token": "t-1", "expires_at": "2030-01-01T00:00:00Z"}))
+        };
+        assert_eq!(github_token_with(iid, 5_030, up).await.unwrap(), "t-1");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(token_backoff_at(iid, 5_031).is_none());
+        // The cached token serves without an ask.
+        assert_eq!(github_token_with(iid, 5_040, down).await.unwrap(), "t-1");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// One installation the broker can't serve is asked once, then again
@@ -563,6 +697,7 @@ mod tests {
         // Outages wait at most 10 minutes; refusals 5 minutes to an hour.
         assert_eq!(retry_after_secs(&down, 1), 30);
         assert_eq!(retry_after_secs(&down, 30), 600);
+        assert_eq!(e.retry_at, Some(1_030), "the held error says when");
         let refused = answer_error(
             403,
             &serde_json::json!({"code": "broker_not_linked", "error": "x"}),

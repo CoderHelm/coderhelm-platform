@@ -334,7 +334,12 @@ fn a_guard_stop_opens_its_draft_from_the_repositorys_branch() {
         tasks_done: 15,
         ..Default::default()
     };
-    let said = run_guard::unshipped_reason(&g, "no branch to open a pull request from");
+    let said = run_guard::unshipped_reason(
+        run_guard::CONTINUATIONS,
+        &g,
+        &crate::passes::stop_pr::OpenError::NoBranch,
+        0,
+    );
     assert!(!said.contains("shipped"), "{said}");
     assert!(said.contains("no pull request was opened"), "{said}");
     assert!(said.contains("15 task(s) done"), "{said}");

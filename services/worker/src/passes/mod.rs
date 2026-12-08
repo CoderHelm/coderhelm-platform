@@ -236,6 +236,7 @@ pub(crate) fn github_wait_message(
         waits: msg.github_wait.waits + 1,
         pass: pass.to_string(),
         cause: paused.cause,
+        looks: msg.github_wait.looks,
     });
     // At least a moment, even for a reset that already passed.
     let first = common::github_wait::hop(paused.until, now)
@@ -345,6 +346,116 @@ async fn wait_for_github(
     GitHubWaited::Queued
 }
 
+/// Parks a run GitHub can't be reached for, at the step it is in. The same
+/// run and step come back after a wait (`common::github_wait::look`: no
+/// sooner than the token broker is asked again, at most one SQS delay), and
+/// before any step starts the run asks whether GitHub can be reached again
+/// (`orchestrate_ticket`): still unreachable, it is parked again; reachable,
+/// it goes on with the pass it was in. The run page says so, and the record
+/// keeps the continuation.
+///
+/// A look is not a step, a pass, worked time or a wait for a reset: it adds
+/// nothing to the run's progress guard, its ceiling or its GitHub waits.
+/// False when the run couldn't be parked (no queue, the queue refused it,
+/// or it looked `common::github_wait::MAX_LOOKS` times).
+pub(crate) async fn park_unreachable(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    let clock = chrono::Utc::now();
+    let now = clock.timestamp().max(0) as u64;
+    let current = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("current_pass")
+        .send()
+        .await
+        .ok()
+        .and_then(|o| {
+            o.item()
+                .and_then(|i| i.get("current_pass").and_then(|v| v.as_s().ok()).cloned())
+        })
+        .unwrap_or_default();
+    // Never before the broker is asked again: a look inside its hold would
+    // only read the held error back.
+    let retry_in = recover::retry_not_before(
+        common::hybrid::client::token_backoff_at(msg.installation_id, clock.timestamp()).as_ref(),
+        clock.timestamp(),
+    ) as u64;
+    let Some(wait) = common::github_wait::look(&msg.github_wait, &current, retry_in, now) else {
+        return false;
+    };
+    let first_look = msg.github_wait.looks == 0;
+    let delay = wait.until.saturating_sub(now);
+    let next = look_message(msg, run_id, wait);
+    if !send_ticket_after(state, &next, delay).await {
+        return false;
+    }
+    let line = run_guard::unreachable_line(why, 0);
+    // The page's line, and the record touched: a parked run is a live one
+    // to whatever reads how long ago it last moved.
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET github_wait = :w, updated_at = :t")
+        .condition_expression(format!(
+            "attribute_exists(run_id) AND {}",
+            common::run_status::not_ended("#s")
+        ))
+        .expression_attribute_names("#s", "status")
+        .ended_values()
+        .expression_attribute_values(":w", attr_s(&line))
+        .expression_attribute_values(":t", attr_s(&clock.to_rfc3339()))
+        .send()
+        .await;
+    if first_look {
+        recover::keep_resume_message(state, msg, run_id).await;
+        add_progress_note(state, &msg.team_id, run_id, &line).await;
+    }
+    info!(
+        run_id,
+        looks = next.github_wait.looks,
+        delay,
+        "GitHub can't be reached: the run is parked and looks again"
+    );
+    // Last write: the stuck-run sweep reads a queued time after the last
+    // update as "a step is waiting". The step number is the same: a look
+    // is not a step.
+    steps::mark_queued(
+        state,
+        &msg.team_id,
+        run_id,
+        steps::step_number(msg.continuation),
+    )
+    .await;
+    true
+}
+
+/// The message that carries a parked run's next look ([`park_unreachable`]):
+/// the same run and step, carrying the look's wait. It is read as the same
+/// run (`TicketMessage::same_run`) whatever step the run was parked in, its
+/// first included: read as a new ticket, a look was dropped as a duplicate
+/// of the run it belongs to, and the run was left running with nothing to
+/// go on with.
+pub(crate) fn look_message(
+    msg: &TicketMessage,
+    run_id: &str,
+    wait: common::github_wait::GitHubWait,
+) -> TicketMessage {
+    let mut next = msg.clone();
+    next.continuation_run_id = Some(run_id.to_string());
+    *next.github_wait = wait;
+    next
+}
+
 /// What asking for the next step came to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Handoff {
@@ -378,8 +489,10 @@ async fn try_auto_continue(
     continuable_passes: &[&str],
     planning: bool,
     why: &str,
-    // A step the run asks for by design (`run_guard::Target::owed`).
-    owed: bool,
+    // Why the next step is asked for: the run's own work, a step it asks
+    // for by design, or a retry after an error that passes by itself. Only
+    // its own work counts against its progress (`run_guard::NextStep`).
+    step: run_guard::NextStep,
 ) -> Handoff {
     // Gate on the checkpoint's pass IDENTITY, not just on there being a branch.
     // The wall-clock-timeout arm passes the broad set (any late pass with work
@@ -409,7 +522,7 @@ async fn try_auto_continue(
     }
     let scope = format!("{}/{}", msg.repo_owner, msg.repo_name);
     if let Some(reason) =
-        run_guard::on_continuation(state, &msg.team_id, run_id, &scope, owed).await
+        run_guard::on_continuation(state, &msg.team_id, run_id, &scope, step).await
     {
         return Handoff::Stopped(reason);
     }
@@ -420,7 +533,7 @@ async fn try_auto_continue(
         now_ms
     };
     let next = steps::next_message(msg, run_id, first_ms);
-    let step = steps::step_number(next.continuation);
+    let next_step = steps::step_number(next.continuation);
     let body = match serde_json::to_string(&crate::models::WorkerMessage::Ticket(next)) {
         Ok(b) => b,
         Err(e) => {
@@ -438,17 +551,17 @@ async fn try_auto_continue(
         .await
     {
         Ok(_) => {
-            info!(run_id, next_step = step, "Continuing in a fresh step");
+            info!(run_id, next_step, "Continuing in a fresh step");
             add_progress_note(
                 state,
                 &msg.team_id,
                 run_id,
-                &format!("{why}: continuing in step {step} with its own time budget"),
+                &format!("{why}: continuing in step {next_step} with its own time budget"),
             )
             .await;
             // Last write to the run in this step: the sweep reads a queued
             // time after the last update as "a step is waiting".
-            steps::mark_queued(state, &msg.team_id, run_id, step).await;
+            steps::mark_queued(state, &msg.team_id, run_id, next_step).await;
             Handoff::Continued
         }
         Err(e) => {
@@ -467,12 +580,12 @@ pub(crate) async fn send_next_step(
     msg: &TicketMessage,
     run_id: &str,
     why: &str,
-    owed: bool,
+    step: run_guard::NextStep,
     delay_secs: i32,
 ) -> Handoff {
     let mut m = msg.clone();
     m.retry_after_secs = delay_secs.max(0) as u32;
-    try_auto_continue(state, &m, run_id, &None, &[], true, why, owed).await
+    try_auto_continue(state, &m, run_id, &None, &[], true, why, step).await
 }
 
 /// The cap on how many times the automated post-PR loops (CI-fix,
@@ -1591,8 +1704,56 @@ pub async fn orchestrate_ticket(
                 "Could not send the GitHub wait on; the run goes on now"
             );
         }
+        // A run parked because GitHub couldn't be reached looks again
+        // before any step starts. A run a person ended meanwhile is left as
+        // they left it. Still unreachable, it stays parked (a look touches
+        // nothing but the page's line). Reachable, it goes on from where it
+        // stopped: a run its guard stopped was parked opening the stop's
+        // pull request, so that ending is what runs now (the guard holds
+        // the pass, and the step would be refused); any other run goes on
+        // with the pass it was in.
+        if msg.github_wait.looks > 0 {
+            if !recover::still_running(state, &msg.team_id, &run_id).await {
+                info!(
+                    run_id,
+                    "A parked run is no longer running: its look ends here"
+                );
+                return Ok(());
+            }
+            match recover::unreachable_now(state, msg.installation_id).await {
+                Some(outage) => {
+                    if park_unreachable(state, &msg, &run_id, &outage.message).await {
+                        return Ok(());
+                    }
+                    warn!(
+                        run_id,
+                        "A parked run couldn't be parked again; its step starts now"
+                    );
+                }
+                None => {
+                    clear_github_wait(state, &msg.team_id, &run_id).await;
+                    let checkpoint = load_checkpoint(state, &msg.team_id, &run_id).await;
+                    if run_guard::end_if_stopped(
+                        state,
+                        &msg,
+                        &run_id,
+                        checkpoint.as_ref().map(|c| c.1.as_str()),
+                    )
+                    .await
+                    {
+                        info!(
+                            run_id,
+                            "GitHub answers again: the guard's stop takes its ending now"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // Going on with the pass the wait interrupted is not a new pass.
-        if msg.github_wait.waits > 0 && !msg.github_wait.pass.is_empty() {
+        if (msg.github_wait.waits > 0 || msg.github_wait.looks > 0)
+            && !msg.github_wait.pass.is_empty()
+        {
             run_guard::forgive_reentry(&run_id, &msg.github_wait.pass);
         }
     }
@@ -1754,7 +1915,7 @@ pub async fn orchestrate_ticket(
                         &["implement", "implement_started", "security"],
                         false,
                         "The coder used this step's turns with work left",
-                        false,
+                        run_guard::NextStep::Work,
                     )
                     .await
                     .continued();
@@ -1816,10 +1977,42 @@ pub async fn orchestrate_ticket(
                             checkpoint.as_ref().map(|c| c.1.as_str()),
                         )
                         .await);
+                // The service that gives the run GitHub is in an outage (by
+                // the error's type or what the broker's client holds,
+                // `recover::unreachable`), and the run isn't going on in a
+                // retry: nothing ends on that, and no person is asked to
+                // watch CoderHelm's servers. With its pull request on the
+                // record the run waits on it; without one it is parked at
+                // its step and looks again by itself. A stop for a reason
+                // of its own (a person's step, the token limit) keeps it.
+                let no_other_reason = needs_you.as_ref().is_none_or(|n| {
+                    n.pause.is_none() && n.why == common::handback::HumanOnly::Unrepaired
+                });
+                let waited_out = !continued
+                    && !guard_ended
+                    && no_other_reason
+                    && match recover::unreachable(
+                        &*e,
+                        msg.installation_id,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        Some(outage) => {
+                            run_guard::wait_out_unreachable(state, &msg, &run_id, &outage.message)
+                                .await
+                                != run_guard::Waited::No
+                        }
+                        None => false,
+                    };
+                if waited_out {
+                    // The step's tokens, which no ending will write now.
+                    resume::record_usage(state, &msg.team_id, &run_id, &usage).await;
+                }
                 // A pause on the token limit, or CoderHelm's own problem
                 // parked for the self-heal sweep, goes on from its
                 // checkpoint: never a stopped draft.
                 let goes_on = parked || needs_you.as_ref().is_some_and(|n| n.pause.is_some());
+                // So does a run that waits out an outage.
+                let goes_on = goes_on || waited_out;
                 // A run stopped after its work started (mid-implement or by a
                 // check after it) with work on its branch gets the standard
                 // held draft (`stop_pr`): its ticket line, what is done and
@@ -1858,7 +2051,17 @@ pub async fn orchestrate_ticket(
                             }
                             Err(e) => {
                                 warn!(run_id, error = %e, "No draft PR for the stopped run");
-                                false
+                                // GitHub couldn't be reached to open it:
+                                // the run waits or is parked, never ended.
+                                matches!(e, stop_pr::OpenError::Unreachable(_))
+                                    && run_guard::wait_out_unreachable(
+                                        state,
+                                        &msg,
+                                        &run_id,
+                                        &e.to_string(),
+                                    )
+                                    .await
+                                        != run_guard::Waited::No
                             }
                         }
                     } else {
@@ -1867,7 +2070,7 @@ pub async fn orchestrate_ticket(
                 } else {
                     false
                 };
-                if !continued && !salvaged && !guard_ended {
+                if !continued && !salvaged && !guard_ended && !waited_out {
                     match &needs_you {
                         Some(n) => {
                             recover::stop_for_person(state, &msg, &run_id, n, &usage, duration)
@@ -1929,7 +2132,7 @@ pub async fn orchestrate_ticket(
                 } else {
                     "This step reached its time limit with work left"
                 },
-                false,
+                run_guard::NextStep::Work,
             )
             .await;
 
@@ -1976,7 +2179,17 @@ pub async fn orchestrate_ticket(
                             }
                             Err(e) => {
                                 warn!(run_id, error = %e, "No draft PR for the stopped run");
-                                false
+                                // GitHub couldn't be reached to open it:
+                                // the run waits or is parked, never ended.
+                                matches!(e, stop_pr::OpenError::Unreachable(_))
+                                    && run_guard::wait_out_unreachable(
+                                        state,
+                                        &msg,
+                                        &run_id,
+                                        &e.to_string(),
+                                    )
+                                    .await
+                                        != run_guard::Waited::No
                             }
                         }
                     } else {
@@ -5852,7 +6065,7 @@ false,
                         msg,
                         run_id,
                         "This step has too little time left for the next repository's coder; it starts in a fresh one",
-                        false,
+                        run_guard::NextStep::Work,
                         steps::STEP_DELAY_SECS,
                     )
                     .await;
@@ -6004,7 +6217,7 @@ false,
                         "The plan still has tasks in {}: the next step builds them",
                         owed.join(" and ")
                     ),
-                    false,
+                    run_guard::NextStep::Work,
                     steps::STEP_DELAY_SECS,
                 )
                 .await;
@@ -6220,7 +6433,7 @@ false,
                 &["implement_started"],
                 false,
                 "Planning used most of this step; the coder starts in a fresh one",
-                false,
+                run_guard::NextStep::Work,
             )
             .await;
             if handoff.continued() {
@@ -6278,7 +6491,7 @@ false,
                         &["implement_started"],
                         false,
                         "The dependency checks continue in a fresh step",
-                        false,
+                        run_guard::NextStep::Work,
                     )
                     .await;
                     if handoff.continued() {
@@ -6583,7 +6796,7 @@ false,
                     &["implement_started"],
                     false,
                     "The coder ran out of this step's time before writing a file",
-                    false,
+                    run_guard::NextStep::Work,
                 )
                 .await;
                 if handoff.continued() {
@@ -6987,7 +7200,7 @@ false,
                         "{} planned task(s) not done yet",
                         cov.required_missing().len()
                     ),
-                    false,
+                    run_guard::NextStep::Work,
                 )
                 .await;
                 if handoff.continued() {
@@ -8214,7 +8427,7 @@ async fn plan_again_or_stop(
         &[],
         true,
         &format!("Plan check (format): {why}; planning again"),
-        false,
+        run_guard::NextStep::Work,
     )
     .await
     {
@@ -8264,7 +8477,12 @@ async fn hand_off_at(
     save_checkpoint(state, &msg.team_id, run_id, "implement", branch, 0, usage).await;
     steps::save_gate(state, &msg.team_id, run_id, gate, carry).await;
     let from = Some(("implement".to_string(), branch.to_string(), 0u8));
-    match try_auto_continue(state, msg, run_id, &from, &["implement"], false, why, owed).await {
+    let step = if owed {
+        run_guard::NextStep::Owed
+    } else {
+        run_guard::NextStep::Work
+    };
+    match try_auto_continue(state, msg, run_id, &from, &["implement"], false, why, step).await {
         Handoff::Continued => Ok(()),
         Handoff::Stopped(reason) => {
             let kept = keep_wip_branch(github, &msg.repo_owner, &msg.repo_name, branch).await;
@@ -8303,7 +8521,17 @@ async fn settle_in_fresh_step(
     let from = Some(("implement".to_string(), branch.to_string(), 0u8));
     // Owed: the settle stage's own steps are bounded (`settle::MAX_STEPS`)
     // and wait for a sandbox window, which is no sign of a loop.
-    try_auto_continue(state, msg, run_id, &from, &["implement"], false, why, true).await
+    try_auto_continue(
+        state,
+        msg,
+        run_id,
+        &from,
+        &["implement"],
+        false,
+        why,
+        run_guard::NextStep::Owed,
+    )
+    .await
 }
 
 /// A finished run's checks, again, in a fresh step of the run that resumes
@@ -11903,16 +12131,37 @@ pub(crate) trait RunUsageValues {
     fn usage_values(self, d: &crate::models::UsageDelta) -> Self;
 }
 
+/// The values [`RunUsageValues::usage_values`] gives, by placeholder.
+fn usage_value_pairs(
+    d: &crate::models::UsageDelta,
+) -> [(&'static str, aws_sdk_dynamodb::types::AttributeValue); 6] {
+    [
+        (":ti", attr_n(d.input_tokens)),
+        (":to", attr_n(d.output_tokens)),
+        (":crt", attr_n(d.cache_read_tokens)),
+        (":cwt", attr_n(d.cache_write_tokens)),
+        (":c", attr_n(format!("{:.6}", d.cost_usd))),
+        (":uzero", attr_n(0)),
+    ]
+}
+
 impl RunUsageValues
     for aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder
 {
     fn usage_values(self, d: &crate::models::UsageDelta) -> Self {
-        self.expression_attribute_values(":ti", attr_n(d.input_tokens))
-            .expression_attribute_values(":to", attr_n(d.output_tokens))
-            .expression_attribute_values(":crt", attr_n(d.cache_read_tokens))
-            .expression_attribute_values(":cwt", attr_n(d.cache_write_tokens))
-            .expression_attribute_values(":c", attr_n(format!("{:.6}", d.cost_usd)))
-            .expression_attribute_values(":uzero", attr_n(0))
+        usage_value_pairs(d)
+            .into_iter()
+            .fold(self, |b, (k, v)| b.expression_attribute_values(k, v))
+    }
+}
+
+/// A status update takes them after its status write, like any value
+/// (`common::run_ending::StatusUpdate`).
+impl RunUsageValues for common::run_ending::StatusUpdate {
+    fn usage_values(self, d: &crate::models::UsageDelta) -> Self {
+        usage_value_pairs(d)
+            .into_iter()
+            .fold(self, |b, (k, v)| b.expression_attribute_values(k, v))
     }
 }
 
