@@ -95,6 +95,8 @@ pub fn dana() -> Viewer {
         github: Some("dana-ortiz".into()),
         jira: Some("557058:dana0001".into()),
         jira_name: "Dana Ortiz".into(),
+        jira_method: "code".into(),
+        jira_conflict: None,
         is_admin: false,
     }
 }
@@ -579,6 +581,7 @@ fn an_unlinked_person_gets_a_suggestion_never_a_link() {
         email: "dana@example.com".into(),
         linked: false,
         seen_on: vec!["BOOK-112".into()],
+        linked_method: String::new(),
     }];
     let mut v = dana();
     v.jira = None;
@@ -974,4 +977,17 @@ mod signals {
         assert_eq!(out["needs"]["fix"], json!([]));
         assert_eq!(out["later"][0]["key"], "main_red:acme/api");
     }
+}
+
+#[test]
+fn only_a_code_link_makes_a_jira_account_the_viewers_for_ownership() {
+    let mut v = dana();
+    assert_eq!(v.proven_jira().map(String::as_str), Some("557058:dana0001"));
+    for method in ["email", "name", "manual"] {
+        v.jira_method = method.into();
+        assert_eq!(v.proven_jira(), None, "{method} is no proof");
+    }
+    v.jira = None;
+    v.jira_method = "code".into();
+    assert_eq!(v.proven_jira(), None);
 }

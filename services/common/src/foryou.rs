@@ -2,11 +2,18 @@
 //!
 //! Everything here is pure, so each rule is a test:
 //!
-//! - **Identity.** A Jira account is linked to a dashboard user only by a
-//!   signed one-time code the person makes on the dashboard and redeems from
-//!   the Jira app as themselves ([`issue_code`], [`verify_code`]). An email
-//!   match is never a link: it is at most an "Is this you?" suggestion
-//!   ([`identity_suggestion`]) whose "yes" starts that same code flow.
+//! - **Identity.** A Jira account is linked to a dashboard user by the
+//!   person's own action, strongest first: a signed one-time code the person
+//!   makes on the dashboard and redeems from the Jira app as themselves
+//!   ([`issue_code`], [`verify_code`]), or a pick from the site's Jira users.
+//!   With no link, an automatic match ([`auto_match`]) by the sign-in email
+//!   and then by a display name only one Jira user has is stored with how it
+//!   was matched ([`LinkMethod`]). It brings the person's own sprint list and
+//!   nothing else, and the person can change it or say "Not me", which is
+//!   remembered ([`Prefs::identity_no`]). A manual pick or a code always wins
+//!   over an automatic match, and one Jira account is never matched
+//!   automatically to two people: both are asked "Is this you?"
+//!   ([`identity_suggestion`]) instead.
 //! - **Fit bands.** Whether a sprint ticket suits CoderHelm: Good fit, Maybe
 //!   (plan first) or Not suggested, with the reasons and what is missing
 //!   ([`fit`]). A checklist, never a score or a percentage.
@@ -157,6 +164,137 @@ pub struct SeenJiraUser {
     /// Tickets this account was seen on (the first few), so "Is this you?"
     /// shows where the match came from.
     pub seen_on: Vec<String>,
+    /// How the account it is linked to someone, when it is (`code`, `manual`,
+    /// `email`, `name`); empty when it is nobody's.
+    pub linked_method: String,
+}
+
+/// How a Jira account came to be linked to a person. Code and a manual pick
+/// are the person's own proof and always win; email and name are matches the
+/// person can correct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkMethod {
+    Code,
+    Manual,
+    Email,
+    Name,
+}
+
+impl LinkMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkMethod::Code => "code",
+            LinkMethod::Manual => "manual",
+            LinkMethod::Email => "email",
+            LinkMethod::Name => "name",
+        }
+    }
+
+    /// A stored word; a link made before methods were kept was made with a code.
+    pub fn parse(raw: &str) -> LinkMethod {
+        match raw {
+            "manual" => LinkMethod::Manual,
+            "email" => LinkMethod::Email,
+            "name" => LinkMethod::Name,
+            _ => LinkMethod::Code,
+        }
+    }
+
+    /// A match CoderHelm made, which a person's own link replaces.
+    pub fn is_auto(self) -> bool {
+        matches!(self, LinkMethod::Email | LinkMethod::Name)
+    }
+
+    /// Only a signed one-time code proves the person controls the Jira
+    /// account. A match or a pick shows what is theirs and does nothing more:
+    /// starting runs and the needs list ask for proof.
+    pub fn is_proof(self) -> bool {
+        matches!(self, LinkMethod::Code)
+    }
+
+    /// Who wins an account: a code over a pick over a match.
+    pub fn rank(self) -> u8 {
+        match self {
+            LinkMethod::Code => 3,
+            LinkMethod::Manual => 2,
+            LinkMethod::Email | LinkMethod::Name => 1,
+        }
+    }
+}
+
+/// The person being matched, from their own CoderHelm user.
+#[derive(Debug, Clone, Copy)]
+pub struct Person<'a> {
+    pub email: &'a str,
+    pub name: &'a str,
+}
+
+/// What matching a person to the site's Jira users found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoMatch<'a> {
+    /// Exactly one Jira user fits: link it, with this method.
+    Matched(&'a SeenJiraUser, LinkMethod),
+    /// A Jira user fits, but another CoderHelm user fits it too: link
+    /// nobody; both are asked "Is this you?".
+    Conflict(&'a SeenJiraUser),
+    Nothing,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// Whether another CoderHelm user fits this Jira user by either rule.
+fn others_fit(u: &SeenJiraUser, others: &[Person<'_>]) -> bool {
+    others
+        .iter()
+        .any(|o| same(o.email, &u.email) || same(o.name, &u.name))
+}
+
+/// The automatic match for a person with no link, by the rules in order:
+///
+/// 1. the Jira user whose email is the person's verified email (case
+///    ignored), when exactly one has it;
+/// 2. else the Jira user whose display name is the person's, when exactly
+///    one Jira user on the site has that name.
+///
+/// A Jira user already linked to someone, or the person said "Not me" to,
+/// is never matched. When another CoderHelm user fits the same Jira user,
+/// nobody is linked ([`AutoMatch::Conflict`]). The result is a guess that
+/// the person can change; what it opens is the person's own sprint list.
+pub fn auto_match<'a>(
+    seen: &'a [SeenJiraUser],
+    me: Person<'_>,
+    declined: &BTreeSet<String>,
+    others: &[Person<'_>],
+) -> AutoMatch<'a> {
+    let open = |u: &&SeenJiraUser| {
+        u.linked_method.is_empty() && !u.linked && !declined.contains(&u.account_id)
+    };
+    let by_email: Vec<&SeenJiraUser> = seen.iter().filter(|u| same(&u.email, me.email)).collect();
+    if by_email.len() == 1 {
+        let u = by_email[0];
+        if open(&u) {
+            return if others_fit(u, others) {
+                AutoMatch::Conflict(u)
+            } else {
+                AutoMatch::Matched(u, LinkMethod::Email)
+            };
+        }
+    }
+    let by_name: Vec<&SeenJiraUser> = seen.iter().filter(|u| same(&u.name, me.name)).collect();
+    if by_name.len() == 1 {
+        let u = by_name[0];
+        if open(&u) {
+            return if others_fit(u, others) {
+                AutoMatch::Conflict(u)
+            } else {
+                AutoMatch::Matched(u, LinkMethod::Name)
+            };
+        }
+    }
+    AutoMatch::Nothing
 }
 
 /// How many tickets a seen Jira account keeps as where it was seen.
@@ -1627,9 +1765,137 @@ mod tests {
         assert!(!valid_account_id("short"));
     }
 
+    fn seen(id: &str, name: &str, email: &str) -> SeenJiraUser {
+        SeenJiraUser {
+            account_id: id.into(),
+            name: name.into(),
+            email: email.into(),
+            linked: false,
+            seen_on: vec![],
+            linked_method: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_person_is_matched_by_email_then_by_a_name_only_one_jira_user_has() {
+        let none = BTreeSet::new();
+        let me = Person {
+            email: "Dana-Ortiz@acme.example",
+            name: "Dana Ortiz",
+        };
+        // Email, case ignored.
+        let s = vec![
+            seen("557058:a1", "D. Ortiz", "dana-ortiz@acme.example"),
+            seen("557058:a2", "Mara Lin", "mara@acme.example"),
+        ];
+        assert_eq!(
+            auto_match(&s, me, &none, &[]),
+            AutoMatch::Matched(&s[0], LinkMethod::Email)
+        );
+        // No email on the Jira user (Atlassian hides it): the name, when it is the only one.
+        let s = vec![
+            seen("557058:a1", "Dana Ortiz", ""),
+            seen("557058:a2", "Mara Lin", ""),
+        ];
+        assert_eq!(
+            auto_match(&s, me, &none, &[]),
+            AutoMatch::Matched(&s[0], LinkMethod::Name)
+        );
+        // Two Jira users with that name: no guess.
+        let s = vec![
+            seen("557058:a1", "Dana Ortiz", ""),
+            seen("557058:a2", "dana ortiz", ""),
+        ];
+        assert_eq!(auto_match(&s, me, &none, &[]), AutoMatch::Nothing);
+        // Two accounts with one email: not by email; the name is still tried.
+        let s = vec![
+            seen("557058:a1", "Dana Ortiz", "dana-ortiz@acme.example"),
+            seen("557058:a2", "Dee", "dana-ortiz@acme.example"),
+        ];
+        assert_eq!(
+            auto_match(&s, me, &none, &[]),
+            AutoMatch::Matched(&s[0], LinkMethod::Name)
+        );
+        // Nothing fits, or the person has no email or name to match.
+        let s = vec![seen("557058:a1", "Mara Lin", "mara@acme.example")];
+        assert_eq!(auto_match(&s, me, &none, &[]), AutoMatch::Nothing);
+        let blank = Person {
+            email: "",
+            name: "",
+        };
+        let s = vec![seen("557058:a1", "", "")];
+        assert_eq!(auto_match(&s, blank, &none, &[]), AutoMatch::Nothing);
+    }
+
+    #[test]
+    fn a_jira_account_is_never_matched_twice_or_after_not_me() {
+        let me = Person {
+            email: "dana-ortiz@acme.example",
+            name: "Dana Ortiz",
+        };
+        let mut s = vec![seen("557058:a1", "Dana Ortiz", "dana-ortiz@acme.example")];
+        // "Not me" is remembered.
+        let no: BTreeSet<String> = ["557058:a1".to_string()].into();
+        assert_eq!(auto_match(&s, me, &no, &[]), AutoMatch::Nothing);
+        // Linked to someone, by any method.
+        s[0].linked = true;
+        s[0].linked_method = "name".into();
+        assert_eq!(
+            auto_match(&s, me, &BTreeSet::new(), &[]),
+            AutoMatch::Nothing
+        );
+        // Another CoderHelm user fits it too: nobody is linked, both are asked.
+        s[0].linked = false;
+        s[0].linked_method.clear();
+        let other_by_name = Person {
+            email: "d.ortiz@other.example",
+            name: "Dana Ortiz",
+        };
+        assert_eq!(
+            auto_match(&s, me, &BTreeSet::new(), &[other_by_name]),
+            AutoMatch::Conflict(&s[0])
+        );
+        let other_by_email = Person {
+            email: "dana-ortiz@acme.example",
+            name: "Someone Else",
+        };
+        assert_eq!(
+            auto_match(&s, me, &BTreeSet::new(), &[other_by_email]),
+            AutoMatch::Conflict(&s[0])
+        );
+        let unrelated = Person {
+            email: "mara@acme.example",
+            name: "Mara Lin",
+        };
+        assert_eq!(
+            auto_match(&s, me, &BTreeSet::new(), &[unrelated]),
+            AutoMatch::Matched(&s[0], LinkMethod::Email)
+        );
+    }
+
+    #[test]
+    fn a_link_method_round_trips_and_only_matches_are_automatic() {
+        for m in [
+            LinkMethod::Code,
+            LinkMethod::Manual,
+            LinkMethod::Email,
+            LinkMethod::Name,
+        ] {
+            assert_eq!(LinkMethod::parse(m.as_str()), m);
+        }
+        assert_eq!(
+            LinkMethod::parse(""),
+            LinkMethod::Code,
+            "a link from before methods was made with a code"
+        );
+        assert!(LinkMethod::Email.is_auto() && LinkMethod::Name.is_auto());
+        assert!(!LinkMethod::Code.is_auto() && !LinkMethod::Manual.is_auto());
+    }
+
     #[test]
     fn email_alone_is_only_a_suggestion_and_never_a_guess() {
         let u = |id: &str, email: &str, linked: bool| SeenJiraUser {
+            linked_method: String::new(),
             seen_on: vec![],
             account_id: id.into(),
             name: "Dana Ortiz".into(),

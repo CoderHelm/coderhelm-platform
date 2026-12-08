@@ -17,10 +17,17 @@
 //!   keyed by the installation, the team and the session user;
 //! - the stats are computed for the session's own GitHub login only, and
 //!   nothing outside the For you page computes them;
-//! - a Jira account is linked only by a one-time code the person makes on
-//!   the dashboard (signed for their team, used up once) redeemed from the
-//!   Jira app as that account; an email match is at most an "Is this you?"
-//!   suggestion, and Chat reads only the link.
+//! - a Jira account is linked by the person's own proof, strongest first: a
+//!   one-time code the person makes on the dashboard (signed for their team,
+//!   used up once) redeemed from the Jira app as that account, or a pick from
+//!   the site's Jira users. With no link, an email or a unique-name match
+//!   (`foryou::auto_match`) is a suggestion the person can correct: it is
+//!   stored with its method, shown with Change and Not me, replaced by a
+//!   pick or code (a code over a pick), never made to two people (both are asked "Is this you?"),
+//!   and never made again after "Not me". A wrong match shows its person only
+//!   the sprint list that Jira account has, and only the code opens actions
+//!   (starting runs, the needs list); the matching never reads or writes
+//!   the team's Jira connection. Chat reads only the stored link.
 
 use std::path::{Path, PathBuf};
 
@@ -232,8 +239,32 @@ fn email_alone_never_links_an_identity() {
         email: "dana@example.com".into(),
         linked: false,
         seen_on: vec!["BOOK-112".into()],
+        linked_method: String::new(),
     }];
     assert!(foryou::identity_suggestion(&seen, "dana@example.com", &Default::default()).is_some());
+    // The automatic match: by email, else a name only one Jira user has; a
+    // second person who fits means nobody is linked; "Not me" is final.
+    let me = foryou::Person {
+        email: "dana@example.com",
+        name: "Dana Ortiz",
+    };
+    assert!(matches!(
+        foryou::auto_match(&seen, me, &Default::default(), &[]),
+        foryou::AutoMatch::Matched(_, foryou::LinkMethod::Email)
+    ));
+    let rival = foryou::Person {
+        email: "d@other.example",
+        name: "Dana Ortiz",
+    };
+    assert!(matches!(
+        foryou::auto_match(&seen, me, &Default::default(), &[rival]),
+        foryou::AutoMatch::Conflict(_)
+    ));
+    let declined: std::collections::BTreeSet<String> = ["557058:dana0001".to_string()].into();
+    assert_eq!(
+        foryou::auto_match(&seen, me, &declined, &[]),
+        foryou::AutoMatch::Nothing
+    );
     // A link needs a code signed for the team: no email in it, and another
     // team's code or a changed one is refused before any read.
     let (made, _) = foryou::issue_code(b"k", "TEAM#a", [9, 9, 9, 9, 9]);
@@ -270,8 +301,68 @@ fn email_alone_never_links_an_identity() {
     let used_up = link
         .find("condition_expression(\"attribute_exists(sk) AND expires_at > :now\")")
         .unwrap();
-    let write = link.find("match link(").unwrap();
+    let write = link
+        .find("match link(state, &team, &user, &account, foryou::LinkMethod::Code)")
+        .unwrap();
     assert!(verify < used_up && used_up < write);
+    // An email or name match is made in one place, by the pure rule, with its
+    // method kept; a person's own link displaces a match, never the reverse.
+    assert!(link.contains("foryou::auto_match("));
+    assert!(link.contains("async fn displace_weaker("));
+    assert!(link.contains("displace_weaker(state, team, account, user, method).await;"));
+    // Only the signed code is proof: the actions read that link, never a
+    // match or a pick.
+    assert!(link.contains("pub async fn proven_jira("));
+    // Whose runs and questions a person owns is read from the proven account
+    // too, never from a match or a pick.
+    let page = read("gateway/src/routes/foryou.rs");
+    assert!(page.contains("v.proven_jira()"));
+    assert!(!page.contains("jira_id: v.jira.clone()"));
+    for rel in [
+        "gateway/src/routes/foryou_give.rs",
+        "gateway/src/routes/chat_work_needs.rs",
+    ] {
+        let src = read(rel);
+        assert!(
+            src.contains("foryou_link::proven_jira("),
+            "{rel} needs proof"
+        );
+        assert!(
+            !src.contains("foryou_link::linked_jira("),
+            "{rel} acts on a match"
+        );
+    }
+    assert!(
+        link.contains("p.identity_no.insert(account.clone())"),
+        "Not me is remembered"
+    );
+    // The personal Jira link never reads or writes the team's Jira connection
+    // or installation (only the webhook that proves a team by its own secret
+    // does).
+    for name in [
+        "pub async fn linked_or_matched(",
+        "async fn other_people(",
+        "pub async fn search(",
+        "pub async fn pick(",
+        "pub async fn not_me(",
+        "async fn link(",
+        "async fn displace_weaker(",
+    ] {
+        let at = link.find(name).unwrap_or_else(|| panic!("{name}"));
+        let body = &link[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for forbidden in [
+            "jira_config_table_name",
+            "teams_table_name",
+            "github_install",
+            "forge_secret",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "{name} touches the team's connection ({forbidden})"
+            );
+        }
+    }
     // Chat's "what needs me" reads only the link, never an email match.
     let needs = code("gateway/src/routes/chat_work_needs.rs");
     assert!(needs.contains("src.store.jira_link(src.team, &me.user)"));

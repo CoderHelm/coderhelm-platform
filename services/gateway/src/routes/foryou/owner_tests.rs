@@ -57,6 +57,8 @@ fn person(user: &str, name: &str, email: &str, github: &str, admin: bool) -> Vie
         github: Some(github.into()),
         jira: None,
         jira_name: String::new(),
+        jira_method: String::new(),
+        jira_conflict: None,
         is_admin: admin,
     }
 }

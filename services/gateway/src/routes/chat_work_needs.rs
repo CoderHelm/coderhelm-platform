@@ -1496,7 +1496,7 @@ impl Store for Dynamo<'_> {
     }
 
     async fn jira_link(&self, team: &str, user: &str) -> Option<String> {
-        super::foryou_link::linked_jira(self.state, team, user).await
+        super::foryou_link::proven_jira(self.state, team, user).await
     }
 }
 

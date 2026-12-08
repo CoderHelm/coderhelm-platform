@@ -12,6 +12,22 @@
 //! - `POST /api/foryou/link/jira/not-me` ([`not_me`]): "No" to the "Is this
 //!   you?" suggestion.
 //!
+//! - `GET /api/foryou/link/jira/search` ([`search`]) and
+//!   `POST /api/foryou/link/jira/pick` ([`pick`]): "Change", a search of the
+//!   site's Jira users (those CoderHelm has seen) and the person's own pick.
+//!
+//! A link has a method (`code`, `manual`, `email`, `name`). With no link, the
+//! page matches the person automatically ([`linked_or_matched`],
+//! `common::foryou::auto_match`): by their sign-in email, else by a display
+//! name only one Jira user has. A match is stored with its method, shown as
+//! "Matched as <name> by email" with Change and Not me, and counts as linked
+//! for the sprint list, which is all it opens: the Jira account's name and
+//! tickets assigned to it, for the person who matched it. A wrong match is
+//! corrected by the person; a pick or a code always wins over a match; "Not me"
+//! is remembered so the account is never matched to that person again; one
+//! account is never matched to two people (both are asked "Is this you?").
+//! None of this reads or writes the team's Jira connection.
+//!
 //! The link is kept twice under the team's partition: `FORYOU#JIRA#<user>`
 //! holds the account id, and the account's own `JIRAUSER#<accountId>` row
 //! holds `linked_user`. An account is linked to one person at a time. An
@@ -54,8 +70,28 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The Jira account this user linked themselves, if any.
+/// The Jira account this user is linked to, if any, by any method: enough to
+/// show their sprint, never to act (see [`proven_jira`]).
 pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
+    link_of(state, team, user).await.map(|(a, _)| a)
+}
+
+/// The Jira account this user proved is theirs with the signed code. Only
+/// this one opens actions (starting runs, the needs list); a match or a pick
+/// is enough to show a sprint and nothing more.
+pub async fn proven_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
+    link_of(state, team, user)
+        .await
+        .filter(|(_, m)| m.is_proof())
+        .map(|(a, _)| a)
+}
+
+/// The Jira account this user is linked to and how it was linked.
+pub async fn link_of(
+    state: &AppState,
+    team: &str,
+    user: &str,
+) -> Option<(String, foryou::LinkMethod)> {
     let user = user.strip_prefix("USER#").unwrap_or(user);
     let item = state
         .dynamo
@@ -68,7 +104,99 @@ pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<Str
         .await
         .ok()?
         .item?;
-    Some(get_s(&item, "account_id")).filter(|a| foryou::valid_account_id(a))
+    let account = Some(get_s(&item, "account_id")).filter(|a| foryou::valid_account_id(a))?;
+    Some((account, foryou::LinkMethod::parse(&get_s(&item, "method"))))
+}
+
+/// The person's link, made automatically when they have none and exactly one
+/// Jira user fits. Answers the account, how it was linked, and a Jira user
+/// that fits them and someone else (nobody is linked then).
+pub async fn linked_or_matched(
+    state: &AppState,
+    claims: &Claims,
+    user: &str,
+) -> (Option<String>, String, Option<(String, String)>) {
+    if let Some((a, m)) = link_of(state, &claims.team_id, user).await {
+        return (Some(a), m.as_str().to_string(), None);
+    }
+    let seen = seen_jira_users(state, &claims.team_id).await;
+    if seen.is_empty() {
+        return (None, String::new(), None);
+    }
+    let (prefs, _) = super::foryou::read_prefs(state, &claims.team_id, user).await;
+    let name = super::run_close::profile_name(state, claims)
+        .await
+        .unwrap_or_default();
+    let others = other_people(state, &claims.team_id, user).await;
+    let others_ref: Vec<foryou::Person<'_>> = others
+        .iter()
+        .map(|(e, n)| foryou::Person { email: e, name: n })
+        .collect();
+    let me = foryou::Person {
+        email: &claims.email,
+        name: &name,
+    };
+    match foryou::auto_match(&seen, me, &prefs.identity_no, &others_ref) {
+        foryou::AutoMatch::Matched(u, method) => {
+            match link(state, &claims.team_id, user, &u.account_id, method).await {
+                Ok(()) => {
+                    info!(team_id = %claims.team_id, method = method.as_str(), "For you: Jira account matched automatically");
+                    (
+                        Some(u.account_id.clone()),
+                        method.as_str().to_string(),
+                        None,
+                    )
+                }
+                // Taken between the read and the claim: nobody is linked twice.
+                Err(_) => (None, String::new(), None),
+            }
+        }
+        foryou::AutoMatch::Conflict(u) => {
+            info!(team_id = %claims.team_id, "For you: more than one person fits a Jira account; none linked");
+            (
+                None,
+                String::new(),
+                Some((u.account_id.clone(), u.name.clone())),
+            )
+        }
+        foryou::AutoMatch::Nothing => (None, String::new(), None),
+    }
+}
+
+/// The team's other people (email and display name), for the conflict check.
+async fn other_people(state: &AppState, team: &str, me: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for _ in 0..5 {
+        let Ok(r) = state
+            .dynamo
+            .query()
+            .table_name(&state.config.users_table_name)
+            .key_condition_expression("pk = :p AND begins_with(sk, :u)")
+            .expression_attribute_values(":p", s(team))
+            .expression_attribute_values(":u", s("USER#"))
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+        else {
+            break;
+        };
+        for i in r.items() {
+            let id = get_s(i, "sk");
+            if id.trim_start_matches("USER#") == me.trim_start_matches("USER#") {
+                continue;
+            }
+            if get_s(i, "status") == "invited" {
+                continue;
+            }
+            out.push((get_s(i, "email"), get_s(i, "name")));
+        }
+        match r.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    out
 }
 
 /// POST /api/foryou/link/jira — a one-time code for the Jira app's "Link my
@@ -145,7 +273,7 @@ async fn release_account(state: &AppState, team: &str, account: &str, user: &str
         .table_name(&state.config.settings_table_name)
         .key("pk", s(team))
         .key("sk", s(&common::requester::jira_user_sk(account)))
-        .update_expression("REMOVE #l, linked_at")
+        .update_expression("REMOVE #l, linked_at, link_method")
         .condition_expression("#l = :u")
         .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
         .expression_attribute_values(":u", s(user))
@@ -176,7 +304,141 @@ pub async fn not_me(
         Ok(())
     })
     .await?;
-    Ok(Json(json!({ "ok": true })))
+    // "Not me" to a match CoderHelm made removes it, and the account is never
+    // matched to this person again (identity_no). A link the person made
+    // themselves (a code or a pick) is removed with Unlink.
+    let user = user_of(&claims);
+    let mut removed = false;
+    if let Some((linked, method)) = link_of(&state, &claims.team_id, &user).await {
+        if linked == account && method.is_auto() {
+            state
+                .dynamo
+                .delete_item()
+                .table_name(&state.config.settings_table_name)
+                .key("pk", s(&claims.team_id))
+                .key("sk", s(&foryou::jira_link_sk(&user)))
+                .send()
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "For you: match not removed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
+            release_account(&state, &claims.team_id, &account, &user).await;
+            super::foryou::forget(&state, &claims).await;
+            info!(team_id = %claims.team_id, "For you: a person said Not me to an automatic Jira match");
+            removed = true;
+        }
+    }
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+/// GET /api/foryou/link/jira/search?q= : "Change". The site's Jira users
+/// CoderHelm has seen whose name contains the words or whose email is exactly
+/// the words (no partial probing of addresses), at most
+/// [`SEARCH_MAX`], each with the email shown only as its domain's first
+/// letters, never another person's full address. Takes the person's words
+/// and nothing about who is asking: the session decides that.
+pub async fn search(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    axum::extract::Query(q): axum::extract::Query<SearchQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    let words = q.q.trim().to_lowercase();
+    if words.chars().count() < 2 || words.len() > 80 {
+        return Ok(Json(json!({ "users": [] })));
+    }
+    let me = linked_jira(&state, &claims.team_id, &user_of(&claims)).await;
+    let seen = seen_jira_users(&state, &claims.team_id).await;
+    let users: Vec<Value> = seen
+        .iter()
+        .filter(|u| u.name.to_lowercase().contains(&words) || u.email.to_lowercase() == words)
+        // Taken by another person's own link: not offered. A match CoderHelm
+        // made is offered: a pick takes it.
+        .filter(|u| {
+            u.linked_method.is_empty()
+                || foryou::LinkMethod::parse(&u.linked_method).is_auto()
+                || me.as_deref() == Some(u.account_id.as_str())
+        })
+        .take(SEARCH_MAX)
+        .map(|u| {
+            json!({
+                "account_id": u.account_id,
+                "name": u.name,
+                "email_hint": email_hint(&u.email),
+                "current": me.as_deref() == Some(u.account_id.as_str()),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "users": users })))
+}
+
+pub const SEARCH_MAX: usize = 20;
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: String,
+}
+
+/// `d****@acme.example`: enough to tell two people apart.
+fn email_hint(email: &str) -> String {
+    match email.split_once('@') {
+        Some((l, d)) if !l.is_empty() => {
+            format!("{}***@{d}", l.chars().next().unwrap_or('*'))
+        }
+        _ => String::new(),
+    }
+}
+
+/// POST /api/foryou/link/jira/pick {account_id}: the person says which Jira
+/// user is them. Wins over an automatic match; never takes an account another
+/// person linked themselves, and the signed code wins over it. A pick has no
+/// proof, so it shows that person's sprint and opens no action.
+pub async fn pick(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let account = body["account_id"].as_str().unwrap_or("").trim().to_string();
+    if !foryou::valid_account_id(&account) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"message": "Pick a Jira user from the list."})),
+        );
+    }
+    // Only a Jira user this site has: a person can't link an id made up.
+    let seen = seen_jira_users(&state, &claims.team_id).await;
+    if !seen.iter().any(|u| u.account_id == account) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "That Jira user isn't on this site's list."})),
+        );
+    }
+    let user = user_of(&claims);
+    match link(
+        &state,
+        &claims.team_id,
+        &user,
+        &account,
+        foryou::LinkMethod::Manual,
+    )
+    .await
+    {
+        Ok(()) => {
+            super::foryou::forget(&state, &claims).await;
+            (StatusCode::OK, Json(json!({"linked": true})))
+        }
+        Err(LinkError::Taken) => (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"message": "That Jira user is already linked to another person, who linked it themselves. Ask them to unlink, or use the code from Jira."}),
+            ),
+        ),
+        Err(LinkError::Store) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": "That couldn't be saved. Try again."})),
+        ),
+    }
 }
 
 /// The largest link request taken. The real one is a few hundred bytes.
@@ -399,7 +661,7 @@ pub(crate) async fn link_with_code(
             "That code has expired or was already used. Make a new one on the For you page.",
         );
     }
-    match link(state, &team, &user, &account).await {
+    match link(state, &team, &user, &account, foryou::LinkMethod::Code).await {
         Ok(()) => {
             info!(team_id = %team, "For you: a person linked their Jira account");
             let name = user_name(state, &team, &user).await;
@@ -426,9 +688,25 @@ enum LinkError {
 }
 
 /// Writes both rows. The account row first, claimed only when it is
-/// nobody's or already this user's; then the user's row (a link to another
-/// account is replaced and that account released).
-async fn link(state: &AppState, team: &str, user: &str, account: &str) -> Result<(), LinkError> {
+/// nobody's or already this user's (a match made automatically for someone
+/// else is displaced by a person's own link, never by another match); then
+/// the user's row (a link to another account is replaced and that account
+/// released). The method is kept on both rows and logged.
+async fn link(
+    state: &AppState,
+    team: &str,
+    user: &str,
+    account: &str,
+    method: foryou::LinkMethod,
+) -> Result<(), LinkError> {
+    // A weaker method never overwrites the person's own stronger one on the
+    // same account (a pick of the account a code linked keeps the code).
+    if let Some((held, kept)) = link_of(state, team, user).await {
+        if held == account && kept.rank() > method.rank() {
+            return Ok(());
+        }
+    }
+    displace_weaker(state, team, account, user, method).await;
     let at = chrono::Utc::now().to_rfc3339();
     let claimed = state
         .dynamo
@@ -436,11 +714,12 @@ async fn link(state: &AppState, team: &str, user: &str, account: &str) -> Result
         .table_name(&state.config.settings_table_name)
         .key("pk", s(team))
         .key("sk", s(&common::requester::jira_user_sk(account)))
-        .update_expression("SET #l = :u, linked_at = :t")
+        .update_expression("SET #l = :u, linked_at = :t, link_method = :m")
         .condition_expression("attribute_not_exists(#l) OR #l = :u")
         .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
         .expression_attribute_values(":u", s(user))
         .expression_attribute_values(":t", s(&at))
+        .expression_attribute_values(":m", s(method.as_str()))
         .send()
         .await;
     if let Err(e) = claimed {
@@ -461,6 +740,7 @@ async fn link(state: &AppState, team: &str, user: &str, account: &str) -> Result
         .item("sk", s(&foryou::jira_link_sk(user)))
         .item("account_id", s(account))
         .item("linked_at", s(&at))
+        .item("method", s(method.as_str()))
         .send()
         .await
         .map_err(|e| {
@@ -470,7 +750,55 @@ async fn link(state: &AppState, team: &str, user: &str, account: &str) -> Result
     if let Some(old) = before.filter(|o| o != account) {
         release_account(state, team, &old, user).await;
     }
+    info!(team_id = %team, method = method.as_str(), "Jira link made");
     Ok(())
+}
+
+/// A stronger link takes an account a weaker one holds: a code over a pick
+/// over a match. The holder's rows go, so they see "Not linked" and an "Is
+/// this you?" again. An equal or stronger link is left alone.
+async fn displace_weaker(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    user: &str,
+    method: foryou::LinkMethod,
+) {
+    let Some(row) = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+    else {
+        return;
+    };
+    let holder = get_s(&row, foryou::FIELD_LINKED_USER);
+    if holder.is_empty()
+        || holder == user
+        || foryou::LinkMethod::parse(&get_s(&row, "link_method")).rank() >= method.rank()
+    {
+        return;
+    }
+    // Only the holder's row that still names this account: a pick made in
+    // between is kept.
+    let _ = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&foryou::jira_link_sk(&holder)))
+        .condition_expression("account_id = :a")
+        .expression_attribute_values(":a", s(account))
+        .send()
+        .await;
+    release_account(state, team, account, &holder).await;
+    info!(team_id = %team, "Jira link: a weaker link was replaced by a stronger one");
 }
 
 async fn user_name(state: &AppState, team: &str, user: &str) -> Option<String> {
@@ -517,6 +845,13 @@ pub async fn seen_jira_users(state: &AppState, team: &str) -> Vec<foryou::SeenJi
                 name: get_s(i, "name"),
                 email: get_s(i, "email"),
                 linked: !get_s(i, foryou::FIELD_LINKED_USER).is_empty(),
+                linked_method: if get_s(i, foryou::FIELD_LINKED_USER).is_empty() {
+                    String::new()
+                } else {
+                    foryou::LinkMethod::parse(&get_s(i, "link_method"))
+                        .as_str()
+                        .to_string()
+                },
                 seen_on: i
                     .get("seen_on")
                     .and_then(|v| v.as_ss().ok())
