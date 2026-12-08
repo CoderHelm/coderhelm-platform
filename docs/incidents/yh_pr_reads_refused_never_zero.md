@@ -1,0 +1,5 @@
+# yh. `yh_pr_reads_refused_never_zero`
+
+**What happened:** The Pull requests overview's Review health said that of 56 merged pull requests in 7 days, 13 were human-approved, 6 AI-reviewed only and 37 had no review. GitHub's GraphQL had refused the `reviews`, `latestOpinionatedReviews`, `commits` and `baseRef` fields for that installation, so every pull request arrived with no reviews at all and "no reviews data" was counted as "No review". The checks, the branch rules and the people behind the numbers were just as unread.
+
+**The guarantee:** A field GitHub refuses is read from REST (reviews from `GET /pulls/{n}/reviews`, the head's checks from check runs and statuses, the base branch's rule from the protection endpoint), only for pull requests that changed, and the overview's numbers are then the same as when GraphQL answers. When REST refuses too, the number is "Not available" with a count of the repos and pull requests and the permission to add: never 0, never "No review", and never what makes a verdict Slipping or At risk. A bot is a bot whichever way GitHub spells its login.

@@ -1409,6 +1409,7 @@ mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
 pub mod pr_records;
+pub mod pr_rest_fill;
 mod pr_risk;
 pub mod pr_watch;
 pub mod preview;

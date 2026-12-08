@@ -24,6 +24,7 @@ use common::pr_record;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use super::pr_rest_fill::Filler;
 use crate::clients::github::GitHubClient;
 use crate::clients::github_budget::SweepGate;
 use crate::WorkerState;
@@ -276,8 +277,23 @@ async fn sync_team(
             return;
         }
     };
+    let mut filler = Filler::new(state, installation_id, &github);
+    // The records held, so a pull request GitHub says did not change since
+    // its reviews were read from REST is not read again.
+    let held: std::collections::HashMap<String, pr_record::PrRecord> =
+        match pr_record::all(&state.dynamo, table, team_id).await {
+            Ok(v) => v
+                .into_iter()
+                .map(|r| (format!("{}#{}", r.repo.to_ascii_lowercase(), r.number), r))
+                .collect(),
+            Err(_) => Default::default(),
+        };
+    // Why GitHub's search left fields out: the first error of each, for the
+    // log, so a permission is told from a read too heavy to finish.
+    let mut why: std::collections::BTreeMap<String, String> = Default::default();
     for owner in owners.clone() {
         let mut seen: HashSet<String> = HashSet::new();
+        let mut page_size = 30u32;
         let mut complete = false;
         // Every page answered whole: only then may the listing prune.
         let mut whole = true;
@@ -288,13 +304,18 @@ async fn sync_team(
             if !gate.allows(state, installation_id, 1).await {
                 break;
             }
-            let vars = json!({"q": pr_record::search_text(&owner, as_org), "after": after});
+            let vars = json!({"q": pr_record::search_text(&owner, as_org), "after": after, "first": page_size});
             // Before the read: an event recorded after this moment is newer
             // than anything the page says.
             let read_at = chrono::Utc::now().timestamp();
             let query = pr_record::search_query(&refused);
-            let data = match github.graphql_read_partial(&query, vars).await {
+            let mut data = match github.graphql_read_partial(&query, vars).await {
                 Ok((mut d, errors)) => {
+                    note_errors(&errors, &mut why);
+                    if errors.iter().any(|e| pr_record::error_kind(e) == "timeout") {
+                        // Too heavy for GitHub to finish: smaller pages.
+                        page_size = 10;
+                    }
                     let lost = pr_record::strip_refused(&mut d, &errors);
                     let new: Vec<String> = lost.difference(&refused).cloned().collect();
                     let nulled = d["search"]["nodes"]
@@ -324,15 +345,23 @@ async fn sync_team(
             page += 1;
             report.pages += 1;
             let now = chrono::Utc::now().timestamp();
-            for node in data["search"]["nodes"].as_array().into_iter().flatten() {
-                let repo = node["repository"]["nameWithOwner"].as_str().unwrap_or("");
+            for node in data["search"]["nodes"].as_array_mut().into_iter().flatten() {
+                let repo = node["repository"]["nameWithOwner"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let repo = repo.as_str();
                 let Some(number) = node["number"].as_u64() else {
                     continue;
                 };
                 if !keep.contains(&repo.to_ascii_lowercase()) {
                     continue;
                 }
-                seen.insert(format!("{}#{number}", repo.to_ascii_lowercase()));
+                let held_key = format!("{}#{number}", repo.to_ascii_lowercase());
+                // What the search left out, from REST.
+                filler.fill(gate, node, held.get(&held_key), None).await;
+                let node = &*node;
+                seen.insert(held_key);
                 let written =
                     pr_record::update(&state.dynamo, table, team_id, repo, number, now, |r| {
                         r.apply_node(node, read_at, now)
@@ -421,6 +450,10 @@ async fn sync_team(
         written = report.written - written_before,
         complete = all_complete,
         fields_unavailable = %refused.iter().cloned().collect::<Vec<_>>().join(","),
+        why = %why.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; "),
+        rest_calls = filler.done.calls,
+        rest_refused = %filler.done.refused.iter().copied().collect::<Vec<_>>().join(","),
+        token_lacks = %lacking_permissions(installation_id).join(","),
         "Pull request sync: team read"
     );
     if tracking && all_complete {
@@ -443,9 +476,61 @@ async fn sync_team(
             &keep,
             gate,
             report,
+            &mut filler,
         )
         .await;
     }
+    // Reviews of the last eight weeks' closed pull requests never read.
+    super::pr_rest_fill::repair_history(state, team_id, &mut filler, gate).await;
+}
+
+/// Pure: GitHub's errors for the search, each field once with its kind and
+/// message (the first one read), for the log.
+fn note_errors(errors: &[Value], why: &mut std::collections::BTreeMap<String, String>) {
+    for e in errors {
+        let path: Vec<String> = e["path"]
+            .as_array()
+            .map(|p| {
+                p.iter()
+                    .skip(3)
+                    .filter(|x| x.is_string())
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let key = match path.as_slice() {
+            [] => "search".to_string(),
+            [f] => f.clone(),
+            [f, .., leaf] => format!("{f}.{leaf}"),
+        };
+        why.entry(key).or_insert_with(|| {
+            let msg: String = e["message"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            format!("{} ({msg})", pr_record::error_kind(e))
+        });
+    }
+}
+
+/// The permissions the installation's token lacks that the pull request
+/// reads use, for the log: what the page tells an admin to add.
+fn lacking_permissions(installation_id: u64) -> Vec<&'static str> {
+    let Some(have) = common::github_grants::token_permissions(installation_id) else {
+        return Vec::new();
+    };
+    [
+        "pull_requests",
+        "contents",
+        "checks",
+        "statuses",
+        "administration",
+    ]
+    .into_iter()
+    .filter(|p| !have.contains_key(*p))
+    .collect()
 }
 
 /// The first read ended with nothing to read: done, with why, so the page
@@ -537,6 +622,7 @@ async fn backfill_owner(
     keep: &HashSet<String>,
     gate: &mut SweepGate,
     report: &mut SweepReport,
+    filler: &mut Filler<'_>,
 ) {
     use common::pr_history::{self, Backfill, BACKFILL_MONTHS};
     let table = &state.config.settings_table_name;
@@ -582,8 +668,8 @@ async fn backfill_owner(
             break;
         }
         let q = pr_record::closed_search_text(owner, as_org, &from, &to);
-        let vars = json!({"q": q, "after": b.cursor});
-        let data = match github
+        let vars = json!({"q": q, "after": b.cursor, "first": 30});
+        let mut data = match github
             .graphql_read_partial(&pr_record::search_query(&refused), vars)
             .await
         {
@@ -629,11 +715,28 @@ async fn backfill_owner(
         pages += 1;
         b.pages += 1;
         report.pages += 1;
-        for node in data["search"]["nodes"].as_array().into_iter().flatten() {
-            let repo = node["repository"]["nameWithOwner"].as_str().unwrap_or("");
+        for node in data["search"]["nodes"].as_array_mut().into_iter().flatten() {
+            let repo = node["repository"]["nameWithOwner"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let repo = repo.as_str();
             if !keep.contains(&repo.to_ascii_lowercase()) {
                 continue;
             }
+            // Reviews the search left out, from REST, unless the row already
+            // holds them.
+            if !pr_record::node_lacks(node).is_empty() {
+                let known = match node["number"].as_u64() {
+                    Some(n) => pr_history::load(&state.dynamo, table, team_id, repo, n)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                filler.fill(gate, node, None, known.as_ref()).await;
+            }
+            let node = &*node;
             let Some(h) = pr_history::history_of_node(repo, node, now) else {
                 continue;
             };

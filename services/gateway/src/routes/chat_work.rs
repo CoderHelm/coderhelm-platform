@@ -65,7 +65,7 @@ pub struct Found {
 
 /// At most `max` characters, on one line when short.
 pub fn clip(text: &str, max: usize) -> String {
-    common::rendered::clip(text, max + 1)
+    common::rendered::clip(&common::rendered::strip_ansi(text), max + 1)
 }
 
 /// Words of a title search: lower case, no punctuation, no little words.
