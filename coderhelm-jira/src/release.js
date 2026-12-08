@@ -7,7 +7,28 @@
 
 const api = require("@forge/api");
 const { storage, route } = api;
-const { jqlFor, mineJql, issueOf, MAX_SEARCH, MAX_MINE, sprintJql, fieldIds, sprintIssueOf, sprintFields, MAX_SPRINT, giveRequest, labelSteps } = require("./issues");
+const {
+  jqlFor,
+  mineJql,
+  issueOf,
+  MAX_SEARCH,
+  MAX_MINE,
+  sprintJql,
+  fieldIds,
+  sprintIssueOf,
+  sprintFields,
+  MAX_SPRINT,
+  giveRequest,
+  labelSteps,
+  projectKeys,
+  teamSprintJql,
+  teamIssueOf,
+  teamFields,
+  linkRequest,
+  existingBlockLink,
+  MAX_TEAM_PAGES,
+  TEAM_PAGE_SIZE,
+} = require("./issues");
 
 const json = (statusCode, obj) => ({
   statusCode,
@@ -160,11 +181,154 @@ async function giveHandler(give) {
   return json(200, { given: { ok: true, key: req.key } });
 }
 
+// ── The team's sprint or board (CoderHelm's Course page) ────────────────────
+
+/** One page of a JQL search, with each issue's changelog (when it entered its status). */
+async function searchPage(jql, ids, pageToken) {
+  const body = { jql, maxResults: TEAM_PAGE_SIZE, fields: teamFields(ids), expand: "changelog" };
+  if (pageToken) body.nextPageToken = pageToken;
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) return { ok: false, status: res.status, issues: [], next: "" };
+  const found = await res.json();
+  return { ok: true, issues: (found && found.issues) || [], next: (found && !found.isLast && found.nextPageToken) || "" };
+}
+
+/** Every issue a JQL finds, in bounded pages; `truncated` when more were left. */
+async function searchBounded(jql, ids) {
+  const issues = [];
+  let token = "";
+  for (let page = 0; page < MAX_TEAM_PAGES; page++) {
+    const r = await searchPage(jql, ids, token);
+    if (!r.ok) return { ok: false, status: r.status, issues, truncated: false };
+    issues.push(...r.issues);
+    token = r.next;
+    if (!token) return { ok: true, issues, truncated: false };
+  }
+  return { ok: true, issues, truncated: true };
+}
+
+/**
+ * The team's board for Course: the unfinished issues of the team's projects in
+ * the open sprint (or one sprint by id), or, for a project with no sprints,
+ * the unfinished issues on its board. One JQL, read-only, the scopes the app
+ * already has. { kind: "auto" } tries the sprint first and falls back to the
+ * board when the projects have no sprint.
+ */
+async function teamSprintHandler(req) {
+  const projects = projectKeys(req && req.projects);
+  if (!projects.length) {
+    return json(200, { issues: [], team_sprint: { found: false, why: "no Jira projects were sent" } });
+  }
+  const ids = await siteFields();
+  const wanted = req.kind === "kanban" ? "kanban" : "scrum";
+  const auto = req.kind !== "kanban" && req.kind !== "scrum";
+  let kind = wanted;
+  let jql = teamSprintJql(projects, kind, req.sprint_id);
+  if (!jql) return json(200, { issues: [], team_sprint: { found: false, why: "the sprint id was not a number" } });
+  let read = await searchBounded(jql, ids);
+  if (!read.ok) {
+    return json(200, { issues: [], team_sprint: { found: false, why: `Jira answered ${read.status} to the sprint search` } });
+  }
+  if (auto && read.issues.length === 0) {
+    kind = "kanban";
+    jql = teamSprintJql(projects, kind, null);
+    read = await searchBounded(jql, ids);
+    if (!read.ok) {
+      return json(200, { issues: [], team_sprint: { found: false, why: `Jira answered ${read.status} to the board search` } });
+    }
+  }
+  const issues = read.issues.map((raw) => teamIssueOf(raw, ids));
+  const sprint = issues.map((i) => i.sprint).find(Boolean) || null;
+  return json(200, {
+    issues,
+    team_sprint: {
+      found: true,
+      kind,
+      sprint,
+      projects,
+      truncated: read.truncated,
+      points_field: Boolean(ids.points),
+      sprint_field: Boolean(ids.sprint),
+    },
+  });
+}
+
+/**
+ * The boards a team's projects make: one per project, scrum when the project
+ * has an open sprint, else kanban. Without Jira Software's scope the app can't
+ * list boards, so a board here is a project.
+ */
+async function boardsHandler(req) {
+  const projects = projectKeys(req && req.projects);
+  const boards = [];
+  for (const key of projects) {
+    let name = key;
+    const proj = await api.asApp().requestJira(route`/rest/api/3/project/${key}`).catch(() => null);
+    if (proj && proj.ok) name = ((await proj.json()) || {}).name || key;
+    const jql = teamSprintJql([key], "scrum", null);
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ jql, maxResults: 1, fields: ["summary"] }),
+    });
+    boards.push({ id: key, name, kind: res.ok && ((await res.json()).issues || []).length ? "scrum" : "kanban", read: res.ok });
+  }
+  return json(200, { issues: [], team_sprint: { found: true, boards } });
+}
+
+/** One issue with its links, or null. */
+async function readLinks(key) {
+  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${key}?fields=issuelinks`);
+  return res.ok ? await res.json() : null;
+}
+
+/**
+ * "Blocks" link write (an order rule a person added in Course): `blocker`
+ * blocks `blocked`. Written once: a link already there is left as it is.
+ * Uses the write scope the app already has, like "relates to".
+ */
+async function linkHandler(link) {
+  const req = linkRequest(link);
+  if (!req) return json(200, { link: { ok: false, why: "the request was not two different issue keys" } });
+  const have = await readLinks(req.blocked);
+  if (!have) return json(200, { link: { ok: false, why: `${req.blocked} couldn't be read` } });
+  if (existingBlockLink(have, req.blocker)) return json(200, { link: { ok: true, existed: true } });
+  const res = await api.asApp().requestJira(route`/rest/api/3/issueLink`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    // The inward side "is blocked by" the outward side's issue.
+    body: JSON.stringify({ type: { name: "Blocks" }, inwardIssue: { key: req.blocked }, outwardIssue: { key: req.blocker } }),
+  });
+  if (!res.ok) return json(200, { link: { ok: false, why: `Jira answered ${res.status} when linking` } });
+  return json(200, { link: { ok: true, existed: false } });
+}
+
+/** Takes the "Blocks" link `blocker` has to `blocked` away (a rule a person removed). */
+async function unlinkHandler(unlink) {
+  const req = linkRequest(unlink);
+  if (!req) return json(200, { unlink: { ok: false, why: "the request was not two different issue keys" } });
+  const have = await readLinks(req.blocked);
+  if (!have) return json(200, { unlink: { ok: false, why: `${req.blocked} couldn't be read` } });
+  const found = existingBlockLink(have, req.blocker);
+  if (!found) return json(200, { unlink: { ok: true, existed: false } });
+  if (!/^\d{1,12}$/.test(found.id)) return json(200, { unlink: { ok: false, why: "the link had no usable id" } });
+  const res = await api.asApp().requestJira(route`/rest/api/3/issueLink/${found.id}`, { method: "DELETE" });
+  if (!res.ok) return json(200, { unlink: { ok: false, why: `Jira answered ${res.status} when unlinking` } });
+  return json(200, { unlink: { ok: true, existed: true } });
+}
+
 /**
  * POST { forge_secret, keys: ["ABC-1", ...] } or { forge_secret, query: "words" }
  * or { forge_secret, mine: { account_id?, email? } }
  * or { forge_secret, sprint: { account_id } }
  * or { forge_secret, give: { key, label, account_id } }
+ * or { forge_secret, team_sprint: { projects, kind?, sprint_id? } } (Course's board)
+ * or { forge_secret, team_sprint: { projects, boards: true } }
+ * or { forge_secret, link: { blocker, blocked } } or { forge_secret, unlink: { blocker, blocked } }
  * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, links}] }
  *
  * By keys: each issue the app can read (release notes, Chat). By query: the
@@ -179,6 +343,11 @@ exports.getIssuesHandler = async (request) => {
     if (body.mine && typeof body.mine === "object") return await mineHandler(body.mine);
     if (body.sprint && typeof body.sprint === "object") return await sprintHandler(body.sprint);
     if (body.give && typeof body.give === "object") return await giveHandler(body.give);
+    if (body.team_sprint && typeof body.team_sprint === "object") {
+      return body.team_sprint.boards ? await boardsHandler(body.team_sprint) : await teamSprintHandler(body.team_sprint);
+    }
+    if (body.link && typeof body.link === "object") return await linkHandler(body.link);
+    if (body.unlink && typeof body.unlink === "object") return await unlinkHandler(body.unlink);
     let keys = (Array.isArray(body.keys) ? body.keys : [])
       .filter((k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k))
       .slice(0, 50);

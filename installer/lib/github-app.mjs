@@ -86,6 +86,7 @@ export const EVENTS = [
   "check_run",
   "check_suite",
   "workflow_run",
+  "deployment_status",
   "repository",
   "dependabot_alert",
   "security_advisory",
@@ -93,9 +94,10 @@ export const EVENTS = [
 
 /**
  * Events a new app subscribes to that CoderHelm works without (security
- * fixes): an app created before them is warned, not failed.
+ * fixes, and Course's deploy tracking): an app created before them is warned,
+ * not failed.
  */
-export const OPTIONAL_EVENTS = ["dependabot_alert", "security_advisory"];
+export const OPTIONAL_EVENTS = ["dependabot_alert", "security_advisory", "deployment_status"];
 
 /** The manifest GitHub registers the app from. */
 export function buildManifest({ publicUrl, name, redirectUrl }) {

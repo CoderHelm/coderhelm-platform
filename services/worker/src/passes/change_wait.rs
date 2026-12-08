@@ -165,6 +165,20 @@ pub async fn begin(
     }
     usage.mark_recorded(&delta);
     info!(run_id, dependency = %dep.label(), "Waiting for another change to merge");
+    // The wait is one kind of order rule: written beside the person's rules
+    // so Course shows it and refuses a rule that would close a loop with it.
+    // The wait itself is unchanged whether or not this is written.
+    if dep.rule_id.is_empty() {
+        let now = chrono::Utc::now().timestamp();
+        if let Some(rule) = common::order_rules::from_dependency(&msg.ticket_id, &dep, now) {
+            if let Err(e) =
+                common::order_rules::add(&super::order_gate::rules(state), &msg.team_id, rule, &[])
+                    .await
+            {
+                info!(run_id, error = %e.message(), "The wait is not kept as an order rule");
+            }
+        }
+    }
     if !told {
         add_progress_note(state, &msg.team_id, run_id, &line).await;
         tell_ticket(state, msg, &line, "Waiting for another change").await;
@@ -419,8 +433,9 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
     let team_id = s(item, "team_id");
     let run_id = s(item, "run_id");
     let mut dep = Dependency::from_json(s(item, cw::FIELD))?;
+    let by_rule = !dep.rule_id.is_empty();
     // A pull request that wasn't open when the wait began: its run's now.
-    if dep.pr == 0 && !dep.ticket.is_empty() {
+    if !by_rule && dep.pr == 0 && !dep.ticket.is_empty() {
         if let Some(w) = other_work(state, team_id, std::slice::from_ref(&dep.ticket))
             .await
             .into_iter()
@@ -439,7 +454,7 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
     )
     .ok()?;
     let pr = match dep.repo.split_once('/') {
-        Some((o, r)) if dep.pr > 0 => gh.get_pull_request(o, r, dep.pr).await.ok(),
+        Some((o, r)) if !by_rule && dep.pr > 0 => gh.get_pull_request(o, r, dep.pr).await.ok(),
         _ => None,
     };
     let pr_state = pr.as_ref().map(|p| {
@@ -448,17 +463,21 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             p["merged"].as_bool().unwrap_or(false),
         )
     });
-    let dep_status = if dep.run_id.is_empty() {
+    let dep_status = if by_rule || dep.run_id.is_empty() {
         None
     } else {
         record(state, team_id, &dep.run_id)
             .await
             .map(|r| s(&r, "status").to_string())
     };
-    let settled = cw::settle(
-        pr_state.as_ref().map(|(st, m)| (st.as_str(), *m)),
-        dep_status.as_deref(),
-    );
+    let settled = if by_rule {
+        order_settle(state, item).await
+    } else {
+        cw::settle(
+            pr_state.as_ref().map(|(st, m)| (st.as_str(), *m)),
+            dep_status.as_deref(),
+        )
+    };
     let resend = super::recover::resend_for(item)?;
     let super::recover::Resend::Ticket(mut next) = resend else {
         return None;
@@ -511,10 +530,14 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             }
             super::plan::unmark_plan_run(state, &next).await;
             super::checkpoint_back_to_plan(state, team_id, run_id).await;
-            let line = format!(
-                "{} merged: planning again against the new base and going on",
-                dep.label()
-            );
+            let line = if by_rule {
+                "What this ticket waited on is done: the run starts now".to_string()
+            } else {
+                format!(
+                    "{} merged: planning again against the new base and going on",
+                    dep.label()
+                )
+            };
             let body = serde_json::to_string(&crate::models::WorkerMessage::Ticket(*next)).ok()?;
             let sent = state
                 .sqs
@@ -531,6 +554,29 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             Some(sent)
         }
     }
+}
+
+/// Where a run held by order rules stands: its ticket's binding rules, read
+/// again now (a rule met or removed releases it; one still unmet keeps the
+/// line on the run page current).
+async fn order_settle(state: &WorkerState, item: &HashMap<String, AttributeValue>) -> Settled {
+    let team_id = s(item, "team_id");
+    let held = super::order_gate::start_blockers(
+        state,
+        team_id,
+        n(item, "installation_id"),
+        s(item, "ticket_id"),
+    )
+    .await;
+    if held.is_empty() {
+        return Settled::Merged;
+    }
+    let line = super::order_gate::wait_line(&held);
+    if s(item, "error_message") != line {
+        let run_id = s(item, "run_id");
+        set_line(state, team_id, run_id, &line).await;
+    }
+    Settled::Waiting
 }
 
 async fn set_line(state: &WorkerState, team_id: &str, run_id: &str, line: &str) {

@@ -7,5 +7,7 @@
   { "since": "6.10.0", "feature": "threaded replies", "commit": "e9f25b6d" },
   { "since": "7.1.0", "feature": "open sprint for For you", "commit": "29dc1560" },
   { "since": "7.1.0", "feature": "Link my CoderHelm account", "commit": "29dc1560" },
-  { "since": "7.1.0", "feature": "Give to CoderHelm from For you", "commit": "29dc1560" }
+  { "since": "7.1.0", "feature": "Give to CoderHelm from For you", "commit": "29dc1560" },
+  { "since": "7.2.0", "feature": "team sprint and board for Course", "commit": "course-engine" },
+  { "since": "7.2.0", "feature": "Blocks links for Course", "commit": "course-engine" }
 ]

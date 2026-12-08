@@ -210,8 +210,10 @@ pub const OPTIONAL_PERMISSIONS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Events a new app subscribes to that CoderHelm works without (security
-/// fixes; installer/lib/github-app.mjs OPTIONAL_EVENTS): warned, never failed.
-pub const OPTIONAL_EVENTS: &[&str] = &["dependabot_alert", "security_advisory"];
+/// fixes, and Course's deploy tracking; installer/lib/github-app.mjs
+/// OPTIONAL_EVENTS): warned, never failed.
+pub const OPTIONAL_EVENTS: &[&str] =
+    &["dependabot_alert", "security_advisory", "deployment_status"];
 
 /// The webhook events the gateway handles.
 pub const REQUIRED_EVENTS: &[&str] = &[
@@ -415,12 +417,21 @@ pub fn github_permissions(app: &Value) -> Check {
                 .map(|e| format!("the {e} event")),
         );
         if !optional.is_empty() {
-            if OPTIONAL_EVENTS.iter().any(|e| !events.contains(e))
+            if ["dependabot_alert", "security_advisory"]
+                .iter()
+                .any(|e| !events.contains(e))
                 && !why.iter().any(|w| w.starts_with("Security fixes"))
             {
                 why.push(
                     "Security fixes work without the dependabot_alert and security_advisory \
                      events, reading the sources on their daily check instead.",
+                );
+            }
+            if !events.contains(&"deployment_status") {
+                why.push(
+                    "Course sees where each change is deployed from deploy workflow runs alone, \
+                     without the deployment_status event; it needs the event to see deploys that \
+                     report through GitHub deployments.",
                 );
             }
             return Check::not_ok(

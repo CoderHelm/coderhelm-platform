@@ -2002,6 +2002,29 @@ async fn merge(
             return Ok(Next::Stop);
         }
     }
+    // Course: a deploy rule on this pull request's ticket holds the merge
+    // (and the queue entry) until the ticket it goes after is deployed. The
+    // gate reads again on the slow timer and on every deploy event's check.
+    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await {
+        info!(pr = msg.pr_number, held = %held, "await-merge: held to deploy order");
+        lines.push((Mark::Waiting, held.clone()));
+        set_state(
+            state,
+            msg,
+            common::merge_gate::STATE_HELD_DEPLOY_ORDER,
+            &held,
+        )
+        .await;
+        let body = render_status(
+            &msg.head_sha,
+            &msg.base_branch,
+            &lines,
+            None,
+            Some(&control_url(state, msg, Control::Stop)),
+        );
+        publish_status(state, github, msg, record, &body).await;
+        return Ok(Next::Recheck);
+    }
     // A base branch with a merge queue: the queue tests the pull request
     // merged with the base and every entry ahead of it, and merges it once
     // those checks pass. CoderHelm adds it to the queue and reads the

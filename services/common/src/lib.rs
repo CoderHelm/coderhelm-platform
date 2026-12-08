@@ -337,6 +337,8 @@ pub mod conversation;
 pub mod conversation_io;
 /// Course: the contract between the engine and the brain that reads the code.
 pub mod course_model;
+/// What is known about a ticket's work (merged, deployed) for judging rules.
+pub mod course_state;
 pub mod decision_log;
 pub mod deploy_stats;
 /// Flaky or broken: whose failure a red check is, and the repository's
@@ -358,6 +360,9 @@ pub mod jira_text;
 pub mod lockfile_sync;
 /// Anthropic API or Amazon Bedrock, and Bedrock's model ids.
 pub mod model_provider;
+/// The one store of order between tickets: plan waits, change waits, Jira
+/// links and Course's own rules.
+pub mod order_rules;
 /// Files a run keeps as its outputs (reports, tables, snapshots).
 pub mod outputs;
 pub mod person_gate;

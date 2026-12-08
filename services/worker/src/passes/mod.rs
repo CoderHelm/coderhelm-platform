@@ -1384,6 +1384,8 @@ pub mod onboard;
 pub mod one_run;
 pub mod open_pr_choice;
 pub mod ops_tools;
+/// A run about to start, under the team's order rules (Course).
+pub mod order_gate;
 pub mod outcome;
 pub mod outcome_learning;
 pub mod outside_exec;
@@ -1658,6 +1660,12 @@ pub async fn orchestrate_ticket(
         }
         release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
         return Err(reason.into());
+    }
+
+    // The team's order rules (Course): a ticket that starts after another
+    // change waits like any run waiting on a change, and goes on by itself.
+    if !is_continuation && order_gate::hold(state, &msg, &run_id, &usage).await {
+        return Ok(());
     }
 
     match tokio::time::timeout(
