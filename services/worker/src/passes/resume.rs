@@ -5059,6 +5059,16 @@ async fn run_fix_round(
     if round.base_sha.is_empty() {
         round.base_sha = super::round::branch_head(&ctx.github, pr.owner, pr.repo, pr.branch).await;
     }
+    // The gate every round passes: the same findings on the same commit
+    // round after round, or a pull request nobody has touched for days,
+    // hand the run to a person instead of taking another round
+    // (`round_gate`). A round already working (a later step of it) was
+    // admitted when it started.
+    if round.wip_branch.is_empty()
+        && super::round_gate::stopped(state, &msg.team_id, &msg.run_id, &round).await
+    {
+        return Ok(RoundEnd::Parked);
+    }
     // The round writes to its own WIP branch, never the pull request's: a
     // continuing round picks up the one it has.
     let continuing = !round.wip_branch.is_empty();
