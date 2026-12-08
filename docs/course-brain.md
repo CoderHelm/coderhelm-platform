@@ -98,8 +98,8 @@ A pair is skipped when a rule between them exists. A pair that contradicts a
 person's rule, closes a loop with binding rules, or where each item uses what
 the other adds, gets no rule and is reported in `refused` with why. Output order
 is fixed, so the same facts give the same rules. Every rule carries evidence
-lines naming the repository, the file and the fact on both ends ("ACME-239 adds
-column orders.delivery_window in db/migrations/0042.sql", "ACME-247 uses column
+lines naming the repository, the file and the fact on both ends ("ABC-123 adds
+column orders.delivery_window in db/migrations/0042.sql", "PROJ-123 uses column
 orders.delivery_window in api/orders/list.ts").
 
 ## Stuck, with thresholds learned per team
