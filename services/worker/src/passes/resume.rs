@@ -5881,7 +5881,11 @@ pub(crate) async fn start_conflict_round(
 /// again in a fresh step against the base's newest head while that makes
 /// progress (`after_refused`). Only when both sides changed the same lines
 /// with incompatible intent, and the model's merge of them was refused on
-/// both tries, is a person asked: one question with the two versions.
+/// both tries, or the lines are too many to put to a model at all, is a
+/// person asked: one question with the two versions. A refusal the model
+/// had its say in is not tried again: the same three versions end the same
+/// way, and they are kept so no later round asks about them
+/// (`merge3::Refusals`).
 #[allow(clippy::too_many_arguments)]
 async fn run_conflict_round(
     state: &WorkerState,
@@ -6012,11 +6016,15 @@ async fn run_conflict_round(
             RoundEnd::Incomplete
         }
         AfterRefused::Stop(why) => {
-            let own = common::person_only::OwnProblem {
-                subject: common::person_only::OwnSubject::Tooling,
-                text: why.clone(),
-            };
-            super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+            // A refusal known from an earlier round was recorded then: the
+            // round ends on it, and nothing is alerted twice.
+            if refused.again != super::merge3::Again::Known {
+                let own = common::person_only::OwnProblem {
+                    subject: common::person_only::OwnSubject::Tooling,
+                    text: why.clone(),
+                };
+                super::own_problems::record(state, &msg.team_id, &msg.run_id, &own).await;
+            }
             super::round::finish_incomplete(state, &msg.team_id, &msg.run_id, &gh, round, &why)
                 .await;
             RoundEnd::Incomplete
@@ -6061,7 +6069,10 @@ impl std::fmt::Debug for AfterRefused {
 /// base's head moved since the last try, `Round::stepped`) and under the
 /// round's ceiling (`Round::may_continue`). Out of tries, a contested hunk
 /// is one question to a person (a typed `PersonOnly`); anything else stops
-/// as CoderHelm's own problem.
+/// as CoderHelm's own problem. A refusal no other try can change
+/// (`Refused::settled`: the model's merge was refused, a hunk is too large
+/// to ask about, or the same three versions were refused before) is out of
+/// tries at once: a fresh step would ask nothing new.
 pub(crate) fn after_refused(
     round: &run_round::Round,
     refused: &super::merge3::Refused,
@@ -6069,15 +6080,22 @@ pub(crate) fn after_refused(
     base: &str,
 ) -> AfterRefused {
     let next = round.stepped(base_head).parked(true);
-    if next.may_continue() {
+    if !refused.settled() && next.may_continue() {
         return AfterRefused::Retry(next);
     }
-    let tries = next.attempt - 1;
-    let own = format!(
-        "the merge of `{base}` failed its checks on all {tries} tries, so nothing was pushed and \
-         the branch is unchanged ({})",
-        common::truncate_str(&refused.why, 400)
-    );
+    let why = common::truncate_str(&refused.why, 400);
+    let own = if refused.settled() {
+        format!(
+            "the merge of `{base}` can't be made from the two sides as they stand, so nothing \
+             was pushed and the branch is unchanged ({why})"
+        )
+    } else {
+        let tries = next.attempt - 1;
+        format!(
+            "the merge of `{base}` failed its checks on all {tries} tries, so nothing was \
+             pushed and the branch is unchanged ({why})"
+        )
+    };
     let Some(c) = &refused.contested else {
         return AfterRefused::Stop(own);
     };
@@ -6099,18 +6117,32 @@ pub(crate) fn contested_question(
          this branch's version (A), keep `{base}`'s version (B), or combine them?"
     );
     let question = common::person_only::admit(common::person_only::Want::ProductDecision, &ask)?;
-    let block = |text: &str| {
+    // Each side as a person is shown it: a long one by its first lines,
+    // with how many there are in all.
+    let block = |text: &str, lines: usize| {
         let fence = if text.contains("```") { "~~~~" } else { "```" };
-        format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
+        let shown = text.lines().count();
+        let more = if lines > shown {
+            format!("\n\n(the first {shown} of {lines} lines)")
+        } else {
+            String::new()
+        };
+        format!("{fence}\n{}\n{fence}{more}", text.trim_end_matches('\n'))
+    };
+    let why = if c.too_large {
+        "here both sides changed the same lines, and they are too many for CoderHelm to merge \
+         safely"
+    } else {
+        "here both sides changed the same lines with different intent, and its merge of them \
+         failed its checks on every try"
     };
     let comment = format!(
         "This pull request conflicts with `{base}` in `{path}`. CoderHelm merged everything \
-         else, but here both sides changed the same lines with different intent, and its merge \
-         of them failed its checks on every try, so nothing was pushed and the branch is \
-         unchanged.\n\n**A, this branch:**\n\n{}\n\n**B, `{base}`:**\n\n{}\n\n{} Reply \
-         with A, B, or how to combine them, and CoderHelm makes the merge.",
-        block(&c.ours),
-        block(&c.theirs),
+         else, but {why}, so nothing was pushed and the branch is unchanged.\n\n**A, this \
+         branch:**\n\n{}\n\n**B, `{base}`:**\n\n{}\n\n{} Reply with A, B, or how to \
+         combine them, and CoderHelm makes the merge.",
+        block(&c.ours, c.ours_lines),
+        block(&c.theirs, c.theirs_lines),
         question.line()
     );
     Ok((question, comment))
@@ -6119,7 +6151,7 @@ pub(crate) fn contested_question(
 #[cfg(test)]
 mod conflict_retry_tests {
     use super::*;
-    use crate::passes::merge3::{Contested, Refused};
+    use crate::passes::merge3::{Again, Contested, Refused};
 
     fn round() -> run_round::Round {
         run_round::Round::start(
@@ -6132,14 +6164,17 @@ mod conflict_retry_tests {
         )
     }
 
+    /// The model's merge of one hunk, refused on both tries.
     fn contested() -> Refused {
         Refused {
             why: "merging each conflicting hunk: the reply drops what the other side added".into(),
-            contested: Some(Contested {
-                path: "web/src/app-frame.tsx".into(),
-                ours: "  <Link href=\"/reviews\">Reviews</Link>\n".into(),
-                theirs: "  <Link href=\"/queue\">Queue</Link>\n".into(),
-            }),
+            contested: Some(Contested::of(
+                "web/src/app-frame.tsx",
+                "  <Link href=\"/reviews\">Reviews</Link>\n",
+                "  <Link href=\"/queue\">Queue</Link>\n",
+                false,
+            )),
+            again: Again::Settled,
         }
     }
 
@@ -6181,16 +6216,59 @@ mod conflict_retry_tests {
         let (tries, end) = until_done(&refused, &heads);
         assert!(tries > 3 && tries < run_round::MAX_STEPS + 1);
         assert!(matches!(end, AfterRefused::Stop(_)));
-        // A contested hunk is retried first too.
+    }
+
+    /// A refusal the model had its say in ends the same way on any other
+    /// try with the same three versions: no fresh step asks again, however
+    /// the base moves.
+    #[test]
+    fn a_settled_refusal_is_never_tried_again() {
+        let settled = Refused {
+            again: Again::Settled,
+            ..Refused::own("the merged file doesn't parse")
+        };
+        let heads: Vec<String> = (0..40).map(|i| format!("base-{i}")).collect();
+        let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
+        let (tries, end) = until_done(&settled, &heads);
+        assert_eq!(tries, 1);
+        let AfterRefused::Stop(why) = end else {
+            panic!("expected a stop")
+        };
+        assert!(why.contains("nothing was pushed") && !why.contains("tries"));
+        // One known from an earlier round ends at once too.
+        let known = Refused {
+            again: Again::Known,
+            ..settled
+        };
         assert!(matches!(
-            after_refused(&round(), &contested(), "base-1", "main"),
-            AfterRefused::Retry(_)
+            after_refused(&round(), &known, "base-1", "main"),
+            AfterRefused::Stop(_)
         ));
+        // A hunk too large to ask about is one question, at once, and says
+        // so; a long side is shown by its first lines.
+        let long: String = (0..300).map(|n| format!("row {n} of the cart\n")).collect();
+        let too_large = Refused {
+            why: "a hunk both sides changed is too large for a model to merge".into(),
+            contested: Some(Contested::of("web/src/cart.ts", &long, "one line\n", true)),
+            again: Again::Settled,
+        };
+        let AfterRefused::Ask { question, comment } =
+            after_refused(&round(), &too_large, "base-1", "main")
+        else {
+            panic!("expected one question")
+        };
+        assert_eq!(question.code(), "product_decision");
+        assert!(comment.contains("too many for CoderHelm to merge safely"));
+        assert!(!comment.contains("failed its checks on every try"));
+        assert!(comment.contains("of 300 lines)"), "{comment}");
+        assert!(comment.len() < 20_000, "{} bytes", comment.len());
     }
 
     #[test]
     fn a_contested_hunk_out_of_tries_is_one_question_with_both_versions() {
-        let (_, end) = until_done(&contested(), &["base-1"]);
+        let (tries, end) = until_done(&contested(), &["base-1"]);
+        // The model's merge was refused on both tries: asked at once.
+        assert_eq!(tries, 1);
         let AfterRefused::Ask { question, comment } = end else {
             panic!("expected one question")
         };

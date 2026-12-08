@@ -1135,6 +1135,7 @@ pub(super) async fn live_review_in_repo(
         crate::agent::llm::AnswerForm::Auto,
     )
     .await
+    .map(|a| a.text)
     .map_err(|e| format!("the review call failed: {e}"))?;
     let out = review_agent::parse_review(&text)?;
     let mut findings = if out.findings.is_empty() {

@@ -1196,6 +1196,15 @@ pub async fn merge_base_clean(
 /// checks pushes nothing: the branch stays as it was, the failure is
 /// CoderHelm's own problem (an internal alert), and the error is a
 /// [`merge3::Refused`] with the reason.
+///
+/// Two kinds of file both sides changed never reach a model
+/// ([`merge_plan`]). A file a tool writes (a lockfile, a file a generator's
+/// config names) takes the base's version and is written again by its tool
+/// once the rest is merged (`generators::rewrite_after_merge`); a merge
+/// outside any run has no sandbox to do that in, and takes only the merge
+/// git makes on its own (`merge3::merge_clean`). A file whose same three
+/// versions were refused before is refused again as it was
+/// (`merge3::Refusals`, kept on the run), however often the base moves.
 pub async fn resolve_conflicts(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -1315,7 +1324,38 @@ pub async fn resolve_conflicts(
         .await?;
     let theirs = github.entries_at(owner, repo, &base_sha, &both).await?;
     let ours = github.entries_at(owner, repo, &branch_sha, &both).await?;
-    let planned = merge_plan(&base_only, &on_base, &both, &ancestors, &ours, &theirs);
+    // What the repository's own tools write, and what this pull request's
+    // earlier merges were refused on: neither reaches a model.
+    let run = merge_run(msg, provider);
+    let mut at = MergeAt {
+        state,
+        msg,
+        branch,
+        run,
+        head: &branch_sha,
+        merge_base: merge_base_sha,
+        remembered: match run {
+            Some(run_id) => load_refusals(state, &msg.team_id, run_id).await,
+            None => merge3::Refusals::default(),
+        },
+    };
+    let tools = if both.is_empty() {
+        Vec::new()
+    } else {
+        super::generators::tools(github, owner, repo, branch).await
+    };
+    let planned = merge_plan(
+        &base_only,
+        &on_base,
+        &both,
+        &ancestors,
+        &ours,
+        &theirs,
+        &Known {
+            tools: &tools,
+            refused: Some(&at.remembered),
+        },
+    );
     for path in &planned.kept_branch {
         warn!(
             branch,
@@ -1323,10 +1363,43 @@ pub async fn resolve_conflicts(
             "Conflict on a path that isn't a text file on both sides; the branch's entry is kept"
         );
     }
+    // The same three versions CoderHelm refused before: refused again as it
+    // was. No blob is read and no model is asked.
+    if let Some(known) = planned.refused.first() {
+        info!(
+            branch,
+            path = %known.path,
+            "This merge was refused before with the same three versions; no model is asked again"
+        );
+        return Err(known.again().into());
+    }
+    // A file a tool writes is written again by its tool, in the run's
+    // sandbox, once the rest is merged. A merge outside any run has no
+    // sandbox: such a file takes only the merge git makes on its own.
+    // Neither is ever put to a model.
+    let (regenerate, unrun) = match run {
+        Some(_) => (planned.regenerate, Vec::new()),
+        None => (Vec::new(), planned.regenerate),
+    };
     let mut resolved = planned.take;
+    for r in &regenerate {
+        info!(
+            branch,
+            path = %r.file.path,
+            by = %r.by,
+            "A file a tool writes takes the base's version; its tool writes it again after the merge"
+        );
+        resolved.push((r.file.path.clone(), Some(r.entry())));
+    }
     let mut by_model = 0;
-    for m in planned.to_merge {
-        let (path, o, t, mode) = (m.path.as_str(), &m.ours, &m.theirs, m.mode);
+    let files = planned
+        .to_merge
+        .into_iter()
+        .map(|m| (m, None))
+        .chain(unrun.into_iter().map(|r| (r.file, Some(r.by))));
+    for (m, tool) in files {
+        let versions = m.versions();
+        let (path, o, t, mode) = (m.path.as_str(), &m.ours, &m.theirs, m.mode.clone());
         // Read all three versions: merge base, base branch (main), feature
         // branch, by their blobs.
         let text = |b: Vec<u8>| String::from_utf8(b).ok();
@@ -1345,20 +1418,34 @@ pub async fn resolve_conflicts(
             None => None,
         };
 
-        let merged = match merge_file_or_why(
-            state,
-            provider,
-            usage,
-            path,
-            ancestor.as_deref(),
-            &format!("{} branch", msg.base_branch),
-            &main_content,
-            &branch_content,
-        )
-        .await
-        {
+        let merged = match &tool {
+            None => {
+                merge_file_or_why(
+                    state,
+                    provider,
+                    usage,
+                    path,
+                    ancestor.as_deref(),
+                    &format!("{} branch", msg.base_branch),
+                    &main_content,
+                    &branch_content,
+                )
+                .await
+            }
+            Some(by) => {
+                merge3::merge_clean(path, ancestor.as_deref(), &main_content, &branch_content)
+                    .map_err(|why| {
+                        merge3::Refused::own(format!(
+                            "`{path}` is written by {by}, and this merge is not part of a run \
+                             that could run it again: it is merged only where the two sides \
+                             don't overlap, never by a model, and {why}"
+                        ))
+                    })
+            }
+        };
+        let merged = match merged {
             Ok(m) => m,
-            Err(why) => return Err(refuse_merge(state, msg, branch, path, &why).await.into()),
+            Err(why) => return Err(refuse_merge(&mut at, path, versions, &why).await.into()),
         };
         by_model += merged.by_model;
 
@@ -1414,39 +1501,146 @@ pub async fn resolve_conflicts(
         info!(branch, changes = %line, "The merge of the base changed file modes, as the base did");
     }
 
+    // The files a tool writes were merged as the base has them: each is
+    // written again by its tool, at the merged head, and committed.
+    if let (Some(run_id), false) = (run, regenerate.is_empty()) {
+        let paths: Vec<String> = regenerate.iter().map(|r| r.file.path.clone()).collect();
+        let work = super::generators::LockWork {
+            state,
+            msg,
+            github,
+            branch,
+            run_id,
+            deadline: common::model_stream::time_left()
+                .map(|left| std::time::Instant::now() + left),
+            provider,
+        };
+        let note = super::generators::rewrite_after_merge(&work, &paths)
+            .await
+            .note(&msg.base_branch);
+        info!(branch, note = %note, "After the merge: the files their tools write");
+        super::add_progress_note(state, &msg.team_id, run_id, &note).await;
+    }
+    // The conflict is gone: what was refused before is of no use now.
+    if let (Some(run_id), false) = (run, at.remembered.is_empty()) {
+        keep_refusals(state, &msg.team_id, run_id, &merge3::Refusals::default()).await;
+    }
+
     Ok(true)
+}
+
+/// The run a merge belongs to: the one riding on the message, else the one
+/// the provider works for. `None` for a merge outside any run.
+fn merge_run<'a>(msg: &'a TicketMessage, provider: &'a ModelProvider) -> Option<&'a str> {
+    msg.continuation_run_id
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .or(Some(provider.scope.run_id.as_str()).filter(|r| !r.is_empty()))
+}
+
+/// Where a conflicted merge runs, for what a refusal says and keeps.
+struct MergeAt<'a> {
+    state: &'a WorkerState,
+    msg: &'a TicketMessage,
+    branch: &'a str,
+    /// The run the merge belongs to, when there is one.
+    run: Option<&'a str>,
+    /// The branch's head.
+    head: &'a str,
+    /// The commit the branch and its base parted at.
+    merge_base: &'a str,
+    /// The run's refused merges, as its record keeps them.
+    remembered: merge3::Refusals,
+}
+
+/// The merges of the run's pull request refused before (`merge3::Refusals`
+/// on the run record). None when the record can't be read: the merge then
+/// goes on as a first try.
+async fn load_refusals(state: &WorkerState, team_id: &str, run_id: &str) -> merge3::Refusals {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .projection_expression("#mr")
+        .expression_attribute_names("#mr", merge3::REFUSED_FIELD)
+        .send()
+        .await;
+    match item {
+        Ok(out) => out
+            .item()
+            .and_then(|i| i.get(merge3::REFUSED_FIELD))
+            .and_then(|v| v.as_s().ok())
+            .map(|json| merge3::Refusals::parse(json))
+            .unwrap_or_default(),
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not read the run's refused merges");
+            merge3::Refusals::default()
+        }
+    }
+}
+
+/// Writes the run's refused merges (none: the field goes).
+async fn keep_refusals(state: &WorkerState, team_id: &str, run_id: &str, kept: &merge3::Refusals) {
+    let req = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#mr", merge3::REFUSED_FIELD);
+    let req = if kept.is_empty() {
+        req.update_expression("REMOVE #mr")
+    } else {
+        req.update_expression("SET #mr = :mr")
+            .expression_attribute_values(":mr", super::attr_s(&kept.to_json()))
+    };
+    if let Err(e) = req.send().await {
+        warn!(run_id, error = %e, "Could not write the run's refused merges");
+    }
 }
 
 /// A merge of the base that failed its checks: nothing is pushed, the
 /// branch stays as it was, and the failure is CoderHelm's own problem (an
 /// internal alert, and a line on the run page when the run is known). The
-/// error says why, for the caller's stop reason.
+/// error says why, for the caller's stop reason. A refusal no other try can
+/// change (`merge3::Again::Settled`) is kept on the run with the file's
+/// three versions, so the same three are never put to a model again.
 async fn refuse_merge(
-    state: &WorkerState,
-    msg: &TicketMessage,
-    branch: &str,
+    at: &mut MergeAt<'_>,
     path: &str,
+    versions: merge3::Versions,
     why: &merge3::Refused,
 ) -> merge3::Refused {
+    let (state, msg, branch) = (at.state, at.msg, at.branch);
     let text = format!(
-        "CoderHelm did not push its merge of `{}` into `{branch}`: `{path}` failed the merge \
-         checks ({why}). The branch is unchanged.",
+        "CoderHelm did not push its merge of `{}` into `{branch}`: `{path}` was not merged \
+         ({why}). The branch is unchanged.",
         msg.base_branch
     );
     let own = common::person_only::OwnProblem {
         subject: common::person_only::OwnSubject::Tooling,
         text: text.clone(),
     };
-    match msg.continuation_run_id.as_deref().filter(|r| !r.is_empty()) {
+    match at.run {
         Some(run_id) => super::own_problems::record(state, &msg.team_id, run_id, &own).await,
         None => {
             super::own_problems::alert(state, &msg.team_id, "", own.subject.code(), &own.text).await
         }
     }
-    merge3::Refused {
+    let refused = merge3::Refused {
         why: text,
         contested: why.contested.clone(),
+        again: why.again,
+    };
+    if let (Some(run_id), true) = (at.run, refused.settled()) {
+        at.remembered
+            .remember(path, versions, (at.head, at.merge_base), &refused);
+        keep_refusals(state, &msg.team_id, run_id, &at.remembered).await;
     }
+    refused
 }
 
 /// A path both sides changed whose two versions are text files: merged
@@ -1463,6 +1657,57 @@ pub struct ToMerge {
     pub mode: String,
 }
 
+impl ToMerge {
+    /// The three versions by their blobs: what the merge is a function of.
+    pub fn versions(&self) -> merge3::Versions {
+        merge3::Versions {
+            ancestor: self
+                .ancestor
+                .as_ref()
+                .map(|e| e.sha.clone())
+                .unwrap_or_default(),
+            ours: self.ours.sha.clone(),
+            theirs: self.theirs.sha.clone(),
+        }
+    }
+}
+
+/// A path both sides changed that a tool writes (a lockfile, a file a
+/// generator's config names): never sent to a model. In a run, the base's
+/// version is laid over the branch's tree and the tool writes the file
+/// again at the merged head (`generators::rewrite_after_merge`). A merge
+/// outside any run has no sandbox for the tool: it takes only the merge git
+/// makes on its own (`merge3::merge_clean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Regenerate {
+    /// The path and its three versions.
+    pub file: ToMerge,
+    /// The tool that writes it, as a person reads it.
+    pub by: String,
+}
+
+impl Regenerate {
+    /// What the merge lays over the branch's tree for it in a run: the
+    /// base's entry, with the mode git merges the path to.
+    pub fn entry(&self) -> GitEntry {
+        GitEntry {
+            mode: self.file.mode.clone(),
+            ..self.file.theirs.clone()
+        }
+    }
+}
+
+/// What a conflicted merge knows beyond the two trees.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Known<'a> {
+    /// The repository's own generators and its lockfiles' package managers
+    /// (`generators::tools`).
+    pub tools: &'a [super::generators::Generator],
+    /// The merges of this pull request refused before, by their three
+    /// versions.
+    pub refused: Option<&'a merge3::Refusals>,
+}
+
 /// What resolving a conflicted merge of the base lays over the branch's
 /// tree, before any file both sides changed is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1474,6 +1719,12 @@ pub struct MergePlan {
     /// Paths where the branch's entry stands though both changed it: a
     /// symbolic link or a submodule on one side is never merged as text.
     pub kept_branch: Vec<String>,
+    /// Paths both changed that a tool writes ([`Regenerate`]): never a
+    /// model's.
+    pub regenerate: Vec<Regenerate>,
+    /// Paths both changed whose merge of these same three versions was
+    /// refused before: refused again as it was, with no model asked.
+    pub refused: Vec<merge3::RefusedMerge>,
 }
 
 /// The plan of a conflicted merge of the base into the branch, from the
@@ -1482,7 +1733,10 @@ pub struct MergePlan {
 /// entries at the common ancestor, on the branch and on the base). A path
 /// taken from the base keeps the base's mode; a path either side deleted
 /// keeps the branch's decision (its tree already holds it); a path whose
-/// content is the same on both sides takes only the merged mode.
+/// content is the same on both sides takes only the merged mode. Of the
+/// text files both changed differently, one a tool of `known` writes goes
+/// to that tool ([`Regenerate`]), one whose three versions were refused
+/// before is refused again, and only the rest are merged.
 pub fn merge_plan(
     base_only: &[&str],
     on_base: &HashMap<String, GitEntry>,
@@ -1490,6 +1744,7 @@ pub fn merge_plan(
     ancestors: &HashMap<String, GitEntry>,
     ours: &HashMap<String, GitEntry>,
     theirs: &HashMap<String, GitEntry>,
+    known: &Known<'_>,
 ) -> MergePlan {
     let mut out = MergePlan::default();
     for path in base_only {
@@ -1522,13 +1777,29 @@ pub fn merge_plan(
             out.kept_branch.push(path.to_string());
             continue;
         }
-        out.to_merge.push(ToMerge {
+        let planned = ToMerge {
             path: path.to_string(),
             ancestor: a.filter(|e| text_file(e)).cloned(),
             ours: o.clone(),
             theirs: t.clone(),
             mode,
-        });
+        };
+        // Two versions of a file a tool writes are never put to a model:
+        // the tool writes the one that fits the merged tree.
+        if let Some(tool) = super::generators::writer_of(known.tools, path) {
+            out.regenerate.push(Regenerate {
+                file: planned,
+                by: tool.name.clone(),
+            });
+            continue;
+        }
+        match known
+            .refused
+            .and_then(|r| r.same(path, &planned.versions()))
+        {
+            Some(before) => out.refused.push(before.clone()),
+            None => out.to_merge.push(planned),
+        }
     }
     out
 }
@@ -1568,7 +1839,9 @@ pub async fn merge_file(
 /// both changed differently (that hunk alone), and the merged file checked
 /// (no prose or markers, both sides' changes kept, it parses) before it is
 /// returned. A merge that fails its checks is refused with the reason;
-/// nothing of it is committed.
+/// nothing of it is committed. A lockfile is its package manager's to
+/// write: it takes only the merge git makes on its own
+/// (`merge3::merge_clean`), and never reaches a model.
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_file_or_why(
     state: &WorkerState,
@@ -1580,6 +1853,20 @@ pub async fn merge_file_or_why(
     main_content: &str,
     branch_content: &str,
 ) -> Result<merge3::Merged, merge3::Refused> {
+    if let Some(manager) = common::lockfile_sync::lock_manager(path) {
+        let merged =
+            merge3::merge_clean(path, ancestor, main_content, branch_content).map_err(|why| {
+                merge3::Refused::own(format!(
+                    "`{path}` is a lockfile, written by {manager}: it is merged only where the \
+                     two sides don't overlap, never by a model, and {why}"
+                ))
+            });
+        match &merged {
+            Ok(_) => info!(path, "Merged a lockfile where the two sides don't overlap"),
+            Err(why) => warn!(path, %why, "The merge failed its checks; nothing is committed"),
+        }
+        return merged;
+    }
     let mut model = HunkByModel {
         state,
         provider,
@@ -1610,33 +1897,33 @@ struct HunkByModel<'a> {
 
 #[async_trait::async_trait]
 impl merge3::HunkModel for HunkByModel<'_> {
-    async fn resolve(&mut self, ask: &merge3::HunkAsk) -> Result<String, String> {
+    /// One request for one hunk (`provider::converse_whole`). The merge
+    /// measured the hunk before it came here (`merge3::Room`); a reply
+    /// that stopped at the output limit all the same goes back as cut, and
+    /// the merge refuses it at once.
+    async fn resolve(&mut self, ask: &merge3::HunkAsk) -> Result<merge3::HunkReply, String> {
         let system = merge3::hunk_system(&ask.path, &ask.their_label);
-        let mut messages = vec![(
-            "user".to_string(),
-            vec![serde_json::json!({"type": "text", "text": merge3::hunk_prompt(ask)})],
-        )];
-        provider::converse(
+        let answer = provider::converse_whole(
             self.state,
             self.provider,
             common::agent_policy::Agent::Coder,
             self.provider.primary_model_id(),
             &system,
-            &mut messages,
-            &[],
-            &super::triage::NoOpExecutor,
+            &merge3::hunk_prompt(ask),
             self.usage,
             llm::ConverseOptions {
-                max_turns: 2,
-                max_tokens: 8192,
+                max_turns: 1,
+                max_tokens: merge3::REPLY_MAX_TOKENS as i32,
                 deadline: None,
                 effort: None,
             },
-            None,
-            None,
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        Ok(merge3::HunkReply {
+            cut: answer.stop.cut(),
+            text: answer.text,
+        })
     }
 }
 

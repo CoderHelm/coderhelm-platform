@@ -33,7 +33,7 @@ use super::fixture::fn_src;
 use crate::clients::git_mode::{self, Repair, EXECUTABLE, FILE, SUBMODULE, SYMLINK};
 use crate::clients::github::GitEntry;
 use crate::passes::mode_repair;
-use crate::passes::pr::merge_plan;
+use crate::passes::pr::{merge_plan, Known};
 
 const DEPLOY: &str = "scripts/deploy.sh";
 const LINK: &str = "config/current";
@@ -98,7 +98,15 @@ fn merging_the_base_keeps_the_executable_and_the_link() {
     ]);
     let base_only = [DEPLOY, LINK, RELEASE];
     let both = ["README.md"];
-    let plan = merge_plan(&base_only, &base, &both, &ancestor, &branch, &base);
+    let plan = merge_plan(
+        &base_only,
+        &base,
+        &both,
+        &ancestor,
+        &branch,
+        &base,
+        &Known::default(),
+    );
 
     // Every path only the base changed is its whole entry from the base.
     let merged = laid_over(&branch, &plan.take);
@@ -143,7 +151,15 @@ fn a_file_both_sides_changed_takes_its_mode_as_git_merges_it() {
         (LINK, entry(FILE, "l-text")),
     ]);
     let both = [DEPLOY, "bin/tool", LINK];
-    let plan = merge_plan(&[], &HashMap::new(), &both, &ancestor, &branch, &base);
+    let plan = merge_plan(
+        &[],
+        &HashMap::new(),
+        &both,
+        &ancestor,
+        &branch,
+        &base,
+        &Known::default(),
+    );
     let mode = |p: &str| {
         plan.to_merge
             .iter()
@@ -166,6 +182,7 @@ fn a_file_both_sides_changed_takes_its_mode_as_git_merges_it() {
         &ancestor,
         &branch,
         &base,
+        &Known::default(),
     );
     assert_eq!(
         plan.take,

@@ -989,6 +989,7 @@ async fn route_implement_live() {
                     crate::agent::llm::AnswerForm::Auto,
                 )
                 .await
+                .map(|a| a.text)
                 .map_err(|e| e.to_string());
                 let files = mem.files.into_inner().unwrap();
                 let (path, text) = hidden_test(t);
