@@ -85,9 +85,14 @@ async fn held(
 #[tokio::test]
 async fn a_start_rule_holds_the_run_until_the_other_ticket_merges() {
     let store = MemoryRules::default();
-    let r = add(&store, A, rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")), &[])
-        .await
-        .unwrap();
+    let r = add(
+        &store,
+        A,
+        rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")),
+        &[],
+    )
+    .await
+    .unwrap();
     let facts = MemoryFacts::default();
     let cmp = FixedCompare::default();
     let rules = store.read(A).await.unwrap().rules;
@@ -97,8 +102,12 @@ async fn a_start_rule_holds_the_run_until_the_other_ticket_merges() {
     );
     // A person's pull request merges: its title names the ticket.
     let keys = keys_of_pr("ACME-9: delivery windows column", "feature/acme-9-column");
-    record_merge(&facts, A, &keys, "acme/api", 41, "m41", 100).await.unwrap();
-    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Start).await.is_empty());
+    record_merge(&facts, A, &keys, "acme/api", 41, "m41", 100)
+        .await
+        .unwrap();
+    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Start)
+        .await
+        .is_empty());
     // Removing the rule releases a held run too.
     common::order_rules::remove(&store, A, &r.id).await.unwrap();
     assert!(store.read(A).await.unwrap().rules.is_empty());
@@ -108,36 +117,85 @@ async fn a_start_rule_holds_the_run_until_the_other_ticket_merges() {
 async fn a_deploy_rule_holds_the_merge_until_a_deploy_contains_the_other_merge() {
     let rules = vec![rule("ACME-12", RuleKind::DeployAfter, Some("ACME-9"))];
     let facts = MemoryFacts::default();
-    record_merge(&facts, A, &["ACME-9".into()], "acme/api", 41, "m41", 100).await.unwrap();
+    record_merge(&facts, A, &["ACME-9".into()], "acme/api", 41, "m41", 100)
+        .await
+        .unwrap();
     // No deploy signal at all: unknown, with the reason, and held.
     let cmp = FixedCompare::default();
     let h = held(&rules, &facts, &cmp, A, "ACME-12", Gate::Merge).await;
     assert_eq!(h.len(), 1);
-    assert!(h[0].contains("not known: deploy state unknown for acme/api"), "{}", h[0]);
+    assert!(
+        h[0].contains("not known: deploy state unknown for acme/api"),
+        "{}",
+        h[0]
+    );
     // A deploy of an older commit does not contain the merge.
     facts
-        .put_deploy_mark(A, &DeployMark { repo: "acme/api".into(), env: "production".into(), sha: "d1".into(), at: 300, source: "deployment_status".into(), run_id: 0 })
+        .put_deploy_mark(
+            A,
+            &DeployMark {
+                repo: "acme/api".into(),
+                env: "production".into(),
+                sha: "d1".into(),
+                at: 300,
+                source: "deployment_status".into(),
+                run_id: 0,
+            },
+        )
         .await
         .unwrap();
     let h = held(&rules, &facts, &cmp, A, "ACME-12", Gate::Merge).await;
     assert_eq!(h, vec!["Held until ACME-9 is in production".to_string()]);
     // The next deploy contains it: the merge may go.
     facts
-        .put_deploy_mark(A, &DeployMark { repo: "acme/api".into(), env: "production".into(), sha: "d2".into(), at: 400, source: "deployment_status".into(), run_id: 0 })
+        .put_deploy_mark(
+            A,
+            &DeployMark {
+                repo: "acme/api".into(),
+                env: "production".into(),
+                sha: "d2".into(),
+                at: 400,
+                source: "deployment_status".into(),
+                run_id: 0,
+            },
+        )
         .await
         .unwrap();
-    let cmp = FixedCompare { contains: vec![("m41".into(), "d2".into())], ..Default::default() };
-    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Merge).await.is_empty());
+    let cmp = FixedCompare {
+        contains: vec![("m41".into(), "d2".into())],
+        ..Default::default()
+    };
+    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Merge)
+        .await
+        .is_empty());
     // The start gate never asks about a deploy rule.
-    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Start).await.is_empty());
+    assert!(held(&rules, &facts, &cmp, A, "ACME-12", Gate::Start)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
 async fn a_loop_is_refused_and_says_which_tickets() {
     let store = MemoryRules::default();
-    add(&store, A, rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")), &[]).await.unwrap();
-    let e = add(&store, A, rule("ACME-9", RuleKind::StartAfter, Some("ACME-12")), &[]).await.unwrap_err();
-    let RuleError::Cycle(path) = &e else { panic!("{e:?}") };
+    add(
+        &store,
+        A,
+        rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")),
+        &[],
+    )
+    .await
+    .unwrap();
+    let e = add(
+        &store,
+        A,
+        rule("ACME-9", RuleKind::StartAfter, Some("ACME-12")),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    let RuleError::Cycle(path) = &e else {
+        panic!("{e:?}")
+    };
     assert_eq!(path.len(), 2);
     assert!(e.message().contains("can never be met"));
 }
@@ -149,7 +207,12 @@ async fn the_plan_and_the_waiting_run_are_rules_but_keep_their_own_release() {
     let plans = common::plan_dependents::MemoryPlans::default();
     plans.task(A, "p1", "t1", "done", "");
     plans.task(A, "p1", "t2", "waiting", "t1");
-    plans.link(A, &common::plan_dependents::jira_link_sk("ACME-9"), "p1", "t1");
+    plans.link(
+        A,
+        &common::plan_dependents::jira_link_sk("ACME-9"),
+        "p1",
+        "t1",
+    );
     let run = common::plan_dependents::MergedRun {
         source: "jira".into(),
         ticket_id: "ACME-9".into(),
@@ -165,7 +228,8 @@ async fn the_plan_and_the_waiting_run_are_rules_but_keep_their_own_release() {
 
     // A run's wait written before rules existed still reads and still says
     // what it said.
-    let old = r#"{"ticket":"ACME-9","repo":"acme/api","pr":41,"run_id":"r1","since":"s","noted":true}"#;
+    let old =
+        r#"{"ticket":"ACME-9","repo":"acme/api","pr":41,"run_id":"r1","since":"s","noted":true}"#;
     let dep = common::change_wait::Dependency::from_json(old).unwrap();
     assert!(dep.rule_id.is_empty() && dep.line.is_empty());
     assert_eq!(
@@ -184,58 +248,133 @@ async fn the_plan_and_the_waiting_run_are_rules_but_keep_their_own_release() {
     ];
     let plan_rules = common::order_rules::plan_rules("p1", "Windows", &tasks, 1);
     let scope = |r: &Rule| r.id.starts_with("plan-p1-");
-    common::order_rules::sync_source(&store, A, Source::Plan, &scope, plan_rules, &[]).await.unwrap();
-    let e = add(&store, A, rule("ACME-9", RuleKind::StartAfter, Some("ACME-12")), &[]).await.unwrap_err();
+    common::order_rules::sync_source(&store, A, Source::Plan, &scope, plan_rules, &[])
+        .await
+        .unwrap();
+    let e = add(
+        &store,
+        A,
+        rule("ACME-9", RuleKind::StartAfter, Some("ACME-12")),
+        &[],
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, RuleError::Cycle(_)));
 
     // The start gate leaves those two to their own holds: no second hold.
     let facts = MemoryFacts::default();
     let rules = store.read(A).await.unwrap().rules;
-    let h = held(&rules, &facts, &FixedCompare::default(), A, "ACME-12", Gate::Start).await;
+    let h = held(
+        &rules,
+        &facts,
+        &FixedCompare::default(),
+        A,
+        "ACME-12",
+        Gate::Start,
+    )
+    .await;
     assert!(h.is_empty(), "{h:?}");
 }
 
 #[tokio::test]
 async fn one_team_never_sees_or_is_held_by_another_teams_rules() {
     let store = MemoryRules::default();
-    add(&store, A, rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")), &[]).await.unwrap();
+    add(
+        &store,
+        A,
+        rule("ACME-12", RuleKind::StartAfter, Some("ACME-9")),
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(store.read(B).await.unwrap().rules.is_empty());
     let facts = MemoryFacts::default();
-    record_merge(&facts, B, &["ACME-9".into()], "acme/api", 41, "m41", 100).await.unwrap();
+    record_merge(&facts, B, &["ACME-9".into()], "acme/api", 41, "m41", 100)
+        .await
+        .unwrap();
     // Team B's merge of its own ACME-9 does not release team A's ticket.
     let rules = store.read(A).await.unwrap().rules;
-    let h = held(&rules, &facts, &FixedCompare::default(), A, "ACME-12", Gate::Start).await;
+    let h = held(
+        &rules,
+        &facts,
+        &FixedCompare::default(),
+        A,
+        "ACME-12",
+        Gate::Start,
+    )
+    .await;
     assert_eq!(h.len(), 1);
     // And the page is built from the team's own input only.
-    let mut input = Input { team_id: A.into(), board: Board { id: "ACME".into(), name: "Acme".into(), kind: "scrum".into() }, ..Input::default() };
-    input.raw = vec![RawItem { key: "ACME-12".into(), category: "new".into(), ..RawItem::default() }];
+    let mut input = Input {
+        team_id: A.into(),
+        board: Board {
+            id: "ACME".into(),
+            name: "Acme".into(),
+            kind: "scrum".into(),
+        },
+        ..Input::default()
+    };
+    input.raw = vec![RawItem {
+        key: "ACME-12".into(),
+        category: "new".into(),
+        ..RawItem::default()
+    }];
     input.rules = rules;
     let v = build(&input, &NoBrain, 10);
     assert_eq!(v["items"][0]["key"], "ACME-12");
-    let other = Input { team_id: B.into(), ..Input::default() };
+    let other = Input {
+        team_id: B.into(),
+        ..Input::default()
+    };
     assert_eq!(build(&other, &NoBrain, 10)["items"], serde_json::json!([]));
 }
 
 #[tokio::test]
 async fn an_unknown_deploy_is_shown_as_unknown_with_its_reason() {
     let facts = MemoryFacts::default();
-    record_merge(&facts, A, &["ACME-9".into()], "acme/web", 7, "m7", 100).await.unwrap();
+    record_merge(&facts, A, &["ACME-9".into()], "acme/web", 7, "m7", 100)
+        .await
+        .unwrap();
     let st = item_state(&facts, &FixedCompare::default(), A, "ACME-9", false).await;
     assert!(matches!(&st.in_production, Tri::Unknown(w) if w.contains("connect deployments")));
-    let raw = vec![RawItem { key: "ACME-9".into(), category: "indeterminate".into(), ..RawItem::default() }];
+    let raw = vec![RawItem {
+        key: "ACME-9".into(),
+        category: "indeterminate".into(),
+        ..RawItem::default()
+    }];
     let prs = vec![PrIn {
         fact: common::course_model::PrFact {
-            repo: "acme/web".into(), number: 7, url: String::new(), state: "merged".into(), review: "approved".into(),
-            checks: "passing".into(), head_sha: "h".into(), merge_sha: Some("m7".into()), opened_at: 1, review_requested_at: 0,
-            approved_at: 0, checks_red_since: 0, last_push_at: 0, merged_at: 100, files: vec![], reviewers: vec![],
+            repo: "acme/web".into(),
+            number: 7,
+            url: String::new(),
+            state: "merged".into(),
+            review: "approved".into(),
+            checks: "passing".into(),
+            head_sha: "h".into(),
+            merge_sha: Some("m7".into()),
+            opened_at: 1,
+            review_requested_at: 0,
+            approved_at: 0,
+            checks_red_since: 0,
+            last_push_at: 0,
+            merged_at: 100,
+            files: vec![],
+            reviewers: vec![],
         },
         tickets: vec!["ACME-9".into()],
         ready_at: 1,
     }];
-    let mut input = Input { raw, prs, ..Input::default() };
+    let mut input = Input {
+        raw,
+        prs,
+        ..Input::default()
+    };
     input.states.insert("ACME-9".into(), st);
     let v = build(&input, &NoBrain, 200);
-    assert_eq!(v["items"][0]["stage"], "merged", "never deployed on a guess");
+    assert_eq!(
+        v["items"][0]["stage"], "merged",
+        "never deployed on a guess"
+    );
     assert_eq!(v["items"][0]["deploy"]["production"]["state"], "unknown");
     assert!(v["unknowns"].to_string().contains("connect deployments"));
 }
@@ -243,29 +382,58 @@ async fn an_unknown_deploy_is_shown_as_unknown_with_its_reason() {
 #[test]
 fn the_gates_sit_where_work_starts_and_merges() {
     // The run is held right after its record is written, before any pass.
-    let held = ORCHESTRATE.find("order_gate::hold(state, &msg, &run_id, &usage)").expect("the start gate");
-    let passes = ORCHESTRATE[held..].find("run_passes(state, &mut msg").expect("the passes");
+    let held = ORCHESTRATE
+        .find("order_gate::hold(state, &msg, &run_id, &usage)")
+        .expect("the start gate");
+    let passes = ORCHESTRATE[held..]
+        .find("run_passes(state, &mut msg")
+        .expect("the passes");
     assert!(passes > 0);
     // It waits as every run waits on a change, and is released by the same sweep.
     assert!(CHANGE_WAIT.contains("order_settle(state, item)"));
-    assert!(CHANGE_WAIT.contains("change_wait::begin") || CHANGE_WAIT.contains("pub async fn begin("));
+    assert!(
+        CHANGE_WAIT.contains("change_wait::begin") || CHANGE_WAIT.contains("pub async fn begin(")
+    );
     // The merge is held before the queue entry and the merge call.
-    let hold = AWAIT_MERGE.find("order_gate::merge_hold(").expect("the merge gate");
-    let queue = AWAIT_MERGE[hold..].find("queue_on(github, msg)").expect("the queue");
+    let hold = AWAIT_MERGE
+        .find("order_gate::merge_hold(")
+        .expect("the merge gate");
+    let queue = AWAIT_MERGE[hold..]
+        .find("queue_on(github, msg)")
+        .expect("the queue");
     assert!(queue > 0);
     // A merge is written down before waiting runs read their change again.
-    let handler = WEBHOOK.split("async fn handle_pull_request(").nth(1).unwrap();
-    assert!(handler.find("course_hooks::on_merge").unwrap() < handler.find("change_wait_check(action, payload, team_id)").unwrap());
+    let handler = WEBHOOK
+        .split("async fn handle_pull_request(")
+        .nth(1)
+        .unwrap();
+    assert!(
+        handler.find("course_hooks::on_merge").unwrap()
+            < handler
+                .find("change_wait_check(action, payload, team_id)")
+                .unwrap()
+    );
 }
 
 #[test]
 fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     // MCP tools call the routes, as the person.
-    for (tool, uri) in [("course_overview", "/api/course"), ("course_item", "/api/course/item"), ("course_add_rule", "/api/course/rules")] {
+    for (tool, uri) in [
+        ("course_overview", "/api/course"),
+        ("course_item", "/api/course/item"),
+        ("course_add_rule", "/api/course/rules"),
+    ] {
         assert!(MCP.contains(&format!("name: \"{tool}\"")), "{tool}");
         assert!(MCP.contains(uri), "{uri}");
     }
-    for h in ["course::overview", "course::item", "course::add_rule", "course::accept", "course::dismiss", "course::remove_rule"] {
+    for h in [
+        "course::overview",
+        "course::item",
+        "course::add_rule",
+        "course::accept",
+        "course::dismiss",
+        "course::remove_rule",
+    ] {
         assert!(MCP.contains(h), "{h}");
     }
     // Chat calls the very functions the routes call.
