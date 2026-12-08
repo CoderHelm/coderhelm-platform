@@ -1586,6 +1586,14 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             }
         };
         keep(&mut fix_list, &sig.fix, &mut later);
+        // Course's stuck work that concerns this person: a run of theirs
+        // that stalled, a pull request of theirs waiting, a ticket of theirs
+        // that nothing has started.
+        keep(
+            &mut fix_list,
+            &foryou_signals::course_items(&login, &g.course),
+            &mut later,
+        );
         keep(&mut reviews_list, &sig.reviews, &mut later);
         keep(&mut returned, &sig.returned, &mut later);
         keep(&mut asks, &sig.asks, &mut later);
@@ -1789,7 +1797,7 @@ pub async fn get_for_you(
         }
         _ => Vec::new(),
     };
-    let (repo_tests, nudges, gathered) = tokio::join!(
+    let (repo_tests, nudges, gathered, course_stuck) = tokio::join!(
         super::foryou_tests::for_repos(&state, &claims.team_id, &single),
         super::foryou_nudge::live(&state, &claims.team_id),
         async {
@@ -1802,7 +1810,22 @@ pub async fn get_for_you(
                 None => None,
             }
         },
+        async {
+            // What Course finds stuck on the team's board, for the people it
+            // concerns. A board that can't be read adds nothing here (Course
+            // itself says why).
+            tokio::time::timeout(
+                needs::SOURCE_BUDGET,
+                super::course::stuck_for_foryou(&state, &claims),
+            )
+            .await
+            .unwrap_or_default()
+        },
     );
+    let gathered = gathered.map(|mut g| {
+        g.course = course_stuck;
+        g
+    });
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();

@@ -93,6 +93,9 @@ pub struct Input {
     pub unknowns: Vec<String>,
     /// The repositories each ticket's deploys are in, for the unknown notes.
     pub history_days: i64,
+    /// Tickets whose run's plan has been read for what it adds and uses
+    /// (`course_facts`), with the number of questions it still asks.
+    pub plans_read: BTreeMap<String, u32>,
 }
 
 // ── Stage ───────────────────────────────────────────────────────────────────
@@ -200,7 +203,10 @@ pub fn facts_of(input: &Input, cycle: &[CycleTime]) -> CourseFacts {
                 runs: runs.iter().map(|r| r.fact.clone()).collect(),
                 prs: prs.iter().map(|p| p.fact.clone()).collect(),
                 deploys: deploys_of(&prs, st),
-                plan: None::<PlanFact>,
+                plan: input.plans_read.get(&raw.key).map(|open| PlanFact {
+                    open_questions: *open,
+                    ..PlanFact::default()
+                }),
             }
         })
         .collect();
@@ -366,8 +372,39 @@ fn remaining(stage: Stage, cycle: &[CycleTime]) -> Option<(i64, i64)> {
 
 // ── The answer ──────────────────────────────────────────────────────────────
 
+/// What the brain reads beyond the contract's three calls: the order it
+/// found with its conflicts and refusals, the forecast from the team's own
+/// cycle times, and each stuck item's evidence (`course_suggest::Brain`).
+#[derive(Debug, Clone, Default)]
+pub struct Insight {
+    pub inference: crate::course_infer::Inference,
+    pub forecast: Option<crate::course_stuck::Forecast>,
+    pub stuck: Vec<crate::course_stuck::StuckDetail>,
+}
+
 /// The answer, with the brain's reading folded in.
 pub fn build(input: &Input, brain: &dyn CourseBrain, now: i64) -> Value {
+    build_with(input, brain, None, now)
+}
+
+fn evidence_json(e: &Evidence) -> Value {
+    json!({"text": e.text, "repo": e.repo, "path": e.path, "line": e.line})
+}
+
+fn files_json(files: &[crate::course_facts::FileRef]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|f| json!({"repo": f.repo, "path": f.path}))
+        .collect()
+}
+
+/// [`build`], with the brain's own reading when the caller has it.
+pub fn build_with(
+    input: &Input,
+    brain: &dyn CourseBrain,
+    insight: Option<&Insight>,
+    now: i64,
+) -> Value {
     let cycle = cycle_times(&input.runs, &input.prs);
     let facts = facts_of(input, &cycle);
     let proposed = brain.infer(&facts);
@@ -395,7 +432,27 @@ pub fn build(input: &Input, brain: &dyn CourseBrain, now: i64) -> Value {
         .collect();
     let rules: Vec<Value> = input.rules.iter().map(|r| rule_json(r, &ctx)).collect();
     let (waves, wave_note) = waves(input, &facts);
-    let forecast = forecast(input, &facts, &cycle, now);
+    let mut forecast = forecast(input, &facts, &cycle, now);
+    if let (Some(brain_forecast), "scrum") = (
+        insight.and_then(|i| i.forecast.as_ref()),
+        forecast["kind"].as_str().unwrap_or(""),
+    ) {
+        // The brain follows each item's waits and the team's own history of
+        // each stage; its list of what is at risk, and why, replaces the
+        // engine's plain count.
+        forecast["likely_done"] = json!(brain_forecast.likely_done);
+        forecast["at_risk"] = json!(brain_forecast
+            .at_risk
+            .iter()
+            .map(|a| json!({"key": a.key, "reason": a.reason}))
+            .collect::<Vec<_>>());
+        forecast["unknown"] = json!(brain_forecast.unknown.len());
+        forecast["unknown_items"] = json!(brain_forecast
+            .unknown
+            .iter()
+            .map(|a| json!({"key": a.key, "reason": a.reason}))
+            .collect::<Vec<_>>());
+    }
     let mut unknowns = input.unknowns.clone();
     for it in &facts.items {
         for d in &it.deploys {
@@ -410,6 +467,30 @@ pub fn build(input: &Input, brain: &dyn CourseBrain, now: i64) -> Value {
     if let Some(n) = wave_note {
         unknowns.push(n);
     }
+    let mut conflicts: Vec<Value> = Vec::new();
+    let mut unplanned: Vec<String> = Vec::new();
+    if let Some(i) = insight {
+        for c in &i.inference.conflicts {
+            conflicts.push(json!({
+                "a": c.a, "b": c.b, "first": c.first,
+                "files": files_json(&c.files),
+                "evidence": c.evidence.iter().map(evidence_json).collect::<Vec<_>>(),
+            }));
+        }
+        for r in &i.inference.refused {
+            unknowns.push(format!(
+                "No order was set between {} and {}: {}",
+                r.subject, r.object, r.why
+            ));
+        }
+        unplanned = i.inference.unplanned.clone();
+        if !unplanned.is_empty() {
+            unknowns.push(format!(
+                "No plan or pull request has been read for {}, so their order isn't known. Plan them to learn it.",
+                unplanned.join(", ")
+            ));
+        }
+    }
     json!({
         "board": {"id": input.board.id, "name": input.board.name, "kind": input.board.kind},
         "sprint": input.sprint.as_ref().map(|s| json!({
@@ -421,8 +502,10 @@ pub fn build(input: &Input, brain: &dyn CourseBrain, now: i64) -> Value {
         "items": items,
         "rules": rules,
         "waves": waves,
+        "conflicts": conflicts,
+        "unplanned": unplanned,
         "suggestions": suggestions.iter().map(suggestion_json).collect::<Vec<_>>(),
-        "stuck": stuck.iter().zip(&stuck_links).map(|(s, id)| stuck_json(s, id.as_deref())).collect::<Vec<_>>(),
+        "stuck": stuck.iter().zip(&stuck_links).map(|(s, id)| stuck_json(s, id.as_deref(), insight)).collect::<Vec<_>>(),
         "unknowns": unknowns,
     })
 }
@@ -905,7 +988,9 @@ fn link_stuck(stuck: &[Stuck], suggestions: &mut Vec<Suggestion>) -> Vec<Option<
         .collect()
 }
 
-fn stuck_json(s: &Stuck, suggestion_id: Option<&str>) -> Value {
+fn stuck_json(s: &Stuck, suggestion_id: Option<&str>, insight: Option<&Insight>) -> Value {
+    // What the stuck item rests on, when the brain says (the lines it read).
+    let detail = insight.and_then(|i| i.stuck.iter().find(|d| d.key == s.key && d.kind == s.kind));
     json!({
         "suggestion_id": suggestion_id,
         "key": s.key,
@@ -913,6 +998,10 @@ fn stuck_json(s: &Stuck, suggestion_id: Option<&str>) -> Value {
         "since": crate::pr_view::rfc3339(s.since),
         "reason": s.reason,
         "action": s.action,
+        "evidence": detail
+            .map(|d| d.evidence.iter().map(evidence_json).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "url": detail.map(|d| d.url.clone()).filter(|u| !u.is_empty()),
     })
 }
 
