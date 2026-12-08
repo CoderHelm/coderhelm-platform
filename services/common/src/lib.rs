@@ -335,6 +335,8 @@ pub mod comment_style;
 pub mod conversation;
 /// Where `conversation` reads and writes (the Jira app with its ledger, GitHub).
 pub mod conversation_io;
+/// Course: the contract between the engine and the brain that reads the code.
+pub mod course_model;
 pub mod decision_log;
 pub mod deploy_stats;
 /// Flaky or broken: whose failure a red check is, and the repository's
