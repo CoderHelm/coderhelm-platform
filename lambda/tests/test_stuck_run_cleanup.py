@@ -33,6 +33,7 @@ class OverCeiling(unittest.TestCase):
             ("ceil_continuations", sweep.MAX_RUN_CONTINUATIONS + 1, "ceiling_continuations"),
             ("ceil_worked_secs", sweep.MAX_RUN_WORKED_SECS + 1, "ceiling_worked_time"),
             ("ceil_spend_usd", sweep.MAX_RUN_SPEND_USD + 1, "ceiling_spend"),
+            ("ceil_tokens", sweep.MAX_RUN_TOKENS + 1, "ceiling_tokens"),
         ]:
             self.assertEqual(sweep.over_ceiling({field: value})[0], code)
 

@@ -55,6 +55,13 @@ pub const MAX_RUN_CONTINUATIONS: u32 = super::steps::MAX_RUN_STEPS;
 pub const MAX_RUN_WORKED_SECS: u64 = 16 * 3600;
 /// USD in a run's life: 50 steps at about $4.
 pub const MAX_RUN_SPEND_USD: f64 = 200.0;
+/// New input plus output tokens in a run's life, over every round, resume,
+/// feedback pass and self-heal: the run's whole allowance, never reset by
+/// a round ending or a webhook. A normal run, fix rounds and a long
+/// conversation included, stays far under it (a whole team's day is
+/// usually under it); a run that loops reaches it and stops. Cache reads
+/// and writes are not counted: they are the same context read again.
+pub const MAX_RUN_TOKENS: u64 = 4_000_000;
 
 /// What a step that never reported its end counts for: all of its time, the
 /// most one invocation lives (the worker's Lambda timeout).
@@ -195,6 +202,9 @@ pub struct Totals {
     pub continuations: u32,
     pub worked_secs: u64,
     pub spend_usd: f64,
+    /// New input plus output tokens, the larger of what messages added as
+    /// they ended (`ceil_tokens`) and what the run record's usage holds.
+    pub tokens: u64,
 }
 
 /// Which ceiling a run is over.
@@ -204,6 +214,7 @@ pub enum Over {
     Continuations,
     WorkedTime,
     Spend,
+    Tokens,
 }
 
 impl Over {
@@ -214,6 +225,7 @@ impl Over {
             Over::Continuations => "ceiling_continuations",
             Over::WorkedTime => "ceiling_worked_time",
             Over::Spend => "ceiling_spend",
+            Over::Tokens => "ceiling_tokens",
         }
     }
 
@@ -228,6 +240,15 @@ impl Over {
                 MAX_RUN_WORKED_SECS / 3600
             ),
             Over::Spend => format!("it reached the limit of ${MAX_RUN_SPEND_USD:.0} of model use"),
+            Over::Tokens => {
+                return format!(
+                    "CoderHelm stopped this run: across all its rounds, reviews and resumes it used \
+                     {} million tokens, the most one run may, and nothing further runs on it until \
+                     a person acts. Everything it did is on its branch and pull request. Press Retry \
+                     on the run to start it again from there.",
+                    MAX_RUN_TOKENS / 1_000_000
+                );
+            }
         };
         format!(
             "CoderHelm ended this run: {what}, and nothing further runs on it. Everything it did \
@@ -239,6 +260,9 @@ impl Over {
 impl Totals {
     /// Whether this run is over its ceiling.
     pub fn over(&self) -> Option<Over> {
+        if self.tokens > MAX_RUN_TOKENS {
+            return Some(Over::Tokens);
+        }
         if self.spend_usd > MAX_RUN_SPEND_USD {
             return Some(Over::Spend);
         }
@@ -266,7 +290,13 @@ impl Totals {
             continuations: n("ceil_continuations") as u32,
             worked_secs: n("ceil_worked_secs") as u64,
             spend_usd: n("ceil_spend_usd"),
+            tokens: (n("ceil_tokens") as u64).max(n("tokens_in") as u64 + n("tokens_out") as u64),
         }
+    }
+
+    /// Tokens left, never below nothing.
+    pub fn tokens_left(&self) -> u64 {
+        MAX_RUN_TOKENS.saturating_sub(self.tokens)
     }
 
     /// What is left to spend, never below nothing.
@@ -325,6 +355,24 @@ impl EntryGate for DynamoGate<'_> {
         };
         let state = self.state;
         super::run_guard::record_stop(state, team_id, run_id, over.code(), &over.reason()).await;
+        // The token ceiling is a person's to lift, and nothing wakes the run.
+        // The decision is the judge's rule path (`cannot_proceed`: recorded,
+        // no model call): going on is impossible, so it holds.
+        if over == Over::Tokens {
+            let reason = over.reason();
+            let judged = super::stop_judge::cannot_proceed(
+                state,
+                team_id,
+                &super::stop_judge::run_subject(run_id),
+                super::stop_judge::Kind::Stop,
+                "run_ceiling",
+                &reason,
+            )
+            .await;
+            super::stop_judge::hand_to_person_at_ceiling(state, team_id, run_id, &reason, &judged)
+                .await;
+            return;
+        }
         // Fresh ticket steps have what a draft takes; the rest have their PR.
         if let WorkerMessage::Ticket(msg) = message {
             let checkpoint = super::load_checkpoint(state, team_id, run_id).await;
@@ -348,7 +396,10 @@ pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Op
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .projection_expression("ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd")
+        .projection_expression(
+            "ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, \
+             tokens_in, tokens_out",
+        )
         .send()
         .await
     {
@@ -371,22 +422,52 @@ pub async fn worked<F: std::future::Future>(
     let run = message
         .run_ref()
         .map(|(t, r)| (t.to_string(), r.to_string()));
-    let left = match &run {
+    let (left, tokens_left) = match &run {
         Some((t, r)) => load(state, t, r)
             .await
-            .map_or(MAX_RUN_SPEND_USD, |t| t.spend_left()),
-        None => MAX_RUN_SPEND_USD,
+            .map_or((MAX_RUN_SPEND_USD, MAX_RUN_TOKENS), |t| {
+                (t.spend_left(), t.tokens_left())
+            }),
+        None => (MAX_RUN_SPEND_USD, MAX_RUN_TOKENS),
     };
     let id = ulid::Ulid::new().to_string();
     let started = now_epoch();
     if let Some((t, r)) = &run {
         mark_entered(state, t, r, &id, started).await;
     }
-    let out = common::usage::with_run_allowance(Arc::new(RunAllowance::new(left)), fut).await;
+    let allowance = Arc::new(RunAllowance::new(left).with_tokens_left(tokens_left));
+    let out = common::usage::with_run_allowance(allowance.clone(), fut).await;
     if let Some((t, r)) = &run {
+        add_tokens(state, t, r, allowance.take_tokens()).await;
         mark_left(state, t, r, &id, started).await;
     }
     out
+}
+
+/// Adds the tokens a message used to the run's lifetime count, which only
+/// ever grows. Retried: a lost write would let a loop run on.
+async fn add_tokens(state: &WorkerState, team_id: &str, run_id: &str, tokens: u64) {
+    if tokens == 0 {
+        return;
+    }
+    for _ in 0..3 {
+        let sent = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", attr_s(team_id))
+            .key("run_id", attr_s(run_id))
+            .update_expression("ADD ceil_tokens :n")
+            .condition_expression("attribute_exists(run_id)")
+            .expression_attribute_values(":n", attr_n(tokens))
+            .send()
+            .await;
+        match sent {
+            Ok(_) => return,
+            Err(e) if common::run_fail::is_condition_failed(&e) => return,
+            Err(e) => warn!(run_id, error = %e, "Run ceiling: could not add the step's tokens"),
+        }
+    }
 }
 
 fn now_epoch() -> u64 {
@@ -514,6 +595,7 @@ mod tests {
             continuations: MAX_RUN_CONTINUATIONS,
             worked_secs: MAX_RUN_WORKED_SECS,
             spend_usd: MAX_RUN_SPEND_USD,
+            tokens: MAX_RUN_TOKENS,
         };
         assert_eq!(at.over(), None, "at the ceiling is still under it");
         let over = |f: fn(&mut Totals)| {
@@ -534,6 +616,76 @@ mod tests {
             over(|t| t.spend_usd = MAX_RUN_SPEND_USD + 0.01),
             Some(Over::Spend)
         );
+    }
+
+    /// A run whose rounds, resumes and self-heals keep taking a fresh budget
+    /// of tokens: every message adds to the same lifetime count, and once it
+    /// is past the ceiling the next message is refused and the model calls
+    /// inside a message stop, whatever sent it.
+    #[tokio::test]
+    async fn rounds_that_each_start_fresh_still_share_one_token_ceiling() {
+        let (meter, _calls) = common::usage::UsageMeter::memory("team");
+        let round_tokens = 700_000u64;
+        let mut lifetime = Totals::default();
+        let mut rounds = 0u32;
+        loop {
+            if lifetime.over().is_some() {
+                break;
+            }
+            // One message: its own allowance from what the run has left.
+            let allowance = Arc::new(
+                RunAllowance::new(MAX_RUN_SPEND_USD).with_tokens_left(lifetime.tokens_left()),
+            );
+            let used = common::usage::with_run_allowance(allowance.clone(), async {
+                let mut used = 0;
+                // The calls of one round, each asking before it goes.
+                for _ in 0..10 {
+                    if meter.admit().await.is_err() {
+                        break;
+                    }
+                    common::usage::note_run_tokens(round_tokens / 10);
+                    used += round_tokens / 10;
+                }
+                used
+            })
+            .await;
+            assert_eq!(allowance.take_tokens(), used);
+            lifetime.tokens += used;
+            rounds += 1;
+            assert!(rounds < 20, "the loop never stopped");
+        }
+        assert_eq!(lifetime.over(), Some(Over::Tokens));
+        assert!(rounds <= (MAX_RUN_TOKENS / round_tokens) as u32 + 1);
+        assert!(lifetime.tokens <= MAX_RUN_TOKENS + round_tokens / 10);
+        // Past the ceiling nothing starts: no tokens left for a new message.
+        assert_eq!(lifetime.tokens_left(), 0);
+        let allowance = Arc::new(RunAllowance::new(10.0).with_tokens_left(lifetime.tokens_left()));
+        let refused =
+            common::usage::with_run_allowance(allowance, async { meter.admit().await.is_err() })
+                .await;
+        assert!(refused);
+    }
+
+    #[test]
+    fn the_token_stop_waits_on_a_person_in_plain_words() {
+        let why = Over::Tokens.reason();
+        assert!(why.contains("Press Retry"), "{why}");
+        assert!(why.contains("until a person acts"), "{why}");
+        assert_eq!(Over::Tokens.code(), "ceiling_tokens");
+        let t = Totals {
+            tokens: MAX_RUN_TOKENS + 1,
+            ..Default::default()
+        };
+        assert_eq!(t.over(), Some(Over::Tokens));
+    }
+
+    #[test]
+    fn the_record_usage_counts_when_the_message_counter_was_lost() {
+        let item = std::collections::HashMap::from([
+            ("tokens_in".to_string(), AttributeValue::N("3900000".into())),
+            ("tokens_out".to_string(), AttributeValue::N("200000".into())),
+        ]);
+        assert_eq!(Totals::from_item(&item).over(), Some(Over::Tokens));
     }
 
     /// The numbers are big enough for what the existing caps allow, and the
@@ -558,11 +710,13 @@ mod tests {
         )));
         assert!(src.contains(&format!("MAX_RUN_WORKED_SECS = {MAX_RUN_WORKED_SECS}\n")));
         assert!(src.contains(&format!("MAX_RUN_SPEND_USD = {MAX_RUN_SPEND_USD:.1}\n")));
+        assert!(src.contains(&format!("MAX_RUN_TOKENS = {MAX_RUN_TOKENS}\n")));
         for name in [
             "ceil_passes",
             "ceil_continuations",
             "ceil_worked_secs",
             "ceil_spend_usd",
+            "ceil_tokens",
             "guard_open",
             "loop_stop_reason",
             "loop_stop_detail",
@@ -574,6 +728,7 @@ mod tests {
             Over::Continuations,
             Over::WorkedTime,
             Over::Spend,
+            Over::Tokens,
         ] {
             assert!(src.contains(over.code()), "{}", over.code());
         }

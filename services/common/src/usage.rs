@@ -92,6 +92,10 @@ pub struct RunAllowance {
     left: std::sync::atomic::AtomicI64,
     /// Spent since the run guard last looked.
     unreported: std::sync::atomic::AtomicU64,
+    /// New input and output tokens this message may still use for the run.
+    tokens_left: std::sync::atomic::AtomicI64,
+    /// Tokens used since the run's record last took them.
+    tokens_unreported: std::sync::atomic::AtomicU64,
     /// Why nothing more may be spent, once something said so.
     closed: std::sync::Mutex<Option<String>>,
 }
@@ -101,8 +105,25 @@ impl RunAllowance {
         Self {
             left: std::sync::atomic::AtomicI64::new((left_usd.max(0.0) * 1e6).min(9e18) as i64),
             unreported: std::sync::atomic::AtomicU64::new(0),
+            tokens_left: std::sync::atomic::AtomicI64::new(i64::MAX),
+            tokens_unreported: std::sync::atomic::AtomicU64::new(0),
             closed: std::sync::Mutex::new(None),
         }
+    }
+
+    /// This allowance held to `left` more tokens (new input plus output).
+    pub fn with_tokens_left(self, left: u64) -> Self {
+        self.tokens_left.store(
+            left.min(i64::MAX as u64) as i64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self
+    }
+
+    /// The tokens counted since this was last asked.
+    pub fn take_tokens(&self) -> u64 {
+        self.tokens_unreported
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn refused(&self) -> Option<String> {
@@ -113,6 +134,9 @@ impl RunAllowance {
             .clone()
         {
             return Some(why);
+        }
+        if self.tokens_left.load(std::sync::atomic::Ordering::Relaxed) <= 0 {
+            return Some("This run has used all the model tokens one run may".to_string());
         }
         (self.left.load(std::sync::atomic::Ordering::Relaxed) <= 0)
             .then(|| "This run has used all the model spend one run may".to_string())
@@ -182,6 +206,29 @@ pub fn note_run_spend(cost_usd: f64) {
         a.unreported
             .fetch_add(micro, std::sync::atomic::Ordering::Relaxed);
     });
+}
+
+/// A model call's new input and output tokens, against the current
+/// allowance: the run's token ceiling holds the calls after it.
+pub fn note_run_tokens(tokens: u64) {
+    let _ = RUN_ALLOWANCE.try_with(|a| {
+        a.tokens_left.fetch_sub(
+            tokens.min(i64::MAX as u64) as i64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        a.tokens_unreported
+            .fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// The tokens counted since this was last asked, zero outside an allowance.
+pub fn take_run_tokens() -> u64 {
+    RUN_ALLOWANCE
+        .try_with(|a| {
+            a.tokens_unreported
+                .swap(0, std::sync::atomic::Ordering::Relaxed)
+        })
+        .unwrap_or(0)
 }
 
 /// What was spent since this was last asked, in USD.
