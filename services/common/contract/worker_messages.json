@@ -41,7 +41,8 @@
     "plugin_run": {"type":"plugin_run","team_id":"TEAM#team-a","run_id":"01hzzrun","plugin_id":"marketing","hash":"abc","trigger":"manual","inputs":{"brief":"Launch post for 2.0","channels":["linkedin"]},"requested_by":"someone@example.com"},
     "plugin_publish": {"type":"plugin_publish","team_id":"TEAM#team-a","artifact_id":"01hzzart","version":2,"approval_id":"01hzzapp"},
     "plugin_sync": {"type":"plugin_sync","team_id":"TEAM#team-a","source_id":"acme-plugins-abc123","plugin_id":"","force":false,"reason":"webhook"},
-    "alert_episode_check": {"type":"alert_episode_check","team_id":"TEAM#team-a","topic_arn":"arn:aws:sns:us-east-1:111122223333:example-alarms","fingerprint":"arn:aws:cloudwatch:us-east-1:111122223333:alarm:example-queue-depth","check":"clear","token":"01JBALERT3K8P2N6Q9R1S4T7V0","delay_remaining_secs":1800}
+    "alert_episode_check": {"type":"alert_episode_check","team_id":"TEAM#team-a","topic_arn":"arn:aws:sns:us-east-1:111122223333:example-alarms","fingerprint":"arn:aws:cloudwatch:us-east-1:111122223333:alarm:example-queue-depth","check":"clear","token":"01JBALERT3K8P2N6Q9R1S4T7V0","delay_remaining_secs":1800},
+    "course_facts": {"type":"course_facts","team_id":"TEAM#team-a","installation_id":1,"items":[{"key":"ACME-247","repo":"acme/api","plan":true,"pr_repo":"acme/api","pr_number":412,"pr_head_sha":"abc1234"}]}
   },
   "scheduled": {
     "review_reminder": {"type":"review_reminder"},

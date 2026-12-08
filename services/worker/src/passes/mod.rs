@@ -1301,6 +1301,8 @@ pub(crate) mod code_map;
 mod completeness;
 pub mod conventions;
 pub mod conversation;
+/// Course: what each sprint item's plan and pull request add and use.
+pub mod course_facts;
 mod covering;
 mod cross_repo;
 pub mod customer_guard;
