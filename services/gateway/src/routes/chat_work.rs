@@ -37,9 +37,18 @@ pub const RUNS: &str = "work_runs";
 pub const FINDINGS: &str = "work_findings";
 pub const RECORDS: &str = "work_records";
 pub const NEEDS_ME: &str = "work_needs_me";
+pub const COURSE: &str = "work_course";
 
 /// Every tool of this source, in the order they are offered.
-pub const TOOLS: [&str; 6] = [NEEDS_ME, TICKETS, PULL_REQUESTS, RUNS, FINDINGS, RECORDS];
+pub const TOOLS: [&str; 7] = [
+    NEEDS_ME,
+    TICKETS,
+    PULL_REQUESTS,
+    RUNS,
+    FINDINGS,
+    RECORDS,
+    COURSE,
+];
 
 /// The tools a status question's answer lives in.
 pub const STATUS_TOOLS: [&str; 3] = [TICKETS, PULL_REQUESTS, RUNS];
@@ -261,6 +270,18 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
             }}
         }));
     }
+    if may(readable, "tickets") {
+        out.push(json!({
+            "name": COURSE,
+            "description": "Course, CoderHelm's project manager, for the team's Jira sprint or board. what \"overview\": the forecast (how many tickets are likely done by the sprint's end, which are at risk and why), tickets by stage, the waves (what can go now in parallel, what follows what, the deploy order) and what could not be read; \"item\": one ticket (key): its stage, run, pull request, where it is deployed or that this is unknown, what it waits on, its order rules with evidence and why it is stuck; \"stuck\": what is stuck, since when, why; \"suggestions\": what CoderHelm suggests. Use it for \"how is the sprint\", \"will we make it\", \"what's stuck\", \"what order should these go in\", \"where is ACME-12\". Read only.",
+            "input_schema": {"type": "object", "properties": {
+                "what": {"type": "string", "enum": ["overview", "item", "stuck", "suggestions"]},
+                "key": {"type": "string", "description": "A ticket key, for item"},
+                "board": {"type": "string", "description": "A Jira project key"},
+                "sprint": {"type": "string", "description": "A sprint id, or active"}
+            }, "required": ["what"]}
+        }));
+    }
     let finding_kinds: Vec<&str> = ["security", "infra", "tests"]
         .into_iter()
         .filter(|k| may(readable, k))
@@ -310,6 +331,7 @@ pub fn label(name: &str, input: &Value) -> String {
     };
     match name {
         NEEDS_ME => "Checked what's waiting on you".into(),
+        COURSE => "Looked at the sprint in Course".into(),
         TICKETS => about("tickets"),
         PULL_REQUESTS => about("pull requests"),
         RUNS if input["status"] == "active" && what.is_none() => {
@@ -417,6 +439,7 @@ pub fn put_first(tools: &mut [Value], h: &super::chat_hints::Hints) {
             FINDINGS => 4,
             RECORDS => 5,
             NEEDS_ME => 6,
+            COURSE => 7,
             _ => 9,
         }
     };
@@ -544,6 +567,41 @@ pub fn register(
     )
 }
 
+/// Course, read only: the same answers the Course routes give.
+async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
+    use super::course as c;
+    let p = c::Params {
+        board: input["board"].as_str().map(str::to_string),
+        sprint: input["sprint"].as_str().map(str::to_string),
+    };
+    let r = match input["what"].as_str().unwrap_or("overview") {
+        "item" => {
+            let q = c::ItemQuery {
+                key: input["key"].as_str().unwrap_or("").to_string(),
+                board: p.board.clone(),
+                sprint: p.sprint.clone(),
+            };
+            c::item_value(&ctx.state, &ctx.claims, &q).await
+        }
+        w @ ("stuck" | "suggestions") => c::overview_value(&ctx.state, &ctx.claims, &p)
+            .await
+            .map(|v| json!({"state": v["state"], "detail": v["detail"], w: v[w], "unknowns": v["unknowns"]})),
+        _ => c::overview_value(&ctx.state, &ctx.claims, &p).await.map(|v| {
+            json!({"state": v["state"], "detail": v["detail"], "board": v["board"], "sprint": v["sprint"],
+                   "forecast": v["forecast"], "waves": v["waves"], "rules": v["rules"], "unknowns": v["unknowns"],
+                   "tickets": v["items"]})
+        }),
+    };
+    match r {
+        Ok(v) => (
+            clip(&v.to_string(), 12_000),
+            "Looked at the sprint in Course".into(),
+            false,
+        ),
+        Err((_, axum::Json(e))) => fail(e["error"].as_str().unwrap_or("Course couldn't be read.")),
+    }
+}
+
 fn fail(text: &str) -> (String, String, bool) {
     (format!("Error: {text}"), "Couldn't read".into(), true)
 }
@@ -584,6 +642,12 @@ pub async fn call(
                 return refused();
             }
             Box::pin(tickets(ctx, reg, input)).await
+        }
+        COURSE => {
+            if !may(&ctx.readable, "tickets") {
+                return refused();
+            }
+            course(ctx, input).await
         }
         PULL_REQUESTS => {
             if !may(&ctx.readable, "pull_requests") {

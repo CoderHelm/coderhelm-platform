@@ -222,7 +222,10 @@ test("a read with a wrong secret or no projects answers nothing", async () => {
 test("boards are the team's projects, scrum when a sprint is open", async () => {
   const { api } = fakeJira((path, method, body) => {
     if (path.startsWith("/rest/api/3/project/")) return { json: { name: path.endsWith("ACME") ? "Acme Web" : "Acme Ops" } };
-    if (/"ACME"/.test(body.jql)) return { json: { issues: [issue(1)] } };
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    if (/"ACME"/.test(body.jql)) {
+      return { json: { issues: [issue(1, { customfield_10020: [{ id: 41, name: "Sprint 41", state: "active" }] })] } };
+    }
     return { json: { issues: [] } };
   });
   const release = loadRelease(api);
@@ -231,6 +234,8 @@ test("boards are the team's projects, scrum when a sprint is open", async () => 
     res.team_sprint.boards.map((b) => [b.id, b.name, b.kind]),
     [["ACME", "Acme Web", "scrum"], ["OPS", "Acme Ops", "kanban"]],
   );
+  assert.deepEqual(res.team_sprint.boards[0].sprints, [{ id: "41", name: "Sprint 41", state: "active" }]);
+  assert.deepEqual(res.team_sprint.boards[1].sprints, []);
 });
 
 test("a Blocks link is written with the blocker on the outward side, once", async () => {

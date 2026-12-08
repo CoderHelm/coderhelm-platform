@@ -35,12 +35,8 @@ async fn sync_order_rules(state: &WorkerState, team_id: &str, plan_id: &str) {
     let Ok(Some((plan, tasks))) = store(state).plan_rows(team_id, plan_id).await else {
         return;
     };
-    let keep = common::plan_sync::order_rules_of(
-        plan_id,
-        &plan,
-        &tasks,
-        chrono::Utc::now().timestamp(),
-    );
+    let keep =
+        common::plan_sync::order_rules_of(plan_id, &plan, &tasks, chrono::Utc::now().timestamp());
     let prefix = format!("plan-{plan_id}-");
     let scope = |r: &common::order_rules::Rule| r.id.starts_with(&prefix);
     match common::order_rules::sync_source(
@@ -58,7 +54,9 @@ async fn sync_order_rules(state: &WorkerState, team_id: &str, plan_id: &str) {
                 warn!(team_id, plan_id, rule = %rule.id, why = %why.message(), "A plan's wait is not kept as an order rule");
             }
         }
-        Err(e) => warn!(team_id, plan_id, error = %e.message(), "Plan waits not kept as order rules"),
+        Err(e) => {
+            warn!(team_id, plan_id, error = %e.message(), "Plan waits not kept as order rules")
+        }
     }
 }
 

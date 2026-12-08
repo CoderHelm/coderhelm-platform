@@ -1079,10 +1079,12 @@ impl RuleStore for DynamoRules {
     }
 }
 
+type TeamRules = (u64, BTreeMap<String, Rule>);
+
 /// Rules in memory (tests).
 #[derive(Default)]
 pub struct MemoryRules {
-    inner: Mutex<HashMap<String, (u64, BTreeMap<String, Rule>)>>,
+    inner: Mutex<HashMap<String, TeamRules>>,
 }
 
 impl MemoryRules {

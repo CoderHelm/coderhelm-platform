@@ -130,7 +130,7 @@ pub struct AssigneeFact {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFact {
     pub id: String,
     /// queued | running | needs_input | awaiting_change | waiting | failed | done

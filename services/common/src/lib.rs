@@ -339,6 +339,8 @@ pub mod conversation_io;
 pub mod course_model;
 /// What is known about a ticket's work (merged, deployed) for judging rules.
 pub mod course_state;
+/// Course's answer: stages, waves, the forecast, one ticket.
+pub mod course_view;
 pub mod decision_log;
 pub mod deploy_stats;
 /// Flaky or broken: whose failure a red check is, and the repository's

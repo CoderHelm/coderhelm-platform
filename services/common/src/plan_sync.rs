@@ -89,7 +89,12 @@ pub fn task_facts(item: &Item) -> TaskFacts {
 /// every task that waits on another and whose two tickets are opened. The
 /// plan's own release of a waiting task is unchanged; this is the same fact
 /// written where Course reads every ordering.
-pub fn order_rules_of(plan_id: &str, plan: &Item, tasks: &[Item], now: i64) -> Vec<crate::order_rules::Rule> {
+pub fn order_rules_of(
+    plan_id: &str,
+    plan: &Item,
+    tasks: &[Item],
+    now: i64,
+) -> Vec<crate::order_rules::Rule> {
     let rows: Vec<(String, String, String)> = tasks
         .iter()
         .map(|t| {

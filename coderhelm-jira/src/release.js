@@ -24,6 +24,7 @@ const {
   teamSprintJql,
   teamIssueOf,
   teamFields,
+  sprintDetail,
   linkRequest,
   existingBlockLink,
   MAX_TEAM_PAGES,
@@ -270,12 +271,22 @@ async function boardsHandler(req) {
     const proj = await api.asApp().requestJira(route`/rest/api/3/project/${key}`).catch(() => null);
     if (proj && proj.ok) name = ((await proj.json()) || {}).name || key;
     const jql = teamSprintJql([key], "scrum", null);
+    const ids = await siteFields();
     const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ jql, maxResults: 1, fields: ["summary"] }),
+      body: JSON.stringify({ jql, maxResults: 1, fields: ["summary", ...(ids.sprint ? [ids.sprint] : [])] }),
     });
-    boards.push({ id: key, name, kind: res.ok && ((await res.json()).issues || []).length ? "scrum" : "kanban", read: res.ok });
+    const found = res.ok ? (await res.json()).issues || [] : [];
+    // The open sprint, when the project has one.
+    const sprint = found.length && ids.sprint ? sprintDetail(found[0].fields && found[0].fields[ids.sprint]) : null;
+    boards.push({
+      id: key,
+      name,
+      kind: found.length ? "scrum" : "kanban",
+      read: res.ok,
+      sprints: sprint ? [{ id: String(sprint.id), name: sprint.name, state: sprint.state }] : [],
+    });
   }
   return json(200, { issues: [], team_sprint: { found: true, boards } });
 }

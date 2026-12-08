@@ -1,0 +1,1440 @@
+//! Course, CoderHelm's project manager: the team's sprint (or board) with
+//! where every ticket is, the order rules that hold work, what is stuck and
+//! what to do about it.
+//!
+//! - `GET /api/course?board=<project>&sprint=<id|active>`: the whole page.
+//! - `GET /api/course/item?key=ACME-12`: one ticket, with its rules.
+//! - `GET /api/course/boards`: the team's boards (Jira projects).
+//! - `POST /api/course/rules`, `DELETE /api/course/rules/:id`: order rules.
+//! - `POST /api/course/suggestions/:id/accept` and `/dismiss`.
+//!
+//! One engine: the rules are `common::order_rules` (the plan's waits, a run's
+//! wait for a change, Jira "blocks" links and the people's own rules are all
+//! rows there), their gates are the run start and the merge gate in the
+//! worker, and what the page shows is `common::course_view`. The same
+//! functions answer the routes, the MCP tools (`mcp_server`, through these
+//! routes) and Chat (`course_tools`). Everything is read for the session's
+//! team only; the Jira app is asked for the team's own projects.
+//!
+//! Nothing is guessed: what couldn't be read is said (`unknowns`), a deploy
+//! nobody reported stays unknown, and a Jira write needs the person's proven
+//! link (`foryou_link::proven_jira`), like For you's Give.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use common::course_model::{Condition, CourseBrain, NoBrain, RuleKind, Suggestion};
+use common::course_state::{self, Compare, DynamoFacts, Facts, SprintSnapshot};
+use common::course_view::{self, Board, Input, PrIn, RawItem, RunIn, SprintMeta};
+use common::order_rules::{
+    self, Draft, DynamoRules, ItemState, Rule, RuleError, RuleStore, Source,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::warn;
+
+use super::chat_work_needs as needs;
+use super::foryou_link::user_of;
+use crate::models::Claims;
+use crate::AppState;
+
+type Refusal = (StatusCode, Json<Value>);
+
+fn refuse(code: StatusCode, msg: &str) -> Refusal {
+    (code, Json(json!({ "error": msg })))
+}
+
+/// A refusal the page tells apart by its `code`.
+fn refuse_coded(status: StatusCode, msg: &str, code: &str) -> Refusal {
+    (status, Json(json!({ "error": msg, "code": code })))
+}
+
+/// What a board that couldn't be read answers: 409 `jira_not_connected` or
+/// `jira_app_old`, 502 `jira_failed`, each with the words for the person.
+fn unread(state_: &str, detail: &str) -> Refusal {
+    match state_ {
+        "app_old" => refuse_coded(StatusCode::CONFLICT, detail, "jira_app_old"),
+        "failed" => refuse_coded(StatusCode::BAD_GATEWAY, detail, "jira_failed"),
+        _ => refuse_coded(StatusCode::CONFLICT, detail, "jira_not_connected"),
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The brain that reads the code. Until the code reading lands (the
+/// `course-smarts` work) it is `NoBrain`: every fact and every rule is shown,
+/// nothing is inferred, stuck or suggested.
+pub fn brain() -> Box<dyn CourseBrain + Send + Sync> {
+    Box::new(NoBrain)
+}
+
+fn st<'a>(item: &'a super::foryou::Item, k: &str) -> &'a str {
+    item.get(k)
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+fn num(item: &super::foryou::Item, k: &str) -> u64 {
+    item.get(k)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+fn time(s: &str) -> i64 {
+    needs::parse_time(s).map(|t| t.timestamp()).unwrap_or(0)
+}
+
+// ── What is asked ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Params {
+    /// A Jira project key; empty: every project the team enabled.
+    pub board: Option<String>,
+    /// A sprint id, or `active` (the default).
+    pub sprint: Option<String>,
+}
+
+fn clean_board(b: &Option<String>) -> Result<Option<String>, Refusal> {
+    match b.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(k) => order_rules::valid_key(&format!("{k}-1"))
+            .map(|_| Some(k.to_ascii_uppercase()))
+            .ok_or_else(|| {
+                refuse(
+                    StatusCode::BAD_REQUEST,
+                    "That isn't a board (a Jira project key).",
+                )
+            }),
+    }
+}
+
+fn clean_sprint(s: &Option<String>) -> Result<Option<String>, Refusal> {
+    match s
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "active")
+    {
+        None => Ok(None),
+        Some(id) if id.len() <= 9 && id.chars().all(|c| c.is_ascii_digit()) => {
+            Ok(Some(id.to_string()))
+        }
+        Some(_) => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "The sprint is a number, or \"active\".",
+        )),
+    }
+}
+
+// ── The team's Jira projects and the Jira app ───────────────────────────────
+
+/// The projects the team enabled: key and name.
+async fn team_projects(state: &AppState, team: &str) -> Vec<(String, String)> {
+    let Ok(out) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.jira_config_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.into()))
+        .expression_attribute_values(":s", AttributeValue::S("JIRA#PROJECT#".into()))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut v: Vec<(String, String)> = out
+        .items()
+        .iter()
+        .filter(|i| {
+            i.get("enabled")
+                .and_then(|b| b.as_bool().ok())
+                .copied()
+                .unwrap_or(false)
+        })
+        .filter_map(|i| {
+            let key = st(i, "sk").strip_prefix("JIRA#PROJECT#")?.to_string();
+            let name = Some(st(i, "project_name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&key)
+                .to_string();
+            Some((key, name))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// What the Jira app said about the team's board.
+enum Read {
+    Ok {
+        issues: Vec<Value>,
+        kind: String,
+        sprint: Option<Value>,
+        truncated: bool,
+    },
+    Old,
+    Failed(String),
+}
+
+async fn ask(app: &super::chat_work_tickets::JiraApp, body: Value) -> Result<Value, Read> {
+    use common::mcp_remote::http::{GuardedHttps, Http, HttpRequest, Limit};
+    let http = GuardedHttps;
+    let r = match tokio::time::timeout(
+        needs::SOURCE_BUDGET,
+        http.send(HttpRequest::json(&app.issues_url, &body, Limit::Metadata)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(Read::Failed(format!("Jira couldn't be reached: {e}"))),
+        Err(_) => return Err(Read::Failed("Jira didn't answer in time".into())),
+    };
+    if r.status != 200 {
+        return Err(Read::Failed(format!("Jira's app answered {}", r.status)));
+    }
+    r.json()
+        .ok_or_else(|| Read::Failed("Jira's app sent something unreadable".into()))
+}
+
+async fn read_board(
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+    sprint: Option<&str>,
+) -> Read {
+    let mut ts = json!({ "projects": projects });
+    if let Some(id) = sprint {
+        ts["sprint_id"] = json!(id);
+        ts["kind"] = json!("scrum");
+    }
+    let v = match ask(
+        app,
+        json!({ "forge_secret": app.secret, "team_sprint": ts }),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !v["team_sprint"].is_object() {
+        // An app from before the team sprint read: the page says to update it.
+        return Read::Old;
+    }
+    if v["team_sprint"]["found"] != true {
+        return Read::Failed(
+            v["team_sprint"]["why"]
+                .as_str()
+                .unwrap_or("the sprint couldn't be read")
+                .to_string(),
+        );
+    }
+    Read::Ok {
+        issues: v["issues"].as_array().cloned().unwrap_or_default(),
+        kind: v["team_sprint"]["kind"]
+            .as_str()
+            .unwrap_or("scrum")
+            .to_string(),
+        sprint: v["team_sprint"]["sprint"]
+            .is_object()
+            .then(|| v["team_sprint"]["sprint"].clone()),
+        truncated: v["team_sprint"]["truncated"] == true,
+    }
+}
+
+const APP_OLD: &str = "Update the CoderHelm Jira app: your Jira site runs an older version that can't read the whole sprint. An admin updates it in Atlassian Administration.";
+
+fn raw_of(v: &Value) -> RawItem {
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    };
+    RawItem {
+        key: v["key"].as_str().unwrap_or("").to_string(),
+        title: v["summary"].as_str().unwrap_or("").to_string(),
+        status: v["status"].as_str().unwrap_or("").to_string(),
+        category: v["status_category"].as_str().unwrap_or("").to_string(),
+        assignee_id: v["assignee_id"].as_str().unwrap_or("").to_string(),
+        assignee_name: v["assignee"].as_str().unwrap_or("").to_string(),
+        description_len: v["description"]
+            .as_str()
+            .map(|d| d.len() as u32)
+            .unwrap_or(0),
+        status_since: time(v["status_since"].as_str().unwrap_or("")),
+        points: v["points"].as_f64(),
+        blocks: list("blocks"),
+        blocked_by: list("blocked_by"),
+    }
+}
+
+// ── GitHub's compare, through the team's installation ───────────────────────
+
+struct GatewayCompare<'a> {
+    state: &'a AppState,
+    token: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Compare for GatewayCompare<'_> {
+    async fn contains(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool, String> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or("GitHub isn't reachable for this team")?;
+        let (code, v) = super::merge_control::gh_get(
+            self.state,
+            token,
+            &format!("https://api.github.com/repos/{repo}/compare/{ancestor}...{descendant}"),
+        )
+        .await?;
+        if code != 200 {
+            return Err(format!("GitHub answered {code}"));
+        }
+        match v["status"].as_str() {
+            Some("ahead" | "identical") => Ok(true),
+            Some("behind" | "diverged") => Ok(false),
+            other => Err(format!("GitHub's compare said {other:?}")),
+        }
+    }
+}
+
+fn facts(state: &AppState) -> DynamoFacts {
+    super::course_hooks::facts(state)
+}
+
+fn rules_store(state: &AppState) -> DynamoRules {
+    DynamoRules {
+        dynamo: state.dynamo.clone(),
+        settings_table: state.config.settings_table_name.clone(),
+    }
+}
+
+// ── Reading everything for one board ────────────────────────────────────────
+
+/// Everything one answer is built from, with what was read.
+pub struct Gathered {
+    pub input: Input,
+    /// `ok`, `app_old`, `not_connected` or `failed`, and the words.
+    pub state: &'static str,
+    pub detail: String,
+}
+
+async fn dismissals(state: &AppState, team: &str) -> Vec<(String, String)> {
+    let Ok(out) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.into()))
+        .expression_attribute_values(":s", AttributeValue::S(DISMISS_PREFIX.into()))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    out.items()
+        .iter()
+        .filter_map(|i| {
+            Some((
+                st(i, "sk").strip_prefix(DISMISS_PREFIX)?.to_string(),
+                st(i, "fingerprint").to_string(),
+            ))
+        })
+        .collect()
+}
+
+const DISMISS_PREFIX: &str = "COURSE#DISMISS#";
+/// A Jira link whose rule a person removed while the link stays in Jira.
+const IGNORE_LINK_PREFIX: &str = "COURSE#IGNORELINK#";
+
+/// Rule ids of Jira links whose rule a person removed.
+async fn ignored_links(state: &AppState, team: &str) -> BTreeSet<String> {
+    let Ok(out) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.into()))
+        .expression_attribute_values(":s", AttributeValue::S(IGNORE_LINK_PREFIX.into()))
+        .send()
+        .await
+    else {
+        return BTreeSet::new();
+    };
+    out.items()
+        .iter()
+        .filter_map(|i| {
+            st(i, "sk")
+                .strip_prefix(IGNORE_LINK_PREFIX)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// The legacy orderings, read as rules: a plan's task waits (old plans have
+/// no stored rule yet) and runs waiting on a change.
+async fn legacy_rules(
+    state: &AppState,
+    team: &str,
+    runs: &[super::foryou::Item],
+    stored: &[Rule],
+) -> Vec<Rule> {
+    use common::plan_dependents::{DynamoPlans, PlanStore};
+    let t = now();
+    let mut out: Vec<Rule> = Vec::new();
+    let plans = DynamoPlans {
+        dynamo: state.dynamo.clone(),
+        settings_table: state.config.settings_table_name.clone(),
+        plans_table: state.config.plans_table_name.clone(),
+    };
+    if let Ok(tasks) = plans.team_tasks(team).await {
+        let mut by_plan: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+        for task in tasks {
+            by_plan.entry(task.plan_id.clone()).or_default().push((
+                task.task_id,
+                task.jira_ticket_key,
+                task.depends_on,
+            ));
+        }
+        for (plan, rows) in by_plan {
+            out.extend(order_rules::plan_rules(&plan, "", &rows, t));
+        }
+    }
+    for r in runs.iter().filter(|r| st(r, "status") == "awaiting_change") {
+        if let Some(dep) =
+            common::change_wait::Dependency::from_json(st(r, common::change_wait::FIELD))
+        {
+            if !dep.rule_id.is_empty() {
+                continue;
+            }
+            out.extend(order_rules::from_dependency(st(r, "ticket_id"), &dep, t));
+        }
+    }
+    out.retain(|r| !stored.iter().any(|s| s.id == r.id));
+    out
+}
+
+fn run_in(r: &super::foryou::Item) -> RunIn {
+    RunIn {
+        ticket: st(r, "ticket_id").to_string(),
+        fact: common::course_model::RunFact {
+            id: st(r, "run_id").to_string(),
+            state: st(r, "status").to_string(),
+            step: num(r, "run_step") as u32,
+            steps_total: num(r, "steps_total") as u32,
+            last_event_at: time(st(r, "updated_at")),
+            started_at: time(st(r, "created_at")),
+            asked_at: 0,
+        },
+        repo: st(r, "repo").to_string(),
+        pr_number: num(r, "pr_number"),
+        pr_outcome: st(r, "pr_outcome").to_string(),
+        created_at: time(st(r, "created_at")),
+        merged_at: time(st(r, "merged_at")),
+    }
+}
+
+fn pr_in(r: &common::pr_record::PrRecord) -> PrIn {
+    let failed = r.checks.values().any(|c| {
+        c.status == "completed"
+            && matches!(
+                c.conclusion.as_str(),
+                "failure" | "timed_out" | "startup_failure" | "action_required" | "error"
+            )
+    });
+    let running = r.checks.values().any(|c| c.status != "completed");
+    let reviews: Vec<&common::pr_record::Review> = r.reviews.values().collect();
+    let review = if reviews.iter().any(|v| v.state == "CHANGES_REQUESTED") {
+        "changes_requested"
+    } else if reviews.iter().any(|v| v.state == "APPROVED") {
+        "approved"
+    } else if !r.requested.is_empty() {
+        "requested"
+    } else {
+        "none"
+    };
+    let red_since = r
+        .checks
+        .values()
+        .filter(|c| {
+            c.status == "completed"
+                && matches!(c.conclusion.as_str(), "failure" | "timed_out" | "error")
+        })
+        .map(|c| c.at)
+        .min()
+        .unwrap_or(0);
+    let state = match (r.status.as_str(), r.draft) {
+        ("open", true) => "draft",
+        (s, _) => s,
+    };
+    PrIn {
+        fact: common::course_model::PrFact {
+            repo: r.repo.to_ascii_lowercase(),
+            number: r.number,
+            url: if r.url.is_empty() {
+                format!("https://github.com/{}/pull/{}", r.repo, r.number)
+            } else {
+                r.url.clone()
+            },
+            state: state.to_string(),
+            review: review.to_string(),
+            checks: if failed {
+                "failing"
+            } else if running {
+                "pending"
+            } else if r.checks.is_empty() {
+                "none"
+            } else {
+                "passing"
+            }
+            .to_string(),
+            head_sha: r.head_sha.clone(),
+            merge_sha: Some(r.merge_sha.clone()).filter(|s| !s.is_empty()),
+            opened_at: r.created_at,
+            review_requested_at: if r.requested.is_empty() {
+                0
+            } else {
+                r.ready_or_created()
+            },
+            approved_at: reviews
+                .iter()
+                .filter(|v| v.state == "APPROVED")
+                .map(|v| v.at)
+                .max()
+                .unwrap_or(0),
+            checks_red_since: red_since,
+            // The record keeps no push time of its own; 0 says it isn't known.
+            last_push_at: 0,
+            merged_at: if r.status == "merged" { r.closed_at } else { 0 },
+            files: r.files.clone(),
+            reviewers: r
+                .requested
+                .iter()
+                .cloned()
+                .chain(r.reviews.keys().cloned())
+                .collect(),
+        },
+        tickets: course_state::keys_of_pr(&r.title, &r.head_ref),
+        ready_at: r.ready_or_created(),
+    }
+}
+
+/// Reads the team's board and everything joined to it.
+pub async fn gather(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    p: &Params,
+) -> Result<Gathered, Refusal> {
+    let team = claims.team_id.as_str();
+    let board = clean_board(&p.board)?;
+    let sprint_id = clean_sprint(&p.sprint)?;
+    let t = now();
+    let holder = super::roles::holder_for(state, claims).await;
+    let readable = {
+        let auds = crate::bases::audiences(state, team).await;
+        let who = crate::bases::Asker {
+            holder: &holder,
+            email: &claims.email,
+        };
+        crate::bases::readable_kinds(&holder, &crate::bases::decide_all(&who, &auds, None))
+    };
+    let mut input = Input {
+        team_id: team.to_string(),
+        read_at: t,
+        ..Input::default()
+    };
+    let (jira, projects, installation, stored, dismissed, prs, given) = tokio::join!(
+        super::chat_work_tickets::load(state, team),
+        team_projects(state, team),
+        async {
+            super::api::get_team_installation_id(state, team)
+                .await
+                .unwrap_or(0)
+        },
+        async { rules_store(state).read(team).await },
+        dismissals(state, team),
+        async {
+            if readable.contains(&"pull_requests") || readable.contains(&"runs") {
+                super::prs::read_all(state, team).await.ok()
+            } else {
+                None
+            }
+        },
+        async { given_owners(state, team).await },
+    );
+    let runs: Vec<super::foryou::Item> = if readable.contains(&"runs") {
+        needs::Store::runs(&needs::Dynamo { state }, team)
+            .await
+            .unwrap_or_else(|e| {
+                input
+                    .unknowns
+                    .push(format!("CoderHelm's runs couldn't be read: {e}"));
+                Vec::new()
+            })
+    } else {
+        input
+            .unknowns
+            .push("Your role can't see CoderHelm's runs, so runs aren't shown.".into());
+        Vec::new()
+    };
+    let stored_rules = match stored {
+        Ok(s) => s.rules,
+        Err(e) => {
+            input
+                .unknowns
+                .push(format!("The order rules couldn't be read: {e}"));
+            Vec::new()
+        }
+    };
+    input.dismissed = dismissed;
+    input.given = given;
+    input.runs = runs.iter().map(run_in).collect();
+    if let Some((snap, _)) = &prs {
+        let records = common::pr_view::records_of(team, &snap.0);
+        input.prs = records.iter().map(pr_in).collect();
+    } else {
+        input
+            .unknowns
+            .push("Pull requests couldn't be read.".into());
+    }
+
+    // The board, from the team's Jira app.
+    let out = |state_: &'static str, detail: String, input: Input| Gathered {
+        input,
+        state: state_,
+        detail,
+    };
+    let Some(app) = jira.app.as_ref() else {
+        let why = jira.off_words().to_string();
+        input.rules = merge_rules(
+            stored_rules.clone(),
+            legacy_rules(state, team, &runs, &stored_rules).await,
+        );
+        return Ok(out("not_connected", why, input));
+    };
+    if !readable.contains(&"tickets") {
+        input.rules = merge_rules(
+            stored_rules.clone(),
+            legacy_rules(state, team, &runs, &stored_rules).await,
+        );
+        return Ok(out(
+            "not_connected",
+            "Your role can't see tickets.".into(),
+            input,
+        ));
+    }
+    let wanted: Vec<String> = projects
+        .iter()
+        .filter(|(k, _)| board.as_ref().is_none_or(|b| b == k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if wanted.is_empty() {
+        input.rules = merge_rules(
+            stored_rules.clone(),
+            legacy_rules(state, team, &runs, &stored_rules).await,
+        );
+        let why = if board.is_some() {
+            "That board isn't one of the Jira projects enabled for CoderHelm.".to_string()
+        } else {
+            "No Jira project is enabled for CoderHelm yet (Settings, Integrations).".to_string()
+        };
+        return Ok(out("not_connected", why, input));
+    }
+    input.board = Board {
+        id: board.clone().unwrap_or_else(|| wanted.join(",")),
+        name: projects
+            .iter()
+            .filter(|(k, _)| wanted.contains(k))
+            .map(|(_, n)| n.clone())
+            .collect::<Vec<_>>()
+            .join(", "),
+        kind: "scrum".into(),
+    };
+    match read_board(app, &wanted, sprint_id.as_deref()).await {
+        Read::Old => {
+            input.rules = merge_rules(
+                stored_rules.clone(),
+                legacy_rules(state, team, &runs, &stored_rules).await,
+            );
+            return Ok(out("app_old", APP_OLD.into(), input));
+        }
+        Read::Failed(e) => {
+            input.rules = merge_rules(
+                stored_rules.clone(),
+                legacy_rules(state, team, &runs, &stored_rules).await,
+            );
+            return Ok(out("failed", e, input));
+        }
+        Read::Ok {
+            issues,
+            kind,
+            sprint,
+            truncated,
+        } => {
+            input.board.kind = kind;
+            input.site = app.site.clone();
+            input.raw = issues
+                .iter()
+                .map(raw_of)
+                .filter(|r| !r.key.is_empty())
+                .collect();
+            if let Some(s) = sprint {
+                input.sprint = Some(SprintMeta {
+                    id: s["id"].to_string().trim_matches('"').to_string(),
+                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    start: time(s["start_date"].as_str().unwrap_or("")),
+                    end: time(s["end_date"].as_str().unwrap_or("")),
+                });
+            }
+            if truncated {
+                input.unknowns.push("The sprint has more tickets than one read returns (200); the rest are not shown.".into());
+            }
+            if input.board.kind == "kanban" {
+                input.sprint = None;
+            }
+        }
+    }
+
+    // Jira's own "blocks" links are rules (source jira_link).
+    let keys: BTreeSet<String> = input.raw.iter().map(|r| r.key.clone()).collect();
+    let mut keep: Vec<Rule> = Vec::new();
+    for r in &input.raw {
+        for blocker in &r.blocked_by {
+            keep.extend(order_rules::from_jira_link(blocker, &r.key, t));
+        }
+        for blocked in &r.blocks {
+            keep.extend(order_rules::from_jira_link(&r.key, blocked, t));
+        }
+    }
+    keep.retain(|k| {
+        !stored_rules.iter().any(|s| {
+            s.source != Source::JiraLink
+                && s.binding
+                && s.kind == RuleKind::StartAfter
+                && s.subject_key == k.subject_key
+                && s.object_key == k.object_key
+        })
+    });
+    let ignored = ignored_links(state, team).await;
+    keep.retain(|k| !ignored.contains(&k.id));
+    keep.sort_by(|a, b| a.id.cmp(&b.id));
+    keep.dedup_by(|a, b| a.id == b.id);
+    let sprint_keys: Vec<String> = keys.iter().cloned().collect();
+    let in_sprint = |r: &Rule| {
+        keys.contains(&r.subject_key) || r.object_key.as_ref().is_some_and(|o| keys.contains(o))
+    };
+    let truncated_read = input
+        .unknowns
+        .iter()
+        .any(|u| u.contains("more tickets than one read"));
+    if !truncated_read {
+        match order_rules::sync_source(
+            &rules_store(state),
+            team,
+            Source::JiraLink,
+            &in_sprint,
+            keep,
+            &sprint_keys,
+        )
+        .await
+        {
+            Ok(refused) => {
+                for (rule, why) in refused {
+                    input.unknowns.push(format!(
+                        "A Jira link was left out: {}. ({})",
+                        why.message(),
+                        rule.text()
+                    ));
+                }
+            }
+            Err(e) => input.unknowns.push(format!(
+                "Jira links couldn't be kept as rules: {}",
+                e.message()
+            )),
+        }
+    }
+    let stored_rules = rules_store(state)
+        .read(team)
+        .await
+        .map(|s| s.rules)
+        .unwrap_or(stored_rules);
+    input.rules = merge_rules(
+        stored_rules.clone(),
+        legacy_rules(state, team, &runs, &stored_rules).await,
+    );
+
+    // Merged and deployed, per ticket (the sprint's and those its rules name).
+    let mut read_keys: BTreeSet<String> = keys.clone();
+    for r in &input.rules {
+        read_keys.extend(r.object_key.clone());
+    }
+    let f = facts(state);
+    let cmp = GatewayCompare {
+        state,
+        token: if installation > 0 {
+            crate::auth::github_app::get_installation_token(state, installation)
+                .await
+                .ok()
+        } else {
+            None
+        },
+    };
+    let done: Vec<String> = input
+        .raw
+        .iter()
+        .filter(|r| r.category == "done")
+        .map(|r| r.key.clone())
+        .collect();
+    let list: Vec<String> = read_keys.into_iter().collect();
+    let mut states: HashMap<String, ItemState> = HashMap::new();
+    for chunk in list.chunks(12) {
+        let part = futures::future::join_all(chunk.iter().map(|k| {
+            let (f, cmp, done) = (&f, &cmp, &done);
+            async move {
+                (
+                    k.clone(),
+                    course_state::item_state(
+                        f as &dyn Facts,
+                        cmp as &dyn Compare,
+                        team,
+                        k,
+                        done.contains(k),
+                    )
+                    .await,
+                )
+            }
+        }))
+        .await;
+        states.extend(part);
+    }
+    input.states = states;
+
+    // The sprint's tickets are kept for the gates (a run about to start has no Jira).
+    if sprint_id.is_none() && input.sprint.is_some() {
+        let snap = SprintSnapshot {
+            keys: sprint_keys,
+            done,
+            read_at: t,
+        };
+        if let Err(e) = f.put_sprint(team, &snap).await {
+            warn!(team, error = %e, "Course: the sprint's tickets were not kept for the gates");
+        }
+    }
+    Ok(out("ok", String::new(), input))
+}
+
+fn merge_rules(mut stored: Vec<Rule>, legacy: Vec<Rule>) -> Vec<Rule> {
+    stored.extend(legacy);
+    stored.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    stored
+}
+
+/// Tickets given to CoderHelm, by key (the person's id).
+async fn given_owners(state: &AppState, team: &str) -> BTreeMap<String, String> {
+    let Ok(out) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", AttributeValue::S(team.into()))
+        .expression_attribute_values(":s", AttributeValue::S(common::foryou::GIVE_PREFIX.into()))
+        .send()
+        .await
+    else {
+        return BTreeMap::new();
+    };
+    out.items()
+        .iter()
+        .filter_map(|i| i.get("doc").and_then(|d| d.as_s().ok()))
+        .filter_map(|d| serde_json::from_str::<common::foryou::Given>(d).ok())
+        .map(|g| (g.ticket.clone(), g.owner.clone()))
+        .collect()
+}
+
+// ── The answers ─────────────────────────────────────────────────────────────
+
+/// The whole answer for one board.
+pub async fn overview_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    p: &Params,
+) -> Result<Value, Refusal> {
+    let g = gather(state, claims, p).await?;
+    if g.state != "ok" {
+        return Err(unread(g.state, &g.detail));
+    }
+    let b = brain();
+    let mut v = course_view::build(&g.input, b.as_ref(), now());
+    v["state"] = json!("ok");
+    v["detail"] = json!("");
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct ItemQuery {
+    pub key: String,
+    pub board: Option<String>,
+    pub sprint: Option<String>,
+}
+
+pub async fn item_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    q: &ItemQuery,
+) -> Result<Value, Refusal> {
+    let key = order_rules::valid_key(&q.key).ok_or_else(|| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "That isn't a ticket key like ACME-12.",
+        )
+    })?;
+    let v = overview_value(
+        state,
+        claims,
+        &Params {
+            board: q.board.clone(),
+            sprint: q.sprint.clone(),
+        },
+    )
+    .await?;
+    if v["state"] != "ok" {
+        return Ok(v);
+    }
+    course_view::item_of(&v, &key)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That ticket isn't on this board."))
+}
+
+pub async fn boards_value(state: &Arc<AppState>, claims: &Claims) -> Result<Value, Refusal> {
+    let team = claims.team_id.as_str();
+    let projects = team_projects(state, team).await;
+    let jira = super::chat_work_tickets::load(state, team).await;
+    let Some(app) = jira.app.as_ref() else {
+        return Err(unread("not_connected", jira.off_words()));
+    };
+    let keys: Vec<String> = projects.iter().map(|(k, _)| k.clone()).collect();
+    if keys.is_empty() {
+        return Err(unread(
+            "not_connected",
+            "No Jira project is enabled for CoderHelm yet.",
+        ));
+    }
+    let v = match ask(
+        app,
+        json!({"forge_secret": app.secret, "team_sprint": {"projects": keys, "boards": true}}),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(Read::Failed(e)) => return Err(unread("failed", &e)),
+        Err(_) => return Err(unread("failed", "Jira couldn't be read.")),
+    };
+    if !v["team_sprint"]["boards"].is_array() {
+        return Err(unread("app_old", APP_OLD));
+    }
+    Ok(json!({"boards": v["team_sprint"]["boards"]}))
+}
+
+// ── Rules ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuleBody {
+    pub subject_key: String,
+    pub kind: RuleKind,
+    #[serde(default)]
+    pub object_key: Option<String>,
+    #[serde(default)]
+    pub condition: Option<Condition>,
+    #[serde(default)]
+    pub fallback_merged: bool,
+}
+
+fn rule_refusal(e: RuleError) -> Refusal {
+    let code = match &e {
+        RuleError::NotFound => StatusCode::NOT_FOUND,
+        RuleError::Conflict => StatusCode::CONFLICT,
+        RuleError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    refuse(code, &e.message())
+}
+
+async fn sprint_keys(state: &AppState, team: &str) -> Vec<String> {
+    facts(state)
+        .sprint(team)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.fresh_keys(now()).map(<[String]>::to_vec))
+        .unwrap_or_default()
+}
+
+/// The Jira app, when the team has one.
+async fn jira_app(state: &AppState, team: &str) -> Option<super::chat_work_tickets::JiraApp> {
+    super::chat_work_tickets::load(state, team).await.app
+}
+
+/// Writes (or takes away) the Jira "blocks" link of a start-after rule, as the
+/// person: it needs their proven Jira link. Returns what the rule's `jira`
+/// field and the person's message say.
+async fn jira_link(
+    state: &AppState,
+    claims: &Claims,
+    rule: &Rule,
+    write: bool,
+) -> (String, String) {
+    let (Some(blocker), true) = (
+        rule.object_key.as_deref(),
+        rule.kind == RuleKind::StartAfter,
+    ) else {
+        return (String::new(), String::new());
+    };
+    let team = claims.team_id.as_str();
+    if super::foryou_link::proven_jira(state, team, &user_of(claims))
+        .await
+        .is_none()
+    {
+        return (
+            "not_written: link your Jira account to CoderHelm first".into(),
+            "Not written to Jira: link your Jira account to CoderHelm first (Connect Jira on the For you page).".into(),
+        );
+    }
+    let Some(app) = jira_app(state, team).await else {
+        return (
+            "not_written: Jira isn't connected".into(),
+            "Not written to Jira: Jira isn't connected.".into(),
+        );
+    };
+    let key = if write { "link" } else { "unlink" };
+    let body =
+        json!({"forge_secret": app.secret, key: {"blocker": blocker, "blocked": rule.subject_key}});
+    match ask(&app, body).await {
+        Ok(v) if v[key]["ok"] == true => {
+            if write {
+                (
+                    "written".into(),
+                    "Written to Jira as a \"blocks\" link.".into(),
+                )
+            } else {
+                (String::new(), "The Jira link was removed too.".into())
+            }
+        }
+        Ok(v) if v[key].is_object() => {
+            let why = v[key]["why"].as_str().unwrap_or("Jira refused").to_string();
+            let denied = why.contains("403") || why.contains("401");
+            let msg = if denied {
+                "Not written to Jira (no permission).".to_string()
+            } else {
+                format!("Not written to Jira: {why}.")
+            };
+            (format!("not_written: {why}"), msg)
+        }
+        // An app from before the link write.
+        Ok(_) => (
+            "not_written: the Jira app is older".into(),
+            "Not written to Jira: update the CoderHelm Jira app first.".into(),
+        ),
+        Err(Read::Failed(e)) => (
+            format!("not_written: {e}"),
+            format!("Not written to Jira: {e}."),
+        ),
+        Err(_) => (
+            "not_written: Jira couldn't be reached".into(),
+            "Not written to Jira.".into(),
+        ),
+    }
+}
+
+/// The Jira write as the page reads it: written or not, and why not.
+fn jira_obj(sync: &str) -> Value {
+    match sync {
+        "" => Value::Null,
+        "written" => json!({"written": true}),
+        other => json!({
+            "written": false,
+            "note": other.strip_prefix("not_written: ").unwrap_or(other),
+        }),
+    }
+}
+
+/// Adds a rule as the session's person: validated, refused when it closes a
+/// loop, written to Jira when the person has proven their link.
+pub async fn add_rule_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    body: &RuleBody,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
+    let draft = Draft {
+        subject_key: body.subject_key.clone(),
+        kind: Some(body.kind),
+        object_key: body.object_key.clone(),
+        condition: body.condition,
+        evidence: Vec::new(),
+        fallback_merged: body.fallback_merged,
+    };
+    let rule = order_rules::draft_to_rule(&draft, Source::Person, true, &user_of(claims), now())
+        .map_err(rule_refusal)?;
+    finish_rule(state, claims, rule, false).await
+}
+
+async fn finish_rule(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    rule: Rule,
+    accepted: bool,
+) -> Result<Value, Refusal> {
+    let team = claims.team_id.as_str();
+    let sprint = sprint_keys(state, team).await;
+    let store = rules_store(state);
+    let added = if accepted {
+        order_rules::accept(&store, team, rule, &user_of(claims), &sprint).await
+    } else {
+        order_rules::add(&store, team, rule, &sprint).await
+    }
+    .map_err(rule_refusal)?;
+    let (jira, said) = if added.jira_sync.is_empty() {
+        jira_link(state, claims, &added, true).await
+    } else {
+        (added.jira_sync.clone(), String::new())
+    };
+    let mut added = added;
+    if !jira.is_empty() && jira != added.jira_sync {
+        let _ = order_rules::set_jira_sync(&store, team, &added.id, &jira).await;
+        added.jira_sync = jira;
+    }
+    let mut message = format!("Added: {}.", added.text());
+    if !said.is_empty() {
+        message.push(' ');
+        message.push_str(&said);
+    }
+    let rule_json = json!({
+        "id": added.id, "subject_key": added.subject_key, "kind": added.kind,
+        "object_key": added.object_key, "condition": added.condition,
+        "source": added.source.as_str(), "binding": added.binding,
+        "evidence": added.evidence,
+        "created_by": added.created_by,
+        "created_at": common::pr_view::rfc3339(added.created_at),
+        "text": added.text(), "jira": jira_obj(&added.jira_sync),
+    });
+    // The rule's own fields, and the same rule under `rule` (an accepted
+    // suggestion answers `{rule, message}`, for Undo).
+    let mut out = rule_json.clone();
+    out["rule"] = rule_json;
+    out["message"] = json!(message);
+    Ok(out)
+}
+
+pub async fn remove_rule_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    id: &str,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
+    let team = claims.team_id.as_str();
+    let store = rules_store(state);
+    let snap = store
+        .read(team)
+        .await
+        .map_err(|e| rule_refusal(RuleError::Store(e)))?;
+    let Some(rule) = snap.rules.iter().find(|r| r.id == id).cloned() else {
+        return Err(rule_refusal(RuleError::NotFound));
+    };
+    match rule.source {
+        Source::Plan => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "This order comes from a plan's task. Change the plan to change it.",
+            ))
+        }
+        Source::ChangeWait => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "A run is waiting on this change by itself. It goes on when the change merges.",
+            ))
+        }
+        _ => {}
+    }
+    let mut said = String::new();
+    if rule.jira_sync == "written" || rule.source == Source::JiraLink {
+        let (_, msg) = jira_link(state, claims, &rule, false).await;
+        said = msg;
+        if !said.contains("removed") {
+            // The link stays in Jira. A rule read from it is not read again.
+            if rule.source == Source::JiraLink {
+                let _ = state
+                    .dynamo
+                    .put_item()
+                    .table_name(&state.config.settings_table_name)
+                    .item("pk", AttributeValue::S(team.to_string()))
+                    .item(
+                        "sk",
+                        AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{}", rule.id)),
+                    )
+                    .item("at", AttributeValue::N(now().to_string()))
+                    .send()
+                    .await;
+            }
+            if !said.is_empty() {
+                said.push_str(" The Jira link stays: remove it in Jira.");
+            }
+        }
+    }
+    let gone = order_rules::remove(&store, team, id)
+        .await
+        .map_err(rule_refusal)?;
+    let mut message = format!("Removed: {}.", gone.text());
+    if !said.is_empty() {
+        message.push(' ');
+        message.push_str(&said);
+    }
+    Ok(json!({"removed": gone.id, "message": message}))
+}
+
+// ── Suggestions ─────────────────────────────────────────────────────────────
+
+async fn suggestion_by_id(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    id: &str,
+) -> Result<Suggestion, Refusal> {
+    let g = gather(state, claims, &Params::default()).await?;
+    if g.state != "ok" {
+        return Err(unread(g.state, &g.detail));
+    }
+    let b = brain();
+    let facts = course_view::facts_of(
+        &g.input,
+        &course_view::cycle_times(&g.input.runs, &g.input.prs),
+    );
+    let proposed = b.infer(&facts);
+    course_view::visible_suggestions(&g.input, b.as_ref(), &facts, &proposed, now())
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::NOT_FOUND,
+                "That suggestion isn't there any more: the facts it rested on changed.",
+            )
+        })
+}
+
+/// Does what the suggestion says, as the person. The action comes from the
+/// suggestion CoderHelm computes now, never from the request.
+pub async fn accept_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    id: &str,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
+    let s = suggestion_by_id(state, claims, id).await?;
+    let p = &s.action.payload;
+    match s.action.kind.as_str() {
+        "add_rule" => {
+            let mut draft: Draft = serde_json::from_value(p.clone()).map_err(|_| {
+                refuse(
+                    StatusCode::CONFLICT,
+                    "That suggestion's rule couldn't be read.",
+                )
+            })?;
+            draft.evidence = s.evidence.clone();
+            let rule = order_rules::draft_to_rule(
+                &draft,
+                Source::CoderhelmSuggested,
+                false,
+                "coderhelm",
+                now(),
+            )
+            .map_err(rule_refusal)?;
+            finish_rule(state, claims, rule, true).await
+        }
+        "give" => {
+            let key = p["key"]
+                .as_str()
+                .or_else(|| p["ticket"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let body = serde_json::from_value(
+                json!({"key": key, "plan_first": p["plan_first"].as_bool().unwrap_or(false)}),
+            )
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to give."))?;
+            let (code, Json(v)) = super::foryou_give::give(
+                State(state.clone()),
+                Extension(claims.clone()),
+                Json(body),
+            )
+            .await?;
+            Ok(
+                json!({"done": true, "status": code.as_u16(), "result": v, "message": format!("Given {key} to CoderHelm.")}),
+            )
+        }
+        "ask_review" => {
+            let body = serde_json::from_value(json!({"repo": p["repo"], "number": p["number"]}))
+                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No pull request to ask about."))?;
+            let Json(v) = super::foryou_nudge::nudge(
+                State(state.clone()),
+                Extension(claims.clone()),
+                Json(body),
+            )
+            .await?;
+            Ok(json!({"done": true, "result": v, "message": "The reviewer was asked."}))
+        }
+        "start" => {
+            let ticket = p["ticket"]
+                .as_str()
+                .or_else(|| p["key"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let body = serde_json::from_value(json!({"ticket": ticket}))
+                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to start."))?;
+            let Json(v) = super::run_start::start_run(
+                State(state.clone()),
+                Extension(claims.clone()),
+                Json(body),
+            )
+            .await?;
+            Ok(json!({"done": true, "result": v, "message": format!("Started {ticket}.")}))
+        }
+        // These change a ticket in Jira or need the person's own words; Course
+        // doesn't change Jira statuses. It says where to do it.
+        other => Ok(json!({
+            "done": false,
+            "action": other,
+            "open": s.action.payload["href"].clone(),
+            "message": format!("{}: open the ticket to do it; Course doesn't change tickets in Jira.", s.action.label),
+        })),
+    }
+}
+
+pub async fn dismiss_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    id: &str,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
+    let s = suggestion_by_id(state, claims, id).await?;
+    state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(claims.team_id.clone()))
+        .item("sk", AttributeValue::S(format!("{DISMISS_PREFIX}{}", s.id)))
+        .item("fingerprint", AttributeValue::S(s.fingerprint.clone()))
+        .item("by", AttributeValue::S(user_of(claims)))
+        .item("at", AttributeValue::N(now().to_string()))
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "Course: dismissal not written");
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong on our side. Try again.",
+            )
+        })?;
+    Ok(json!({"dismissed": s.id, "message": "Hidden until what it rests on changes."}))
+}
+
+// ── Routes ──────────────────────────────────────────────────────────────────
+
+/// GET /api/course
+pub async fn overview(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(p): Query<Params>,
+) -> Result<Json<Value>, Refusal> {
+    overview_value(&state, &claims, &p).await.map(Json)
+}
+
+/// GET /api/course/item
+pub async fn item(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Query(q): Query<ItemQuery>,
+) -> Result<Json<Value>, Refusal> {
+    item_value(&state, &claims, &q).await.map(Json)
+}
+
+/// GET /api/course/boards
+pub async fn boards(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, Refusal> {
+    boards_value(&state, &claims).await.map(Json)
+}
+
+/// POST /api/course/rules
+pub async fn add_rule(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<RuleBody>,
+) -> Result<Json<Value>, Refusal> {
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't change the order of work.",
+        ));
+    }
+    add_rule_value(&state, &claims, &body).await.map(Json)
+}
+
+/// DELETE /api/course/rules/:id
+pub async fn remove_rule(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't change the order of work.",
+        ));
+    }
+    remove_rule_value(&state, &claims, &id).await.map(Json)
+}
+
+/// POST /api/course/suggestions/:id/accept
+pub async fn accept(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't change the order of work.",
+        ));
+    }
+    accept_value(&state, &claims, &id).await.map(Json)
+}
+
+/// POST /api/course/suggestions/:id/dismiss
+pub async fn dismiss(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't change the order of work.",
+        ));
+    }
+    dismiss_value(&state, &claims, &id).await.map(Json)
+}

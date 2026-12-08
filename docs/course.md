@@ -1,0 +1,60 @@
+# Course
+
+Course is CoderHelm's project manager. It shows the team's Jira sprint (or a kanban board) with where every ticket is, holds work to the order the team sets, says what is stuck and why, and suggests what to do. This page is the internal reference for the engine. The code reading (inferred order, stuck detection, suggestions) is a separate module behind `common::course_model::CourseBrain`; the engine ships with `NoBrain`, so the page shows every fact and every binding rule and infers nothing until that lands.
+
+## One engine
+
+Ordering already existed twice: a plan's task that waits on another task (`plan_dependents`, released when that task's pull request merges) and a run waiting on the change its ticket builds on (`change_wait`, status `awaiting_change`). Course does not add a third mechanism. All of them are **rules** in one store, `common::order_rules`, told apart by `source`:
+
+| Source | What it is | Binding | Who releases the work |
+|---|---|---|---|
+| `person` | Added in Course, Chat or an AI tool | yes | the gates below |
+| `coderhelm_suggested` | Read from the code | only after a person accepts | the gates below |
+| `jira_link` | A Jira "blocks" link | yes | the gates below |
+| `plan` | A plan task waiting on another task | yes | `plan_dependents`, unchanged |
+| `change_wait` | A run waiting on a change | yes | `change_wait`, unchanged |
+
+How the old orderings were folded in without changing what they do:
+
+- **One definition.** Which tasks wait on a task is `order_rules::released_by`; `plan_dependents::dependents_to_release` calls it. The release itself is still the task rows' (`PLAN_TICKET#` links, `status = waiting`, `PlanTaskContinue`).
+- **Written and read as rules.** When a plan's state is refreshed (`worker/passes/plan_sync.rs`) its task waits are written as `plan-<plan>-<task>` rules; plans from before are read from their task rows (`plan_rules`) when Course reads. `change_wait::begin` writes `wait-<subject>-<object>`; a run already waiting is read from its `waiting_change` field (`from_dependency`). New `Dependency` fields default empty, so old rows read and say what they always said.
+- **Never held twice.** The gates ignore `plan` and `change_wait` rules: the task is still "waiting" and the run is still `awaiting_change`, which already hold the work.
+- **Loops across all of them.** The cycle check runs over every binding rule, so a person's rule that would close a loop with a plan's wait is refused. A plan or wait rule that would close a loop with a person's rule is left out of the store (logged) and the plan's own wait is unchanged.
+
+Storage is the settings table: `ORDER#<id>` (one JSON document per rule), a guard row `ORDERVER` bumped in the same transaction as every write, so two writes that each pass the loop check but together close a loop cannot both land.
+
+## Rules
+
+`start_after` (condition `merged`, `on_staging`, `in_production`), `deploy_after` (`on_staging`, `in_production`), `parallel_with`, `after_sprint_out`. A loop is checked over three steps per ticket (start, merge, deploy): a start waits on the other's merge or deploy, a deploy rule holds the subject's merge until the other is deployed, and a ticket's own start precedes its merge precedes its deploy. So "B starts after A merges" together with "A's merge waits for B's deploy" is refused. `after_sprint_out` waits on every other sprint ticket.
+
+A rule that cannot be judged (no deploy signal, a sprint nobody read) is **unknown** and holds the work, saying why. A deploy rule can carry `fallback_merged`, set only by a person, which counts "merged" as enough when deploys are unknown.
+
+## Gates
+
+- **Run start** (`worker/passes/order_gate.rs`, called in `orchestrate_ticket` right after the run record is written). Unmet binding start rules put the run in `awaiting_change` with a `Dependency` that carries the rule id and the words; the ticket hears one note. `change_wait::check_one` reads the ticket's rules again (`order_settle`) on every pull request event of the team, every deploy event, the 15-minute sweep and the self-heal sweep, and resumes the run when they hold, or when a person removes the rule. The gateway's trigger gate already treats `awaiting_change` as in flight, so the same ticket does not start twice.
+- **Merge** (`await_merge::evaluate`, before the merge queue entry and the merge call). A binding deploy rule on a ticket the pull request is for (its title, branch, or its run's ticket) holds the merge; the gate state is `held_deploy_order` and the PR status comment says what it waits on. It is read again on the gate's slow timer.
+- A failure to read the rules never holds anything.
+
+## Facts: merged and deployed (`common::course_state`)
+
+- A merge of **any** pull request is written down against the tickets in its title and branch (and its run's ticket), before waiting runs are asked to read again (`course_hooks::on_merge`). Merges from before come from the team's runs.
+- A deploy is written down from `deployment_status` events and from completed deploy workflow runs of anyone (`course_hooks::on_deploy`): the newest success per repository and environment. The existing deploy analytics are untouched: they still count only deploys CoderHelm started.
+- A pull request is deployed to an environment when that newest deploy's commit contains its merge commit: the same commit, or GitHub's compare says `ahead`/`identical`, kept per pair of commits (it never changes). A deploy that ended before the merge needs no compare. A repository with no recorded deploy is unknown with "connect deployments"; a failed compare is unknown, never "not deployed".
+- A workflow run counts as a deploy only when its name says deploy and names staging or production, on the default branch. A deploy workflow whose environment the name does not say is not guessed; the `deployment_status` event names it.
+- GitHub App: the `deployment_status` event is optional (`installer/lib/github-app.mjs`, setup checks warn, docs in `docs/self-host/github-app.md`). The hosted app's owner subscribes it on the app's Permissions and events page.
+
+## Jira
+
+No new scope and no new web trigger (either makes a major version every site admin must accept). The existing issues trigger takes `team_sprint` (JQL over the team's enabled projects: open sprints, one sprint by id, or the board for projects with no sprint; bounded to 4 pages of 50), `link` and `unlink` ("Blocks", written with `write:jira-work`). A board is a Jira project: without Jira Software's scope the app cannot list boards. Version 7.2.0 in `jira_app_features.json`; an app without it answers without `team_sprint` and Course says "Update the CoderHelm Jira app".
+
+"Blocks" links are read as `jira_link` rules on every Course read (links from the last complete read are the truth; a read cut at 200 tickets changes none). Adding a start rule writes the link only when the person has a proven Jira link (`foryou_link::proven_jira`); otherwise the rule is kept and the answer says "Not written to Jira". Removing a person's rule removes its link when it can, and says when the link stays.
+
+## API, tools, Chat
+
+`GET /api/course`, `GET /api/course/item`, `GET /api/course/boards`, `POST /api/course/rules`, `DELETE /api/course/rules/:id`, `POST /api/course/suggestions/:id/accept`, `POST /api/course/suggestions/:id/dismiss` (`routes/course.rs`; viewers read, members change the order). Team comes from the session claims only. The routes are not in the public OpenAPI document (like For you), so they carry no `utoipa` annotation.
+
+MCP tools call these routes as the person (`course_overview`, `course_item`, `course_stuck`, `course_suggestions`, `course_add_rule`, `course_remove_rule`, `course_accept_suggestion`, `course_dismiss_suggestion`, plus `for_you`, `for_you_give`, `for_you_nudge`). Chat has the read-only `work_course` tool, which calls the same functions. A suggestion's action is taken from the suggestions CoderHelm computes at that moment, never from the request; `give`, `ask_review` and `start` run the existing For you and run start code, so a Jira action needs the person's proven link.
+
+## Forecast and waves
+
+Stage is derived from the pull requests, the runs and Jira's category (`course_view::stage_of`). Waves are layers over the binding rules and where each ticket is now. The forecast uses the team's own finished work: a run's start to its merge, and a pull request's ready-for-review to merge, needing three samples each; with less it counts only finished work and says so. A kanban board shows throughput (merges in four weeks) and the age of work in progress.
