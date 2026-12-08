@@ -536,7 +536,8 @@ async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Loaded
         .key("run_id", attr_s(run_id))
         .projection_expression(
             "run_guard, guard_open, loop_stop_detail, loop_stop_reason, ceil_passes, \
-             ceil_continuations, ceil_worked_secs, ceil_spend_usd",
+             ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, \
+             tokens_out",
         )
         .send()
         .await;
@@ -1129,6 +1130,45 @@ async fn wait_on_open_pr(
     }
     if claim_notification(state, team_id, run_id).await {
         super::webhooks::emit_run(state, team_id, run_id, run_status::NEEDS_INPUT).await;
+    }
+}
+
+/// A run over its token ceiling waits on a person, named: nothing the judge
+/// weighs, and nothing that wakes by itself (a comment, CI, the pull request's
+/// watch or the self-heal sweep). Only the person's Retry starts it again.
+pub(crate) async fn hand_to_person(state: &WorkerState, team_id: &str, run_id: &str, reason: &str) {
+    let hand_back = super::supervisor::HandBack::of(super::supervisor::HumanOnly::PersonAction);
+    let now = chrono::Utc::now().to_rfc3339();
+    let (number, url) = run_pr(state, team_id, run_id).await;
+    let wait = super::stop_pr::review_wait(number, &url, reason);
+    match state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, waiting_on = :wo, error_message = :em, \
+             updated_at = :t, current_pass = :cp",
+        )
+        .condition_expression(run_status::not_ended("#s"))
+        .ended_values()
+        .expression_attribute_names("#s", "status")
+        .needs_input(run_id, &wait, &hand_back)
+        .expression_attribute_values(":em", attr_s(reason))
+        .expression_attribute_values(":t", attr_s(&now))
+        .expression_attribute_values(":cp", attr_s("done"))
+        .send()
+        .await
+    {
+        Ok(_) => {
+            if claim_notification(state, team_id, run_id).await {
+                super::webhooks::emit_run(state, team_id, run_id, run_status::NEEDS_INPUT).await;
+            }
+        }
+        // Already ended (a person's, or an earlier stop): nothing to add.
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => warn!(run_id, error = %e, "Run ceiling: could not hand the run to a person"),
     }
 }
 
