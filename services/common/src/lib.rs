@@ -244,6 +244,15 @@ pub mod fixture_ids;
 pub mod red_reach;
 // A diff holds the lines the change needs: formatting-only hunks are told
 // apart and put back.
+/// Course's brain: what each sprint item adds and uses, read from plans and
+/// diffs and cached by head.
+pub mod course_facts;
+/// Course's order rules, derived from facts with fixed rules and evidence.
+pub mod course_infer;
+/// Course's stuck detection, on the same signals as For you.
+pub mod course_stuck;
+/// Course's suggestions: ranking, ids, reviewers, the action each performs.
+pub mod course_suggest;
 pub mod diff_shape;
 /// Each ticket criterion mapped to an end-to-end test and proven both
 /// ways: failing on staging, passing on the preview.
