@@ -547,6 +547,21 @@ impl WorkerMessage {
         }
     }
 
+    /// The run whose record this message's model calls are added to: the
+    /// run it belongs to (`run_ref`), and the messages that go on with a run
+    /// the ceiling doesn't count (marking its pull request ready, waiting on
+    /// it). A ticket's first message has no run yet: it binds its own once
+    /// the record is written (`common::usage::bind_run`).
+    pub fn usage_run_ref(&self) -> Option<(&str, &str)> {
+        match self {
+            WorkerMessage::MarkReady(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::RunWaiting(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::RoleReadsWait(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            other => other.run_ref(),
+        }
+        .filter(|(_, r)| !r.is_empty())
+    }
+
     /// Work that runs an agent for one team, as (team, what it is, run id):
     /// what "Pause all agents" holds back. Sweeps and bookkeeping aren't.
     /// The run a message belongs to, for the entry guard (`run_ceiling`): a

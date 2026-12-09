@@ -227,6 +227,20 @@ impl TokenUsage {
         self.cost_usd += cost;
         common::usage::note_run_spend(cost);
         common::usage::note_run_tokens(call.uncached_input + call.output);
+        // A call made for a run is already on the run's record: the call's
+        // own write (`common::usage::DynamoStore`) put it there, once, when
+        // the call was counted for the team, whatever became of the step
+        // that made it. Only calls made outside any run stay for a run
+        // write to add (`unrecorded`).
+        if !common::usage::current_run().is_empty() {
+            self.mark_recorded(&UsageDelta {
+                input_tokens: call.uncached_input,
+                output_tokens: call.output,
+                cache_read_tokens: call.cache_read,
+                cache_write_tokens: call.cache_write(),
+                cost_usd: cost,
+            });
+        }
     }
 
     /// Add another usage's tokens and cost (tool calls are not merged).
@@ -237,6 +251,9 @@ impl TokenUsage {
         self.cache_write_tokens += other.cache_write_tokens;
         self.cache_write_1h_tokens += other.cache_write_1h_tokens;
         self.cost_usd += other.cost_usd;
+        // What the other usage's run already holds stays held.
+        let theirs = *other.recorded.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.mark_recorded(&theirs);
     }
 
     /// All four parts.

@@ -1821,6 +1821,10 @@ export function table(c, ids, read) {
   return out;
 }
 
+/** Screens a stored map needs before a build that finds under half of them is
+ * taken for a damaged read, not a change. */
+export const MIN_SCREENS_TO_JUDGE = 10;
+
 /** The driver's step: re-check what is stored, list the candidates, and
  * say what the model must write. Returns { store, flows (for the graph),
  * todo (null when the model need not run), report }.
@@ -1836,6 +1840,22 @@ export function table(c, ids, read) {
 export function prepare(root, graph, prev) {
   const read = reader(root);
   const c = candidates(graph, read);
+  // A map that lost most of its screens since the last build is a damaged
+  // read (a checkout that came back nearly empty, an extractor that stopped
+  // early), not an app that lost them overnight. Judged by it, every stored
+  // journey's first screen is "gone": all of them were dropped and every
+  // entry traced again from nothing, a day's spend over. The journeys stay
+  // as they are and nothing is asked until a whole map comes back.
+  const knownScreens = prev?.screens?.length || 0;
+  const screensNow = c.list.filter((x) => x.kind === 'screen').length;
+  if (prev && knownScreens >= MIN_SCREENS_TO_JUDGE && screensNow * 2 < knownScreens) {
+    return {
+      store: prev,
+      flows: (prev.flows || []).map(forViewer),
+      todo: null,
+      report: { candidates: c.list.length, entries: 0, kept: (prev.flows || []).length, dropped: [], redo: 0, new: 0, changed: 0, missing: 0, repointed: 0, merged: 0, damaged: { screens: screensNow, known: knownScreens } },
+    };
+  }
   const checked = revalidate(prev, c, read);
   const { dropped, changed, split, repointed } = checked;
   // Near-identical journeys from different entries are one (no model call).

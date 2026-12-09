@@ -61,6 +61,12 @@ impl Drift {
     }
 }
 
+/// The share of a day's run spend that may be on no run record before the
+/// check says so: a ticket's first calls before its record, a restack.
+const RUN_DRIFT_SHARE: f64 = 0.05;
+/// And the least dollars that is worth saying.
+const RUN_DRIFT_MIN_USD: f64 = 1.0;
+
 fn rel(ours: f64, theirs: f64) -> f64 {
     let base = theirs.abs().max(ours.abs());
     if base == 0.0 {
@@ -256,6 +262,23 @@ pub async fn run(
             .send()
             .await?;
         let ours = ours_from_item(ours_item.item());
+        // Before anything of Anthropic's is read, so a failed report still
+        // leaves the day's run check: what the run features spent against
+        // what reached run records.
+        let attribution = common::usage::run_attribution(ours_item.item());
+        if attribution.drifted(RUN_DRIFT_SHARE, RUN_DRIFT_MIN_USD) {
+            warn!(
+                event = "run_usage_drift", team_id, day = %day,
+                run_spend_usd = attribution.run_spend,
+                on_run_records_usd = attribution.on_records,
+                missing_usd = attribution.missing,
+                missing_share = attribution.missing_share(),
+                "Run spend that no run record holds"
+            );
+        } else {
+            info!(team_id, day = %day, run_spend_usd = attribution.run_spend,
+                on_run_records_usd = attribution.on_records, "Run records hold the run spend");
+        }
 
         let mut base: Vec<(String, String)> = vec![
             ("starting_at".into(), start.clone()),
@@ -352,6 +375,13 @@ pub async fn run(
                 format!("model#{m}#anthropic_cost_usd"),
                 AttributeValue::N(format!("{:.6}", d.theirs.cost_usd)),
             );
+        }
+        for (k, v) in [
+            ("run_spend_usd", attribution.run_spend),
+            ("run_on_records_usd", attribution.on_records),
+            ("run_missing_usd", attribution.missing),
+        ] {
+            item.insert(k.into(), AttributeValue::N(format!("{v:.6}")));
         }
         item.insert(
             "flagged_models".into(),

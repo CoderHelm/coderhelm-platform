@@ -74,6 +74,9 @@ async fn main() -> Result<(), Error> {
         sqs: sqs.clone(),
         queue_url: config.ticket_queue_url.clone(),
     }));
+    // A model call made for a run is added to the run's record as it is
+    // counted for the team.
+    common::usage::set_runs_table(&config.runs_table_name);
     // Every model call asks the team's monthly token limits first.
     common::usage::set_limit_check(Arc::new(common::token_limits::DynamoLimitCheck::new(
         dynamo.clone(),
