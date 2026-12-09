@@ -97,7 +97,7 @@ pub fn spent_today(record: &Value, today: &str) -> f64 {
 /// What the next pass may spend: the pass budget, within what's left of
 /// the day's.
 pub fn pass_budget(spent_today: f64) -> f64 {
-    BUDGET_USD.min((DAILY_BUDGET_USD - spent_today).max(0.0))
+    pass_budget_under(DAILY_BUDGET_USD, spent_today)
 }
 
 /// What tracing may cost one team in a day while the queue holds only

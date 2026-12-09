@@ -39,8 +39,10 @@ struct Sim {
     quiet_day: Vec<(String, f64)>,
     settings: Mutex<WatchSettings>,
     claims: Mutex<HashSet<String>>,
-    notices: Mutex<Vec<(i64, String, String)>>,
+    notices: Mutex<Vec<(i64, String, String, String)>>,
     clock: Mutex<i64>,
+    /// The tables can't be read.
+    unreadable: std::sync::atomic::AtomicBool,
 }
 
 impl Sim {
@@ -57,7 +59,11 @@ impl Env for Sim {
     async fn teams(&self) -> Vec<String> {
         vec!["TEAM#acme".into()]
     }
-    async fn inputs(&self, _team: &str, now: chrono::DateTime<chrono::Utc>) -> Inputs {
+    async fn inputs(&self, _team: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Inputs> {
+        // Rows that could not be read judge nothing.
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
         let h = *self.clock.lock().unwrap();
         let hours = self.hours.lock().unwrap();
         let mut last = BTreeMap::new();
@@ -88,7 +94,7 @@ impl Env for Sim {
             }
         }
         let _ = now;
-        Inputs {
+        Some(Inputs {
             last_hour: last,
             today,
             past_days: (0..14)
@@ -111,7 +117,7 @@ impl Env for Sim {
                     (f, v)
                 })
                 .collect(),
-        }
+        })
     }
     async fn claim(&self, _team: &str, sk: &str, _ttl: u64) -> bool {
         self.claims.lock().unwrap().insert(sk.to_string())
@@ -127,12 +133,14 @@ impl Env for Sim {
             },
         );
     }
-    async fn notify(&self, _team: &str, head: &str, body: &str) {
+    async fn notify(&self, _team: &str, head: &str, detail: &str, link: &str) {
         let h = *self.clock.lock().unwrap();
-        self.notices
-            .lock()
-            .unwrap()
-            .push((h, head.to_string(), body.to_string()));
+        self.notices.lock().unwrap().push((
+            h,
+            head.to_string(),
+            detail.to_string(),
+            link.to_string(),
+        ));
     }
 }
 
@@ -225,7 +233,7 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
         "names the run: {}",
         first.2
     );
-    assert!(first.2.contains(LINK), "links to the usage page");
+    assert_eq!(first.3, LINK, "links to the usage page");
     // The default ceiling is four times the usual day (floor $25): the third
     // loop hour crosses it and the feature is paused, once told.
     assert!(paused_at.is_some(), "paused at the ceiling");
@@ -324,4 +332,38 @@ fn the_hour_row_names_who_spent_and_counts_unscoped_calls() {
     assert!(names.values().any(|n| n == "unattributed#cost_usd"));
     let (_, names, _) = common::usage::record_expression(&mk("review", "", ""), false);
     assert!(!names.values().any(|n| n == "unattributed#cost_usd"));
+}
+
+/// A person resumes a paused feature: the watch does not pause it again, or
+/// tell the admins it is paused, while it is over its ceiling for the rest of
+/// the day. And rows it could not read are not a quiet day: it says nothing.
+#[tokio::test]
+async fn a_resumed_feature_is_not_paused_again_and_unreadable_rows_judge_nothing() {
+    let sim = Sim {
+        quiet_day: vec![("app_map".into(), 6.0)],
+        ..Default::default()
+    };
+    for h in 0..6 {
+        sim.add(h, "app_map", "run_x", 12.0);
+    }
+    let first = tick(&sim, 3).await;
+    assert!(first.paused.iter().any(|f| f == "app_map"), "{first:?}");
+    // A person resumes it.
+    sim.settings
+        .lock()
+        .unwrap()
+        .resumed
+        .insert("app_map".into(), "2026-12-07".into());
+    sim.settings.lock().unwrap().paused.clear();
+    let later = tick(&sim, 6).await;
+    assert!(later.paused.is_empty(), "not paused again: {later:?}");
+    assert!(sim.settings.lock().unwrap().paused.is_empty());
+    // The tables are down for an hour: nothing is flagged, nothing paused.
+    sim.unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let blind = tick(&sim, 7).await;
+    assert_eq!(
+        (blind.teams, blind.notices.len(), blind.paused.len()),
+        (1, 0, 0)
+    );
 }

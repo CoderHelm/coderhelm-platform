@@ -101,6 +101,7 @@ pub const ESSENTIAL: &[EssentialEmail] = &[
     EssentialEmail { id: "plugin_approval", label: "Plugin approval requests", why: "A named approver must approve a plugin draft before it publishes." },
     EssentialEmail { id: "knowledge_signin", label: "Knowledge source sign-in alerts", why: "Tells admins when a knowledge source stopped syncing and needs signing in again." },
     EssentialEmail { id: "token_warning", label: "Token limit warnings", why: "Tells the team before work stops at the monthly limit, and when it does. Each person can turn these off." },
+    EssentialEmail { id: "token_spend", label: "Token spend alerts", why: "Tells a team's admins within the hour when a feature spends far more than usual, or reaches its daily ceiling and pauses." },
     EssentialEmail { id: "support_update", label: "Support ticket updates", why: "Replies and status changes on tickets someone filed." },
     EssentialEmail { id: "webhook_disabled", label: "Webhook endpoint turned off", why: "Tells a team's admins when CoderHelm stopped sending to an endpoint that failed for days." },
     EssentialEmail { id: "two_factor_lockout", label: "Two-factor lockout alerts", why: "Tells admins and owners when someone's two-factor sign-in was paused after too many wrong codes." },

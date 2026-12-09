@@ -22,7 +22,7 @@ pub trait Env: Send + Sync {
         &self,
         team: &str,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> impl std::future::Future<Output = tw::Inputs> + Send;
+    ) -> impl std::future::Future<Output = Option<tw::Inputs>> + Send;
     /// True for the first caller of `sk` (a once-only marker).
     fn claim(
         &self,
@@ -41,7 +41,8 @@ pub trait Env: Send + Sync {
         &self,
         team: &str,
         head: &str,
-        body: &str,
+        detail: &str,
+        link: &str,
     ) -> impl std::future::Future<Output = ()> + Send;
 }
 
@@ -67,8 +68,11 @@ pub async fn run<E: Env>(env: &E, now: chrono::DateTime<chrono::Utc>, link: &str
             continue;
         }
         report.teams += 1;
-        let inputs = env.inputs(&team, now).await;
-        for flag in tw::evaluate(&inputs) {
+        // Rows that could not be read judge nothing this hour.
+        let Some(inputs) = env.inputs(&team, now).await else {
+            continue;
+        };
+        for flag in tw::evaluate(&inputs, &day) {
             let sk = tw::notice_sk(&flag, &hour, &day);
             if flag.why == Why::Ceiling {
                 // The pause is written every hour it holds (idempotent); the
@@ -78,8 +82,8 @@ pub async fn run<E: Env>(env: &E, now: chrono::DateTime<chrono::Utc>, link: &str
             if !env.claim(&team, &sk, 3 * 86_400).await {
                 continue;
             }
-            let (head, body) = tw::notice_text(&flag, link);
-            env.notify(&team, &head, &body).await;
+            let (head, detail) = tw::notice_text(&flag);
+            env.notify(&team, &head, &detail, link).await;
             report.notices.push(format!("{}: {head}", flag.feature));
             if flag.why == Why::Ceiling {
                 report.paused.push(flag.feature.clone());
@@ -97,7 +101,7 @@ impl Env for Live<'_> {
     async fn teams(&self) -> Vec<String> {
         super::learning_wait::teams(self.0).await
     }
-    async fn inputs(&self, team: &str, now: chrono::DateTime<chrono::Utc>) -> tw::Inputs {
+    async fn inputs(&self, team: &str, now: chrono::DateTime<chrono::Utc>) -> Option<tw::Inputs> {
         tw::load_inputs(
             &self.0.dynamo,
             &self.0.config.analytics_table_name,
@@ -124,15 +128,19 @@ impl Env for Live<'_> {
             warn!(team, feature = %flag.feature, error = %e, "Token watch: the pause could not be written (the check before each call still holds it)");
         }
     }
-    async fn notify(&self, team: &str, head: &str, body: &str) {
-        warn!(team, marker = "TOKEN_WATCH", head, "Token watch: {body}");
-        let event = EmailEvent::TokenWarning80 {
-            month: chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            limit_name: head.to_string(),
-            used_tokens: String::new(),
-            limit_tokens: String::new(),
-            usage_pct: 99,
-            pace: body.to_string(),
+    async fn notify(&self, team: &str, head: &str, detail: &str, link: &str) {
+        warn!(
+            team,
+            marker = "TOKEN_WATCH",
+            head,
+            detail,
+            link,
+            "Token watch"
+        );
+        // Admins and owners only, in the notice's own words.
+        let event = EmailEvent::TokenSpend {
+            headline: head.chars().take(120).collect(),
+            detail: detail.chars().take(500).collect(),
         };
         if let Err(e) = email::send_notification(self.0, team, event).await {
             warn!(team, error = %e, "Token watch: the notice email failed");

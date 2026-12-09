@@ -470,15 +470,12 @@ impl crate::usage::LimitCheck for DynamoLimitCheck {
         if self.settings_table.is_empty() || self.analytics_table.is_empty() {
             return None;
         }
-        self.pauses
-            .refusal(
-                &self.dynamo,
-                &self.analytics_table,
-                &self.settings_table,
-                team_id,
-                feature,
-            )
-            .await
+        let rows = crate::token_watch::DynamoRows {
+            db: &self.dynamo,
+            analytics: &self.analytics_table,
+            settings_table: &self.settings_table,
+        };
+        self.pauses.refusal(&rows, team_id, feature).await
     }
 
     async fn reached(&self, team_id: &str) -> Option<String> {

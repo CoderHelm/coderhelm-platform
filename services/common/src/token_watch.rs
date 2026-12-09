@@ -33,10 +33,8 @@ type Item = HashMap<String, AttributeValue>;
 /// The team's settings item for the watch (settings table, pk = team).
 pub const SETTINGS_SK: &str = "SETTINGS#TOKEN_WATCH";
 
-/// A day's feature spend this many times its 14 day median is flagged.
+/// An hour's or a day's feature spend this many times its usual is flagged.
 pub const ALARM_FACTOR: f64 = 3.0;
-/// An hour's feature spend this many times its usual hour is flagged.
-pub const HOUR_ALARM_FACTOR: f64 = 3.0;
 /// Under this a feature's day is never flagged (dollars).
 pub const DAY_FLOOR_USD: f64 = 10.0;
 /// Under this a feature's hour is never flagged (dollars).
@@ -99,14 +97,21 @@ pub fn hour_baseline(same_hour_past: &[f64], day_median: f64) -> f64 {
     }
 }
 
+/// Whether `usd` is over `factor` times its `usual`, and over a floor: an
+/// hour (floor [`HOUR_FLOOR_USD`]) and a day (floor [`DAY_FLOOR_USD`]) are
+/// judged the same way.
+fn over_usual(usd: f64, usual: f64, floor: f64) -> bool {
+    usd >= floor && usd > usual * ALARM_FACTOR
+}
+
 /// Whether an hour's spend is over its usual.
 pub fn hour_flagged(hour_usd: f64, baseline: f64) -> bool {
-    hour_usd >= HOUR_FLOOR_USD && hour_usd > baseline * HOUR_ALARM_FACTOR
+    over_usual(hour_usd, baseline, HOUR_FLOOR_USD)
 }
 
 /// Whether a day's spend is over its usual.
 pub fn day_flagged(day_usd: f64, day_median: f64) -> bool {
-    day_usd >= DAY_FLOOR_USD && day_usd > day_median * ALARM_FACTOR
+    over_usual(day_usd, day_median, DAY_FLOOR_USD)
 }
 
 /// One feature's spend, and who made it.
@@ -328,7 +333,8 @@ pub fn feature_day_median(past_days: &[BTreeMap<String, Spend>], f: &str) -> f64
 }
 
 /// Every feature the inputs flag, ceilings first, then the biggest first.
-pub fn evaluate(i: &Inputs) -> Vec<Flag> {
+pub fn evaluate(i: &Inputs, day: &str) -> Vec<Flag> {
+    let day = day.to_string();
     let mut features: Vec<&String> = i.last_hour.keys().chain(i.today.keys()).collect();
     features.sort();
     features.dedup();
@@ -353,7 +359,8 @@ pub fn evaluate(i: &Inputs) -> Vec<Flag> {
                 top: top.get(f).cloned().unwrap_or_default(),
             })
         };
-        if pausable(f) && today >= ceiling {
+        let resumed = i.settings.resumed.get(f).map(String::as_str) == Some(day.as_str());
+        if pausable(f) && today >= ceiling && !resumed {
             push(Why::Ceiling, today, median_day, &i.day_top);
         } else if day_flagged(today, median_day) {
             push(Why::Day, today, median_day, &i.day_top);
@@ -382,8 +389,9 @@ pub fn notice_sk(f: &Flag, hour: &str, day: &str) -> String {
     }
 }
 
-/// The words of a notice: the feature, the dollars, who, and the link.
-pub fn notice_text(f: &Flag, link: &str) -> (String, String) {
+/// The words of a notice: the headline (the feature and the dollars) and the
+/// detail (the usual, and who spent).
+pub fn notice_text(f: &Flag) -> (String, String) {
     let name = f.feature.replace('_', " ");
     let (head, window) = match f.why {
         Why::Hour => (
@@ -412,7 +420,7 @@ pub fn notice_text(f: &Flag, link: &str) -> (String, String) {
             .collect();
         format!("Most of it: {}.", list.join("; "))
     };
-    (head, format!("{window}. {who} Where tokens went: {link}"))
+    (head, format!("{window}. {who}"))
 }
 
 // ── Readers and writers ────────────────────────────────────────────────────
@@ -428,20 +436,26 @@ async fn get(db: &Client, table: &str, team: &str, period: &str) -> Result<Optio
         .map_err(|e| e.to_string())
 }
 
-/// The team's per-feature spend of the day `YYYY-MM-DD`.
+/// The team's per-feature spend of the day `YYYY-MM-DD`; `Err` when the row
+/// could not be read, which is not the same as a day with no spend.
+pub async fn try_day(
+    db: &Client,
+    analytics: &str,
+    team: &str,
+    day: &str,
+) -> Result<BTreeMap<String, Spend>, String> {
+    let item = get(db, analytics, team, &format!("DAY#{day}")).await?;
+    Ok(by_feature(item.as_ref()))
+}
+
+/// The same for a view that shows what it could read.
 pub async fn load_day(
     db: &Client,
     analytics: &str,
     team: &str,
     day: &str,
 ) -> BTreeMap<String, Spend> {
-    by_feature(
-        get(db, analytics, team, &format!("DAY#{day}"))
-            .await
-            .ok()
-            .flatten()
-            .as_ref(),
-    )
+    try_day(db, analytics, team, day).await.unwrap_or_default()
 }
 
 /// The team's watch settings.
@@ -466,16 +480,15 @@ pub async fn load_inputs(
     settings_table: &str,
     team: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Inputs {
+) -> Option<Inputs> {
     let last = now - chrono::Duration::hours(1);
     let today = now.format("%Y-%m-%d").to_string();
-    let hour_item = get(db, analytics, team, &hour_period(last))
-        .await
-        .ok()
-        .flatten();
+    // A row that could not be read is not a quiet day: nothing is judged
+    // from it (the team is looked at again next hour).
+    let hour_item = get(db, analytics, team, &hour_period(last)).await.ok()?;
     let mut i = Inputs {
         last_hour: by_feature(hour_item.as_ref()),
-        today: load_day(db, analytics, team, &today).await,
+        today: try_day(db, analytics, team, &today).await.ok()?,
         settings: load_settings(db, settings_table, team).await,
         ..Default::default()
     };
@@ -485,8 +498,11 @@ pub async fn load_inputs(
     }
     for back in 1..=BASELINE_DAYS as i64 {
         let d = now - chrono::Duration::days(back);
-        i.past_days
-            .push(load_day(db, analytics, team, &d.format("%Y-%m-%d").to_string()).await);
+        i.past_days.push(
+            try_day(db, analytics, team, &d.format("%Y-%m-%d").to_string())
+                .await
+                .ok()?,
+        );
         let hrow = get(
             db,
             analytics,
@@ -529,7 +545,7 @@ pub async fn load_inputs(
         v.truncate(3);
         i.day_top.insert(f, v);
     }
-    i
+    Some(i)
 }
 
 /// Writes the pause the watch found (once per feature per day).
@@ -647,12 +663,41 @@ pub async fn set_ceiling(
 
 // ── The live check ─────────────────────────────────────────────────────────
 
-/// Cached reads for the check before each call: a team's settings and its
-/// spend today by feature, each kept a minute, and its 14 day medians, kept
-/// an hour.
+/// Where the live check reads from: the analytics and settings tables (a
+/// fake in tests).
+pub trait Rows: Send + Sync {
+    /// A day's per-feature spend, `Err` when it could not be read.
+    fn day(
+        &self,
+        team: &str,
+        day: &str,
+    ) -> impl std::future::Future<Output = Result<BTreeMap<String, Spend>, String>> + Send;
+    /// The team's watch settings (none set when they could not be read).
+    fn settings(&self, team: &str) -> impl std::future::Future<Output = WatchSettings> + Send;
+}
+
+/// The real tables.
+pub struct DynamoRows<'a> {
+    pub db: &'a Client,
+    pub analytics: &'a str,
+    pub settings_table: &'a str,
+}
+
+impl Rows for DynamoRows<'_> {
+    async fn day(&self, team: &str, day: &str) -> Result<BTreeMap<String, Spend>, String> {
+        try_day(self.db, self.analytics, team, day).await
+    }
+    async fn settings(&self, team: &str) -> WatchSettings {
+        load_settings(self.db, self.settings_table, team).await
+    }
+}
+
 /// A team's read, and when it was made.
 type Cached<T> = HashMap<String, (std::time::Instant, T)>;
 
+/// Cached reads for the check before each call: a team's settings and its
+/// spend today by feature, each kept a minute, and its 14 day history, kept
+/// an hour.
 #[derive(Default)]
 pub struct PauseCache {
     settings: std::sync::Mutex<Cached<WatchSettings>>,
@@ -663,14 +708,30 @@ pub struct PauseCache {
 const SHORT: std::time::Duration = std::time::Duration::from_secs(60);
 const LONG: std::time::Duration = std::time::Duration::from_secs(3600);
 
+fn fresh<T: Clone>(
+    cache: &std::sync::Mutex<Cached<T>>,
+    team: &str,
+    ttl: std::time::Duration,
+) -> Option<T> {
+    let c = cache.lock().ok()?;
+    c.get(team)
+        .filter(|(t, _)| t.elapsed() < ttl)
+        .map(|(_, v)| v.clone())
+}
+
+fn keep<T>(cache: &std::sync::Mutex<Cached<T>>, team: &str, v: T) {
+    if let Ok(mut c) = cache.lock() {
+        c.insert(team.to_string(), (std::time::Instant::now(), v));
+    }
+}
+
 impl PauseCache {
     /// The refusal for `feature` right now, if the team's ceiling holds it.
-    /// A read that fails lets the call go ahead.
-    pub async fn refusal(
+    /// A day that could not be read is not a day with no spend and no
+    /// history: the call goes ahead, and nothing is kept from the failed read.
+    pub async fn refusal<R: Rows>(
         &self,
-        db: &Client,
-        analytics: &str,
-        settings_table: &str,
+        rows: &R,
         team: &str,
         feature_name: &str,
     ) -> Option<String> {
@@ -679,66 +740,43 @@ impl PauseCache {
         }
         let now = chrono::Utc::now();
         let today = now.format("%Y-%m-%d").to_string();
-        let settings = {
-            let hit = self
-                .settings
-                .lock()
-                .ok()
-                .and_then(|c| c.get(team).filter(|(t, _)| t.elapsed() < SHORT).cloned());
-            match hit {
-                Some((_, s)) => s,
-                None => {
-                    let s = load_settings(db, settings_table, team).await;
-                    if let Ok(mut c) = self.settings.lock() {
-                        c.insert(team.to_string(), (std::time::Instant::now(), s.clone()));
-                    }
-                    s
-                }
+        let settings = match fresh(&self.settings, team, SHORT) {
+            Some(s) => s,
+            None => {
+                let s = rows.settings(team).await;
+                keep(&self.settings, team, s.clone());
+                s
             }
         };
-        let spent = {
-            let hit = self
-                .today
-                .lock()
-                .ok()
-                .and_then(|c| c.get(team).filter(|(t, _)| t.elapsed() < SHORT).cloned());
-            let m = match hit {
-                Some((_, m)) => m,
-                None => {
-                    let m = load_day(db, analytics, team, &today).await;
-                    if let Ok(mut c) = self.today.lock() {
-                        c.insert(team.to_string(), (std::time::Instant::now(), m.clone()));
-                    }
-                    m
-                }
-            };
-            m.get(feature_name).map(|s| s.usd).unwrap_or(0.0)
-        };
-        let past = {
-            let hit = self
-                .medians
-                .lock()
-                .ok()
-                .and_then(|c| c.get(team).filter(|(t, _)| t.elapsed() < LONG).cloned());
-            match hit {
-                Some((_, p)) => p,
-                None => {
-                    let mut p = Vec::new();
-                    for back in 1..=BASELINE_DAYS as i64 {
-                        let d = (now - chrono::Duration::days(back))
-                            .format("%Y-%m-%d")
-                            .to_string();
-                        p.push(load_day(db, analytics, team, &d).await);
-                    }
-                    if let Ok(mut c) = self.medians.lock() {
-                        c.insert(team.to_string(), (std::time::Instant::now(), p.clone()));
-                    }
-                    p
-                }
+        let spent = match fresh(&self.today, team, SHORT) {
+            Some(m) => m,
+            None => {
+                let m = rows.day(team, &today).await.ok()?;
+                keep(&self.today, team, m.clone());
+                m
             }
         };
-        let median_day = feature_day_median(&past, feature_name);
-        settings.refusal(feature_name, &today, spent, median_day)
+        let past = match fresh(&self.medians, team, LONG) {
+            Some(p) => p,
+            None => {
+                let mut p = Vec::new();
+                for back in 1..=BASELINE_DAYS as i64 {
+                    let d = (now - chrono::Duration::days(back))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    p.push(rows.day(team, &d).await.ok()?);
+                }
+                keep(&self.medians, team, p.clone());
+                p
+            }
+        };
+        let spent_usd = spent.get(feature_name).map(|s| s.usd).unwrap_or(0.0);
+        settings.refusal(
+            feature_name,
+            &today,
+            spent_usd,
+            feature_day_median(&past, feature_name),
+        )
     }
 }
 
@@ -823,17 +861,86 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let flags = evaluate(&i);
+        let flags = evaluate(&i, "2026-12-09");
         assert_eq!(flags[0].why, Why::Ceiling);
         assert_eq!(flags[0].feature, "app_map");
         assert!(flags
             .iter()
             .any(|f| f.why == Why::Hour && f.feature == "review"));
         let hour = flags.iter().find(|f| f.why == Why::Hour).unwrap();
-        let (head, body) = notice_text(hour, "https://x/usage");
+        let (head, detail) = notice_text(hour);
         assert!(head.contains("review spent $12.00"), "{head}");
-        assert!(body.contains("pull request acme_web_7 $9.00"), "{body}");
-        assert!(body.contains("https://x/usage"));
+        assert!(detail.contains("pull request acme_web_7 $9.00"), "{detail}");
+    }
+
+    #[test]
+    fn a_feature_a_person_resumed_is_not_flagged_at_its_ceiling_again() {
+        let past: Vec<_> = (0..14).map(|_| spend(&[("app_map", 10.0)])).collect();
+        let mut i = Inputs {
+            today: spend(&[("app_map", 41.0)]),
+            past_days: past,
+            ..Default::default()
+        };
+        assert_eq!(evaluate(&i, "2026-12-09")[0].why, Why::Ceiling);
+        i.settings
+            .resumed
+            .insert("app_map".into(), "2026-12-09".into());
+        let flags = evaluate(&i, "2026-12-09");
+        assert!(flags.iter().all(|f| f.why != Why::Ceiling), "{flags:?}");
+        // The next day it holds again.
+        i.settings
+            .resumed
+            .insert("app_map".into(), "2026-12-08".into());
+        assert_eq!(evaluate(&i, "2026-12-09")[0].why, Why::Ceiling);
+    }
+
+    /// Rows that answer from a table, or fail like an unreachable one.
+    struct Fake {
+        failing: std::sync::atomic::AtomicBool,
+        today_usd: f64,
+    }
+    impl Rows for Fake {
+        async fn day(&self, _team: &str, day: &str) -> Result<BTreeMap<String, Spend>, String> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("unreachable".into());
+            }
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            Ok(if day == today {
+                spend(&[("app_map", self.today_usd)])
+            } else {
+                spend(&[("app_map", 10.0)])
+            })
+        }
+        async fn settings(&self, _team: &str) -> WatchSettings {
+            WatchSettings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_day_that_cannot_be_read_never_pauses_a_feature_and_is_not_kept() {
+        let rows = Fake {
+            failing: std::sync::atomic::AtomicBool::new(true),
+            today_usd: 90.0,
+        };
+        let cache = PauseCache::default();
+        // The table is down: the call goes ahead, though today is over the ceiling.
+        assert_eq!(cache.refusal(&rows, "TEAM#a", "app_map").await, None);
+        // Back up: the failed read left nothing behind, so the ceiling holds.
+        rows.failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(cache.refusal(&rows, "TEAM#a", "app_map").await.is_some());
+        // A feature under its ceiling goes on, and chat is never asked.
+        let ok = Fake {
+            failing: std::sync::atomic::AtomicBool::new(false),
+            today_usd: 12.0,
+        };
+        assert_eq!(
+            PauseCache::default()
+                .refusal(&ok, "TEAM#a", "app_map")
+                .await,
+            None
+        );
+        assert_eq!(cache.refusal(&rows, "TEAM#a", "chat").await, None);
     }
 
     #[test]
@@ -845,7 +952,7 @@ mod tests {
             past_days: past,
             ..Default::default()
         };
-        assert!(evaluate(&i).is_empty());
+        assert!(evaluate(&i, "2026-12-09").is_empty());
     }
 
     #[test]
