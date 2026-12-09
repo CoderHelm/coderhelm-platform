@@ -253,6 +253,8 @@ pub mod course_infer;
 pub mod course_stuck;
 /// Navigator's suggestions: ranking, ids, reviewers, the action each performs.
 pub mod course_suggest;
+/// Navigator's brain wired to the engine: the brain's inputs, the one answer, what to read again.
+pub mod course_wire;
 pub mod diff_shape;
 /// Each ticket criterion mapped to an end-to-end test and proven both
 /// ways: failing on staging, passing on the preview.

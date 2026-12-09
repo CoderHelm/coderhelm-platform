@@ -1599,6 +1599,44 @@ impl DynamoFacts<'_> {
         serde_json::from_str(body).ok()
     }
 
+    /// Every row of the team's stored facts, as the table returns them (the
+    /// caller reads them through `course_wire::team_rows`, which drops any row
+    /// that is not the team's). Bounded: a team's sprint has at most a few
+    /// hundred items.
+    pub async fn all_rows(
+        &self,
+        team: &str,
+    ) -> Result<
+        Vec<std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>>,
+        String,
+    > {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        if team.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        let mut start = None;
+        for _ in 0..10 {
+            let out = self
+                .client
+                .query()
+                .table_name(self.table)
+                .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+                .expression_attribute_values(":p", A::S(pk(team)))
+                .expression_attribute_values(":s", A::S("FACTS#".into()))
+                .set_exclusive_start_key(start.take())
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            rows.extend(out.items().iter().cloned());
+            match out.last_evaluated_key() {
+                Some(k) if !k.is_empty() => start = Some(k.clone()),
+                _ => break,
+            }
+        }
+        Ok(rows)
+    }
+
     pub async fn put(&self, team: &str, facts: &ChangeFacts, now: i64) -> Result<(), String> {
         use aws_sdk_dynamodb::types::AttributeValue as A;
         if team.is_empty() || facts.item.is_empty() {

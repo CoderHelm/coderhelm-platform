@@ -311,11 +311,11 @@ fn a_person_sees_their_slice_of_the_same_stuck_list() {
     other.run = Some(run("running", NOW - 2 * HOUR));
     let s = detect(&world(vec![mine, other]), NOW);
     assert_eq!(s.len(), 2, "the team's view has both");
-    let sam = foryou_signals::course_items("sam", &s);
+    let sam = foryou_signals::course_items("sam", &s, &[]);
     assert_eq!(sam.len(), 1);
     assert_eq!(sam[0]["where"], "ACME-1");
     assert_eq!(sam[0]["kind"], "needs_input_unanswered");
-    assert!(foryou_signals::course_items("dana", &s).is_empty());
+    assert!(foryou_signals::course_items("dana", &s, &[]).is_empty());
 }
 
 #[test]

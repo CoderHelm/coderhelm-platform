@@ -29,9 +29,12 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use common::course_model::{Condition, CourseBrain, NoBrain, RuleKind, Suggestion};
+use common::course_facts::{RunNote, TicketInfo, Viewer};
+use common::course_model::{Condition, RuleKind, Suggestion};
 use common::course_state::{self, Compare, DynamoFacts, Facts, SprintSnapshot};
+use common::course_suggest::Accept;
 use common::course_view::{self, Board, Input, PrIn, RawItem, RunIn, SprintMeta};
+use common::course_wire::{self, Answer, TeamRead};
 use common::order_rules::{
     self, Draft, DynamoRules, ItemState, Rule, RuleError, RuleStore, Source,
 };
@@ -67,13 +70,6 @@ fn unread(state_: &str, detail: &str) -> Refusal {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
-}
-
-/// The brain that reads the code. Until the code reading lands (the
-/// `course-smarts` work) it is `NoBrain`: every fact and every rule is shown,
-/// nothing is inferred, stuck or suggested.
-pub fn brain() -> Box<dyn CourseBrain + Send + Sync> {
-    Box::new(NoBrain)
 }
 
 fn st<'a>(item: &'a super::foryou::Item, k: &str) -> &'a str {
@@ -322,8 +318,15 @@ fn rules_store(state: &AppState) -> DynamoRules {
 // ── Reading everything for one board ────────────────────────────────────────
 
 /// Everything one answer is built from, with what was read.
+#[derive(Default)]
 pub struct Gathered {
     pub input: Input,
+    /// What the brain reads beyond `input`: the Jira issues as the app sent
+    /// them, the team's pull request records and runs, the installation.
+    pub issues: Vec<Value>,
+    pub records: Vec<common::pr_record::PrRecord>,
+    pub runs: Vec<super::foryou::Item>,
+    pub installation: u64,
     /// `ok`, `app_old`, `not_connected` or `failed`, and the words.
     pub state: &'static str,
     pub detail: String,
@@ -434,7 +437,15 @@ fn run_in(r: &super::foryou::Item) -> RunIn {
             steps_total: num(r, "steps_total") as u32,
             last_event_at: time(st(r, "updated_at")),
             started_at: time(st(r, "created_at")),
-            asked_at: 0,
+            // When it started waiting for a person (needs_input), from what it
+            // waits for; 0 when it is not waiting.
+            asked_at: if st(r, "status") == common::run_status::NEEDS_INPUT {
+                common::run_wait::WaitingOn::of_item(r)
+                    .map(|w| time(&w.since))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
         },
         repo: st(r, "repo").to_string(),
         pr_number: num(r, "pr_number"),
@@ -599,8 +610,9 @@ pub async fn gather(
     input.dismissed = dismissed;
     input.given = given;
     input.runs = runs.iter().map(run_in).collect();
+    let mut records: Vec<common::pr_record::PrRecord> = Vec::new();
     if let Some((snap, _)) = &prs {
-        let records = common::pr_view::records_of(team, &snap.0);
+        records = common::pr_view::records_of(team, &snap.0);
         input.prs = records.iter().map(pr_in).collect();
     } else {
         input
@@ -613,6 +625,7 @@ pub async fn gather(
         input,
         state: state_,
         detail,
+        ..Gathered::default()
     };
     let Some(app) = jira.app.as_ref() else {
         let why = jira.off_words().to_string();
@@ -660,6 +673,7 @@ pub async fn gather(
             .join(", "),
         kind: "scrum".into(),
     };
+    let side_issues: Vec<Value>;
     match read_board(app, &wanted, sprint_id.as_deref()).await {
         Read::Old => {
             input.rules = merge_rules(
@@ -681,6 +695,7 @@ pub async fn gather(
             sprint,
             truncated,
         } => {
+            side_issues = issues.clone();
             input.board.kind = kind;
             input.site = app.site.clone();
             input.raw = issues
@@ -835,7 +850,12 @@ pub async fn gather(
             warn!(team, error = %e, "Navigator: the sprint's tickets were not kept for the gates");
         }
     }
-    Ok(out("ok", String::new(), input))
+    let mut g = out("ok", String::new(), input);
+    g.issues = side_issues;
+    g.records = records;
+    g.runs = runs;
+    g.installation = installation;
+    Ok(g)
 }
 
 /// Whether this read is the team's sprint, to be kept for the gates: the
@@ -878,6 +898,262 @@ async fn given_owners(state: &AppState, team: &str) -> BTreeMap<String, String> 
         .collect()
 }
 
+// ── What the brain reads beyond the engine's board ─────────────────────────
+
+/// What a run waits for, or why it failed, in words (the run's own records).
+fn run_note(r: &super::foryou::Item) -> RunNote {
+    let failure = r
+        .get(common::run_ending::FIELD_ENDING)
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default();
+    RunNote {
+        waiting_action: common::run_wait::WaitingOn::of_item(r)
+            .map(|w| w.action)
+            .unwrap_or_default(),
+        failure,
+    }
+}
+
+/// The ticket details the fit checklist reads, for each ticket on the board:
+/// what For you reads for the same ticket (its repositories from a label, the
+/// ticket's own words or earlier runs, and whether the repository has tests).
+async fn ticket_infos(
+    state: &Arc<AppState>,
+    team: &str,
+    g: &Gathered,
+) -> BTreeMap<String, TicketInfo> {
+    let repos = super::brain::load_repos(state, team).await;
+    let team_repos: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
+    let tickets: Vec<super::foryou::SprintTicket> =
+        g.issues.iter().map(super::foryou::sprint_ticket).collect();
+    let hints: Vec<(Vec<String>, &'static str)> = tickets
+        .iter()
+        .map(|t| super::foryou::repo_hints(t, &team_repos, &g.runs))
+        .collect();
+    let mut single: Vec<String> = hints
+        .iter()
+        .filter(|(r, _)| r.len() == 1)
+        .map(|(r, _)| r[0].clone())
+        .collect();
+    single.sort();
+    single.dedup();
+    let tests = super::foryou_tests::for_repos(state, team, &single).await;
+    tickets
+        .iter()
+        .zip(hints)
+        .filter(|(t, _)| !t.key.is_empty())
+        .map(|(t, (repos, source))| {
+            let (has, why) = if repos.len() == 1 {
+                common::foryou::tests_signal(
+                    &repos[0],
+                    tests.get(&repos[0]),
+                    &common::foryou::named_files(&t.description),
+                )
+            } else {
+                (None, String::new())
+            };
+            (
+                t.key.clone(),
+                TicketInfo {
+                    description: t.description.clone(),
+                    issue_type: t.issue_type.clone(),
+                    priority: t.priority.clone(),
+                    labels: t.labels.clone(),
+                    components: t.components.clone(),
+                    points: t.points,
+                    repos,
+                    repo_source: source.to_string(),
+                    tests: has,
+                    tests_why: why,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The person looking: their GitHub login, and their Jira account only when a
+/// signed code proved the link (a match or a pick is not proof).
+async fn viewer_of(state: &AppState, claims: &Claims) -> Viewer {
+    Viewer {
+        login: claims.github_login.clone().unwrap_or_default(),
+        jira_account: super::foryou_link::proven_jira(state, &claims.team_id, &user_of(claims))
+            .await,
+    }
+}
+
+/// Everything the brain reads for one gathered board, from the team's own
+/// records only: the stored change facts of the team's partition, its closed
+/// pull requests, and its Jira tickets.
+pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> TeamRead {
+    let team = claims.team_id.as_str();
+    let t = now();
+    let table = &state.config.settings_table_name;
+    let (viewer, tickets, history, rows) = tokio::join!(
+        viewer_of(state, claims),
+        ticket_infos(state, team, g),
+        async {
+            common::pr_history::all_since(&state.dynamo, table, team, t - 90 * 86_400)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(team, error = %e, "Navigator: pull request history not read");
+                    Vec::new()
+                })
+        },
+        async {
+            common::course_facts::DynamoFacts {
+                client: &state.dynamo,
+                table,
+            }
+            .all_rows(team)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(team, error = %e, "Navigator: change facts not read");
+                Vec::new()
+            })
+        },
+    );
+    let run_notes: BTreeMap<String, RunNote> = g
+        .runs
+        .iter()
+        .map(|r| (st(r, "run_id").to_string(), run_note(r)))
+        .collect();
+    let mut input = g.input.clone();
+    // A plan counts as read when its facts are stored (current schema).
+    let stored = course_wire::team_rows(team, &rows);
+    input.plans_read = stored
+        .iter()
+        .filter(|f| {
+            f.source == common::course_facts::Source::Plan
+                && f.schema == common::course_facts::SCHEMA
+        })
+        .map(|f| (f.item.to_ascii_uppercase(), 0))
+        .collect();
+    TeamRead {
+        input,
+        viewer,
+        tickets,
+        run_notes,
+        records: g.records.clone(),
+        history,
+        fact_rows: rows,
+    }
+}
+
+/// Asks the worker to read the plans and pull requests whose facts are
+/// missing or out of date. Each item is asked for at most once in ten
+/// minutes (a conditional write), and a failure never fails the answer.
+async fn queue_fact_reads(state: &Arc<AppState>, team: &str, read: &TeamRead, installation: u64) {
+    let repo_of: BTreeMap<String, String> = read
+        .tickets
+        .iter()
+        .filter_map(|(k, t)| t.repos.first().map(|r| (k.clone(), r.clone())))
+        .collect();
+    let items = course_wire::queue_items(read, &repo_of);
+    if items.is_empty() {
+        return;
+    }
+    let t = now();
+    let mut asked = Vec::new();
+    for item in items {
+        let marker = format!("COURSEQ#{}#{}#{}", item.key, item.pr_head_sha, item.plan);
+        let put = state
+            .dynamo
+            .put_item()
+            .table_name(&state.config.settings_table_name)
+            .item("pk", AttributeValue::S(team.to_string()))
+            .item("sk", AttributeValue::S(marker))
+            .item("at", AttributeValue::N(t.to_string()))
+            .item("ttl", AttributeValue::N((t + 3_600).to_string()))
+            .condition_expression("attribute_not_exists(pk) OR #at < :cutoff")
+            .expression_attribute_names("#at", "at")
+            .expression_attribute_values(":cutoff", AttributeValue::N((t - 600).to_string()))
+            .send()
+            .await;
+        if put.is_ok() {
+            asked.push(item);
+        }
+    }
+    for msg in course_wire::messages(team, installation, asked) {
+        let n = msg.items.len();
+        let wm = crate::models::WorkerMessage::CourseFacts(msg);
+        match super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &wm).await
+        {
+            Ok(_) => tracing::info!(team, items = n, "Navigator: change facts asked for"),
+            Err(e) => warn!(team, error = ?e, "Navigator: change facts not asked for"),
+        }
+    }
+}
+
+/// Reads the board and the brain's inputs and answers: the one call every
+/// surface goes through.
+async fn read_answer(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    p: &Params,
+    ask_for_facts: bool,
+) -> Result<Answer, Refusal> {
+    let g = gather(state, claims, p).await?;
+    if g.state != "ok" {
+        return Err(unread(g.state, &g.detail));
+    }
+    let read = team_read(state, claims, &g).await;
+    let answer = course_wire::answer(&read, now());
+    if ask_for_facts {
+        queue_fact_reads(state, &claims.team_id, &read, g.installation).await;
+    }
+    Ok(answer)
+}
+
+/// Navigator's stuck work, for For you: the team's stuck items with who they
+/// concern. Empty when the board can't be read (For you says nothing then;
+/// Navigator itself says why).
+pub async fn stuck_for_foryou(
+    state: &Arc<AppState>,
+    claims: &Claims,
+) -> Vec<common::course_stuck::StuckDetail> {
+    // For you loads often and every load would read the board, 90 days of
+    // history and the stored facts: the answer is kept for a short
+    // while per person (the answer is built for who is asking: their role and
+    // their Jira link decide what they may act on).
+    let who = format!("{}|{}", claims.team_id, super::foryou_link::user_of(claims));
+    if let Some(kept) = stuck_kept(&who, now()) {
+        return kept;
+    }
+    match read_answer(state, claims, &Params::default(), false).await {
+        Ok(a) => {
+            keep_stuck(&who, a.stuck.clone(), now());
+            a.stuck
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// How long a team's stuck work is kept for For you (seconds).
+const STUCK_KEPT_SECS: i64 = 120;
+
+type StuckKept = std::collections::HashMap<String, (i64, Vec<common::course_stuck::StuckDetail>)>;
+
+fn stuck_cache() -> &'static std::sync::Mutex<StuckKept> {
+    static C: std::sync::OnceLock<std::sync::Mutex<StuckKept>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn stuck_kept(team: &str, at: i64) -> Option<Vec<common::course_stuck::StuckDetail>> {
+    let c = stuck_cache().lock().ok()?;
+    let (when, rows) = c.get(team)?;
+    (at - when < STUCK_KEPT_SECS).then(|| rows.clone())
+}
+
+fn keep_stuck(team: &str, rows: Vec<common::course_stuck::StuckDetail>, at: i64) {
+    if let Ok(mut c) = stuck_cache().lock() {
+        c.retain(|_, (when, _)| at - *when < STUCK_KEPT_SECS);
+        c.insert(team.to_string(), (at, rows));
+    }
+}
+
 // ── The answers ─────────────────────────────────────────────────────────────
 
 /// The whole answer for one board.
@@ -886,12 +1162,7 @@ pub async fn overview_value(
     claims: &Claims,
     p: &Params,
 ) -> Result<Value, Refusal> {
-    let g = gather(state, claims, p).await?;
-    if g.state != "ok" {
-        return Err(unread(g.state, &g.detail));
-    }
-    let b = brain();
-    let mut v = course_view::build(&g.input, b.as_ref(), now());
+    let mut v = read_answer(state, claims, p, true).await?.value;
     v["state"] = json!("ok");
     v["detail"] = json!("");
     Ok(v)
@@ -1221,39 +1492,102 @@ pub async fn remove_rule_value(
     Ok(json!({"removed": gone.id, "message": message}))
 }
 
+/// Asks `reviewer` for a review of a pull request through GitHub's own
+/// request, as the team's GitHub connection. Refuses when the role cannot
+/// change work, the repository is not a repository, the team has no GitHub
+/// connection, or GitHub does not take the request.
+async fn ask_reviewer(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    repo: &str,
+    number: u64,
+    reviewer: &str,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't ask for reviews."))?;
+    super::reviewer::validate_repo(repo).map_err(|c| refuse(c, "No such pull request."))?;
+    let login = reviewer.trim().trim_start_matches('@');
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "That reviewer isn't a GitHub login.",
+        ));
+    }
+    let Some(token) = super::brain::github_token(state, &claims.team_id).await else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CoderHelm can't reach GitHub for this team right now.",
+        ));
+    };
+    let sent = state
+        .http
+        .post(format!(
+            "https://api.github.com/repos/{repo}/pulls/{number}/requested_reviewers"
+        ))
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "coderhelm")
+        .json(&json!({"reviewers": [login]}))
+        .send()
+        .await;
+    match sent {
+        Ok(r) if r.status().is_success() => Ok(json!({"requested": login})),
+        Ok(r) => Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "GitHub didn't take the request for {login} ({}).",
+                r.status().as_u16()
+            ),
+        )),
+        Err(_) => Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            "GitHub couldn't be reached.",
+        )),
+    }
+}
+
 // ── Suggestions ─────────────────────────────────────────────────────────────
 
 async fn suggestion_by_id(
     state: &Arc<AppState>,
     claims: &Claims,
     id: &str,
-) -> Result<Suggestion, Refusal> {
-    let g = gather(state, claims, &Params::default()).await?;
-    if g.state != "ok" {
-        return Err(unread(g.state, &g.detail));
-    }
-    let b = brain();
-    let facts = course_view::facts_of(
-        &g.input,
-        &course_view::cycle_times(&g.input.runs, &g.input.prs),
-    );
-    let proposed = b.infer(&facts);
-    let now = now();
-    let stuck = course_view::stuck_of(&g.input, b.as_ref(), &facts, now);
-    course_view::suggestions_with_stuck(&g.input, b.as_ref(), &facts, &proposed, &stuck, now)
-        .0
-        .into_iter()
+) -> Result<(Suggestion, Answer), Refusal> {
+    let a = read_answer(state, claims, &Params::default(), false).await?;
+    let s = a
+        .suggestions
+        .iter()
         .find(|s| s.id == id)
+        .cloned()
         .ok_or_else(|| {
             refuse(
                 StatusCode::NOT_FOUND,
                 "That suggestion isn't there any more: the facts it rested on changed.",
             )
-        })
+        })?;
+    Ok((s, a))
+}
+
+/// Gives a ticket to CoderHelm (with a plan first, or not), as the person.
+async fn give_ticket(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    key: &str,
+    plan_first: bool,
+) -> Result<Value, Refusal> {
+    let body = serde_json::from_value(json!({"key": key, "plan_first": plan_first}))
+        .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to give."))?;
+    let (code, Json(v)) =
+        super::foryou_give::give(State(state.clone()), Extension(claims.clone()), Json(body))
+            .await?;
+    Ok(json!({"status": code.as_u16(), "result": v}))
 }
 
 /// Does what the suggestion says, as the person. The action comes from the
-/// suggestion CoderHelm computes now, never from the request.
+/// suggestion CoderHelm computes now, never from the request, and a ticket's
+/// action needs the person to own the ticket by a proven Jira link (the same
+/// rule For you's Give follows): it is read again from the facts here.
 pub async fn accept_value(
     state: &Arc<AppState>,
     claims: &Claims,
@@ -1262,17 +1596,30 @@ pub async fn accept_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
-    let s = suggestion_by_id(state, claims, id).await?;
-    let p = &s.action.payload;
-    match s.action.kind.as_str() {
-        "add_rule" => {
-            let mut draft: Draft = serde_json::from_value(p.clone()).map_err(|_| {
-                refuse(
-                    StatusCode::CONFLICT,
-                    "That suggestion's rule couldn't be read.",
-                )
-            })?;
-            draft.evidence = s.evidence.clone();
+    let (s, answer) = suggestion_by_id(state, claims, id).await?;
+    let accept = match course_wire::accept_of(&answer, &s) {
+        Ok(a) => a,
+        // A kind this build doesn't act on says where to do it, never half does it.
+        Err(why) if why.starts_with("unknown action") => {
+            return Ok(json!({
+                "done": false,
+                "action": s.action.kind,
+                "open": s.action.payload["href"].clone(),
+                "message": format!("{}: open the ticket to do it; Navigator doesn't change tickets in Jira.", s.action.label),
+            }))
+        }
+        Err(why) => return Err(refuse(StatusCode::FORBIDDEN, &why)),
+    };
+    match accept {
+        Accept::AddRule { rule, .. } => {
+            let draft = Draft {
+                subject_key: rule.subject.clone(),
+                kind: Some(rule.kind),
+                object_key: rule.object.clone(),
+                condition: rule.condition,
+                evidence: s.evidence.clone(),
+                fallback_merged: false,
+            };
             let rule = order_rules::draft_to_rule(
                 &draft,
                 Source::CoderhelmSuggested,
@@ -1283,61 +1630,102 @@ pub async fn accept_value(
             .map_err(rule_refusal)?;
             finish_rule(state, claims, rule, true).await
         }
-        "give" => {
-            let key = p["key"]
-                .as_str()
-                .or_else(|| p["ticket"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let body = serde_json::from_value(
-                json!({"key": key, "plan_first": p["plan_first"].as_bool().unwrap_or(false)}),
+        Accept::Give { ticket } => {
+            let v = give_ticket(state, claims, &ticket, false).await?;
+            Ok(
+                json!({"done": true, "result": v, "message": format!("Given {ticket} to CoderHelm.")}),
             )
-            .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to give."))?;
-            let (code, Json(v)) = super::foryou_give::give(
+        }
+        Accept::DraftPlan { tickets } => {
+            // A "Draft a plan first" run: CoderHelm writes the plan and its
+            // questions and waits for a person's OK before coding.
+            let mut done = Vec::new();
+            for t in &tickets {
+                give_ticket(state, claims, t, true).await?;
+                done.push(t.clone());
+            }
+            Ok(
+                json!({"done": true, "tickets": done, "message": format!("CoderHelm is drafting the plan for {}.", done.join(", "))}),
+            )
+        }
+        Accept::AskReview {
+            repo,
+            number,
+            reviewer,
+            ..
+        } => {
+            // GitHub asks the named person (not whoever the pull request
+            // waits on), and the answer says what GitHub did.
+            let asked = ask_reviewer(state, claims, &repo, number, &reviewer).await?;
+            Ok(
+                json!({"done": true, "result": asked, "message": format!("{reviewer} was asked to review {repo}#{number}.")}),
+            )
+        }
+        Accept::Start { tickets } => {
+            let mut done = Vec::new();
+            for ticket in &tickets {
+                let body = serde_json::from_value(json!({"ticket": ticket}))
+                    .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to start."))?;
+                let _started = super::run_start::start_run(
+                    State(state.clone()),
+                    Extension(claims.clone()),
+                    Json(body),
+                )
+                .await
+                .map_err(|(c, Json(v))| {
+                    refuse(c, v["error"].as_str().unwrap_or("The run didn't start."))
+                })?;
+                done.push(ticket.clone());
+            }
+            Ok(
+                json!({"done": true, "tickets": done, "message": format!("Started {}.", done.join(", "))}),
+            )
+        }
+        Accept::Retry { run_id, ticket } => {
+            match super::api::retry_run(
                 State(state.clone()),
                 Extension(claims.clone()),
-                Json(body),
+                axum::extract::Path(run_id.clone()),
+            )
+            .await
+            {
+                Ok(Json(r)) => Ok(
+                    json!({"done": true, "result": r, "message": format!("The run for {ticket} was asked to try again.")}),
+                ),
+                Err(code) => Err(refuse(code, "The run couldn't be retried.")),
+            }
+        }
+        Accept::Fix { repo, number, .. } => {
+            let Json(v) = super::foryou_signals::act(
+                State(state.clone()),
+                Extension(claims.clone()),
+                Json(super::foryou_signals::ActBody {
+                    key: format!("pr:{repo}#{number}"),
+                    op: "fix".into(),
+                }),
             )
             .await?;
             Ok(
-                json!({"done": true, "status": code.as_u16(), "result": v, "message": format!("Given {key} to CoderHelm.")}),
+                json!({"done": true, "result": v, "message": format!("CoderHelm was asked to fix {repo}#{number}.")}),
             )
         }
-        "ask_review" => {
-            let body = serde_json::from_value(json!({"repo": p["repo"], "number": p["number"]}))
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No pull request to ask about."))?;
-            let Json(v) = super::foryou_nudge::nudge(
-                State(state.clone()),
-                Extension(claims.clone()),
-                Json(body),
-            )
-            .await?;
-            Ok(json!({"done": true, "result": v, "message": "The reviewer was asked."}))
-        }
-        "start" => {
-            let ticket = p["ticket"]
-                .as_str()
-                .or_else(|| p["key"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let body = serde_json::from_value(json!({"ticket": ticket}))
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No ticket to start."))?;
-            let Json(v) = super::run_start::start_run(
-                State(state.clone()),
-                Extension(claims.clone()),
-                Json(body),
-            )
-            .await?;
-            Ok(json!({"done": true, "result": v, "message": format!("Started {ticket}.")}))
-        }
-        // These change a ticket in Jira or need the person's own words; Navigator
-        // doesn't change Jira statuses. It says where to do it.
-        other => Ok(json!({
+        // These are a person's to do: answering a run, splitting a ticket and
+        // moving it out of the sprint (Navigator doesn't change tickets in
+        // Jira), a note to someone. Navigator says where.
+        Accept::Answer { run_id, ticket } => Ok(json!({
             "done": false,
-            "action": other,
-            "open": s.action.payload["href"].clone(),
-            "message": format!("{}: open the ticket to do it; Navigator doesn't change tickets in Jira.", s.action.label),
+            "action": "answer",
+            "open": format!("/runs/detail?id={}", urlencoding::encode(&run_id)),
+            "message": format!("{ticket}: open the run to answer it."),
         })),
+        Accept::Split { ticket } | Accept::MoveOut { ticket } | Accept::Nudge { ticket, .. } => {
+            Ok(json!({
+                "done": false,
+                "action": s.action.kind,
+                "open": s.action.payload["href"].clone(),
+                "message": format!("{} ({ticket}): do it in Jira; Navigator doesn't change tickets there.", s.action.label),
+            }))
+        }
     }
 }
 
@@ -1349,7 +1737,7 @@ pub async fn dismiss_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
-    let s = suggestion_by_id(state, claims, id).await?;
+    let (s, _) = suggestion_by_id(state, claims, id).await?;
     state
         .dynamo
         .put_item()
@@ -1461,7 +1849,19 @@ pub async fn dismiss(
 
 #[cfg(test)]
 mod tests {
-    use super::keep_sprint_snapshot;
+    #[test]
+    fn for_you_keeps_a_persons_stuck_work_for_a_short_while() {
+        let team = "team-keep-test|user-a";
+        assert!(stuck_kept(team, 1_000).is_none());
+        keep_stuck(team, Vec::new(), 1_000);
+        // Another person of the same team has their own answer.
+        assert!(stuck_kept("team-keep-test|user-b", 1_001).is_none());
+        assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS - 1).is_some());
+        assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS).is_none());
+        assert!(stuck_kept("another-team", 1_001).is_none());
+    }
+
+    use super::{keep_sprint_snapshot, keep_stuck, stuck_kept, STUCK_KEPT_SECS};
 
     #[test]
     fn a_board_filtered_to_one_project_never_replaces_the_teams_sprint() {

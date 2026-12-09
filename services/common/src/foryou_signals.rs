@@ -1148,11 +1148,23 @@ pub fn held_update_of(status: &Value, now: i64) -> Option<HeldUpdate> {
 
 /// Navigator's stuck items that concern `login`, as For you items: the
 /// person's slice of what Navigator shows the whole team (`navigator_stuck`).
-/// An item is built only when the person is one of the people it names.
-pub fn course_items(login: &str, stuck: &[crate::course_stuck::StuckDetail]) -> Vec<Value> {
+/// An item is built only when the person is one of the people it names, and
+/// not for a ticket or link `shown` already carries (the same case is not
+/// listed twice).
+pub fn course_items(
+    login: &str,
+    stuck: &[crate::course_stuck::StuckDetail],
+    shown: &[Value],
+) -> Vec<Value> {
+    let seen = |s: &crate::course_stuck::StuckDetail| {
+        shown.iter().any(|v| {
+            v["ticket"].as_str() == Some(s.key.as_str())
+                || v["href"].as_str() == Some(s.url.as_str())
+        })
+    };
     stuck
         .iter()
-        .filter(|s| s.people.iter().any(|p| is_me(login, p)))
+        .filter(|s| s.people.iter().any(|p| is_me(login, p)) && !seen(s))
         .map(|s| {
             let label = match s.kind.as_str() {
                 "run_stalled" => "Run stalled",

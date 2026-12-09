@@ -159,3 +159,31 @@ No fact, no claim: items with no plan or diff get no edges and no independence;
 a repository with no deploy signal gets a deploy rule that says so; a stage with
 too little history gets no forecast; a reviewer with no history on the files is
 not picked. The pass records what it read and what it dropped.
+
+## Wired to the engine
+
+The engine reads the team's board; the brain reads that board joined with what
+only the gateway can fetch. `common::course_wire` is the one place they meet, so
+the page, the MCP tools, Chat and For you cannot disagree.
+
+- **Inputs the gateway fills.** The viewer and their Jira account (only when a
+  signed code proved the link), each ticket's assignee account, the ticket
+  details the fit checklist reads (description, type, priority, labels,
+  components, points, repositories, whether the repository has tests), each pull
+  request's failing check names and merge queue state, what each run waits for or
+  failed on, the team's closed pull requests (the sample every threshold and the
+  reviewer choice learn from), and the stored change facts.
+- **One answer.** `course_wire::answer` builds the brain from those inputs and
+  calls the analysis (rules, conflicts, refusals, unplanned items), the stuck
+  detail, the forecast and the suggestions, and hands them to the engine's view.
+  Accepting a suggestion reads the action again from the answer computed now and
+  asks `authorize` before anything runs.
+- **Reading again.** An item whose plan was never read, or whose run moved after
+  its facts were read, or whose pull request head is not the head the facts were
+  read at, is queued as a `course_facts` message. An item is asked for at most
+  once in ten minutes. The worker compares heads before it fetches or asks.
+- **Team isolation.** The stored facts of a team live in its own partition and
+  every row is checked to be that team's before it is read; a row under another
+  team's id is dropped even when its key names a ticket of this sprint.
+- **For you.** The stuck items that name the person are added to their fix list
+  (`foryou_signals::course_items`); the rest stay on Navigator.
