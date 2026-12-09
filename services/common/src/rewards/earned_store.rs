@@ -29,6 +29,10 @@ pub const FIRST_PREFIX: &str = "REWARDFIRST#";
 pub const JUDGED_PREFIX: &str = "REWARDJUDGED#";
 pub const AUDIT_PREFIX: &str = "REWARDAUDIT#";
 pub const PROPOSAL_PREFIX: &str = "REWARDPROPOSAL#";
+type RowKey = (String, String, String, String);
+type RowAcc = (Stats, u64, u64, u64);
+type ArmCounters = BTreeMap<(String, String), BTreeMap<String, (u64, f64)>>;
+
 pub const RESCORE_SK: &str = "REWARDRESCORE#v1";
 pub const STATS_AT_SK: &str = "REWARDSTATS#built";
 
@@ -139,7 +143,7 @@ impl StatRow {
 /// was handed back or is still pending adds nothing.
 pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
     use super::ledger::State as U;
-    let mut m: BTreeMap<(String, String, String, String), (Stats, u64, u64, u64)> = BTreeMap::new();
+    let mut m: BTreeMap<RowKey, RowAcc> = BTreeMap::new();
     for r in results {
         let provisional = match r.settlement.state {
             U::Settled => false,
@@ -678,10 +682,8 @@ impl Store {
 
 /// The per-signal counters a strategy's events add up to, counting only the
 /// events that count: what `set_arm_counters` writes.
-pub fn arm_counters(
-    events: &[super::event::RewardEvent],
-) -> BTreeMap<(String, String), BTreeMap<String, (u64, f64)>> {
-    let mut out: BTreeMap<(String, String), BTreeMap<String, (u64, f64)>> = BTreeMap::new();
+pub fn arm_counters(events: &[super::event::RewardEvent]) -> ArmCounters {
+    let mut out: ArmCounters = BTreeMap::new();
     for e in events
         .iter()
         .filter(|e| e.counts() && !e.variant.is_empty())

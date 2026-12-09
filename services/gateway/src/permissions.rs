@@ -622,6 +622,9 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "admin",
         handlers: &[
             "learning::pin_variant",
+            "learning::retire_strategy",
+            "learning::restore_strategy",
+            "learning::unfreeze",
             "learning::revert_change",
             "learning::restore_change",
             "learning::put_weights",

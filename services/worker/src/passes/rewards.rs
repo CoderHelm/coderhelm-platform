@@ -1646,11 +1646,9 @@ mod tests {
         assert_eq!(coder_arm_of(&run), "read_first");
         assert_eq!(close_reason_of(&run), "Not needed");
         let other = Item::from([("prompt_variant".to_string(), A::S("focused".into()))]);
-        assert_eq!(
-            coder_arm_of(&other),
-            "",
-            "a reviewer arm is not the coder's"
-        );
+        // Any strategy the allocator picked is the run's strategy.
+        assert_eq!(coder_arm_of(&other), "focused");
+        assert_eq!(coder_arm_of(&Item::new()), "");
     }
 
     #[test]

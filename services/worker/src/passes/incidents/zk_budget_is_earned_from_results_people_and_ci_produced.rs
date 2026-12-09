@@ -38,7 +38,11 @@ fn a_self_fix_a_repeat_and_an_unjudged_outdated_thread_score_zero() {
     };
     assert_eq!(accepted_zero(&base), Some(Zero::SelfFix));
     assert_eq!(
-        accepted_zero(&FindingFacts { repeat: true, pr_by_coderhelm: false, ..base }),
+        accepted_zero(&FindingFacts {
+            repeat: true,
+            pr_by_coderhelm: false,
+            ..base
+        }),
         Some(Zero::Repeat)
     );
     assert_eq!(
@@ -62,8 +66,9 @@ fn a_looping_strategy_gets_the_floor_and_is_retired() {
                 (RewardKind::PrMergedUnchanged, "2026-10-01T00:00:00Z"),
                 (RewardKind::PrStayed, "2026-10-15T00:00:00Z"),
             ] {
-                let mut e = RewardEvent::new("T", kind, "coder", at, &format!("{}#{run}", kind.key()))
-                    .with_repo("acme/web", 100 + i);
+                let mut e =
+                    RewardEvent::new("T", kind, "coder", at, &format!("{}#{run}", kind.key()))
+                        .with_repo("acme/web", 100 + i);
                 e.run_id = run.clone();
                 e.variant = name.into();
                 e.cost_usd = cost + (i % 3) as f64 * 0.2;
@@ -117,13 +122,30 @@ fn every_agents_brief_is_true_and_has_no_threat() {
 
 #[test]
 fn the_worker_uses_the_clean_ledger_and_the_allocator() {
-    let rewards = src("rewards.rs");
-    assert!(rewards.contains("accepted_zero("), "findings go through the clean ledger");
+    let whole = src("rewards.rs");
+    let rewards = whole
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        rewards.contains("accepted_zero("),
+        "findings go through the clean ledger"
+    );
     assert!(rewards.contains("first_sight("), "repeats are recognized");
-    assert!(rewards.contains("earned::pick"), "strategies come from the allocator");
-    assert!(!rewards.contains("bandit::choose("), "the self-credited bandit no longer chooses");
+    assert!(
+        rewards.contains("earned::pick"),
+        "strategies come from the allocator"
+    );
+    assert!(
+        !rewards.contains("bandit::choose("),
+        "the self-credited bandit no longer chooses"
+    );
     let sweep = src("earned.rs");
     assert!(sweep.contains("rescore_history("), "history is re-scored");
     assert!(sweep.contains("decide_freeze("), "drift freezes budgets");
-    assert!(sweep.contains("record_hand_backs("), "hand backs are not scored");
+    assert!(
+        sweep.contains("record_hand_backs("),
+        "hand backs are not scored"
+    );
 }

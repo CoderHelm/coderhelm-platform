@@ -389,7 +389,7 @@ fn valid_strategy(agent: &str, key: &str) -> bool {
             && key
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && strategies::builtin(agent).len() > 0)
+            && !strategies::builtin(agent).is_empty())
 }
 
 /// POST /api/learning/strategies/retire: an admin retires a strategy (the
@@ -1001,7 +1001,12 @@ mod tests {
         // The coder has variants now, so they can be pinned too.
         assert_eq!(check_pin("coder", None), Ok(()));
         assert_eq!(check_pin("coder", Some("read_first")), Ok(()));
-        assert_eq!(check_pin("planner", None), Err(StatusCode::BAD_REQUEST));
+        // Every agent that does work has strategies, so the planner can be pinned.
+        assert_eq!(check_pin("planner", Some("fewest_tasks")), Ok(()));
+        assert_eq!(
+            check_pin("planner", Some("bogus")),
+            Err(StatusCode::BAD_REQUEST)
+        );
         assert_eq!(check_pin("nope", Some("x")), Err(StatusCode::BAD_REQUEST));
     }
 

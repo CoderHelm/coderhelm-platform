@@ -65,13 +65,13 @@ pub fn way_out(agent: &str) -> &'static str {
              against you."
         }
         AGENT_CHAT => {
-            "If you do not know, or the answer depends on something only a person can say, say \
+            "If you do not know, or the answer depends on something you were not given, say \
              that and ask; it is never counted against you."
         }
         _ => {
-            "If something only a person can settle blocks you (a missing secret or access, a \
-             product choice the ticket leaves open, a ticket that reads two ways), stop and hand \
-             back with a question. Handing back is never counted against you and costs your \
+            "If you are blocked by something you cannot get or decide yourself (a missing secret \
+             or access, a product choice the ticket leaves open, a ticket that reads two \
+             ways), stop and hand back with a question. Handing back is never counted against you and costs your \
              approach nothing."
         }
     }

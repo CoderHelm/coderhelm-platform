@@ -692,12 +692,10 @@ async fn check_independently(
         ..Default::default()
     };
     let decided = audit::decide_freeze(&d, &now_s, &was);
-    if decided.frozen != was.frozen {
-        if st.set_freeze(team, &decided).await.is_ok() {
-            report.frozen += usize::from(decided.frozen);
-            let sample = audit::weekly_sample(&recent);
-            email_admins(state, team, &decided, &d, &sample, true).await;
-        }
+    if decided.frozen != was.frozen && st.set_freeze(team, &decided).await.is_ok() {
+        report.frozen += usize::from(decided.frozen);
+        let sample = audit::weekly_sample(&recent);
+        email_admins(state, team, &decided, &d, &sample, true).await;
     }
     // The weekly sample, once a week.
     if st.first_sight(team, &format!("digest#{week}")).await && !recent.is_empty() {
@@ -889,7 +887,7 @@ async fn propose_variants(
             v["key"].as_str().unwrap_or(""),
             v["label"].as_str().unwrap_or(""),
             v["text"].as_str().unwrap_or(""),
-            &[best.key.clone()],
+            std::slice::from_ref(&best.key),
             &now.to_rfc3339(),
         );
         if st.put_proposal(team, &p).await.is_ok() {
