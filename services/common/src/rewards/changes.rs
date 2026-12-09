@@ -17,6 +17,12 @@ pub const STATE_PREFIX: &str = "LEARNSTATE#";
 pub const KIND_CALIBRATION: &str = "calibration";
 pub const KIND_VARIANT: &str = "variant";
 pub const KIND_LESSON: &str = "lesson";
+/// A strategy retired by the allocator or an admin (reverting it brings the
+/// strategy back).
+pub const KIND_RETIRE: &str = "retire";
+/// Every budget factor held at 1x by the independent check (reverting it
+/// lets the allocator go on).
+pub const KIND_FREEZE: &str = "freeze";
 
 /// The repository of team-wide changes (variants).
 pub const TEAM_REPO: &str = "*";

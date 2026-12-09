@@ -308,15 +308,15 @@ fn outcome_line(e: &RewardEvent) -> Option<String> {
     } else {
         format!(" ({})", notes.join("; "))
     };
+    // A bare outcome ("was closed without merging", "needed 3 CI rounds") is
+    // a fact with no lesson in it: only a case with people's words or the
+    // files they changed is kept.
+    if notes.is_empty() && e.files.is_empty() {
+        return None;
+    }
     match e.kind? {
         RewardKind::PrMergedEdited => {
             let files: Vec<String> = e.files.iter().take(3).map(|f| format!("`{f}`")).collect();
-            if files.is_empty() && notes.is_empty() {
-                return Some(format!(
-                    "{pr} was rewritten by people before merging ({}% of the diff)",
-                    (e.value * 100.0).round() as u64
-                ));
-            }
             let what = if files.is_empty() {
                 "changed it".to_string()
             } else {
@@ -327,12 +327,16 @@ fn outcome_line(e: &RewardEvent) -> Option<String> {
         RewardKind::PrClosedUnmerged => Some(format!("{pr} was closed without merging{said}")),
         RewardKind::PrReverted => Some(format!("{pr} was reverted after merging{said}")),
         RewardKind::IncidentLinked => Some(format!("{pr} was tied to an alert{said}")),
-        RewardKind::CiFixRounds => Some(format!(
-            "{pr} needed {} CI fix rounds",
-            e.value.round() as u64
-        )),
         _ => None,
     }
+}
+
+/// Whether a lesson is a list of pull requests with nothing learned from
+/// them: two or more `PR #n` mentions and no quoted words and no file named.
+pub fn is_list_style(text: &str) -> bool {
+    let prs = text.matches("PR #").count();
+    prs >= 2 && !text.contains('"') && !text.contains('`')
+        || (prs >= 1 && text.contains("was closed without merging;") && !text.contains('"'))
 }
 
 /// The lesson an outcome pattern teaches, in plain words, or None.
@@ -853,18 +857,34 @@ mod tests {
 
     #[test]
     fn coder_lessons_name_the_area_and_the_evidence() {
-        let t = coder_lesson_text(
-            "src/billing",
-            &[
-                ev(RewardKind::PrReverted, 3),
-                ev(RewardKind::PrClosedUnmerged, 9),
-            ],
-        )
-        .unwrap();
+        let mut reverted = ev(RewardKind::PrReverted, 3);
+        reverted.notes = vec!["It double charged on retry".into()];
+        let mut closed = ev(RewardKind::PrClosedUnmerged, 9);
+        closed.notes = vec!["Billing owns that table".into()];
+        let t = coder_lesson_text("src/billing", &[reverted, closed]).unwrap();
         assert!(t.contains("`src/billing`"));
         assert!(t.contains("PR #3 was reverted"), "{t}");
         assert!(t.contains("PR #9 was closed without merging"), "{t}");
         assert!(coder_lesson_text("", &[]).is_none());
+        // A bare outcome is a fact with no lesson in it: nothing is written
+        // from closed pull requests alone, and a list of them is refused.
+        assert!(coder_lesson_text(
+            "src/billing",
+            &[
+                ev(RewardKind::PrReverted, 3),
+                ev(RewardKind::PrClosedUnmerged, 9)
+            ]
+        )
+        .is_none());
+        assert!(is_list_style(
+            "In `src/common`: PR #4 was closed without merging; PR #5 was closed without merging."
+        ));
+        assert!(is_list_style(
+            "PR #4 was closed without merging; PR #5 was reverted."
+        ));
+        assert!(!is_list_style(
+            "In `src/billing`: PR #3 was reverted (\"It double charged on retry\"). Next time, check retries."
+        ));
     }
 
     /// Production had two lessons for one area that said only "were closed

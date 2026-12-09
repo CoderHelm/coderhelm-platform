@@ -415,6 +415,43 @@ pub const TEMPLATES: &[Template] = &[
         install_may_send: true,
     },
     Template {
+        id: "reward_check",
+        subject: "the weekly check of credited results",
+        subject_by: "",
+        subjects: &[],
+        params: &[
+            p("summary", Kind::Text(1500)),
+            p("sample", Kind::Text(3000)),
+            p("link", Kind::Link),
+        ],
+        body: &[
+            Part::Para("CoderHelm reads a random tenth of the results it credited again, with a model of a different family that sees only the change and what people did about it."),
+            Part::Quote("This week", "summary"),
+            Part::Quote("A sample to read", "sample"),
+            Part::Button("Open the strategy board", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "reward_frozen",
+        subject: "agent budgets are held at 1x",
+        subject_by: "",
+        subjects: &[],
+        params: &[
+            p("reason", Kind::Text(1500)),
+            p("sample", Kind::Text(3000)),
+            p("link", Kind::Link),
+        ],
+        body: &[
+            Part::Para("The independent check found that credited results and what people and CI did have drifted apart. Until it is back within tolerance every agent runs on its base budget, with no earned increase or cut."),
+            Part::Quote("Why", "reason"),
+            Part::Quote("A sample to read", "sample"),
+            Part::Para("An admin can lift the hold from the strategy board."),
+            Part::Button("Open the strategy board", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
         id: "token_warning",
         subject: "{pct}% of the monthly token limit used",
         subject_by: "",

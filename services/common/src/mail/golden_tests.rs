@@ -62,6 +62,18 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "reward_check",
+            "reward_check",
+            json!({"summary": "12 results were read again by a model of a different family; 1 disagreed with the credit and 0 had an outcome that contradicted it (8% of 12 checked).", "sample": "- run:r1 (coder, acme/web): the checker agreed.\n- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
+            Some("Acme"),
+        ),
+        (
+            "reward_frozen",
+            "reward_frozen",
+            json!({"reason": "9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)", "sample": "- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
+            Some("Acme"),
+        ),
+        (
             "token_warning",
             "token_warning",
             json!({"limit_name": "new tokens", "month": "October 2026", "used": "8.1M", "limit": "10M", "pct": 81, "pace": "At this month's pace the limit runs out on Oct 27, 14:00 UTC. Runs that reach it pause and go on by themselves when the month turns or an admin raises the limit.", "link": format!("{APP}/settings/usage/")}),

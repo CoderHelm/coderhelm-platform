@@ -7,7 +7,9 @@
 
 use axum::extract::{Query, State};
 use axum::{http::StatusCode, Extension, Json};
-use common::rewards::{bandit, event::AGENTS, health, store::Store, summary};
+use common::rewards::{
+    audit, bandit, earned, earned_store, event::AGENTS, health, store::Store, strategies, summary,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -261,13 +263,210 @@ pub struct PinBody {
 
 /// Checks a pin request: a known agent with variants, and one of its arms.
 pub fn check_pin(agent: &str, arm: Option<&str>) -> Result<(), StatusCode> {
-    if bandit::arms_for(agent).is_empty() {
+    let known = strategies::builtin(agent);
+    if known.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
     match arm {
-        Some(a) if bandit::arm(agent, a).is_none() => Err(StatusCode::BAD_REQUEST),
+        Some(a) if !known.iter().any(|s| s.key == a) => Err(StatusCode::BAD_REQUEST),
         _ => Ok(()),
     }
+}
+
+/// GET /api/learning/strategies: the strategy board. For every agent that
+/// does work: each strategy's budget factor, value per dollar, settled and
+/// provisional results, and why it moved; whether budgets are frozen; the
+/// re-scoring's progress; proposed variants and their gate result; and the
+/// independent check's drift.
+pub async fn get_strategies(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let team = claims.team_id.as_str();
+    let st = store(&state);
+    let weights = st.weights(team).await;
+    let states = st.states(team).await.map_err(internal)?;
+    let frozen = earned_store::frozen_from(&states);
+    let all_changes = st.changes(team).await.map_err(internal)?;
+    let mut agents = vec![];
+    for agent in AGENTS {
+        let mut strats = strategies::builtin(agent);
+        strats.extend(st.trial_strategies(team, agent).await);
+        let rows = st.stat_rows(team, agent).await.map_err(internal)?;
+        let pulls: std::collections::BTreeMap<String, u64> = st
+            .arm_stats(team, agent, &weights)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .map(|a| (a.key, a.pulls))
+            .collect();
+        let retired = earned_store::retired_from(&states, agent);
+        let pinned = st.pin(team, agent).await;
+        // Why each strategy moved: the newest change that names it.
+        let mut why = std::collections::BTreeMap::new();
+        for c in all_changes.iter().rev() {
+            let named = c
+                .key
+                .strip_prefix(&format!("{agent}:"))
+                .map(str::to_string)
+                .or_else(|| (c.key == format!("{agent}:pin")).then(|| c.to.clone()));
+            if let Some(k) = named {
+                why.insert(k, c.reason.clone());
+            }
+        }
+        let mut b = earned_store::board(&earned_store::BoardInput {
+            agent,
+            strategies: &strats,
+            rows: &rows,
+            pulls: &pulls,
+            retired: &retired,
+            pinned: pinned.as_deref(),
+            frozen,
+            why: &why,
+        });
+        // The change that retired or froze each strategy, for the undo.
+        if let Some(list) = b["strategies"].as_array_mut() {
+            for item in list {
+                let key = item["key"].as_str().unwrap_or("").to_string();
+                let sk = common::rewards::changes::state_sk(
+                    common::rewards::changes::TEAM_REPO,
+                    common::rewards::changes::KIND_RETIRE,
+                    &format!("{agent}:{key}"),
+                );
+                if let Some((_, s)) = states.iter().find(|(k, _)| *k == sk) {
+                    item["retire_change"] = json!(s.change_id);
+                }
+            }
+        }
+        agents.push(b);
+    }
+    let audits = st.audits(team).await.unwrap_or_default();
+    let drift = audit::drift(&audits);
+    let freeze_sk = common::rewards::changes::state_sk(
+        common::rewards::changes::TEAM_REPO,
+        common::rewards::changes::KIND_FREEZE,
+        "all",
+    );
+    let freeze_change = states
+        .iter()
+        .find(|(k, _)| *k == freeze_sk)
+        .map(|(_, s)| s.change_id.clone())
+        .unwrap_or_default();
+    let freeze_reason = all_changes
+        .iter()
+        .find(|c| c.id == freeze_change)
+        .map(|c| c.reason.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "agents": agents,
+        "frozen": frozen,
+        "freeze": {"change": freeze_change, "reason": freeze_reason},
+        "can_manage": claims.holder().holds("learning"),
+        "check": {
+            "judged": drift.judged,
+            "checked": drift.checked,
+            "disagreed": drift.disagreed,
+            "contradicted": drift.contradicted,
+            "rate": drift.rate,
+            "tolerance": audit::TOLERANCE,
+            "sample_share": audit::SAMPLE_SHARE,
+        },
+        "rescore": st.rescore_progress(team).await,
+        "proposals": st.proposals(team).await,
+        "ranges": {"min_factor": earned::MULT_MIN, "max_factor": earned::MULT_MAX},
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct StrategyBody {
+    agent: String,
+    strategy: String,
+}
+
+fn valid_strategy(agent: &str, key: &str) -> bool {
+    strategies::builtin(agent).iter().any(|s| s.key == key)
+        || (key.len() <= 40
+            && key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && strategies::builtin(agent).len() > 0)
+}
+
+/// POST /api/learning/strategies/retire: an admin retires a strategy (the
+/// allocator stops picking it; reversible).
+pub async fn retire_strategy(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<StrategyBody>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    if !valid_strategy(&body.agent, &body.strategy) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let by = claims.display_name();
+    let done = store(&state)
+        .retire(
+            &claims.team_id,
+            &body.agent,
+            &body.strategy,
+            "retired from the strategy board",
+            &by,
+        )
+        .await
+        .map_err(internal)?;
+    info!(team_id = %claims.team_id, agent = %body.agent, strategy = %body.strategy, "Strategy retired by an admin");
+    Ok(Json(json!({"retired": done})))
+}
+
+/// POST /api/learning/strategies/restore: undoes a retirement.
+pub async fn restore_strategy(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<StrategyBody>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    if !valid_strategy(&body.agent, &body.strategy) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let st = store(&state);
+    let states = st.states(&claims.team_id).await.map_err(internal)?;
+    let sk = common::rewards::changes::state_sk(
+        common::rewards::changes::TEAM_REPO,
+        common::rewards::changes::KIND_RETIRE,
+        &format!("{}:{}", body.agent, body.strategy),
+    );
+    let Some((_, s)) = states.iter().find(|(k, _)| *k == sk) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let ok = st
+        .revert(&claims.team_id, &s.change_id, &claims.display_name())
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({"restored": ok})))
+}
+
+/// POST /api/learning/strategies/unfreeze: an admin lifts the hold the
+/// independent check put on every budget factor.
+pub async fn unfreeze(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    let st = store(&state);
+    let states = st.states(&claims.team_id).await.map_err(internal)?;
+    let sk = common::rewards::changes::state_sk(
+        common::rewards::changes::TEAM_REPO,
+        common::rewards::changes::KIND_FREEZE,
+        "all",
+    );
+    let Some((_, s)) = states.iter().find(|(k, _)| *k == sk) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let ok = st
+        .revert(&claims.team_id, &s.change_id, &claims.display_name())
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({"unfrozen": ok})))
 }
 
 /// POST /api/learning/pin — pin (or with `arm: null` unpin) a prompt variant.

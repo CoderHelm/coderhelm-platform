@@ -192,6 +192,10 @@ impl Store {
 
     /// The counters an event feeds, once it was added.
     async fn count_added(&self, e: &RewardEvent) {
+        // A zeroed signal is kept as a record and feeds no counter.
+        if !e.counts() {
+            return;
+        }
         let kind = e.kind.unwrap_or(RewardKind::RereviewRequested);
         if kind.is_finding() && !e.repo.is_empty() && !e.category.is_empty() {
             if let Err(err) = self.bump_category(e).await {
@@ -1732,7 +1736,7 @@ mod tests {
         let st = arm_stats_of(&i, &Weights::defaults());
         assert_eq!(st.pulls, 10);
         assert_eq!(st.events, 7);
-        assert!((st.mean - (3.0 - 1.0) / 7.0).abs() < 1e-9);
+        assert!((st.mean - 3.0 / 7.0).abs() < 1e-9);
         let harsher =
             Weights::from_overrides(&HashMap::from([("finding_ignored".to_string(), -1.0)]));
         let st2 = arm_stats_of(&i, &harsher);

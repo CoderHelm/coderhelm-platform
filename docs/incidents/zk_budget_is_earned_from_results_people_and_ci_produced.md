@@ -1,0 +1,5 @@
+# zk. `zk_budget_is_earned_from_results_people_and_ci_produced`
+
+**What happened:** The reviewer's score was about half its own coder agreeing with it. Every finding marked accepted was judged accepted by the reviewer itself, close to half of them on pull requests CoderHelm wrote, and many were the same finding again. Nothing counted what a review or a run cost, so a review that sent the coder through five rounds scored better than one that was right the first time. The reviewer's prompt was chosen on that score.
+
+**The guarantee:** What CoderHelm can produce about itself (its own coder fixing its own reviewer's finding on its own pull request, a repeated finding, an outdated thread no independent judge has read) is recorded and scores zero. Strategies are compared on settled value per dollar, so a strategy that earns hollow credit or loops gets the floor budget and is retired. Budgets are under the team's caps, briefs state only true things, and a run that stops to ask a person is never counted against its strategy.

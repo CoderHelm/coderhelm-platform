@@ -167,11 +167,17 @@ pub fn close_reason_of(run: &Item) -> String {
 
 /// The coder arm a run used, when it is one of the coder's arms.
 pub fn coder_arm_of(run: &Item) -> String {
-    let a = gs(run, "prompt_variant");
-    if bandit::arm(rev::AGENT_CODER, &a).is_some() {
-        a
-    } else {
-        String::new()
+    // Any strategy the allocator picked: a built-in variant or a proposed
+    // one that passed its gate.
+    gs(run, "prompt_variant")
+}
+
+/// The agent a run's strategy and outcomes are kept under: the coder, or
+/// the coder-family agent the run was started as.
+pub fn earned_agent_of(run: &Item) -> String {
+    match gs(run, "earned_agent") {
+        a if !a.is_empty() => a,
+        _ => rev::AGENT_CODER.to_string(),
     }
 }
 
@@ -423,6 +429,46 @@ pub async fn score_outcome(
         run_close_reason = ctx.close_reason.clone();
         paths_touched = paths;
         people = edits;
+        // The agent and strategy this run was started under, what the
+        // kind of work was, and what the run cost: so its outcome settles
+        // to the strategy that produced it, per dollar.
+        let earned_agent = earned_agent_of(&run);
+        let cost = run
+            .get("cost_usd")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let tokens = gu(&run, "tokens_in") + gu(&run, "tokens_out");
+        let work = gs(&run, "earned_work");
+        let handed_back = common::run_wait::WaitingOn::of_item(&run)
+            .map(|w| w.handback)
+            .unwrap_or_default();
+        for e in events.iter_mut().filter(|e| e.agent == rev::AGENT_CODER) {
+            e.agent = earned_agent.clone();
+            e.work = work.clone();
+            e.cost_usd = cost;
+            e.tokens = tokens;
+        }
+        // The planner and follow-up work that shaped this run: their own
+        // outcomes, from the same pull request, under their own strategies.
+        for agent in [rev::AGENT_PLANNER, rev::AGENT_FEEDBACK] {
+            let strategy = gs(&run, &format!("earned_{agent}"));
+            if strategy.is_empty() {
+                continue;
+            }
+            let replans = gu(&run, "replans");
+            let mirrored = common::rewards::ledger::mirror(&events, agent, &strategy, replans);
+            events.extend(mirrored);
+        }
+        // A run that stopped to ask a person is never scored for or against
+        // its strategy: its outcome signals are kept as records.
+        if !handed_back.is_empty() {
+            for e in events.iter_mut() {
+                e.credit = common::rewards::ledger::Zero::NotTheRunsFault
+                    .key()
+                    .to_string();
+            }
+        }
     }
 
     // What became of each of CoderHelm's review comments, notes (Nit,
@@ -683,6 +729,12 @@ pub fn thread_events(
             mapping::finding_event(team_id, kind, repo, pr, &t.id, &t.path, &t.body, closed_at)
                 .with_detail(&mapping::thread_outcome_detail(kind, &t.body, &t.path));
         credit(&mut e, review);
+        // GitHub's "outdated" mark says only that the lines changed. It
+        // counts when a judge of another model family, shown the hunk and
+        // the finding, says the change addressed it (`earned::judge_outdated`).
+        if kind == RewardKind::FindingAccepted && t.outdated && !t.resolved {
+            e = e.zeroed(common::rewards::ledger::Zero::OutdatedUnjudged.key());
+        }
         out.push(e);
     }
     out
@@ -792,7 +844,8 @@ pub async fn record_accepted(
     team_id: &str,
     repo: &str,
     pr: u64,
-    fixed: &[&BotReviewThread],
+    pr_by_coderhelm: bool,
+    fixed: &[(&BotReviewThread, bool)],
 ) {
     if fixed.is_empty() {
         return;
@@ -801,7 +854,7 @@ pub async fn record_accepted(
     let at = chrono::Utc::now().to_rfc3339();
     let st = store(state);
     let weights = st.weights(team_id).await;
-    for t in fixed {
+    for (t, by_person) in fixed {
         let mut e = mapping::finding_event(
             team_id,
             RewardKind::FindingAccepted,
@@ -813,10 +866,41 @@ pub async fn record_accepted(
             &at,
         );
         credit(&mut e, &review);
+        // The clean ledger: what CoderHelm's own coder fixed on CoderHelm's
+        // own pull request, and a finding already counted on this pull
+        // request and file, are kept as records and score nothing.
+        let repeat = !st
+            .first_sight(
+                team_id,
+                &common::rewards::ledger::repeat_key(
+                    repo,
+                    pr,
+                    &t.path,
+                    &mapping::thread_title(&t.body),
+                ),
+            )
+            .await;
+        let person_acted =
+            *by_person || t.resolved_by_person || t.replies.iter().any(|r| !r.by_bot);
+        let zero = common::rewards::ledger::accepted_zero(&common::rewards::ledger::FindingFacts {
+            pr_by_coderhelm,
+            repeat,
+            how: if person_acted {
+                common::rewards::ledger::Acceptance::PersonActed
+            } else {
+                common::rewards::ledger::Acceptance::ReviewerSawFixed
+            },
+            person_acted,
+        });
+        if let Some(z) = zero {
+            e = e.zeroed(z.key());
+        }
         match st.record(&e).await {
             Ok(true) => {
-                let ex = finding_example(repo, pr, t);
-                add_example(state, team_id, ex, score::score(&e, &weights)).await;
+                if zero.is_none() {
+                    let ex = finding_example(repo, pr, t);
+                    add_example(state, team_id, ex, score::score(&e, &weights)).await;
+                }
             }
             Ok(false) => {}
             Err(err) => warn!(error = %err, "Could not record the accepted review comment"),
@@ -953,8 +1037,8 @@ pub async fn record_missed(
 pub struct ReviewLearning {
     /// The prompt variant chosen (recorded on the review).
     pub arm: String,
-    /// Its addition to the system prompt.
-    pub addendum: &'static str,
+    /// Its addition to the system prompt and the budget brief.
+    pub addendum: String,
     pub calibration: Vec<CategoryState>,
     /// Calibration, examples and lessons, for the prompt.
     pub context: String,
@@ -971,27 +1055,18 @@ pub async fn review_learning(
     query: &str,
 ) -> ReviewLearning {
     let st = store(state);
-    let weights = st.weights(team_id).await;
     let calibration_states = st.categories(team_id, repo).await.unwrap_or_default();
-    // The prompt variant: an admin's pin, else the capped bandit.
-    let arms = bandit::arms_for(rev::AGENT_REVIEWER);
-    let stats = st
-        .arm_stats(team_id, rev::AGENT_REVIEWER, &weights)
-        .await
-        .unwrap_or_default();
-    let pinned = st.pin(team_id, rev::AGENT_REVIEWER).await;
-    let choice = bandit::choose(
-        arms,
-        &stats,
-        pinned.as_deref(),
-        bandit::MIN_PULLS,
-        bandit::EXPLORATION_CAP,
-    );
-    st.count_pull(team_id, rev::AGENT_REVIEWER, &choice.arm)
+    // The strategy: an admin's pin, else the allocator's draw by settled
+    // value per dollar (`earned`), pooled across the team until this
+    // repository has results of its own.
+    let picked = super::earned::pick(state, team_id, rev::AGENT_REVIEWER, repo, "").await;
+    st.count_pull(team_id, rev::AGENT_REVIEWER, &picked.strategy)
         .await;
-    let addendum = bandit::arm(rev::AGENT_REVIEWER, &choice.arm)
-        .map(|a| a.addendum)
-        .unwrap_or("");
+    let addendum = picked.block(None, false);
+    let choice = common::rewards::earned::Choice {
+        key: picked.strategy.clone(),
+        why: common::rewards::earned::Why::Sampled,
+    };
     let by = exemplars::Use {
         at: chrono::Utc::now().to_rfc3339(),
         agent: rev::AGENT_REVIEWER.into(),
@@ -1015,9 +1090,9 @@ pub async fn review_learning(
         "{}{examples}{lesson_block}",
         calibration::prompt_block(&calibration_states)
     );
-    info!(team_id, repo, arm = %choice.arm, why = ?choice.why, "Reviewer learning loaded");
+    info!(team_id, repo, arm = %choice.key, why = %picked.why, factor = picked.factor, "Reviewer learning loaded");
     ReviewLearning {
-        arm: choice.arm,
+        arm: choice.key,
         addendum,
         calibration: calibration_states,
         context,
@@ -1075,52 +1150,48 @@ pub fn implement_block(addendum: &str, lesson_block: &str) -> String {
 }
 
 /// The coder's learning for `repo`: examples of merged and rejected changes,
-/// evidence-backed lessons, and the prompt variant the coder's bandit picks.
-/// A run keeps the arm it started with (continuations and retries read it
-/// back from the run) and its pull is counted once.
-pub async fn coder_learning(
+/// evidence-backed lessons, and the strategy the allocator picks (a prompt
+/// addition and the budget brief). A run keeps the strategy it started
+/// with (continuations and retries read it back from the run) and its pull
+/// is counted once. `agent` is the coder or a coder-family agent (the alert
+/// fix, the security fix) and `work` the kind of work.
+pub async fn coder_learning_as(
     state: &WorkerState,
     team_id: &str,
     repo: &str,
     run_id: &str,
     query: &str,
+    agent: &str,
+    work: &str,
 ) -> CoderLearning {
     let st = store(state);
     let run = load_run(state, team_id, run_id).await.unwrap_or_default();
-    let arm = match coder_arm_of(&run) {
+    // A run keeps the agent and the strategy it started with: continuations
+    // and retries read them back from the run.
+    let agent = match gs(&run, "earned_agent") {
         a if !a.is_empty() => a,
-        _ => {
-            let weights = st.weights(team_id).await;
-            let stats = st
-                .arm_stats(team_id, rev::AGENT_CODER, &weights)
-                .await
-                .unwrap_or_default();
-            let pinned = st.pin(team_id, rev::AGENT_CODER).await;
-            let choice = bandit::choose(
-                bandit::arms_for(rev::AGENT_CODER),
-                &stats,
-                pinned.as_deref(),
-                bandit::MIN_PULLS,
-                bandit::EXPLORATION_CAP,
-            );
-            // Only the first writer counts the pull: a continuation racing
-            // its own start doesn't count twice.
-            if note_coder_arm(state, team_id, run_id, &choice.arm).await {
-                st.count_pull(team_id, rev::AGENT_CODER, &choice.arm).await;
-                info!(team_id, repo, run_id, arm = %choice.arm, why = ?choice.why, "Coder variant chosen");
-                choice.arm
-            } else {
-                let again = load_run(state, team_id, run_id).await.unwrap_or_default();
-                match coder_arm_of(&again) {
-                    a if !a.is_empty() => a,
-                    _ => choice.arm,
-                }
-            }
-        }
+        _ => agent.to_string(),
     };
-    let addendum = bandit::arm(rev::AGENT_CODER, &arm)
-        .map(|a| a.addendum)
-        .unwrap_or("");
+    let known = coder_arm_of(&run);
+    let picked = super::earned::pick_with(
+        state,
+        team_id,
+        &agent,
+        repo,
+        work,
+        (!known.is_empty()).then_some(known.as_str()),
+    )
+    .await;
+    if known.is_empty() {
+        // Only the first writer counts the pull: a continuation racing its
+        // own start doesn't count twice.
+        if note_coder_arm(state, team_id, run_id, &agent, work, &picked).await {
+            st.count_pull(team_id, &agent, &picked.strategy).await;
+            info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, why = %picked.why, factor = picked.factor, "Strategy chosen");
+        }
+    }
+    let arm = picked.strategy.clone();
+    let addendum = picked.block(None, false);
     let by = exemplars::Use {
         at: chrono::Utc::now().to_rfc3339(),
         agent: rev::AGENT_CODER.into(),
@@ -1147,7 +1218,7 @@ pub async fn coder_learning(
         "Coder learning loaded"
     );
     CoderLearning {
-        implement: implement_block(addendum, &lesson_block),
+        implement: implement_block(&addendum, &lesson_block),
         context: format!("{examples}{lesson_block}"),
     }
 }
@@ -1187,8 +1258,15 @@ pub async fn reviewer_asks(
 
 /// Notes the coder arm on the run, only when none is noted yet. True when
 /// this call wrote it.
-async fn note_coder_arm(state: &WorkerState, team_id: &str, run_id: &str, arm: &str) -> bool {
-    if run_id.is_empty() || arm.is_empty() {
+async fn note_coder_arm(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    agent: &str,
+    work: &str,
+    picked: &super::earned::Pick,
+) -> bool {
+    if run_id.is_empty() || picked.strategy.is_empty() {
         return false;
     }
     state
@@ -1198,9 +1276,16 @@ async fn note_coder_arm(state: &WorkerState, team_id: &str, run_id: &str, arm: &
         .key("team_id", crate::passes::attr_s(team_id))
         .key("run_id", crate::passes::attr_s(run_id))
         .condition_expression("attribute_exists(run_id) AND attribute_not_exists(prompt_variant)")
-        .update_expression("SET prompt_variant = :v, prompt_version = :p")
-        .expression_attribute_values(":v", crate::passes::attr_s(arm))
+        .update_expression(
+            "SET prompt_variant = :v, prompt_version = :p, earned_agent = :a, earned_work = :w, \
+             earned_factor = :f, earned_tokens = :t",
+        )
+        .expression_attribute_values(":v", crate::passes::attr_s(&picked.strategy))
         .expression_attribute_values(":p", crate::passes::attr_s(bandit::CODER_PROMPT_VERSION))
+        .expression_attribute_values(":a", crate::passes::attr_s(agent))
+        .expression_attribute_values(":w", crate::passes::attr_s(work))
+        .expression_attribute_values(":f", crate::passes::attr_n(picked.factor))
+        .expression_attribute_values(":t", crate::passes::attr_n(picked.budget_tokens as f64))
         .send()
         .await
         .is_ok()

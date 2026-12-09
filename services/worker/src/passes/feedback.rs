@@ -679,6 +679,20 @@ pub async fn run(
         tests_block,
         &repo_memory.text,
     );
+    // Follow-up work has its own strategy and budget brief: picked by the
+    // settled value per dollar of follow-up work, kept for the whole run.
+    let system = {
+        let picked = super::earned::pick_for_run(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            common::rewards::event::AGENT_FEEDBACK,
+            &format!("{}/{}", msg.repo_owner, msg.repo_name),
+            "",
+        )
+        .await;
+        format!("{system}{}", picked.block(None, false))
+    };
 
     // The team's commit convention and the run's ticket: every commit this
     // round makes follows them, and the agent is told the real key.

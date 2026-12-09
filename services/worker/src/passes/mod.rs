@@ -1326,6 +1326,7 @@ pub(crate) mod e2e_proof;
 pub mod e2e_reads;
 pub mod e2e_screens;
 pub mod e2e_setup;
+pub mod earned;
 pub mod email_events;
 mod explore_guard;
 pub mod feature;
@@ -2983,12 +2984,21 @@ async fn run_passes(
     // written and ones closed, rewritten or reverted, and evidence-backed
     // lessons, for the planner; the lessons and the prompt variant the
     // coder's bandit picked, for the coder itself.
-    let coder_learned = rewards::coder_learning(
+    // The agent the run's strategy and outcomes are kept under: runs an
+    // alert started are the alert-fix agent's; the rest are the coder's.
+    let earned_agent = if matches!(msg.source, common::messages::TicketSource::Alert) {
+        common::rewards::event::AGENT_ALERT_FIX
+    } else {
+        common::rewards::event::AGENT_CODER
+    };
+    let coder_learned = rewards::coder_learning_as(
         state,
         &msg.team_id,
         &format!("{}/{}", msg.repo_owner, msg.repo_name),
         run_id,
         &format!("{} {}", msg.title, common::truncate_str(&msg.body, 1500)),
+        earned_agent,
+        "",
     )
     .await;
     // The coding agent reads the repository's memories itself too (a
@@ -3655,12 +3665,14 @@ async fn run_passes(
                 // go into the plan made there.
                 repo_instructions =
                     load_repo_instructions(&github, &msg.repo_owner, &msg.repo_name).await;
-                msg.coder_learning = rewards::coder_learning(
+                msg.coder_learning = rewards::coder_learning_as(
                     state,
                     &msg.team_id,
                     &format!("{}/{}", msg.repo_owner, msg.repo_name),
                     run_id,
                     &format!("{} {}", msg.title, common::truncate_str(&msg.body, 1500)),
+                    earned_agent,
+                    "",
                 )
                 .await
                 .implement;
