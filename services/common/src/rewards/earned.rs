@@ -281,9 +281,26 @@ pub fn choose<R: Rng>(
             best = Some((draw, c.key.as_str()));
         }
     }
-    Choice {
-        key: best.map(|b| b.1.to_string()).unwrap_or_default(),
-        why: Why::Sampled,
+    match best {
+        Some((_, k)) => Choice {
+            key: k.to_string(),
+            why: Why::Sampled,
+        },
+        // Nothing was drawable (the default is retired and the rest have too
+        // few results): the active strategy with the most results runs.
+        None => Choice {
+            key: active
+                .iter()
+                .max_by(|a, b| {
+                    a.stats
+                        .n
+                        .partial_cmp(&b.stats.n)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|c| c.key.clone())
+                .unwrap_or_else(|| default.to_string()),
+            why: Why::Only,
+        },
     }
 }
 
@@ -635,6 +652,22 @@ mod tests {
         let share = fresh as f64 / n as f64;
         assert!(share >= 0.09, "protected share {share}");
         assert!(share <= 0.25, "protected share {share}");
+    }
+
+    #[test]
+    fn a_retired_default_never_leaves_the_draw_empty() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut cands = vec![
+            cand("default", 40, &repeat(0.5, 1.0, 40)),
+            cand("new_a", 3, &repeat(0.4, 1.0, 3)),
+            cand("new_b", 1, &repeat(0.4, 1.0, 1)),
+        ];
+        cands[0].retired = true;
+        for _ in 0..50 {
+            let ch = choose(&cands, "default", None, &mut rng);
+            assert!(!ch.key.is_empty());
+            assert_ne!(ch.key, "default");
+        }
     }
 
     #[test]

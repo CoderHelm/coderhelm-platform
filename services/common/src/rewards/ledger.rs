@@ -172,10 +172,11 @@ pub fn detail_parts(detail: &str) -> (String, String) {
 
 // ── Re-scoring history ──────────────────────────────────────────────────
 
-/// The words a close-time thread outcome carries in its detail
-/// (`mapping::thread_outcome_detail`): an acceptance read from GitHub's
-/// "outdated" mark, not from a later review of CoderHelm's own.
-pub const CLOSE_TIME_DETAIL: &str = "acted on before the PR closed";
+/// The words an acceptance read from GitHub's "outdated" mark carries in its
+/// detail (set where the close-time outcome is recorded), as opposed to a
+/// thread CoderHelm's own later review resolved, which reads "acted on
+/// before the PR closed" and counts as that review's own reading.
+pub const OUTDATED_DETAIL: &str = "lines changed before the PR closed";
 
 /// What the re-score decided about one stored event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -214,7 +215,7 @@ pub fn rescore_history(events: &[RewardEvent], judged: &BTreeMap<String, bool>) 
                 let (path, title) = detail_parts(&e.detail);
                 let key = repeat_key(&e.repo, e.pr, &path, &title);
                 let repeat = !seen.insert(key);
-                let outdated_close = e.detail.contains(CLOSE_TIME_DETAIL);
+                let outdated_close = e.detail.contains(OUTDATED_DETAIL);
                 let how = if outdated_close {
                     Acceptance::Outdated {
                         judge: judged.get(&e.sk()).copied(),
@@ -346,7 +347,24 @@ pub fn settle(agent: &str, events: &[&RewardEvent], w: &Weights, now: &str) -> S
     let merged = has(RewardKind::PrMergedUnchanged)
         || has(RewardKind::PrMergedEdited)
         || has(RewardKind::PlanLedToMerge);
-    let first = events.iter().filter_map(|e| parse_at(&e.at)).min();
+    // The window runs from the merge when there is one (a pull request that
+    // sat open for days is not settled early), else from the first outcome.
+    let merge_at = events
+        .iter()
+        .filter(|e| {
+            e.counts()
+                && matches!(
+                    e.kind,
+                    Some(
+                        RewardKind::PrMergedUnchanged
+                            | RewardKind::PrMergedEdited
+                            | RewardKind::PlanLedToMerge
+                    )
+                )
+        })
+        .filter_map(|e| parse_at(&e.at))
+        .min();
+    let first = merge_at.or_else(|| events.iter().filter_map(|e| parse_at(&e.at)).min());
     let window_over = match (first, parse_at(now)) {
         (Some(f), Some(n)) => (n - f).num_days() >= settle_days(agent),
         _ => false,
@@ -738,7 +756,7 @@ mod tests {
     #[test]
     fn a_close_time_outdated_acceptance_waits_for_a_judge() {
         let mut e = finding(8, "a.rs", "Off by one", "2026-11-01T10:00:00Z", 1);
-        e.detail = format!("Off by one (a.rs): {CLOSE_TIME_DETAIL}");
+        e.detail = format!("Off by one (a.rs): {OUTDATED_DETAIL}");
         let r = rescore_history(std::slice::from_ref(&e), &BTreeMap::new());
         assert_eq!(r[0].credit, "outdated_unjudged");
         let mut judged = BTreeMap::new();
@@ -774,6 +792,31 @@ mod tests {
         let evs = [&merged, &ci, &stayed];
         let s = settle(AGENT_CODER, &evs, &w, "2026-12-16T00:00:00Z");
         assert!((s.value - 1.4).abs() < 1e-9, "{}", s.value);
+    }
+
+    #[test]
+    fn the_window_runs_from_the_merge_not_from_the_first_event() {
+        let w = Weights::defaults();
+        // CI passed on Nov 1, the pull request sat open and merged on Dec 10.
+        let ci = coder(RewardKind::CiFirstTry, "r1", "2026-11-01T00:00:00Z", 2.0);
+        let merged = coder(
+            RewardKind::PrMergedUnchanged,
+            "r1",
+            "2026-12-10T00:00:00Z",
+            2.0,
+        );
+        let s = settle(AGENT_CODER, &[&ci, &merged], &w, "2026-12-15T00:00:00Z");
+        assert_eq!(s.state, State::Provisional, "five days after the merge");
+        let s = settle(AGENT_CODER, &[&ci, &merged], &w, "2026-12-25T00:00:00Z");
+        assert_eq!(s.state, State::Settled);
+    }
+
+    #[test]
+    fn a_close_time_acceptance_of_a_thread_coderhelm_resolved_is_not_outdated() {
+        // Only the outdated wording waits for a judge.
+        let mut resolved = finding(8, "a.rs", "Off by one", "2026-11-01T10:00:00Z", 1);
+        resolved.detail = "Off by one (a.rs): acted on before the PR closed".into();
+        assert!(rescore_history(std::slice::from_ref(&resolved), &BTreeMap::new()).is_empty());
     }
 
     #[test]

@@ -733,7 +733,14 @@ pub fn thread_events(
         // counts when a judge of another model family, shown the hunk and
         // the finding, says the change addressed it (`earned::judge_outdated`).
         if kind == RewardKind::FindingAccepted && t.outdated && !t.resolved {
-            e = e.zeroed(common::rewards::ledger::Zero::OutdatedUnjudged.key());
+            e = e
+                .with_detail(&format!(
+                    "{} ({}): {}",
+                    mapping::thread_title(&t.body),
+                    t.path,
+                    common::rewards::ledger::OUTDATED_DETAIL
+                ))
+                .zeroed(common::rewards::ledger::Zero::OutdatedUnjudged.key());
         }
         out.push(e);
     }
@@ -869,8 +876,8 @@ pub async fn record_accepted(
         // The clean ledger: what CoderHelm's own coder fixed on CoderHelm's
         // own pull request, and a finding already counted on this pull
         // request and file, are kept as records and score nothing.
-        let repeat = !st
-            .first_sight(
+        let repeat = match st
+            .claim_first(
                 team_id,
                 &common::rewards::ledger::repeat_key(
                     repo,
@@ -878,8 +885,20 @@ pub async fn record_accepted(
                     &t.path,
                     &mapping::thread_title(&t.body),
                 ),
+                &t.id,
             )
-            .await;
+            .await
+        {
+            // This thread holds the marker: the first of its finding, or a
+            // retry of it after a write that failed.
+            Ok(mine) => !mine,
+            Err(err) => {
+                // Neither a repeat nor counted: tried again with the next
+                // review, which sees the thread fixed again.
+                warn!(error = %err, "Could not check whether the finding repeats");
+                continue;
+            }
+        };
         let person_acted =
             *by_person || t.resolved_by_person || t.replies.iter().any(|r| !r.by_bot);
         let zero = common::rewards::ledger::accepted_zero(&common::rewards::ledger::FindingFacts {
@@ -1173,7 +1192,7 @@ pub async fn coder_learning_as(
         _ => agent.to_string(),
     };
     let known = coder_arm_of(&run);
-    let picked = super::earned::pick_with(
+    let mut picked = super::earned::pick_with(
         state,
         team_id,
         &agent,
@@ -1188,6 +1207,17 @@ pub async fn coder_learning_as(
         if note_coder_arm(state, team_id, run_id, &agent, work, &picked).await {
             st.count_pull(team_id, &agent, &picked.strategy).await;
             info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, why = %picked.why, factor = picked.factor, "Strategy chosen");
+        } else {
+            // Another start of the same run wrote its choice first: this
+            // run uses that one, so what it is told and what it is credited
+            // to are the same strategy.
+            let again = load_run(state, team_id, run_id).await.unwrap_or_default();
+            let written = coder_arm_of(&again);
+            if !written.is_empty() && written != picked.strategy {
+                picked =
+                    super::earned::pick_with(state, team_id, &agent, repo, work, Some(&written))
+                        .await;
+            }
         }
     }
     let arm = picked.strategy.clone();

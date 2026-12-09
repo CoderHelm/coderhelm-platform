@@ -132,7 +132,7 @@ fn the_worker_uses_the_clean_ledger_and_the_allocator() {
         rewards.contains("accepted_zero("),
         "findings go through the clean ledger"
     );
-    assert!(rewards.contains("first_sight("), "repeats are recognized");
+    assert!(rewards.contains("claim_first("), "repeats are recognized");
     assert!(
         rewards.contains("earned::pick"),
         "strategies come from the allocator"

@@ -360,8 +360,40 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// True the first time `key` is seen (a finding on a pull request and
-    /// file), false after: the repeat rule's marker.
+    /// The repeat rule's marker: `Ok(true)` when `owner` (the finding's own
+    /// thread) holds the marker for `key`, taking it now or from an earlier
+    /// try of the same finding, `Ok(false)` when another finding holds it (a
+    /// repeat). A refused or failed write is an error, never a repeat.
+    pub async fn claim_first(&self, team: &str, key: &str, owner: &str) -> Result<bool, String> {
+        let ttl = chrono::Utc::now().timestamp() + super::event::KEEP_DAYS * 86_400;
+        let r = self
+            .dynamo
+            .put_item()
+            .table_name(&self.table)
+            .item("pk", s(team))
+            .item("sk", s(&format!("{FIRST_PREFIX}{}", hash(key, 16))))
+            .item("record_type", s("reward_first"))
+            .item("owner", s(owner))
+            .item("ttl", AttributeValue::N(ttl.to_string()))
+            .condition_expression("attribute_not_exists(sk) OR #o = :o")
+            .expression_attribute_names("#o", "owner")
+            .expression_attribute_values(":o", s(owner))
+            .send()
+            .await;
+        match r {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(DisplayErrorContext(e).to_string()),
+        }
+    }
+
+    /// True the first time `key` is seen, false after (or on an error): for
+    /// once-a-week markers where skipping is the safe answer.
     pub async fn first_sight(&self, team: &str, key: &str) -> bool {
         let ttl = chrono::Utc::now().timestamp() + super::event::KEEP_DAYS * 86_400;
         self.dynamo

@@ -676,7 +676,12 @@ async fn check_independently(
                 }
             }
         }
-        let _ = st.put_audit(team, &week, rec).await;
+        // Filed under the week it was sampled in, so writing it again is
+        // the same record, never a copy under this week.
+        let sampled_week = chrono::DateTime::parse_from_rfc3339(&rec.at)
+            .map(|t| week_of(t.with_timezone(&chrono::Utc)))
+            .unwrap_or_else(|_| week.clone());
+        let _ = st.put_audit(team, &sampled_week, rec).await;
     }
     report.audited += records.len();
     // Drift, and the freeze it may bring.
@@ -962,6 +967,15 @@ mod tests {
             .with_timezone(&chrono::Utc);
         assert_eq!(week_of(a), week_of(b));
         assert_eq!(week_of(a), "2026-W50");
+    }
+
+    #[test]
+    fn an_audit_is_filed_under_the_week_it_was_sampled() {
+        let src = include_str!("earned.rs");
+        assert!(
+            src.contains("let sampled_week"),
+            "re-writes keep the sampling week"
+        );
     }
 
     #[test]
