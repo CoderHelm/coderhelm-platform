@@ -310,10 +310,13 @@ fn the_caps_are_a_team_setting_with_defaults() {
         rl::FIELD_DAY_TOKENS,
         rl::FIELD_STALE_DAYS,
     ] {
-        assert!(
-            api.contains(f) || api.contains("common::run_limits::FIELD_"),
-            "{f}"
-        );
+        // The route reads and writes each field through its constant.
+        let name = match f {
+            x if x == rl::FIELD_RUN_TOKENS => "FIELD_RUN_TOKENS",
+            x if x == rl::FIELD_DAY_TOKENS => "FIELD_DAY_TOKENS",
+            _ => "FIELD_STALE_DAYS",
+        };
+        assert!(api.contains(&format!("common::run_limits::{name}")), "{f}");
     }
 }
 

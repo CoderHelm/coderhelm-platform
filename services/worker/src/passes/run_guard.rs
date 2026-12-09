@@ -676,7 +676,7 @@ async fn verdict(
     totals: &Totals,
 ) -> Option<String> {
     if let Some(over) = totals.over() {
-        let why = over.reason();
+        let why = over.reason_with(&totals.limits);
         record_stop(state, team_id, run_id, over.code(), &why).await;
         return Some(why);
     }

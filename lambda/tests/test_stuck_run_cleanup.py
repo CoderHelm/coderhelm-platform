@@ -50,6 +50,13 @@ class OverCeiling(unittest.TestCase):
         over = sweep.over_ceiling({**run, "ceil_limit_run": 650000, "ceil_limit_day": 9000000})
         self.assertEqual(over[0], "ceiling_tokens")
 
+    def test_the_scan_asks_for_the_limits_the_ceiling_reads(self):
+        source = HANDLER.read_text()
+        scan = source[source.index('"ProjectionExpression": ('):]
+        scan = scan[: scan.index("),")]
+        for field in ("ceil_limit_run", "ceil_limit_day", "ceil_day", "ceil_day_tokens"):
+            self.assertIn(field, scan)
+
     def test_the_reason_notes_the_pull_request_or_the_branch(self):
         with_pr = sweep.over_ceiling_reason("the limit", {"pr_url": "https://x/1", "pr_number": 1})
         self.assertIn("https://x/1", with_pr)

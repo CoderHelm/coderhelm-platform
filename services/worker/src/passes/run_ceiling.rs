@@ -235,6 +235,7 @@ impl Over {
         }
     }
 
+    #[cfg(test)]
     pub fn reason(self) -> String {
         Self::reason_with(self, &common::run_limits::RunLimits::default())
     }
