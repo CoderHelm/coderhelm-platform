@@ -98,6 +98,17 @@ pub struct Params {
     pub board: Option<String>,
     /// A sprint id, or `active` (the default).
     pub sprint: Option<String>,
+    /// `mine` (the viewer's tickets and what waits on them) or `everyone`
+    /// (the default for callers that don't say, such as Chat and the MCP
+    /// tools; the page always asks for one).
+    pub view: Option<String>,
+    /// Read Jira again instead of serving the kept read.
+    pub refresh: Option<bool>,
+}
+
+/// Whether the answer is narrowed to the viewer.
+fn wants_mine(p: &Params) -> bool {
+    p.view.as_deref().map(str::trim) == Some("mine")
 }
 
 fn clean_board(b: &Option<String>) -> Result<Option<String>, Refusal> {
@@ -201,6 +212,140 @@ async fn ask(app: &super::chat_work_tickets::JiraApp, body: Value) -> Result<Val
         .ok_or_else(|| Read::Failed("Jira's app sent something unreadable".into()))
 }
 
+/// How long Jira's answer is served as it is, and how long it is served
+/// while a fresh read runs behind it (seconds).
+const BOARD_FRESH_SECS: i64 = 20;
+const BOARD_STALE_SECS: i64 = 300;
+/// The longest the page waits for Jira with nothing kept to show.
+const BOARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[derive(Clone)]
+struct KeptBoard {
+    at: i64,
+    read: KeptRead,
+}
+
+#[derive(Clone)]
+struct KeptRead {
+    issues: Vec<Value>,
+    kind: String,
+    sprint: Option<Value>,
+    truncated: bool,
+}
+
+type BoardCache = std::collections::HashMap<String, KeptBoard>;
+
+fn board_cache() -> &'static std::sync::Mutex<BoardCache> {
+    static BOARDS: std::sync::OnceLock<std::sync::Mutex<BoardCache>> = std::sync::OnceLock::new();
+    BOARDS.get_or_init(Default::default)
+}
+
+fn board_key(team: &str, projects: &[String], sprint: Option<&str>) -> String {
+    format!(
+        "{team}|{}|{}",
+        projects.join(","),
+        sprint.unwrap_or("active")
+    )
+}
+
+fn kept_board(key: &str) -> Option<KeptBoard> {
+    board_cache().lock().ok()?.get(key).cloned()
+}
+
+fn keep_board(key: String, read: KeptRead, at: i64) {
+    if let Ok(mut c) = board_cache().lock() {
+        c.retain(|_, k| at - k.at < BOARD_STALE_SECS * 4);
+        c.insert(key, KeptBoard { at, read });
+    }
+}
+
+/// Jira's board, kept: a read younger than `BOARD_FRESH_SECS` is served as it
+/// is; an older one (up to `BOARD_STALE_SECS`) is served at once with its age
+/// while a fresh read runs behind it; with nothing kept, Jira is asked, and
+/// if it does not answer within `BOARD_BUDGET` the page says so plainly.
+/// Returns the read and its age in seconds.
+async fn read_board_kept(
+    team: &str,
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+    sprint: Option<&str>,
+    refresh: bool,
+) -> (Read, i64) {
+    let key = board_key(team, projects, sprint);
+    let t = now();
+    let as_read = |k: &KeptRead| Read::Ok {
+        issues: k.issues.clone(),
+        kind: k.kind.clone(),
+        sprint: k.sprint.clone(),
+        truncated: k.truncated,
+    };
+    if let Some(k) = kept_board(&key).filter(|_| !refresh) {
+        let age = (t - k.at).max(0);
+        if age < BOARD_FRESH_SECS {
+            return (as_read(&k.read), age);
+        }
+        if age < BOARD_STALE_SECS {
+            let (app, projects, sprint, key) = (
+                app.clone(),
+                projects.to_vec(),
+                sprint.map(str::to_string),
+                key.clone(),
+            );
+            tokio::spawn(async move {
+                if let Read::Ok {
+                    issues,
+                    kind,
+                    sprint,
+                    truncated,
+                } = read_board(&app, &projects, sprint.as_deref()).await
+                {
+                    keep_board(
+                        key,
+                        KeptRead {
+                            issues,
+                            kind,
+                            sprint,
+                            truncated,
+                        },
+                        now(),
+                    );
+                }
+            });
+            return (as_read(&k.read), age);
+        }
+    }
+    let fresh = tokio::time::timeout(BOARD_BUDGET, read_board(app, projects, sprint)).await;
+    match fresh {
+        Ok(Read::Ok {
+            issues,
+            kind,
+            sprint,
+            truncated,
+        }) => {
+            let kept = KeptRead {
+                issues,
+                kind,
+                sprint,
+                truncated,
+            };
+            keep_board(key, kept.clone(), now());
+            (as_read(&kept), 0)
+        }
+        Ok(other) => (other, 0),
+        Err(_) => (
+            // A kept read of any age beats an empty page.
+            match kept_board(&key) {
+                Some(k) => return (as_read(&k.read), (now() - k.at).max(0)),
+                None => Read::Failed(
+                    "Jira didn't answer in time. The rest of CoderHelm is fine; reload in a moment."
+                        .into(),
+                ),
+            },
+            0,
+        ),
+    }
+}
+
 async fn read_board(
     app: &super::chat_work_tickets::JiraApp,
     projects: &[String],
@@ -244,6 +389,8 @@ async fn read_board(
         truncated: v["team_sprint"]["truncated"] == true,
     }
 }
+
+const NO_SPRINT_FIELD: &str = "Jira didn't say which sprint each ticket is in, so Navigator can't tell your sprint from the rest. In Jira, check that the CoderHelm app can read the Sprint field (Apps, CoderHelm), then reload.";
 
 const APP_OLD: &str = "Update the CoderHelm Jira app: your Jira site runs an older version that can't read the whole sprint. An admin updates it in Atlassian Administration.";
 
@@ -327,6 +474,12 @@ pub struct Gathered {
     pub records: Vec<common::pr_record::PrRecord>,
     pub runs: Vec<super::foryou::Item>,
     pub installation: u64,
+    /// Which sprint the page is about, and the others found.
+    pub scope: common::course_scope::Scope,
+    /// The Jira account matched to the viewer (a link or a match), if any.
+    pub matched_account: Option<String>,
+    /// Seconds old the Jira read is (0: just read).
+    pub board_age: i64,
     /// `ok`, `app_old`, `not_connected` or `failed`, and the words.
     pub state: &'static str,
     pub detail: String,
@@ -524,8 +677,21 @@ fn pr_in(r: &common::pr_record::PrRecord) -> PrIn {
                 .max()
                 .unwrap_or(0),
             checks_red_since: red_since,
-            // The record keeps no push time of its own; 0 says it isn't known.
-            last_push_at: 0,
+            reviewed_at: r
+                .review_log
+                .iter()
+                .filter(|e| e.human)
+                .map(|e| e.at)
+                .max()
+                .unwrap_or(0),
+            // The newest push the record saw, else when it was opened.
+            last_push_at: r
+                .events
+                .iter()
+                .filter(|e| e.kind == "pushed")
+                .map(|e| e.at)
+                .max()
+                .unwrap_or(r.created_at),
             merged_at: if r.status == "merged" { r.closed_at } else { 0 },
             files: r.files.clone(),
             reviewers: r
@@ -564,9 +730,35 @@ pub async fn gather(
         read_at: t,
         ..Input::default()
     };
-    let (jira, projects, installation, stored, dismissed, prs, given, runs) = tokio::join!(
-        super::chat_work_tickets::load(state, team),
-        team_projects(state, team),
+    let lap = std::time::Instant::now();
+    let (jira_projects_board, installation, stored, dismissed, prs, given, runs, matched) = tokio::join!(
+        // Jira is the slowest read: it starts as soon as the team's Jira app and
+        // projects are known, while everything else is still being read.
+        async {
+            let (jira, projects) = tokio::join!(
+                super::chat_work_tickets::load(state, team),
+                team_projects(state, team)
+            );
+            let wanted: Vec<String> = projects
+                .iter()
+                .filter(|(k, _)| board.as_ref().is_none_or(|b| b == k))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let read = match jira.app.as_ref() {
+                Some(app) if readable.contains(&"tickets") && !wanted.is_empty() => Some(
+                    read_board_kept(
+                        team,
+                        app,
+                        &wanted,
+                        sprint_id.as_deref(),
+                        p.refresh == Some(true),
+                    )
+                    .await,
+                ),
+                _ => None,
+            };
+            (jira, projects, read, lap.elapsed().as_millis())
+        },
         async {
             super::api::get_team_installation_id(state, team)
                 .await
@@ -590,6 +782,15 @@ pub async fn gather(
                 None
             }
         },
+        // The viewer's Jira account, by a link or a match.
+        async { super::foryou_link::linked_jira(state, team, &user_of(claims)).await },
+    );
+    let (jira, projects, board_read_early, jira_ms) = jira_projects_board;
+    tracing::info!(
+        team,
+        read_ms = lap.elapsed().as_millis() as u64,
+        jira_ms = jira_ms as u64,
+        "Navigator: reads done"
     );
     let runs: Vec<super::foryou::Item> = match runs {
         Some(read) => read.unwrap_or_else(|e| {
@@ -681,7 +882,11 @@ pub async fn gather(
         kind: "scrum".into(),
     };
     let side_issues: Vec<Value>;
-    match read_board(app, &wanted, sprint_id.as_deref()).await {
+    let mut scope = common::course_scope::Scope::default();
+    let mut board_age = 0;
+    let (board_read, age) = board_read_early.unwrap_or((Read::Old, 0));
+    board_age = board_age.max(age);
+    match board_read {
         Read::Old => {
             input.rules = merge_rules(
                 stored_rules.clone(),
@@ -699,9 +904,76 @@ pub async fn gather(
         Read::Ok {
             issues,
             kind,
-            sprint,
+            sprint: _,
             truncated,
         } => {
+            // The page is about one sprint (the active one that holds the
+            // team's work), or a kanban board's in-progress columns: never
+            // every open ticket of the projects.
+            let worked: BTreeSet<String> = runs
+                .iter()
+                .map(|r| st(r, "ticket_id").to_ascii_uppercase())
+                .chain(
+                    records
+                        .iter()
+                        .flat_map(|r| course_state::keys_of_pr(&r.title, &r.head_ref)),
+                )
+                .collect();
+            let their_account = matched.clone();
+            let theirs: BTreeSet<String> = issues
+                .iter()
+                .filter(|i| {
+                    their_account
+                        .as_deref()
+                        .is_some_and(|a| i["assignee_id"].as_str() == Some(a))
+                })
+                .filter_map(|i| i["key"].as_str().map(str::to_string))
+                .collect();
+            let (issues, chosen_sprint) = if kind == "kanban" {
+                let before = issues.len();
+                let kept: Vec<Value> = issues
+                    .into_iter()
+                    .filter(|i| {
+                        common::course_scope::in_progress(
+                            i["status_category"].as_str().unwrap_or(""),
+                        )
+                    })
+                    .collect();
+                scope.left_out = before - kept.len();
+                (kept, None)
+            } else {
+                scope =
+                    common::course_scope::choose(&issues, &worked, &theirs, sprint_id.as_deref());
+                if scope.sprint_unreadable {
+                    input.rules = merge_rules(
+                        stored_rules.clone(),
+                        legacy_rules(state, team, &runs, &stored_rules).await,
+                    );
+                    return Ok(out("failed", NO_SPRINT_FIELD.into(), input));
+                }
+                // An open sprint with nothing left to do is an empty sprint; a read
+                // that holds only future sprints is no active sprint at all.
+                if scope.chosen.is_none() && sprint_id.is_none() && !issues.is_empty() {
+                    input.rules = merge_rules(
+                        stored_rules.clone(),
+                        legacy_rules(state, team, &runs, &stored_rules).await,
+                    );
+                    return Ok(out(
+                        "failed",
+                        "No sprint is active for these Jira projects right now, so there is nothing to show. Start the sprint in Jira and reload.".into(),
+                        input,
+                    ));
+                }
+                let kept: Vec<Value> = issues
+                    .iter()
+                    .filter(|i| i["key"].as_str().is_some_and(|k| scope.keep.contains(k)))
+                    .cloned()
+                    .collect();
+                let meta = kept
+                    .iter()
+                    .find_map(|i| i["sprint"].is_object().then(|| i["sprint"].clone()));
+                (kept, meta)
+            };
             side_issues = issues.clone();
             input.board.kind = kind;
             input.site = app.site.clone();
@@ -710,7 +982,7 @@ pub async fn gather(
                 .map(raw_of)
                 .filter(|r| !r.key.is_empty())
                 .collect();
-            if let Some(s) = sprint {
+            if let Some(s) = chosen_sprint {
                 input.sprint = Some(SprintMeta {
                     id: s["id"].to_string().trim_matches('"').to_string(),
                     name: s["name"].as_str().unwrap_or("").to_string(),
@@ -818,27 +1090,29 @@ pub async fn gather(
         .map(|r| r.key.clone())
         .collect();
     let list: Vec<String> = read_keys.into_iter().collect();
-    let mut states: HashMap<String, ItemState> = HashMap::new();
-    for chunk in list.chunks(12) {
-        let part = futures::future::join_all(chunk.iter().map(|k| {
-            let (f, cmp, done) = (&f, &cmp, &done);
-            async move {
-                (
-                    k.clone(),
-                    course_state::item_state(
-                        f as &dyn Facts,
-                        cmp as &dyn Compare,
-                        team,
-                        k,
-                        done.contains(k),
-                    )
-                    .await,
+    // Every ticket's merged-and-deployed state is read at once, a bounded
+    // number at a time: nothing waits on a ticket it does not depend on.
+    let gate = tokio::sync::Semaphore::new(24);
+    let states: HashMap<String, ItemState> = futures::future::join_all(list.iter().map(|k| {
+        let (f, cmp, done, gate) = (&f, &cmp, &done, &gate);
+        async move {
+            let _turn = gate.acquire().await;
+            (
+                k.clone(),
+                course_state::item_state(
+                    f as &dyn Facts,
+                    cmp as &dyn Compare,
+                    team,
+                    k,
+                    done.contains(k),
                 )
-            }
-        }))
-        .await;
-        states.extend(part);
-    }
+                .await,
+            )
+        }
+    }))
+    .await
+    .into_iter()
+    .collect();
     input.states = states;
 
     // The sprint's tickets are kept for the gates (a run about to start has no Jira).
@@ -862,6 +1136,9 @@ pub async fn gather(
     g.records = records;
     g.runs = runs;
     g.installation = installation;
+    g.scope = scope;
+    g.matched_account = matched;
+    g.board_age = board_age;
     Ok(g)
 }
 
@@ -1106,11 +1383,40 @@ async fn read_answer(
     if g.state != "ok" {
         return Err(unread(g.state, &g.detail));
     }
-    let read = team_read(state, claims, &g).await;
-    let answer = course_wire::answer(&read, now());
+    let mut read = team_read(state, claims, &g).await;
+    // Mine: the viewer's tickets and what waits on them. The forecast, the
+    // stuck work, the unplanned list and the counts are then the viewer's.
+    let given_by: BTreeSet<String> = g
+        .input
+        .given
+        .iter()
+        .filter(|(_, owner)| **owner == user_of(claims))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
+    let everyone = read.input.raw.len();
+    let mine_n = mine.len();
     if ask_for_facts {
+        // The facts of the whole sprint are read, whichever view is shown.
         queue_fact_reads(state, &claims.team_id, &read, g.installation).await;
     }
+    if wants_mine(p) {
+        course_wire::narrow_to(&mut read, &mine);
+    }
+    let mut answer = course_wire::answer(&read, now());
+    answer.value["view"] = json!(if wants_mine(p) { "mine" } else { "everyone" });
+    answer.value["counts"] = json!({"mine": mine_n, "everyone": everyone});
+    answer.value["age_seconds"] = json!(g.board_age);
+    answer.value["sprints"] = json!(g
+        .scope
+        .options
+        .iter()
+        .map(|o| json!({
+            "id": o.id, "name": o.name, "tickets": o.tickets,
+            "chosen": g.scope.chosen.as_deref() == Some(o.id.as_str()),
+        }))
+        .collect::<Vec<_>>());
+    answer.value["left_out"] = json!(g.scope.left_out);
     Ok(answer)
 }
 
@@ -1163,8 +1469,46 @@ fn keep_stuck(team: &str, rows: Vec<common::course_stuck::StuckDetail>, at: i64)
 
 // ── The answers ─────────────────────────────────────────────────────────────
 
-/// The whole answer for one board.
-pub async fn overview_value(
+/// A finished answer is served as it is for this long, and for the longer
+/// stale window while a fresh one is built behind it (seconds). Anything that
+/// changes the answer on this team (a rule, an accepted or hidden suggestion)
+/// drops the team's kept answers at once.
+const ANSWER_FRESH_SECS: i64 = 10;
+const ANSWER_STALE_SECS: i64 = 90;
+
+type AnswerCache = HashMap<String, (i64, Value)>;
+
+fn answer_cache() -> &'static std::sync::Mutex<AnswerCache> {
+    static ANSWERS: std::sync::OnceLock<std::sync::Mutex<AnswerCache>> = std::sync::OnceLock::new();
+    ANSWERS.get_or_init(Default::default)
+}
+
+fn answer_key(claims: &Claims, p: &Params) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        claims.team_id,
+        claims.sub,
+        p.board.as_deref().unwrap_or(""),
+        p.sprint.as_deref().unwrap_or(""),
+        if wants_mine(p) { "mine" } else { "everyone" }
+    )
+}
+
+fn forget_answers(team: &str) {
+    if let Ok(mut c) = answer_cache().lock() {
+        c.retain(|k, _| !k.starts_with(&format!("{team}|")));
+    }
+    if let Ok(mut c) = board_cache().lock() {
+        c.retain(|k, _| !k.starts_with(&format!("{team}|")));
+    }
+}
+
+fn inflight() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+async fn build_answer(
     state: &Arc<AppState>,
     claims: &Claims,
     p: &Params,
@@ -1173,6 +1517,62 @@ pub async fn overview_value(
     v["state"] = json!("ok");
     v["detail"] = json!("");
     Ok(v)
+}
+
+/// The whole answer for one board.
+pub async fn overview_value(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    p: &Params,
+) -> Result<Value, Refusal> {
+    let key = answer_key(claims, p);
+    let t = now();
+    let kept = answer_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&key).cloned())
+        .filter(|_| p.refresh != Some(true));
+    if let Some((at, v)) = kept {
+        let age = (t - at).max(0);
+        if age < ANSWER_FRESH_SECS {
+            return Ok(with_age(v, age));
+        }
+        if age < ANSWER_STALE_SECS {
+            let first = inflight()
+                .lock()
+                .map(|mut s| s.insert(key.clone()))
+                .unwrap_or(false);
+            if first {
+                let (state, claims, p, key) =
+                    (state.clone(), claims.clone(), p.clone(), key.clone());
+                tokio::spawn(async move {
+                    if let Ok(fresh) = build_answer(&state, &claims, &p).await {
+                        if let Ok(mut c) = answer_cache().lock() {
+                            c.insert(key.clone(), (now(), fresh));
+                        }
+                    }
+                    if let Ok(mut s) = inflight().lock() {
+                        s.remove(&key);
+                    }
+                });
+            }
+            return Ok(with_age(v, age));
+        }
+    }
+    let v = build_answer(state, claims, p).await?;
+    if let Ok(mut c) = answer_cache().lock() {
+        c.retain(|_, (at, _)| t - *at < ANSWER_STALE_SECS * 4);
+        c.insert(key, (now(), v.clone()));
+    }
+    Ok(with_age(v, 0))
+}
+
+/// The answer with how old the whole answer is (the Jira read's own age is
+/// added to it).
+fn with_age(mut v: Value, age: i64) -> Value {
+    let jira = v["age_seconds"].as_i64().unwrap_or(0);
+    v["age_seconds"] = json!(jira + age);
+    v
 }
 
 #[derive(Deserialize)]
@@ -1199,6 +1599,7 @@ pub async fn item_value(
         &Params {
             board: q.board.clone(),
             sprint: q.sprint.clone(),
+            ..Params::default()
         },
     )
     .await?;
@@ -1371,6 +1772,7 @@ pub async fn add_rule_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
+    forget_answers(&claims.team_id);
     let draft = Draft {
         subject_key: body.subject_key.clone(),
         kind: Some(body.kind),
@@ -1439,6 +1841,7 @@ pub async fn remove_rule_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
+    forget_answers(&claims.team_id);
     let team = claims.team_id.as_str();
     let store = rules_store(state);
     let snap = store
@@ -1603,6 +2006,7 @@ pub async fn accept_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
+    forget_answers(&claims.team_id);
     let (s, answer) = suggestion_by_id(state, claims, id).await?;
     let accept = match course_wire::accept_of(&answer, &s) {
         Ok(a) => a,
@@ -1744,6 +2148,7 @@ pub async fn dismiss_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
+    forget_answers(&claims.team_id);
     let (s, _) = suggestion_by_id(state, claims, id).await?;
     state
         .dynamo
@@ -1884,5 +2289,64 @@ mod tests {
     fn a_picked_sprint_or_no_sprint_is_not_kept() {
         assert!(!keep_sprint_snapshot(Some("41"), true, 2, 2));
         assert!(!keep_sprint_snapshot(None, false, 2, 2));
+    }
+    use super::{
+        answer_key, board_key, forget_answers, keep_board, kept_board, with_age, KeptRead, Params,
+    };
+    use crate::models::Claims;
+
+    #[test]
+    fn the_page_always_asks_for_a_view_and_other_callers_get_everyone() {
+        let mine = Params {
+            view: Some("mine".into()),
+            ..Params::default()
+        };
+        assert!(super::wants_mine(&mine));
+        assert!(!super::wants_mine(&Params::default()));
+        assert!(!super::wants_mine(&Params {
+            view: Some("everyone".into()),
+            ..Params::default()
+        }));
+    }
+
+    #[test]
+    fn a_kept_board_is_per_team_projects_and_sprint_and_is_dropped_with_the_teams_answers() {
+        let key = board_key("team-a", &["ACME".into()], None);
+        assert_ne!(key, board_key("team-b", &["ACME".into()], None));
+        assert_ne!(key, board_key("team-a", &["ACME".into()], Some("41")));
+        keep_board(
+            key.clone(),
+            KeptRead {
+                issues: Vec::new(),
+                kind: "scrum".into(),
+                sprint: None,
+                truncated: false,
+            },
+            super::now(),
+        );
+        assert!(kept_board(&key).is_some());
+        forget_answers("team-b");
+        assert!(kept_board(&key).is_some());
+        forget_answers("team-a");
+        assert!(kept_board(&key).is_none());
+    }
+
+    #[test]
+    fn an_answer_is_kept_per_person_and_per_view() {
+        let claims: Claims = serde_json::from_value(serde_json::json!({
+            "sub": "USER#1", "team_id": "TEAM#t", "email": "a@example.test", "role": "member",
+            "exp": 0, "iat": 0
+        }))
+        .expect("claims");
+        let mine = Params {
+            view: Some("mine".into()),
+            ..Params::default()
+        };
+        assert_ne!(
+            answer_key(&claims, &mine),
+            answer_key(&claims, &Params::default())
+        );
+        let v = with_age(serde_json::json!({"age_seconds": 5}), 7);
+        assert_eq!(v["age_seconds"], 12);
     }
 }

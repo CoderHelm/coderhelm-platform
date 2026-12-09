@@ -487,9 +487,13 @@ pub fn build_with(
         }
         unplanned = i.inference.unplanned.clone();
         if !unplanned.is_empty() {
+            // One short line: the keys are in `unplanned`, behind the page's
+            // Show control, never a wall of text.
+            let n = unplanned.len();
             unknowns.push(format!(
-                "No plan or pull request has been read for {}, so their order isn't known. Plan them to learn it.",
-                unplanned.join(", ")
+                "{n} {} no plan yet, so {} order is unknown.",
+                if n == 1 { "ticket has" } else { "tickets have" },
+                if n == 1 { "its" } else { "their" },
             ));
         }
     }
@@ -505,6 +509,7 @@ pub fn build_with(
         "rules": rules,
         "waves": waves,
         "conflicts": conflicts,
+        "unplanned_count": unplanned.len(),
         "unplanned": unplanned,
         "suggestions": suggestions.iter().map(suggestion_json).collect::<Vec<_>>(),
         "stuck": stuck.iter().zip(&stuck_links).map(|(s, id)| stuck_json(s, id.as_deref(), insight)).collect::<Vec<_>>(),
@@ -1231,6 +1236,7 @@ mod tests {
                 opened_at: NOW - 1000,
                 review_requested_at: 0,
                 approved_at: 0,
+                reviewed_at: 0,
                 checks_red_since: 0,
                 last_push_at: 0,
                 merged_at: if state == "merged" { NOW - 10 } else { 0 },
