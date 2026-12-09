@@ -47,7 +47,11 @@ fn a_security_fix_outcome_is_credited_to_the_security_fix_agent_and_its_strategy
     .with_cost(1.2);
     stayed.run_id = "run-sec-1".into();
     stayed.variant = "smallest_change".into();
-    let results = ledger::unit_results(&[merged, stayed], &Weights::defaults(), "2026-12-16T00:00:00Z");
+    let results = ledger::unit_results(
+        &[merged, stayed],
+        &Weights::defaults(),
+        "2026-12-16T00:00:00Z",
+    );
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].agent, AGENT_SECURITY_FIX);
     assert_eq!(results[0].strategy, "smallest_change");
@@ -68,11 +72,29 @@ fn the_ticket_pipeline_picks_the_agent_from_the_ticket_not_from_alerts_alone() {
 
 #[test]
 fn a_chat_answer_earns_only_from_a_persons_thumbs_or_an_accepted_plan() {
-    let up = chat::rating_event("T", "c1", "m1", "source_first", true, "2026-12-09T10:00:00Z").unwrap();
-    let again = chat::rating_event("T", "c1", "m1", "source_first", false, "2026-12-09T10:09:00Z").unwrap();
+    let up = chat::rating_event(
+        "T",
+        "c1",
+        "m1",
+        "source_first",
+        true,
+        "2026-12-09T10:00:00Z",
+    )
+    .unwrap();
+    let again = chat::rating_event(
+        "T",
+        "c1",
+        "m1",
+        "source_first",
+        false,
+        "2026-12-09T10:09:00Z",
+    )
+    .unwrap();
     assert_eq!(up.dedup, again.dedup, "one rating counts per answer");
-    let acted = chat::acted_on_event("T", "c1", "p1", "source_first", "2026-12-09T10:00:00Z").unwrap();
-    let again = chat::acted_on_event("T", "c1", "p1", "source_first", "2026-12-09T12:00:00Z").unwrap();
+    let acted =
+        chat::acted_on_event("T", "c1", "p1", "source_first", "2026-12-09T10:00:00Z").unwrap();
+    let again =
+        chat::acted_on_event("T", "c1", "p1", "source_first", "2026-12-09T12:00:00Z").unwrap();
     assert_eq!(acted.dedup, again.dedup, "one acted-on per plan");
     for e in [&up, &acted] {
         assert_eq!(e.agent, AGENT_CHAT);
@@ -89,5 +111,8 @@ fn the_gateway_records_ratings_and_accepted_plans_from_the_chats_own_strategy() 
     assert!(g.contains("chat::strategy_of("));
     assert!(g.contains("note_chat_plan_accepted("));
     let c = src("plan_chat.rs");
-    assert!(c.contains("chat::note_strategy("), "the chat's strategy is noted once");
+    assert!(
+        c.contains("chat::note_strategy("),
+        "the chat's strategy is noted once"
+    );
 }
