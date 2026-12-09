@@ -330,7 +330,7 @@ pub async fn reads(
     // The Jira app's answers come through the kept ones: a call that is slow
     // or down never holds the page (see `foryou_cache`).
     let live = common::mcp_remote::http::GuardedHttps;
-    let http = foryou_cache::KeptHttp::new(state, team, fresh, &live);
+    let http = foryou_cache::KeptHttp::new(state, team, &user, fresh, &live);
     let src = needs::Sources {
         team,
         store: &store,
@@ -454,10 +454,12 @@ pub async fn forget(state: &AppState, claims: &Claims) {
     READS.put(key, Arc::new(empty_reads()), Duration::ZERO, Instant::now());
     // What the person just did changes their tickets: the kept Jira answers
     // and Navigator's slice are read again.
-    foryou_cache::purge(
+    foryou_cache::touch(
         state,
         &claims.team_id,
         &[foryou_cache::KIND_HTTP, foryou_cache::KIND_STUCK],
+        Some(&user_of(claims)),
+        true,
     )
     .await;
 }
@@ -1622,11 +1624,9 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             }
         };
         keep(&mut fix_list, &sig.fix, &mut later);
-        // Navigator's stuck work that concerns this person: a run of theirs
-        // that stalled, a pull request of theirs waiting, a ticket of theirs
-        // that nothing has started.
-        let course_rows = foryou_signals::course_items(&login, &g.course, &fix_list);
-        keep(&mut fix_list, &course_rows, &mut later);
+        // Navigator's stuck work is not here: it comes from its own request
+        // (`get_stuck`), and the dashboard leaves out what a signal already
+        // shows for the same ticket or link.
         keep(&mut reviews_list, &sig.reviews, &mut later);
         keep(&mut returned, &sig.returned, &mut later);
         keep(&mut asks, &sig.asks, &mut later);
@@ -1927,6 +1927,13 @@ pub async fn get_for_you(
             Default::default()
         }
     };
+    if let Some(g) = &gathered {
+        for what in &g.late {
+            sources.push(
+                json!({"name": what, "read": "failed", "detail": "GitHub didn't answer in time"}),
+            );
+        }
+    }
     tracing::info!(
         total_ms = whole.elapsed().as_millis() as u64,
         steps = %steps.said(),

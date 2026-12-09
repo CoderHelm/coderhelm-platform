@@ -136,19 +136,31 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
     }
 }
 
-/// Marks the team's kept reads of `kinds` as touched: they still show, with
-/// their age, and the next page load asks again.
-pub async fn invalidate(state: &AppState, team: &str, kinds: &[&str]) {
-    touch(state, team, kinds, false).await;
-}
-
-/// Drops the team's kept reads of `kinds`: for a change the person just made,
-/// which the next read must show, not an older read with its age.
-pub async fn purge(state: &AppState, team: &str, kinds: &[&str]) {
-    touch(state, team, kinds, true).await;
-}
-
-async fn touch(state: &AppState, team: &str, kinds: &[&str], purge: bool) {
+/// Marks the kept reads of `kinds` as touched, or drops them (`purge`): the
+/// whole team's (`person` is `None`, for a webhook), or one person's (for
+/// what that person just did, which their next read must show; everyone
+/// else's reads stay). A touched read still shows with its age and the next
+/// page load asks again.
+pub async fn touch(
+    state: &AppState,
+    team: &str,
+    kinds: &[&str],
+    person: Option<&str>,
+    purge: bool,
+) {
+    let wanted = |sk: &str| {
+        kinds.iter().any(|kind| {
+            let own = format!("{PREFIX}{kind}#");
+            match (sk.strip_prefix(&own), person) {
+                (Some(_), None) => true,
+                // `<person>` alone (the stuck slice) or `<person>#<hash>`.
+                (Some(rest), Some(who)) => {
+                    rest == who || rest.strip_prefix(who).is_some_and(|r| r.starts_with('#'))
+                }
+                (None, _) => false,
+            }
+        })
+    };
     let work = async {
         let mut start = None;
         loop {
@@ -168,11 +180,7 @@ async fn touch(state: &AppState, team: &str, kinds: &[&str], purge: bool) {
                 .items()
                 .iter()
                 .filter_map(|i| i.get("sk").and_then(|v| v.as_s().ok()))
-                .filter(|k| {
-                    kinds
-                        .iter()
-                        .any(|kind| k.starts_with(&format!("{PREFIX}{kind}#")))
-                })
+                .filter(|k| wanted(k))
                 .map(|k| async move {
                     if purge {
                         state
@@ -223,13 +231,13 @@ pub async fn on_github_event(state: &AppState, team: &str, event_type: &str) {
             | "workflow_run"
             | "deployment_status"
     ) {
-        invalidate(state, team, &[KIND_STUCK]).await;
+        touch(state, team, &[KIND_STUCK], None, false).await;
     }
 }
 
 /// A Jira event: the sprint and the tickets moved.
 pub async fn on_jira_event(state: &AppState, team: &str) {
-    invalidate(state, team, &[KIND_HTTP, KIND_STUCK]).await;
+    touch(state, team, &[KIND_HTTP, KIND_STUCK], None, false).await;
 }
 
 /// What a [`KeptHttp`] answered from a kept read.
@@ -245,6 +253,9 @@ pub struct Served {
 pub struct KeptHttp<'a> {
     pub state: &'a AppState,
     pub team: &'a str,
+    /// Whose answers these are: kept under their name, so what they do
+    /// drops theirs and no one else's.
+    pub owner: &'a str,
     /// Always make the call (the page asked for a fresh read); the kept
     /// answer still stands in when the call fails.
     pub fresh: bool,
@@ -253,10 +264,17 @@ pub struct KeptHttp<'a> {
 }
 
 impl<'a> KeptHttp<'a> {
-    pub fn new(state: &'a AppState, team: &'a str, fresh: bool, inner: &'a dyn Http) -> Self {
+    pub fn new(
+        state: &'a AppState,
+        team: &'a str,
+        owner: &'a str,
+        fresh: bool,
+        inner: &'a dyn Http,
+    ) -> Self {
         Self {
             state,
             team,
+            owner,
             fresh,
             inner,
             served: Mutex::new(Served::default()),
@@ -276,12 +294,12 @@ impl<'a> KeptHttp<'a> {
     }
 }
 
-fn request_name(req: &HttpRequest) -> String {
+fn request_name(owner: &str, req: &HttpRequest) -> String {
     let mut h = Sha256::new();
     h.update(req.url.as_bytes());
     h.update([0]);
     h.update(req.body.as_deref().unwrap_or_default());
-    hex::encode(h.finalize())[..40].to_string()
+    format!("{owner}#{}", &hex::encode(h.finalize())[..40])
 }
 
 fn response_of(k: &Kept) -> Option<HttpResponse> {
@@ -295,7 +313,7 @@ fn response_of(k: &Kept) -> Option<HttpResponse> {
 #[async_trait::async_trait]
 impl Http for KeptHttp<'_> {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let name = request_name(&req);
+        let name = request_name(self.owner, &req);
         let kept = get(self.state, self.team, KIND_HTTP, &name).await;
         let t = now();
         let usable = kept.as_ref().filter(|k| k.usable(t));

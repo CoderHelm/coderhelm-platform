@@ -147,7 +147,7 @@ async fn a_slow_jira_cannot_hold_the_page_past_its_budget() {
     let slow = Slow {
         calls: AtomicUsize::new(0),
     };
-    let http = KeptHttp::new(&state, "TEAM#1", false, &slow);
+    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
     let at = Instant::now();
     let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
     let took = at.elapsed();
@@ -177,7 +177,7 @@ async fn a_kept_sprint_stands_in_for_a_slow_jira_and_says_how_old_it_is() {
         calls: AtomicUsize::new(0),
     };
     {
-        let live = KeptHttp::new(&state, "TEAM#1", true, &Ok200);
+        let live = KeptHttp::new(&state, "TEAM#1", "dana", true, &Ok200);
         live.send(req.clone()).await.expect("live read");
     }
     // Make it old (two minutes) by writing the row back dated.
@@ -193,7 +193,7 @@ async fn a_kept_sprint_stands_in_for_a_slow_jira_and_says_how_old_it_is() {
             ("at", json!(chrono::Utc::now().timestamp() - 120)),
         ],
     );
-    let http = KeptHttp::new(&state, "TEAM#1", false, &slow);
+    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
     let at = Instant::now();
     let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
     // Older than fresh: shown at once, without asking Jira on this call.
@@ -209,7 +209,7 @@ async fn a_kept_sprint_stands_in_for_a_slow_jira_and_says_how_old_it_is() {
         .oldest
         .is_some_and(|t| t <= chrono::Utc::now().timestamp() - 119));
     // A fresh ask that finds Jira down still shows the kept read, flagged old.
-    let http = KeptHttp::new(&state, "TEAM#1", true, &slow);
+    let http = KeptHttp::new(&state, "TEAM#1", "dana", true, &slow);
     let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
     assert!(matches!(sprint, Sprint::Ok(_)), "{sprint:?}");
     assert!(http.served().stale);
@@ -234,14 +234,14 @@ async fn a_fresh_kept_read_is_used_without_asking_jira() {
     let state = fake_aws::state(&f.url);
     let body = json!({ "forge_secret": "s", "sprint": { "account_id": "acct-2" } });
     let req = HttpRequest::json(&app().issues_url, &body, Limit::Metadata);
-    KeptHttp::new(&state, "TEAM#1", false, &Ok200)
+    KeptHttp::new(&state, "TEAM#1", "dana", false, &Ok200)
         .send(req.clone())
         .await
         .unwrap();
     let slow = Slow {
         calls: AtomicUsize::new(0),
     };
-    let http = KeptHttp::new(&state, "TEAM#1", false, &slow);
+    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
     let r = http.send(req).await.unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(slow.calls.load(Ordering::SeqCst), 0);
@@ -328,10 +328,49 @@ async fn a_webhook_marks_the_kept_reads_old_and_a_purge_drops_them() {
             .unwrap()
             .fresh(t)
     );
-    foryou_cache::purge(&state, "TEAM#1", &[foryou_cache::KIND_STUCK]).await;
+    foryou_cache::touch(&state, "TEAM#1", &[foryou_cache::KIND_STUCK], None, true).await;
     assert!(
         foryou_cache::get(&state, "TEAM#1", foryou_cache::KIND_STUCK, "dana")
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn what_one_person_does_drops_only_their_kept_reads() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let both = [foryou_cache::KIND_HTTP, foryou_cache::KIND_STUCK];
+    for who in ["dana", "dana2", "mara"] {
+        foryou_cache::put(
+            &state,
+            "TEAM#1",
+            foryou_cache::KIND_STUCK,
+            who,
+            &json!({"rows": []}),
+        )
+        .await;
+        foryou_cache::put(
+            &state,
+            "TEAM#1",
+            foryou_cache::KIND_HTTP,
+            &format!("{who}#abc"),
+            &json!({"status": 200, "body": "{}"}),
+        )
+        .await;
+    }
+    foryou_cache::touch(&state, "TEAM#1", &both, Some("dana"), true).await;
+    let left: Vec<String> = f
+        .store
+        .items("settings", "TEAM#1")
+        .iter()
+        .filter_map(|i| i["sk"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(left.len(), 4, "{left:?}");
+    assert!(
+        left.iter()
+            .all(|k| !k.ends_with("#dana") && !k.contains("#dana#")),
+        "{left:?}"
+    );
+    assert!(left.iter().any(|k| k.contains("dana2")) && left.iter().any(|k| k.contains("mara")));
 }
