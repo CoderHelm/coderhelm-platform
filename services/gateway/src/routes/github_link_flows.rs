@@ -192,7 +192,7 @@ async fn a_personal_link_stores_the_login_returns_to_the_page_and_touches_no_tea
     let i = w.intent("st1", Some("/foryou/?tab=sprint"));
     let seal = link_intent::seal(&w.state.secrets.jwt_secret, &i);
     let headers = jar(&[&w.session(), &format!("{}={seal}", link_intent::COOKIE)]);
-    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
+    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz", "")
         .await
         .expect("finishes");
     assert_eq!(res.status(), StatusCode::FOUND);
@@ -231,7 +231,7 @@ async fn a_personal_link_never_signs_anyone_in_without_a_session() {
     let before = w.team_records();
     let i = w.intent("st1", Some("/foryou/"));
     let headers = HeaderMap::new();
-    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
+    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz", "")
         .await
         .unwrap();
     assert_eq!(
@@ -384,7 +384,7 @@ async fn a_personal_link_finishes_on_a_callback_that_carries_no_session_cookie()
         chrono::Utc::now().timestamp(),
     )
     .expect("intent opens for this state");
-    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
+    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz", "")
         .await
         .unwrap();
     assert_eq!(
@@ -424,4 +424,53 @@ async fn a_link_pressed_without_a_session_goes_to_sign_in_not_to_github() {
     );
     assert!(set_cookie_named(&res, link_intent::COOKIE).is_none());
     assert!(w.writes().iter().all(|(_, t)| t == "settings"));
+}
+
+#[tokio::test]
+async fn a_personal_link_fills_an_empty_profile_name_from_githubs_and_never_overwrites_one() {
+    // No name on the record: GitHub's public name is written.
+    let w = world().await;
+    let i = w.intent("st1", Some("/foryou/"));
+    let seal = link_intent::seal(&w.state.secrets.jwt_secret, &i);
+    let headers = jar(&[&w.session(), &format!("{}={seal}", link_intent::COOKIE)]);
+    super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz", "Dana Ortiz")
+        .await
+        .expect("finishes");
+    assert_eq!(
+        w.f.store.get("users", TEAM, USER).unwrap()["name"],
+        "Dana Ortiz"
+    );
+    // A name the person set by hand stays, whatever GitHub says.
+    let w = world().await;
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(USER)),
+            ("email", json!("dana-ortiz@acme.example")),
+            ("role", json!("member")),
+            ("status", json!("active")),
+            ("name", json!("Dana M. Ortiz")),
+        ],
+    );
+    let i = w.intent("st2", Some("/foryou/"));
+    let seal = link_intent::seal(&w.state.secrets.jwt_secret, &i);
+    let headers = jar(&[&w.session(), &format!("{}={seal}", link_intent::COOKIE)]);
+    super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz", "Dana Ortiz")
+        .await
+        .expect("finishes");
+    assert_eq!(
+        w.f.store.get("users", TEAM, USER).unwrap()["name"],
+        "Dana M. Ortiz"
+    );
+}
+
+#[test]
+fn a_name_is_filled_only_when_there_is_none_and_github_has_one() {
+    use super::auth::name_to_fill;
+    assert_eq!(name_to_fill("", " Dana Ortiz "), Some("Dana Ortiz".into()));
+    assert_eq!(name_to_fill("  ", "Dana Ortiz"), Some("Dana Ortiz".into()));
+    assert_eq!(name_to_fill("Dana", "Dana Ortiz"), None);
+    assert_eq!(name_to_fill("", ""), None);
+    assert_eq!(name_to_fill("", "   "), None);
 }

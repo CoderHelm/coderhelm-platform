@@ -2426,7 +2426,8 @@ pub(crate) async fn github_sign_in_with_token(
         .as_ref()
         .filter(|i| i.purpose == link_intent::Purpose::UserLink)
     {
-        return finish_user_link(state, headers, i, github_id, github_login).await;
+        let github_name = user["name"].as_str().unwrap_or("");
+        return finish_user_link(state, headers, i, github_id, github_login, github_name).await;
     }
 
     // The installations of our app this GitHub user can access, as GitHub
@@ -3117,6 +3118,7 @@ pub(crate) async fn finish_user_link(
     intent: &link_intent::Intent,
     github_id: u64,
     github_login: &str,
+    github_name: &str,
 ) -> Result<Response, SignInFailure> {
     const P: Provider = Provider::Github;
     // The session the person pressed Link with (sealed at the start); the
@@ -3187,6 +3189,7 @@ pub(crate) async fn finish_user_link(
         .send()
         .await
         .map_err(|e| SignInFailure::new(P, Reason::Server, "link_store", e))?;
+    fill_profile_name(state, &claims.team_id, &claims.sub, github_name).await;
     let token = jwt::create_session_token(
         &claims.sub,
         &claims.team_id,
@@ -3231,6 +3234,39 @@ async fn touch_last_login(state: &AppState, team_id: &str, user_id: &str) {
         .expression_attribute_values(":now", attr_s(&chrono::Utc::now().to_rfc3339()))
         .send()
         .await;
+}
+
+/// The name to write on a profile that has none: GitHub's public name, trimmed.
+/// A name a person set by hand is never replaced.
+pub(crate) fn name_to_fill(existing: &str, github: &str) -> Option<String> {
+    let github = github.trim();
+    (existing.trim().is_empty() && !github.is_empty()).then(|| github.to_string())
+}
+
+/// Writes GitHub's public name on a profile that has none. The write itself is
+/// conditioned on there being no name, so a name a person set (even one set
+/// a moment ago) is never replaced, and a failure only leaves the name empty.
+async fn fill_profile_name(state: &AppState, team_id: &str, user_sk: &str, github_name: &str) {
+    let Some(name) = name_to_fill("", github_name) else {
+        return;
+    };
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(user_sk))
+        .update_expression("SET #n = :name")
+        .condition_expression("attribute_exists(pk) AND (attribute_not_exists(#n) OR #n = :empty)")
+        .expression_attribute_names("#n", "name")
+        .expression_attribute_values(":name", attr_s(&name))
+        .expression_attribute_values(":empty", attr_s(""))
+        .send()
+        .await;
+    if let Err(e) = r {
+        // A name already there is the expected refusal.
+        info!(error = %e, "profile name not filled from GitHub");
+    }
 }
 
 /// The GitHub profile fields a sign-in may write.

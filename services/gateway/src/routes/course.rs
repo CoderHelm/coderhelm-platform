@@ -798,7 +798,13 @@ pub async fn gather(
             }
         },
         // The viewer's Jira account, by a link or a match.
-        async { super::foryou_link::linked_jira(state, team, &user_of(claims)).await },
+        async {
+            // A link, else the match For you makes on its own (a unique email
+            // or name); never a guess.
+            super::foryou_link::linked_or_matched(state, claims, &user_of(claims))
+                .await
+                .0
+        },
     );
     let (jira, projects, board_read_early, jira_ms) = jira_projects_board;
     tracing::info!(
@@ -1398,7 +1404,14 @@ async fn read_answer(
     if g.state != "ok" {
         return Err(unread(g.state, &g.detail));
     }
+    let lap = std::time::Instant::now();
     let mut read = team_read(state, claims, &g).await;
+    tracing::info!(
+        team = claims.team_id.as_str(),
+        team_read_ms = lap.elapsed().as_millis() as u64,
+        tickets = read.input.raw.len(),
+        "Navigator: brain inputs read"
+    );
     // Mine: the viewer's tickets and what waits on them. The forecast, the
     // stuck work, the unplanned list and the counts are then the viewer's.
     let given_by: BTreeSet<String> = g
@@ -1410,17 +1423,23 @@ async fn read_answer(
         .collect();
     let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
     let everyone = read.input.raw.len();
-    let mine_n = mine.len();
+    let mine_n = mine.keys.len();
     if ask_for_facts {
         // The facts of the whole sprint are read, whichever view is shown.
         queue_fact_reads(state, &claims.team_id, &read, g.installation).await;
     }
     if wants_mine(p) {
-        course_wire::narrow_to(&mut read, &mine);
+        course_wire::narrow_to(&mut read, &mine.keys);
     }
     let mut answer = course_wire::answer(&read, now());
     answer.value["view"] = json!(if wants_mine(p) { "mine" } else { "everyone" });
     answer.value["counts"] = json!({"mine": mine_n, "everyone": everyone});
+    // What Mine rests on: the page says it when it is thin.
+    answer.value["mine_basis"] = json!(mine.basis.as_str());
+    answer.value["mine_suggested"] = match &mine.suggested {
+        Some(x) => json!({"account_id": x.account_id, "name": x.name}),
+        None => Value::Null,
+    };
     answer.value["age_seconds"] = json!(g.board_age);
     answer.value["sprints"] = json!(g
         .scope
