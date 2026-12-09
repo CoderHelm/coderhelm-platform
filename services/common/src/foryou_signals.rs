@@ -260,7 +260,7 @@ fn find_rec<'a>(recs: &'a [PrRecord], repo: &str, number: u64) -> Option<&'a PrR
         .find(|r| r.repo.eq_ignore_ascii_case(repo) && r.number == number)
 }
 
-fn failing_names(rec: &PrRecord) -> Vec<String> {
+pub fn failing_names(rec: &PrRecord) -> Vec<String> {
     rec.checks
         .iter()
         .filter(|(_, c)| {
@@ -991,20 +991,30 @@ fn security(ctx: &Ctx, out: &mut Signals) {
     }
 }
 
+/// Days left when a ticket is at sprint risk: the sprint ends within
+/// [`SPRINT_SOON_SECS`], the ticket is not done, and no pull request names
+/// it. For you's `sprint_risk` item and Course's stuck detection both ask
+/// this, so they never disagree about which tickets are at risk.
+pub fn sprint_risk_days(t: &RiskTicket, has_pr: bool) -> Option<i64> {
+    if t.secs_left >= SPRINT_SOON_SECS || t.secs_left < 0 || t.category == "done" {
+        return None;
+    }
+    if has_pr || !matches!(t.category.as_str(), "new" | "indeterminate") {
+        return None;
+    }
+    Some((t.secs_left as f64 / 86_400.0).ceil().max(1.0) as i64)
+}
+
 fn sprint_risk(ctx: &Ctx, out: &mut Signals) {
     for t in ctx.risk {
-        if t.secs_left >= SPRINT_SOON_SECS || t.secs_left < 0 || t.category == "done" {
-            continue;
-        }
         // A pull request already names the ticket.
         let has_pr = ctx.rows.iter().any(|r| {
             r.title.to_ascii_uppercase().contains(&t.key)
                 || r.head.to_ascii_uppercase().contains(&t.key)
         });
-        if has_pr || !matches!(t.category.as_str(), "new" | "indeterminate") {
+        let Some(days) = sprint_risk_days(t, has_pr) else {
             continue;
-        }
-        let days = (t.secs_left as f64 / 86_400.0).ceil().max(1.0) as i64;
+        };
         let give = t.category == "new" && matches!(t.fit.as_str(), "good" | "maybe");
         out.fix.push(json!({
             "key": format!("sprint:{}", t.key),
@@ -1134,6 +1144,52 @@ pub fn held_update_of(status: &Value, now: i64) -> Option<HeldUpdate> {
             .map(|d| d.timestamp())
             .unwrap_or(now),
     })
+}
+
+/// Course's stuck items that concern `login`, as For you items: the
+/// person's slice of what Course shows the whole team (`course_stuck`).
+/// An item is built only when the person is one of the people it names.
+pub fn course_items(login: &str, stuck: &[crate::course_stuck::StuckDetail]) -> Vec<Value> {
+    stuck
+        .iter()
+        .filter(|s| s.people.iter().any(|p| is_me(login, p)))
+        .map(|s| {
+            let label = match s.kind.as_str() {
+                "run_stalled" => "Run stalled",
+                "needs_input_unanswered" => "Run waiting for you",
+                "run_failed" => "Run failed",
+                "review_waiting" => "Waiting for review",
+                "checks_red" => "Checks red",
+                "approved_not_merged" => "Approved, not merged",
+                "merge_queue_failed" => "Left the merge queue",
+                "no_activity" => "Nothing started",
+                "chain_at_risk" => "Unlikely to finish in the sprint",
+                "blocked_on_stuck" => "Blocked by stuck work",
+                _ => "Stuck",
+            };
+            let (act_label, href) = match &s.action {
+                Some(a) => (a.label.clone(), s.url.clone()),
+                None => ("Open".to_string(), s.url.clone()),
+            };
+            json!({
+                "key": format!("course:{}:{}", s.key, s.kind),
+                "group": "fix",
+                "kind": s.kind,
+                "label": label,
+                "where": s.key,
+                "title": s.key,
+                "why": s.reason,
+                "since": iso(s.since),
+                "who": Value::Null,
+                "by_coderhelm": false,
+                "action": action(&act_label, &href),
+                "more": [],
+                "href": href,
+                "ticket": s.key,
+                "on_it": Value::Null,
+            })
+        })
+        .collect()
 }
 
 /// The viewer's signals.
