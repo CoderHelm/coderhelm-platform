@@ -37,6 +37,19 @@ class OverCeiling(unittest.TestCase):
         ]:
             self.assertEqual(sweep.over_ceiling({field: value})[0], code)
 
+    def test_the_teams_own_token_limits_on_the_run_decide(self):
+        today = sweep.datetime.now(sweep.timezone.utc).strftime("%Y-%m-%d")
+        run = {"ceil_tokens": 700000, "ceil_day": today, "ceil_day_tokens": 600000}
+        # Under the defaults.
+        self.assertIsNone(sweep.over_ceiling(run))
+        # Over the team's lower day limit.
+        over = sweep.over_ceiling({**run, "ceil_limit_day": 500000, "ceil_limit_run": 5000000})
+        self.assertEqual(over[0], "ceiling_day_tokens")
+        self.assertIn("500,000", over[1])
+        # Over the team's lower run limit.
+        over = sweep.over_ceiling({**run, "ceil_limit_run": 650000, "ceil_limit_day": 9000000})
+        self.assertEqual(over[0], "ceiling_tokens")
+
     def test_the_reason_notes_the_pull_request_or_the_branch(self):
         with_pr = sweep.over_ceiling_reason("the limit", {"pr_url": "https://x/1", "pr_number": 1})
         self.assertIn("https://x/1", with_pr)
