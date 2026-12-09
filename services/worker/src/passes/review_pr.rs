@@ -2483,11 +2483,7 @@ async fn run_once(
         .step(
             state,
             &msg,
-            &format!(
-                "Read the change: {} file{} changed",
-                files_read.len(),
-                if files_read.len() == 1 { "" } else { "s" }
-            ),
+            &read_change_step(files_read.len()),
             &files_read
                 .iter()
                 .take(20)
@@ -4096,13 +4092,9 @@ async fn run_once(
         &mut usage,
     )
     .await;
+    let (checked_text, checked_more) = findings_check_step(findings.len(), drafted);
     live_job
-        .step(
-            state,
-            &msg,
-            &format!("Checked the findings: kept {} of {drafted}", findings.len()),
-            "A second pass drops findings it can't back up.",
-        )
+        .step(state, &msg, &checked_text, checked_more)
         .await;
     // Categories this repo keeps dismissing are quieted; security and
     // correctness never are.
@@ -8263,6 +8255,115 @@ fn block_picture(
         });
     }
     p
+}
+
+/// The live step after the second pass over the drafted findings: what it
+/// kept and dropped, in plain words, never "0 of 0".
+fn findings_check_step(kept: usize, drafted: usize) -> (String, &'static str) {
+    const MORE: &str = "A second pass drops findings it can't back up.";
+    let kept = kept.min(drafted);
+    let dropped = drafted - kept;
+    if drafted == 0 {
+        return (
+            "No findings to check".to_string(),
+            "The review found nothing to raise, so the second pass had nothing to drop.",
+        );
+    }
+    let text = if dropped == 0 {
+        if drafted == 1 {
+            "Checked the findings: kept the 1 finding".to_string()
+        } else {
+            format!("Checked the findings: kept all {drafted}")
+        }
+    } else if kept == 0 {
+        if drafted == 1 {
+            "Checked the findings: dropped the 1 it couldn't back up".to_string()
+        } else {
+            format!("Checked the findings: dropped all {drafted} it couldn't back up")
+        }
+    } else {
+        format!(
+            "Checked the findings: kept {kept} of {drafted}, dropped {dropped} it couldn't back up"
+        )
+    };
+    (text, MORE)
+}
+
+/// The live step after the diff is read, with the count in plain words.
+fn read_change_step(files: usize) -> String {
+    match files {
+        0 => "Read the change: no files changed".to_string(),
+        1 => "Read the change: 1 file changed".to_string(),
+        n => format!("Read the change: {n} files changed"),
+    }
+}
+
+#[cfg(test)]
+mod step_wording_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_drafted_says_so() {
+        let (t, m) = findings_check_step(0, 0);
+        assert_eq!(t, "No findings to check");
+        assert_eq!(
+            m,
+            "The review found nothing to raise, so the second pass had nothing to drop."
+        );
+    }
+
+    #[test]
+    fn all_kept() {
+        assert_eq!(
+            findings_check_step(3, 3).0,
+            "Checked the findings: kept all 3"
+        );
+        assert_eq!(
+            findings_check_step(1, 1).0,
+            "Checked the findings: kept the 1 finding"
+        );
+    }
+
+    #[test]
+    fn some_dropped() {
+        assert_eq!(
+            findings_check_step(2, 3).0,
+            "Checked the findings: kept 2 of 3, dropped 1 it couldn't back up"
+        );
+        assert_eq!(
+            findings_check_step(1, 3).0,
+            "Checked the findings: kept 1 of 3, dropped 2 it couldn't back up"
+        );
+    }
+
+    #[test]
+    fn every_finding_dropped() {
+        assert_eq!(
+            findings_check_step(0, 2).0,
+            "Checked the findings: dropped all 2 it couldn't back up"
+        );
+        assert_eq!(
+            findings_check_step(0, 1).0,
+            "Checked the findings: dropped the 1 it couldn't back up"
+        );
+    }
+
+    #[test]
+    fn no_step_says_zero_of_zero() {
+        for kept in 0..5 {
+            for drafted in 0..5 {
+                let (t, _) = findings_check_step(kept, drafted);
+                assert!(!t.contains("0 of 0"), "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_change_counts() {
+        assert_eq!(read_change_step(0), "Read the change: no files changed");
+        assert_eq!(read_change_step(1), "Read the change: 1 file changed");
+        assert_eq!(read_change_step(4), "Read the change: 4 files changed");
+    }
 }
 
 #[cfg(test)]

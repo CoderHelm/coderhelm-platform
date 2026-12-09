@@ -221,15 +221,13 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
         }
     }
     // The loop started spending in hour 9; the tick that closes hour 9 tells.
-    assert_eq!(
-        first_notice,
-        Some(10),
-        "told within the hour after it started"
-    );
+    // An hourly spike alone is never mailed: the first email is the tick
+    // where the day reaches the ceiling and the feature is paused.
+    assert_eq!(first_notice, Some(11), "told when it was paused");
     let notices = sim.notices.lock().unwrap().clone();
     let first = &notices.iter().find(|n| n.1.starts_with("run ")).unwrap();
     assert!(
-        first.2.contains("run loop $18.00"),
+        first.2.contains("run loop $36.00"),
         "names the run: {}",
         first.2
     );
@@ -260,43 +258,51 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
     assert!(with_feature("run", meter.admit()).await.is_ok());
 }
 
-/// The app map shape: a feature that spends its daily budget every day. The
-/// first day it does is flagged within the hour; the ceiling holds it.
+/// An hourly spike is shown on the usage page, never mailed, and the app
+/// map (a background feature with its own budget) is not mailed for being over
+/// its usual day unless it is paused.
 #[tokio::test]
-async fn a_feature_that_starts_spending_every_day_is_flagged_on_its_first_hour() {
+async fn an_hourly_spike_and_an_app_map_over_its_usual_send_nothing_unless_paused() {
     let sim = Sim {
         quiet_day: vec![("app_map".into(), 0.5)],
+        settings: Mutex::new(WatchSettings {
+            ceilings: BTreeMap::from([("app_map".to_string(), 100.0)]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     sim.add(3, "app_map", "run_x", 3.4);
-    let mut told = None;
-    for h in 1..=6 {
+    sim.add(4, "app_map", "run_x", 30.0);
+    for h in 1..=8 {
         let r = tick(&sim, h).await;
-        if told.is_none() && !r.notices.is_empty() {
-            told = Some(h);
-        }
+        assert!(r.notices.is_empty(), "hour {h}: {r:?}");
     }
-    assert_eq!(
-        told,
-        Some(4),
-        "told on the tick that closes the hour it spent in"
-    );
-    let n = sim.notices.lock().unwrap().clone();
-    assert!(
-        n[0].1.contains("app map spent $3.40 in the last hour"),
-        "{}",
-        n[0].1
-    );
-    // Once told for that hour, not again for it.
-    assert_eq!(n.len(), 1);
-    // Its own ceiling can be set lower than the default, and holds at once.
-    let settings = WatchSettings {
-        ceilings: BTreeMap::from([("app_map".to_string(), 3.0)]),
+    assert!(sim.notices.lock().unwrap().is_empty());
+    // Over its own ceiling it is paused, and that is told.
+    sim.settings.lock().unwrap().ceilings.clear();
+    let r = tick(&sim, 9).await;
+    assert_eq!(r.paused, vec!["app_map".to_string()]);
+    assert_eq!(sim.notices.lock().unwrap().len(), 1);
+}
+
+/// Two watch ticks the same day, with two features over, send one digest.
+#[tokio::test]
+async fn two_ticks_the_same_day_send_one_digest_for_every_feature() {
+    let sim = Sim {
+        quiet_day: vec![("run".into(), 6.0), ("review".into(), 6.0)],
         ..Default::default()
     };
-    assert!(settings
-        .refusal("app_map", "2026-12-07", 3.4, 0.5)
-        .is_some());
+    for h in 0..6 {
+        sim.add(h, "run", "run_a", 15.0);
+        sim.add(h, "review", "pr_acme/web#3", 15.0);
+    }
+    let first = tick(&sim, 3).await;
+    let again = tick(&sim, 6).await;
+    assert_eq!(first.notices.len(), 2, "{first:?}");
+    assert!(again.notices.is_empty(), "{again:?}");
+    let n = sim.notices.lock().unwrap().clone();
+    assert_eq!(n.len(), 1, "one email");
+    assert!(n[0].1.contains("2 features"), "{}", n[0].1);
 }
 
 /// Hourly rows hold the spend by subject, and a feature outside any scope is
