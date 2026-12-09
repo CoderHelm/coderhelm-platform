@@ -1528,11 +1528,21 @@ pub async fn overview_value(
         Some(Kept::Answer(at, v)) => Some((at, v, false)),
         _ => None,
     };
-    if hit.is_none() && p.refresh != Some(true) {
-        hit = super::foryou_cache::get(state, team, super::foryou_cache::KIND_NAV, &name)
+    // A local read that is not fresh may be older than the table's: the newer
+    // of the two stands.
+    if hit
+        .as_ref()
+        .is_none_or(|(at, _, _)| t - at >= ANSWER_FRESH_SECS)
+        && p.refresh != Some(true)
+    {
+        let shared = super::foryou_cache::get(state, team, super::foryou_cache::KIND_NAV, &name)
             .await
             .filter(|k| k.usable(t))
             .map(|k| (k.at, k.doc, k.dirty));
+        hit = match (hit, shared) {
+            (Some(l), Some(r)) => Some(if r.0 > l.0 { r } else { l }),
+            (l, r) => l.or(r),
+        };
     }
     if let Some((at, v, dirty)) = hit.filter(|_| p.refresh != Some(true)) {
         let age = (t - at).max(0);
