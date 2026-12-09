@@ -143,7 +143,8 @@ fn finished_work_is_not_stuck_and_a_stuck_row_says_the_fact() {
     let keys: Vec<&str> = s.iter().map(|s| s.key.as_str()).collect();
     assert_eq!(keys, vec!["ACME-4"]);
     assert!(
-        s[0].reason.contains("acme/api#9 has waited") && s[0].reason.contains("for a review since it was opened"),
+        s[0].reason.contains("acme/api#9 has waited")
+            && s[0].reason.contains("for a review since it was opened"),
         "{}",
         s[0].reason
     );

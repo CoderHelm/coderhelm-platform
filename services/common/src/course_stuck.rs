@@ -459,7 +459,14 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
             && pr.ready_at > 0
             && weekday_secs(pr.ready_at.max(pr.last_push_at), now) > th.review.secs
         {
-            let waited = weekday_secs(pr.ready_at, now);
+            // The wait counts from the later of ready and the last push, and
+            // the reason says which.
+            let (since, from) = if pr.last_push_at > pr.ready_at {
+                (pr.last_push_at, "its last push")
+            } else {
+                (pr.ready_at, "it was opened or marked ready")
+            };
+            let waited = weekday_secs(since, now);
             let choice = crate::course_suggest::choose_reviewer(facts, pr, now);
             let who = if pr.requested.is_empty() {
                 "No one has been asked to review it".to_string()
@@ -467,7 +474,7 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 format!("{} asked and has not reviewed", pr.requested.join(", "))
             };
             let mut evidence = vec![ev(
-                format!("{label} has been ready for review for {}", human(waited)),
+                format!("{label} has waited for a review for {}", human(waited)),
                 Some(&pr.repo),
                 None,
             )];
@@ -492,9 +499,9 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
             out.push(stuck(
                 i,
                 "review_waiting",
-                pr.ready_at,
+                since,
                 format!(
-                    "{label} has waited {} for a review since it was opened or marked ready (reviews here usually start within {}{}). {who}.{suffix}",
+                    "{label} has waited {} for a review since {from} (reviews here usually start within {}{}). {who}.{suffix}",
                     human(waited),
                     human(th.review.secs),
                     usual_note(&th.review)
@@ -1628,5 +1635,23 @@ mod tests {
         i.run = Some(run("running", NOW - 60));
         f.items = vec![i];
         assert!(!kinds(&detect(&f, NOW)).contains(&"sprint_risk"));
+    }
+
+    #[test]
+    fn the_review_wait_names_what_it_counts_from() {
+        let mut i = item("ACME-1", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 4 * DAY;
+        p.last_push_at = NOW - 2 * DAY;
+        i.prs = vec![p];
+        let s = detect(&facts(vec![i]), NOW);
+        assert_eq!(kinds(&s), vec!["review_waiting"]);
+        assert!(
+            s[0].reason
+                .contains("2 days for a review since its last push"),
+            "{}",
+            s[0].reason
+        );
+        assert_eq!(s[0].since, NOW - 2 * DAY);
     }
 }
