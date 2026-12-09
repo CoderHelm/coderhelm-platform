@@ -160,10 +160,16 @@ pub async fn require_auth(
     // The session against the member's record, read on every request: a
     // removal, a role change, a two-factor reset or turning two-factor off
     // ends every session issued before it.
-    if let Err(ended) = sign_in::check_member_session(&state, &claims).await {
+    // The member's record and the team's rule don't depend on each other:
+    // both are read fresh, together. The member's answer is taken first.
+    let (member, rule) = tokio::join!(
+        sign_in::check_member_session(&state, &claims),
+        sign_in::check_session(&state, &claims, &proof, handler, false),
+    );
+    if let Err(ended) = member {
         return Ok(ended);
     }
-    if let Err(held) = sign_in::check_session(&state, &claims, &proof, handler, false).await {
+    if let Err(held) = rule {
         return Ok(held);
     }
     if let Some(refused) = crate::routes::oidc_signin::held_refusal(&state, &claims, handler).await
@@ -240,11 +246,15 @@ async fn app_request(
     claims.support_view = None;
     claims.api_key = None;
     claims = crate::routes::oidc_signin::mark_session(claims, &caller.grant.proof());
-    if let Err(ended) = sign_in::check_member_session(state, &claims).await {
+    let proof = caller.grant.proof();
+    let (member, rule) = tokio::join!(
+        sign_in::check_member_session(state, &claims),
+        sign_in::check_session(state, &claims, &proof, handler, true),
+    );
+    if let Err(ended) = member {
         return ended;
     }
-    let proof = caller.grant.proof();
-    if let Err(held) = sign_in::check_session(state, &claims, &proof, handler, true).await {
+    if let Err(held) = rule {
         return held;
     }
     if let Some(refused) = crate::routes::oidc_signin::held_refusal(state, &claims, handler).await {

@@ -227,12 +227,15 @@ pub async fn records_and_joins(
     team_id: &str,
     now: i64,
 ) -> Result<(Vec<Item>, Joins, Vec<Value>), Err> {
-    let items = items_under(t, team_id, pr_record::SK_PREFIX).await?;
+    // The three reads don't depend on each other: made together.
+    let (items, live, gates) = tokio::join!(
+        items_under(t, team_id, pr_record::SK_PREFIX),
+        items_under(t, team_id, crate::review_live::SK_PREFIX),
+        items_under(t, team_id, crate::merge_gate::SK_PREFIX),
+    );
+    let items = items?;
     let mut sources = vec![json!({"name": "records", "read": "ok", "detail": ""})];
-    let (live, gates) = match (
-        items_under(t, team_id, crate::review_live::SK_PREFIX).await,
-        items_under(t, team_id, crate::merge_gate::SK_PREFIX).await,
-    ) {
+    let (live, gates) = match (live, gates) {
         (Ok(l), Ok(g)) => (l, g),
         (l, g) => {
             sources.push(json!({"name": "reviewer", "read": "failed", "detail": "the reviewer's records couldn't be read; its work isn't shown"}));
@@ -343,21 +346,6 @@ pub async fn read(
             Some(Open { rec, row })
         })
         .collect();
-    let hist: Vec<History> = match pr_history::all_since(
-        t.dynamo,
-        t.settings,
-        team_id,
-        now - pr_history::HISTORY_KEEP_SECS,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(e) => {
-            warn!(team_id, error = %e, "Overview: history not read");
-            sources.push(json!({"name": "history", "read": "failed", "detail": "merged and closed pull requests couldn't be read; numbers that need them say so"}));
-            Vec::new()
-        }
-    };
     let org_scope = repo
         .and_then(|r| r.split('/').next())
         .map(str::to_string)
@@ -368,16 +356,6 @@ pub async fn read(
         .map(str::to_string)
         .unwrap_or_else(|| org_scope.clone());
     let since_day = crate::pr_overview::day_of(now - 63 * 86_400);
-    let snaps: Vec<Snapshot> = if scope.is_empty() {
-        Vec::new()
-    } else {
-        pr_history::snapshots_of(t.dynamo, t.settings, team_id, &scope, &since_day)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(team_id, error = %e, "Overview: snapshots not read");
-                Vec::new()
-            })
-    };
     // Each repository's own snapshots, for its sparkline and 8-week range:
     // the busiest first, bounded.
     let mut busy: BTreeMap<String, usize> = BTreeMap::new();
@@ -390,18 +368,61 @@ pub async fn read(
     }
     let mut names: Vec<(String, usize)> = busy.into_iter().collect();
     names.sort_by_key(|b| std::cmp::Reverse(b.1));
-    let reads = names.iter().take(MAX_REPO_SNAPS).map(|(n, _)| {
-        let since = since_day.clone();
-        async move {
-            let s = pr_history::snapshots_of(t.dynamo, t.settings, team_id, n, &since)
+    // None of these reads depends on another: they are made together, so the
+    // overview waits for the slowest one, not for the sum of them all.
+    let (hist, snaps, repo_snaps, backfill, main_ci, findings, settings, alerts) = tokio::join!(
+        pr_history::all_since(
+            t.dynamo,
+            t.settings,
+            team_id,
+            now - pr_history::HISTORY_KEEP_SECS,
+        ),
+        async {
+            if scope.is_empty() {
+                Vec::new()
+            } else {
+                pr_history::snapshots_of(t.dynamo, t.settings, team_id, &scope, &since_day)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(team_id, error = %e, "Overview: snapshots not read");
+                        Vec::new()
+                    })
+            }
+        },
+        async {
+            let reads = names.iter().take(MAX_REPO_SNAPS).map(|(n, _)| {
+                let since = since_day.clone();
+                async move {
+                    let s = pr_history::snapshots_of(t.dynamo, t.settings, team_id, n, &since)
+                        .await
+                        .unwrap_or_default();
+                    (n.clone(), s)
+                }
+            });
+            futures::future::join_all(reads)
                 .await
-                .unwrap_or_default();
-            (n.clone(), s)
+                .into_iter()
+                .collect::<BTreeMap<String, Vec<Snapshot>>>()
+        },
+        items_under(t, team_id, pr_history::BACKFILL_PREFIX),
+        items_under(t, team_id, crate::pr_ci::MAIN_PREFIX),
+        items_under(t, team_id, crate::pr_findings::PREFIX),
+        async {
+            crate::pr_settings::load(t.dynamo, t.settings, team_id)
+                .await
+                .unwrap_or_default()
+        },
+        security_alerts(t, team_id, now),
+    );
+    let hist: Vec<History> = match hist {
+        Ok(h) => h,
+        Err(e) => {
+            warn!(team_id, error = %e, "Overview: history not read");
+            sources.push(json!({"name": "history", "read": "failed", "detail": "merged and closed pull requests couldn't be read; numbers that need them say so"}));
+            Vec::new()
         }
-    });
-    let repo_snaps: BTreeMap<String, Vec<Snapshot>> =
-        futures::future::join_all(reads).await.into_iter().collect();
-    let backfill: Vec<Backfill> = match items_under(t, team_id, pr_history::BACKFILL_PREFIX).await {
+    };
+    let backfill: Vec<Backfill> = match backfill {
         Ok(items) => items
             .iter()
             .filter(|i| {
@@ -415,24 +436,20 @@ pub async fn read(
             Vec::new()
         }
     };
-    let main_ci = match items_under(t, team_id, crate::pr_ci::MAIN_PREFIX).await {
+    let main_ci = match main_ci {
         Ok(items) => crate::pr_ci::from_items(team_id, &items),
         Err(e) => {
             warn!(team_id, error = %e, "Overview: default-branch CI not read");
             Vec::new()
         }
     };
-    let findings = match items_under(t, team_id, crate::pr_findings::PREFIX).await {
+    let findings = match findings {
         Ok(items) => crate::pr_findings::from_items(team_id, &items),
         Err(e) => {
             warn!(team_id, error = %e, "Overview: findings not read");
             Vec::new()
         }
     };
-    let settings = crate::pr_settings::load(t.dynamo, t.settings, team_id)
-        .await
-        .unwrap_or_default();
-    let alerts = security_alerts(t, team_id, now).await;
     let mut out = pr_overview::build(&Input {
         open: &open,
         hist: &hist,

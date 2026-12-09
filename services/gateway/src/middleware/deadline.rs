@@ -110,8 +110,23 @@ pub async fn guard(req: Request, next: Next) -> Response {
     let method = req.method().to_string();
     let route = route_of(&req);
     let budget = budget(deadline, SystemTime::now());
+    let started = Instant::now();
+    let logged = (method.clone(), route.clone());
     match run_within(method, route, budget, next.run(req)).await {
-        Ok(r) => r,
+        Ok(r) => {
+            // One line per answered request, so each route's own timing can
+            // be read off the logs: the route's pattern (never the address itself,
+            // which carries ids), the status and the milliseconds.
+            let ms = started.elapsed().as_millis() as u64;
+            tracing::info!(
+                method = %logged.0,
+                route = %logged.1,
+                status = r.status().as_u16(),
+                elapsed_ms = ms,
+                "Request answered"
+            );
+            r
+        }
         Err(t) => {
             t.log();
             (

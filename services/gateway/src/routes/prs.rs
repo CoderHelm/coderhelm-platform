@@ -329,18 +329,20 @@ pub(crate) async fn read_all(
         let sources = hit.2.clone();
         return Ok((hit, sources));
     }
-    let items = items_under(state, team_id, pr_record::SK_PREFIX)
-        .await
-        .map_err(|e| {
-            error!(team_id, error = %e, "Pull requests: records not read");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    // The records, the reviewer's live work and the merge gates don't depend
+    // on each other: read together.
+    let (items, live, gates) = tokio::join!(
+        items_under(state, team_id, pr_record::SK_PREFIX),
+        items_under(state, team_id, common::review_live::SK_PREFIX),
+        items_under(state, team_id, common::merge_gate::SK_PREFIX),
+    );
+    let items = items.map_err(|e| {
+        error!(team_id, error = %e, "Pull requests: records not read");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let mut sources = vec![json!({"name": "records", "read": "ok", "detail": ""})];
     let t = now();
-    let (live, gates) = match (
-        items_under(state, team_id, common::review_live::SK_PREFIX).await,
-        items_under(state, team_id, common::merge_gate::SK_PREFIX).await,
-    ) {
+    let (live, gates) = match (live, gates) {
         (Ok(l), Ok(g)) => (l, g),
         (l, g) => {
             sources.push(json!({"name": "reviewer", "read": "failed", "detail": "the reviewer's records couldn't be read; its work isn't shown"}));
