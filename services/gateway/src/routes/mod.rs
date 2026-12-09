@@ -45,6 +45,9 @@ pub mod email_settings;
 pub mod entra_sso;
 pub mod followup_dedupe;
 pub mod foryou;
+pub mod foryou_cache;
+#[cfg(test)]
+mod foryou_fast_tests;
 pub mod foryou_give;
 pub mod foryou_link;
 pub mod foryou_nudge;

@@ -699,6 +699,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         // For you: the session user's own page and settings. No route takes
         // a user; every read and write is the session's.
         .route("/foryou", get(routes::foryou::get_for_you))
+        .route("/foryou/stuck", get(routes::foryou::get_stuck))
         .route("/foryou/prefs", put(routes::foryou::put_prefs))
         .route("/foryou/items", post(routes::foryou::mark_item))
         .route("/foryou/suggestions", post(routes::foryou::suggestion_act))

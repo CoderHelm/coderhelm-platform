@@ -77,9 +77,8 @@ pub struct Gathered {
     pub held: Option<HeldUpdate>,
     pub blocked: Vec<BlockedMerge>,
     pub is_admin: bool,
-    /// What Navigator finds stuck on the team's board (`course::stuck_for_foryou`):
-    /// set by the page, which has the shared state; empty for an action.
-    pub course: Vec<common::course_stuck::StuckDetail>,
+    /// Reads that didn't answer within the budget, by name (the page says so).
+    pub late: Vec<&'static str>,
 }
 
 fn now() -> i64 {
@@ -423,8 +422,20 @@ pub async fn gather(
         })
         .take(CHANGES_READ)
         .collect();
+    // GitHub is asked for the owners and the changes since a review; a read
+    // that doesn't answer within the budget adds nothing (the signal is
+    // built from the records without it) and the page goes on.
+    let budget = super::foryou::FOR_YOU_BUDGET;
     let (repos, held, claim_list, changed_list) = tokio::join!(
-        repo_facts(state, team, &red),
+        async {
+            match tokio::time::timeout(budget, repo_facts(state, team, &red)).await {
+                Ok(r) => (r, false),
+                Err(_) => {
+                    warn!("For you: repository owners not read in time");
+                    (Vec::new(), true)
+                }
+            }
+        },
         async {
             if is_admin {
                 held_update(state, claims, t).await
@@ -433,12 +444,27 @@ pub async fn gather(
             }
         },
         claims_of(state, team, t),
-        futures::future::join_all(
-            stale
-                .iter()
-                .map(|(repo, from, to)| changes_since(state, team, repo, from, to))
-        ),
+        // One at a time against the budget: a slow repository doesn't take
+        // the answered ones with it.
+        futures::future::join_all(stale.iter().map(|(repo, from, to)| async move {
+            match tokio::time::timeout(budget, changes_since(state, team, repo, from, to)).await {
+                Ok(c) => (c, false),
+                Err(_) => {
+                    warn!(repo, "For you: changes since a review not read in time");
+                    (BTreeMap::new(), true)
+                }
+            }
+        })),
     );
+    let (repos, owners_late) = repos;
+    let mut late: Vec<&'static str> = Vec::new();
+    if owners_late {
+        late.push("Repository owners");
+    }
+    if changed_list.iter().any(|(_, l)| *l) {
+        late.push("Changes since your review");
+    }
+    let changed_list: Vec<_> = changed_list.into_iter().map(|(c, _)| c).collect();
     // `changes_since` answers by repository; the key the signals read is
     // `owner/name#number`.
     let mut changed = BTreeMap::new();
@@ -468,7 +494,7 @@ pub async fn gather(
         changed,
         held,
         is_admin,
-        course: Vec::new(),
+        late,
     }
 }
 

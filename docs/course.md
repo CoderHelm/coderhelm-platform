@@ -55,6 +55,20 @@ No new scope and no new web trigger (either makes a major version every site adm
 
 MCP tools call these routes as the person (`navigator_overview`, `navigator_item`, `navigator_stuck`, `navigator_suggestions`, `navigator_add_rule`, `navigator_remove_rule`, `navigator_accept_suggestion`, `navigator_dismiss_suggestion`, plus `for_you`, `for_you_give`, `for_you_nudge`). Chat has the read-only `work_navigator` tool, which calls the same functions. A suggestion's action is taken from the suggestions CoderHelm computes at that moment, never from the request; `give`, `ask_review` and `start` run the existing For you and run start code, so a Jira action needs the person's proven link.
 
+## What the page is about
+
+The Jira read is `sprint in openSprints()`, which on a project shared by several teams is every team's active sprint, the next sprint's planning and tickets carried over for years. `common::course_scope::choose` narrows it: only active sprints count, and the one that holds the most tickets the team's runs and pull requests touch wins (then the viewer's tickets, then size). The others are listed as `sprints` and counted in `left_out`; a sprint asked for by id is read whole. A kanban board is its in-progress columns only. If no ticket carries a sprint the page says so in one line (state `failed`), and if no sprint is active it says that; it never falls back to every open ticket.
+
+`GET /api/navigator` takes `view=mine|everyone` (the page always sends one, and opens on `mine`; callers that send none, such as Chat and the MCP tools, get everyone). Mine is the tickets assigned to the viewer by a link or a match, given to CoderHelm by them, with a pull request of theirs, or whose pull request asks them to review (`course_wire::mine_keys`). The forecast, the stuck work, the unplanned list and the suggestions follow the view; `counts` carries both totals. The tickets with no plan yet are one line and a count (`unplanned_count`, `unplanned`), never a wall of keys.
+
+## Speed
+
+Jira's board is kept per team, projects and sprint (fresh 20 seconds, served stale up to 5 minutes while a fresh read runs behind it, and a 6 second wait when nothing is kept, then a plain "Jira didn't answer in time"); the page says how old it is (`age_seconds`). A finished answer is kept 10 seconds, and 90 seconds stale; a rule, an accepted or hidden suggestion drops the team's kept answers. Jira starts as soon as the team's projects are known while the runs, pull requests, rules and facts are read beside it, and each ticket's merged and deployed state is read at once, 24 at a time. The reads' time is logged as `Navigator: reads done`.
+
+## Stuck means stuck
+
+Finished work is never stuck: merged or deployed, Done in Jira (a stale run on it says nothing), a run that ended normally or was cancelled, a failed run whose ticket has a pull request (merged, or closed by a person), a pull request a person has already reviewed (a comment counts), red checks on a draft or while a run is fixing them, a ticket with a run in flight for sprint risk. A review wait counts from when the pull request was ready or last pushed, and the reason names the pull request and how long it has waited since it was opened.
+
 ## Forecast and waves
 
 Stage is derived from the pull requests, the runs and Jira's category (`course_view::stage_of`). Waves are layers over the binding rules and where each ticket is now. The forecast uses the team's own finished work: a run's start to its merge, and a pull request's ready-for-review to merge, needing three samples each; with less it counts only finished work and says so. A kanban board shows throughput (merges in four weeks) and the age of work in progress.

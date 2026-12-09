@@ -573,6 +573,7 @@ async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
     let p = c::Params {
         board: input["board"].as_str().map(str::to_string),
         sprint: input["sprint"].as_str().map(str::to_string),
+        ..c::Params::default()
     };
     let r = match input["what"].as_str().unwrap_or("overview") {
         "item" => {

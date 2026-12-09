@@ -385,6 +385,10 @@ const CACHES: &[(&str, &str)] = &[
     ("worker/src/passes/pr.rs::CACHE", "installation id plus `owner/repo@branch`: the PR template read with that installation"),
     ("worker/src/passes/conversation.rs::REPLIED", "GitHub `owner/repo#n`: the thread itself"),
     ("worker/src/passes/conversation.rs::REVIEW_COMMENTS", "GitHub `owner/repo#n`: the thread itself"),
+    (
+        "gateway/src/routes/course.rs::KEPT",
+        "team id first in every key (board, answer and refresh entries); dropped with the team's answers",
+    ),
     ("worker/src/passes/run_guard.rs::REENTRY", "run id (a ULID)"),
     ("worker/src/passes/stop_gate.rs::DIAGNOSES", "run id (a ULID)"),
 ];
