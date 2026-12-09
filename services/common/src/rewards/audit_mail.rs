@@ -141,33 +141,35 @@ pub fn name(it: &Item) -> String {
 
 /// The headline: what was checked, what held, what did not, and whether
 /// budgets keep moving. A hold on budgets comes first.
-pub fn summary(checked: u64, items: &[Item], freeze: &Freeze) -> String {
+pub fn summary(checked: u64, held: u64, items: &[Item], freeze: &Freeze) -> String {
     let bad: Vec<&Item> = items.iter().filter(|i| !i.finding.held()).collect();
-    let held = checked.saturating_sub(bad.len() as u64);
+    let n_bad = checked.saturating_sub(held);
     let noun = if checked == 1 { "result" } else { "results" };
     let mut s = String::new();
     if freeze.frozen {
         s.push_str("Budgets are held at 1x. ");
     }
     s.push_str(&format!("Checked {checked} credited {noun} this week: "));
-    if bad.is_empty() {
+    if n_bad == 0 {
         s.push_str(&if checked == 1 {
             "it held up.".to_string()
         } else {
             format!("all {checked} held up.")
         });
     } else {
-        let list: Vec<String> = bad
+        let shown: Vec<String> = bad
             .iter()
             .take(3)
             .map(|i| format!("{}, {}", name(i), i.finding.short()))
             .collect();
-        let n = bad.len();
+        let more = if n_bad as usize > shown.len() {
+            "; and more"
+        } else {
+            ""
+        };
         s.push_str(&format!(
-            "{held} held up, {n} {} ({}{}).",
-            "didn't",
-            list.join("; "),
-            if n > 3 { "; and more" } else { "" }
+            "{held} held up, {n_bad} didn't ({}{more}).",
+            shown.join("; ")
         ));
     }
     if !freeze.frozen {
@@ -189,16 +191,16 @@ pub fn weekly(
     if d.checked == 0 || items.is_empty() {
         return None;
     }
-    let held = d
-        .checked
-        .saturating_sub(items.iter().filter(|i| !i.finding.held()).count() as u64);
+    // The counts are the check's own totals, never the sample's: a week with
+    // more results that did not hold than the list can name still says so.
+    let held = d.checked.saturating_sub(d.disagreed + d.contradicted);
     let mut m = Map::new();
     m.insert("team".into(), json!(clip(team, 80)));
     m.insert("checked".into(), json!(d.checked));
     m.insert("held".into(), json!(held));
     m.insert(
         "summary".into(),
-        json!(clip(&summary(d.checked, items, freeze), 600)),
+        json!(clip(&summary(d.checked, held, items, freeze), 600)),
     );
     m.insert("link".into(), json!(board_link));
     for (i, it) in items
@@ -392,6 +394,21 @@ mod tests {
             .text
             .contains("It was reverted after it merged, so the credit did not hold."));
         assert!(r.html.contains("Did not hold up: reverted"));
+    }
+
+    #[test]
+    fn the_headline_counts_the_whole_check_not_the_names_it_lists() {
+        let items = vec![item(7, "Drop the old cache key", Finding::Incident)];
+        let mut d = drift(24);
+        d.contradicted = 9;
+        let held = d.checked - d.contradicted;
+        let text = summary(d.checked, held, &items, &Freeze::default());
+        assert!(
+            text.starts_with("Checked 24 credited results this week: 15 held up, 9 didn't (#7 Drop the old cache key, tied to an incident; and more)."),
+            "{text}"
+        );
+        let (_, p) = weekly("Acme", &d, &Freeze::default(), false, &items, APP).unwrap();
+        assert_eq!(p["held"], 15);
     }
 
     #[test]

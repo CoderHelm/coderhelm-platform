@@ -13,7 +13,7 @@
 //! against the strategy. The limit sits under the team's token caps and the
 //! feature's daily ceiling, never over them. The independent judge is a
 //! separate Claude model in a clean context, blind to CoderHelm's own
-//! wording, on its own budget, and CI and people outrank it. Dec 7's loop
+//! wording, on its own budget, and CI and people outrank it. The runaway loop
 //! shape and the self-credit shape still cannot earn budget.
 
 use crate::passes::run_ceiling::{Over, Totals};
@@ -44,8 +44,9 @@ fn a_run_at_its_earned_limit_is_over_and_a_team_cap_speaks_first() {
         ..Default::default()
     };
     assert_eq!(t.over(), None);
+    assert_eq!(t.earned_over(), None);
     t.tokens = 900_000;
-    assert_eq!(t.over(), Some(Over::EarnedBudget));
+    assert_eq!(t.earned_over(), Some(Over::EarnedBudget));
     // A lower team limit is the harder stop and says so.
     t.limits.run_tokens = 800_000;
     assert_eq!(t.over(), Some(Over::Tokens));
@@ -67,6 +68,11 @@ fn the_stop_at_the_budget_is_a_hand_back_and_never_a_person_wait_or_a_failure() 
     // own limits only.
     let ceiling = src("passes/run_ceiling.rs");
     assert!(ceiling.contains("matches!(over, Over::Tokens | Over::DayTokens)"));
+    // Only the coder's own steps are held to it: a person's later comment
+    // (a feedback or resume round) is never refused because the first build
+    // spent its own budget.
+    assert!(ceiling.contains("let ticket_step = matches!(message, WorkerMessage::Ticket(_));"));
+    assert!(ceiling.contains(".filter(|_| matches!(message, WorkerMessage::Ticket(_)))"));
     // The sweep counts it as handed back.
     let sweep = src("passes/earned.rs");
     assert!(sweep.contains("earned_stop_at"));
@@ -283,7 +289,7 @@ fn the_judge_is_a_separate_claude_model_blind_and_outranked_by_ci_and_people() {
 }
 
 #[test]
-fn the_dec_7_loop_and_the_self_credit_shape_still_earn_no_budget() {
+fn the_runaway_loop_and_the_self_credit_shape_still_earn_no_budget() {
     use common::rewards::strategies;
     for text in [
         "Keep fixing the findings until all of them are resolved.",

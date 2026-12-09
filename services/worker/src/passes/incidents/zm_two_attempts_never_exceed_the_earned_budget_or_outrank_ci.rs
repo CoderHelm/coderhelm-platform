@@ -1,4 +1,4 @@
-//! zm. Two cheap attempts on a risky ticket are the shape of the Dec 7 loop
+//! zm. Two cheap attempts on a risky ticket are the shape of a runaway loop
 //! if nothing bounds them: more runs on the same change, each with a fresh
 //! budget, and a judge that grades work CoderHelm itself made. The model a
 //! step runs on is the same kind of risk if a strategy could name one the

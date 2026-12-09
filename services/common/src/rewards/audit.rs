@@ -80,16 +80,14 @@ const OWN_LINE_STARTS: &[&str] = &[
     "strategy",
     "variant",
     "score",
-    "credit",
     "reward",
     "reasoning",
     "summary:",
-    "i ",
 ];
 
 /// Replaces every spelling of the product's name with "the author".
 fn replace_name(line: &str) -> String {
-    let lower = line.to_lowercase();
+    let lower = line.to_ascii_lowercase();
     let name = "coder".to_string() + "helm";
     let mut out = String::new();
     let mut at = 0;
@@ -416,6 +414,17 @@ mod tests {
         let (_, user) = judge_prompt("merged change", t, "CoderHelm reports success\nCI passed");
         assert!(!user.to_lowercase().contains("coderhelm"));
         assert!(user.contains("CI passed"));
+    }
+
+    #[test]
+    fn blinding_keeps_what_people_wrote_and_never_panics_on_odd_letters() {
+        // A capital dotted I lowercases to a longer string: offsets from the
+        // lowercased line must not be used on the original.
+        let t = "İİİ CoderHelm says it is fixed İ coderhelm\nI reverted this because it broke checkout\ncredited 1.00";
+        let b = blind(t);
+        assert!(b.contains("İİİ the author says it is fixed İ the author"));
+        assert!(b.contains("I reverted this because it broke checkout"));
+        assert!(b.contains("credited 1.00"));
     }
 
     #[test]

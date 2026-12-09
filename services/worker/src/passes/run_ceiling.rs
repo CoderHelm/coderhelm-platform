@@ -305,9 +305,6 @@ impl Totals {
         if self.spend_usd > MAX_RUN_SPEND_USD {
             return Some(Over::Spend);
         }
-        if self.earned_limit.is_some_and(|e| e > 0 && self.tokens >= e) {
-            return Some(Over::EarnedBudget);
-        }
         if self.worked_secs > MAX_RUN_WORKED_SECS {
             return Some(Over::WorkedTime);
         }
@@ -318,6 +315,16 @@ impl Totals {
             return Some(Over::Continuations);
         }
         None
+    }
+
+    /// Whether the run used the budget it earned. Only the coder's own
+    /// steps are held to it: a person's later comment on the pull request
+    /// (a feedback or resume round) has its own budget and is never refused
+    /// because the first build spent its own.
+    pub fn earned_over(&self) -> Option<Over> {
+        self.earned_limit
+            .is_some_and(|e| e > 0 && self.tokens >= e)
+            .then_some(Over::EarnedBudget)
     }
 
     pub fn from_item(
@@ -387,7 +394,11 @@ pub async fn admit<G: EntryGate>(gate: &G, message: &WorkerMessage) -> bool {
     let Some(totals) = gate.totals(team_id, run_id).await else {
         return true;
     };
-    match totals.over() {
+    let ticket_step = matches!(message, WorkerMessage::Ticket(_));
+    match totals
+        .over()
+        .or_else(|| ticket_step.then(|| totals.earned_over()).flatten())
+    {
         None => true,
         Some(over) => {
             warn!(
@@ -534,8 +545,10 @@ pub async fn worked<F: std::future::Future>(
         None => None,
     };
     let limits = loaded.as_ref().map(|t| t.limits).unwrap_or_default();
+    // Only the coder's own steps are held to the run's earned budget.
     let earned = loaded
         .as_ref()
+        .filter(|_| matches!(message, WorkerMessage::Ticket(_)))
         .and_then(|t| t.earned_limit.map(|e| (e, t.tokens)));
     let (left, tokens_left) = loaded.map_or((MAX_RUN_SPEND_USD, MAX_RUN_TOKENS), |t| {
         (t.spend_left(), t.tokens_left())
