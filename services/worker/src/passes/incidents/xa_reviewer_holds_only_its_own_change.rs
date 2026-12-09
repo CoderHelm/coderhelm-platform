@@ -333,10 +333,15 @@ fn a_verdict_another_build_wrote_is_reviewed_again_never_carried() {
     assert!(review_build::latest_other_build(&records));
     assert_eq!(review_build::carried_build(&origin.build), "");
 
-    // A push or label event on the same head reviews it, instead of
-    // returning the old verdict.
-    assert_eq!(
+    // A push or label event on the same head returns the standing verdict:
+    // a deploy never pays for a second review of a reviewed commit (a
+    // person's ask does review it).
+    assert!(matches!(
         review_policy::start("push", MERGED, "", &records),
+        Start::ReturnExisting { .. }
+    ));
+    assert_eq!(
+        review_policy::start("rerequest", MERGED, "", &records),
         Start::Review
     );
     // The old verdict isn't held against the new review of that commit.
@@ -374,15 +379,12 @@ fn a_verdict_another_build_wrote_is_reviewed_again_never_carried() {
 }
 
 #[test]
-fn the_sweep_reviews_another_builds_held_merge_after_the_deploy() {
+fn the_sweep_never_reviews_another_builds_held_merge_after_a_deploy() {
     let now: chrono::DateTime<chrono::Utc> = "2026-03-05T12:00:00Z".parse().unwrap();
     let records = incident_records();
     // Nothing failed: it is the build that makes it due, at once.
     assert_eq!(review_sweep::stuck(&records, None, MERGED, now), None);
-    assert_eq!(
-        review_sweep::again(&records, None, MERGED, now),
-        Some(review_sweep::OLDER_BUILD)
-    );
+    assert_eq!(review_sweep::again(&records, None, MERGED, now), None);
     let claim = review_sweep::sweep_claim("acme/console", 42, MERGED, review_sweep::OLDER_BUILD);
     assert!(
         claim.ends_with(&format!("#build{REVIEWER_BUILD}")),

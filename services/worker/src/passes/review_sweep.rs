@@ -248,7 +248,7 @@ pub fn stuck(
 }
 
 /// Why the sweep reviews a PR whose standing request for changes another
-/// reviewer build wrote (`review_build::stale_hold`).
+/// reviewer build wrote (a deploy never sends it back).
 pub const OLDER_BUILD: &str =
     "another reviewer build wrote the standing request for changes, so it is reviewed again";
 
@@ -275,8 +275,10 @@ pub fn again(
     current_head: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<&'static str> {
+    // A verdict another reviewer build wrote is not a reason: a deploy never
+    // starts a paid review of a commit that was reviewed. A person's ask
+    // (the re-request button, a reply) reviews it again.
     stuck(records, note, current_head, now)
-        .or_else(|| super::review_build::stale_hold(records).map(|_| OLDER_BUILD))
 }
 
 /// The sweep's once-per-head claim. A verdict another build left is claimed

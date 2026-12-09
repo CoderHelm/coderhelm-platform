@@ -504,6 +504,20 @@ pub struct UsageReconcileMessage {
 }
 
 impl WorkerMessage {
+    /// What every model call made while handling this message is also named
+    /// for on the hourly usage rows (`crate::usage::with_subject`): the pull
+    /// request of a review, the ticket of a run. A call made for a run is
+    /// named by the run when the message has no subject; "" names nothing.
+    pub fn usage_subject(&self) -> String {
+        match self {
+            WorkerMessage::Review(m) => {
+                format!("pr_{}/{}#{}", m.repo_owner, m.repo_name, m.pr_number)
+            }
+            WorkerMessage::Ticket(t) => format!("ticket_{}", t.ticket_id),
+            _ => String::new(),
+        }
+    }
+
     /// The usage feature every model call made while handling this message
     /// is counted under (`crate::usage::feature`).
     pub fn usage_feature(&self) -> &'static str {

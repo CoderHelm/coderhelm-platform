@@ -2343,6 +2343,38 @@ async fn run_once(
                     reason: "This description was already reviewed at this commit.".into(),
                 });
             }
+            // A commit gets only so many description reviews, whatever the
+            // edits say: the next push or a re-review ask reviews it again.
+            let mut taken = false;
+            for n in 1..=common::review_description::MAX_PER_HEAD {
+                let slot = common::review_description::cap_sk(
+                    &msg.repo_owner,
+                    &msg.repo_name,
+                    msg.pr_number,
+                    &head_sha,
+                    n,
+                );
+                if common::claim::claim(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    &msg.team_id,
+                    &slot,
+                    common::review_description::SEEN_TTL_SECS,
+                )
+                .await
+                    != common::claim::Claim::Held
+                {
+                    taken = true;
+                    break;
+                }
+            }
+            if !taken {
+                info!(pr = msg.pr_number, head = %head_sha, "Description reviews of this commit are used up — not reviewed again");
+                live_job.settle(NotReviewed::DescriptionSeen { head: &head_sha });
+                return Ok(Outcome::Skipped {
+                    reason: "This commit has had its description reviews; a push or a re-review ask reviews it again.".into(),
+                });
+            }
         }
     }
 

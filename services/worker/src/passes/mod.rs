@@ -1529,6 +1529,7 @@ pub mod ticket_base;
 pub mod ticket_comments;
 pub mod ticket_history;
 pub mod token_room;
+pub mod token_watch;
 pub mod tool_proposals;
 mod triage;
 pub mod upgrade_notes;

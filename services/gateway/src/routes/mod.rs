@@ -147,5 +147,6 @@ pub mod tests_setup;
 pub mod ticket_comments;
 pub mod tools;
 pub mod trigger_gate;
+pub mod usage_where;
 pub mod users;
 pub mod webhooks;
