@@ -77,7 +77,7 @@ fn exchange_refusal(e: &client::CallError) -> Reason {
 
 /// GET /auth/github on a hybrid install: a new state and PKCE pair, a signed
 /// start at CoderHelm, a check of the GitHub address it answers, then GitHub.
-pub async fn start(state: &AppState, q: &auth::GithubLoginQuery) -> Response {
+pub async fn start(state: &AppState, headers: &HeaderMap, q: &auth::GithubLoginQuery) -> Response {
     let app = app_url(state).to_string();
     let Some(creds) = client::credentials() else {
         return auth::start_failed(
@@ -137,7 +137,7 @@ pub async fn start(state: &AppState, q: &auth::GithubLoginQuery) -> Response {
     if let Ok(c) = HeaderValue::from_str(&cookie) {
         r.headers_mut().append(header::SET_COOKIE, c);
     }
-    auth::add_intent_cookie(state, &mut r, q, &pending_state);
+    auth::add_intent_cookie(state, headers, &mut r, q, &pending_state);
     r
 }
 

@@ -210,6 +210,7 @@ pub async fn make_code(
     let (code, sk) =
         foryou::issue_code(state.secrets.jwt_secret.as_bytes(), &claims.team_id, random);
     let expires = now() + foryou::CODE_TTL_SECS;
+    let atlassian = super::atlassian_link::available(&state, &claims.team_id).await;
     state
         .dynamo
         .put_item()
@@ -230,6 +231,8 @@ pub async fn make_code(
     Ok(Json(json!({
         "code": code,
         "expires_at": common::pr_view::rfc3339(expires),
+        // Whether "Link with Atlassian" works here (routes::atlassian_link).
+        "atlassian": atlassian,
         "steps": [
             "Open any issue in Jira.",
             "Open the issue's \u{2022}\u{2022}\u{2022} menu and choose Link my CoderHelm account.",
@@ -682,7 +685,7 @@ pub(crate) async fn link_with_code(
 }
 
 #[derive(Debug)]
-enum LinkError {
+pub(crate) enum LinkError {
     Taken,
     Store,
 }
@@ -692,7 +695,7 @@ enum LinkError {
 /// else is displaced by a person's own link, never by another match); then
 /// the user's row (a link to another account is replaced and that account
 /// released). The method is kept on both rows and logged.
-async fn link(
+pub(crate) async fn link(
     state: &AppState,
     team: &str,
     user: &str,
@@ -752,6 +755,26 @@ async fn link(
     }
     info!(team_id = %team, method = method.as_str(), "Jira link made");
     Ok(())
+}
+
+/// Gives the account's own row the name Atlassian gave, when it has none.
+/// The name only shows the person which account is theirs.
+pub(crate) async fn name_account(state: &AppState, team: &str, account: &str, name: &str) {
+    if name.trim().is_empty() {
+        return;
+    }
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .update_expression("SET #n = :n")
+        .condition_expression("attribute_not_exists(#n)")
+        .expression_attribute_names("#n", "name")
+        .expression_attribute_values(":n", s(name.trim()))
+        .send()
+        .await;
 }
 
 /// A stronger link takes an account a weaker one holds: a code over a pick

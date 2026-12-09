@@ -110,6 +110,7 @@ impl World {
             bound_state: state_param.into(),
             purpose: Purpose::UserLink,
             return_to: back.map(str::to_string),
+            session: None,
             exp: chrono::Utc::now().timestamp() + 600,
         }
     }
@@ -316,6 +317,11 @@ async fn the_start_carries_the_purpose_and_the_page_in_the_state_bound_cookie() 
     assert_eq!(i.bound_state, state);
     assert_eq!(i.purpose, Purpose::UserLink);
     assert_eq!(i.return_to.as_deref(), Some("/foryou/?tab=sprint"));
+    // The session the person pressed Link with rides in the sealed intent.
+    assert_eq!(
+        i.session.as_deref(),
+        Some(w.session().trim_start_matches("__Host-coderhelm_session="))
+    );
     // Another site is never a return page: dropped.
     let res = w
         .get(
@@ -336,4 +342,86 @@ async fn the_start_carries_the_purpose_and_the_page_in_the_state_bound_cookie() 
     )
     .unwrap();
     assert_eq!(i.return_to, None);
+}
+
+/// The browser sends the `SameSite=Strict` session cookie on the click from
+/// the dashboard but not on the navigation back from GitHub. The callback
+/// below carries no session cookie at all, only the sealed intent.
+#[tokio::test]
+async fn a_personal_link_finishes_on_a_callback_that_carries_no_session_cookie() {
+    let w = world().await;
+    let before = w.team_records();
+    // The start: the click from the dashboard carries the session.
+    let res = w
+        .get(
+            "/auth/github?purpose=user_link&return_to=%2Fforyou%2F%3Ftab%3Dsprint",
+            &w.session(),
+        )
+        .await;
+    let to = url::Url::parse(&location(&res)).unwrap();
+    let state = to
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .to_string();
+    let intent_cookie = set_cookie_named(&res, link_intent::COOKIE).unwrap();
+    let raw = intent_cookie
+        .trim_start_matches(&format!("{}=", link_intent::COOKIE))
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // The callback: only the state and intent cookies, no session cookie.
+    let headers = jar(&[
+        &format!("__Host-oauth_state_gh={state}"),
+        &format!("{}={raw}", link_intent::COOKIE),
+    ]);
+    let i = link_intent::read(
+        &w.state.secrets.jwt_secret,
+        &headers,
+        &state,
+        chrono::Utc::now().timestamp(),
+    )
+    .expect("intent opens for this state");
+    let res = super::auth::finish_user_link(&w.state, &headers, &i, 777, "dana-ortiz")
+        .await
+        .unwrap();
+    assert_eq!(
+        location(&res),
+        format!("{}/foryou/?tab=sprint&github_link=linked", app(&w))
+    );
+    let user = w.f.store.get("users", TEAM, USER).unwrap();
+    assert_eq!(user["github_login"], "dana-ortiz");
+    assert!(set_cookie_named(&res, "__Host-coderhelm_session").is_some());
+    // Strictly per person: the team's installation rows are untouched.
+    assert_eq!(w.team_records(), before);
+    // The only writes: the person's record (and the route's request counter).
+    let writes: Vec<_> = w
+        .writes()
+        .into_iter()
+        .filter(|(_, t)| t != "settings")
+        .collect();
+    assert_eq!(
+        writes,
+        vec![("dynamodb:UpdateItem".to_string(), "users".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_link_pressed_without_a_session_goes_to_sign_in_not_to_github() {
+    let w = world().await;
+    let res = w
+        .get(
+            "/auth/github?purpose=user_link&return_to=%2Fforyou%2F%3Ftab%3Dsprint",
+            "",
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    assert_eq!(
+        location(&res),
+        format!("{}/foryou/?tab=sprint&github_link=signin", app(&w))
+    );
+    assert!(set_cookie_named(&res, link_intent::COOKIE).is_none());
+    assert!(w.writes().iter().all(|(_, t)| t == "settings"));
 }

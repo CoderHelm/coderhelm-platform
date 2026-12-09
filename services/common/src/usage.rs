@@ -98,6 +98,10 @@ pub struct RunAllowance {
     tokens_unreported: std::sync::atomic::AtomicU64,
     /// Why nothing more may be spent, once something said so.
     closed: std::sync::Mutex<Option<String>>,
+    /// The run this message's model calls are for, once it is known. Every
+    /// call made inside is added to that run's record by the call's own
+    /// write (see [`CallRecord::run_id`]).
+    run: std::sync::Mutex<String>,
 }
 
 impl RunAllowance {
@@ -108,7 +112,14 @@ impl RunAllowance {
             tokens_left: std::sync::atomic::AtomicI64::new(i64::MAX),
             tokens_unreported: std::sync::atomic::AtomicU64::new(0),
             closed: std::sync::Mutex::new(None),
+            run: std::sync::Mutex::new(String::new()),
         }
+    }
+
+    /// This allowance for the calls of run `run_id`.
+    pub fn for_run(self, run_id: &str) -> Self {
+        *self.run.lock().unwrap_or_else(|e| e.into_inner()) = run_id.to_string();
+        self
     }
 
     /// This allowance held to `left` more tokens (new input plus output).
@@ -236,6 +247,23 @@ pub fn take_run_spend() -> f64 {
     RUN_ALLOWANCE
         .try_with(|a| a.unreported.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
         .unwrap_or(0.0)
+}
+
+/// From here, every model call this message makes is for run `run_id` and is
+/// added to that run's record. A fresh ticket calls it once its record is
+/// written; a message of a run known from the start is bound by
+/// `run_ceiling::worked`. Outside an allowance it does nothing.
+pub fn bind_run(run_id: &str) {
+    let _ = RUN_ALLOWANCE.try_with(|a| {
+        *a.run.lock().unwrap_or_else(|e| e.into_inner()) = run_id.to_string();
+    });
+}
+
+/// The run the current message's calls are for, or "".
+pub fn current_run() -> String {
+    RUN_ALLOWANCE
+        .try_with(|a| a.run.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
 }
 
 /// No more model calls in this message, and why.
@@ -657,6 +685,12 @@ pub struct CallRecord {
     /// count the call either way.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
+    /// The run the call was made for, or "". The run record gets the call
+    /// in the same transaction that counts it for the team, so the two
+    /// agree call for call: a step cut off, a run that has ended and a
+    /// helper with no usage of its own all still reach the record, once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
 }
 
 impl CallRecord {
@@ -672,6 +706,7 @@ impl CallRecord {
             estimated: false,
             usage,
             tag: current_tag(),
+            run_id: current_run(),
         }
     }
 
@@ -836,7 +871,52 @@ pub fn call_marker_key(call_id: &str) -> (String, String) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Added {
     Counted,
+    /// Counted for the team, but the run it was made for has no record to
+    /// add it to (a record not written yet, or deleted).
+    CountedWithoutRun,
     AlreadyCounted,
+}
+
+/// Attribute names of what a call adds to a run record: the names the run's
+/// own writes use, so the run page and the ceilings read one set.
+pub const RUN_TOKENS_IN: &str = "tokens_in";
+pub const RUN_TOKENS_OUT: &str = "tokens_out";
+pub const RUN_CACHE_READ: &str = "cache_read_tokens";
+pub const RUN_CACHE_WRITE: &str = "cache_write_tokens";
+pub const RUN_COST: &str = "cost_usd";
+
+/// Counters on the analytics periods of the spend that reached a run record:
+/// what the daily check ([`run_attribution`]) compares with the run
+/// features' total.
+pub const RUN_ATTRIBUTED_COST: &str = "run_attributed#cost_usd";
+pub const RUN_ATTRIBUTED_CALLS: &str = "run_attributed#calls";
+
+/// The ADD expression for what one call adds to its run's record.
+pub fn run_add_expression(
+    model_id: &str,
+    call: &CallUsage,
+) -> (
+    String,
+    HashMap<String, String>,
+    HashMap<String, AttributeValue>,
+) {
+    expression(vec![
+        (RUN_TOKENS_IN.into(), call.uncached_input.to_string()),
+        (RUN_TOKENS_OUT.into(), call.output.to_string()),
+        (RUN_CACHE_READ.into(), call.cache_read.to_string()),
+        (RUN_CACHE_WRITE.into(), call.cache_write().to_string()),
+        (RUN_COST.into(), format!("{:.6}", call.cost_usd(model_id))),
+    ])
+}
+
+static RUNS_TABLE: OnceLock<String> = OnceLock::new();
+
+/// The table of run records (set once at startup by the worker). Without it
+/// a call is counted for the team only.
+pub fn set_runs_table(name: &str) {
+    if !name.trim().is_empty() {
+        let _ = RUNS_TABLE.set(name.to_string());
+    }
 }
 
 /// Adds a call to its team's counters, exactly once per `call_id`.
@@ -848,17 +928,38 @@ pub trait UsageStore: Send + Sync {
 /// The analytics table: one transaction adds the call to its month, all-time
 /// and day items and writes the call's once-only marker; a marker that is
 /// already there cancels the whole transaction, so nothing is added twice.
+/// A call made for a run adds to that run's record in the same transaction,
+/// so a run's record and the team's counters hold the same calls.
 pub struct DynamoStore {
     pub dynamo: aws_sdk_dynamodb::Client,
     pub table: String,
 }
 
-#[async_trait::async_trait]
-impl UsageStore for DynamoStore {
-    async fn add(&self, rec: &CallRecord, recovered: bool) -> Result<Added, String> {
+impl DynamoStore {
+    async fn transact(
+        &self,
+        rec: &CallRecord,
+        recovered: bool,
+        run_table: Option<&str>,
+    ) -> Result<Added, String> {
         use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
         use aws_sdk_dynamodb::types::Put;
-        let (expr, names, values) = record_expression(rec, recovered);
+        let (mut expr, mut names, mut values) = record_expression(rec, recovered);
+        if run_table.is_some() {
+            let attributed = [
+                (
+                    RUN_ATTRIBUTED_COST,
+                    format!("{:.9}", rec.usage.cost_usd(&rec.model)),
+                ),
+                (RUN_ATTRIBUTED_CALLS, "1".to_string()),
+            ];
+            for (i, (attr, n)) in attributed.into_iter().enumerate() {
+                let (name, value) = (format!("#q{i}"), format!(":q{i}"));
+                expr.push_str(&format!(", {name} {value}"));
+                names.insert(name, attr.to_string());
+                values.insert(value, AttributeValue::N(n));
+            }
+        }
         let (pk, sk) = call_marker_key(&rec.call_id);
         let expires = rec.at().timestamp() + CALL_MARKER_DAYS * 86_400;
         let marker = Put::builder()
@@ -887,24 +988,68 @@ impl UsageStore for DynamoStore {
                 .map_err(|e| e.to_string())?;
             tx = tx.transact_items(TransactWriteItem::builder().update(update).build());
         }
+        // The run's record goes last (index 4). Added to, never created: a
+        // run with no record leaves the call counted for the team alone.
+        if let Some(table) = run_table {
+            let (r_expr, r_names, r_values) = run_add_expression(&rec.model, &rec.usage);
+            let update = Update::builder()
+                .table_name(table)
+                .key("team_id", AttributeValue::S(rec.team_id.clone()))
+                .key("run_id", AttributeValue::S(rec.run_id.clone()))
+                .update_expression(r_expr)
+                .condition_expression("attribute_exists(run_id)")
+                .set_expression_attribute_names(Some(r_names))
+                .set_expression_attribute_values(Some(r_values))
+                .build()
+                .map_err(|e| e.to_string())?;
+            tx = tx.transact_items(TransactWriteItem::builder().update(update).build());
+        }
         match tx.send().await {
             Ok(_) => Ok(Added::Counted),
             Err(e) => {
-                let already = matches!(
-                    e.as_service_error(),
-                    Some(TransactWriteItemsError::TransactionCanceledException(c))
-                        if c.cancellation_reasons().first().and_then(|r| r.code())
-                            == Some("ConditionalCheckFailed")
-                );
-                if already {
-                    Ok(Added::AlreadyCounted)
-                } else {
-                    Err(format!(
-                        "{}",
-                        aws_sdk_dynamodb::error::DisplayErrorContext(&e)
-                    ))
+                let code_at = |i: usize| -> Option<String> {
+                    match e.as_service_error() {
+                        Some(TransactWriteItemsError::TransactionCanceledException(c)) => c
+                            .cancellation_reasons()
+                            .get(i)
+                            .and_then(|r| r.code())
+                            .map(str::to_string),
+                        _ => None,
+                    }
+                };
+                if code_at(0).as_deref() == Some("ConditionalCheckFailed") {
+                    return Ok(Added::AlreadyCounted);
+                }
+                if run_table.is_some() && code_at(4).as_deref() == Some("ConditionalCheckFailed") {
+                    return Ok(Added::CountedWithoutRun);
+                }
+                Err(format!(
+                    "{}",
+                    aws_sdk_dynamodb::error::DisplayErrorContext(&e)
+                ))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl UsageStore for DynamoStore {
+    async fn add(&self, rec: &CallRecord, recovered: bool) -> Result<Added, String> {
+        let run_table = (rec.billed_to == BilledTo::Team && !rec.run_id.is_empty())
+            .then(|| RUNS_TABLE.get().map(String::as_str))
+            .flatten();
+        match self.transact(rec, recovered, run_table).await? {
+            // The run has no record: the cancelled transaction wrote nothing,
+            // so the call is counted for the team alone, now.
+            Added::CountedWithoutRun => {
+                warn!(team_id = %rec.team_id, run_id = %rec.run_id, call_id = %rec.call_id,
+                    "Model call counted for the team; the run has no record to add it to");
+                match self.transact(rec, recovered, None).await? {
+                    Added::Counted => Ok(Added::CountedWithoutRun),
+                    other => Ok(other),
                 }
             }
+            other => Ok(other),
         }
     }
 }
@@ -919,6 +1064,19 @@ pub struct RecordedCall {
     pub billed_to: BilledTo,
     pub estimated: bool,
     pub recovered: bool,
+    pub run_id: String,
+}
+
+/// What a run's record holds after its calls (tests): the five fields a call
+/// adds, see [`run_add_expression`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RunTotals {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
 }
 
 /// An in-memory store (tests): once per `call_id`, and it can be told to
@@ -931,6 +1089,29 @@ pub struct MemoryStore {
     pub failing: std::sync::atomic::AtomicBool,
     /// Writes attempted, failed ones included.
     pub attempts: std::sync::atomic::AtomicUsize,
+    /// The run records: the runs that exist, and what their calls added.
+    /// A call for a run not in here is counted for the team alone.
+    pub runs: Mutex<HashMap<String, RunTotals>>,
+}
+
+impl MemoryStore {
+    /// A run record that exists (empty).
+    pub fn open_run(&self, run_id: &str) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(run_id.to_string())
+            .or_default();
+    }
+
+    /// What the run's record holds.
+    pub fn run(&self, run_id: &str) -> Option<RunTotals> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .copied()
+    }
 }
 
 #[async_trait::async_trait]
@@ -945,6 +1126,23 @@ impl UsageStore for MemoryStore {
         if !seen.insert(rec.call_id.clone()) {
             return Ok(Added::AlreadyCounted);
         }
+        let mut run_added = rec.run_id.is_empty() || rec.billed_to != BilledTo::Team;
+        if !run_added {
+            if let Some(t) = self
+                .runs
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get_mut(&rec.run_id)
+            {
+                t.tokens_in += rec.usage.uncached_input;
+                t.tokens_out += rec.usage.output;
+                t.cache_read += rec.usage.cache_read;
+                t.cache_write += rec.usage.cache_write();
+                t.cost_usd += rec.usage.cost_usd(&rec.model);
+                t.calls += 1;
+                run_added = true;
+            }
+        }
         self.calls
             .lock()
             .map_err(|e| e.to_string())?
@@ -957,8 +1155,13 @@ impl UsageStore for MemoryStore {
                 billed_to: rec.billed_to,
                 estimated: rec.estimated,
                 recovered,
+                run_id: rec.run_id.clone(),
             });
-        Ok(Added::Counted)
+        Ok(if run_added {
+            Added::Counted
+        } else {
+            Added::CountedWithoutRun
+        })
     }
 }
 
@@ -1483,6 +1686,64 @@ pub fn total_slice(item: &HashMap<String, AttributeValue>) -> UsageSlice {
         cache_write: n_of(item, "cache_write_tokens"),
         calls: n_of(item, "model_calls"),
         cost_usd: f_of(item, "total_cost_usd"),
+    }
+}
+
+/// Features whose calls are made for a run: their spend belongs on run
+/// records ([`run_attribution`]).
+pub const RUN_FEATURES: [&str; 3] = [feature::RUN, feature::FEEDBACK, feature::SECURITY_FIX];
+
+/// How much of a period's run spend reached run records.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunAttribution {
+    /// USD the run features spent in the period.
+    pub run_spend: f64,
+    /// USD added to run records in the period (any feature).
+    pub on_records: f64,
+    /// USD of run features' spend that no run record got, at least 0.
+    pub missing: f64,
+}
+
+impl RunAttribution {
+    /// The share of run spend no record holds, 0 with no run spend.
+    pub fn missing_share(&self) -> f64 {
+        if self.run_spend <= 0.0 {
+            0.0
+        } else {
+            self.missing / self.run_spend
+        }
+    }
+
+    /// Whether the gap is worth saying: more than `share` of the spend and
+    /// at least `min_usd`. A little is expected (a ticket's first calls
+    /// before its record, a restack), a lot means calls are made for runs
+    /// outside any run.
+    pub fn drifted(&self, share: f64, min_usd: f64) -> bool {
+        self.missing >= min_usd && self.missing_share() > share
+    }
+}
+
+/// Compares what the run features spent in a period with what reached run
+/// records, from the period's analytics item. Both sides are counted by the
+/// same transaction per call ([`DynamoStore`]), so a gap is a call made for a
+/// run with no run bound to it, or a run with no record.
+pub fn run_attribution(item: Option<&HashMap<String, AttributeValue>>) -> RunAttribution {
+    let Some(i) = item else {
+        return RunAttribution {
+            run_spend: 0.0,
+            on_records: 0.0,
+            missing: 0.0,
+        };
+    };
+    let run_spend: f64 = RUN_FEATURES
+        .iter()
+        .map(|f| f_of(i, &feature_attr(f, "cost_usd")))
+        .sum();
+    let on_records = f_of(i, RUN_ATTRIBUTED_COST);
+    RunAttribution {
+        run_spend,
+        on_records,
+        missing: (run_spend - on_records).max(0.0),
     }
 }
 
@@ -2262,5 +2523,190 @@ mod tests {
         assert_eq!(tag_plugin("plugin:p1"), Some("p1"));
         assert_eq!(tag_plugin("plugin:"), None);
         assert_eq!(tag_plugin("other"), None);
+    }
+}
+
+#[cfg(test)]
+mod run_attribution_tests {
+    use super::*;
+
+    fn call(out: u64) -> CallUsage {
+        CallUsage {
+            uncached_input: 1_000,
+            cache_read: 20_000,
+            cache_write_5m: 3_000,
+            cache_write_1h: 0,
+            output: out,
+        }
+    }
+
+    fn meter() -> (UsageMeter, Arc<MemoryStore>) {
+        let store = Arc::new(MemoryStore::default());
+        (
+            UsageMeter::with_store("TEAM#1", store.clone()).without_waits(),
+            store,
+        )
+    }
+
+    fn in_run(run: &str) -> Arc<RunAllowance> {
+        Arc::new(RunAllowance::new(100.0).for_run(run))
+    }
+
+    #[tokio::test]
+    async fn a_call_for_a_run_is_on_its_record_exactly_once() {
+        let (meter, store) = meter();
+        store.open_run("R1");
+        with_run_allowance(in_run("R1"), async {
+            meter.record("claude-opus-5-5", &call(500)).await;
+            meter.record("claude-opus-5-5", &call(700)).await;
+        })
+        .await;
+        let t = store.run("R1").unwrap();
+        assert_eq!((t.calls, t.tokens_in, t.tokens_out), (2, 2_000, 1_200));
+        assert_eq!((t.cache_read, t.cache_write), (40_000, 6_000));
+        let expected =
+            call(500).cost_usd("claude-opus-5-5") + call(700).cost_usd("claude-opus-5-5");
+        assert!((t.cost_usd - expected).abs() < 1e-9);
+        // The same call counted again (a retry, a replay of the queued
+        // message) adds nothing to the team or the run.
+        let rec = store.calls.lock().unwrap().first().cloned().unwrap();
+        let again = CallRecord {
+            call_id: rec.call_id.clone(),
+            team_id: rec.team_id.clone(),
+            at_ms: 0,
+            feature: rec.feature.clone(),
+            model: rec.model.clone(),
+            billed_to: rec.billed_to,
+            estimated: false,
+            usage: rec.usage,
+            tag: String::new(),
+            run_id: "R1".into(),
+        };
+        assert_eq!(replay(&*store, &again).await, Ok(Added::AlreadyCounted));
+        assert_eq!(store.run("R1").unwrap().calls, 2);
+        assert_eq!(store.calls.lock().unwrap().len(), 2);
+    }
+
+    /// The reconciliation: the run's record and the team's counters agree
+    /// call for call, whatever became of the step that made the calls.
+    #[tokio::test]
+    async fn runs_and_the_team_agree_for_every_way_a_call_can_end() {
+        let (meter, store) = meter();
+        store.open_run("R1");
+        store.open_run("R2");
+        // A step cut off: its call is recorded by the drop of its in-flight
+        // record, and no end-of-step write ever ran.
+        with_run_allowance(in_run("R1"), async {
+            meter.record_as("run", "claude-opus-5-5", &call(900)).await;
+        })
+        .await;
+        // A helper with no usage of its own (a judge, a comment reply) and a
+        // later message of a run that has ended: both are just calls made in
+        // the run's scope.
+        with_run_allowance(in_run("R1"), async {
+            meter
+                .record_as("feedback", "claude-sonnet-5-5", &call(40))
+                .await;
+        })
+        .await;
+        with_run_allowance(in_run("R2"), async {
+            meter.record_as("run", "claude-sonnet-5-5", &call(60)).await;
+        })
+        .await;
+        // A call made for no run counts for the team alone.
+        meter
+            .record_as("review", "claude-sonnet-5-5", &call(10))
+            .await;
+
+        let calls = store.calls.lock().unwrap().clone();
+        let run_cost: f64 = ["R1", "R2"]
+            .iter()
+            .map(|r| store.run(r).unwrap().cost_usd)
+            .sum();
+        let team_run_cost: f64 = calls
+            .iter()
+            .filter(|c| !c.run_id.is_empty())
+            .map(|c| c.usage.cost_usd(&c.model))
+            .sum();
+        assert!((run_cost - team_run_cost).abs() < 1e-9);
+        assert_eq!(store.run("R1").unwrap().calls, 2);
+        assert_eq!(store.run("R2").unwrap().calls, 1);
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().filter(|c| c.run_id.is_empty()).count() == 1);
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_record_still_counts_for_the_team() {
+        let (meter, store) = meter();
+        with_run_allowance(in_run("GONE"), async {
+            meter.record("claude-opus-5-5", &call(100)).await;
+        })
+        .await;
+        assert!(store.run("GONE").is_none());
+        assert_eq!(store.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_ticket_binds_its_run_once_the_record_is_written() {
+        let (meter, store) = meter();
+        store.open_run("R9");
+        let allowance = Arc::new(RunAllowance::new(100.0));
+        with_run_allowance(allowance, async {
+            assert_eq!(current_run(), "");
+            meter.record("claude-opus-5-5", &call(1)).await;
+            bind_run("R9");
+            assert_eq!(current_run(), "R9");
+            meter.record("claude-opus-5-5", &call(2)).await;
+        })
+        .await;
+        let t = store.run("R9").unwrap();
+        assert_eq!((t.calls, t.tokens_out), (1, 2));
+        // Outside an allowance there is no run to bind.
+        bind_run("R9");
+        assert_eq!(current_run(), "");
+    }
+
+    #[test]
+    fn a_calls_run_id_survives_the_fallback_queue() {
+        let mut rec = CallRecord::now("TEAM#1", "run", "claude-opus-5-5", call(5));
+        assert_eq!(usage_record_message(&rec).get("run_id"), None);
+        rec.run_id = "R1".into();
+        let msg = usage_record_message(&rec);
+        let back: CallRecord = serde_json::from_value(msg).unwrap();
+        assert_eq!(back.run_id, "R1");
+    }
+
+    #[test]
+    fn the_daily_check_names_spend_no_run_record_holds() {
+        let item = |run: f64, fb: f64, on_records: f64| {
+            HashMap::from([
+                (
+                    feature_attr("run", "cost_usd"),
+                    AttributeValue::N(run.to_string()),
+                ),
+                (
+                    feature_attr("feedback", "cost_usd"),
+                    AttributeValue::N(fb.to_string()),
+                ),
+                (
+                    feature_attr("review", "cost_usd"),
+                    AttributeValue::N("500".into()),
+                ),
+                (
+                    RUN_ATTRIBUTED_COST.to_string(),
+                    AttributeValue::N(on_records.to_string()),
+                ),
+            ])
+        };
+        // Review spend is nobody's run: never counted against the records.
+        let ok = run_attribution(Some(&item(100.0, 20.0, 119.0)));
+        assert!((ok.missing - 1.0).abs() < 1e-9 && !ok.drifted(0.05, 1.0));
+        // About half of the run features' spend on no record.
+        let bad = run_attribution(Some(&item(700.0, 160.0, 478.0)));
+        assert!((bad.missing - 382.0).abs() < 1e-9);
+        assert!(bad.drifted(0.05, 1.0));
+        // More on records than the features spent (older records): no gap.
+        assert_eq!(run_attribution(Some(&item(1.0, 0.0, 9.0))).missing, 0.0);
+        assert_eq!(run_attribution(None).missing_share(), 0.0);
     }
 }

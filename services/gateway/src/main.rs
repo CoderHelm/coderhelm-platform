@@ -1813,6 +1813,13 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/2fa/verify", post(routes::sign_in::verify_second_step))
         .route("/google", get(routes::auth::google_login))
         .route("/google/callback", get(routes::auth::google_callback))
+        // A person linking their own Jira account by signing in to
+        // Atlassian (routes::atlassian_link): personal, never the team's.
+        .route("/atlassian-link", get(routes::atlassian_link::start))
+        .route(
+            "/atlassian-link/callback",
+            get(routes::atlassian_link::callback),
+        )
         .route("/github", get(routes::auth::github_login))
         .route("/github/callback", get(routes::auth::github_callback))
         // Microsoft and Okta: OpenID Connect from the gateway (routes::oidc_signin).
