@@ -86,6 +86,12 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "token_spend",
+            "token_spend",
+            json!({"headline": "review spent $12.00 in the last hour", "detail": "A usual hour is $2.00. Most of it: pull request acme_web_7 $9.00 (12 calls).", "link": format!("{APP}/settings/budget/")}),
+            Some("Acme"),
+        ),
+        (
             "support_update",
             "support_update",
             json!({"ticket": "Runs stop after the build step", "note": "Fixed in v0.8.1: update when you can.", "link": format!("{APP}/support/ticket/?id=7")}),

@@ -293,12 +293,16 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         // the message's feature (spawned tasks fall back to "other").
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
+        let subject = message.usage_subject();
         let (_, stopped) = agent::policy::watch_stops(common::usage::with_feature(
             feature,
-            passes::run_ceiling::worked(
-                &state,
-                &ceiling_ref,
-                Box::pin(handle_message(Arc::clone(&state), message)),
+            common::usage::with_subject(
+                subject,
+                passes::run_ceiling::worked(
+                    &state,
+                    &ceiling_ref,
+                    Box::pin(handle_message(Arc::clone(&state), message)),
+                ),
             ),
         ))
         .await;
@@ -852,6 +856,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 unstaled = stale.unstaled,
                 "Stale PR sweep done"
             );
+            // Where the tokens go: each feature's last hour and day against
+            // its own usual, each team once an hour (`passes::token_watch`).
+            passes::token_watch::sweep(&state).await;
             // Duplicate follow-ups: each team at most once an hour, the
             // first tick after a deploy included.
             let dupes = as_sweep(

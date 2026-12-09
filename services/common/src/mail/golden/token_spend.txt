@@ -1,0 +1,15 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: a feature's token spend needs a look
+
+A feature's token spend needs a look
+
+review spent $12.00 in the last hour.
+
+A usual hour is $2.00. Most of it: pull request acme_web_7 $9.00 (12 calls).
+
+Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily ceiling there, or resume it for the day.
+
+See where tokens went: https://helm.example.org/settings/budget/
+
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

@@ -135,6 +135,17 @@ export class EmailStack extends cdk.Stack {
       },
     });
 
+    // A feature spent far more than usual, or paused at its daily ceiling
+    // (team admins and owners).
+    new ses.CfnTemplate(this, "TokenSpendTemplate", {
+      template: {
+        templateName: `${prefix}-token-spend`,
+        subjectPart: "CoderHelm: {{headline}}",
+        htmlPart: fill(TOKEN_SPEND_HTML),
+        textPart: fill(TOKEN_SPEND_TEXT),
+      },
+    });
+
     new ses.CfnTemplate(this, "WeeklySummaryTemplate", {
       template: {
         templateName: `${prefix}-weekly-summary`,
@@ -359,6 +370,23 @@ Every delivery to {{url}} has failed since {{failing_since}} ({{days}} days), so
 Fix the endpoint, turn it back on in Settings, Webhooks, and replay the events it missed (they are kept 14 days).
 
 Open Webhooks: __APP_URL__/settings/webhooks`;
+
+const TOKEN_SPEND_HTML = EMAIL_WRAPPER(`
+  <h1 style="color:#f59e0b;font-size:20px;margin:0 0 16px">{{headline}}</h1>
+  <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">{{detail}}</p>
+  <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
+    Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily ceiling there, or resume it for the day.
+  </p>
+  <a href="__APP_URL__/settings/budget" style="display:inline-block;background:#fff;color:#000;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:8px">See where tokens went</a>
+`);
+
+const TOKEN_SPEND_TEXT = `{{headline}}
+
+{{detail}}
+
+Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily ceiling there, or resume it for the day.
+
+See where tokens went: __APP_URL__/settings/budget`;
 
 const WEEKLY_SUMMARY_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#fff;font-size:20px;margin:0 0 16px">Weekly Summary &mdash; {{org}}</h1>

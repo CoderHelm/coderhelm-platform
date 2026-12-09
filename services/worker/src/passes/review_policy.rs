@@ -4,7 +4,8 @@
 //! replayed by the offline evaluation (`review_policy_eval`):
 //!
 //! 1. One review per head commit: an automatic trigger (push, label, ready)
-//!    for a commit CoderHelm already reviewed returns the existing verdict
+//!    for a commit CoderHelm already reviewed, whichever reviewer build
+//!    wrote the verdict, returns the existing verdict
 //!    ([`start`]); posting takes a conditional claim per (PR, head, trigger
 //!    kind) so two jobs can't both post ([`verdict_claim_sk`]).
 //! 2. Verdict stability: a repeat review on an identical fingerprint (see
@@ -166,8 +167,9 @@ pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewReco
         return Start::Review;
     }
     match review_of_head(records, head) {
-        // An older reviewer build's verdict doesn't stand for this build.
-        Some(r) if super::review_build::other_build(&r.reviewer_build) => Start::Review,
+        // A verdict another reviewer build wrote still stands for this
+        // commit: a deploy never starts a paid review of a commit that was
+        // reviewed (a person's ask does).
         Some(r) => match &r.fingerprint {
             Some(f) if f.description != description => Start::DescriptionChanged,
             _ => Start::ReturnExisting {

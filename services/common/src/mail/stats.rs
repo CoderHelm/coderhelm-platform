@@ -62,6 +62,7 @@ pub fn kind_of(template: &str) -> &'static str {
         "weekly_summary" => "weekly_summary",
         "token_warning"
         | "token_limit_reached"
+        | "token_spend"
         | "knowledge_signin"
         | "reward_check"
         | "reward_frozen"

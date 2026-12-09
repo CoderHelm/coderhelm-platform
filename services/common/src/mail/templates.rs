@@ -716,6 +716,26 @@ pub const TEMPLATES: &[Template] = &[
         install_may_send: true,
     },
     Template {
+        id: "token_spend",
+        // The headline names the feature and the dollars in the body; a
+        // subject names only values that cannot carry words.
+        subject: "a feature's token spend needs a look",
+        subject_by: "",
+        subjects: &[],
+        params: &[
+            p("headline", Kind::Line(120)),
+            p("detail", Kind::Text(500)),
+            p("link", Kind::Link),
+        ],
+        body: &[
+            Part::Para("{headline}."),
+            Part::Para("{detail}"),
+            Part::Para("Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily ceiling there, or resume it for the day."),
+            Part::Button("See where tokens went", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
         id: "webhook_disabled",
         subject: "a webhook endpoint was turned off after {days} days of failures",
         subject_by: "",

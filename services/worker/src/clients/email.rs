@@ -23,6 +23,11 @@ pub enum EmailEvent {
         used_tokens: String,
         limit_tokens: String,
     },
+    /// A feature spent far more than usual, or reached its daily ceiling and
+    /// was paused (`passes::token_watch`). Goes to the team's admins and
+    /// owners only, and is not one an admin can switch off: it says money is
+    /// going out.
+    TokenSpend { headline: String, detail: String },
     /// A webhook endpoint failed for days and was turned off. Goes to the
     /// team's admins and owners only.
     WebhookDisabled {
@@ -37,7 +42,10 @@ pub enum EmailEvent {
 impl EmailEvent {
     /// Only admins and owners get it.
     fn admins_only(&self) -> bool {
-        matches!(self, EmailEvent::WebhookDisabled { .. })
+        matches!(
+            self,
+            EmailEvent::WebhookDisabled { .. } | EmailEvent::TokenSpend { .. }
+        )
     }
 }
 
@@ -87,6 +95,11 @@ pub async fn send_notification(
                 "limit_tokens": limit_tokens,
             })
             .to_string(),
+        ),
+        EmailEvent::TokenSpend { headline, detail } => (
+            "token-spend",
+            "",
+            json!({ "headline": headline, "detail": detail }).to_string(),
         ),
         EmailEvent::WebhookDisabled {
             url,
@@ -140,6 +153,13 @@ pub async fn send_notification(
             relay_params(json!({
                 "month": month, "limit_name": limit_name, "used": used_tokens,
                 "limit": limit_tokens, "link": usage_link,
+            })),
+        ),
+        EmailEvent::TokenSpend { headline, detail } => (
+            "token_spend",
+            relay_params(json!({
+                "headline": headline, "detail": detail,
+                "link": format!("{}/settings/budget/", common::public_urls::app_url_from_env()),
             })),
         ),
         EmailEvent::WebhookDisabled { days, .. } => (

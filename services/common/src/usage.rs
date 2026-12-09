@@ -287,6 +287,24 @@ pub fn current_feature() -> &'static str {
 }
 
 tokio::task_local! {
+    static SUBJECT: String;
+}
+
+/// Run `fut` with every model call inside it also named for `subject`: the
+/// pull request a review is for (`pr_owner/name#12`), the job a message is
+/// about. The hourly rows keep spend per subject, so an alert can say which
+/// run or pull request is spending. A call made for a run is named by its
+/// run when no subject was set.
+pub async fn with_subject<F: std::future::Future>(subject: String, fut: F) -> F::Output {
+    SUBJECT.scope(subject, fut).await
+}
+
+/// The current task's subject, or "".
+pub fn current_subject() -> String {
+    SUBJECT.try_with(|s| s.clone()).unwrap_or_default()
+}
+
+tokio::task_local! {
     static TAG: String;
 }
 
@@ -551,6 +569,17 @@ pub fn periods(now: chrono::DateTime<chrono::Utc>) -> [String; 3] {
     ]
 }
 
+/// The analytics row of the hour `now` is in: `HOUR#2026-12-09T14` (UTC).
+/// It holds the same counters as the day's row, plus the spend by subject
+/// (`by#<feature>#<subject>#cost_usd`), and expires after
+/// [`HOUR_ROW_DAYS`] days.
+pub fn hour_period(now: chrono::DateTime<chrono::Utc>) -> String {
+    format!("HOUR#{}", now.format("%Y-%m-%dT%H"))
+}
+
+/// How long an hourly row is kept.
+pub const HOUR_ROW_DAYS: i64 = 35;
+
 /// A breakdown key part: lowercase letters, digits, `-`, `_`, `.` only.
 fn key_part(s: &str) -> String {
     let k: String = s
@@ -691,6 +720,10 @@ pub struct CallRecord {
     /// helper with no usage of its own all still reach the record, once.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run_id: String,
+    /// What the call was for besides its feature (a pull request, a job), or
+    /// "": the hourly rows count spend per subject (the run when empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
 }
 
 impl CallRecord {
@@ -707,6 +740,19 @@ impl CallRecord {
             usage,
             tag: current_tag(),
             run_id: current_run(),
+            subject: current_subject(),
+        }
+    }
+
+    /// The name this call's spend is kept under on the hourly row: its
+    /// subject, else its run, else nothing.
+    pub fn subject_name(&self) -> String {
+        if !self.subject.is_empty() {
+            self.subject.clone()
+        } else if !self.run_id.is_empty() {
+            format!("run_{}", self.run_id)
+        } else {
+            String::new()
         }
     }
 
@@ -800,6 +846,48 @@ fn expression(
     (format!("ADD {}", parts.join(", ")), names, values)
 }
 
+/// Counters of the spend made outside any feature scope (feature `other`).
+pub const UNATTRIBUTED_COST: &str = "unattributed#cost_usd";
+pub const UNATTRIBUTED_CALLS: &str = "unattributed#calls";
+
+/// The attribute name of what one subject spent under one feature in an
+/// hour: `by#<feature>#<subject>#<field>`.
+pub fn subject_attr(feature: &str, subject: &str, field: &str) -> String {
+    let subject = subject.replace(['/', '#', ' '], "_");
+    format!("by#{}#{}#{field}", key_part(feature), key_part(&subject))
+}
+
+/// The hourly row's update: the call's counters, the spend by subject, and
+/// the row's expiry.
+pub fn hour_expression(
+    rec: &CallRecord,
+    recovered: bool,
+) -> (
+    String,
+    HashMap<String, String>,
+    HashMap<String, AttributeValue>,
+) {
+    let (mut expr, mut names, mut values) = record_expression(rec, recovered);
+    let subject = rec.subject_name();
+    if rec.billed_to == BilledTo::Team && !subject.is_empty() {
+        let cost = rec.usage.cost_usd(&rec.model);
+        for (i, (field, n)) in [("cost_usd", cost_n(cost)), ("calls", "1".to_string())]
+            .into_iter()
+            .enumerate()
+        {
+            let (name, value) = (format!("#s{i}"), format!(":s{i}"));
+            expr.push_str(&format!(", {name} {value}"));
+            names.insert(name, subject_attr(&rec.feature, &subject, field));
+            values.insert(value, AttributeValue::N(n));
+        }
+    }
+    let expires = rec.at().timestamp() + HOUR_ROW_DAYS * 86_400;
+    expr.push_str(" SET #hx = :hx");
+    names.insert("#hx".into(), "expires_at".into());
+    values.insert(":hx".into(), AttributeValue::N(expires.to_string()));
+    (expr, names, values)
+}
+
 /// Calls per period whose usage is an estimate (the reply broke off).
 pub const ESTIMATED_CALLS: &str = "estimated_calls";
 /// Calls per period added later from the fallback queue.
@@ -836,6 +924,23 @@ pub fn record_expression(
             let (name, value) = (format!("#p{i}"), format!(":p{i}"));
             expr.push_str(&format!(", {name} {value}"));
             names.insert(name, plugin_attr(plugin, field));
+            values.insert(value, AttributeValue::N(n));
+        }
+    }
+    // A call made outside any feature scope is still counted everywhere,
+    // and counted here too, so the usage view can show it first.
+    if rec.billed_to == BilledTo::Team && rec.feature == feature::OTHER {
+        let cost = rec.usage.cost_usd(&rec.model);
+        for (i, (attr, n)) in [
+            (UNATTRIBUTED_COST, cost_n(cost)),
+            (UNATTRIBUTED_CALLS, "1".to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (name, value) = (format!("#u{i}"), format!(":u{i}"));
+            expr.push_str(&format!(", {name} {value}"));
+            names.insert(name, attr.to_string());
             values.insert(value, AttributeValue::N(n));
         }
     }
@@ -1000,6 +1105,21 @@ impl DynamoStore {
                 .condition_expression("attribute_exists(run_id)")
                 .set_expression_attribute_names(Some(r_names))
                 .set_expression_attribute_values(Some(r_values))
+                .build()
+                .map_err(|e| e.to_string())?;
+            tx = tx.transact_items(TransactWriteItem::builder().update(update).build());
+        }
+        // The hour's own row, last: what the hourly watcher compares. Its
+        // cancellation can never be the marker's or the run's.
+        {
+            let (h_expr, h_names, h_values) = hour_expression(rec, recovered);
+            let update = Update::builder()
+                .table_name(&self.table)
+                .key("team_id", AttributeValue::S(rec.team_id.clone()))
+                .key("period", AttributeValue::S(hour_period(rec.at())))
+                .update_expression(h_expr)
+                .set_expression_attribute_names(Some(h_names))
+                .set_expression_attribute_values(Some(h_values))
                 .build()
                 .map_err(|e| e.to_string())?;
             tx = tx.transact_items(TransactWriteItem::builder().update(update).build());
@@ -1263,6 +1383,13 @@ async fn replay_with(
 #[async_trait::async_trait]
 pub trait LimitCheck: Send + Sync {
     async fn reached(&self, team_id: &str) -> Option<String>;
+
+    /// Whether the team's automatic work under `feature` is paused today
+    /// (its daily ceiling was reached and nobody resumed it): the reason.
+    /// Asked before every call that is not a person's own ask.
+    async fn feature_paused(&self, _team_id: &str, _feature: &str) -> Option<String> {
+        None
+    }
 }
 
 static LIMITS: OnceLock<Arc<dyn LimitCheck>> = OnceLock::new();
@@ -1400,6 +1527,16 @@ impl UsageMeter {
         let Some(check) = check else {
             return Ok(());
         };
+        if crate::token_watch::pausable(current_feature()) {
+            if let Some(reason) = check.feature_paused(&self.team_id, current_feature()).await {
+                warn!(team_id = %self.team_id, feature = current_feature(), %reason,
+                    "Model call refused: the feature is paused for the day");
+                return Err(crate::model_retry::ModelCallError::new(
+                    crate::model_retry::ModelErrorKind::LimitReached,
+                    reason,
+                ));
+            }
+        }
         match check.reached(&self.team_id).await {
             None => Ok(()),
             Some(reason) => {
@@ -2581,6 +2718,7 @@ mod run_attribution_tests {
             usage: rec.usage,
             tag: String::new(),
             run_id: "R1".into(),
+            subject: String::new(),
         };
         assert_eq!(replay(&*store, &again).await, Ok(Added::AlreadyCounted));
         assert_eq!(store.run("R1").unwrap().calls, 2);

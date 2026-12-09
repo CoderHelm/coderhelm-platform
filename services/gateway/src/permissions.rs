@@ -871,7 +871,7 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "Set the token limit",
         min_role: "admin",
-        handlers: &["api::update_budget"],
+        handlers: &["api::update_budget", "usage_where::put_watch"],
     },
     Capability {
         key: "support",
