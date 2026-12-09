@@ -681,6 +681,42 @@ pub fn lockfile_generators(tree: &[String]) -> Vec<Generator> {
         .collect()
 }
 
+/// Every tool of the repository that writes files: its lockfiles' package
+/// managers ([`lockfile_generators`]) and its own generators ([`detect`]).
+pub fn tools_in(repo: &RepoFiles) -> Vec<Generator> {
+    let mut out = lockfile_generators(&repo.tree);
+    out.extend(detect(repo));
+    out
+}
+
+/// The tool that writes `path`, when one of `tools` names it among its
+/// outputs ([`names_output`]). Such a file is its tool's to write: two
+/// versions of it are never merged line by line, and no model is asked
+/// about it.
+pub fn writer_of<'a>(tools: &'a [Generator], path: &str) -> Option<&'a Generator> {
+    tools.iter().find(|g| names_output(g, path))
+}
+
+/// Whether `g` names `path` among the files it writes: an output that is a
+/// file (`src/lib/sanity.types.ts`, `**/sanity.types.ts`, a lockfile), never
+/// one that is only a folder (`src/gql/`, a buf `out`) or a wildcard for the
+/// file's name. A person's file can sit in a generator's folder
+/// (graphql-codegen's `near-operation-file` preset writes beside the
+/// operations), and a merge that took the base's version of it for a tool
+/// that never writes it would drop the branch's work.
+pub fn names_output(g: &Generator, path: &str) -> bool {
+    g.outputs
+        .iter()
+        .any(|o| names_a_file(o) && glob_match(o, path))
+}
+
+/// An output glob whose last part is a file's own name.
+fn names_a_file(glob: &str) -> bool {
+    let g = glob.trim();
+    let name = g.rsplit('/').next().unwrap_or(g);
+    !name.is_empty() && !name.contains(['*', '?'])
+}
+
 /// The changed files a lockfile generator answers to: a manifest it reads
 /// (a `!dir/**` input leaves a nested lockfile's folder out), or the
 /// lockfile itself, edited by hand.
@@ -1262,6 +1298,16 @@ pub async fn load(github: &GitHubClient, owner: &str, repo: &str, git_ref: &str)
     RepoFiles { tree, files }
 }
 
+/// [`tools_in`] the repository as `git_ref` has it.
+pub(crate) async fn tools(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Vec<Generator> {
+    tools_in(&load(github, owner, repo, git_ref).await)
+}
+
 /// What a sandbox run of a generator came to.
 #[derive(Clone)]
 enum Ran {
@@ -1287,7 +1333,7 @@ struct Network<'a> {
 }
 
 async fn run_in_sandbox(
-    w: &Work<'_>,
+    w: &LockWork<'_>,
     g: &Generator,
     cmd: &str,
     env: &[(String, String)],
@@ -1594,31 +1640,23 @@ async fn regenerate(
     };
     let mut shared_run: Option<Ran> = None;
     let mut problems = Vec::new();
+    let sandbox = sandbox_work(w);
     for (i, (g, inputs)) in hits.into_iter().enumerate() {
-        let ran = match (&scripts_cmd, is_script(&g)) {
-            _ if verified => {
-                notes.push(format!(
-                    "`{}` already ran with this work; nothing it reads changed since",
-                    g.name
-                ));
-                settled.extend(g.outputs.iter().cloned());
-                continue;
-            }
-            (Some(cmd), true) => match &shared_run {
-                // The shared run already counted its files.
-                Some(Ran::Regenerated(_)) => Ran::Regenerated(Vec::new()),
-                Some(other) => other.clone(),
-                None => {
-                    let r = run_in_sandbox(w, &g, cmd, &env, &net, attempt * 10 + i).await;
-                    shared_run = Some(r.clone());
-                    r
-                }
-            },
-            _ => {
-                let cmd = sandbox_command(&repo.tree, &g);
-                run_in_sandbox(w, &g, &cmd, &env, &net, attempt * 10 + i).await
-            }
+        if verified {
+            notes.push(format!(
+                "`{}` already ran with this work; nothing it reads changed since",
+                g.name
+            ));
+            settled.extend(g.outputs.iter().cloned());
+            continue;
+        }
+        let build = Build {
+            repo: &repo,
+            scripts_cmd: &scripts_cmd,
+            env: &env,
+            net: &net,
         };
+        let ran = run_generator(&sandbox, &g, &build, &mut shared_run, attempt * 10 + i).await;
         match ran {
             Ran::Blocked(f) => return Some(Pass::Blocked(f)),
             Ran::OutOfTime => return Some(Pass::OutOfTime),
@@ -1742,6 +1780,58 @@ async fn regenerate(
     // typed copy) has nothing settled.
     settled.retain(|o| !problems.iter().any(|(g, _, _)| g.outputs.contains(o)));
     Some(Pass::Problems(problems))
+}
+
+/// What a generator's build runs with: the repository's files, the worker's
+/// codegen command for package scripts, the public codegen environment and
+/// the hosts the build may reach.
+struct Build<'a> {
+    repo: &'a RepoFiles,
+    scripts_cmd: &'a Option<String>,
+    env: &'a [(String, String)],
+    net: &'a Network<'a>,
+}
+
+/// One generator's run in the sandbox. Package-script generators run
+/// through the worker's codegen command, once for all of them (`shared`:
+/// the first run counts the files, the others read its outcome); any other
+/// runs its own command.
+async fn run_generator(
+    w: &LockWork<'_>,
+    g: &Generator,
+    b: &Build<'_>,
+    shared: &mut Option<Ran>,
+    attempt: usize,
+) -> Ran {
+    match (b.scripts_cmd, is_script(g)) {
+        (Some(cmd), true) => match shared {
+            // The shared run already counted its files.
+            Some(Ran::Regenerated(_)) => Ran::Regenerated(Vec::new()),
+            Some(other) => other.clone(),
+            None => {
+                let r = run_in_sandbox(w, g, cmd, b.env, b.net, attempt).await;
+                *shared = Some(r.clone());
+                r
+            }
+        },
+        _ => {
+            let cmd = sandbox_command(&b.repo.tree, g);
+            run_in_sandbox(w, g, &cmd, b.env, b.net, attempt).await
+        }
+    }
+}
+
+/// What a sandbox build needs of a plan round's work.
+fn sandbox_work<'a>(w: &Work<'a>) -> LockWork<'a> {
+    LockWork {
+        state: w.state,
+        msg: w.msg,
+        github: w.github,
+        branch: w.branch,
+        run_id: w.run_id,
+        deadline: w.deadline,
+        provider: w.provider,
+    }
 }
 
 /// Keeps on the run which public values codegen was missing, for the run
@@ -2200,23 +2290,12 @@ pub(crate) async fn run_lock_repair(
 /// package manager in the sandbox and committed on `w.branch`. Says why
 /// when nothing could run; never an error.
 pub(crate) async fn repair_lockfiles(w: &Work<'_>, nonce: usize) -> LockRepair {
-    repair_lockfiles_with(
-        &LockWork {
-            state: w.state,
-            msg: w.msg,
-            github: w.github,
-            branch: w.branch,
-            run_id: w.run_id,
-            deadline: w.deadline,
-            provider: w.provider,
-        },
-        nonce,
-    )
-    .await
+    repair_lockfiles_with(&sandbox_work(w), nonce).await
 }
 
-/// What a lockfile repair needs of a run: less than a whole [`Work`], so
-/// a path with no plan in hand (a stopped run's pull request) can call it.
+/// What a sandbox build needs of a run: less than a whole [`Work`], so a
+/// path with no plan in hand (a stopped run's pull request, a merge of the
+/// base) can run one.
 pub(crate) struct LockWork<'a> {
     pub state: &'a crate::WorkerState,
     pub msg: &'a crate::models::TicketMessage,
@@ -2239,13 +2318,30 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
     else {
         return LockRepair::default();
     };
+    write_lockfiles(w, &tools, &cmd, nonce).await
+}
+
+/// Writes `tools`' lockfiles with their package managers in one sandbox
+/// build (`cmd`) and commits the ones that changed, as one commit. The
+/// team's agent permissions are asked first.
+async fn write_lockfiles(
+    w: &LockWork<'_>,
+    tools: &[common::upgrade_notes::LockTool],
+    cmd: &str,
+    nonce: usize,
+) -> LockRepair {
+    let state = w.state;
+    if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
+        return LockRepair::not_run("no sandbox is set up");
+    }
+    let (owner, name) = (&w.msg.repo_owner, &w.msg.repo_name);
     let gate = crate::agent::policy::gate(
         state,
         w.provider.scope.ctx(common::agent_policy::Agent::Coder),
         w.deadline,
     );
     match gate
-        .check_command(&cmd, "Regenerate the lockfiles with their package managers")
+        .check_command(cmd, "Regenerate the lockfiles with their package managers")
         .await
     {
         common::agent_policy::Outcome::Run { .. } => {}
@@ -2263,7 +2359,7 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
         &state.config.sandbox_project_name,
     )
     .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
-    .with_generator_hosts(hosts, vec![cmd.clone()]);
+    .with_generator_hosts(hosts, vec![cmd.to_string()]);
     let node = super::detect_node_version(w.github, owner, name, w.branch).await;
     let conventions = super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;
     let message = conventions.commit_message(
@@ -2283,8 +2379,8 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
             nonce: 700 + nonce,
             message: &message,
         },
-        &tools,
-        &cmd,
+        tools,
+        cmd,
     )
     .await;
     info!(
@@ -2296,6 +2392,197 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
         "Lockfile repair"
     );
     rep
+}
+
+// ── After a merge of the base: the files their tools write ──────────────────
+
+/// What writing a merge's tool-written files again came to. The merge took
+/// the base's version of each (`pr::merge_plan`, `Regenerate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rewritten {
+    /// Files their tool wrote again, committed on the branch.
+    pub written: Vec<String>,
+    /// Files their tool ran on and left as the base has them.
+    pub unchanged: Vec<String>,
+    /// Files no tool wrote here, each with why: the base's version stands,
+    /// and the pull request's checks show whether it fits.
+    pub left: Vec<(String, String)>,
+}
+
+impl Rewritten {
+    /// A lockfile build's outcome ([`LockRepair`]) for the lockfiles it
+    /// was asked to write.
+    pub fn locks(&mut self, asked: &[String], rep: &LockRepair) {
+        for lock in asked {
+            if rep.written.contains(lock) {
+                self.written.push(lock.clone());
+            } else if rep.clean.contains(lock) {
+                self.unchanged.push(lock.clone());
+            } else {
+                let why = rep
+                    .failed
+                    .iter()
+                    .find(|(l, _)| l == lock)
+                    .map(|(_, why)| why.clone())
+                    .or_else(|| rep.not_run.clone())
+                    .unwrap_or_else(|| "its package manager gave no result".to_string());
+                self.left.push((lock.clone(), why));
+            }
+        }
+    }
+
+    /// A generator ran to its end for the files `its` it writes: the ones
+    /// among the files its build `changed` were written again, the others
+    /// it left as they are.
+    pub fn ran(&mut self, its: &[String], changed: &[String]) {
+        for p in its {
+            let seen = normalize_path(p);
+            if changed.iter().any(|c| normalize_path(c) == seen) {
+                self.written.push(p.clone());
+            } else {
+                self.unchanged.push(p.clone());
+            }
+        }
+    }
+
+    /// A generator did not run to its end for the files `its` it writes.
+    pub fn not_written(&mut self, its: &[String], why: &str) {
+        self.left
+            .extend(its.iter().map(|p| (p.clone(), why.to_string())));
+    }
+
+    /// One line for the run page: what the merge did with the files a
+    /// tool writes.
+    pub fn note(&self, base: &str) -> String {
+        let mut parts = Vec::new();
+        if !self.written.is_empty() {
+            parts.push(format!(
+                "{} written again by {} and committed",
+                list(&self.written, 6),
+                if self.written.len() == 1 {
+                    "its own tool"
+                } else {
+                    "their own tools"
+                },
+            ));
+        }
+        if !self.unchanged.is_empty() {
+            parts.push(format!(
+                "{} left as `{base}` has {} by {}",
+                list(&self.unchanged, 6),
+                if self.unchanged.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+                if self.unchanged.len() == 1 {
+                    "its own tool, which ran and changed nothing"
+                } else {
+                    "their own tools, which ran and changed nothing"
+                },
+            ));
+        }
+        for (path, why) in &self.left {
+            parts.push(format!(
+                "`{path}` as `{base}` has it, not written again here ({}); the pull request's \
+                 checks show whether it fits the merged work",
+                common::truncate_str(why.lines().next().unwrap_or(why).trim(), 200)
+            ));
+        }
+        format!(
+            "The merge of `{base}` took `{base}`'s version of the files a tool writes, never a \
+             model's merge of them: {}.",
+            parts.join("; ")
+        )
+    }
+}
+
+/// The build numbers of a merge's rewrite in its run (its S3 keys), apart
+/// from the generator check's and the lockfile repairs'.
+const MERGE_BUILD: usize = 60;
+
+/// After a conflicted merge of the base took the base's version of `paths`
+/// (the files a tool writes): each is written again by its tool in the
+/// sandbox, at the merged head, and what the tool wrote is committed.
+/// Lockfiles first, each by its package manager, so a generator's install
+/// reads a lockfile that fits the merged manifests; then the repository's
+/// own generators. What can't be written here is said with why and stands
+/// as the base has it; never an error, and never a model.
+pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> Rewritten {
+    let mut out = Rewritten::default();
+    if paths.is_empty() {
+        return out;
+    }
+    let (owner, name) = (&w.msg.repo_owner, &w.msg.repo_name);
+    let repo = load(w.github, owner, name, w.branch).await;
+    let locks: Vec<common::upgrade_notes::LockTool> = common::upgrade_notes::lock_tools(&repo.tree)
+        .into_iter()
+        .filter(|t| paths.contains(&t.lockfile))
+        .collect();
+    if !locks.is_empty() {
+        let asked: Vec<String> = locks.iter().map(|t| t.lockfile.clone()).collect();
+        let cmd = common::lockfile_sync::repair_command(&locks);
+        let rep = write_lockfiles(w, &locks, &cmd, MERGE_BUILD).await;
+        out.locks(&asked, &rep);
+    }
+    let gens = detect(&repo);
+    let writes = |g: &Generator| -> Vec<String> {
+        paths
+            .iter()
+            .filter(|p| names_output(g, p))
+            .cloned()
+            .collect()
+    };
+    if gens.iter().any(|g| !writes(g).is_empty()) {
+        let scripts_cmd = super::detect_codegen_command(w.github, owner, name, w.branch).await;
+        let env = super::load_codegen_env(w.state, &w.msg.team_id, owner, name).await;
+        let hosts = required_hosts(&repo, &env);
+        let cmds = generator_commands(&repo);
+        let net = Network {
+            hosts: &hosts,
+            cmds: &cmds,
+        };
+        let build = Build {
+            repo: &repo,
+            scripts_cmd: &scripts_cmd,
+            env: &env,
+            net: &net,
+        };
+        let mut shared: Option<Ran> = None;
+        // Every file the builds changed: a shared run names its files once.
+        let mut changed: Vec<String> = Vec::new();
+        let mut ran_for: Vec<Vec<String>> = Vec::new();
+        for (i, g) in gens.iter().enumerate() {
+            let its = writes(g);
+            if its.is_empty() {
+                continue;
+            }
+            match run_generator(w, g, &build, &mut shared, MERGE_BUILD + 1 + i).await {
+                Ran::Regenerated(files) => {
+                    changed.extend(files);
+                    ran_for.push(its);
+                }
+                Ran::Failed(why, _) => out.not_written(&its, &format!("`{}`: {why}", g.name)),
+                Ran::Blocked(f) => out.not_written(&its, &f.reason()),
+                Ran::OutOfTime => out.not_written(
+                    &its,
+                    "this step had too little time left for a sandbox build",
+                ),
+                Ran::NotRun(why) => out.not_written(&its, &why),
+            }
+        }
+        for its in &ran_for {
+            out.ran(its, &changed);
+        }
+    }
+    // A path no tool writes at the merged head (its generator went with
+    // the base's changes): the base's version is what there is.
+    let said = |p: &String| {
+        out.written.contains(p) || out.unchanged.contains(p) || out.left.iter().any(|(l, _)| l == p)
+    };
+    let unsaid: Vec<String> = paths.iter().filter(|p| !said(p)).cloned().collect();
+    out.not_written(&unsaid, "no tool of the merged repository writes it");
+    out
 }
 
 /// The registries a lockfile's package manager reads.
@@ -2324,6 +2611,49 @@ mod tests {
 
     fn changed(p: &[&str]) -> Vec<String> {
         p.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A conflicted merge hands a file to its tool only when the tool names
+    /// it: a lockfile, a file a generator's config names. A folder a
+    /// generator writes into never claims a person's file in it: the merge
+    /// would take the base's version of that file, and the tool would never
+    /// write the branch's work back.
+    #[test]
+    fn a_tool_claims_only_the_files_it_names() {
+        let yml = "schema: schema.graphql\ndocuments: \"src/**/*.graphql\"\ngenerates:\n  src/:\n    preset: near-operation-file\n    presetConfig:\n      extension: .generated.ts\n  src/gql/types.ts:\n    plugins:\n      - typescript\n";
+        let tools = tools_in(&repo(
+            &[("codegen.yml", yml)],
+            &["package.json", "pnpm-lock.yaml", "src/cart/cart.tsx"],
+        ));
+        let by = |p: &str| writer_of(&tools, p).map(|g| g.name.clone());
+        assert_eq!(
+            by("pnpm-lock.yaml").as_deref(),
+            Some("pnpm lockfile `pnpm-lock.yaml`")
+        );
+        assert_eq!(by("src/gql/types.ts").as_deref(), Some("graphql-codegen"));
+        // The preset writes beside the operations, under `src/`: a person's
+        // file there is the merge's, never the tool's.
+        assert_eq!(by("src/cart/cart.tsx"), None);
+        assert_eq!(by("package.json"), None);
+        // A wildcard for the file's name, or a folder, names no file.
+        let g = Generator {
+            kind: GenKind::OpenApi,
+            name: "orval".into(),
+            command: "npx orval".into(),
+            inputs: Vec::new(),
+            outputs: vec![
+                "src/api/*.ts".into(),
+                "gen/**".into(),
+                "out/".into(),
+                "src/api/client.ts".into(),
+                "apps/web/**/sanity.types.ts".into(),
+            ],
+        };
+        assert!(names_output(&g, "src/api/client.ts"));
+        assert!(names_output(&g, "apps/web/src/lib/sanity.types.ts"));
+        for p in ["src/api/cart.ts", "gen/models/cart.ts", "out/cart.ts"] {
+            assert!(!names_output(&g, p), "{p}");
+        }
     }
 
     /// A security fix's manifest change, or a lockfile changed by hand,

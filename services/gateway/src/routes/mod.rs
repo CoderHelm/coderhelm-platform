@@ -6,6 +6,9 @@ pub mod analytics;
 pub mod api;
 pub mod api_keys;
 pub mod app_map;
+pub mod atlassian_link;
+#[cfg(test)]
+mod atlassian_link_flows;
 pub mod auth;
 pub mod banners;
 pub mod brain;

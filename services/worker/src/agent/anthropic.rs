@@ -443,6 +443,66 @@ impl MessagesResponse {
             "The model declined this request (refusal, category: {category})."
         ))
     }
+
+    /// Why the model stopped writing this reply.
+    fn stop(&self) -> StopReason {
+        StopReason::of(self.stop_reason.as_deref())
+    }
+}
+
+/// Why the model stopped writing a reply (the API's `stop_reason`), as a
+/// value a caller decides on. It used to be a line in the log: a reply cut
+/// at the output limit read like any other answer, and its caller checked
+/// the half it got and asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// It finished (`end_turn`).
+    EndTurn,
+    /// It reached the request's output limit (`max_tokens`): the end of the
+    /// reply is missing.
+    MaxTokens,
+    /// It wrote one of the request's stop sequences (`stop_sequence`).
+    StopSequence,
+    /// It asked for a tool (`tool_use`).
+    ToolUse,
+    /// It paused a long turn that can be resumed (`pause_turn`).
+    PauseTurn,
+    /// It declined the request (`refusal`).
+    Refusal,
+    /// It reached the model's context window
+    /// (`model_context_window_exceeded`): the end of the reply is missing.
+    ContextWindow,
+    /// None was given, or one this release doesn't name.
+    Unknown,
+}
+
+impl StopReason {
+    /// The typed reason for the API's word.
+    pub fn of(raw: Option<&str>) -> StopReason {
+        match raw {
+            Some("end_turn") => StopReason::EndTurn,
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("stop_sequence") => StopReason::StopSequence,
+            Some("tool_use") => StopReason::ToolUse,
+            Some("pause_turn") => StopReason::PauseTurn,
+            Some("refusal") => StopReason::Refusal,
+            Some("model_context_window_exceeded") => StopReason::ContextWindow,
+            _ => StopReason::Unknown,
+        }
+    }
+
+    /// The reply was cut before its end: at the request's output limit or
+    /// the model's context window.
+    pub fn cut(self) -> bool {
+        matches!(self, StopReason::MaxTokens | StopReason::ContextWindow)
+    }
+}
+
+/// A tool loop's answer, with why the model stopped writing its last reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub text: String,
+    pub stop: StopReason,
 }
 
 /// The usage a response carries, for logs. What is counted (the team's
@@ -741,6 +801,8 @@ fn json_output_config(base: Option<Value>, schema: &Value) -> Value {
 }
 
 /// Agentic tool-use loop. Equivalent to `converse_with_opts` for Bedrock.
+/// The answer comes with why the model stopped writing its last reply
+/// ([`Answer`]): a caller whose answer must be whole reads it.
 #[allow(clippy::too_many_arguments)]
 pub async fn converse_tool_loop(
     client: &AnthropicClient,
@@ -758,7 +820,7 @@ pub async fn converse_tool_loop(
     observer: Option<&dyn super::llm::LoopObserver>,
     mut conversation_log: Option<&mut Vec<Value>>,
     form: super::llm::AnswerForm,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Answer, Box<dyn std::error::Error + Send + Sync>> {
     let family = ModelFamily::of(model_id);
     // Cache breakpoint on the last tool: caches the tool definitions, which
     // render before the system prompt.
@@ -832,7 +894,10 @@ pub async fn converse_tool_loop(
             if remaining < 30 {
                 // Hard stop — not enough time even for one more API call
                 warn!("Deadline imminent (<30s), forcing exit");
-                return Ok(TIMED_OUT_REPLY.to_string());
+                return Ok(Answer {
+                    text: TIMED_OUT_REPLY.to_string(),
+                    stop: StopReason::Unknown,
+                });
             } else if remaining < 120 && !deadline_warned {
                 deadline_warned = true;
                 warn!(
@@ -943,6 +1008,27 @@ pub async fn converse_tool_loop(
             })
             .collect();
 
+        // An answer that is used whole or not at all (`AnswerForm::Whole`)
+        // and was cut is never taken again and never continued: it goes
+        // back as it stopped, with why, and its caller refuses it.
+        if form == super::llm::AnswerForm::Whole && response.stop().cut() {
+            warn!(
+                max_tokens,
+                output_tokens = response.usage.output_tokens,
+                "A whole answer stopped at the output limit: returned as cut, not taken again"
+            );
+            log_answer(
+                conversation_log.as_deref_mut(),
+                (turns, call),
+                (&asked_at, &answered_at),
+                &response,
+            );
+            return Ok(Answer {
+                text: text_of(&blocks),
+                stop: response.stop(),
+            });
+        }
+
         if let Some(cut) = cut_before_acting(
             &blocks,
             response.stop_reason.as_deref(),
@@ -1007,25 +1093,17 @@ pub async fn converse_tool_loop(
                 );
             }
             // Log the final assistant response
-            if let Some(ref mut log) = conversation_log {
-                log.push(json!({
-                    "turn": turns,
-                    "call": call,
-                    "role": "assistant",
-                    "started_at": asked_at,
-                    "ended_at": answered_at,
-                    "content": response.content,
-                    "usage": {
-                        "input_tokens": response.usage.input_tokens,
-                        "output_tokens": response.usage.output_tokens,
-                        "cache_read": response.usage.cache_read_input_tokens,
-                        "cache_write": response.usage.cache_creation_input_tokens
-                    },
-                    "stop_reason": response.stop_reason
-                }));
-            }
+            log_answer(
+                conversation_log.as_deref_mut(),
+                (turns, call),
+                (&asked_at, &answered_at),
+                &response,
+            );
             let text = extract_text(&blocks)?;
-            return Ok(super::llm::stitch(&written, &text));
+            return Ok(Answer {
+                text: super::llm::stitch(&written, &text),
+                stop: response.stop(),
+            });
         }
 
         // What the agent said before its calls: the "why" on an approval card.
@@ -1326,6 +1404,34 @@ pub(crate) const TOOLS_OFF_NOTE: &str =
     "[SYSTEM NOTE] You have used every tool step. Tools are now off. \
      Write your final answer NOW, in exactly the format you were asked for, using what you have \
      already learned. Where something is still unknown, say so in the answer instead of guessing.";
+
+/// A call's last assistant reply, as the conversation log keeps it: its
+/// turn and call, when it was asked and answered, and its stop reason.
+fn log_answer(
+    log: Option<&mut Vec<Value>>,
+    (turn, call): (usize, usize),
+    (asked_at, answered_at): (&str, &str),
+    response: &MessagesResponse,
+) {
+    let Some(log) = log else {
+        return;
+    };
+    log.push(json!({
+        "turn": turn,
+        "call": call,
+        "role": "assistant",
+        "started_at": asked_at,
+        "ended_at": answered_at,
+        "content": response.content,
+        "usage": {
+            "input_tokens": response.usage.input_tokens,
+            "output_tokens": response.usage.output_tokens,
+            "cache_read": response.usage.cache_read_input_tokens,
+            "cache_write": response.usage.cache_creation_input_tokens
+        },
+        "stop_reason": response.stop_reason
+    }));
+}
 
 /// The 1-based index of the model call about to start in `log`: one more
 /// than the calls already in it.
@@ -2471,6 +2577,7 @@ mod accounting_tests {
             super::super::llm::AnswerForm::Auto,
         )
         .await
+        .map(|a| a.text)
     }
 
     fn roles(log: &[Value]) -> Vec<String> {
@@ -2798,6 +2905,127 @@ mod accounting_tests {
             super::super::llm::AnswerForm::Auto,
         )
         .await
+        .map(|a| a.text)
+    }
+
+    /// A model writing the lines of one merge hunk, as `pr`'s hunk merge
+    /// asks: no tools, one turn, an answer used whole or not at all.
+    async fn whole_answer(
+        replies: Vec<String>,
+    ) -> (
+        Result<Answer, Box<dyn std::error::Error + Send + Sync>>,
+        usize,
+    ) {
+        let (url, bodies) = server(replies).await;
+        let (meter, _) = UsageMeter::memory("team-1");
+        let client = AnthropicClient::new("k".into(), meter).at(&url);
+        let gate = common::agent_policy::Gate::new(
+            Arc::new(common::agent_policy::store::MemStore::new()),
+            common::agent_policy::GateCtx::new("t", common::agent_policy::Agent::Coder),
+        );
+        let mut messages = vec![(
+            "user".to_string(),
+            vec![json!({"type":"text","text":"merge this hunk"})],
+        )];
+        let mut usage = TokenUsage::default();
+        let out = converse_tool_loop(
+            &client,
+            "claude-opus-5-5",
+            "You resolve one merge conflict.",
+            &mut messages,
+            &[],
+            &Files,
+            &gate,
+            &mut usage,
+            1,
+            64,
+            None,
+            None,
+            None,
+            None,
+            super::super::llm::AnswerForm::Whole,
+        )
+        .await;
+        let asked = bodies.lock().unwrap().len();
+        (out, asked)
+    }
+
+    /// A reply of `text` that stopped for `stop`.
+    fn text_turn(text: &str, stop: &str) -> String {
+        let mut events = vec![start(900, 0, 0, 0)];
+        if !text.is_empty() {
+            events.extend([
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                json!({"type":"content_block_stop","index":0}),
+            ]);
+        }
+        events.extend([
+            json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":64}}),
+            json!({"type":"message_stop"}),
+        ]);
+        sse(&events)
+    }
+
+    /// The stop reason reaches the caller as a value, for every word the
+    /// API has for it.
+    #[test]
+    fn the_stop_reason_is_a_typed_value() {
+        for (raw, typed, cut) in [
+            ("end_turn", StopReason::EndTurn, false),
+            ("max_tokens", StopReason::MaxTokens, true),
+            ("stop_sequence", StopReason::StopSequence, false),
+            ("tool_use", StopReason::ToolUse, false),
+            ("pause_turn", StopReason::PauseTurn, false),
+            ("refusal", StopReason::Refusal, false),
+            (
+                "model_context_window_exceeded",
+                StopReason::ContextWindow,
+                true,
+            ),
+            ("something_new", StopReason::Unknown, false),
+        ] {
+            assert_eq!(StopReason::of(Some(raw)), typed, "{raw}");
+            assert_eq!(typed.cut(), cut, "{raw}");
+        }
+        assert_eq!(StopReason::of(None), StopReason::Unknown);
+        // A response carries it from the API's own field.
+        let cut: MessagesResponse = serde_json::from_value(json!({
+            "content": [], "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+        .unwrap();
+        assert_eq!(cut.stop(), StopReason::MaxTokens);
+    }
+
+    /// A loop's answer says why its last reply stopped, and an answer that
+    /// must be whole comes back cut after one request: never taken again,
+    /// never continued, whatever it had written.
+    #[tokio::test]
+    async fn a_whole_answer_cut_at_the_output_limit_comes_back_typed_after_one_request() {
+        let (out, asked) = whole_answer(vec![text_turn("line one\nline tw", "max_tokens")]).await;
+        let answer = out.expect("an answer, typed");
+        assert_eq!(answer.stop, StopReason::MaxTokens);
+        assert!(answer.stop.cut());
+        assert_eq!(answer.text, "line one\nline tw");
+        assert_eq!(asked, 1, "a cut whole answer was asked for again");
+
+        // One that only thought to the limit wrote nothing: still one
+        // request, still cut.
+        let (out, asked) = whole_answer(vec![text_turn("", "max_tokens")]).await;
+        let answer = out.expect("an answer, typed");
+        assert_eq!(
+            (answer.text.as_str(), answer.stop),
+            ("", StopReason::MaxTokens)
+        );
+        assert_eq!(asked, 1);
+
+        // A finished reply is whole.
+        let (out, asked) = whole_answer(vec![text_turn("line one\n", "end_turn")]).await;
+        let answer = out.expect("an answer");
+        assert_eq!(answer.stop, StopReason::EndTurn);
+        assert!(!answer.stop.cut());
+        assert_eq!((answer.text.as_str(), asked), ("line one\n", 1));
     }
 
     /// The analytics month item after these calls: each record's ADD
