@@ -279,7 +279,7 @@ async fn maintain(state: &WorkerState, team: &str, report: &mut Report) {
     if fresh && !rescoring {
         return;
     }
-    let since = (now - chrono::Duration::days(WINDOW_DAYS)).to_rfc3339();
+    let since = read_since(now, rescoring);
     let mut events = match st.events_since(team, &since).await {
         Ok(e) => e,
         Err(e) => {
@@ -308,6 +308,17 @@ async fn maintain(state: &WorkerState, team: &str, report: &mut Report) {
     retire_losers(&st, team, &rows, report).await;
     check_independently(state, &st, team, &results, &events, now, report).await;
     propose_variants(state, &st, team, &rows, now, report).await;
+}
+
+/// Where the sweep's reading of events starts. The strategy records only
+/// need the settling window, but the re-score rebuilds counters that are
+/// lifetime totals, so it reads every event that is kept.
+fn read_since(now: chrono::DateTime<chrono::Utc>, rescoring: bool) -> String {
+    if rescoring {
+        String::new()
+    } else {
+        (now - chrono::Duration::days(WINDOW_DAYS)).to_rfc3339()
+    }
 }
 
 /// A run that stopped to ask a person (a reason on the human-only list)
@@ -937,6 +948,15 @@ fn first_json(text: &str) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rescore_reads_every_kept_event_and_the_sweep_only_the_window() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(read_since(now, true), "");
+        assert!(read_since(now, false).starts_with("2026-08-11"));
+    }
 
     #[test]
     fn kinds_of_work_are_few_and_stable() {
