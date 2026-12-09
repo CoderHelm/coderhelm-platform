@@ -2118,10 +2118,17 @@ fn github_not_set_up(state: &AppState, step: &'static str) -> Option<Response> {
 /// (routes::link_intent), so the callback comes back to that page.
 pub async fn github_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<GithubLoginQuery>,
 ) -> Response {
+    // A personal link needs the person's session at the start, where the
+    // click from the dashboard still carries it; without one the person signs
+    // in and the link carries on (never an error page).
+    if let Some(r) = user_link_needs_sign_in(&state, &headers, &q) {
+        return r;
+    }
     if !own_github_client(&state) && super::github_hybrid::available() {
-        return super::github_hybrid::start(&state, &q).await;
+        return super::github_hybrid::start(&state, &headers, &q).await;
     }
     if let Some(r) = github_not_set_up(&state, "start") {
         // A person linking their own account lands back on their page with
@@ -2146,23 +2153,55 @@ pub async fn github_login(
         Redirect::temporary(&url),
     )
         .into_response();
-    add_intent_cookie(&state, &mut resp, &q, &csrf);
+    add_intent_cookie(&state, &headers, &mut resp, &q, &csrf);
     resp
 }
 
 /// The trip's sealed purpose and return page, when it has either.
 pub(crate) fn add_intent_cookie(
     state: &AppState,
+    headers: &HeaderMap,
     resp: &mut Response,
     q: &GithubLoginQuery,
     nonce: &str,
 ) {
     let now = chrono::Utc::now().timestamp();
-    if let Some(i) = link_intent::start(nonce, q.purpose.as_deref(), q.return_to.as_deref(), now) {
+    if let Some(mut i) =
+        link_intent::start(nonce, q.purpose.as_deref(), q.return_to.as_deref(), now)
+    {
+        if i.purpose == link_intent::Purpose::UserLink {
+            i.session = extract_cookie(cookie_header(headers), "__Host-coderhelm_session")
+                .filter(|t| jwt::validate_token(t, &state.secrets.jwt_secret).is_ok())
+                .map(str::to_string);
+        }
         if let Some(v) = link_intent::set_cookie(&state.secrets.jwt_secret, &i) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
     }
+}
+
+/// A personal link pressed without a standing session (it ended, or the
+/// cookie isn't sent): back to the page it began on with `github_link=signin`.
+/// The dashboard asks for sign-in there and sends the person on to the link
+/// once they are in.
+fn user_link_needs_sign_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    q: &GithubLoginQuery,
+) -> Option<Response> {
+    if link_intent::Purpose::parse(q.purpose.as_deref()) != link_intent::Purpose::UserLink {
+        return None;
+    }
+    let live = extract_cookie(cookie_header(headers), "__Host-coderhelm_session")
+        .is_some_and(|t| jwt::validate_token(t, &state.secrets.jwt_secret).is_ok());
+    if live {
+        return None;
+    }
+    warn!("GitHub link pressed without a session: sent to sign in first");
+    let back = q.return_to.as_deref().and_then(link_intent::safe_return_to);
+    let app = common::public_urls::app_url(&state.config.stage);
+    let to = link_intent::back_url(app, back.as_deref(), "/foryou/", "signin");
+    Some((StatusCode::FOUND, [(header::LOCATION, to)]).into_response())
 }
 
 /// A trip that couldn't start (hybrid): a personal link goes back to its page
@@ -3080,12 +3119,18 @@ pub(crate) async fn finish_user_link(
     github_login: &str,
 ) -> Result<Response, SignInFailure> {
     const P: Provider = Provider::Github;
-    let session_token = extract_cookie(cookie_header(headers), "__Host-coderhelm_session");
+    // The session the person pressed Link with (sealed at the start); the
+    // cookie is the fallback for a trip that began without one stored.
+    let session_token = intent
+        .session
+        .as_deref()
+        .or_else(|| extract_cookie(cookie_header(headers), "__Host-coderhelm_session"));
     let claims = session_token.and_then(|t| jwt::validate_token(t, &state.secrets.jwt_secret).ok());
     let proof = session_token
         .map(|t| jwt::read_proof(t, &state.secrets.jwt_secret))
         .unwrap_or_default();
     let Some(claims) = claims else {
+        warn!("GitHub link: no standing session on the callback");
         return Ok(intent_failure_redirect(
             state,
             intent.return_to.as_deref(),

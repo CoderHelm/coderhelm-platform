@@ -66,6 +66,14 @@ pub struct Intent {
     pub bound_state: String,
     pub purpose: Purpose,
     pub return_to: Option<String>,
+    /// The person's own session token as it stood when they pressed Link, for
+    /// a `user_link` trip. The session cookie is `SameSite=Strict`, so the
+    /// browser does not send it on the callback (a navigation back from
+    /// GitHub, a different site); the start, a click from the dashboard,
+    /// does carry it. It rides in this sealed, state-bound cookie and every
+    /// check on a session still runs on it at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     pub exp: i64,
 }
 
@@ -111,6 +119,7 @@ pub fn start(
         bound_state: state_param.to_string(),
         purpose,
         return_to,
+        session: None,
         exp: now + TTL_SECS,
     })
 }
