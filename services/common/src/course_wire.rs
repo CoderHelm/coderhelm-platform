@@ -155,6 +155,57 @@ pub fn extras_of(r: &TeamRead) -> Extras {
     }
 }
 
+/// The tickets of the board that are the viewer's: assigned to them by a proven
+/// link or by a match (`account`), given to CoderHelm by them (`given_by`), or
+/// with a pull request of theirs, and the tickets waiting on them: a pull
+/// request that asks them to review.
+pub fn mine_keys(
+    r: &TeamRead,
+    account: Option<&str>,
+    given_by: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let login = r.viewer.login.to_ascii_lowercase();
+    let mut accounts: Vec<&str> = Vec::new();
+    if let Some(a) = account.filter(|a| !a.is_empty()) {
+        accounts.push(a);
+    }
+    if let Some(a) = r.viewer.jira_account.as_deref().filter(|a| !a.is_empty()) {
+        accounts.push(a);
+    }
+    let mut mine: BTreeSet<String> = r
+        .input
+        .raw
+        .iter()
+        .filter(|i| !i.assignee_id.is_empty() && accounts.contains(&i.assignee_id.as_str()))
+        .map(|i| i.key.clone())
+        .chain(given_by.iter().cloned())
+        .collect();
+    if !login.is_empty() {
+        for p in &r.records {
+            if p.status != "open" && p.status != "draft" {
+                continue;
+            }
+            let theirs = p.author.eq_ignore_ascii_case(&login);
+            let asked = p.requested.iter().any(|x| x.eq_ignore_ascii_case(&login));
+            if theirs || asked {
+                mine.extend(crate::course_state::keys_of_pr(&p.title, &p.head_ref));
+            }
+        }
+    }
+    let on_board: BTreeSet<&str> = r.input.raw.iter().map(|i| i.key.as_str()).collect();
+    mine.retain(|k| on_board.contains(k.as_str()));
+    mine
+}
+
+/// Narrows the board to `mine` (the forecast, the stuck work, the unplanned
+/// list and every count are then the viewer's). Returns how many tickets the
+/// board had before.
+pub fn narrow_to(r: &mut TeamRead, mine: &BTreeSet<String>) -> usize {
+    let all = r.input.raw.len();
+    r.input.raw.retain(|i| mine.contains(&i.key));
+    all
+}
+
 /// The Navigator answer for one team: the page's JSON, and what a caller needs
 /// to act on it (the brain, the engine's facts, the stuck items with who they
 /// concern).
@@ -289,4 +340,94 @@ pub fn messages(
             items: c.to_vec(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::course_view::RawItem;
+
+    fn raw(key: &str, assignee: &str) -> RawItem {
+        RawItem {
+            key: key.into(),
+            assignee_id: assignee.into(),
+            ..RawItem::default()
+        }
+    }
+
+    fn pr(number: u64, author: &str, title: &str, requested: &[&str]) -> PrRecord {
+        PrRecord {
+            repo: "acme/api".into(),
+            number,
+            title: title.into(),
+            author: author.into(),
+            status: "open".into(),
+            requested: requested.iter().map(|s| s.to_string()).collect(),
+            ..PrRecord::default()
+        }
+    }
+
+    fn read() -> TeamRead {
+        let mut r = TeamRead {
+            viewer: Viewer {
+                login: "sam".into(),
+                jira_account: Some("acct-sam".into()),
+            },
+            ..TeamRead::default()
+        };
+        r.input.raw = vec![
+            raw("ACME-1", "acct-sam"),
+            raw("ACME-2", "acct-lee"),
+            raw("ACME-3", "acct-lee"),
+            raw("ACME-4", "acct-lee"),
+            raw("ACME-5", ""),
+        ];
+        r.records = vec![
+            pr(10, "sam", "ACME-2 add the list", &[]),
+            pr(11, "lee", "ACME-3 fix the page", &["sam"]),
+            pr(12, "lee", "ACME-4 rename", &["kim"]),
+        ];
+        r
+    }
+
+    #[test]
+    fn mine_is_assigned_by_link_or_match_their_pull_requests_and_what_waits_on_them() {
+        let r = read();
+        let mine = mine_keys(&r, None, &BTreeSet::new());
+        assert_eq!(
+            mine.into_iter().collect::<Vec<_>>(),
+            vec!["ACME-1", "ACME-2", "ACME-3"]
+        );
+        // A matched account (not proven) counts for the tickets assigned to it.
+        let mut other = read();
+        other.viewer.jira_account = None;
+        let mine = mine_keys(&other, Some("acct-lee"), &BTreeSet::new());
+        assert!(mine.contains("ACME-4") && !mine.contains("ACME-5"));
+    }
+
+    #[test]
+    fn tickets_given_to_coderhelm_by_the_viewer_are_theirs_when_on_the_board() {
+        let r = read();
+        let given: BTreeSet<String> = ["ACME-5".to_string(), "ACME-99".to_string()].into();
+        let mine = mine_keys(&r, None, &given);
+        assert!(mine.contains("ACME-5"));
+        assert!(!mine.contains("ACME-99"));
+    }
+
+    #[test]
+    fn a_closed_pull_request_of_theirs_does_not_make_a_ticket_theirs() {
+        let mut r = read();
+        r.records[0].status = "closed".into();
+        let mine = mine_keys(&r, None, &BTreeSet::new());
+        assert!(!mine.contains("ACME-2"));
+    }
+
+    #[test]
+    fn narrowing_keeps_the_viewers_tickets_and_says_how_many_there_were() {
+        let mut r = read();
+        let mine = mine_keys(&r, None, &BTreeSet::new());
+        let all = narrow_to(&mut r, &mine);
+        assert_eq!(all, 5);
+        assert_eq!(r.input.raw.len(), 3);
+    }
 }

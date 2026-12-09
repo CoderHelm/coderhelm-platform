@@ -323,9 +323,19 @@ fn stuck(
 /// ticket. `now` is epoch seconds.
 pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Vec<StuckDetail> {
     let mut out = Vec::new();
-    if i.stage.is_out() {
+    // Finished work is never stuck: merged or deployed, or Done in Jira (a
+    // run that still says it waits on a ticket Jira calls Done is a stale run).
+    if i.stage.is_out() || i.jira_category == "done" {
         return out;
     }
+    // A run CoderHelm is still working on or waiting to hear back on.
+    let run_live = i.run.as_ref().is_some_and(|r| {
+        matches!(
+            r.state.as_str(),
+            "running" | "pending" | "queued" | "awaiting_ci" | "awaiting_setup" | "needs_input"
+        )
+    });
+    let merged_pr = i.prs.iter().any(|p| p.state == "merged");
     let viewer = facts.viewer.as_ref();
     let mine = may_act(i, viewer);
     let open_pr = i.prs.iter().find(|p| p.is_open());
@@ -364,7 +374,8 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 ));
             }
             "needs_input"
-                if run.waiting_since > 0
+                if !merged_pr
+                    && run.waiting_since > 0
                     && weekday_secs(run.waiting_since, now) > th.answer.secs =>
             {
                 let waited = weekday_secs(run.waiting_since, now);
@@ -402,7 +413,10 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                     vec![ev(format!("Run {} waits: {what}", run.id), None, None)],
                 ));
             }
-            "failed" if open_pr.is_none() => {
+            // A failed run is stuck work only while no pull request (open,
+            // merged or closed) stands for the ticket: a closed one was a
+            // person's decision, a merged one finished it.
+            "failed" if i.prs.is_empty() => {
                 let why = if run.failure.is_empty() {
                     "it gave no reason".to_string()
                 } else {
@@ -435,13 +449,24 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
         let coderhelm = i.assignee.kind == AssigneeKind::Coderhelm;
         let label = format!("{}#{}", pr.repo, pr.number);
         // Waiting for review.
+        // Someone who reviewed it (a comment too) has answered: the next move
+        // is the author's, so it is not waiting for a review.
+        let reviewed = pr.reviewed_at > 0 && pr.reviewed_at >= pr.ready_at;
         if !pr.draft
             && !pr.approved
             && !pr.changes_requested
+            && !reviewed
             && pr.ready_at > 0
-            && weekday_secs(pr.ready_at, now) > th.review.secs
+            && weekday_secs(pr.ready_at.max(pr.last_push_at), now) > th.review.secs
         {
-            let waited = weekday_secs(pr.ready_at, now);
+            // The wait counts from the later of ready and the last push, and
+            // the reason says which.
+            let (since, from) = if pr.last_push_at > pr.ready_at {
+                (pr.last_push_at, "its last push")
+            } else {
+                (pr.ready_at, "it was opened or marked ready")
+            };
+            let waited = weekday_secs(since, now);
             let choice = crate::course_suggest::choose_reviewer(facts, pr, now);
             let who = if pr.requested.is_empty() {
                 "No one has been asked to review it".to_string()
@@ -449,7 +474,7 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 format!("{} asked and has not reviewed", pr.requested.join(", "))
             };
             let mut evidence = vec![ev(
-                format!("{label} has been ready for review for {}", human(waited)),
+                format!("{label} has waited for a review for {}", human(waited)),
                 Some(&pr.repo),
                 None,
             )];
@@ -474,9 +499,9 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
             out.push(stuck(
                 i,
                 "review_waiting",
-                pr.ready_at,
+                since,
                 format!(
-                    "{label} has waited {} for review (reviews here usually start within {}{}). {who}.{suffix}",
+                    "{label} has waited {} for a review since {from} (reviews here usually start within {}{}). {who}.{suffix}",
                     human(waited),
                     human(th.review.secs),
                     usual_note(&th.review)
@@ -488,6 +513,8 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
         }
         // Red checks, no push since.
         if pr.checks == "red"
+            && !pr.draft
+            && !run_live
             && pr.red_since > 0
             && !pr.failing.is_empty()
             && pr.last_push_at <= pr.red_since
@@ -627,7 +654,9 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
             secs_left: sp.end - now,
             fit: String::new(),
         };
-        if let Some(days) = crate::foryou_signals::sprint_risk_days(&t, !i.prs.is_empty()) {
+        if let Some(days) =
+            crate::foryou_signals::sprint_risk_days(&t, !i.prs.is_empty() || run_live)
+        {
             let fit = crate::foryou::fit(&i.ticket_facts());
             let can_give = i.jira_category == "new"
                 && matches!(
@@ -877,6 +906,9 @@ pub fn detect(facts: &Board, now: i64) -> Vec<StuckDetail> {
         let Some(i) = facts.items.iter().find(|i| i.key == r.key) else {
             continue;
         };
+        if i.stage.is_out() || i.jira_category == "done" {
+            continue;
+        }
         // An item already flagged for being quiet is not flagged twice.
         let act = if may_act(i, facts.viewer.as_ref()) {
             action(
@@ -918,7 +950,7 @@ pub fn detect(facts: &Board, now: i64) -> Vec<StuckDetail> {
         if !by_key.contains_key(obj_key) {
             continue;
         }
-        if subject.stage.is_out() || r.met {
+        if subject.stage.is_out() || subject.jira_category == "done" || r.met {
             continue;
         }
         // Follow the chain to what is stuck.
@@ -1459,5 +1491,167 @@ mod tests {
             jira_account: None,
         });
         assert_eq!(detect(&f, NOW)[0].action.as_ref().unwrap().kind, "nudge");
+    }
+    // ── Regression: work that is not stuck is not shown as stuck ───────────
+
+    fn stale_needs_input() -> RunFacts {
+        let mut r = run("needs_input", NOW - 3 * DAY);
+        r.waiting_since = NOW - 3 * DAY;
+        r.waiting_action = "Answer 1 question".into();
+        r
+    }
+
+    #[test]
+    fn a_ticket_done_in_jira_is_never_stuck_whatever_its_old_run_says() {
+        let mut i = item("ACME-1", Stage::Building);
+        i.jira_category = "done".into();
+        i.run = Some(stale_needs_input());
+        assert!(detect(&facts(vec![i.clone()]), NOW).is_empty());
+        i.run = Some(run("running", NOW - 3 * DAY));
+        assert!(detect(&facts(vec![i]), NOW).is_empty());
+    }
+
+    #[test]
+    fn a_question_on_a_ticket_whose_pull_request_merged_is_not_stuck() {
+        let mut i = item("ACME-1", Stage::Building);
+        i.run = Some(stale_needs_input());
+        i.prs = vec![pr("merged")];
+        assert!(detect(&facts(vec![i]), NOW).is_empty());
+    }
+
+    #[test]
+    fn a_failed_run_is_not_stuck_once_a_pull_request_merged_or_was_closed() {
+        for state in ["merged", "closed"] {
+            let mut i = item("ACME-1", Stage::Building);
+            let mut r = run("failed", NOW - 2 * DAY);
+            r.failure = "tests failed".into();
+            i.run = Some(r);
+            i.prs = vec![pr(state)];
+            assert!(detect(&facts(vec![i]), NOW).is_empty(), "{state}");
+        }
+        // With no pull request at all it is stuck, and says why.
+        let mut i = item("ACME-2", Stage::Building);
+        let mut r = run("failed", NOW - 2 * DAY);
+        r.failure = "tests failed".into();
+        i.run = Some(r);
+        let s = detect(&facts(vec![i]), NOW);
+        assert_eq!(kinds(&s), vec!["run_failed"]);
+        assert!(s[0].reason.contains("tests failed"));
+    }
+
+    #[test]
+    fn runs_that_ended_normally_or_were_cancelled_are_never_stuck() {
+        for state in [
+            "completed",
+            "cancelled",
+            "closed",
+            "retried",
+            "covered_by_pr",
+            "no_change",
+        ] {
+            let mut i = item("ACME-1", Stage::Building);
+            i.run = Some(run(state, NOW - 5 * DAY));
+            assert!(detect(&facts(vec![i]), NOW).is_empty(), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_pull_request_that_was_reviewed_with_a_comment_is_not_waiting_for_review() {
+        let mut i = item("ACME-1", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 3 * DAY;
+        p.reviewed_at = NOW - 2 * DAY;
+        i.prs = vec![p];
+        assert!(detect(&facts(vec![i.clone()]), NOW).is_empty());
+        // A review that came before it was marked ready again does not count.
+        i.prs[0].reviewed_at = NOW - 4 * DAY;
+        assert_eq!(kinds(&detect(&facts(vec![i]), NOW)), vec!["review_waiting"]);
+    }
+
+    #[test]
+    fn a_pull_request_just_opened_is_not_waiting_and_a_old_one_says_since_when() {
+        let mut fresh = item("ACME-1", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 3 * HOUR;
+        fresh.prs = vec![p];
+        assert!(detect(&facts(vec![fresh]), NOW).is_empty());
+        let mut old = item("ACME-2", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 3 * DAY;
+        old.prs = vec![p];
+        let s = detect(&facts(vec![old]), NOW);
+        assert_eq!(kinds(&s), vec!["review_waiting"]);
+        assert!(
+            s[0].reason.contains("acme/api#412 has waited")
+                && s[0].reason.contains("for a review since it was opened"),
+            "{}",
+            s[0].reason
+        );
+    }
+
+    #[test]
+    fn a_push_since_it_was_ready_restarts_the_review_wait() {
+        let mut i = item("ACME-1", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 3 * DAY;
+        p.last_push_at = NOW - 2 * HOUR;
+        i.prs = vec![p];
+        assert!(detect(&facts(vec![i]), NOW).is_empty());
+    }
+
+    #[test]
+    fn red_checks_on_a_draft_or_while_a_run_is_fixing_them_are_not_stuck() {
+        let red = |draft: bool| {
+            let mut p = pr("open");
+            p.draft = draft;
+            p.ready_at = NOW - HOUR;
+            p.checks = "red".into();
+            p.red_since = NOW - 6 * HOUR;
+            p.failing = vec!["unit".into()];
+            p
+        };
+        let mut draft = item("ACME-1", Stage::Building);
+        draft.prs = vec![red(true)];
+        assert!(detect(&facts(vec![draft]), NOW).is_empty());
+        let mut fixing = item("ACME-2", Stage::InReview);
+        fixing.prs = vec![red(false)];
+        fixing.run = Some(run("running", NOW - 5 * 60));
+        assert!(detect(&facts(vec![fixing]), NOW).is_empty());
+        let mut stuck = item("ACME-3", Stage::InReview);
+        stuck.prs = vec![red(false)];
+        assert_eq!(kinds(&detect(&facts(vec![stuck]), NOW)), vec!["checks_red"]);
+    }
+
+    #[test]
+    fn a_ticket_in_a_sprint_with_a_live_run_is_not_at_risk_for_having_no_pull_request() {
+        let mut f = facts(vec![]);
+        f.sprint = Some(SprintFacts {
+            start: NOW - 12 * DAY,
+            end: NOW + DAY,
+            ..Default::default()
+        });
+        let mut i = item("ACME-1", Stage::Building);
+        i.jira_category = "indeterminate".into();
+        i.run = Some(run("running", NOW - 60));
+        f.items = vec![i];
+        assert!(!kinds(&detect(&f, NOW)).contains(&"sprint_risk"));
+    }
+
+    #[test]
+    fn the_review_wait_names_what_it_counts_from() {
+        let mut i = item("ACME-1", Stage::InReview);
+        let mut p = pr("open");
+        p.ready_at = NOW - 4 * DAY;
+        p.last_push_at = NOW - 2 * DAY;
+        i.prs = vec![p];
+        let s = detect(&facts(vec![i]), NOW);
+        assert_eq!(kinds(&s), vec!["review_waiting"]);
+        assert!(
+            s[0].reason
+                .contains("2 days for a review since its last push"),
+            "{}",
+            s[0].reason
+        );
+        assert_eq!(s[0].since, NOW - 2 * DAY);
     }
 }

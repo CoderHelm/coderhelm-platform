@@ -69,6 +69,7 @@ fn pr(
             opened_at: since,
             review_requested_at: since,
             approved_at: 0,
+            reviewed_at: 0,
             checks_red_since: 0,
             last_push_at: since,
             merged_at: 0,
@@ -372,9 +373,12 @@ fn one_call_gives_the_inferred_order_with_its_evidence_the_stuck_work_and_the_su
 
     // An item nobody has planned says its order is not known, never a guess.
     assert_eq!(v["unplanned"], serde_json::json!(["ACME-245", "ACME-251"]));
-    assert!(list(v, "unknowns")
-        .iter()
-        .any(|u| u.as_str().unwrap_or("").contains("ACME-251")));
+    // The page gets one short line with the count, never the keys in a wall.
+    assert_eq!(v["unplanned_count"], 2);
+    assert!(list(v, "unknowns").iter().any(|u| {
+        let u = u.as_str().unwrap_or("");
+        u.contains("2 tickets have no plan yet") && !u.contains("ACME-251")
+    }));
     // The forecast comes from the team's own history, and says when it has none.
     assert_eq!(v["forecast"]["total"], 4);
     assert!(v["forecast"]["unknown_items"].is_array());

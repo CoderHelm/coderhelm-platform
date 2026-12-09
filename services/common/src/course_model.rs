@@ -169,6 +169,9 @@ pub struct PrFact {
     pub review_requested_at: i64,
     #[serde(default)]
     pub approved_at: i64,
+    /// When a person last reviewed it, whatever they said; 0 when no one has.
+    #[serde(default)]
+    pub reviewed_at: i64,
     #[serde(default)]
     pub checks_red_since: i64,
     #[serde(default)]

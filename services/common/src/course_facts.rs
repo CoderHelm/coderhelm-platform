@@ -190,6 +190,9 @@ pub struct PrFacts {
     /// Ready for review (every wait counts from here).
     pub ready_at: i64,
     pub approved_at: i64,
+    /// When a person last reviewed it, whatever they said (a comment counts:
+    /// the ball is then with the author). 0 when no one has.
+    pub reviewed_at: i64,
     pub last_push_at: i64,
     /// `red`, `pending` or `green`.
     pub checks: String,
@@ -228,6 +231,7 @@ impl PrFacts {
             .map(|e| e.at)
             .max()
             .unwrap_or(0);
+        let reviewed_at = human.iter().map(|e| e.at).max().unwrap_or(0);
         let approved = match rec.review_decision.as_deref() {
             Some("APPROVED") => true,
             Some(_) => false,
@@ -265,6 +269,7 @@ impl PrFacts {
             changes_requested,
             ready_at: rec.ready_at,
             approved_at,
+            reviewed_at,
             last_push_at,
             checks: checks.to_string(),
             red_since,
@@ -543,6 +548,7 @@ impl Board {
                                 p.opened_at
                             },
                             approved_at: p.approved_at,
+                            reviewed_at: p.reviewed_at,
                             last_push_at: p.last_push_at,
                             checks: match p.checks.as_str() {
                                 "failing" => "red",
