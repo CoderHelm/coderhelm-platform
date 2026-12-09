@@ -178,6 +178,9 @@ pub fn detail_parts(detail: &str) -> (String, String) {
 /// before the PR closed" and counts as that review's own reading.
 pub const OUTDATED_DETAIL: &str = "lines changed before the PR closed";
 
+/// The source of an acceptance a person acted on, so the re-score keeps it.
+pub const PERSON_SOURCE: &str = "worker:review:person";
+
 /// What the re-score decided about one stored event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rescored {
@@ -216,10 +219,13 @@ pub fn rescore_history(events: &[RewardEvent], judged: &BTreeMap<String, bool>) 
                 let key = repeat_key(&e.repo, e.pr, &path, &title);
                 let repeat = !seen.insert(key);
                 let outdated_close = e.detail.contains(OUTDATED_DETAIL);
+                let person = e.source == PERSON_SOURCE;
                 let how = if outdated_close {
                     Acceptance::Outdated {
                         judge: judged.get(&e.sk()).copied(),
                     }
+                } else if person {
+                    Acceptance::PersonActed
                 } else {
                     Acceptance::ReviewerSawFixed
                 };
@@ -227,7 +233,7 @@ pub fn rescore_history(events: &[RewardEvent], judged: &BTreeMap<String, bool>) 
                     pr_by_coderhelm: own.contains(&(e.repo.clone(), e.pr)),
                     repeat,
                     how,
-                    person_acted: false,
+                    person_acted: person,
                 })
                 .map(|z| z.key().to_string())
                 .unwrap_or_default()
@@ -792,6 +798,20 @@ mod tests {
         let evs = [&merged, &ci, &stayed];
         let s = settle(AGENT_CODER, &evs, &w, "2026-12-16T00:00:00Z");
         assert!((s.value - 1.4).abs() < 1e-9, "{}", s.value);
+    }
+
+    #[test]
+    fn a_re_score_keeps_credit_a_person_earned_on_coderhelms_own_pr() {
+        let mut person = finding(7, "a.rs", "Off by one", "2026-11-01T10:00:00Z", 1);
+        person.source = PERSON_SOURCE.into();
+        let own = coder(
+            RewardKind::PrMergedUnchanged,
+            "run1",
+            "2026-11-03T10:00:00Z",
+            2.0,
+        );
+        let r = rescore_history(&[person, own], &BTreeMap::new());
+        assert!(r.is_empty(), "{r:?}");
     }
 
     #[test]

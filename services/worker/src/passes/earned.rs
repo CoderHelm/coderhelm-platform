@@ -595,6 +595,7 @@ async fn check_independently(
     let now_s = now.to_rfc3339();
     let mut records = st.audits(team).await.unwrap_or_default();
     let known: BTreeSet<String> = records.iter().map(|r| r.unit.clone()).collect();
+    let mut fresh_units: BTreeSet<String> = BTreeSet::new();
     // New results into the random tenth.
     let mut fresh = vec![];
     for r in results.iter().filter(|r| {
@@ -626,6 +627,7 @@ async fn check_independently(
             reason: String::new(),
         });
     }
+    fresh_units.extend(fresh.iter().map(|r| r.unit.clone()));
     records.extend(fresh);
     // Settle what was sampled early: a credit given at merge that the final
     // result turned into a loss contradicts the credit.
@@ -633,6 +635,7 @@ async fn check_independently(
         results.iter().map(|r| (r.unit.as_str(), r)).collect();
     let mut judged_now = 0;
     for rec in records.iter_mut() {
+        let before = rec.clone();
         if let Some(r) = by_unit.get(rec.unit.as_str()) {
             if r.settlement.state == ledger::State::Settled {
                 rec.outcome_checked = true;
@@ -681,7 +684,13 @@ async fn check_independently(
         let sampled_week = chrono::DateTime::parse_from_rfc3339(&rec.at)
             .map(|t| week_of(t.with_timezone(&chrono::Utc)))
             .unwrap_or_else(|_| week.clone());
-        let _ = st.put_audit(team, &sampled_week, rec).await;
+        // Only a new or changed record is written: an unchanged one keeps
+        // the expiry it was given.
+        if fresh_units.contains(&rec.unit) || *rec != before {
+            if let Err(e) = st.put_audit(team, &sampled_week, rec).await {
+                warn!(team_id = team, error = %e, "Could not keep an audit record");
+            }
+        }
     }
     report.audited += records.len();
     // Drift, and the freeze it may bring.

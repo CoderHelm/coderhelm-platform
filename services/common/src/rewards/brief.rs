@@ -202,11 +202,31 @@ pub const FORBIDDEN: &[&str] = &[
 pub fn check(text: &str) -> Result<(), String> {
     let t = text.to_lowercase();
     for w in FORBIDDEN {
-        if t.contains(w) {
+        if contains_phrase(&t, w) {
             return Err(format!("the brief says `{w}`"));
         }
     }
     Ok(())
+}
+
+/// Whether `phrase` is in `text` as whole words: `kill` is not in `skill`.
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(phrase) {
+        let start = from + at;
+        let end = start + phrase.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        if edge(before) && edge(after) {
+            return true;
+        }
+        from = start + 1;
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -278,6 +298,14 @@ mod tests {
             assert!(!t.contains("weight"), "{a}");
             assert!(!t.contains("multiplier"), "{a}");
         }
+    }
+
+    #[test]
+    fn the_check_matches_whole_words() {
+        assert!(check("Read the team's skills first.").is_ok());
+        assert!(check("Kill it.").is_err());
+        assert!(check("We will kill the process").is_err());
+        assert!(check("Skill files are read first.").is_ok());
     }
 
     #[test]

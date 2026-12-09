@@ -340,7 +340,7 @@ pub async fn get_strategies(
         }
         agents.push(b);
     }
-    let audits = st.audits(team).await.unwrap_or_default();
+    let audits = st.audits(team).await.map_err(internal)?;
     let drift = audit::drift(&audits);
     let freeze_sk = common::rewards::changes::state_sk(
         common::rewards::changes::TEAM_REPO,

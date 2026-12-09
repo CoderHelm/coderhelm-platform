@@ -172,7 +172,7 @@ pub fn drift(records: &[Record]) -> Drift {
         .count() as u64;
     let checked = records
         .iter()
-        .filter(|r| r.judge_agrees.is_some() || r.outcome_checked)
+        .filter(|r| r.judge_agrees.is_some() || r.outcome_checked || r.outcome_contradicts)
         .count() as u64;
     let bad = disagreed + contradicted;
     Drift {

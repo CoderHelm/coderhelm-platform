@@ -914,6 +914,11 @@ pub async fn record_accepted(
         if let Some(z) = zero {
             e = e.zeroed(z.key());
         }
+        // The event carries that a person acted on it, so a later re-score
+        // of history keeps the credit a person earned.
+        if person_acted {
+            e = e.with_source(common::rewards::ledger::PERSON_SOURCE);
+        }
         match st.record(&e).await {
             Ok(true) => {
                 if zero.is_none() {
