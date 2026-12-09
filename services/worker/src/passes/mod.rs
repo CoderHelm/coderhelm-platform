@@ -1662,6 +1662,10 @@ pub async fn orchestrate_ticket(
         return Err(reason.into());
     }
 
+    // The record is there: from here every model call of this message is
+    // added to it as the call is counted (`common::usage::DynamoStore`).
+    common::usage::bind_run(&run_id);
+
     match tokio::time::timeout(
         std::time::Duration::from_secs(LAMBDA_TIMEOUT_SECS - 30), // 30s buffer for cleanup
         // A panic must fail the run with a reason like any other error: left

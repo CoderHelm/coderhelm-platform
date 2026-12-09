@@ -1,0 +1,5 @@
+# zg. `zg_every_model_call_lands_on_its_run`
+
+**What happened:** A run's record held about two thirds of the tokens and cost its model calls had. The team's counters took every call, exactly once, as it was made. The run took a step's usage when the step wrote its end, so a step the time limit cut off wrote nothing, a run that had already ended refused a late write, and a helper given a throwaway usage (a judge, a comment reply, a change wait) never reached the run. The gap was spread over every run in proportion, so no run looked wrong.
+
+**The guarantee:** A model call made for a run is added to that run's record by the call's own write, in the same transaction that counts it for the team and writes its once-only marker. Each message knows its run (a fresh ticket binds it as soon as its record exists), so a cut-off step, an ended run and a helper with no usage of its own all still reach the record, once. A step's own write adds only what the calls have not already put there. The daily usage check compares what the run features spent with what reached run records and logs `run_usage_drift` when a share of it is on no record.

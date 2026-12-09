@@ -692,3 +692,38 @@ export function SignupForm() {
   assert.deepEqual(sorted, ['signup', 'signin', 'verify']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('a build that finds a fraction of the stored screens is a damaged read: journeys stay, nothing is asked', () => {
+  const dir = root();
+  const first = F.prepare(dir, GRAPH, null);
+  const c = F.candidates(GRAPH, F.reader(dir));
+  const store = stored(c, first.todo);
+  // The last map had 40 screens (the incident's was 280).
+  store.screens = Array.from({ length: 40 }, (_, i) => `screen:web:/s${i}`);
+  // This build finds none: every stored journey's first screen would be
+  // "gone", the whole store dropped, and every entry asked again.
+  const empty = { ...GRAPH, routes: [], files: [], links: [] };
+  const damaged = F.prepare(root({}), empty, store);
+  assert.equal(damaged.todo, null, JSON.stringify(damaged.report));
+  assert.equal(damaged.store.flows.length, store.flows.length);
+  assert.deepEqual(damaged.report.dropped, []);
+  assert.ok(damaged.report.damaged);
+  assert.equal(damaged.flows.length, store.flows.length);
+  // The next whole map is judged as ever, and asks for nothing the store holds.
+  const whole = F.prepare(dir, GRAPH, { ...damaged.store, screens: undefined });
+  assert.equal(whole.report.damaged, undefined);
+  assert.equal(whole.todo, null, JSON.stringify(whole.report));
+});
+
+test('an unchanged repo asks for nothing, build after build', () => {
+  const dir = root();
+  const first = F.prepare(dir, GRAPH, null);
+  const c = F.candidates(GRAPH, F.reader(dir));
+  let store = stored(c, first.todo);
+  for (let build = 0; build < 5; build += 1) {
+    const next = F.prepare(root(), GRAPH, store);
+    assert.equal(next.todo, null, `build ${build}: ${JSON.stringify(next.report)}`);
+    assert.equal(next.report.redo, 0);
+    store = next.store;
+  }
+});

@@ -1089,6 +1089,8 @@ pub async fn converse_tool_loop(
                 warn!(
                     max_tokens,
                     output_tokens = response.usage.output_tokens,
+                    caller = %caller_of(system_prompt),
+                    run_id = %common::usage::current_run(),
                     "Final answer stopped at the output limit; its end is missing"
                 );
             }
@@ -1671,6 +1673,21 @@ async fn send_bedrock(
     }
     usage.add_call(&request.model, &streamed.usage);
     read_message(streamed.message)
+}
+
+/// Who asked for a model call, for a log line that needs to say: the
+/// feature the work is counted under and the first line of the system prompt
+/// (each caller's own role), cut short.
+fn caller_of(system_prompt: &str) -> String {
+    let role: String = system_prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect();
+    format!("{}: {role}", common::usage::current_feature())
 }
 
 /// A model call failure as the boxed error callers get, the failure itself
@@ -2992,6 +3009,7 @@ mod accounting_tests {
                 estimated: r.estimated,
                 usage: r.usage,
                 tag: String::new(),
+                run_id: String::new(),
             };
             let (expr, names, values) = record_expression(&rec, false);
             for part in expr.trim_start_matches("ADD ").split(", ") {

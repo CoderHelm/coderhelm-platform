@@ -2526,6 +2526,31 @@ pub fn sweep_step(c: &Candidate, now: chrono::DateTime<chrono::Utc>, version: &s
     }
 }
 
+/// Pure: whether a peek at the pull request finds it as the hold left it, so
+/// the sweep decides nothing again. A draft the hold keeps a draft is
+/// unchanged while it is still open and a draft. A pull request CoderHelm
+/// marked ready so its checks run (`ready` on the hold) is no draft by
+/// design: it is unchanged while it is open, not a draft, and on the head the
+/// hold was decided on, and the hold is a held one (a wait is decided again
+/// each sweep: that is how it ends). Without that, every sweep (and each
+/// follow-up sweep after a short GitHub budget) decided a held, ready pull
+/// request again and again, whatever had not changed since.
+pub fn peek_unchanged(hold: Option<&DraftHold>, pr: &serde_json::Value) -> bool {
+    if pr["state"].as_str() != Some("open") {
+        return false;
+    }
+    match pr["draft"].as_bool() {
+        Some(true) => !hold.is_some_and(|h| h.ready),
+        Some(false) => {
+            let head = pr["head"]["sha"].as_str().unwrap_or_default();
+            hold.is_some_and(|h| {
+                h.ready && h.kind == Kind::Held && !h.head.is_empty() && h.head == head
+            })
+        }
+        None => false,
+    }
+}
+
 fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate> {
     let s = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
     let n = |k: &str| {
@@ -2646,12 +2671,7 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
         let gh = &clients[&c.installation_id];
         if step == SweepStep::Peek {
             match gh.get_pull_request(&c.owner, &c.repo, c.pr).await {
-                Ok(p)
-                    if p["state"].as_str() == Some("open")
-                        && p["draft"].as_bool() == Some(true) =>
-                {
-                    continue;
-                }
+                Ok(p) if peek_unchanged(c.hold.as_ref(), &p) => continue,
                 Ok(_) => {}
                 Err(_) => continue,
             }
@@ -3379,6 +3399,34 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_peek_finds_a_held_ready_pull_request_unchanged_until_its_head_moves() {
+        let mut held = DraftHold::new(Kind::Held, vec![Reason::new("a", "")], 9, "").unwrap();
+        held.ready = true;
+        held.head = "abc".into();
+        let pr = |state: &str, draft: bool, sha: &str| serde_json::json!({ "state": state, "draft": draft, "head": { "sha": sha } });
+        // Marked ready by CoderHelm, held, same head: nothing to decide.
+        assert!(peek_unchanged(Some(&held), &pr("open", false, "abc")));
+        // A new commit, a closed pull request, or a person's draft again.
+        assert!(!peek_unchanged(Some(&held), &pr("open", false, "def")));
+        assert!(!peek_unchanged(Some(&held), &pr("closed", false, "abc")));
+        assert!(!peek_unchanged(Some(&held), &pr("open", true, "abc")));
+        // A wait is how a proof ends: decided again each sweep.
+        let mut waiting = held.clone();
+        waiting.kind = Kind::Waiting;
+        assert!(!peek_unchanged(Some(&waiting), &pr("open", false, "abc")));
+        // A hold of a draft that stays a draft, as before.
+        let draft_hold = DraftHold::new(Kind::Held, vec![Reason::new("a", "")], 9, "").unwrap();
+        assert!(peek_unchanged(Some(&draft_hold), &pr("open", true, "abc")));
+        assert!(!peek_unchanged(
+            Some(&draft_hold),
+            &pr("open", false, "abc")
+        ));
+        // No head on the hold: never taken for unchanged.
+        held.head.clear();
+        assert!(!peek_unchanged(Some(&held), &pr("open", false, "")));
     }
 
     #[test]
