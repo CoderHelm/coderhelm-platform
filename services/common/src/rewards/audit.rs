@@ -87,6 +87,21 @@ const OWN_LINE_STARTS: &[&str] = &[
     "i ",
 ];
 
+/// Replaces every spelling of the product's name with "the author".
+fn replace_name(line: &str) -> String {
+    let lower = line.to_lowercase();
+    let name = "coder".to_string() + "helm";
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(i) = lower[at..].find(&name) {
+        out.push_str(&line[at..at + i]);
+        out.push_str("the author");
+        at += i + name.len();
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
 /// Strips CoderHelm's own wording and labels from what the judge reads
 /// (blind judging): lines that begin as the agent talking about itself are
 /// dropped and the name is replaced by "the author". Used before the judge
@@ -103,16 +118,7 @@ pub fn blind(text: &str) -> String {
         if !is_diff && OWN_LINE_STARTS.iter().any(|p| l.starts_with(p)) {
             continue;
         }
-        let mut t = line.to_string();
-        for (from, to) in [
-            ("CoderHelm", "the author"),
-            ("Coderhelm", "the author"),
-            ("coderhelm", "the author"),
-            ("CODERHELM", "the author"),
-        ] {
-            t = t.replace(from, to);
-        }
-        out.push(t);
+        out.push(replace_name(line));
     }
     out.join("\n")
 }

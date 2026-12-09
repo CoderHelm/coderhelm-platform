@@ -119,7 +119,10 @@ async fn the_run_is_shown_its_line_told_to_wrap_up_once_and_stopped_at_the_limit
         let line = usage::earned_line().unwrap();
         assert_eq!(line, "Budget: 100 used, 900 left of 1k.");
         assert!(usage::earned_wrap_up().is_none());
-        meter.admit().await.expect("under the budget a call is admitted");
+        meter
+            .admit()
+            .await
+            .expect("under the budget a call is admitted");
         usage::note_run_tokens(800);
         assert!(usage::earned_wrap_up().is_some(), "nine tenths: wrap up");
         assert!(usage::earned_wrap_up().is_none(), "once");
@@ -142,9 +145,15 @@ async fn a_unit_that_cannot_hand_back_half_way_is_held_to_one_and_a_half_times()
     usage::with_run_allowance(allowance, async {
         let guard = crate::passes::earned::bind_unit_budget("reviewer", 1_000).unwrap();
         usage::note_run_tokens(1_200);
-        assert!(meter.admit().await.is_ok(), "past the budget, told to wrap up");
+        assert!(
+            meter.admit().await.is_ok(),
+            "past the budget, told to wrap up"
+        );
         usage::note_run_tokens(300);
-        assert!(meter.admit().await.is_err(), "closed at one and a half times");
+        assert!(
+            meter.admit().await.is_err(),
+            "closed at one and a half times"
+        );
         drop(guard);
         assert!(usage::earned_line().is_none(), "the guard takes it off");
         assert!(meter.admit().await.is_ok());
@@ -231,17 +240,29 @@ fn the_brief_states_dollars_from_what_the_work_really_cost_or_list_prices() {
     .unwrap();
     assert!((per - 0.00001).abs() < 1e-9);
     // Under three good units there is nothing to observe.
-    let few = common::rewards::earned_store::StatRow { good: 2, ..observed };
+    let few = common::rewards::earned_store::StatRow {
+        good: 2,
+        ..observed
+    };
     assert!(common::rewards::earned_store::usd_per_token_observed(
-        &[few], "coder", "acme/web", "medium"
+        &[few],
+        "coder",
+        "acme/web",
+        "medium"
     )
     .is_none());
 }
 
 #[test]
 fn the_judge_is_a_separate_claude_model_blind_and_outranked_by_ci_and_people() {
-    assert_eq!(audit::judge_model_for("claude-opus-5-5"), "claude-sonnet-5-5");
-    assert_eq!(audit::judge_model_for("claude-sonnet-5-5"), "claude-opus-5-5");
+    assert_eq!(
+        audit::judge_model_for("claude-opus-5-5"),
+        "claude-sonnet-5-5"
+    );
+    assert_eq!(
+        audit::judge_model_for("claude-sonnet-5-5"),
+        "claude-opus-5-5"
+    );
     let (sys, user) = audit::judge_prompt(
         "merged change",
         "CoderHelm says it is fixed\n+let a = 1;",
