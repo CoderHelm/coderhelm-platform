@@ -1,4 +1,4 @@
-//! What Course knows about each work item, and how it learns what a change
+//! What Navigator knows about each work item, and how it learns what a change
 //! adds and uses.
 //!
 //! Two kinds of data live here.
@@ -1529,7 +1529,7 @@ where
     Ok(Refreshed { facts, ran: true })
 }
 
-/// Settings-table partition of a team's Course rows.
+/// Settings-table partition of a team's Navigator rows.
 pub fn pk(team: &str) -> String {
     format!("COURSE#{team}")
 }

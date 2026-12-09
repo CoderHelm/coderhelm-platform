@@ -430,15 +430,15 @@ mod tests {
                 "open sprint for For you",
                 "Link my CoderHelm account",
                 "Give to CoderHelm from For you",
-                "team sprint and board for Course",
-                "Blocks links for Course"
+                "team sprint and board for Navigator",
+                "Blocks links for Navigator"
             ]
         );
         assert_eq!(
             missing_since(Version::parse("7.1.0")),
             vec![
-                "team sprint and board for Course",
-                "Blocks links for Course"
+                "team sprint and board for Navigator",
+                "Blocks links for Navigator"
             ]
         );
         assert!(missing_since(Version::parse("7.2.0")).is_empty());

@@ -498,7 +498,7 @@ export function optionalWhy(optional) {
     why.push("Security fixes work without the dependabot_alert and security_advisory events, reading the sources on their daily check instead.");
   }
   if (optional.some((o) => o.includes("deployment_status"))) {
-    why.push("Course sees where each change is deployed from deploy workflow runs alone, without the deployment_status event; it needs the event to see deploys that report through GitHub deployments.");
+    why.push("Navigator sees where each change is deployed from deploy workflow runs alone, without the deployment_status event; it needs the event to see deploys that report through GitHub deployments.");
   }
   return why.join(" ");
 }

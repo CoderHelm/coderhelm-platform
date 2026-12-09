@@ -28,12 +28,14 @@
 //! was, and the failure is CoderHelm's own problem (an internal alert) with
 //! the reason as the stop reason. A conflict round on CoderHelm's own pull
 //! request tries again in a fresh step against the base's newest head while
-//! that makes progress; only a hunk both sides changed with incompatible
-//! intent, refused on both tries, becomes one question to a person, with
-//! the two versions (keep A, keep B, or combine). Never "resolve the
-//! conflict".
+//! that makes progress (a merge the model never had its say in; one it
+//! answered is not asked about again, see
+//! `ze_merge_asks_only_what_a_model_can_merge`); only a hunk both sides
+//! changed with incompatible intent, refused on both tries, becomes one
+//! question to a person, with the two versions (keep A, keep B, or
+//! combine). Never "resolve the conflict".
 
-use crate::passes::merge3::{self, HunkAsk, HunkModel};
+use crate::passes::merge3::{self, HunkAsk, HunkModel, HunkReply};
 
 const PATH: &str = "web/src/components/app-frame.tsx";
 
@@ -205,10 +207,12 @@ impl Stub {
 
 #[async_trait::async_trait]
 impl HunkModel for Stub {
-    async fn resolve(&mut self, ask: &HunkAsk) -> Result<String, String> {
+    async fn resolve(&mut self, ask: &HunkAsk) -> Result<HunkReply, String> {
         self.asked.push(ask.clone());
         let n = self.asked.len() - 1;
-        Ok(self.reply[n.min(self.reply.len() - 1)].clone())
+        Ok(HunkReply::whole(
+            self.reply[n.min(self.reply.len() - 1)].clone(),
+        ))
     }
 }
 

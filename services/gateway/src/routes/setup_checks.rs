@@ -210,7 +210,7 @@ pub const OPTIONAL_PERMISSIONS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Events a new app subscribes to that CoderHelm works without (security
-/// fixes, and Course's deploy tracking; installer/lib/github-app.mjs
+/// fixes, and Navigator's deploy tracking; installer/lib/github-app.mjs
 /// OPTIONAL_EVENTS): warned, never failed.
 pub const OPTIONAL_EVENTS: &[&str] =
     &["dependabot_alert", "security_advisory", "deployment_status"];
@@ -429,7 +429,7 @@ pub fn github_permissions(app: &Value) -> Check {
             }
             if !events.contains(&"deployment_status") {
                 why.push(
-                    "Course sees where each change is deployed from deploy workflow runs alone, \
+                    "Navigator sees where each change is deployed from deploy workflow runs alone, \
                      without the deployment_status event; it needs the event to see deploys that \
                      report through GitHub deployments.",
                 );

@@ -536,7 +536,8 @@ async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Loaded
         .key("run_id", attr_s(run_id))
         .projection_expression(
             "run_guard, guard_open, loop_stop_detail, loop_stop_reason, ceil_passes, \
-             ceil_continuations, ceil_worked_secs, ceil_spend_usd",
+             ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, \
+             tokens_out",
         )
         .send()
         .await;
@@ -920,7 +921,7 @@ async fn flush(state: &WorkerState, team_id: &str, run_id: &str) {
 }
 
 /// Claims the one notification a stop sends.
-async fn claim_notification(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+pub(crate) async fn claim_notification(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
     state
         .dynamo
         .update_item()
@@ -1244,7 +1245,7 @@ async fn await_ci_on_pr(state: &WorkerState, team_id: &str, run_id: &str, reason
 }
 
 /// The run's pull request (number, address), from its record.
-async fn run_pr(state: &WorkerState, team_id: &str, run_id: &str) -> (u64, String) {
+pub(crate) async fn run_pr(state: &WorkerState, team_id: &str, run_id: &str) -> (u64, String) {
     let item = state
         .dynamo
         .get_item()

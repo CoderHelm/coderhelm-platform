@@ -1,4 +1,4 @@
-//! Course's order rules, derived from facts with fixed rules.
+//! Navigator's order rules, derived from facts with fixed rules.
 //!
 //! A model reads plans and diffs once and writes down what each item adds,
 //! uses and removes (`course_facts`). Everything here is code over those

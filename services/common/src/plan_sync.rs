@@ -88,7 +88,7 @@ pub fn task_facts(item: &Item) -> TaskFacts {
 /// A plan's task waits, as order rules (`crate::order_rules`, source plan):
 /// every task that waits on another and whose two tickets are opened. The
 /// plan's own release of a waiting task is unchanged; this is the same fact
-/// written where Course reads every ordering.
+/// written where Navigator reads every ordering.
 pub fn order_rules_of(
     plan_id: &str,
     plan: &Item,

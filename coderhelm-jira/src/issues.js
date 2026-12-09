@@ -209,7 +209,7 @@ function sprintFields(ids) {
   return [...base, ...[ids && ids.points, ids && ids.sprint].filter(Boolean)];
 }
 
-// ── The team's sprint or board (CoderHelm's Course page) ────────────────────
+// ── The team's sprint or board (CoderHelm's Navigator page) ────────────────────
 
 /** Pages one team read goes through, and issues per page: at most 200 issues. */
 const MAX_TEAM_PAGES = 4;
@@ -247,6 +247,18 @@ function teamSprintJql(projects, kind, sprintId) {
   return `${inProjects} AND sprint in openSprints() AND statusCategory != Done ORDER BY rank ASC`;
 }
 
+/**
+ * The JQL that says whether the projects have an open sprint at all: the
+ * open sprints' issues of every status, Done included. A sprint whose issues
+ * are all Done (the end of a sprint) or that nobody filled yet is still a
+ * sprint, not a board without one.
+ */
+function openSprintProbeJql(projects) {
+  const keys = projectKeys(projects);
+  if (!keys.length) return null;
+  return `project in (${keys.map((k) => `"${k}"`).join(", ")}) AND sprint in openSprints() ORDER BY rank ASC`;
+}
+
 /** The "Blocks" links of an issue: the keys it blocks and the keys that block it. */
 function blockLinksOf(raw) {
   const links = (raw && raw.fields && raw.fields.issuelinks) || [];
@@ -280,7 +292,7 @@ function sprintDetail(value) {
   return { ...base, start_date: String(raw.startDate || "") };
 }
 
-/** One issue of a team's board as Course reads it. */
+/** One issue of a team's board as Navigator reads it. */
 function teamIssueOf(raw, ids) {
   const base = sprintIssueOf(raw, ids);
   const f = (raw && raw.fields) || {};
@@ -329,6 +341,7 @@ function existingBlockLink(raw, blocker) {
 module.exports = {
   projectKeys,
   teamSprintJql,
+  openSprintProbeJql,
   blockLinksOf,
   statusSinceOf,
   sprintDetail,

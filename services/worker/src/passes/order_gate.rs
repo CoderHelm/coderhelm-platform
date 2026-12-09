@@ -134,7 +134,8 @@ pub fn wait_line(blockers: &[Blocker]) -> String {
 }
 
 /// A fresh run whose ticket has binding rules not yet met waits (true: the
-/// run waits, the caller ends here). Never a failure.
+/// run waits, the caller ends here; false also when the wait could not be
+/// written, and the run then starts). Never a failure.
 pub async fn hold(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -152,11 +153,15 @@ pub async fn hold(
         line: wait_line(&held),
         ..Default::default()
     };
-    super::change_wait::begin(state, msg, run_id, dep, usage).await;
-    true
+    // A wait that could not be written is no wait: the run starts normally
+    // (CoderHelm's own trouble never stops a person's ticket).
+    super::change_wait::begin(state, msg, run_id, dep, usage).await
 }
 
-/// The ticket of one of CoderHelm's own pull requests, from its run.
+/// The ticket of one of CoderHelm's own pull requests, from its run. The
+/// repository's runs are read newest first, a page at a time, until the one
+/// for this pull request is found (a filter applies after a page's limit, so
+/// one page can miss it).
 async fn run_ticket_of_pr(
     state: &WorkerState,
     team_id: &str,
@@ -164,25 +169,45 @@ async fn run_ticket_of_pr(
     number: u64,
 ) -> Option<String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    let out = state
-        .dynamo
-        .query()
-        .table_name(&state.config.runs_table_name)
-        .index_name("repo-index")
-        .key_condition_expression("team_repo = :tr")
-        .filter_expression("pr_number = :pn")
-        .expression_attribute_values(":tr", A::S(format!("{team_id}#{repo}")))
-        .expression_attribute_values(":pn", A::N(number.to_string()))
-        .scan_index_forward(false)
-        .limit(50)
-        .send()
-        .await
-        .ok()?;
-    out.items()
-        .iter()
-        .find_map(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
-        .filter(|t| !t.is_empty())
+    let mut start = None;
+    for _ in 0..RUN_PAGES {
+        let out = match state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .index_name("repo-index")
+            .key_condition_expression("team_repo = :tr")
+            .filter_expression("pr_number = :pn")
+            .expression_attribute_values(":tr", A::S(format!("{team_id}#{repo}")))
+            .expression_attribute_values(":pn", A::N(number.to_string()))
+            .scan_index_forward(false)
+            .limit(50)
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(team_id, repo, number, error = %e, "The run of a pull request couldn't be read");
+                return None;
+            }
+        };
+        if let Some(t) = out
+            .items()
+            .iter()
+            .find_map(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned())
+            .filter(|t| !t.is_empty())
+        {
+            return Some(t);
+        }
+        start = out.last_evaluated_key().cloned();
+        start.as_ref()?;
+    }
+    None
 }
+
+/// Pages of a repository's runs read to find one pull request's run.
+const RUN_PAGES: usize = 20;
 
 /// A pull request about to merge (or enter the merge queue): when a binding
 /// deploy rule on one of its tickets is not met, or not known, the words that

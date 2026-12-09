@@ -8,7 +8,7 @@
 //!   [`crate::change_wait`]);
 //! - a Jira "blocks" link between two tickets.
 //!
-//! Course adds the people's own rules (start after, deploy after, run in
+//! Navigator adds the people's own rules (start after, deploy after, run in
 //! parallel, run after the sprint is out). All of them are **rules** here,
 //! told apart by their [`Source`]. There is one definition of a rule, one
 //! cycle check, one way to ask whether a rule holds, and one gate that run
@@ -18,7 +18,7 @@
 //! rows are still read and still release their work the same way. They are
 //! also written here (new rows) and read from here (old rows are projected,
 //! see [`plan_rules`] and [`from_dependency`]), so a cycle across a plan task
-//! and a person's rule is refused, and the Course page shows one list.
+//! and a person's rule is refused, and the Navigator page shows one list.
 //!
 //! Storage: the settings table, `pk` = team, `sk` = `ORDER#<id>`, one JSON
 //! document per rule. A guard row (`ORDERVER`) carries a version that every
@@ -45,7 +45,7 @@ pub const MAX_RULES: usize = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// A person added it in Course, Chat or the MCP server.
+    /// A person added it in Navigator, Chat or the MCP server.
     Person,
     /// CoderHelm read the code and proposed it; binding once a person accepts.
     CoderhelmSuggested,
@@ -541,16 +541,25 @@ pub async fn sync_source(
     keep: Vec<Rule>,
     sprint: &[String],
 ) -> Result<Vec<(Rule, RuleError)>, RuleError> {
-    for _ in 0..4 {
+    let mut refused: Vec<(Rule, RuleError)> = Vec::new();
+    let mut conflicts = 0;
+    // A change set larger than one write holds is applied in steps, each
+    // read again after the last, so a first sync of a big sprint isn't lost.
+    for _ in 0..MAX_SYNC_STEPS {
         let snap = store.read(team).await.map_err(RuleError::Store)?;
         let keep_ids: BTreeSet<&str> = keep.iter().map(|r| r.id.as_str()).collect();
         let stored: HashMap<&str, &Rule> = snap.rules.iter().map(|r| (r.id.as_str(), r)).collect();
-        let remove: Vec<String> = snap
+        let mut remove: Vec<String> = snap
             .rules
             .iter()
             .filter(|r| r.source == source && scope(r) && !keep_ids.contains(r.id.as_str()))
             .map(|r| r.id.clone())
             .collect();
+        let mut more = false;
+        if remove.len() > WRITE_BATCH {
+            remove.truncate(WRITE_BATCH);
+            more = true;
+        }
         let mut base: Vec<Rule> = snap
             .rules
             .iter()
@@ -558,7 +567,7 @@ pub async fn sync_source(
             .cloned()
             .collect();
         let mut put: Vec<Rule> = Vec::new();
-        let mut refused: Vec<(Rule, RuleError)> = Vec::new();
+        let mut step_refused: Vec<(Rule, RuleError)> = Vec::new();
         for r in &keep {
             if stored.get(r.id.as_str()).is_some_and(|s| *s == r) {
                 continue;
@@ -574,32 +583,54 @@ pub async fn sync_source(
                     continue;
                 }
             } else if base.len() + put.len() >= MAX_RULES {
-                refused.push((next, RuleError::TooMany));
+                step_refused.push((next, RuleError::TooMany));
                 continue;
+            }
+            if put.len() + remove.len() >= WRITE_BATCH {
+                more = true;
+                break;
             }
             let mut trial = base.clone();
             trial.retain(|x| x.id != next.id);
             trial.push(next.clone());
             if next.binding {
                 if let Some(path) = find_cycle(&trial, sprint) {
-                    refused.push((next, RuleError::Cycle(path)));
+                    step_refused.push((next, RuleError::Cycle(path)));
                     continue;
                 }
             }
             base = trial;
             put.push(next);
         }
+        for (rule, why) in step_refused {
+            if !refused.iter().any(|(r, _)| r.id == rule.id) {
+                refused.push((rule, why));
+            }
+        }
         if put.is_empty() && remove.is_empty() {
             return Ok(refused);
         }
         match store.write(team, snap.version, &put, &remove).await {
+            Ok(true) if more => continue,
             Ok(true) => return Ok(refused),
-            Ok(false) => continue,
+            Ok(false) => {
+                conflicts += 1;
+                if conflicts >= 4 {
+                    break;
+                }
+            }
             Err(e) => return Err(RuleError::Store(e)),
         }
     }
     Err(RuleError::Conflict)
 }
+
+/// The most rules one write changes (a transaction holds 100 items, and the
+/// version guard is one of them).
+pub const WRITE_BATCH: usize = 90;
+
+/// Steps a sync may take: a team holds at most `MAX_RULES`, so this bounds it.
+const MAX_SYNC_STEPS: usize = 64;
 
 /// Marks a suggested rule as accepted by a person: it is binding from now on.
 pub async fn accept(
@@ -1530,6 +1561,64 @@ mod tests {
             t("d", "running", "a"),
         ];
         assert_eq!(released_by(&tasks, "a"), vec!["b".to_string()]);
+    }
+
+    /// A store that refuses a write of more than a transaction holds, as the
+    /// real one does.
+    struct Capped(MemoryRules);
+
+    #[async_trait::async_trait]
+    impl RuleStore for Capped {
+        async fn read(&self, team: &str) -> Result<Snapshot, String> {
+            self.0.read(team).await
+        }
+        async fn write(
+            &self,
+            team: &str,
+            expected: u64,
+            put: &[Rule],
+            remove: &[String],
+        ) -> Result<bool, String> {
+            if put.len() + remove.len() + 1 > 100 {
+                return Err("too many rule changes at once".into());
+            }
+            self.0.write(team, expected, put, remove).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_of_more_than_one_write_holds_is_applied_in_steps() {
+        let store = Capped(MemoryRules::default());
+        // 250 Jira-style links: each ticket starts after the one before.
+        let keep: Vec<Rule> = (1..=250)
+            .map(|n| {
+                person(&draft(
+                    &format!("ACME-{}", n + 1),
+                    RuleKind::StartAfter,
+                    Some(&format!("ACME-{n}")),
+                ))
+            })
+            .map(|mut r| {
+                r.source = Source::JiraLink;
+                r
+            })
+            .collect();
+        let scope = |r: &Rule| r.source == Source::JiraLink;
+        let refused = sync_source(&store, T, Source::JiraLink, &scope, keep.clone(), &[])
+            .await
+            .unwrap();
+        assert!(refused.is_empty());
+        assert_eq!(store.0.all(T).len(), 250, "none were lost");
+        // The links go away in steps too, a person's own rule staying.
+        let mine = person(&draft("ACME-900", RuleKind::StartAfter, Some("ACME-899")));
+        add(&store, T, mine.clone(), &[]).await.unwrap();
+        let refused = sync_source(&store, T, Source::JiraLink, &scope, Vec::new(), &[])
+            .await
+            .unwrap();
+        assert!(refused.is_empty());
+        let left = store.0.all(T);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, mine.id);
     }
 
     #[tokio::test]

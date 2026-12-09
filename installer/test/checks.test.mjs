@@ -252,13 +252,13 @@ test("GitHub: no app, refused keys, missing permissions, wrong webhook, bad secr
   assert.match(securityWarn.what, /dependabot_alert event/);
   assert.match(securityWarn.why, /Security fixes/);
 
-  // An app created before Course's deploy tracking lacks the
+  // An app created before Navigator's deploy tracking lacks the
   // deployment_status event: warned, never failed.
   const beforeDeploys = { ...APP, events: EVENTS.filter((e) => e !== "deployment_status") };
   const deployWarn = (await C.checkGithubApp({ fetchImpl: github({ "/app": json(200, beforeDeploys) }).fetchImpl }, SECRET, "https://helm.example.org")).find((r) => r.id === "github_permissions");
   assertExplained(deployWarn, C.WARN);
   assert.match(deployWarn.what, /deployment_status event/);
-  assert.match(deployWarn.why, /Course/);
+  assert.match(deployWarn.why, /Navigator/);
 
   // Every optional permission a new app asks for warns with what it limits.
   for (const [key, why] of Object.entries(OPTIONAL_WHY)) {

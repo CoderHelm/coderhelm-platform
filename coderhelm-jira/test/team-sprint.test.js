@@ -1,4 +1,4 @@
-// Course reads a team's whole sprint or board and writes "Blocks" links through
+// Navigator reads a team's whole sprint or board and writes "Blocks" links through
 // the app's one existing issues trigger: no new web trigger and no new scope,
 // so this is a minor version every site receives by itself. Everything here is
 // invented (ACME).
@@ -200,6 +200,41 @@ test("auto falls back to the board when the projects have no sprint", async () =
   assert.equal(res.team_sprint.kind, "kanban");
   assert.equal(res.issues.length, 1);
   assert.match(calls.filter((c) => c.path.endsWith("search/jql")).pop().body.jql, /statusCategory != Done/);
+});
+
+test("an open sprint with nothing left to do is an empty sprint, never the whole backlog", async () => {
+  const done = issue(9, { status: { name: "Done", statusCategory: { key: "done" } } });
+  const { api, calls } = fakeJira((path, method, body) => {
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    if (/openSprints/.test(body.jql) && /statusCategory != Done/.test(body.jql)) return { json: { issues: [], isLast: true } };
+    if (/openSprints/.test(body.jql)) return { json: { issues: [done], isLast: true } };
+    return { json: { issues: [issue(5)], isLast: true } };
+  });
+  const release = loadRelease(api);
+  const res = parsed(await call(release, { team_sprint: { projects: ["ACME"] } }));
+  assert.equal(res.team_sprint.kind, "scrum");
+  assert.equal(res.issues.length, 0);
+  assert.ok(calls.every((c) => !c.body || !/^project in \("ACME"\) AND statusCategory != Done/.test(c.body.jql)), "the backlog was not read");
+});
+
+test("a sprint asked for by id that is empty stays that sprint", async () => {
+  const { api } = fakeJira((path) => (path === "/rest/api/3/field" ? { json: FIELDS } : { json: { issues: [], isLast: true } }));
+  const release = loadRelease(api);
+  const res = parsed(await call(release, { team_sprint: { projects: ["ACME"], sprint_id: 41 } }));
+  assert.equal(res.team_sprint.kind, "scrum");
+  assert.equal(res.issues.length, 0);
+});
+
+test("a project whose open sprint is all Done is still a scrum board", async () => {
+  const done = issue(9, { status: { name: "Done", statusCategory: { key: "done" } } });
+  const { api } = fakeJira((path, method, body) => {
+    if (path.startsWith("/rest/api/3/project/")) return { json: { name: "Acme Web" } };
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    return { json: { issues: /openSprints/.test(body.jql) ? [done] : [] } };
+  });
+  const release = loadRelease(api);
+  const res = parsed(await call(release, { team_sprint: { projects: ["ACME"], boards: true } }));
+  assert.equal(res.team_sprint.boards[0].kind, "scrum");
 });
 
 test("a refused search is said, never an empty sprint", async () => {

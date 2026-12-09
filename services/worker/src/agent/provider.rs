@@ -302,6 +302,7 @@ pub async fn converse(
         super::llm::AnswerForm::Auto,
     )
     .await
+    .map(|a| a.text)
 }
 
 /// [`converse`] for a loop whose answer is a written document (the
@@ -337,6 +338,63 @@ pub async fn converse_document(
         super::llm::AnswerForm::Document,
     )
     .await
+    .map(|a| a.text)
+}
+
+/// One question whose answer is used whole or not at all (the lines that
+/// replace one merge hunk): no tools, one request, and the answer comes
+/// back with why the model stopped writing it. A reply cut at the output
+/// limit is never taken again or continued here (see
+/// `llm::AnswerForm::Whole`): the caller reads `stop` and refuses it. The
+/// answer is the model's text as it wrote it, never edited.
+#[allow(clippy::too_many_arguments)]
+pub async fn converse_whole(
+    state: &crate::WorkerState,
+    provider: &ModelProvider,
+    agent: common::agent_policy::Agent,
+    model_id: &str,
+    system_prompt: &str,
+    question: &str,
+    usage: &mut TokenUsage,
+    opts: ConverseOptions,
+) -> Result<anthropic::Answer, Box<dyn std::error::Error + Send + Sync>> {
+    let mut messages = vec![(
+        "user".to_string(),
+        vec![serde_json::json!({"type": "text", "text": question})],
+    )];
+    converse_as(
+        state,
+        provider,
+        agent,
+        model_id,
+        system_prompt,
+        &mut messages,
+        &[],
+        &NoTools,
+        usage,
+        ConverseOptions {
+            max_turns: 1,
+            ..opts
+        },
+        None,
+        None,
+        super::llm::AnswerForm::Whole,
+    )
+    .await
+}
+
+/// The executor of a loop that is offered no tool.
+struct NoTools;
+
+#[async_trait::async_trait]
+impl ToolExecutor for NoTools {
+    async fn execute(
+        &self,
+        name: &str,
+        _input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(format!("no tool is offered here ({name})").into())
+    }
 }
 
 /// The turns a loop gets to look before it answers again, when its answer
@@ -369,7 +427,7 @@ async fn converse_as(
     observer: Option<&dyn super::llm::LoopObserver>,
     conversation_log: Option<&mut Vec<serde_json::Value>>,
     form: super::llm::AnswerForm,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<anthropic::Answer, Box<dyn std::error::Error + Send + Sync>> {
     // A switch in Settings, System, Models reaches the next loop.
     common::model_provider::refresh(&state.dynamo, &state.config.settings_table_name).await;
     let client = provider.client();
@@ -467,12 +525,16 @@ async fn converse_as(
     // look first; what still says so is taken out of its prose before
     // anyone reads it (`common::repo_reach`). Structured output and code
     // are never read or edited, and a retry that fails or runs out of time
-    // never replaces the answer the loop gave.
-    if let Ok(first) = &out {
-        if let Err(sentence) = common::repo_reach::allowed(first, &exec.refusals()) {
+    // never replaces the answer the loop gave. An answer used whole (the
+    // lines of a merge hunk) is file content, never prose about what
+    // CoderHelm can see: it is not read for claims and never edited.
+    let prose = form != super::llm::AnswerForm::Whole;
+    if let (true, Ok(first)) = (prose, &out) {
+        if let Err(sentence) = common::repo_reach::allowed(&first.text, &exec.refusals()) {
             tracing::warn!(sentence = %sentence, "An answer claimed it couldn't see something it never tried to read; asking it to look first");
             let first = first.clone();
             let mut retry = None;
+            let mut retried = None;
             if reaches && form == super::llm::AnswerForm::Auto {
                 let before = messages.len();
                 messages.push((
@@ -498,21 +560,29 @@ async fn converse_as(
                 )
                 .await
                 .map_err(|e| e.to_string());
+                if let Ok(a) = &again {
+                    retried = Some(a.clone());
+                }
+                let again = again.map(|a| a.text);
                 if !super::reach::usable_retry(&again) {
                     // The history goes back to the answer that is kept.
                     messages.truncate(before);
                 }
                 retry = Some(again);
             }
-            out = Ok(super::reach::kept_answer(&first, retry, &exec.refusals()));
+            let text = super::reach::kept_answer(&first.text, retry, &exec.refusals());
+            out = Ok(anthropic::Answer {
+                stop: stop_of_kept(&text, &first, retried.as_ref()),
+                text,
+            });
         }
     }
     // A reply posted in a public repository never carries what came from a
     // private one: no line or code of it, no private name or path. It is
     // asked once for its conclusion in plain words; what still carries it
     // is taken out. Reading stays allowed, so the answer stays right.
-    if let Ok(first) = &out {
-        if let Some(why) = common::repo_reach::leak(first, &exec.private_reads()) {
+    if let (true, Ok(first)) = (prose, &out) {
+        if let Some(why) = common::repo_reach::leak(&first.text, &exec.private_reads()) {
             tracing::warn!(why = %why, "A public reply carried private content; asking for the conclusion only");
             let first = first.clone();
             let before = messages.len();
@@ -539,13 +609,22 @@ async fn converse_as(
             )
             .await
             .map_err(|e| e.to_string());
+            let retried = again.as_ref().ok().cloned();
+            let again = again.map(|a| a.text);
             let reads = exec.private_reads();
-            let answer =
-                super::reach::public_answer(&first, Some(again.clone()), &reads, &exec.refusals());
+            let answer = super::reach::public_answer(
+                &first.text,
+                Some(again.clone()),
+                &reads,
+                &exec.refusals(),
+            );
             if again.as_deref().ok() != Some(answer.as_str()) {
                 messages.truncate(before);
             }
-            out = Ok(answer);
+            out = Ok(anthropic::Answer {
+                stop: stop_of_kept(&answer, &first, retried.as_ref()),
+                text: answer,
+            });
         }
     }
     if own_log {
@@ -557,6 +636,19 @@ async fn converse_as(
     // the step goes on, so a write in a later invocation is held to it.
     common::repo_reach::flush().await;
     out
+}
+
+/// Why the model stopped writing the answer that is kept: the second
+/// loop's reason when its answer is the one kept, else the first's.
+fn stop_of_kept(
+    kept: &str,
+    first: &anthropic::Answer,
+    retried: Option<&anthropic::Answer>,
+) -> anthropic::StopReason {
+    match retried {
+        Some(again) if again.text == kept => again.stop,
+        _ => first.stop,
+    }
 }
 
 /// Simple one-shot converse (no tools) via Anthropic Messages API.

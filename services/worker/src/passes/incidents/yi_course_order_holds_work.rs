@@ -1,4 +1,4 @@
-//! yi. Course's order rules (invented tickets ACME-9 and ACME-12). A person
+//! yi. Navigator's order rules (invented tickets ACME-9 and ACME-12). A person
 //! says "ACME-12 starts after ACME-9 merges" and "ACME-12 is held until
 //! ACME-9 is in production". The order has to hold: a run that is about to
 //! start waits, the merge waits for the deploy, nothing starts or merges on
@@ -38,6 +38,7 @@ const WEBHOOK: &str = include_str!("../../../../gateway/src/routes/github_webhoo
 const ORCHESTRATE: &str = include_str!("../mod.rs");
 const CHANGE_WAIT: &str = include_str!("../change_wait.rs");
 const AWAIT_MERGE: &str = include_str!("../await_merge.rs");
+const ORDER_GATE: &str = include_str!("../order_gate.rs");
 
 fn rule(subject: &str, kind: RuleKind, object: Option<&str>) -> Rule {
     let d = Draft {
@@ -419,9 +420,9 @@ fn the_gates_sit_where_work_starts_and_merges() {
 fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     // MCP tools call the routes, as the person.
     for (tool, uri) in [
-        ("course_overview", "/api/course"),
-        ("course_item", "/api/course/item"),
-        ("course_add_rule", "/api/course/rules"),
+        ("navigator_overview", "/api/navigator"),
+        ("navigator_item", "/api/navigator/item"),
+        ("navigator_add_rule", "/api/navigator/rules"),
     ] {
         assert!(MCP.contains(&format!("name: \"{tool}\"")), "{tool}");
         assert!(MCP.contains(uri), "{uri}");
@@ -445,4 +446,29 @@ fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     assert!(COURSE.contains("let (s, answer) = suggestion_by_id(state, claims, id).await?;"));
     // And it is checked again from the facts, for the person, before it runs.
     assert!(COURSE.contains("course_wire::accept_of(&answer, &s)"));
+}
+
+#[test]
+fn a_wait_that_could_not_be_written_is_no_wait_and_the_run_starts() {
+    // `begin` says whether the wait was written, and the gate answers with it.
+    assert!(CHANGE_WAIT.contains("dep: Dependency,\n    usage: &TokenUsage,\n) -> bool {"));
+    assert!(
+        ORDER_GATE.contains("super::change_wait::begin(state, msg, run_id, dep, usage).await\n}")
+    );
+}
+
+#[test]
+fn a_pull_requests_run_is_looked_for_page_by_page() {
+    // A filter applies after a page's limit: the run is read until it is found.
+    let f = ORDER_GATE
+        .split("async fn run_ticket_of_pr(")
+        .nth(1)
+        .unwrap();
+    let f = f.split("pub async fn merge_hold(").next().unwrap();
+    assert!(f.contains("set_exclusive_start_key("));
+    assert!(f.contains("last_evaluated_key()"));
+    assert!(
+        !f.contains(".ok()?"),
+        "a read that failed is logged, not swallowed"
+    );
 }

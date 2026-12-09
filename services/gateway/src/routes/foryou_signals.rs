@@ -77,7 +77,7 @@ pub struct Gathered {
     pub held: Option<HeldUpdate>,
     pub blocked: Vec<BlockedMerge>,
     pub is_admin: bool,
-    /// What Course finds stuck on the team's board (`course::stuck_for_foryou`):
+    /// What Navigator finds stuck on the team's board (`course::stuck_for_foryou`):
     /// set by the page, which has the shared state; empty for an action.
     pub course: Vec<common::course_stuck::StuckDetail>,
 }

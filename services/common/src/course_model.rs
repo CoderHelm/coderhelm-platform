@@ -1,4 +1,4 @@
-//! The contract between Course's engine and its brain.
+//! The contract between Navigator's engine and its brain.
 //!
 //! The engine (order rules, gating, the routes, the Jira sprint read, deploy
 //! tracking) gathers `CourseFacts` for one team and one sprint. The brain

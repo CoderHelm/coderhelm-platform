@@ -1,4 +1,4 @@
-//! Course's brain, wired to the engine.
+//! Navigator's brain, wired to the engine.
 //!
 //! The engine (`course_view`) gathers one team's board. The brain
 //! (`course_suggest::Brain`) reads that board joined with what only the
@@ -155,7 +155,7 @@ pub fn extras_of(r: &TeamRead) -> Extras {
     }
 }
 
-/// The Course answer for one team: the page's JSON, and what a caller needs
+/// The Navigator answer for one team: the page's JSON, and what a caller needs
 /// to act on it (the brain, the engine's facts, the stuck items with who they
 /// concern).
 pub struct Answer {
@@ -168,7 +168,7 @@ pub struct Answer {
 }
 
 /// One call, everything: the inferred rules with their evidence, the stuck
-/// items, the suggestions and the forecast, in the shape of `GET /api/course`.
+/// items, the suggestions and the forecast, in the shape of `GET /api/navigator`.
 pub fn answer(r: &TeamRead, now: i64) -> Answer {
     let brain = Brain::new(extras_of(r));
     let cycle = course_view::cycle_times(&r.input.runs, &r.input.prs);
@@ -203,7 +203,7 @@ pub fn accept_of(a: &Answer, s: &Suggestion) -> Result<Accept, String> {
     Ok(accept)
 }
 
-/// The items whose plan or pull request Course should read again: the
+/// The items whose plan or pull request Navigator should read again: the
 /// pull request's head changed (or was never read), the plan was never read or
 /// was read with an older schema, or a run moved after the plan was read.
 /// Finished items are left alone.

@@ -37,7 +37,7 @@ pub const RUNS: &str = "work_runs";
 pub const FINDINGS: &str = "work_findings";
 pub const RECORDS: &str = "work_records";
 pub const NEEDS_ME: &str = "work_needs_me";
-pub const COURSE: &str = "work_course";
+pub const COURSE: &str = "work_navigator";
 
 /// Every tool of this source, in the order they are offered.
 pub const TOOLS: [&str; 7] = [
@@ -273,7 +273,7 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
     if may(readable, "tickets") {
         out.push(json!({
             "name": COURSE,
-            "description": "Course, CoderHelm's project manager, for the team's Jira sprint or board. what \"overview\": the forecast (how many tickets are likely done by the sprint's end, which are at risk and why), tickets by stage, the waves (what can go now in parallel, what follows what, the deploy order) and what could not be read; \"item\": one ticket (key): its stage, run, pull request, where it is deployed or that this is unknown, what it waits on, its order rules with evidence and why it is stuck; \"stuck\": what is stuck, since when, why; \"suggestions\": what CoderHelm suggests. Use it for \"how is the sprint\", \"will we make it\", \"what's stuck\", \"what order should these go in\", \"where is ACME-12\". Read only.",
+            "description": "Navigator, CoderHelm's project manager, for the team's Jira sprint or board. what \"overview\": the forecast (how many tickets are likely done by the sprint's end, which are at risk and why), tickets by stage, the waves (what can go now in parallel, what follows what, the deploy order) and what could not be read; \"item\": one ticket (key): its stage, run, pull request, where it is deployed or that this is unknown, what it waits on, its order rules with evidence and why it is stuck; \"stuck\": what is stuck, since when, why; \"suggestions\": what CoderHelm suggests. Use it for \"how is the sprint\", \"will we make it\", \"what's stuck\", \"what order should these go in\", \"where is ACME-12\". Read only.",
             "input_schema": {"type": "object", "properties": {
                 "what": {"type": "string", "enum": ["overview", "item", "stuck", "suggestions"]},
                 "key": {"type": "string", "description": "A ticket key, for item"},
@@ -331,7 +331,7 @@ pub fn label(name: &str, input: &Value) -> String {
     };
     match name {
         NEEDS_ME => "Checked what's waiting on you".into(),
-        COURSE => "Looked at the sprint in Course".into(),
+        COURSE => "Looked at the sprint in Navigator".into(),
         TICKETS => about("tickets"),
         PULL_REQUESTS => about("pull requests"),
         RUNS if input["status"] == "active" && what.is_none() => {
@@ -567,7 +567,7 @@ pub fn register(
     )
 }
 
-/// Course, read only: the same answers the Course routes give.
+/// Navigator, read only: the same answers the Navigator routes give.
 async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
     use super::course as c;
     let p = c::Params {
@@ -595,10 +595,12 @@ async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
     match r {
         Ok(v) => (
             clip(&v.to_string(), 12_000),
-            "Looked at the sprint in Course".into(),
+            "Looked at the sprint in Navigator".into(),
             false,
         ),
-        Err((_, axum::Json(e))) => fail(e["error"].as_str().unwrap_or("Course couldn't be read.")),
+        Err((_, axum::Json(e))) => {
+            fail(e["error"].as_str().unwrap_or("Navigator couldn't be read."))
+        }
     }
 }
 

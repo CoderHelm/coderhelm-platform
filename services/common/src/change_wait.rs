@@ -44,7 +44,7 @@ pub struct Dependency {
     /// Whether the ticket was told (one note per wait).
     #[serde(default)]
     pub noted: bool,
-    /// The order rule that holds this run before it starts (Course), empty
+    /// The order rule that holds this run before it starts (Navigator), empty
     /// for a wait the planner found. Such a wait ends when the ticket's
     /// binding rules are all met (`crate::order_rules`), not when one pull
     /// request merges, since what it waits on may be a deploy, a ticket

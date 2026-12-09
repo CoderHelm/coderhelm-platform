@@ -1586,14 +1586,11 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             }
         };
         keep(&mut fix_list, &sig.fix, &mut later);
-        // Course's stuck work that concerns this person: a run of theirs
+        // Navigator's stuck work that concerns this person: a run of theirs
         // that stalled, a pull request of theirs waiting, a ticket of theirs
         // that nothing has started.
-        keep(
-            &mut fix_list,
-            &foryou_signals::course_items(&login, &g.course),
-            &mut later,
-        );
+        let course_rows = foryou_signals::course_items(&login, &g.course, &fix_list);
+        keep(&mut fix_list, &course_rows, &mut later);
         keep(&mut reviews_list, &sig.reviews, &mut later);
         keep(&mut returned, &sig.returned, &mut later);
         keep(&mut asks, &sig.asks, &mut later);
@@ -1797,7 +1794,7 @@ pub async fn get_for_you(
         }
         _ => Vec::new(),
     };
-    let (repo_tests, nudges, gathered, course_stuck) = tokio::join!(
+    let (repo_tests, nudges, gathered, navigator_stuck) = tokio::join!(
         super::foryou_tests::for_repos(&state, &claims.team_id, &single),
         super::foryou_nudge::live(&state, &claims.team_id),
         async {
@@ -1811,8 +1808,8 @@ pub async fn get_for_you(
             }
         },
         async {
-            // What Course finds stuck on the team's board, for the people it
-            // concerns. A board that can't be read adds nothing here (Course
+            // What Navigator finds stuck on the team's board, for the people it
+            // concerns. A board that can't be read adds nothing here (Navigator
             // itself says why).
             tokio::time::timeout(
                 needs::SOURCE_BUDGET,
@@ -1823,7 +1820,7 @@ pub async fn get_for_you(
         },
     );
     let gathered = gathered.map(|mut g| {
-        g.course = course_stuck;
+        g.course = navigator_stuck;
         g
     });
     for _ in 0..3 {

@@ -21,7 +21,10 @@
 //! a run completes and on the 15-minute sweep, so a lost event costs
 //! minutes, not the pull request. Every act is claimed on the run record
 //! against the commit it is about ([`Marks`]): the same commit never gets
-//! the same act twice, however often it is looked at.
+//! the same act twice, however often it is looked at. A base that moves
+//! under a conflict CoderHelm already refused starts no round either while
+//! the refused files are as they were (`merge3::Refusals`): the merge would
+//! be refused again, and nothing is run to find that out.
 //!
 //! Each look also writes where the pull request stands on its way to merge
 //! (`common::merge_standing`), so the run page names the one true reason.
@@ -427,6 +430,9 @@ pub struct Candidate {
     /// The run's plan, repository by repository (`plan_repos`), when it
     /// spans several.
     pub plan: Option<common::plan_repos::PlanRepos>,
+    /// The merges of the pull request CoderHelm refused for good, each
+    /// with the three versions it was about (`merge3::Refusals`).
+    pub refused: super::merge3::Refusals,
 }
 
 impl Candidate {
@@ -491,6 +497,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         owed_proofs: super::own_review_ledger::of_item(item).owed_proofs(),
         proof_plan: s(common::e2e::proof_routes::FIELD),
         plan: super::plan_continue::of_item(item),
+        refused: super::merge3::Refusals::parse(&s(super::merge3::REFUSED_FIELD)),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -1320,6 +1327,12 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     } else if let Some((field, value)) = act.claim(&seen) {
         if !claim(state, c, field, &value).await {
             act = Act::Nothing;
+        } else if act == Act::ResolveConflict && refusal_stands(github, c, &seen).await {
+            // Claimed against this base, so it is read once; no round is
+            // started for a merge that would be refused before any model
+            // is asked.
+            info!(run_id = %c.run_id, pr = c.pr, "PR watch: the base moved under a conflict CoderHelm already refused, the refused files unchanged; no round is started");
+            act = Act::Nothing;
         } else {
             performed = perform(state, github, c, &seen, &act).await;
             if performed == Performed::NotStarted {
@@ -1385,6 +1398,52 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         .await;
     }
     act
+}
+
+/// The most refused files one look reads on the moved base. With the
+/// comparison that finds where the branch parted, a look at a conflict
+/// CoderHelm refused makes at most this many and one more requests beyond
+/// [`LOOK_REQUESTS`], and only when the branch is where it was refused.
+const REFUSED_READS: usize = 3;
+
+/// Whether the conflict a look found is one CoderHelm already refused with
+/// nothing about it changed: the branch's head where it was, the branch
+/// and its base parted where they did, and a refused file as the moved
+/// base still has it. The same three versions: a merge would be refused
+/// again before any model is asked (`pr::merge_plan`), so no round starts.
+/// Anything that can't be read is taken as changed.
+async fn refusal_stands(github: &GitHubClient, c: &Candidate, seen: &Seen) -> bool {
+    // A branch that moved since is a new conflict: nothing is read.
+    if !c.refused.any_at(&seen.head) {
+        return false;
+    }
+    let Ok(compare) = github
+        .get_diff(&c.owner, &c.repo, &seen.base_sha, &seen.head)
+        .await
+    else {
+        return false;
+    };
+    let Some(merge_base) = compare
+        .pointer("/merge_base_commit/sha")
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    let mut theirs = HashMap::new();
+    for f in c
+        .refused
+        .made_at(&seen.head, merge_base)
+        .into_iter()
+        .take(REFUSED_READS)
+    {
+        if let Ok(sha) = github
+            .get_file_sha(&c.owner, &c.repo, &f.path, &seen.base_sha)
+            .await
+        {
+            theirs.insert(f.path.clone(), sha);
+        }
+    }
+    c.refused.stands(&seen.head, merge_base, &theirs)
 }
 
 pub(crate) fn client(state: &WorkerState, installation_id: u64) -> Option<GitHubClient> {

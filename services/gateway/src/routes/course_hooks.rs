@@ -1,4 +1,4 @@
-//! What GitHub's events tell Course: which tickets a merged pull request
+//! What GitHub's events tell Navigator: which tickets a merged pull request
 //! finished, and where a repository was deployed.
 //!
 //! Both are written down as facts (`common::course_state`) and then the
@@ -72,9 +72,9 @@ pub async fn on_merge(state: &AppState, payload: &Value, team_id: &str) {
             repo,
             number,
             tickets = n,
-            "Course: merge written down"
+            "Navigator: merge written down"
         ),
-        Err(e) => warn!(team_id, repo, number, error = %e, "Course: merge not written down"),
+        Err(e) => warn!(team_id, repo, number, error = %e, "Navigator: merge not written down"),
     }
 }
 
@@ -91,7 +91,7 @@ pub async fn on_deploy(state: &AppState, payload: &Value, team_id: &str, event: 
     };
     match facts(state).put_deploy_mark(team_id, &mark).await {
         Ok(true) => {
-            info!(team_id, repo = %mark.repo, env = %mark.env, "Course: deploy written down");
+            info!(team_id, repo = %mark.repo, env = %mark.env, "Navigator: deploy written down");
             let check = WorkerMessage::ChangeWaitCheck(common::messages::ChangeWaitCheckMessage {
                 team_id: team_id.to_string(),
                 repo: mark.repo.clone(),
@@ -105,6 +105,6 @@ pub async fn on_deploy(state: &AppState, payload: &Value, team_id: &str, event: 
             }
         }
         Ok(false) => {}
-        Err(e) => warn!(team_id, error = %e, "Course: deploy not written down"),
+        Err(e) => warn!(team_id, error = %e, "Navigator: deploy not written down"),
     }
 }

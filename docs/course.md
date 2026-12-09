@@ -1,14 +1,14 @@
-# Course
+# Navigator
 
-Course is CoderHelm's project manager. It shows the team's Jira sprint (or a kanban board) with where every ticket is, holds work to the order the team sets, says what is stuck and why, and suggests what to do. This page is the internal reference for the engine. The code reading (inferred order, stuck detection, suggestions) is a separate module behind `common::course_model::CourseBrain`; the engine ships with `NoBrain`, so the page shows every fact and every binding rule and infers nothing until that lands.
+Navigator is CoderHelm's project manager. It shows the team's Jira sprint (or a kanban board) with where every ticket is, holds work to the order the team sets, says what is stuck and why, and suggests what to do. This page is the internal reference for the engine. The code reading (inferred order, stuck detection, suggestions) is a separate module behind `common::course_model::CourseBrain`; the engine ships with `NoBrain`, so the page shows every fact and every binding rule and infers nothing until that lands.
 
 ## One engine
 
-Ordering already existed twice: a plan's task that waits on another task (`plan_dependents`, released when that task's pull request merges) and a run waiting on the change its ticket builds on (`change_wait`, status `awaiting_change`). Course does not add a third mechanism. All of them are **rules** in one store, `common::order_rules`, told apart by `source`:
+Ordering already existed twice: a plan's task that waits on another task (`plan_dependents`, released when that task's pull request merges) and a run waiting on the change its ticket builds on (`change_wait`, status `awaiting_change`). Navigator does not add a third mechanism. All of them are **rules** in one store, `common::order_rules`, told apart by `source`:
 
 | Source | What it is | Binding | Who releases the work |
 |---|---|---|---|
-| `person` | Added in Course, Chat or an AI tool | yes | the gates below |
+| `person` | Added in Navigator, Chat or an AI tool | yes | the gates below |
 | `coderhelm_suggested` | Read from the code | only after a person accepts | the gates below |
 | `jira_link` | A Jira "blocks" link | yes | the gates below |
 | `plan` | A plan task waiting on another task | yes | `plan_dependents`, unchanged |
@@ -17,7 +17,7 @@ Ordering already existed twice: a plan's task that waits on another task (`plan_
 How the old orderings were folded in without changing what they do:
 
 - **One definition.** Which tasks wait on a task is `order_rules::released_by`; `plan_dependents::dependents_to_release` calls it. The release itself is still the task rows' (`PLAN_TICKET#` links, `status = waiting`, `PlanTaskContinue`).
-- **Written and read as rules.** When a plan's state is refreshed (`worker/passes/plan_sync.rs`) its task waits are written as `plan-<plan>-<task>` rules; plans from before are read from their task rows (`plan_rules`) when Course reads. `change_wait::begin` writes `wait-<subject>-<object>`; a run already waiting is read from its `waiting_change` field (`from_dependency`). New `Dependency` fields default empty, so old rows read and say what they always said.
+- **Written and read as rules.** When a plan's state is refreshed (`worker/passes/plan_sync.rs`) its task waits are written as `plan-<plan>-<task>` rules; plans from before are read from their task rows (`plan_rules`) when Navigator reads. `change_wait::begin` writes `wait-<subject>-<object>`; a run already waiting is read from its `waiting_change` field (`from_dependency`). New `Dependency` fields default empty, so old rows read and say what they always said.
 - **Never held twice.** The gates ignore `plan` and `change_wait` rules: the task is still "waiting" and the run is still `awaiting_change`, which already hold the work.
 - **Loops across all of them.** The cycle check runs over every binding rule, so a person's rule that would close a loop with a plan's wait is refused. A plan or wait rule that would close a loop with a person's rule is left out of the store (logged) and the plan's own wait is unchanged.
 
@@ -45,15 +45,15 @@ A rule that cannot be judged (no deploy signal, a sprint nobody read) is **unkno
 
 ## Jira
 
-No new scope and no new web trigger (either makes a major version every site admin must accept). The existing issues trigger takes `team_sprint` (JQL over the team's enabled projects: open sprints, one sprint by id, or the board for projects with no sprint; bounded to 4 pages of 50), `link` and `unlink` ("Blocks", written with `write:jira-work`). A board is a Jira project: without Jira Software's scope the app cannot list boards. Version 7.2.0 in `jira_app_features.json`; an app without it answers without `team_sprint` and Course says "Update the CoderHelm Jira app".
+No new scope and no new web trigger (either makes a major version every site admin must accept). The existing issues trigger takes `team_sprint` (JQL over the team's enabled projects: open sprints, one sprint by id, or the board for projects with no sprint; bounded to 4 pages of 50), `link` and `unlink` ("Blocks", written with `write:jira-work`). A board is a Jira project: without Jira Software's scope the app cannot list boards. Version 7.2.0 in `jira_app_features.json`; an app without it answers without `team_sprint` and Navigator says "Update the CoderHelm Jira app".
 
-"Blocks" links are read as `jira_link` rules on every Course read (links from the last complete read are the truth; a read cut at 200 tickets changes none). Adding a start rule writes the link only when the person has a proven Jira link (`foryou_link::proven_jira`); otherwise the rule is kept and the answer says "Not written to Jira". Removing a person's rule removes its link when it can, and says when the link stays.
+"Blocks" links are read as `jira_link` rules on every Navigator read (links from the last complete read are the truth; a read cut at 200 tickets changes none). Adding a start rule writes the link only when the person has a proven Jira link (`foryou_link::proven_jira`); otherwise the rule is kept and the answer says "Not written to Jira". Removing a person's rule removes its link when it can, and says when the link stays.
 
 ## API, tools, Chat
 
-`GET /api/course`, `GET /api/course/item`, `GET /api/course/boards`, `POST /api/course/rules`, `DELETE /api/course/rules/:id`, `POST /api/course/suggestions/:id/accept`, `POST /api/course/suggestions/:id/dismiss` (`routes/course.rs`; viewers read, members change the order). Team comes from the session claims only. The routes are not in the public OpenAPI document (like For you), so they carry no `utoipa` annotation.
+`GET /api/navigator`, `GET /api/navigator/item`, `GET /api/navigator/boards`, `POST /api/navigator/rules`, `DELETE /api/navigator/rules/:id`, `POST /api/navigator/suggestions/:id/accept`, `POST /api/navigator/suggestions/:id/dismiss` (`routes/course.rs`; viewers read, members change the order). Team comes from the session claims only. The routes are not in the public OpenAPI document (like For you), so they carry no `utoipa` annotation.
 
-MCP tools call these routes as the person (`course_overview`, `course_item`, `course_stuck`, `course_suggestions`, `course_add_rule`, `course_remove_rule`, `course_accept_suggestion`, `course_dismiss_suggestion`, plus `for_you`, `for_you_give`, `for_you_nudge`). Chat has the read-only `work_course` tool, which calls the same functions. A suggestion's action is taken from the suggestions CoderHelm computes at that moment, never from the request; `give`, `ask_review` and `start` run the existing For you and run start code, so a Jira action needs the person's proven link.
+MCP tools call these routes as the person (`navigator_overview`, `navigator_item`, `navigator_stuck`, `navigator_suggestions`, `navigator_add_rule`, `navigator_remove_rule`, `navigator_accept_suggestion`, `navigator_dismiss_suggestion`, plus `for_you`, `for_you_give`, `for_you_nudge`). Chat has the read-only `work_navigator` tool, which calls the same functions. A suggestion's action is taken from the suggestions CoderHelm computes at that moment, never from the request; `give`, `ask_review` and `start` run the existing For you and run start code, so a Jira action needs the person's proven link.
 
 ## Forecast and waves
 

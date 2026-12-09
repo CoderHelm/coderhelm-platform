@@ -1,4 +1,4 @@
-//! ze. Course's engine and the brain that reads the code were built apart. The
+//! ze. Navigator's engine and the brain that reads the code were built apart. The
 //! page showed every fact and every rule a person had written, and nothing
 //! that came from reading the plans and pull requests: no order, no stuck
 //! work, no suggestions.

@@ -1,6 +1,6 @@
-# Course's brain
+# Navigator's brain
 
-Course project-manages a sprint: where each ticket is, what must come before
+Navigator project-manages a sprint: where each ticket is, what must come before
 what, what is stuck and why, and what to do next. This note is the design of
 the part that reads the codebase and decides. The routes, the order store and
 the gates are the engine's (`docs/course.md`); the brain is a pure function
@@ -17,7 +17,7 @@ their order".
 | --- | --- |
 | `course_facts.rs` | Item facts, change facts, the extraction prompt and its check, the cache |
 | `course_infer.rs` | Order rules from facts, with fixed rules |
-| `course_stuck.rs` | Stuck detection, learned thresholds, the forecast |
+| `navigator_stuck.rs` | Stuck detection, learned thresholds, the forecast |
 | `course_suggest.rs` | Suggestions, ids, reviewer choice, the typed action each performs |
 | `worker/src/passes/course_facts.rs` | The worker pass that reads plans and diffs and fills the cache |
 
@@ -68,7 +68,7 @@ normalize is dropped and counted. The model reads; it cannot assert.
 **Model and cost.** The worker's `ModelProvider::primary_model_id()`, the same
 tier "extraction, formatting and edits" already use (judgment steps stay on the
 heavy model), through `provider::converse_simple` on the team's metered client:
-no new provider, no new client, counted in the team's usage under the Course
+no new provider, no new client, counted in the team's usage under the Navigator
 feature. Input is capped at 24,000 characters per item, so one extraction is
 about 6,000 input tokens and 800 output tokens. See the cost note in the pull
 request for a sprint refresh.
@@ -186,4 +186,4 @@ the page, the MCP tools, Chat and For you cannot disagree.
   every row is checked to be that team's before it is read; a row under another
   team's id is dropped even when its key names a ticket of this sprint.
 - **For you.** The stuck items that name the person are added to their fix list
-  (`foryou_signals::course_items`); the rest stay on Course.
+  (`foryou_signals::course_items`); the rest stay on Navigator.

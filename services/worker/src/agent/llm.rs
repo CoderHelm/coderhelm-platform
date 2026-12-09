@@ -177,6 +177,11 @@ pub enum AnswerForm {
     /// and the model continues it where it stopped; the answer is the cut
     /// text and its continuation, stitched ([`stitch`]).
     Document,
+    /// An answer that is used whole or not at all (the lines that replace
+    /// one merge hunk): a turn cut at the output limit is never taken again
+    /// and never continued. The loop returns what there is with its stop
+    /// reason, after that one request, and the caller refuses it.
+    Whole,
 }
 
 /// What the model gets after a turn cut at the output limit before any
@@ -202,7 +207,9 @@ impl AnswerForm {
             AnswerForm::Auto if tools.iter().any(|t| EDIT_TOOLS.contains(&t.name.as_str())) => {
                 CutWork::Edits
             }
-            AnswerForm::Auto => CutWork::Answer,
+            // A whole answer's cut turn ends the loop before any work is
+            // told: it has none.
+            AnswerForm::Auto | AnswerForm::Whole => CutWork::Answer,
         }
     }
 }

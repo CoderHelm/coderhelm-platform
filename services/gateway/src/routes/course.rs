@@ -1,12 +1,12 @@
-//! Course, CoderHelm's project manager: the team's sprint (or board) with
+//! Navigator, CoderHelm's project manager: the team's sprint (or board) with
 //! where every ticket is, the order rules that hold work, what is stuck and
 //! what to do about it.
 //!
-//! - `GET /api/course?board=<project>&sprint=<id|active>`: the whole page.
-//! - `GET /api/course/item?key=ACME-12`: one ticket, with its rules.
-//! - `GET /api/course/boards`: the team's boards (Jira projects).
-//! - `POST /api/course/rules`, `DELETE /api/course/rules/:id`: order rules.
-//! - `POST /api/course/suggestions/:id/accept` and `/dismiss`.
+//! - `GET /api/navigator?board=<project>&sprint=<id|active>`: the whole page.
+//! - `GET /api/navigator/item?key=ACME-12`: one ticket, with its rules.
+//! - `GET /api/navigator/boards`: the team's boards (Jira projects).
+//! - `POST /api/navigator/rules`, `DELETE /api/navigator/rules/:id`: order rules.
+//! - `POST /api/navigator/suggestions/:id/accept` and `/dismiss`.
 //!
 //! One engine: the rules are `common::order_rules` (the plan's waits, a run's
 //! wait for a change, Jira "blocks" links and the people's own rules are all
@@ -835,14 +835,19 @@ pub async fn gather(
     input.states = states;
 
     // The sprint's tickets are kept for the gates (a run about to start has no Jira).
-    if sprint_id.is_none() && input.sprint.is_some() {
+    if keep_sprint_snapshot(
+        sprint_id.as_deref(),
+        input.sprint.is_some(),
+        wanted.len(),
+        projects.len(),
+    ) {
         let snap = SprintSnapshot {
             keys: sprint_keys,
             done,
             read_at: t,
         };
         if let Err(e) = f.put_sprint(team, &snap).await {
-            warn!(team, error = %e, "Course: the sprint's tickets were not kept for the gates");
+            warn!(team, error = %e, "Navigator: the sprint's tickets were not kept for the gates");
         }
     }
     let mut g = out("ok", String::new(), input);
@@ -851,6 +856,18 @@ pub async fn gather(
     g.runs = runs;
     g.installation = installation;
     Ok(g)
+}
+
+/// Whether this read is the team's sprint, to be kept for the gates: the
+/// active sprint of every enabled project. A board filtered to one project,
+/// or a sprint someone picked by id, would drop the other tickets from it.
+fn keep_sprint_snapshot(
+    sprint_id: Option<&str>,
+    has_sprint: bool,
+    read_projects: usize,
+    enabled_projects: usize,
+) -> bool {
+    sprint_id.is_none() && has_sprint && read_projects == enabled_projects
 }
 
 fn merge_rules(mut stored: Vec<Rule>, legacy: Vec<Rule>) -> Vec<Rule> {
@@ -981,7 +998,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
             common::pr_history::all_since(&state.dynamo, table, team, t - 90 * 86_400)
                 .await
                 .unwrap_or_else(|e| {
-                    warn!(team, error = %e, "Course: pull request history not read");
+                    warn!(team, error = %e, "Navigator: pull request history not read");
                     Vec::new()
                 })
         },
@@ -993,7 +1010,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
             .all_rows(team)
             .await
             .unwrap_or_else(|e| {
-                warn!(team, error = %e, "Course: change facts not read");
+                warn!(team, error = %e, "Navigator: change facts not read");
                 Vec::new()
             })
         },
@@ -1064,8 +1081,8 @@ async fn queue_fact_reads(state: &Arc<AppState>, team: &str, read: &TeamRead, in
         let wm = crate::models::WorkerMessage::CourseFacts(msg);
         match super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &wm).await
         {
-            Ok(_) => tracing::info!(team, items = n, "Course: change facts asked for"),
-            Err(e) => warn!(team, error = ?e, "Course: change facts not asked for"),
+            Ok(_) => tracing::info!(team, items = n, "Navigator: change facts asked for"),
+            Err(e) => warn!(team, error = ?e, "Navigator: change facts not asked for"),
         }
     }
 }
@@ -1090,16 +1107,48 @@ async fn read_answer(
     Ok(answer)
 }
 
-/// Course's stuck work, for For you: the team's stuck items with who they
+/// Navigator's stuck work, for For you: the team's stuck items with who they
 /// concern. Empty when the board can't be read (For you says nothing then;
-/// Course itself says why).
+/// Navigator itself says why).
 pub async fn stuck_for_foryou(
     state: &Arc<AppState>,
     claims: &Claims,
 ) -> Vec<common::course_stuck::StuckDetail> {
+    // For you loads often and every load would read the board, 90 days of
+    // history and the stored facts: the team's answer is kept for a short
+    // while and shared by everyone on the team who opens For you.
+    if let Some(kept) = stuck_kept(&claims.team_id, now()) {
+        return kept;
+    }
     match read_answer(state, claims, &Params::default(), false).await {
-        Ok(a) => a.stuck,
+        Ok(a) => {
+            keep_stuck(&claims.team_id, a.stuck.clone(), now());
+            a.stuck
+        }
         Err(_) => Vec::new(),
+    }
+}
+
+/// How long a team's stuck work is kept for For you (seconds).
+const STUCK_KEPT_SECS: i64 = 120;
+
+type StuckKept = std::collections::HashMap<String, (i64, Vec<common::course_stuck::StuckDetail>)>;
+
+fn stuck_cache() -> &'static std::sync::Mutex<StuckKept> {
+    static C: std::sync::OnceLock<std::sync::Mutex<StuckKept>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn stuck_kept(team: &str, at: i64) -> Option<Vec<common::course_stuck::StuckDetail>> {
+    let c = stuck_cache().lock().ok()?;
+    let (when, rows) = c.get(team)?;
+    (at - when < STUCK_KEPT_SECS).then(|| rows.clone())
+}
+
+fn keep_stuck(team: &str, rows: Vec<common::course_stuck::StuckDetail>, at: i64) {
+    if let Ok(mut c) = stuck_cache().lock() {
+        c.retain(|_, (when, _)| at - *when < STUCK_KEPT_SECS);
+        c.insert(team.to_string(), (at, rows));
     }
 }
 
@@ -1441,6 +1490,61 @@ pub async fn remove_rule_value(
     Ok(json!({"removed": gone.id, "message": message}))
 }
 
+/// Asks `reviewer` for a review of a pull request through GitHub's own
+/// request, as the team's GitHub connection. Refuses when the role cannot
+/// change work, the repository is not a repository, the team has no GitHub
+/// connection, or GitHub does not take the request.
+async fn ask_reviewer(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    repo: &str,
+    number: u64,
+    reviewer: &str,
+) -> Result<Value, Refusal> {
+    claims
+        .require_role(1)
+        .map_err(|c| refuse(c, "Your role can't ask for reviews."))?;
+    super::reviewer::validate_repo(repo).map_err(|c| refuse(c, "No such pull request."))?;
+    let login = reviewer.trim().trim_start_matches('@');
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "That reviewer isn't a GitHub login.",
+        ));
+    }
+    let Some(token) = super::brain::github_token(state, &claims.team_id).await else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CoderHelm can't reach GitHub for this team right now.",
+        ));
+    };
+    let sent = state
+        .http
+        .post(format!(
+            "https://api.github.com/repos/{repo}/pulls/{number}/requested_reviewers"
+        ))
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "coderhelm")
+        .json(&json!({"reviewers": [login]}))
+        .send()
+        .await;
+    match sent {
+        Ok(r) if r.status().is_success() => Ok(json!({"requested": login})),
+        Ok(r) => Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "GitHub didn't take the request for {login} ({}).",
+                r.status().as_u16()
+            ),
+        )),
+        Err(_) => Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            "GitHub couldn't be reached.",
+        )),
+    }
+}
+
 // ── Suggestions ─────────────────────────────────────────────────────────────
 
 async fn suggestion_by_id(
@@ -1499,7 +1603,7 @@ pub async fn accept_value(
                 "done": false,
                 "action": s.action.kind,
                 "open": s.action.payload["href"].clone(),
-                "message": format!("{}: open the ticket to do it; Course doesn't change tickets in Jira.", s.action.label),
+                "message": format!("{}: open the ticket to do it; Navigator doesn't change tickets in Jira.", s.action.label),
             }))
         }
         Err(why) => return Err(refuse(StatusCode::FORBIDDEN, &why)),
@@ -1548,16 +1652,11 @@ pub async fn accept_value(
             reviewer,
             ..
         } => {
-            let body = serde_json::from_value(json!({"repo": repo, "number": number}))
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "No pull request to ask about."))?;
-            let Json(v) = super::foryou_nudge::nudge(
-                State(state.clone()),
-                Extension(claims.clone()),
-                Json(body),
-            )
-            .await?;
+            // GitHub asks the named person (not whoever the pull request
+            // waits on), and the answer says what GitHub did.
+            let asked = ask_reviewer(state, claims, &repo, number, &reviewer).await?;
             Ok(
-                json!({"done": true, "result": v, "message": format!("{reviewer} was asked to review {repo}#{number}.")}),
+                json!({"done": true, "result": asked, "message": format!("{reviewer} was asked to review {repo}#{number}.")}),
             )
         }
         Accept::Start { tickets } => {
@@ -1609,8 +1708,8 @@ pub async fn accept_value(
             )
         }
         // These are a person's to do: answering a run, splitting a ticket and
-        // moving it out of the sprint (Course doesn't change tickets in
-        // Jira), a note to someone. Course says where.
+        // moving it out of the sprint (Navigator doesn't change tickets in
+        // Jira), a note to someone. Navigator says where.
         Accept::Answer { run_id, ticket } => Ok(json!({
             "done": false,
             "action": "answer",
@@ -1622,7 +1721,7 @@ pub async fn accept_value(
                 "done": false,
                 "action": s.action.kind,
                 "open": s.action.payload["href"].clone(),
-                "message": format!("{} ({ticket}): do it in Jira; Course doesn't change tickets there.", s.action.label),
+                "message": format!("{} ({ticket}): do it in Jira; Navigator doesn't change tickets there.", s.action.label),
             }))
         }
     }
@@ -1649,7 +1748,7 @@ pub async fn dismiss_value(
         .send()
         .await
         .map_err(|e| {
-            warn!(error = %e, "Course: dismissal not written");
+            warn!(error = %e, "Navigator: dismissal not written");
             refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong on our side. Try again.",
@@ -1660,7 +1759,7 @@ pub async fn dismiss_value(
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 
-/// GET /api/course
+/// GET /api/navigator
 pub async fn overview(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1669,7 +1768,7 @@ pub async fn overview(
     overview_value(&state, &claims, &p).await.map(Json)
 }
 
-/// GET /api/course/item
+/// GET /api/navigator/item
 pub async fn item(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1678,7 +1777,7 @@ pub async fn item(
     item_value(&state, &claims, &q).await.map(Json)
 }
 
-/// GET /api/course/boards
+/// GET /api/navigator/boards
 pub async fn boards(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1686,7 +1785,7 @@ pub async fn boards(
     boards_value(&state, &claims).await.map(Json)
 }
 
-/// POST /api/course/rules
+/// POST /api/navigator/rules
 pub async fn add_rule(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1701,7 +1800,7 @@ pub async fn add_rule(
     add_rule_value(&state, &claims, &body).await.map(Json)
 }
 
-/// DELETE /api/course/rules/:id
+/// DELETE /api/navigator/rules/:id
 pub async fn remove_rule(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1716,7 +1815,7 @@ pub async fn remove_rule(
     remove_rule_value(&state, &claims, &id).await.map(Json)
 }
 
-/// POST /api/course/suggestions/:id/accept
+/// POST /api/navigator/suggestions/:id/accept
 pub async fn accept(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1731,7 +1830,7 @@ pub async fn accept(
     accept_value(&state, &claims, &id).await.map(Json)
 }
 
-/// POST /api/course/suggestions/:id/dismiss
+/// POST /api/navigator/suggestions/:id/dismiss
 pub async fn dismiss(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1744,4 +1843,35 @@ pub async fn dismiss(
         ));
     }
     dismiss_value(&state, &claims, &id).await.map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn for_you_shares_a_teams_stuck_work_for_a_short_while() {
+        let team = "team-keep-test";
+        assert!(stuck_kept(team, 1_000).is_none());
+        keep_stuck(team, Vec::new(), 1_000);
+        assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS - 1).is_some());
+        assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS).is_none());
+        assert!(stuck_kept("another-team", 1_001).is_none());
+    }
+
+    use super::{keep_sprint_snapshot, keep_stuck, stuck_kept, STUCK_KEPT_SECS};
+
+    #[test]
+    fn a_board_filtered_to_one_project_never_replaces_the_teams_sprint() {
+        // Two projects enabled, one board opened: not the team's sprint.
+        assert!(!keep_sprint_snapshot(None, true, 1, 2));
+        // Every project read, the active sprint: it is kept.
+        assert!(keep_sprint_snapshot(None, true, 2, 2));
+        // A single enabled project is the whole team.
+        assert!(keep_sprint_snapshot(None, true, 1, 1));
+    }
+
+    #[test]
+    fn a_picked_sprint_or_no_sprint_is_not_kept() {
+        assert!(!keep_sprint_snapshot(Some("41"), true, 2, 2));
+        assert!(!keep_sprint_snapshot(None, false, 2, 2));
+    }
 }

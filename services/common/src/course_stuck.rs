@@ -1,11 +1,11 @@
-//! Course's stuck detection: what has stopped moving, why, and what to do.
+//! Navigator's stuck detection: what has stopped moving, why, and what to do.
 //!
 //! This extends For you's signals (`foryou_signals`), it does not copy them:
 //! the failing checks are `foryou_signals::failing_names`, the sprint's last
 //! two days are `foryou_signals::sprint_risk_days` (the same function For
 //! you's `sprint_risk` item runs), and a stuck item reaches For you through
 //! `foryou_signals::course_items`, so a person sees their slice of exactly
-//! these signals. Course shows the whole team's.
+//! these signals. Navigator shows the whole team's.
 //!
 //! Kinds, each from facts and each with a reason that names the numbers:
 //!

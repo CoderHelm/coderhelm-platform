@@ -1,5 +1,5 @@
 //! Reads a sprint's plans and pull requests for what each adds and uses, for
-//! Course (`common::course_facts`).
+//! Navigator (`common::course_facts`).
 //!
 //! One message carries a batch of items. For each, the plan (the run's
 //! `tasks.md` and `design.md`) and the pull request are read separately, each
@@ -67,7 +67,7 @@ pub async fn run(state: &WorkerState, msg: CourseFactsMessage) -> Report {
     {
         Ok(p) => p,
         Err(e) => {
-            warn!(team_id = %msg.team_id, error = %e, "Course facts: no model provider");
+            warn!(team_id = %msg.team_id, error = %e, "Navigator facts: no model provider");
             report.failed = msg.items.len();
             return report;
         }
@@ -118,7 +118,7 @@ pub async fn run(state: &WorkerState, msg: CourseFactsMessage) -> Report {
         cached = report.cached,
         failed = report.failed,
         dropped = report.dropped_facts,
-        "Course facts read"
+        "Navigator facts read"
     );
     report
 }
@@ -133,7 +133,7 @@ fn step(r: Result<Outcome, String>, report: &mut Report, key: &str, what: &str) 
         Ok(Outcome::Nothing) => {}
         Err(e) => {
             report.failed += 1;
-            warn!(item = key, source = what, error = %e, "Course facts: item not read");
+            warn!(item = key, source = what, error = %e, "Navigator facts: item not read");
         }
     }
 }
@@ -299,7 +299,7 @@ async fn ask(
         dropped = parsed.dropped,
         input_tokens = usage.input_tokens,
         output_tokens = usage.output_tokens,
-        "Course facts answer read"
+        "Navigator facts answer read"
     );
     Ok(parsed.facts)
 }
@@ -362,6 +362,11 @@ async fn neighbors(state: &WorkerState, team: &str, facts: &mut ChangeFacts) {
                     all_read = false;
                     continue;
                 };
+                // A page that stopped at the limit may have more neighbors:
+                // the graph was not read in full, so no pair is shown apart.
+                if rows.last_evaluated_key().is_some() {
+                    all_read = false;
+                }
                 for r in rows.items() {
                     if let Some(other) = attr_str(r, "sk").strip_prefix(&lead) {
                         found.push(FileRef {

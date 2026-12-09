@@ -1,10 +1,10 @@
-//! Course's suggestions: what to do next, why, and the one action that does it.
+//! Navigator's suggestions: what to do next, why, and the one action that does it.
 //!
 //! Every suggestion is derived from facts and carries its evidence. Kinds:
 //!
 //! | Kind | Offered when | Primary action |
 //! | --- | --- | --- |
-//! | `stuck` | an item is stuck (`course_stuck`) and there is a fix | the stuck item's action (retry, answer, plan, split) |
+//! | `stuck` | an item is stuck (`navigator_stuck`) and there is a fix | the stuck item's action (retry, answer, plan, split) |
 //! | `unblock` | a pull request waits for review and someone with history on its files can be asked | `ask_review` |
 //! | `move_out` | the forecast says an item will not make the sprint | `move_out` |
 //! | `order` | the files say one item must follow another, or two items change the same file | `add_rule` |
@@ -865,7 +865,7 @@ pub fn authorize(facts: &Board, a: &Accept) -> Result<(), String> {
     }
 }
 
-/// The brain Course asks. It carries the inputs beyond the engine's
+/// The brain Navigator asks. It carries the inputs beyond the engine's
 /// `CourseFacts`: identities, ticket details, what each plan and pull request
 /// adds and uses, and the team's history.
 #[derive(Debug, Clone, Default)]

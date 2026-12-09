@@ -92,7 +92,7 @@ pub fn pr_status(review_phase: &str, gate_state: &str) -> PrStatus {
         g::STATE_WAITING_CI => return st("waiting_ci", GROUP_WAITING),
         g::STATE_BLOCKED_CI => return st("ci_failing", GROUP_WAITING),
         g::STATE_WAITING_APPROVAL => return st("waiting_people", GROUP_WAITING),
-        // A Course deploy rule holds the merge until another change is out.
+        // A Navigator deploy rule holds the merge until another change is out.
         g::STATE_HELD_DEPLOY_ORDER => return st("held_deploy_order", GROUP_WAITING),
         g::STATE_DECLINED => return st("merge_blocked", GROUP_WAITING),
         g::STATE_CONFLICT => return st("merge_conflict", GROUP_WAITING),
