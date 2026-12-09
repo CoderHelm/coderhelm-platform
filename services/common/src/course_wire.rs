@@ -155,28 +155,101 @@ pub fn extras_of(r: &TeamRead) -> Extras {
     }
 }
 
-/// The tickets of the board that are the viewer's: assigned to them by a proven
-/// link or by a match (`account`), given to CoderHelm by them (`given_by`), or
-/// with a pull request of theirs, and the tickets waiting on them: a pull
-/// request that asks them to review.
-pub fn mine_keys(
-    r: &TeamRead,
-    account: Option<&str>,
-    given_by: &BTreeSet<String>,
-) -> BTreeSet<String> {
+/// What "Mine" rests on, so the page can say when it is thin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MineBasis {
+    /// A Jira link or a match to the viewer's account.
+    Linked,
+    /// No account is known: only the viewer's own pull requests count, and the
+    /// page says so (and may suggest an account to confirm).
+    #[default]
+    None,
+}
+
+impl MineBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MineBasis::Linked => "linked",
+            MineBasis::None => "none",
+        }
+    }
+}
+
+/// A Jira account offered to the viewer to confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedAccount {
+    pub account_id: String,
+    pub name: String,
+}
+
+/// The viewer's tickets, and what that rests on.
+#[derive(Debug, Clone, Default)]
+pub struct Mine {
+    pub keys: BTreeSet<String>,
+    pub basis: MineBasis,
+    /// A Jira account the viewer's own pull requests point at, offered as
+    /// "Is this you?" and never used for Mine until they confirm it.
+    pub suggested: Option<SuggestedAccount>,
+}
+
+/// The Jira account that holds most of the tickets the viewer's own pull
+/// requests are on: at least two, and more than half of those with an
+/// assignee. `None` when no account stands out.
+fn account_from_prs(r: &TeamRead) -> Option<(String, String)> {
     let login = r.viewer.login.to_ascii_lowercase();
-    let mut accounts: Vec<&str> = Vec::new();
+    if login.is_empty() {
+        return None;
+    }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for p in &r.records {
+        if p.author.eq_ignore_ascii_case(&login) {
+            keys.extend(crate::course_state::keys_of_pr(&p.title, &p.head_ref));
+        }
+    }
+    let mut tally: std::collections::BTreeMap<&str, (usize, &str)> = Default::default();
+    let mut total = 0;
+    for i in r
+        .input
+        .raw
+        .iter()
+        .filter(|i| keys.contains(&i.key) && !i.assignee_id.is_empty())
+    {
+        total += 1;
+        let e = tally.entry(i.assignee_id.as_str()).or_insert((0, ""));
+        e.0 += 1;
+        e.1 = i.assignee_name.as_str();
+    }
+    let (id, (n, name)) = tally.into_iter().max_by_key(|(_, (n, _))| *n)?;
+    (n >= 2 && n * 2 > total).then(|| (id.to_string(), name.to_string()))
+}
+
+/// The tickets of the board that are the viewer's: assigned to them by a link
+/// or a match (`account`), given to CoderHelm by them (`given_by`), or with a
+/// pull request of theirs, and the tickets waiting on them: a pull request
+/// that asks them to review. With no account, the account their own pull
+/// requests point at is only suggested (`Mine::suggested`), never used.
+pub fn mine_keys(r: &TeamRead, account: Option<&str>, given_by: &BTreeSet<String>) -> Mine {
+    let login = r.viewer.login.to_ascii_lowercase();
+    let mut accounts: Vec<String> = Vec::new();
     if let Some(a) = account.filter(|a| !a.is_empty()) {
-        accounts.push(a);
+        accounts.push(a.to_string());
     }
     if let Some(a) = r.viewer.jira_account.as_deref().filter(|a| !a.is_empty()) {
-        accounts.push(a);
+        accounts.push(a.to_string());
     }
+    let (basis, suggested) = if !accounts.is_empty() {
+        (MineBasis::Linked, None)
+    } else {
+        (
+            MineBasis::None,
+            account_from_prs(r).map(|(account_id, name)| SuggestedAccount { account_id, name }),
+        )
+    };
     let mut mine: BTreeSet<String> = r
         .input
         .raw
         .iter()
-        .filter(|i| !i.assignee_id.is_empty() && accounts.contains(&i.assignee_id.as_str()))
+        .filter(|i| !i.assignee_id.is_empty() && accounts.contains(&i.assignee_id))
         .map(|i| i.key.clone())
         .chain(given_by.iter().cloned())
         .collect();
@@ -194,7 +267,11 @@ pub fn mine_keys(
     }
     let on_board: BTreeSet<&str> = r.input.raw.iter().map(|i| i.key.as_str()).collect();
     mine.retain(|k| on_board.contains(k.as_str()));
-    mine
+    Mine {
+        keys: mine,
+        basis,
+        suggested,
+    }
 }
 
 /// Narrows the board to `mine` (the forecast, the stuck work, the unplanned
@@ -393,7 +470,7 @@ mod view_tests {
     #[test]
     fn mine_is_assigned_by_link_or_match_their_pull_requests_and_what_waits_on_them() {
         let r = read();
-        let mine = mine_keys(&r, None, &BTreeSet::new());
+        let mine = mine_keys(&r, None, &BTreeSet::new()).keys;
         assert_eq!(
             mine.into_iter().collect::<Vec<_>>(),
             vec!["ACME-1", "ACME-2", "ACME-3"]
@@ -401,7 +478,7 @@ mod view_tests {
         // A matched account (not proven) counts for the tickets assigned to it.
         let mut other = read();
         other.viewer.jira_account = None;
-        let mine = mine_keys(&other, Some("acct-lee"), &BTreeSet::new());
+        let mine = mine_keys(&other, Some("acct-lee"), &BTreeSet::new()).keys;
         assert!(mine.contains("ACME-4") && !mine.contains("ACME-5"));
     }
 
@@ -409,7 +486,7 @@ mod view_tests {
     fn tickets_given_to_coderhelm_by_the_viewer_are_theirs_when_on_the_board() {
         let r = read();
         let given: BTreeSet<String> = ["ACME-5".to_string(), "ACME-99".to_string()].into();
-        let mine = mine_keys(&r, None, &given);
+        let mine = mine_keys(&r, None, &given).keys;
         assert!(mine.contains("ACME-5"));
         assert!(!mine.contains("ACME-99"));
     }
@@ -418,16 +495,89 @@ mod view_tests {
     fn a_closed_pull_request_of_theirs_does_not_make_a_ticket_theirs() {
         let mut r = read();
         r.records[0].status = "closed".into();
-        let mine = mine_keys(&r, None, &BTreeSet::new());
+        let mine = mine_keys(&r, None, &BTreeSet::new()).keys;
         assert!(!mine.contains("ACME-2"));
     }
 
     #[test]
     fn narrowing_keeps_the_viewers_tickets_and_says_how_many_there_were() {
         let mut r = read();
-        let mine = mine_keys(&r, None, &BTreeSet::new());
+        let mine = mine_keys(&r, None, &BTreeSet::new()).keys;
         let all = narrow_to(&mut r, &mine);
         assert_eq!(all, 5);
         assert_eq!(r.input.raw.len(), 3);
+    }
+
+    // A viewer whose Jira account is unknown, whose own pull requests are on
+    // tickets that all belong to one Jira account.
+    fn unlinked() -> TeamRead {
+        let mut r = TeamRead {
+            viewer: Viewer {
+                login: "sam".into(),
+                jira_account: None,
+            },
+            ..TeamRead::default()
+        };
+        let item = |key: &str, id: &str, name: &str| {
+            let mut i = raw(key, id);
+            i.assignee_name = name.into();
+            i
+        };
+        r.input.raw = vec![
+            item("ACME-1", "acct-sam", "Sam Hart"),
+            item("ACME-2", "acct-sam", "Sam Hart"),
+            item("ACME-3", "acct-sam", "Sam Hart"),
+            item("ACME-4", "acct-sam", "Sam Hart"),
+            item("ACME-5", "acct-sam", "Sam Hart"),
+            item("ACME-6", "acct-lee", "Lee Park"),
+            item("ACME-7", "acct-lee", "Lee Park"),
+        ];
+        r.records = vec![
+            pr(10, "sam", "ACME-1 add the list", &[]),
+            pr(11, "sam", "ACME-2 fix the page", &[]),
+            pr(12, "sam", "ACME-3 rename", &[]),
+        ];
+        r
+    }
+
+    #[test]
+    fn with_no_account_mine_is_their_pull_requests_and_the_likely_account_is_only_suggested() {
+        let m = mine_keys(&unlinked(), None, &BTreeSet::new());
+        assert_eq!(m.basis, MineBasis::None);
+        // Only the three tickets their pull requests are on, never the
+        // other tickets of the suggested account until they confirm it.
+        assert_eq!(m.keys.len(), 3);
+        assert!(!m.keys.contains("ACME-4") && !m.keys.contains("ACME-5"));
+        let s = m.suggested.expect("suggested");
+        assert_eq!(
+            (s.account_id.as_str(), s.name.as_str()),
+            ("acct-sam", "Sam Hart")
+        );
+    }
+
+    #[test]
+    fn a_linked_account_wins_and_is_not_called_a_guess() {
+        let m = mine_keys(&unlinked(), Some("acct-lee"), &BTreeSet::new());
+        assert_eq!(m.basis, MineBasis::Linked);
+        assert!(m.keys.contains("ACME-6") && m.keys.contains("ACME-7"));
+        assert!(!m.keys.contains("ACME-4"));
+        assert!(m.suggested.is_none(), "a linked viewer is not asked");
+    }
+
+    #[test]
+    fn one_pull_request_or_two_accounts_is_not_enough_to_suggest_one() {
+        let mut one = unlinked();
+        one.records.truncate(1);
+        let m = mine_keys(&one, None, &BTreeSet::new());
+        assert!(m.suggested.is_none());
+        assert_eq!(m.keys.len(), 1, "only the pull request's own ticket");
+        let mut split = unlinked();
+        split.records = vec![
+            pr(10, "sam", "ACME-1 add the list", &[]),
+            pr(11, "sam", "ACME-6 other", &[]),
+        ];
+        assert!(mine_keys(&split, None, &BTreeSet::new())
+            .suggested
+            .is_none());
     }
 }

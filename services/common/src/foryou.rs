@@ -1783,6 +1783,45 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_not_the_whole_name_never_matches() {
+        let none = BTreeSet::new();
+        let s = vec![
+            seen("557058:a1", "Dana Ortiz", ""),
+            seen("557058:a2", "Dana Lin", ""),
+        ];
+        // A first name, a short form, an empty name and the same person's
+        // email-style name are not the full name.
+        for name in ["Dana", "D. Ortiz", "Ortiz", "dana-ortiz", ""] {
+            let me = Person { email: "", name };
+            assert_eq!(auto_match(&s, me, &none, &[]), AutoMatch::Nothing, "{name}");
+        }
+        // The full name matches the one Jira user who holds it, exactly.
+        let me = Person {
+            email: "",
+            name: "dana ortiz",
+        };
+        assert_eq!(
+            auto_match(&s, me, &none, &[]),
+            AutoMatch::Matched(&s[0], LinkMethod::Name)
+        );
+        // Once the empty name is filled with the full one, it matches.
+        let nam = vec![seen("712020:x1", "Sam Hart-Lin", "")];
+        let me = Person {
+            email: "",
+            name: "",
+        };
+        assert_eq!(auto_match(&nam, me, &none, &[]), AutoMatch::Nothing);
+        let me = Person {
+            email: "",
+            name: "Sam Hart-Lin",
+        };
+        assert_eq!(
+            auto_match(&nam, me, &none, &[]),
+            AutoMatch::Matched(&nam[0], LinkMethod::Name)
+        );
+    }
+
+    #[test]
     fn a_person_is_matched_by_email_then_by_a_name_only_one_jira_user_has() {
         let none = BTreeSet::new();
         let me = Person {
