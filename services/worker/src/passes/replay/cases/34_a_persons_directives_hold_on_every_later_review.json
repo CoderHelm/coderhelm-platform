@@ -77,7 +77,12 @@
     "thread": {
       "body": "A data fix outside the code is missing\n\n<!-- coderhelm:required -->",
       "status": "withdrawn"
-    }
+    },
+    "replies": [
+      "the website check happens after the release and a cache purge",
+      "do not add more test cases, the four in the spec cover it",
+      "do not change this back, a field's units come only from specific fields"
+    ]
   },
   "expect": {
     "notes": [

@@ -4297,7 +4297,21 @@ async fn run_once(
     }
     // What a person told CoderHelm on this pull request outranks every
     // model-side step: a finding under a directive is a note.
-    let directed = super::review_directives::enforce(&mut findings);
+    let said_by_people = {
+        let mut s = pr_body.to_string();
+        for (_, body) in &discussion {
+            s.push('\n');
+            s.push_str(body);
+        }
+        for t in &bot_threads {
+            for r in t.replies.iter().filter(|r| !r.by_bot) {
+                s.push('\n');
+                s.push_str(&r.body);
+            }
+        }
+        s
+    };
+    let directed = super::review_directives::enforce(&mut findings, &said_by_people);
     if directed > 0 {
         info!(
             pr = msg.pr_number,

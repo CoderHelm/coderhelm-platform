@@ -155,14 +155,52 @@ pub fn narrowed_lines(description: &str) -> Vec<String> {
     out
 }
 
+const STOPWORDS: &[&str] = &[
+    "that", "this", "with", "from", "have", "will", "when", "than", "then", "they", "their",
+    "there", "into", "each", "every", "must", "should", "only", "also", "does", "been", "were",
+    "what", "your", "about", "belong", "belongs",
+];
+
+/// The words of `text` that say something: four letters or more, lower
+/// case, no stopwords.
+pub fn significant(text: &str) -> Vec<String> {
+    let mut w: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4 && !STOPWORDS.contains(w))
+        .map(str::to_string)
+        .collect();
+    w.sort();
+    w.dedup();
+    w
+}
+
+/// Whether `words` (a directive's quoted words) are in what people wrote
+/// (`said`: the description, the conversation and the replies): most of
+/// the quote's significant words, and at least two of them.
+pub fn said_by_people(words: &str, said: &str) -> bool {
+    let q = significant(words);
+    let s = significant(said);
+    let shared = q.iter().filter(|w| s.contains(w)).count();
+    shared >= 2.min(q.len()) && shared * 100 >= q.len() * 70
+}
+
 /// Makes each finding that falls under a person's directive a note that
-/// can't hold the merge, whatever rule or step raised it. Returns how many.
-pub fn enforce(findings: &mut [Finding]) -> usize {
+/// can't hold the merge, whatever rule or step raised it. The directive
+/// counts only when its quoted words are in what people wrote (`said`), and
+/// never for a security or data finding. Returns how many.
+pub fn enforce(findings: &mut [Finding], said: &str) -> usize {
     let mut n = 0;
     for f in findings.iter_mut() {
         let Some((kind, words)) = f.directive.as_deref().and_then(parse_tag) else {
             continue;
         };
+        let risky = ["security", "data"]
+            .iter()
+            .any(|c| f.category.eq_ignore_ascii_case(c));
+        if risky || !said_by_people(&words, said) {
+            continue;
+        }
         f.exempt = Some("a person's directive on this pull request".to_string());
         f.required = None;
         f.premise = None;
@@ -223,14 +261,29 @@ mod tests {
         held.premise = Some("a premise".into());
         let mut open = finding("A real defect", None);
         let mut bare = finding("Tagged with nothing behind it", Some("narrowed:"));
-        let n = enforce(std::slice::from_mut(&mut held));
+        let said = "Narrowed: data fixes outside the code belong to another team.";
+        let n = enforce(std::slice::from_mut(&mut held), said);
         assert_eq!(n, 1);
         assert!(!held.holds_merge());
         assert!(held.body.contains("narrowed this pull request"));
-        assert_eq!(enforce(std::slice::from_mut(&mut open)), 0);
+        assert_eq!(enforce(std::slice::from_mut(&mut open), said), 0);
         assert!(open.holds_merge());
-        assert_eq!(enforce(std::slice::from_mut(&mut bare)), 0);
+        assert_eq!(enforce(std::slice::from_mut(&mut bare), said), 0);
         assert!(bare.holds_merge());
+        // Words nobody wrote, and a security finding, are never a directive.
+        let mut invented = finding(
+            "A real defect",
+            Some("keep: leave this code exactly as it is"),
+        );
+        assert_eq!(enforce(std::slice::from_mut(&mut invented), said), 0);
+        assert!(invented.holds_merge());
+        let mut secret = finding(
+            "A key is logged",
+            Some("narrowed: data fixes belong to another team"),
+        );
+        secret.category = "security".into();
+        assert_eq!(enforce(std::slice::from_mut(&mut secret), said), 0);
+        assert!(secret.holds_merge());
     }
 }
 

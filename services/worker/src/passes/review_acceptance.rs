@@ -224,20 +224,29 @@ pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> V
     findings_for(reads, criteria, diff, &[])
 }
 
+/// What `outside` may say: why this repository's code can't deliver a line.
+const OUTSIDE: &[&str] = &[
+    "source-data",
+    "production-data",
+    "index-resync",
+    "admin-task",
+    "after-release",
+];
+
 /// The title of the one note that lists what this repository's code can't
 /// deliver; it never blocks.
 pub const AFTER_MERGE_TITLE: &str = "After merge";
 
-/// Whether `criterion` is one of the lines the description puts out of scope
-/// (most of the shorter one's words are shared).
+/// Whether `criterion` is one of the lines the description puts out of scope:
+/// the criterion carries most of the significant words of the out-of-scope
+/// line, and at least two of them.
 pub fn is_out_of_scope(criterion: &str, out_of_scope: &[String]) -> bool {
-    let c = words(criterion);
-    !c.is_empty()
-        && out_of_scope.iter().any(|o| {
-            let ow = words(o);
-            let shared = ow.iter().filter(|w| c.contains(w)).count();
-            !ow.is_empty() && shared * 100 / ow.len().min(c.len()).max(1) >= 60
-        })
+    let c = super::review_directives::significant(criterion);
+    out_of_scope.iter().any(|o| {
+        let ow = super::review_directives::significant(o);
+        let shared = ow.iter().filter(|w| c.contains(w)).count();
+        !ow.is_empty() && shared >= 2.min(ow.len()) && shared * 100 >= ow.len() * 75
+    })
 }
 
 /// [`findings`], with the description's out-of-scope lines
@@ -253,10 +262,10 @@ pub fn findings_for(
     let mut out = Vec::new();
     let mut after: Vec<String> = Vec::new();
     for r in reads.iter().filter(|r| r.unmet()) {
-        if is_out_of_scope(&r.criterion, out_of_scope) || is_out_of_scope(&r.why, out_of_scope) {
+        if is_out_of_scope(&r.criterion, out_of_scope) {
             continue;
         }
-        if !r.outside.trim().is_empty() {
+        if OUTSIDE.contains(&r.outside.trim().to_ascii_lowercase().as_str()) {
             let line = squash(r.criterion.trim());
             if !after.contains(&line) {
                 after.push(line);

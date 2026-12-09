@@ -97,7 +97,7 @@ fn what_a_person_told_the_reviewer_is_read_by_every_path_and_never_blocks() {
     const FIX: &str = include_str!("../feedback.rs");
     assert!(AGENT.contains("{DIRECTIVES_RULE}"));
     assert!(PR.contains("super::review_directives::DIRECTIVES_RULE"));
-    assert!(PR.contains("super::review_directives::enforce(&mut findings)"));
+    assert!(PR.contains("super::review_directives::enforce(&mut findings, &said_by_people)"));
     assert!(FIX.contains("super::review_directives::FIX_ROUND_RULE"));
     let mut f = crate::passes::review_agent::Finding {
         file: "api/src/units.py".into(),
@@ -110,7 +110,10 @@ fn what_a_person_told_the_reviewer_is_read_by_every_path_and_never_blocks() {
         ..Default::default()
     };
     assert!(f.holds_merge());
-    crate::passes::review_directives::enforce(std::slice::from_mut(&mut f));
+    crate::passes::review_directives::enforce(
+        std::slice::from_mut(&mut f),
+        "Narrowed: data fixes belong to another team.",
+    );
     assert!(!f.holds_merge());
     let thread = format!("x\n\n{}", review_rules::REQUIRED_MARK);
     assert!(review_rules::settles(&thread, "withdrawn"));

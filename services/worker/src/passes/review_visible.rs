@@ -75,8 +75,17 @@ fn norm(p: &str) -> &str {
     p.trim().trim_matches('`').trim_start_matches("./")
 }
 
+/// A file that is plainly something a person sees: a component or view of a
+/// UI framework, or a page of an app. Anything else (a handler under a
+/// `routes` folder, a schema, a stylesheet) is not held without a read.
 fn hint_visible(path: &str) -> bool {
-    common::preview::is_page_file(path) || common::pr_facts::is_ui(path)
+    let p = path.to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or(&p);
+    let ext = name.rsplit('.').next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or(name);
+    let component = ["tsx", "jsx", "vue", "svelte", "astro"].contains(&ext)
+        || (format!("/{p}").contains("/components/") && common::pr_facts::is_ui(&p));
+    component || stem == "page" || stem == "+page"
 }
 
 /// The judgment of one file. `changed` and `tree` say whether the test a
@@ -180,6 +189,21 @@ mod tests {
             judge("web/src/app/cart/page.tsx", &none, &[], &[], &[]),
             Judged::Visible { .. }
         ));
+    }
+
+    #[test]
+    fn a_handler_or_schema_with_no_read_is_not_held_on_its_path() {
+        let none: Vec<(String, String, String)> = vec![];
+        for p in [
+            "web/src/routes/api/orders.ts",
+            "web/src/schemas/order.ts",
+            "web/src/styles/site.css",
+        ] {
+            assert!(matches!(
+                judge(p, &none, &[], &[], &[]),
+                Judged::Settled { .. }
+            ));
+        }
     }
 
     #[test]

@@ -840,7 +840,12 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
             ));
         }
     }
-    crate::passes::review_directives::enforce(&mut findings);
+    let said = format!(
+        "{}\n{}",
+        s(i, "description"),
+        strings(&i["replies"]).join("\n")
+    );
+    crate::passes::review_directives::enforce(&mut findings, &said);
     review_discipline::judge(&mut findings, &review_discipline::Facts::default());
     let shown = || {
         findings

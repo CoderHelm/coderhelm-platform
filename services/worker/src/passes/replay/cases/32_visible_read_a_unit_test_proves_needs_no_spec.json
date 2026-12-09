@@ -6,27 +6,15 @@
     "tree": [
       "package.json",
       "e2e/playwright.config.ts",
-      "e2e/tests/home.spec.ts",
       "apps/shop/package.json",
-      "apps/shop/src/app/page.tsx",
       "apps/shop/src/app/books/page.tsx",
-      "apps/shop/src/components/BookTabs.tsx",
-      "apps/shop/src/app/robots.ts",
-      "apps/shop/src/app/sitemap.ts",
-      "apps/shop/src/app/api/orders/route.ts",
-      "apps/shop/src/test/app/robots.test.ts"
+      "apps/shop/src/test/app/books.test.tsx"
     ],
-    "ticket": "Add a heading to the books page.",
     "files": [
       {
         "path": "apps/shop/src/app/books/page.tsx",
         "status": "modified",
         "patch": "@@ -9,4 +9,5 @@ export default function Books() {\n   return (\n     <main>\n+      <h1>All our books</h1>\n     </main>\n"
-      },
-      {
-        "path": "apps/shop/src/test/app/robots.test.ts",
-        "status": "modified",
-        "patch": "@@ -1,3 +1,4 @@\n+// asserts the books heading too\n"
       }
     ],
     "visible": [
@@ -35,7 +23,7 @@
         "visible": "yes",
         "shows": "<h1>All our books</h1>",
         "why": "A heading",
-        "proven_by": "apps/shop/src/test/app/robots.test.ts"
+        "proven_by": "apps/shop/src/test/app/books.test.tsx"
       }
     ]
   },
