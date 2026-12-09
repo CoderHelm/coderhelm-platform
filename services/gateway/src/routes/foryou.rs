@@ -2000,7 +2000,7 @@ pub async fn get_stuck(
         _ => {
             match tokio::time::timeout(
                 STUCK_BUDGET,
-                super::course::stuck_for_foryou(&state, &claims),
+                super::course::stuck_for_foryou(&state, &claims, fresh),
             )
             .await
             {
