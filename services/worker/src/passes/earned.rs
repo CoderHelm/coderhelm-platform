@@ -64,6 +64,23 @@ pub struct Pick {
     pub model: String,
 }
 
+/// The agent a ticket's run is kept under: a security fix (the advisory and
+/// infrastructure fix runs CoderHelm starts as "security"), an alert or log
+/// fix, or the coder. A security fix competes for budget and is credited as
+/// its own agent, never as an alert fix.
+pub fn agent_for_ticket(msg: &crate::models::TicketMessage) -> &'static str {
+    let security = msg.sender.eq_ignore_ascii_case(common::requester::SECURITY)
+        || msg
+            .requester
+            .as_ref()
+            .is_some_and(|r| r.key == format!("coderhelm:{}", common::requester::SECURITY));
+    match msg.source {
+        common::messages::TicketSource::Alert if security => rev::AGENT_SECURITY_FIX,
+        common::messages::TicketSource::Alert => rev::AGENT_ALERT_FIX,
+        _ => rev::AGENT_CODER,
+    }
+}
+
 /// The kind of work a ticket is, for comparing strategies within it.
 pub fn work_kind(complexity: &str) -> &'static str {
     match complexity {
@@ -1118,6 +1135,31 @@ mod tests {
             .with_timezone(&chrono::Utc);
         assert_eq!(read_since(now, true), "");
         assert!(read_since(now, false).starts_with("2026-08-11"));
+    }
+
+    #[test]
+    fn a_security_fix_run_is_its_own_agent() {
+        use crate::models::TicketMessage;
+        use common::messages::TicketSource;
+        let sec = TicketMessage {
+            source: TicketSource::Alert,
+            sender: "security".into(),
+            requester: Some(common::requester::Requester::coderhelm(
+                common::requester::SECURITY,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(agent_for_ticket(&sec), rev::AGENT_SECURITY_FIX);
+        let alert = TicketMessage {
+            source: TicketSource::Alert,
+            sender: "alert".into(),
+            ..Default::default()
+        };
+        assert_eq!(agent_for_ticket(&alert), rev::AGENT_ALERT_FIX);
+        assert_eq!(
+            agent_for_ticket(&TicketMessage::default()),
+            rev::AGENT_CODER
+        );
     }
 
     #[test]

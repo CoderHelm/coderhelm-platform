@@ -267,6 +267,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "plans::execute_plan",
             "plans::generate_plan_openspec",
             "plans::plan_chat",
+            "plans::rate_chat_answer",
             "plans::stream_token",
             "plans::create_template",
             "plans::create_template_from_plan",

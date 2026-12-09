@@ -1233,6 +1233,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/brain/token", post(routes::brain::stream_token))
         .route("/brain/attachments", post(routes::brain::create_attachment))
         .route("/plans/chat", post(routes::plans::plan_chat))
+        .route("/plans/chat/rating", post(routes::plans::rate_chat_answer))
         .route("/plans/chat/token", post(routes::plans::stream_token))
         // Template endpoints (must be before /plans/:plan_id to avoid wildcard capture)
         .route(
