@@ -130,18 +130,20 @@ fn the_run_is_bound_where_a_message_starts_and_where_a_ticket_has_its_record() {
         .find("run_passes(state, &mut msg")
         .expect("the passes follow");
     assert!(passes > 0);
-    let record = orchestrate.find("create_run_record(state, &msg, &run_id").unwrap();
-    assert!(record < bind, "the record is written before the run is bound");
+    let record = orchestrate
+        .find("create_run_record(state, &msg, &run_id")
+        .unwrap();
+    assert!(
+        record < bind,
+        "the record is written before the run is bound"
+    );
 }
 
 #[test]
 fn the_daily_check_reads_the_same_counters_the_calls_write() {
     use aws_sdk_dynamodb::types::AttributeValue as V;
     let item = std::collections::HashMap::from([
-        (
-            "feature#run#cost_usd".to_string(),
-            V::N("100".to_string()),
-        ),
+        ("feature#run#cost_usd".to_string(), V::N("100".to_string())),
         (RUN_ATTRIBUTED_COST.to_string(), V::N("60".to_string())),
     ]);
     let a = run_attribution(Some(&item));
