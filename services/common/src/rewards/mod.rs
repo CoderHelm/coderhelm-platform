@@ -17,17 +17,23 @@
 //! logged with its evidence and can be reverted per repository
 //! ([`changes`]). All records are per team ([`store`]).
 
+pub mod audit;
 pub mod bandit;
+pub mod brief;
 pub mod calibration;
 pub mod changes;
+pub mod earned;
+pub mod earned_store;
 pub mod event;
 pub mod example_text;
 pub mod exemplars;
 pub mod health;
+pub mod ledger;
 pub mod lessons;
 pub mod mapping;
 pub mod score;
 pub mod store;
+pub mod strategies;
 pub mod summary;
 pub mod unscored;
 

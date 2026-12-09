@@ -3981,19 +3981,27 @@ async fn run_once(
     // Comments the code now fixes (or the author accepted) earned reward;
     // answered-only ones are not counted as acted on.
     {
-        let acted: Vec<&crate::clients::github::BotReviewThread> = output
+        // (thread, a person accepted it): "fixed" is the reviewer's own
+        // reading of the code; "accepted" is the author's word.
+        let acted: Vec<(&crate::clients::github::BotReviewThread, bool)> = output
             .prior
             .iter()
             .filter(|s| {
                 s.status.eq_ignore_ascii_case("fixed") || s.status.eq_ignore_ascii_case("accepted")
             })
-            .filter_map(|s| prior_threads.get(s.index).copied())
+            .filter_map(|s| {
+                prior_threads
+                    .get(s.index)
+                    .copied()
+                    .map(|t| (t, s.status.eq_ignore_ascii_case("accepted")))
+            })
             .collect();
         super::rewards::record_accepted(
             state,
             &msg.team_id,
             &format!("{}/{}", msg.repo_owner, msg.repo_name),
             msg.pr_number,
+            super::is_own_login(pr_author),
             &acted,
         )
         .await;

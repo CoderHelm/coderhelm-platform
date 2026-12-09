@@ -341,6 +341,19 @@ pub async fn run(
             ""
         },
     );
+    // The planner's strategy (a prompt variant picked by settled value per
+    // dollar) and its budget brief. A plan that continues or is redone keeps
+    // the strategy it started with.
+    let planner_pick = super::earned::pick_for_run(
+        state,
+        &msg.team_id,
+        run_id,
+        common::rewards::event::AGENT_PLANNER,
+        &default_repo,
+        super::earned::work_kind(&triage.complexity),
+    )
+    .await;
+    let system = format!("{system}{}", planner_pick.block(None, false));
 
     let complexity_guidance = match triage.complexity.as_str() {
         "simple" => {

@@ -64,6 +64,8 @@ pub fn kind_of(template: &str) -> &'static str {
         | "token_limit_reached"
         | "token_spend"
         | "knowledge_signin"
+        | "reward_check"
+        | "reward_frozen"
         | "webhook_disabled"
         | "relay_paused"
         | "okta_domain_failing"

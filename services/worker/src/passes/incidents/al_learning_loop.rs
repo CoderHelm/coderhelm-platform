@@ -452,9 +452,9 @@ async fn a_persons_edit_becomes_a_checkable_lesson_and_the_second_time_reinforce
     let rewards = include_str!("../rewards.rs");
     let score = fn_src(rewards, "pub async fn score_outcome(");
     assert!(score.contains("learn_from_outcome(") && score.contains("closing_comment("));
-    assert!(fn_src(rewards, "pub async fn coder_learning(").contains("reviewer_asks("));
+    assert!(fn_src(rewards, "pub async fn coder_learning_as(").contains("reviewer_asks("));
     assert!(include_str!("../review_pr.rs").contains("super::rewards::reviewer_asks("));
-    assert!(run_passes_src().contains("rewards::coder_learning("));
+    assert!(run_passes_src().contains("rewards::coder_learning_as("));
     assert!(run_passes_src().contains("load_repo_instructions(&github"));
 }
 

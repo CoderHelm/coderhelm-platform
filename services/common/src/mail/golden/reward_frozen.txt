@@ -1,0 +1,19 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: agent budgets are held at 1x
+
+Agent budgets are held at 1x
+
+The independent check found that credited results and what people and CI did have drifted apart. Until it is back within tolerance every agent runs on its base budget, with no earned increase or cut.
+
+Why:
+> 9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)
+
+A sample to read:
+> - run:r2 (coder, acme/api): the checker disagreed.
+
+An admin can lift the hold from the strategy board.
+
+Open the strategy board: https://helm.example.org/learning/
+
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

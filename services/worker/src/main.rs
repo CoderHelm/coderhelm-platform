@@ -810,6 +810,18 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // Closed pull requests with no score yet, by the learning
             // page's own rule: their scoring is sent again, a few a tick.
             as_sweep(who::SWEEP_LEARNING, passes::learning_wait::sweep(&state)).await;
+            // Earned budget: merges that stayed settle, history is re-scored
+            // once, strategies are rebuilt from the clean events and retired
+            // when they lose, and the independent check runs.
+            let earned = passes::earned::sweep(&state).await;
+            info!(
+                teams = earned.teams,
+                rescored = earned.rescored,
+                settled = earned.settled,
+                retired = earned.retired,
+                audited = earned.audited,
+                "Earned budget sweep done"
+            );
             // Lessons kept from before placeholders were refused when
             // learned: removed once per install.
             passes::lesson_cleanup::run_once(&state).await;

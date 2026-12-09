@@ -31,18 +31,23 @@ pub fn default_weight(kind: RewardKind) -> f64 {
     match kind {
         RewardKind::FindingAccepted => 1.0,
         RewardKind::FindingDismissed => -1.0,
-        RewardKind::FindingIgnored => -0.25,
+        // Recorded, not scored: a finding left open asks nothing of anyone,
+        // and what a review costs is in the dollars it is divided by.
+        RewardKind::FindingIgnored => 0.0,
         RewardKind::RatingUp => 1.0,
         RewardKind::RatingDown => -1.0,
-        RewardKind::PrMergedUnchanged => 1.5,
-        RewardKind::PrMergedEdited => 1.0,
+        // Merged as written is worth a little at merge; the lasting credit
+        // is `PrStayed`, settled when the window ends.
+        RewardKind::PrMergedUnchanged => 0.3,
+        RewardKind::PrMergedEdited => 0.3,
         RewardKind::PrClosedUnmerged => -1.0,
         RewardKind::PrReverted => -2.0,
-        RewardKind::CiFirstTry => 0.5,
-        RewardKind::CiFixRounds => -0.75,
+        RewardKind::CiFirstTry => 0.1,
+        // Fix rounds are paid for in the dollars they cost.
+        RewardKind::CiFixRounds => 0.0,
         RewardKind::PlanTaskApproved => 0.5,
         RewardKind::PlanTaskRejected => -0.75,
-        RewardKind::TimeToMerge => 0.5,
+        RewardKind::TimeToMerge => 0.0,
         // A re-review ask is normal after a fix: recorded, not scored, unless
         // the team decides otherwise.
         RewardKind::RereviewRequested => 0.0,
@@ -50,6 +55,15 @@ pub fn default_weight(kind: RewardKind) -> f64 {
         // Every finding belongs in the first review of the code: one raised
         // rounds later cost the author a push and a review each round.
         RewardKind::FindingMissed => -1.0,
+        RewardKind::FindingProven => 1.5,
+        RewardKind::RoundChangedNothing => -0.5,
+        RewardKind::PrStayed => 1.0,
+        RewardKind::PlanLedToMerge => 0.5,
+        RewardKind::PlanReplanNeeded => -0.5,
+        RewardKind::PlanTaskRewritten => -0.5,
+        RewardKind::AnswerActedOn => 0.5,
+        // Asking a person is never a cost to the strategy.
+        RewardKind::HandedBack => 0.0,
     }
 }
 
@@ -133,6 +147,11 @@ pub fn score(event: &RewardEvent, w: &Weights) -> f64 {
     let Some(kind) = event.kind else {
         return 0.0;
     };
+    // A zeroed signal (a self-fix, a repeat, an unjudged "outdated") is kept
+    // as a record and scores nothing.
+    if !event.counts() {
+        return 0.0;
+    }
     (w.get(kind) * shape(kind, event.value)).clamp(-MAX_EVENT_SCORE, MAX_EVENT_SCORE)
 }
 
@@ -258,19 +277,44 @@ mod tests {
         let w = Weights::defaults();
         assert_eq!(score(&ev("t", RewardKind::FindingAccepted, 0.0), &w), 1.0);
         assert_eq!(score(&ev("t", RewardKind::FindingDismissed, 0.0), &w), -1.0);
-        assert_eq!(score(&ev("t", RewardKind::PrMergedUnchanged, 0.0), &w), 1.5);
+        assert_eq!(score(&ev("t", RewardKind::PrMergedUnchanged, 0.0), &w), 0.3);
+        assert_eq!(score(&ev("t", RewardKind::CiFirstTry, 0.0), &w), 0.1);
+        assert_eq!(score(&ev("t", RewardKind::PrStayed, 0.0), &w), 1.0);
+        assert_eq!(score(&ev("t", RewardKind::FindingProven, 0.0), &w), 1.5);
+        assert_eq!(
+            score(&ev("t", RewardKind::RoundChangedNothing, 0.0), &w),
+            -0.5
+        );
+        assert_eq!(score(&ev("t", RewardKind::HandedBack, 0.0), &w), 0.0);
         // A quarter of the diff changed by people keeps three quarters.
-        assert_eq!(score(&ev("t", RewardKind::PrMergedEdited, 0.25), &w), 0.75);
+        assert!((score(&ev("t", RewardKind::PrMergedEdited, 0.25), &w) - 0.225).abs() < 1e-9);
         // A full rewrite earns nothing, and more than the diff is no penalty.
         assert_eq!(score(&ev("t", RewardKind::PrMergedEdited, 1.0), &w), 0.0);
         assert_eq!(score(&ev("t", RewardKind::PrMergedEdited, 9.0), &w), 0.0);
-        assert_eq!(score(&ev("t", RewardKind::CiFixRounds, 2.0), &w), -0.375);
-        assert_eq!(score(&ev("t", RewardKind::CiFixRounds, 40.0), &w), -0.75);
-        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, 0.0), &w), 0.5);
-        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, 500.0), &w), 0.0);
+        // CI rounds and merge speed are paid for in dollars, so by default
+        // they score nothing; a team may weigh them and the shapes hold.
+        assert_eq!(score(&ev("t", RewardKind::CiFixRounds, 2.0), &w), 0.0);
+        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, 0.0), &w), 0.0);
+        let tuned = Weights::from_overrides(&HashMap::from([
+            ("ci_fix_rounds".to_string(), -0.75),
+            ("time_to_merge".to_string(), 0.5),
+        ]));
+        assert_eq!(
+            score(&ev("t", RewardKind::CiFixRounds, 2.0), &tuned),
+            -0.375
+        );
+        assert_eq!(
+            score(&ev("t", RewardKind::CiFixRounds, 40.0), &tuned),
+            -0.75
+        );
+        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, 0.0), &tuned), 0.5);
+        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, 500.0), &tuned), 0.0);
         assert_eq!(score(&ev("t", RewardKind::PrReverted, 0.0), &w), -2.0);
         assert_eq!(score(&ev("t", RewardKind::RereviewRequested, 0.0), &w), 0.0);
-        assert_eq!(score(&ev("t", RewardKind::TimeToMerge, f64::NAN), &w), 0.5);
+        assert_eq!(
+            score(&ev("t", RewardKind::TimeToMerge, f64::NAN), &tuned),
+            0.5
+        );
     }
 
     #[test]
@@ -330,12 +374,24 @@ mod tests {
         for k in [
             RewardKind::FindingDismissed,
             RewardKind::PrReverted,
-            RewardKind::CiFixRounds,
             RewardKind::IncidentLinked,
             RewardKind::FindingMissed,
         ] {
             assert!(score(&ev("t", k, 1.0), &w) < 0.0, "{k:?}");
         }
+    }
+
+    #[test]
+    fn a_zeroed_signal_scores_nothing_and_a_hand_back_is_never_a_cost() {
+        let w = Weights::defaults();
+        let counted = ev("t", RewardKind::FindingAccepted, 0.0);
+        assert_eq!(score(&counted, &w), 1.0);
+        let zeroed = counted.clone().zeroed("self_fix");
+        assert_eq!(score(&zeroed, &w), 0.0);
+        assert!(!zeroed.counts());
+        // Even a team that sets a weight on a hand back cannot make it count
+        // against the strategy through the defaults.
+        assert_eq!(default_weight(RewardKind::HandedBack), 0.0);
     }
 
     #[test]

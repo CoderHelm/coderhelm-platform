@@ -55,6 +55,26 @@ pub enum RewardKind {
     /// review of the same pull request had read them. The earlier review
     /// missed it.
     FindingMissed,
+    /// A problem the reviewer flagged was later proven by a bug fix, a
+    /// revert or an incident in that spot within [`crate::rewards::ledger::PROVEN_DAYS`].
+    FindingProven,
+    /// A review round after which nothing changed: no finding was acted on
+    /// and no code moved.
+    RoundChangedNothing,
+    /// A merged change was still in place when its settling window ended:
+    /// no revert, no incident.
+    PrStayed,
+    /// A plan's pull requests merged and stayed.
+    PlanLedToMerge,
+    /// A plan had to be redone.
+    PlanReplanNeeded,
+    /// People rewrote a task of the plan.
+    PlanTaskRewritten,
+    /// A person acted on an answer (plan chat and question answering).
+    AnswerActedOn,
+    /// The agent stopped and asked a person. Recorded, never scored and
+    /// never counted for or against its strategy.
+    HandedBack,
 }
 
 impl RewardKind {
@@ -76,6 +96,14 @@ impl RewardKind {
         RewardKind::RereviewRequested,
         RewardKind::IncidentLinked,
         RewardKind::FindingMissed,
+        RewardKind::FindingProven,
+        RewardKind::RoundChangedNothing,
+        RewardKind::PrStayed,
+        RewardKind::PlanLedToMerge,
+        RewardKind::PlanReplanNeeded,
+        RewardKind::PlanTaskRewritten,
+        RewardKind::AnswerActedOn,
+        RewardKind::HandedBack,
     ];
 
     pub fn key(self) -> &'static str {
@@ -97,6 +125,14 @@ impl RewardKind {
             RewardKind::RereviewRequested => "rereview_requested",
             RewardKind::IncidentLinked => "incident_linked",
             RewardKind::FindingMissed => "finding_missed",
+            RewardKind::FindingProven => "finding_proven",
+            RewardKind::RoundChangedNothing => "round_changed_nothing",
+            RewardKind::PrStayed => "pr_stayed",
+            RewardKind::PlanLedToMerge => "plan_led_to_merge",
+            RewardKind::PlanReplanNeeded => "plan_replan_needed",
+            RewardKind::PlanTaskRewritten => "plan_task_rewritten",
+            RewardKind::AnswerActedOn => "answer_acted_on",
+            RewardKind::HandedBack => "handed_back",
         }
     }
 
@@ -124,6 +160,14 @@ impl RewardKind {
             RewardKind::RereviewRequested => "Re-review requested",
             RewardKind::IncidentLinked => "Alert tied to a merged change",
             RewardKind::FindingMissed => "Review comment missed by an earlier review",
+            RewardKind::FindingProven => "Flagged problem later proven",
+            RewardKind::RoundChangedNothing => "Review round that changed nothing",
+            RewardKind::PrStayed => "Merged change still in place",
+            RewardKind::PlanLedToMerge => "Plan's pull requests merged and stayed",
+            RewardKind::PlanReplanNeeded => "Plan had to be redone",
+            RewardKind::PlanTaskRewritten => "Plan task rewritten by people",
+            RewardKind::AnswerActedOn => "Answer acted on",
+            RewardKind::HandedBack => "Stopped and asked a person",
         }
     }
 
@@ -146,6 +190,8 @@ impl RewardKind {
                 | RewardKind::PrClosedUnmerged
                 | RewardKind::PrMergedUnchanged
                 | RewardKind::FindingAccepted
+                | RewardKind::PrStayed
+                | RewardKind::FindingProven
         )
     }
 }
@@ -154,7 +200,24 @@ impl RewardKind {
 pub const AGENT_REVIEWER: &str = "reviewer";
 pub const AGENT_CODER: &str = "coder";
 pub const AGENT_PLANNER: &str = "planner";
-pub const AGENTS: &[&str] = &[AGENT_REVIEWER, AGENT_CODER, AGENT_PLANNER];
+/// Plan chat and question answering.
+pub const AGENT_CHAT: &str = "plan_chat";
+/// Follow-up work on a pull request: review feedback and conversation.
+pub const AGENT_FEEDBACK: &str = "feedback";
+/// Runs an alert or a log finding started.
+pub const AGENT_ALERT_FIX: &str = "alert_fix";
+/// Security fixes.
+pub const AGENT_SECURITY_FIX: &str = "security_fix";
+/// Every agent that does work and has a model budget.
+pub const AGENTS: &[&str] = &[
+    AGENT_REVIEWER,
+    AGENT_CODER,
+    AGENT_PLANNER,
+    AGENT_CHAT,
+    AGENT_FEEDBACK,
+    AGENT_ALERT_FIX,
+    AGENT_SECURITY_FIX,
+];
 
 /// One outcome signal.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -198,6 +261,17 @@ pub struct RewardEvent {
     /// Short excerpts of what people changed (their commits' own patches),
     /// so a lesson can be distilled from the code and not only its name.
     pub diff: Vec<String>,
+    /// Why this signal scores zero (see `ledger::Zero`); empty when it
+    /// counts. A zeroed signal is kept as a record and feeds no counter.
+    pub credit: String,
+    /// What the work unit this signal belongs to cost, in dollars, when the
+    /// signal settles it (a run's recorded cost, a review session's cost).
+    pub cost_usd: f64,
+    /// New input plus output tokens of that work unit, when known.
+    pub tokens: u64,
+    /// The kind of work (`small`, `complex`, `alert`, ...), so strategies
+    /// are compared within the same kind of work.
+    pub work: String,
 }
 
 impl RewardEvent {
@@ -225,6 +299,28 @@ impl RewardEvent {
 
     pub fn with_detail(mut self, d: &str) -> Self {
         self.detail = crate::truncate_str(d.trim(), 400).to_string();
+        self
+    }
+
+    /// Records the signal without counting it: it scores zero and feeds no
+    /// counter. `reason` is a `ledger::Zero` key.
+    pub fn zeroed(mut self, reason: &str) -> Self {
+        self.credit = reason.to_string();
+        self
+    }
+
+    /// Whether this signal counts toward any score.
+    pub fn counts(&self) -> bool {
+        self.credit.is_empty()
+    }
+
+    pub fn with_tokens(mut self, t: u64) -> Self {
+        self.tokens = t;
+        self
+    }
+
+    pub fn with_cost(mut self, usd: f64) -> Self {
+        self.cost_usd = if usd.is_finite() { usd.max(0.0) } else { 0.0 };
         self
     }
 
@@ -330,10 +426,24 @@ impl RewardEvent {
             ("detail", &self.detail),
             ("source", &self.source),
             ("dedup", &self.dedup),
+            ("credit", &self.credit),
+            ("work", &self.work),
         ] {
             if !v.is_empty() {
                 i.insert(k.to_string(), s(v));
             }
+        }
+        if self.tokens > 0 {
+            i.insert(
+                "tokens".to_string(),
+                AttributeValue::N(self.tokens.to_string()),
+            );
+        }
+        if self.cost_usd > 0.0 {
+            i.insert(
+                "cost_usd".to_string(),
+                AttributeValue::N(self.cost_usd.to_string()),
+            );
         }
         if !self.skills.is_empty() {
             i.insert(
@@ -389,6 +499,10 @@ impl RewardEvent {
             files: get_l(item, "files"),
             notes: get_l(item, "notes"),
             diff: get_l(item, "diff"),
+            credit: get_s(item, "credit"),
+            cost_usd: get_f(item, "cost_usd"),
+            tokens: get_f(item, "tokens").max(0.0) as u64,
+            work: get_s(item, "work"),
         })
     }
 }

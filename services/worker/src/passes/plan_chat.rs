@@ -268,6 +268,16 @@ pub async fn handle(state: &WorkerState, req: Request) -> Value {
                 &super::plan::PLANNER_READERS,
                 &super::skill_run::standard_caps(),
             ));
+            // The chat's strategy and budget brief.
+            let picked = super::earned::pick(
+                state,
+                &req.team_id,
+                common::rewards::event::AGENT_CHAT,
+                &req.repo,
+                "",
+            )
+            .await;
+            prompt.push_str(&picked.block(None, false));
             info!(team_id = %req.team_id, tools = tools.len(), "Plan chat tools ready");
             json!({
                 "tools": tools.iter().map(|t| json!({
