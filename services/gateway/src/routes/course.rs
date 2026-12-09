@@ -564,7 +564,7 @@ pub async fn gather(
         read_at: t,
         ..Input::default()
     };
-    let (jira, projects, installation, stored, dismissed, prs, given) = tokio::join!(
+    let (jira, projects, installation, stored, dismissed, prs, given, runs) = tokio::join!(
         super::chat_work_tickets::load(state, team),
         team_projects(state, team),
         async {
@@ -582,21 +582,28 @@ pub async fn gather(
             }
         },
         async { given_owners(state, team).await },
+        // The runs don't depend on the others: read with them.
+        async {
+            if readable.contains(&"runs") {
+                Some(needs::Store::runs(&needs::Dynamo { state }, team).await)
+            } else {
+                None
+            }
+        },
     );
-    let runs: Vec<super::foryou::Item> = if readable.contains(&"runs") {
-        needs::Store::runs(&needs::Dynamo { state }, team)
-            .await
-            .unwrap_or_else(|e| {
-                input
-                    .unknowns
-                    .push(format!("CoderHelm's runs couldn't be read: {e}"));
-                Vec::new()
-            })
-    } else {
-        input
-            .unknowns
-            .push("Your role can't see CoderHelm's runs, so runs aren't shown.".into());
-        Vec::new()
+    let runs: Vec<super::foryou::Item> = match runs {
+        Some(read) => read.unwrap_or_else(|e| {
+            input
+                .unknowns
+                .push(format!("CoderHelm's runs couldn't be read: {e}"));
+            Vec::new()
+        }),
+        None => {
+            input
+                .unknowns
+                .push("Your role can't see CoderHelm's runs, so runs aren't shown.".into());
+            Vec::new()
+        }
     };
     let stored_rules = match stored {
         Ok(s) => s.rules,
@@ -1056,8 +1063,8 @@ async fn queue_fact_reads(state: &Arc<AppState>, team: &str, read: &TeamRead, in
         return;
     }
     let t = now();
-    let mut asked = Vec::new();
-    for item in items {
+    // One conditional write per item, all made together.
+    let puts = futures::future::join_all(items.into_iter().map(|item| async move {
         let marker = format!("COURSEQ#{}#{}#{}", item.key, item.pr_head_sha, item.plan);
         let put = state
             .dynamo
@@ -1072,10 +1079,10 @@ async fn queue_fact_reads(state: &Arc<AppState>, team: &str, read: &TeamRead, in
             .expression_attribute_values(":cutoff", AttributeValue::N((t - 600).to_string()))
             .send()
             .await;
-        if put.is_ok() {
-            asked.push(item);
-        }
-    }
+        put.is_ok().then_some(item)
+    }))
+    .await;
+    let asked: Vec<_> = puts.into_iter().flatten().collect();
     for msg in course_wire::messages(team, installation, asked) {
         let n = msg.items.len();
         let wm = crate::models::WorkerMessage::CourseFacts(msg);

@@ -615,7 +615,9 @@ export class ApiStack extends cdk.Stack {
       architecture: lambda.Architecture.ARM_64,
       handler: "bootstrap",
       code: lambda.Code.fromAsset(gatewayAssetPath),
-      memorySize: 256,
+      // 512 MB: Lambda gives CPU in proportion to memory, so the gateway's
+      // start-up and its request work both run on twice the share.
+      memorySize: 512,
       timeout: cdk.Duration.seconds(30),
       logGroup: gatewayLogGroup,
       environment: {

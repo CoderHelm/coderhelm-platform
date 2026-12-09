@@ -254,62 +254,77 @@ pub async fn load_lookups<'a>(
 ) -> Lookups {
     let mut out = Lookups::default();
     let keys = lookup_keys(items.clone());
-    for chunk in keys.chunks(100) {
-        let mut ka = KeysAndAttributes::builder();
-        for sk in chunk {
-            ka = ka.keys(HashMap::from([
-                ("pk".to_string(), AttributeValue::S(team_id.to_string())),
-                ("sk".to_string(), AttributeValue::S(sk.clone())),
-            ]));
-        }
-        let Ok(ka) = ka.build() else { continue };
-        let mut request = HashMap::from([(state.config.settings_table_name.clone(), ka)]);
-        // Unprocessed keys come back under load: one more try, then without.
-        for _ in 0..2 {
-            match state
-                .dynamo
-                .batch_get_item()
-                .set_request_items(Some(request.clone()))
-                .send()
-                .await
-            {
-                Ok(res) => {
-                    for item in res
-                        .responses()
-                        .and_then(|r| r.get(&state.config.settings_table_name))
-                        .into_iter()
-                        .flatten()
-                    {
-                        let sk = s(item, "sk").to_string();
-                        out.records.insert(sk, item.clone());
+    let wants_site = items.into_iter().any(|i| s(i, "ticket_source") == "jira");
+    // The record batches and the Jira site don't depend on each other:
+    // read together.
+    let (batches, site) = tokio::join!(
+        futures::future::join_all(keys.chunks(100).map(|chunk| async move {
+            let mut found: Vec<(String, Item)> = Vec::new();
+            let mut ka = KeysAndAttributes::builder();
+            for sk in chunk {
+                ka = ka.keys(HashMap::from([
+                    ("pk".to_string(), AttributeValue::S(team_id.to_string())),
+                    ("sk".to_string(), AttributeValue::S(sk.clone())),
+                ]));
+            }
+            let Ok(ka) = ka.build() else { return found };
+            let mut request = HashMap::from([(state.config.settings_table_name.clone(), ka)]);
+            // Unprocessed keys come back under load: one more try, then without.
+            for _ in 0..2 {
+                match state
+                    .dynamo
+                    .batch_get_item()
+                    .set_request_items(Some(request.clone()))
+                    .send()
+                    .await
+                {
+                    Ok(res) => {
+                        for item in res
+                            .responses()
+                            .and_then(|r| r.get(&state.config.settings_table_name))
+                            .into_iter()
+                            .flatten()
+                        {
+                            let sk = s(item, "sk").to_string();
+                            found.push((sk, item.clone()));
+                        }
+                        match res.unprocessed_keys().filter(|u| !u.is_empty()) {
+                            Some(left) => request = left.clone(),
+                            None => break,
+                        }
                     }
-                    match res.unprocessed_keys().filter(|u| !u.is_empty()) {
-                        Some(left) => request = left.clone(),
-                        None => break,
+                    Err(e) => {
+                        warn!(team_id, error = %e, "Could not read what started the runs");
+                        break;
                     }
-                }
-                Err(e) => {
-                    warn!(team_id, error = %e, "Could not read what started the runs");
-                    break;
                 }
             }
+
+            found
+        })),
+        async {
+            if !wants_site {
+                return None;
+            }
+            state
+                .dynamo
+                .get_item()
+                .table_name(&state.config.jira_config_table_name)
+                .key("pk", AttributeValue::S(team_id.to_string()))
+                .key("sk", AttributeValue::S("JIRA#config".into()))
+                .projection_expression("site_url")
+                .send()
+                .await
+                .ok()
+                .and_then(|r| r.item)
+                .map(|i| s(&i, "site_url").trim_end_matches('/').to_string())
+                .filter(|u| u.starts_with("https://"))
         }
+    );
+    for (sk, item) in batches.into_iter().flatten() {
+        out.records.insert(sk, item);
     }
-    if items.into_iter().any(|i| s(i, "ticket_source") == "jira") {
-        out.jira_site = state
-            .dynamo
-            .get_item()
-            .table_name(&state.config.jira_config_table_name)
-            .key("pk", AttributeValue::S(team_id.to_string()))
-            .key("sk", AttributeValue::S("JIRA#config".into()))
-            .projection_expression("site_url")
-            .send()
-            .await
-            .ok()
-            .and_then(|r| r.item)
-            .map(|i| s(&i, "site_url").trim_end_matches('/').to_string())
-            .filter(|u| u.starts_with("https://"));
-    }
+    out.jira_site = site;
     out
 }
 

@@ -59,6 +59,23 @@ pub struct Store {
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
     dynamo_calls: Mutex<Vec<(String, String)>>,
+    /// Milliseconds every AWS call is held before it is answered (0: none),
+    /// and how many calls were waiting at once at most: lets a test pin that
+    /// reads which don't depend on each other are made together.
+    hold_ms: std::sync::atomic::AtomicU64,
+    waiting: std::sync::atomic::AtomicUsize,
+    most_waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// One call being held; counted out when the call is answered.
+struct Waiting<'a>(&'a Store);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// An object kept by the S3 stand-in.
@@ -72,6 +89,16 @@ pub struct S3Object {
 }
 
 impl Store {
+    /// Holds every call for `ms` before answering it, from now on.
+    pub fn hold_calls(&self, ms: u64) {
+        self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The most calls that were waiting for their answer at the same moment.
+    pub fn most_calls_at_once(&self) -> usize {
+        self.most_waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Keeps an object in the S3 stand-in, as a put would.
     pub fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) {
         self.objects.lock().unwrap().insert(
@@ -313,6 +340,17 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let hold = store.hold_ms.load(std::sync::atomic::Ordering::SeqCst);
+    let _waiting = if hold > 0 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = store.waiting.fetch_add(1, SeqCst) + 1;
+        store.most_waiting.fetch_max(now, SeqCst);
+        let w = Waiting(&store);
+        tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+        Some(w)
+    } else {
+        None
+    };
     // S3: objects by path, kept in memory; a read of one not there is not found.
     if target.is_empty() && method == Method::PUT {
         let h = |k: &str| {
@@ -731,6 +769,23 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match op {
+        "BatchGetItem" => {
+            let mut responses = Map::new();
+            for (name, want) in req["RequestItems"].as_object().into_iter().flatten() {
+                let rows = tables.entry(name.clone()).or_default();
+                let found: Vec<Value> = want["Keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|k| {
+                        let key = k.as_object()?;
+                        rows.iter().find(|r| same_key(r, key)).map(|i| json!(i))
+                    })
+                    .collect();
+                responses.insert(name.clone(), Value::Array(found));
+            }
+            ok(json!({ "Responses": responses, "UnprocessedKeys": {} }))
+        }
         "GetItem" => {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key

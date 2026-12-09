@@ -5323,10 +5323,10 @@ pub async fn get_stats_history(
         })
         .collect();
 
-    // Batch get all 6 months
-    let mut months = Vec::new();
-    for period in &periods {
-        let result = state
+    // All 6 months are read together: they don't depend on each other.
+    let (state, claims) = (&state, &claims);
+    let results = futures::future::join_all(periods.iter().map(|period| async move {
+        state
             .dynamo
             .get_item()
             .table_name(&state.config.analytics_table_name)
@@ -5337,7 +5337,12 @@ pub async fn get_stats_history(
             .map_err(|e| {
                 error!("Failed to read stats for {period}: {e}");
                 StatusCode::INTERNAL_SERVER_ERROR
-            })?;
+            })
+    }))
+    .await;
+    let mut months = Vec::new();
+    for (period, result) in periods.iter().zip(results) {
+        let result = result?;
 
         let item = result.item();
         let get_n = |key: &str| -> u64 {

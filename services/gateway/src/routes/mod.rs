@@ -92,6 +92,8 @@ pub mod merge_control;
 pub mod oauth_signin;
 pub mod oidc_signin;
 pub mod open_signup;
+#[cfg(test)]
+mod page_reads_tests;
 pub mod paging;
 pub mod plan_chat_tools;
 pub mod plans;
