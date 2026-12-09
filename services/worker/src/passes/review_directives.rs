@@ -142,7 +142,9 @@ pub fn narrowed_lines(description: &str) -> Vec<String> {
             }
         }
         let c = clean(l);
-        if c.len() > 9 && c[..9].eq_ignore_ascii_case("narrowed:") {
+        if c.get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("narrowed:"))
+        {
             let rest = c[9..].trim().trim_start_matches("**").trim().to_string();
             if !rest.is_empty() {
                 out.push(rest);
@@ -290,6 +292,12 @@ mod tests {
 #[cfg(test)]
 mod section_tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_multibyte_characters_is_read_not_a_panic() {
+        let body = "🚀🚀🚀 shipped\nÀÀÀÀÀ accents here\nNarrowed: no backfill\n日本語日本語日本語";
+        assert_eq!(narrowed_lines(body), vec!["no backfill".to_string()]);
+    }
 
     #[test]
     fn a_narrowed_or_not_in_this_ticket_section_is_read() {
