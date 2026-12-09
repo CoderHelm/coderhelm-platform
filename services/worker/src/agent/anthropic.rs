@@ -3063,6 +3063,7 @@ mod accounting_tests {
                 usage: r.usage,
                 tag: String::new(),
                 run_id: String::new(),
+                subject: String::new(),
             };
             let (expr, names, values) = record_expression(&rec, false);
             for part in expr.trim_start_matches("ADD ").split(", ") {
