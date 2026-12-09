@@ -1487,6 +1487,7 @@ pub mod rewards;
 pub mod role_wait;
 pub(crate) mod round;
 pub(crate) mod round_agree;
+pub mod round_gate;
 pub mod run_ceiling;
 mod run_end;
 pub(crate) mod run_files;
@@ -14550,6 +14551,8 @@ async fn update_progress_comment(
 async fn check_token_usage_warning(state: &WorkerState, team_id: &str, _usage: &TokenUsage) {
     use common::token_limits::{warning_level, warning_sk};
 
+    check_daily_usage_alarm(state, team_id).await;
+
     let Ok(limits) =
         common::token_limits::load(&state.dynamo, &state.config.settings_table_name, team_id).await
     else {
@@ -14622,6 +14625,104 @@ async fn check_token_usage_warning(state: &WorkerState, team_id: &str, _usage: &
         if let Err(e) = email::send_notification(state, team_id, event).await {
             error!("Failed to send token warning email: {e}");
         }
+    }
+}
+
+/// The day's new tokens (uncached input plus output) in a team's analytics
+/// item for `day` (`YYYY-MM-DD`).
+async fn day_new_tokens(state: &WorkerState, team_id: &str, day: &str) -> Option<u64> {
+    let out = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.analytics_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("period", attr_s(&format!("DAY#{day}")))
+        .send()
+        .await
+        .ok()?;
+    let t = common::usage::UsageTotals::from_item(out.item());
+    Some(t.tokens_in_uncached + t.tokens_out)
+}
+
+/// A team's day that is several times its normal one: a warning in the log
+/// and one email to the team (the token warning's, which goes to everyone
+/// who has those emails on), once a day. Checked after every run; the first
+/// read is the day's marker, so a quiet day costs one read.
+async fn check_daily_usage_alarm(state: &WorkerState, team_id: &str) {
+    use common::run_limits::{usage_alarm, ALARM_DAYS, ALARM_FLOOR_TOKENS};
+    let now = chrono::Utc::now();
+    let day = now.format("%Y-%m-%d").to_string();
+    let marker = format!("USAGE_ALARM#{day}");
+    let sent = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(&marker))
+        .send()
+        .await
+        .ok()
+        .is_some_and(|r| r.item().is_some());
+    if sent {
+        return;
+    }
+    let Some(today) = day_new_tokens(state, team_id, &day).await else {
+        return;
+    };
+    if today < ALARM_FLOOR_TOKENS {
+        return;
+    }
+    let mut earlier = Vec::with_capacity(ALARM_DAYS);
+    for back in 1..=ALARM_DAYS as i64 {
+        let d = (now - chrono::Duration::days(back))
+            .format("%Y-%m-%d")
+            .to_string();
+        earlier.push(day_new_tokens(state, team_id, &d).await.unwrap_or(0));
+    }
+    let Some(median) = usage_alarm(today, &earlier) else {
+        return;
+    };
+    // Once a day: the marker first, so two runs ending together send one.
+    let ttl = (now + chrono::Duration::days(3)).timestamp();
+    let first = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", attr_s(team_id))
+        .item("sk", attr_s(&marker))
+        .item("sent_at", attr_s(&now.to_rfc3339()))
+        .item(
+            "ttl",
+            aws_sdk_dynamodb::types::AttributeValue::N(ttl.to_string()),
+        )
+        .condition_expression("attribute_not_exists(sk)")
+        .send()
+        .await
+        .is_ok();
+    if !first {
+        return;
+    }
+    warn!(
+        team_id,
+        today,
+        median,
+        marker = "TEAM_DAY_USAGE_ALARM",
+        "A team's day usage is several times its normal"
+    );
+    let event = crate::clients::email::EmailEvent::TokenWarning80 {
+        month: day.clone(),
+        limit_name: "daily usage".to_string(),
+        used_tokens: format_tokens(today),
+        limit_tokens: format!("{} (three times the usual)", format_tokens(median * 3)),
+        usage_pct: 99,
+        pace: format!(
+            "Today's usage is several times a normal day's ({} a day). A run may be looping; \
+             runs that use too much stop and wait for a person.",
+            format_tokens(median)
+        ),
+    };
+    if let Err(e) = email::send_notification(state, team_id, event).await {
+        error!("Failed to send the daily usage alarm email: {e}");
     }
 }
 

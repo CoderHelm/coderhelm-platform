@@ -534,11 +534,10 @@ async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Loaded
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .projection_expression(
-            "run_guard, guard_open, loop_stop_detail, loop_stop_reason, ceil_passes, \
-             ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, \
-             tokens_out",
-        )
+        .projection_expression(format!(
+            "run_guard, guard_open, loop_stop_detail, loop_stop_reason, {}",
+            super::run_ceiling::TOTALS_FIELDS
+        ))
         .send()
         .await;
     let out = match out {
@@ -549,8 +548,9 @@ async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Loaded
         }
     };
     let item = out.item()?;
+    let limits = super::run_ceiling::load_limits(state, team_id).await;
     Some(Loaded {
-        totals: Totals::from_item(item),
+        totals: Totals::from_item(item, limits),
         guard: item
             .get("run_guard")
             .and_then(|v| v.as_s().ok())
@@ -676,7 +676,7 @@ async fn verdict(
     totals: &Totals,
 ) -> Option<String> {
     if let Some(over) = totals.over() {
-        let why = over.reason();
+        let why = over.reason_with(&totals.limits);
         record_stop(state, team_id, run_id, over.code(), &why).await;
         return Some(why);
     }

@@ -856,7 +856,7 @@ pub async fn converse_tool_loop(
     // edits, a planner continues its document where it stopped (the
     // planner was once told to make "small edit_file calls" it doesn't
     // have, wrote only its last block again, and the run lost its plan).
-    let work = form.work(tools);
+    let work = loop_work(form, tools);
     // A document's text written before a cut: the answer is that text and
     // its continuation, never the continuation alone.
     let mut written = String::new();
@@ -1033,7 +1033,7 @@ pub async fn converse_tool_loop(
             &blocks,
             response.stop_reason.as_deref(),
             !tool_uses.is_empty(),
-            !tools.is_empty(),
+            can_continue(work, tools),
             answer_now,
             cut_retries,
         ) {
@@ -1739,6 +1739,24 @@ const ANSWER_CUT_NOTE: &str = "[SYSTEM NOTE] Your last turn reached the output l
     you made any tool call or finished your answer, so nothing was done. Think briefly, then act \
     now: make the next tool call you need, or give your final answer, shorter than before.";
 
+/// The work a loop's cut turn is told to get on with. A loop with no tools
+/// (a reviewer's or a check's verdict, a screen's answer) that writes text
+/// is cut mid-answer, not before acting: it continues its answer where it
+/// stopped, as a document does, instead of the cut being read as the whole
+/// answer and the call made again from the start.
+fn loop_work(form: super::llm::AnswerForm, tools: &[ToolDefinition]) -> super::llm::CutWork {
+    match form.work(tools) {
+        super::llm::CutWork::Answer if tools.is_empty() => super::llm::CutWork::Document,
+        w => w,
+    }
+}
+
+/// Whether a cut turn that said something is taken again: with tools on (it
+/// goes on to act) or when the loop continues its text (`loop_work`).
+fn can_continue(work: super::llm::CutWork, tools: &[ToolDefinition]) -> bool {
+    !tools.is_empty() || work == super::llm::CutWork::Document
+}
+
 /// One cut turn taken again: the note it reads, with a document's cut text
 /// kept in `written` (the answer is stitched from it).
 fn take_cut(
@@ -1773,7 +1791,7 @@ pub(crate) fn replay_cut_turns(
     tools: &[ToolDefinition],
     turns: &[(&str, &str)],
 ) -> (Vec<&'static str>, String) {
-    let work = form.work(tools);
+    let work = loop_work(form, tools);
     let mut written = String::new();
     let mut notes = Vec::new();
     let mut retries = 0;
@@ -1789,7 +1807,7 @@ pub(crate) fn replay_cut_turns(
             &blocks,
             Some(stop),
             false,
-            !tools.is_empty(),
+            can_continue(work, tools),
             false,
             retries,
         ) {
@@ -1905,6 +1923,41 @@ fn compact_messages(messages: &mut [(String, Vec<Value>)], keep_last: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// A verdict from a loop with no tools, cut at the output limit mid-answer,
+    /// is continued where it stopped and stitched: the call isn't made again
+    /// from the start, and the end of the answer isn't missing.
+    #[test]
+    fn a_toolless_answer_cut_mid_way_is_continued_not_redone() {
+        let cut = "{\"verdict\": \"REQUEST_CHANGES\", \"items\": [\"a\", \"b";
+        let rest = "\", \"c\"]}";
+        let (notes, answer) = super::replay_cut_turns(
+            super::super::llm::AnswerForm::Auto,
+            &[],
+            &[(cut, "max_tokens"), (rest, "end_turn")],
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Continue it exactly where it stopped"));
+        assert_eq!(answer, format!("{cut}{rest}"));
+        assert!(serde_json::from_str::<serde_json::Value>(&answer).is_ok());
+        // Taken again only up to the limit, then the cut is what there is.
+        let turns: Vec<(&str, &str)> = vec![(cut, "max_tokens"); 6];
+        let (notes, _) = super::replay_cut_turns(super::super::llm::AnswerForm::Auto, &[], &turns);
+        assert_eq!(notes.len() as u32, super::MAX_CUT_RETRIES);
+        // A loop with tools keeps its own note: it acts, it does not stitch.
+        let reader = [super::ToolDefinition {
+            name: "read_file".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }];
+        let (notes, answer) = super::replay_cut_turns(
+            super::super::llm::AnswerForm::Auto,
+            &reader,
+            &[("Looking at it", "max_tokens"), ("done", "end_turn")],
+        );
+        assert!(notes[0].contains("act now"));
+        assert_eq!(answer, "done");
+    }
+
     #[test]
     fn bedrock_body_moves_the_model_out_and_marks_the_version() {
         let request = MessagesRequest {

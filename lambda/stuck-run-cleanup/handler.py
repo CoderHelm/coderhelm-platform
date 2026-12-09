@@ -108,6 +108,7 @@ MAX_RUN_CONTINUATIONS = 50
 MAX_RUN_WORKED_SECS = 57600
 MAX_RUN_SPEND_USD = 200.0
 MAX_RUN_TOKENS = 4000000
+MAX_RUN_DAY_TOKENS = 2000000
 ROUND_LABELS = {
     "ci_fix": "CI fix round",
     "review_fix": "review fix round",
@@ -516,16 +517,27 @@ def plan_owed_wait(run, now):
     return now < updated + timedelta(minutes=MAX_PLAN_ORPHAN_MINUTES)
 
 
+def _million(n):
+    """A token count in words: "4 million", or the number when it is not whole millions."""
+    return f"{n // 1000000} million" if n % 1000000 == 0 else f"{n:,}"
+
+
 def over_ceiling(run):
-    """(code, what) when the run is over its ceiling, else None."""
+    """(code, what) when the run is over its ceiling, else None. The team's
+    own token limits are on the run record (the worker writes them with each
+    step's tokens); a run without them has the defaults."""
     def num(name):
         try:
             return float(run.get(name) or 0)
         except (TypeError, ValueError):
             return 0.0
 
-    if max(num("ceil_tokens"), num("tokens_in") + num("tokens_out")) > MAX_RUN_TOKENS:
-        return ("ceiling_tokens", f"the limit of {MAX_RUN_TOKENS // 1000000} million tokens of model use")
+    run_limit = int(num("ceil_limit_run")) or MAX_RUN_TOKENS
+    day_limit = int(num("ceil_limit_day")) or MAX_RUN_DAY_TOKENS
+    if max(num("ceil_tokens"), num("tokens_in") + num("tokens_out")) > run_limit:
+        return ("ceiling_tokens", f"the limit of {_million(run_limit)} tokens of model use")
+    if run.get("ceil_day") == datetime.now(timezone.utc).strftime("%Y-%m-%d") and num("ceil_day_tokens") > day_limit:
+        return ("ceiling_day_tokens", f"the limit of {_million(day_limit)} tokens in a day")
     if num("ceil_spend_usd") > MAX_RUN_SPEND_USD:
         return ("ceiling_spend", f"the limit of ${MAX_RUN_SPEND_USD:.0f} of model use")
     if num("ceil_worked_secs") > MAX_RUN_WORKED_SECS:
@@ -759,7 +771,7 @@ def handler(event, context):
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
-            "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, "
+            "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             + ", ".join(WAIT_FIELDS)
         ),

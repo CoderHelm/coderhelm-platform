@@ -426,6 +426,10 @@ pub mod run_ending;
 /// The one way a run is marked failed: always with a reason and a pass.
 pub mod run_events;
 pub mod run_fail;
+/// The limits that stop a run spending without end: tokens in its life and
+/// in a day, the same findings round after round, a pull request nobody
+/// touches.
+pub mod run_limits;
 /// The questions a run asks when it needs a person's answer, and the
 /// answers people give in CoderHelm.
 pub mod run_questions;
