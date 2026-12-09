@@ -39,9 +39,18 @@ fn a_reviewer_change_starts_no_review_of_a_reviewed_commit() {
     for build in ["", "0123456789abcdef"] {
         for verdict in ["REQUEST_CHANGES", "APPROVE"] {
             let records = vec![standing(verdict, build)];
-            for trigger in ["synchronize", "labeled", "handoff", "opened", "ready_for_review"] {
+            for trigger in [
+                "synchronize",
+                "labeled",
+                "handoff",
+                "opened",
+                "ready_for_review",
+            ] {
                 assert!(
-                    matches!(start(trigger, HEAD, "", &records), Start::ReturnExisting { .. }),
+                    matches!(
+                        start(trigger, HEAD, "", &records),
+                        Start::ReturnExisting { .. }
+                    ),
                     "{trigger} on a reviewed commit ({verdict}, build {build:?}) is not paid for"
                 );
             }

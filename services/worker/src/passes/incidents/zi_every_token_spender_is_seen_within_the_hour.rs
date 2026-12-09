@@ -45,12 +45,11 @@ struct Sim {
 
 impl Sim {
     fn add(&self, hour: i64, feature: &str, subject: &str, usd: f64) {
-        self.hours
-            .lock()
-            .unwrap()
-            .entry(hour)
-            .or_default()
-            .push((feature.into(), subject.into(), usd));
+        self.hours.lock().unwrap().entry(hour).or_default().push((
+            feature.into(),
+            subject.into(),
+            usd,
+        ));
     }
 }
 
@@ -64,7 +63,8 @@ impl Env for Sim {
         let mut last = BTreeMap::new();
         let mut hour_top: BTreeMap<String, Vec<(String, f64, u64)>> = BTreeMap::new();
         for (f, s, u) in hours.get(&(h - 1)).cloned().unwrap_or_default() {
-            last.entry(f.clone()).or_insert(Spend { usd: 0.0, calls: 0 });
+            last.entry(f.clone())
+                .or_insert(Spend { usd: 0.0, calls: 0 });
             let e = last.get_mut(&f).unwrap();
             e.usd += u;
             e.calls += 1;
@@ -95,15 +95,7 @@ impl Env for Sim {
                 .map(|_| {
                     self.quiet_day
                         .iter()
-                        .map(|(f, u)| {
-                            (
-                                f.clone(),
-                                Spend {
-                                    usd: *u,
-                                    calls: 10,
-                                },
-                            )
-                        })
+                        .map(|(f, u)| (f.clone(), Spend { usd: *u, calls: 10 }))
                         .collect()
                 })
                 .collect(),
@@ -221,10 +213,18 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
         }
     }
     // The loop started spending in hour 9; the tick that closes hour 9 tells.
-    assert_eq!(first_notice, Some(10), "told within the hour after it started");
+    assert_eq!(
+        first_notice,
+        Some(10),
+        "told within the hour after it started"
+    );
     let notices = sim.notices.lock().unwrap().clone();
     let first = &notices.iter().find(|n| n.1.starts_with("run ")).unwrap();
-    assert!(first.2.contains("run loop $18.00"), "names the run: {}", first.2);
+    assert!(
+        first.2.contains("run loop $18.00"),
+        "names the run: {}",
+        first.2
+    );
     assert!(first.2.contains(LINK), "links to the usage page");
     // The default ceiling is four times the usual day (floor $25): the third
     // loop hour crosses it and the feature is paused, once told.
@@ -233,8 +233,11 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
         sim: sim.clone(),
         today: day,
     };
-    let meter = UsageMeter::with_store("TEAM#acme", std::sync::Arc::new(common::usage::MemoryStore::default()))
-        .with_limits(std::sync::Arc::new(limit));
+    let meter = UsageMeter::with_store(
+        "TEAM#acme",
+        std::sync::Arc::new(common::usage::MemoryStore::default()),
+    )
+    .with_limits(std::sync::Arc::new(limit));
     let refused = with_feature("run", meter.admit()).await;
     assert!(refused.is_err(), "the next run call is refused");
     // Review is not paused by the run's ceiling, and chat never is.
@@ -265,9 +268,17 @@ async fn a_feature_that_starts_spending_every_day_is_flagged_on_its_first_hour()
             told = Some(h);
         }
     }
-    assert_eq!(told, Some(4), "told on the tick that closes the hour it spent in");
+    assert_eq!(
+        told,
+        Some(4),
+        "told on the tick that closes the hour it spent in"
+    );
     let n = sim.notices.lock().unwrap().clone();
-    assert!(n[0].1.contains("app map spent $3.40 in the last hour"), "{}", n[0].1);
+    assert!(
+        n[0].1.contains("app map spent $3.40 in the last hour"),
+        "{}",
+        n[0].1
+    );
     // Once told for that hour, not again for it.
     assert_eq!(n.len(), 1);
     // Its own ceiling can be set lower than the default, and holds at once.
