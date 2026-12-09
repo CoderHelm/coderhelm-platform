@@ -110,7 +110,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "support_sync",
     // An alert episode's quiet window or daily reminder, checked later.
     "alert_episode_check",
-    // Course reads a sprint's plans and pull requests for facts.
+    // Navigator reads a sprint's plans and pull requests for facts.
     "course_facts",
 ];
 

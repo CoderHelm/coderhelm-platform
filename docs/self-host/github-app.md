@@ -43,7 +43,9 @@ It uses GitHub's [manifest flow](https://docs.github.com/en/apps/sharing-github-
 
 Every permission marked optional can be missing: setup checks warns about it and names the feature it limits, never fails, and CoderHelm keeps working without it.
 
-Events: issues, issue comments, pull requests, reviews, review comments, review threads, pushes, check runs, check suites, workflow runs, repositories, Dependabot alerts and security advisories. The last two are for security fixes and are optional.
+Events: issues, issue comments, pull requests, reviews, review comments, review threads, pushes, check runs, check suites, workflow runs, repositories, deployment statuses, Dependabot alerts and security advisories. Dependabot alerts and security advisories are for security fixes, and deployment statuses are for Navigator (where each change is deployed); all three are optional.
+
+An app created before Navigator lacks the **Deployment statuses** event. Setup checks warns about it, never fails: Navigator then sees deploys from deploy workflow runs alone (a workflow whose name says staging or production), and a deploy that only reports through GitHub deployments shows as unknown. To add it, open the app's Permissions and events page, subscribe to **Deployment status** (it needs the Deployments: read permission the app already asks for), save, and accept the change on each installation.
 
 You can remove **Workflows: write** in the app's settings if CoderHelm should never touch workflow files; pushes that change them will then fail.
 

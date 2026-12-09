@@ -85,6 +85,29 @@ pub fn task_facts(item: &Item) -> TaskFacts {
     }
 }
 
+/// A plan's task waits, as order rules (`crate::order_rules`, source plan):
+/// every task that waits on another and whose two tickets are opened. The
+/// plan's own release of a waiting task is unchanged; this is the same fact
+/// written where Navigator reads every ordering.
+pub fn order_rules_of(
+    plan_id: &str,
+    plan: &Item,
+    tasks: &[Item],
+    now: i64,
+) -> Vec<crate::order_rules::Rule> {
+    let rows: Vec<(String, String, String)> = tasks
+        .iter()
+        .map(|t| {
+            (
+                s(t, "task_id"),
+                task_ticket(t).map(|k| k.ticket_id).unwrap_or_default(),
+                s(t, "depends_on"),
+            )
+        })
+        .collect();
+    crate::order_rules::plan_rules(plan_id, &s(plan, "title"), &rows, now)
+}
+
 /// A run record as the derivation reads it.
 pub fn run_facts(item: &Item) -> RunFacts {
     let prs = crate::run_prs::from_item(item)

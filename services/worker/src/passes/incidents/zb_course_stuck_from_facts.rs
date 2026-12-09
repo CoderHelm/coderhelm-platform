@@ -4,7 +4,7 @@
 //! Each was visible in records CoderHelm already kept; nothing read them
 //! together.
 //!
-//! Guarantee: Course names each kind of stuck work from the facts, with the
+//! Guarantee: Navigator names each kind of stuck work from the facts, with the
 //! reason in numbers and the one thing to do (ask a specific reviewer, retry or
 //! answer the run, plan more, split, move out). The same facts do not flag a
 //! run that is slow but still moving. The thresholds are the team's own when

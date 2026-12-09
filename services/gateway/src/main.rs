@@ -722,6 +722,35 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/foryou/link/jira/search", get(routes::foryou_link::search))
         .route("/foryou/link/jira/pick", post(routes::foryou_link::pick))
+        // Navigator: the team's sprint, its order rules, what is stuck. Read and
+        // written for the session's team only. The /course paths answer as an
+        // alias for one release.
+        .route("/navigator", get(routes::course::overview))
+        .route("/navigator/item", get(routes::course::item))
+        .route("/navigator/boards", get(routes::course::boards))
+        .route("/navigator/rules", post(routes::course::add_rule))
+        .route("/navigator/rules/:id", delete(routes::course::remove_rule))
+        .route(
+            "/navigator/suggestions/:id/accept",
+            post(routes::course::accept),
+        )
+        .route(
+            "/navigator/suggestions/:id/dismiss",
+            post(routes::course::dismiss),
+        )
+        .route("/course", get(routes::course::overview))
+        .route("/course/item", get(routes::course::item))
+        .route("/course/boards", get(routes::course::boards))
+        .route("/course/rules", post(routes::course::add_rule))
+        .route("/course/rules/:id", delete(routes::course::remove_rule))
+        .route(
+            "/course/suggestions/:id/accept",
+            post(routes::course::accept),
+        )
+        .route(
+            "/course/suggestions/:id/dismiss",
+            post(routes::course::dismiss),
+        )
         .route("/prs/overview", get(routes::prs_overview::get_overview))
         .route(
             "/prs/settings",

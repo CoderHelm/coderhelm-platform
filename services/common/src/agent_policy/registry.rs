@@ -255,6 +255,8 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("work_findings", Risk::Read),
     ("work_records", Risk::Read),
     ("work_needs_me", Risk::Read),
+    // Navigator: the sprint, what is stuck, the order rules (read only in Chat).
+    ("work_navigator", Risk::Read),
     // What CoderHelm is set up to do for the team, checked now (chat_setup.rs).
     ("coderhelm_setup", Risk::Read),
     // A chat asking the person to connect an account (shows a sign-in card).

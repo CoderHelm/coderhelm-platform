@@ -31,6 +31,8 @@ pub mod chat_work_runs;
 pub mod chat_work_tickets;
 pub mod connectors;
 pub mod conversation;
+pub mod course;
+pub mod course_hooks;
 pub mod data_sources;
 pub mod decisions;
 pub mod deliveries;

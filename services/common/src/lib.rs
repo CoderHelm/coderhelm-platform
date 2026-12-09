@@ -244,14 +244,14 @@ pub mod fixture_ids;
 pub mod red_reach;
 // A diff holds the lines the change needs: formatting-only hunks are told
 // apart and put back.
-/// Course's brain: what each sprint item adds and uses, read from plans and
+/// Navigator's brain: what each sprint item adds and uses, read from plans and
 /// diffs and cached by head.
 pub mod course_facts;
-/// Course's order rules, derived from facts with fixed rules and evidence.
+/// Navigator's order rules, derived from facts with fixed rules and evidence.
 pub mod course_infer;
-/// Course's stuck detection, on the same signals as For you.
+/// Navigator's stuck detection, on the same signals as For you.
 pub mod course_stuck;
-/// Course's suggestions: ranking, ids, reviewers, the action each performs.
+/// Navigator's suggestions: ranking, ids, reviewers, the action each performs.
 pub mod course_suggest;
 pub mod diff_shape;
 /// Each ticket criterion mapped to an end-to-end test and proven both
@@ -344,8 +344,12 @@ pub mod comment_style;
 pub mod conversation;
 /// Where `conversation` reads and writes (the Jira app with its ledger, GitHub).
 pub mod conversation_io;
-/// Course: the contract between the engine and the brain that reads the code.
+/// Navigator: the contract between the engine and the brain that reads the code.
 pub mod course_model;
+/// What is known about a ticket's work (merged, deployed) for judging rules.
+pub mod course_state;
+/// Navigator's answer: stages, waves, the forecast, one ticket.
+pub mod course_view;
 pub mod decision_log;
 pub mod deploy_stats;
 /// Flaky or broken: whose failure a red check is, and the repository's
@@ -367,6 +371,9 @@ pub mod jira_text;
 pub mod lockfile_sync;
 /// Anthropic API or Amazon Bedrock, and Bedrock's model ids.
 pub mod model_provider;
+/// The one store of order between tickets: plan waits, change waits, Jira
+/// links and Navigator's own rules.
+pub mod order_rules;
 /// Files a run keeps as its outputs (reports, tables, snapshots).
 pub mod outputs;
 pub mod person_gate;

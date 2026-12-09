@@ -301,7 +301,7 @@ pub enum WorkerMessage {
     CourseFacts(CourseFactsMessage),
 }
 
-/// One batch of items whose plan or pull request Course reads for facts.
+/// One batch of items whose plan or pull request Navigator reads for facts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CourseFactsMessage {
     pub team_id: String,

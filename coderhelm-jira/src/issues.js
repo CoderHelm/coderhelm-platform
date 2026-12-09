@@ -209,7 +209,149 @@ function sprintFields(ids) {
   return [...base, ...[ids && ids.points, ids && ids.sprint].filter(Boolean)];
 }
 
+// ── The team's sprint or board (CoderHelm's Navigator page) ────────────────────
+
+/** Pages one team read goes through, and issues per page: at most 200 issues. */
+const MAX_TEAM_PAGES = 4;
+const TEAM_PAGE_SIZE = 50;
+/** The most projects one read asks about. */
+const MAX_TEAM_PROJECTS = 20;
+
+/** Jira project keys that are keys, each once, so they can't end the JQL string. */
+function projectKeys(list) {
+  const out = [];
+  for (const p of Array.isArray(list) ? list : []) {
+    const k = String(p || "");
+    if (/^[A-Z][A-Z0-9_]{0,19}$/.test(k) && !out.includes(k)) out.push(k);
+  }
+  return out.slice(0, MAX_TEAM_PROJECTS);
+}
+
+/**
+ * The JQL for a team's board. A scrum board: every unfinished issue of the
+ * projects in the sprint (the open sprints, or one sprint by its numeric id),
+ * in board order. A kanban board (no sprints): every unfinished issue, in board
+ * order. No Jira Software scope is used: it is all JQL over the scope the app
+ * already has.
+ */
+function teamSprintJql(projects, kind, sprintId) {
+  const keys = projectKeys(projects);
+  if (!keys.length) return null;
+  const inProjects = `project in (${keys.map((k) => `"${k}"`).join(", ")})`;
+  if (kind === "kanban") return `${inProjects} AND statusCategory != Done ORDER BY rank ASC`;
+  if (sprintId !== undefined && sprintId !== null && sprintId !== "" && sprintId !== "active") {
+    const id = String(sprintId);
+    if (!/^\d{1,9}$/.test(id)) return null;
+    return `${inProjects} AND sprint = ${id} ORDER BY rank ASC`;
+  }
+  return `${inProjects} AND sprint in openSprints() AND statusCategory != Done ORDER BY rank ASC`;
+}
+
+/**
+ * The JQL that says whether the projects have an open sprint at all: the
+ * open sprints' issues of every status, Done included. A sprint whose issues
+ * are all Done (the end of a sprint) or that nobody filled yet is still a
+ * sprint, not a board without one.
+ */
+function openSprintProbeJql(projects) {
+  const keys = projectKeys(projects);
+  if (!keys.length) return null;
+  return `project in (${keys.map((k) => `"${k}"`).join(", ")}) AND sprint in openSprints() ORDER BY rank ASC`;
+}
+
+/** The "Blocks" links of an issue: the keys it blocks and the keys that block it. */
+function blockLinksOf(raw) {
+  const links = (raw && raw.fields && raw.fields.issuelinks) || [];
+  const blocks = [];
+  const blockedBy = [];
+  for (const l of Array.isArray(links) ? links : []) {
+    if (!l || !l.type || String(l.type.name || "").toLowerCase() !== "blocks") continue;
+    if (l.outwardIssue && l.outwardIssue.key && !blocks.includes(l.outwardIssue.key)) blocks.push(l.outwardIssue.key);
+    if (l.inwardIssue && l.inwardIssue.key && !blockedBy.includes(l.inwardIssue.key)) blockedBy.push(l.inwardIssue.key);
+  }
+  return { blocks, blocked_by: blockedBy };
+}
+
+/** When the issue entered its current status, from its changelog; "" when it can't be told. */
+function statusSinceOf(raw) {
+  const histories = (raw && raw.changelog && raw.changelog.histories) || [];
+  let at = "";
+  for (const h of Array.isArray(histories) ? histories : []) {
+    const moved = (Array.isArray(h.items) ? h.items : []).some((i) => i && i.field === "status");
+    if (moved && h.created && (!at || String(h.created) > at)) at = String(h.created);
+  }
+  return at;
+}
+
+/** The whole sprint object of an issue (the active one, else a future one). */
+function sprintDetail(value) {
+  const base = openSprintOf(value);
+  if (!base) return null;
+  const all = (Array.isArray(value) ? value : []).filter((s) => s && typeof s === "object");
+  const raw = all.find((s) => s.id === base.id) || {};
+  return { ...base, start_date: String(raw.startDate || "") };
+}
+
+/** One issue of a team's board as Navigator reads it. */
+function teamIssueOf(raw, ids) {
+  const base = sprintIssueOf(raw, ids);
+  const f = (raw && raw.fields) || {};
+  return {
+    ...base,
+    sprint: ids && ids.sprint ? sprintDetail(f[ids.sprint]) : null,
+    ...blockLinksOf(raw),
+    created: f.created || "",
+    reporter_id: accountIdOf(f.reporter),
+    assignee: (f.assignee && f.assignee.displayName) || "",
+    status_since: statusSinceOf(raw),
+  };
+}
+
+/** The fields a team board read asks Jira for. */
+function teamFields(ids) {
+  return [...sprintFields(ids), "issuelinks", "created", "reporter"];
+}
+
+/**
+ * What a "Blocks" link write may do, checked before any call: both keys are
+ * issue keys and differ. `blocker` blocks `blocked`.
+ */
+function linkRequest(link) {
+  const blocker = String((link && link.blocker) || "");
+  const blocked = String((link && link.blocked) || "");
+  const key = /^[A-Z][A-Z0-9_]{0,19}-\d{1,9}$/;
+  if (!key.test(blocker) || !key.test(blocked) || blocker === blocked) return null;
+  return { blocker, blocked };
+}
+
+/** Whether `raw` (an issue with its links) already has `blocker` blocking it; the link's id. */
+function existingBlockLink(raw, blocker) {
+  const links = (raw && raw.fields && raw.fields.issuelinks) || [];
+  const found = (Array.isArray(links) ? links : []).find(
+    (l) =>
+      l &&
+      l.type &&
+      String(l.type.name || "").toLowerCase() === "blocks" &&
+      l.inwardIssue &&
+      l.inwardIssue.key === blocker
+  );
+  return found ? { id: String(found.id || "") } : null;
+}
+
 module.exports = {
+  projectKeys,
+  teamSprintJql,
+  openSprintProbeJql,
+  blockLinksOf,
+  statusSinceOf,
+  sprintDetail,
+  teamIssueOf,
+  teamFields,
+  linkRequest,
+  existingBlockLink,
+  MAX_TEAM_PAGES,
+  TEAM_PAGE_SIZE,
+  MAX_TEAM_PROJECTS,
   adfText,
   adfMentions,
   jqlFor,

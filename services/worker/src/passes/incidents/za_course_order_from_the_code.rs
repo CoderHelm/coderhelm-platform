@@ -1,6 +1,6 @@
 //! za. Sprint order was kept in people's heads. A column's migration and the
 //! list that reads it went out in the wrong order, and a page that calls a
-//! new endpoint was built before the endpoint merged. Course now reads what
+//! new endpoint was built before the endpoint merged. Navigator now reads what
 //! each item's plan and pull request add and use, and proposes the order, with
 //! the lines that prove it.
 //!

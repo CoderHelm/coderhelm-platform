@@ -44,6 +44,16 @@ pub struct Dependency {
     /// Whether the ticket was told (one note per wait).
     #[serde(default)]
     pub noted: bool,
+    /// The order rule that holds this run before it starts (Navigator), empty
+    /// for a wait the planner found. Such a wait ends when the ticket's
+    /// binding rules are all met (`crate::order_rules`), not when one pull
+    /// request merges, since what it waits on may be a deploy, a ticket
+    /// CoderHelm has no run for, or the rest of the sprint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule_id: String,
+    /// What the ticket and the run page say about an order-rule wait.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -81,6 +91,9 @@ impl Dependency {
 
 /// The one note on the ticket.
 pub fn note(dep: &Dependency) -> String {
+    if !dep.line.is_empty() {
+        return dep.line.clone();
+    }
     format!(
         "Waiting for {} to merge; this run continues by itself after that.",
         dep.label()
@@ -206,6 +219,7 @@ pub fn find(
             run_id: w.run_id,
             since: now.to_string(),
             noted: false,
+            ..Default::default()
         },
         None => {
             let k = named_in_cause

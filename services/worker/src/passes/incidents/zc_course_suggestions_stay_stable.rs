@@ -1,5 +1,5 @@
 //! zc. A suggestion list that reshuffles on every visit, comes back after it
-//! was dismissed, or offers a person someone else's ticket is noise. Course's
+//! was dismissed, or offers a person someone else's ticket is noise. Navigator's
 //! suggestions come from the same facts as its order and its stuck work.
 //!
 //! Guarantee: a suggestion's id is the same for the same facts and changes only

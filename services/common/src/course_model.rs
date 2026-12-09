@@ -1,4 +1,4 @@
-//! The contract between Course's engine and its brain.
+//! The contract between Navigator's engine and its brain.
 //!
 //! The engine (order rules, gating, the routes, the Jira sprint read, deploy
 //! tracking) gathers `CourseFacts` for one team and one sprint. The brain
@@ -130,7 +130,7 @@ pub struct AssigneeFact {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFact {
     pub id: String,
     /// queued | running | needs_input | awaiting_change | waiting | failed | done

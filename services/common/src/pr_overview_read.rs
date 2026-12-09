@@ -210,7 +210,9 @@ pub fn review_joins(live: &[Item], gates: &[Item], now: i64) -> HashMap<String, 
             let st = s(it, "state");
             let armed = matches!(
                 st.as_str(),
-                crate::merge_gate::STATE_WAITING_APPROVAL | crate::merge_gate::STATE_WAITING_CI
+                crate::merge_gate::STATE_WAITING_APPROVAL
+                    | crate::merge_gate::STATE_WAITING_CI
+                    | crate::merge_gate::STATE_HELD_DEPLOY_ORDER
             );
             out.entry(k).or_default().gate_armed = armed;
         }
