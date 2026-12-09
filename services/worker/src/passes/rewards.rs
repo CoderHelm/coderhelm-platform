@@ -1086,7 +1086,14 @@ pub async fn review_learning(
     let picked = super::earned::pick(state, team_id, rev::AGENT_REVIEWER, repo, "").await;
     st.count_pull(team_id, rev::AGENT_REVIEWER, &picked.strategy)
         .await;
-    let addendum = picked.block(None, false);
+    // The review's calls are held to its own budget and the line is shown
+    // before each step.
+    // The review message holds the budget for its whole length: the guard
+    // is kept by the message, never dropped here.
+    let bound = super::earned::bind_unit_budget(rev::AGENT_REVIEWER, picked.budget_tokens)
+        .map(|g| g.keep())
+        .is_some();
+    let addendum = picked.block(bound);
     let choice = common::rewards::earned::Choice {
         key: picked.strategy.clone(),
         why: common::rewards::earned::Why::Sampled,
@@ -1211,7 +1218,7 @@ pub async fn coder_learning_as(
         // own start doesn't count twice.
         if note_coder_arm(state, team_id, run_id, &agent, work, &picked).await {
             st.count_pull(team_id, &agent, &picked.strategy).await;
-            info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, why = %picked.why, factor = picked.factor, "Strategy chosen");
+            info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, model = %picked.model, why = %picked.why, factor = picked.factor, "Strategy chosen");
         } else {
             // Another start of the same run wrote its choice first: this
             // run uses that one, so what it is told and what it is credited
@@ -1226,7 +1233,18 @@ pub async fn coder_learning_as(
         }
     }
     let arm = picked.strategy.clone();
-    let addendum = picked.block(None, false);
+    // The budget the run was given when it started is the one it keeps: a
+    // continuation reads it back, so what the brief states, what the run
+    // record holds and what stops the run are the same number.
+    let stored = gu(&run, "earned_tokens");
+    if !known.is_empty() && stored > 0 {
+        picked.budget_tokens = stored;
+    }
+    let used = gu(&run, "ceil_tokens").max(gu(&run, "tokens_in") + gu(&run, "tokens_out"));
+    // The used and left line is promised only where the budget is bound to
+    // this message's model calls.
+    let bound = super::earned::bind_run_budget(picked.budget_tokens, used);
+    let addendum = picked.block(bound);
     let by = exemplars::Use {
         at: chrono::Utc::now().to_rfc3339(),
         agent: rev::AGENT_CODER.into(),

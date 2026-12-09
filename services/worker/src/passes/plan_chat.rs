@@ -277,7 +277,7 @@ pub async fn handle(state: &WorkerState, req: Request) -> Value {
                 "",
             )
             .await;
-            prompt.push_str(&picked.block(None, false));
+            prompt.push_str(&picked.block(false));
             info!(team_id = %req.team_id, tools = tools.len(), "Plan chat tools ready");
             json!({
                 "tools": tools.iter().map(|t| json!({

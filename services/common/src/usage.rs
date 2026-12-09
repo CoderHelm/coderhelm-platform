@@ -74,6 +74,9 @@ pub mod feature {
     pub const PLUGIN: &str = "plugin";
     /// A scheduled skill run (`skill_runs`).
     pub const SKILL_RUN: &str = "skill_run";
+    /// The independent check of credited results: a separate Claude model
+    /// in a clean context (`rewards::audit`). Its own small daily budget.
+    pub const REWARD_JUDGE: &str = "reward_judge";
     /// The app map's part descriptions (only new or changed parts).
     pub const APP_MAP: &str = "app_map";
     /// A call made outside any known scope (still counted in every total).
@@ -102,7 +105,104 @@ pub struct RunAllowance {
     /// call made inside is added to that run's record by the call's own
     /// write (see [`CallRecord::run_id`]).
     run: std::sync::Mutex<String>,
+    /// The earned budgets this message's calls are held to, one per agent
+    /// whose unit of work it runs (see [`EarnedMeter`]).
+    earned: std::sync::Mutex<Vec<std::sync::Arc<EarnedMeter>>>,
+    /// Told once when a call is first refused at an earned budget: the
+    /// worker records the stop on the run before the error travels up, so
+    /// the handlers that end a run find it already handed back.
+    earned_signal: std::sync::Arc<EarnedSignal>,
 }
+
+/// The two-way signal between the first call refused at an earned budget and
+/// the worker's watcher of the message (`passes::run_ceiling::worked`):
+/// `hit` says it happened, `ack` says the stop was recorded.
+#[derive(Debug, Default)]
+pub struct EarnedSignal {
+    pub hit: tokio::sync::Notify,
+    pub ack: tokio::sync::Notify,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl EarnedSignal {
+    /// The longest a refused call waits for the stop to be recorded.
+    pub const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+}
+
+/// The tokens an agent's unit of work has earned, counted as its model calls
+/// land. New input plus output tokens, the same count the run's own ceiling
+/// keeps. Reaching the limit closes the message's model calls with
+/// [`crate::model_retry::ModelErrorKind::EarnedBudget`], which is never a
+/// failure of the strategy: the run hands back what is done and what is left.
+#[derive(Debug)]
+pub struct EarnedMeter {
+    pub agent: String,
+    pub limit: u64,
+    /// Where the calls close. A run's budget closes them at the limit (the
+    /// run hands back what is done); a unit that cannot hand back half way
+    /// (a review, a plan, an answer) is told its line and to wrap up at the
+    /// limit, and closes at [`UNIT_STOP_FACTOR`] times it.
+    pub stop_at: u64,
+    used: std::sync::atomic::AtomicU64,
+    /// A wrap-up note was given at nine tenths.
+    warned: std::sync::atomic::AtomicBool,
+    /// A call was refused at the limit.
+    hit: std::sync::atomic::AtomicBool,
+}
+
+/// How far past its budget a unit that cannot hand back half way runs
+/// before its calls close.
+pub const UNIT_STOP_FACTOR: f64 = 1.5;
+
+/// The share of the budget at which the agent is told to wrap up.
+pub const EARNED_WRAP_UP_SHARE: f64 = 0.9;
+
+impl EarnedMeter {
+    pub fn new(agent: &str, limit: u64, used: u64, stop_at: u64) -> Self {
+        Self {
+            agent: agent.to_string(),
+            limit,
+            stop_at: stop_at.max(limit),
+            used: std::sync::atomic::AtomicU64::new(used),
+            warned: std::sync::atomic::AtomicBool::new(false),
+            hit: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.used())
+    }
+
+    pub fn reached(&self) -> bool {
+        self.limit > 0 && self.used() >= self.limit
+    }
+
+    /// Whether the calls close now.
+    pub fn closed(&self) -> bool {
+        self.limit > 0 && self.used() >= self.stop_at
+    }
+
+    /// Whether the call-refusal at the limit happened in this message.
+    pub fn was_hit(&self) -> bool {
+        self.hit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// True once, when nine tenths of the budget are used.
+    fn take_wrap_up(&self) -> bool {
+        self.limit > 0
+            && (self.used() as f64) >= EARNED_WRAP_UP_SHARE * self.limit as f64
+            && !self.reached()
+            && !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What the run is told when its earned budget closes its model calls.
+pub const EARNED_STOP_TEXT: &str = "This work reached the budget it was given, so its model calls \
+     stop here. What is done stays on its branch and pull request, and the hand-back says what is left.";
 
 impl RunAllowance {
     pub fn new(left_usd: f64) -> Self {
@@ -113,6 +213,8 @@ impl RunAllowance {
             tokens_unreported: std::sync::atomic::AtomicU64::new(0),
             closed: std::sync::Mutex::new(None),
             run: std::sync::Mutex::new(String::new()),
+            earned: std::sync::Mutex::new(Vec::new()),
+            earned_signal: Default::default(),
         }
     }
 
@@ -137,20 +239,35 @@ impl RunAllowance {
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn refused(&self) -> Option<String> {
+    fn refused(&self) -> Option<(crate::model_retry::ModelErrorKind, String)> {
+        use crate::model_retry::ModelErrorKind as K;
         if let Some(why) = self
             .closed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            return Some(why);
+            return Some((K::LimitReached, why));
         }
         if self.tokens_left.load(std::sync::atomic::Ordering::Relaxed) <= 0 {
-            return Some("This run has used all the model tokens one run may".to_string());
+            return Some((
+                K::LimitReached,
+                "This run has used all the model tokens one run may".to_string(),
+            ));
         }
-        (self.left.load(std::sync::atomic::Ordering::Relaxed) <= 0)
-            .then(|| "This run has used all the model spend one run may".to_string())
+        if (self.left.load(std::sync::atomic::Ordering::Relaxed)) <= 0 {
+            return Some((
+                K::LimitReached,
+                "This run has used all the model spend one run may".to_string(),
+            ));
+        }
+        // The earned budget is the narrowest of the limits and is checked
+        // last: a team's own caps always speak first.
+        let meters = self.earned.lock().unwrap_or_else(|e| e.into_inner());
+        meters.iter().find(|m| m.closed()).map(|m| {
+            m.hit.store(true, std::sync::atomic::Ordering::Relaxed);
+            (K::EarnedBudget, EARNED_STOP_TEXT.to_string())
+        })
     }
 }
 
@@ -223,6 +340,10 @@ pub fn note_run_spend(cost_usd: f64) {
 /// allowance: the run's token ceiling holds the calls after it.
 pub fn note_run_tokens(tokens: u64) {
     let _ = RUN_ALLOWANCE.try_with(|a| {
+        for m in a.earned.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            m.used
+                .fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+        }
         a.tokens_left.fetch_sub(
             tokens.min(i64::MAX as u64) as i64,
             std::sync::atomic::Ordering::Relaxed,
@@ -273,8 +394,112 @@ pub fn close_run_allowance(why: &str) {
     });
 }
 
-fn run_allowance_refused() -> Option<String> {
+fn run_allowance_refused() -> Option<(crate::model_retry::ModelErrorKind, String)> {
     RUN_ALLOWANCE.try_with(|a| a.refused()).ok().flatten()
+}
+
+/// Holds the current message's model calls to an earned budget of `limit`
+/// new input and output tokens for `agent`'s unit of work, of which `used`
+/// are already spent (a run's earlier steps). A second call for the same
+/// agent replaces the first. False outside an allowance: nothing then
+/// counts or stops, so a caller states the used and left line (the brief's
+/// `steps_line`) only when this returned true.
+pub fn bind_earned(agent: &str, limit: u64, used: u64, stop_at: u64) -> bool {
+    RUN_ALLOWANCE
+        .try_with(|a| {
+            let mut v = a.earned.lock().unwrap_or_else(|e| e.into_inner());
+            v.retain(|m| m.agent != agent);
+            v.push(std::sync::Arc::new(EarnedMeter::new(
+                agent, limit, used, stop_at,
+            )));
+        })
+        .is_ok()
+}
+
+/// The signal of the current message's earned budget, for the worker's
+/// watcher; `None` outside an allowance.
+pub fn earned_signal() -> Option<std::sync::Arc<EarnedSignal>> {
+    RUN_ALLOWANCE.try_with(|a| a.earned_signal.clone()).ok()
+}
+
+/// Tells the watcher the earned budget refused a call, once, and waits
+/// (briefly) until the stop is recorded.
+async fn signal_earned_hit() {
+    let Some(sig) = earned_signal() else { return };
+    if sig.fired.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    sig.hit.notify_one();
+    let _ = tokio::time::timeout(EarnedSignal::ACK_WAIT, sig.ack.notified()).await;
+}
+
+/// Removes the earned budget of `agent` from the current message.
+pub fn unbind_earned(agent: &str) {
+    let _ = RUN_ALLOWANCE.try_with(|a| {
+        a.earned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.agent != agent);
+    });
+}
+
+/// An earned budget bound for the length of a scope (a planner's turn inside
+/// a ticket's step): it is taken off when the guard goes.
+#[derive(Debug)]
+pub struct EarnedGuard {
+    agent: String,
+}
+
+impl EarnedGuard {
+    /// Keeps the budget bound until the message ends.
+    pub fn keep(mut self) {
+        self.agent.clear();
+    }
+}
+
+impl Drop for EarnedGuard {
+    fn drop(&mut self) {
+        if !self.agent.is_empty() {
+            unbind_earned(&self.agent);
+        }
+    }
+}
+
+/// [`bind_earned`] for the length of the guard; `None` outside an allowance.
+pub fn bind_earned_scoped(agent: &str, limit: u64, stop_at: u64) -> Option<EarnedGuard> {
+    bind_earned(agent, limit, 0, stop_at).then(|| EarnedGuard {
+        agent: agent.to_string(),
+    })
+}
+
+/// The earned budgets bound to the current message, newest last.
+pub fn earned_meters() -> Vec<std::sync::Arc<EarnedMeter>> {
+    RUN_ALLOWANCE
+        .try_with(|a| a.earned.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+/// The line an agent is shown before each step: what its newest earned
+/// budget has used and has left. `None` when no budget is bound.
+pub fn earned_line() -> Option<String> {
+    earned_meters()
+        .last()
+        .map(|m| crate::rewards::brief::used_left_line(m.used(), m.limit))
+}
+
+/// The one-time note when nine tenths of an earned budget are used: finish
+/// the work in hand and say what is left.
+pub fn earned_wrap_up() -> Option<String> {
+    earned_meters()
+        .iter()
+        .find(|m| m.take_wrap_up())
+        .map(|_| crate::rewards::brief::WRAP_UP_NOTE.to_string())
+}
+
+/// Whether a model call of the current message was refused at an earned
+/// budget.
+pub fn earned_hit() -> bool {
+    earned_meters().iter().any(|m| m.was_hit())
 }
 
 pub async fn with_feature<F: std::future::Future>(feature: &'static str, fut: F) -> F::Output {
@@ -432,6 +657,19 @@ pub fn most_expensive_rates() -> Rates {
             cache_write_1h: 30.0,
             long_prompt: None,
         })
+}
+
+/// Share of a run's counted tokens (new input plus output) that is output,
+/// for stating a token budget in dollars from list prices when no run of
+/// the same work has settled yet. Measured runs replace it
+/// (`rewards::earned_store::usd_per_token_observed`).
+pub const LIST_PRICE_OUTPUT_SHARE: f64 = 0.3;
+
+/// Dollars per counted token (new input plus output) at the model's list
+/// prices, the way cost recording prices a call (`CallUsage::cost_usd`).
+pub fn list_usd_per_token(model_id: &str) -> f64 {
+    let (r, _) = rates_for(model_id);
+    (r.input * (1.0 - LIST_PRICE_OUTPUT_SHARE) + r.output * LIST_PRICE_OUTPUT_SHARE) / 1_000_000.0
 }
 
 /// Rates for a model, and whether the table knew it. An unknown model is
@@ -1390,6 +1628,18 @@ pub trait LimitCheck: Send + Sync {
     async fn feature_paused(&self, _team_id: &str, _feature: &str) -> Option<String> {
         None
     }
+
+    /// Dollars `feature` may still spend today under its daily ceiling
+    /// (`token_watch`): `None` when no ceiling holds it.
+    async fn feature_room_usd(&self, _team_id: &str, _feature: &str) -> Option<f64> {
+        None
+    }
+}
+
+/// Dollars `feature` may still spend today under its ceiling, by the
+/// process's limit check; `None` when no ceiling holds it or none is set.
+pub async fn feature_room_usd(team_id: &str, feature: &str) -> Option<f64> {
+    LIMITS.get()?.feature_room_usd(team_id, feature).await
 }
 
 static LIMITS: OnceLock<Arc<dyn LimitCheck>> = OnceLock::new();
@@ -1513,12 +1763,12 @@ impl UsageMeter {
     pub async fn admit(&self) -> Result<(), crate::model_retry::ModelCallError> {
         // A run over its ceiling makes no more calls, whatever the team's
         // limit says and whoever is calling (see worker `run_ceiling`).
-        if let Some(reason) = run_allowance_refused() {
-            warn!(%reason, "Model call refused: the run is over its ceiling");
-            return Err(crate::model_retry::ModelCallError::new(
-                crate::model_retry::ModelErrorKind::LimitReached,
-                reason,
-            ));
+        if let Some((kind, reason)) = run_allowance_refused() {
+            warn!(%reason, "Model call refused: the run is over its ceiling or its earned budget");
+            if kind == crate::model_retry::ModelErrorKind::EarnedBudget {
+                signal_earned_hit().await;
+            }
+            return Err(crate::model_retry::ModelCallError::new(kind, reason));
         }
         if self.team_id.is_empty() {
             return Ok(());

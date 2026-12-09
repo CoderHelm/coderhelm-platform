@@ -64,7 +64,7 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
         (
             "reward_check",
             "reward_check",
-            json!({"summary": "12 results were read again by a model of a different family; 1 disagreed with the credit and 0 had an outcome that contradicted it (8% of 12 checked).", "sample": "- run:r1 (coder, acme/web): the checker agreed.\n- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
+            json!({"summary": "12 results were read again by a separate Claude model in a clean context; 1 disagreed with the credit and 0 had an outcome that contradicted it (8% of 12 checked).", "sample": "- run:r1 (coder, acme/web): the checker agreed.\n- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
             Some("Acme"),
         ),
         (

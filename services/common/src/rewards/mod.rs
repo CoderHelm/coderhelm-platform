@@ -28,6 +28,7 @@ pub mod event;
 pub mod example_text;
 pub mod exemplars;
 pub mod health;
+pub mod judge;
 pub mod ledger;
 pub mod lessons;
 pub mod mapping;

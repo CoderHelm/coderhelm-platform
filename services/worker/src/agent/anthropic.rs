@@ -941,6 +941,27 @@ pub async fn converse_tool_loop(
             ));
         }
 
+        // The used and left line of the work's earned budget, before every
+        // step (the brief promises it wherever a budget is bound), and one
+        // note at nine tenths to finish what is in hand and say what is left.
+        if let Some(line) = common::usage::earned_line() {
+            let text = match common::usage::earned_wrap_up() {
+                Some(wrap) => format!("[SYSTEM NOTE] {line} {wrap}"),
+                None => format!("[SYSTEM NOTE] {line}"),
+            };
+            log_note(
+                conversation_log.as_deref_mut(),
+                call,
+                turns,
+                common::agent_log::NoteKind::TurnBudget,
+                &text,
+            );
+            messages.push((
+                "user".to_string(),
+                vec![json!({"type": "text", "text": text})],
+            ));
+        }
+
         let request = tool_loop_request(
             model_id,
             max_tokens,

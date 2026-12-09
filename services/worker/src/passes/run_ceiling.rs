@@ -209,6 +209,11 @@ pub struct Totals {
     pub day_tokens: u64,
     /// The team's limits for its runs (the defaults until read).
     pub limits: common::run_limits::RunLimits,
+    /// The tokens this run's strategy earned for it (`earned_tokens`, set
+    /// when the allocator picked the strategy). It is the run's budget:
+    /// narrower than the team's caps, never wider (the pick was made under
+    /// them), and reaching it hands the work back instead of failing it.
+    pub earned_limit: Option<u64>,
 }
 
 /// Which ceiling a run is over.
@@ -220,6 +225,8 @@ pub enum Over {
     Spend,
     Tokens,
     DayTokens,
+    /// The run used the budget it earned (the allocator's pick).
+    EarnedBudget,
 }
 
 impl Over {
@@ -232,6 +239,7 @@ impl Over {
             Over::Spend => "ceiling_spend",
             Over::Tokens => "ceiling_tokens",
             Over::DayTokens => "ceiling_day_tokens",
+            Over::EarnedBudget => "earned_budget",
         }
     }
 
@@ -252,6 +260,13 @@ impl Over {
                 MAX_RUN_WORKED_SECS / 3600
             ),
             Over::Spend => format!("it reached the limit of ${MAX_RUN_SPEND_USD:.0} of model use"),
+            Over::EarnedBudget => {
+                return "CoderHelm handed this run back at its budget: it used the tokens it was \
+                        given for this work, which is a stop and not a failure. Everything it did \
+                        is on its branch and pull request, and what is left is listed there. \
+                        Retry starts a new run from there with a new budget."
+                    .to_string();
+            }
             Over::Tokens => {
                 return format!(
                     "CoderHelm stopped this run: across all its rounds, reviews and resumes it used \
@@ -289,6 +304,9 @@ impl Totals {
         }
         if self.spend_usd > MAX_RUN_SPEND_USD {
             return Some(Over::Spend);
+        }
+        if self.earned_limit.is_some_and(|e| e > 0 && self.tokens >= e) {
+            return Some(Over::EarnedBudget);
         }
         if self.worked_secs > MAX_RUN_WORKED_SECS {
             return Some(Over::WorkedTime);
@@ -328,6 +346,12 @@ impl Totals {
                 0
             },
             limits,
+            earned_limit: item
+                .get("earned_tokens")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|n| n.parse::<f64>().ok())
+                .map(|n| n as u64)
+                .filter(|n| *n > 0),
         }
     }
 
@@ -442,7 +466,7 @@ impl EntryGate for DynamoGate<'_> {
 /// counts (this entry guard and the run guard) asks for all of them, so none
 /// reads a day count of nothing.
 pub(crate) const TOTALS_FIELDS: &str = "ceil_passes, ceil_continuations, ceil_worked_secs, \
-     ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens";
+     ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, earned_tokens";
 
 pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Totals> {
     match state
@@ -510,6 +534,9 @@ pub async fn worked<F: std::future::Future>(
         None => None,
     };
     let limits = loaded.as_ref().map(|t| t.limits).unwrap_or_default();
+    let earned = loaded
+        .as_ref()
+        .and_then(|t| t.earned_limit.map(|e| (e, t.tokens)));
     let (left, tokens_left) = loaded.map_or((MAX_RUN_SPEND_USD, MAX_RUN_TOKENS), |t| {
         (t.spend_left(), t.tokens_left())
     });
@@ -526,12 +553,49 @@ pub async fn worked<F: std::future::Future>(
         allowance = allowance.for_run(r);
     }
     let allowance = Arc::new(allowance);
-    let out = common::usage::with_run_allowance(allowance.clone(), fut).await;
+    let team = team_of(message);
+    let out = common::usage::with_run_allowance(allowance.clone(), async {
+        // The run's earned budget holds the message's calls (a run that has
+        // none, or that has not written its record yet, binds it when its
+        // strategy is picked: `earned::bind_run_budget`).
+        if let Some((limit, used)) = earned {
+            super::earned::bind_run_budget(limit, used);
+        }
+        // The first call refused at the budget is recorded as the run
+        // handed back at its budget before its error travels up.
+        let signal = common::usage::earned_signal();
+        let watcher = async {
+            let Some(sig) = signal else {
+                return std::future::pending::<()>().await;
+            };
+            sig.hit.notified().await;
+            let run_id = common::usage::current_run();
+            if let (Some(team), false) = (team.as_deref(), run_id.is_empty()) {
+                super::earned::hand_back_at_budget(state, team, &run_id).await;
+            }
+            sig.ack.notify_one();
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            biased;
+            out = fut => out,
+            _ = watcher => unreachable!("the watcher never ends"),
+        }
+    })
+    .await;
     if let Some((t, r)) = &run {
         add_tokens(state, t, r, allowance.take_tokens(), &limits).await;
         mark_left(state, t, r, &id, started).await;
     }
     out
+}
+
+/// The team a message's work is for, when it names one the run belongs to.
+fn team_of(message: &WorkerMessage) -> Option<String> {
+    match message {
+        WorkerMessage::Ticket(t) => Some(t.team_id.clone()),
+        other => other.run_ref().map(|(t, _)| t.to_string()),
+    }
 }
 
 /// Adds the tokens a message used to the run's lifetime count, which only

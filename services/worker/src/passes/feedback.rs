@@ -691,7 +691,15 @@ pub async fn run(
             "",
         )
         .await;
-        format!("{system}{}", picked.block(None, false))
+        // The round's calls are held to the follow-up work's budget until
+        // the message ends (the message is the round).
+        let bound = super::earned::bind_unit_budget(
+            common::rewards::event::AGENT_FEEDBACK,
+            picked.budget_tokens,
+        )
+        .map(|g| g.keep())
+        .is_some();
+        format!("{system}{}", picked.block(bound))
     };
 
     // The team's commit convention and the run's ticket: every commit this

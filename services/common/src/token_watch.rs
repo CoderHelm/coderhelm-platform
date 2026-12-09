@@ -276,6 +276,26 @@ impl WatchSettings {
             )
         })
     }
+
+    /// Dollars `feature` may still spend today under its ceiling: what is
+    /// left of the ceiling, nothing for a feature the watch paused, and
+    /// `None` when no ceiling holds it (never paused, or resumed today).
+    pub fn room_usd(
+        &self,
+        feature: &str,
+        today: &str,
+        spent_today: f64,
+        day_median: f64,
+    ) -> Option<f64> {
+        if !pausable(feature) || self.resumed.get(feature).map(String::as_str) == Some(today) {
+            return None;
+        }
+        if self.paused.get(feature).is_some_and(|p| p.day == today) {
+            return Some(0.0);
+        }
+        let ceiling = ceiling_usd(self.ceilings.get(feature).copied(), day_median);
+        Some((ceiling - spent_today).max(0.0))
+    }
 }
 
 // ── What the watch finds ───────────────────────────────────────────────────
@@ -726,18 +746,20 @@ fn keep<T>(cache: &std::sync::Mutex<Cached<T>>, team: &str, v: T) {
 }
 
 impl PauseCache {
-    /// The refusal for `feature` right now, if the team's ceiling holds it.
-    /// A day that could not be read is not a day with no spend and no
-    /// history: the call goes ahead, and nothing is kept from the failed read.
-    pub async fn refusal<R: Rows>(
+    /// What the ceilings are judged from: the team's settings, today's date,
+    /// today's spend per feature and the 14 days before. `None` when a day
+    /// could not be read: that is not a day with no spend and no history,
+    /// so nothing is kept from the failed read.
+    async fn read<R: Rows>(
         &self,
         rows: &R,
         team: &str,
-        feature_name: &str,
-    ) -> Option<String> {
-        if !pausable(feature_name) {
-            return None;
-        }
+    ) -> Option<(
+        WatchSettings,
+        String,
+        BTreeMap<String, Spend>,
+        Vec<BTreeMap<String, Spend>>,
+    )> {
         let now = chrono::Utc::now();
         let today = now.format("%Y-%m-%d").to_string();
         let settings = match fresh(&self.settings, team, SHORT) {
@@ -770,8 +792,40 @@ impl PauseCache {
                 p
             }
         };
+        Some((settings, today, spent, past))
+    }
+
+    /// The refusal for `feature` right now, if the team's ceiling holds it.
+    /// A day that could not be read lets the call go ahead.
+    pub async fn refusal<R: Rows>(
+        &self,
+        rows: &R,
+        team: &str,
+        feature_name: &str,
+    ) -> Option<String> {
+        if !pausable(feature_name) {
+            return None;
+        }
+        let (settings, today, spent, past) = self.read(rows, team).await?;
         let spent_usd = spent.get(feature_name).map(|s| s.usd).unwrap_or(0.0);
         settings.refusal(
+            feature_name,
+            &today,
+            spent_usd,
+            feature_day_median(&past, feature_name),
+        )
+    }
+
+    /// Dollars `feature` may still spend today under its ceiling
+    /// ([`WatchSettings::room_usd`]); `None` when none holds it or the days
+    /// could not be read.
+    pub async fn room_usd<R: Rows>(&self, rows: &R, team: &str, feature_name: &str) -> Option<f64> {
+        if !pausable(feature_name) {
+            return None;
+        }
+        let (settings, today, spent, past) = self.read(rows, team).await?;
+        let spent_usd = spent.get(feature_name).map(|s| s.usd).unwrap_or(0.0);
+        settings.room_usd(
             feature_name,
             &today,
             spent_usd,

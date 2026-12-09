@@ -425,7 +425,7 @@ pub const TEMPLATES: &[Template] = &[
             p("link", Kind::Link),
         ],
         body: &[
-            Part::Para("CoderHelm reads a random tenth of the results it credited again, with a model of a different family that sees only the change and what people did about it."),
+            Part::Para("CoderHelm reads a random tenth of the results it credited again, with a separate Claude model in a clean context that sees only the change and what people did about it."),
             Part::Quote("This week", "summary"),
             Part::Quote("A sample to read", "sample"),
             Part::Button("Open the strategy board", "link"),

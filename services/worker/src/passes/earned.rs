@@ -13,7 +13,7 @@
 //!   merges that stayed, re-scores history once, rebuilds each strategy's
 //!   record from the clean events, retires strategies that are worse than
 //!   the best with 95% confidence, runs the independent check (a random
-//!   tenth judged by a model of a different family, never shown the agent's
+//!   tenth judged by a separate Claude model in a clean context, never shown the agent's
 //!   reasoning), freezes every budget factor at 1 when credit and outcomes
 //!   drift apart, and emails admins the weekly sample.
 //!
@@ -56,6 +56,12 @@ pub struct Pick {
     pub similar_range: Option<(u64, u64)>,
     pub hard_limit_tokens: Option<u64>,
     pub why: String,
+    /// Dollars per counted token for this work: what it really cost when
+    /// similar work has settled, else the model's list prices.
+    pub usd_per_token: Option<f64>,
+    /// The model the team's settings give this work; the brief's dollars
+    /// are priced on it.
+    pub model: String,
 }
 
 /// The kind of work a ticket is, for comparing strategies within it.
@@ -127,10 +133,16 @@ pub async fn pick_with(
     let observed = range.map(|(lo, hi)| (lo + hi) / 2);
     let base = strategies::base_tokens(agent, observed);
     let limits = super::run_ceiling::load_limits(state, team).await;
+    let model = model_for(state, team, agent, work).await;
+    let usd_per_token = earned_store::usd_per_token_observed(&rows, agent, repo, work)
+        .or_else(|| (!model.is_empty()).then(|| common::usage::list_usd_per_token(&model)));
+    // The real ceiling of the agent's feature: what token-watch leaves of
+    // today's daily spend, in tokens at this work's price.
+    let feature_ceiling = feature_ceiling_tokens(team, agent, usd_per_token).await;
     let caps = earned::Caps {
         lifetime_left: Some(limits.run_tokens),
         daily_left: Some(limits.day_tokens),
-        feature_ceiling: None,
+        feature_ceiling,
     };
     let budget = earned::earned_tokens(base, factor, &caps);
     Pick {
@@ -142,7 +154,116 @@ pub async fn pick_with(
         similar_range: range,
         hard_limit_tokens: Some(limits.run_tokens),
         why: format!("{:?}", choice.why),
+        usd_per_token,
+        model,
     }
+}
+
+/// The usage feature an agent's calls are metered under.
+pub fn feature_of(agent: &str) -> &'static str {
+    use common::usage::feature as f;
+    match agent {
+        rev::AGENT_REVIEWER => f::REVIEW,
+        rev::AGENT_FEEDBACK => f::FEEDBACK,
+        rev::AGENT_ALERT_FIX => f::ALERT,
+        rev::AGENT_SECURITY_FIX => f::SECURITY_FIX,
+        rev::AGENT_PLANNER => f::RUN,
+        rev::AGENT_CHAT => f::CHAT,
+        _ => f::RUN,
+    }
+}
+
+/// Tokens token-watch's daily ceiling for the agent's feature still leaves
+/// today, at `usd_per_token`; `None` when no ceiling holds the feature (plan
+/// chat is a person's own ask and never paused) or the price is unknown.
+pub async fn feature_ceiling_tokens(
+    team: &str,
+    agent: &str,
+    usd_per_token: Option<f64>,
+) -> Option<u64> {
+    let price = usd_per_token.filter(|p| *p > 0.0)?;
+    let room = common::usage::feature_room_usd(team, feature_of(agent)).await?;
+    Some((room / price).floor() as u64)
+}
+
+/// The model the team's settings give `agent`'s work.
+async fn model_for(state: &WorkerState, team: &str, agent: &str, work: &str) -> String {
+    let Ok(p) = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    else {
+        return String::new();
+    };
+    match agent {
+        rev::AGENT_REVIEWER => p.review_model_id().to_string(),
+        rev::AGENT_CODER | rev::AGENT_FEEDBACK | rev::AGENT_ALERT_FIX | rev::AGENT_SECURITY_FIX => {
+            p.implement_model_id(match work {
+                "small" => "simple",
+                "complex" => "complex",
+                _ => "medium",
+            })
+            .to_string()
+        }
+        _ => p.primary_model_id().to_string(),
+    }
+}
+
+/// Holds the current message's model calls to a run's earned budget of
+/// `limit` tokens (`used` already spent). The first call refused at the
+/// limit tells the message's watcher (`run_ceiling::worked`), which records
+/// the stop on the run (`hand_back_at_budget`) before the error travels up:
+/// the handlers that end a run then find it handed back at its budget, a
+/// handback and never a failure of the strategy. Returns whether a budget
+/// was bound (it is not outside a message's allowance).
+pub fn bind_run_budget(limit: u64, used: u64) -> bool {
+    limit > 0 && common::usage::bind_earned("run", limit, used, limit)
+}
+
+/// Holds a unit of work that is not the run's own (a review, a plan, a
+/// follow-up round) to its earned budget for the length of the guard. No
+/// run is stopped: the agent is shown its line each step and told to wrap up
+/// at nine tenths, and its calls close at one and a half times the budget.
+/// `None` outside a message's allowance, where nothing would count or stop,
+/// so the brief promises the line only when this returned a guard.
+pub fn bind_unit_budget(agent: &str, limit: u64) -> Option<common::usage::EarnedGuard> {
+    if limit == 0 {
+        return None;
+    }
+    common::usage::bind_earned_scoped(
+        agent,
+        limit,
+        (limit as f64 * common::usage::UNIT_STOP_FACTOR) as u64,
+    )
+}
+
+/// Records on the run that it stopped at its earned budget: the run guard
+/// opens (so the run ends with what is done on its pull request) and the
+/// sweep counts it as handed back.
+pub async fn hand_back_at_budget(state: &WorkerState, team: &str, run_id: &str) {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let over = super::run_ceiling::Over::EarnedBudget;
+    super::run_guard::record_stop(
+        state,
+        team,
+        run_id,
+        over.code(),
+        &over.reason_with(&common::run_limits::RunLimits::default()),
+    )
+    .await;
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", Av::S(team.to_string()))
+        .key("run_id", Av::S(run_id.to_string()))
+        .update_expression("SET earned_stop_at = if_not_exists(earned_stop_at, :t)")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_values(":t", Av::S(chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
 }
 
 /// [`pick`] for a unit that belongs to a run and is not the coder's own
@@ -207,8 +328,10 @@ pub async fn pick_for_run(
 
 impl Pick {
     /// The brief the agent is shown. `steps_line` is true only where the
-    /// agent's loop prints the used and left line after each step.
-    pub fn brief(&self, usd_per_token: Option<f64>, steps_line: bool) -> String {
+    /// agent's loop prints the used and left line after each step (a budget
+    /// is bound to the message: [`bind_run_budget`], [`bind_unit_budget`]).
+    pub fn brief(&self, steps_line: bool) -> String {
+        let usd_per_token = self.usd_per_token;
         let b = brief::Brief {
             agent: self.agent.clone(),
             budget_tokens: self.budget_tokens,
@@ -228,8 +351,8 @@ impl Pick {
     }
 
     /// The prompt addition and the brief together.
-    pub fn block(&self, usd_per_token: Option<f64>, steps_line: bool) -> String {
-        format!("{}{}", self.addendum, self.brief(usd_per_token, steps_line))
+    pub fn block(&self, steps_line: bool) -> String {
+        format!("{}{}", self.addendum, self.brief(steps_line))
     }
 }
 
@@ -561,14 +684,11 @@ async fn retire_losers(
 
 // ── The independent check ───────────────────────────────────────────────
 
-/// The judge's model: a model of a family other than the worker's, from
-/// the deploy's `CODERHELM_JUDGE_MODEL`. Unset (or the same family as the
-/// worker's), there is no judge: nothing is judged and the drift is read
-/// from outcomes alone.
+/// The judge's model: a Claude model other than the one that did the work
+/// (`audit::judge_model_for`: Opus work by Sonnet, the rest by Opus).
 fn judge_model(worker_model: &str) -> Option<String> {
-    let m = std::env::var("CODERHELM_JUDGE_MODEL").ok()?;
-    let m = m.trim().to_string();
-    (!m.is_empty() && audit::independent(worker_model, &m)).then_some(m)
+    let m = audit::judge_model_for(worker_model);
+    audit::independent(worker_model, m).then(|| m.to_string())
 }
 
 /// Asks the judge one question through the metered model helper, so the
@@ -588,9 +708,35 @@ async fn ask_judge(
     .await
     .ok()?;
     let mut usage = TokenUsage::default();
-    crate::agent::provider::converse_simple(state, &provider, model, system, user, &mut usage)
-        .await
-        .ok()
+    // Its own feature: counted and capped apart from every agent's work.
+    common::usage::with_feature(
+        common::usage::feature::REWARD_JUDGE,
+        crate::agent::provider::converse_simple(state, &provider, model, system, user, &mut usage),
+    )
+    .await
+    .ok()
+}
+
+/// Dollars the judge's feature spent today, from the usage rows.
+async fn judge_spent_today(
+    state: &WorkerState,
+    team: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> f64 {
+    let analytics = std::env::var("ANALYTICS_TABLE_NAME").unwrap_or_default();
+    if analytics.is_empty() {
+        return 0.0;
+    }
+    common::token_watch::load_day(
+        &state.dynamo,
+        &analytics,
+        team,
+        &now.format("%Y-%m-%d").to_string(),
+    )
+    .await
+    .get(common::usage::feature::REWARD_JUDGE)
+    .map(|s| s.usd)
+    .unwrap_or(0.0)
 }
 
 async fn check_independently(
@@ -633,6 +779,7 @@ async fn check_independently(
             judge_agrees: None,
             outcome_contradicts: false,
             outcome_checked: r.settlement.state == ledger::State::Settled,
+            outcome_stood: false,
             judge_model: String::new(),
             worker_model,
             reason: String::new(),
@@ -645,20 +792,29 @@ async fn check_independently(
     let by_unit: BTreeMap<&str, &ledger::UnitResult> =
         results.iter().map(|r| (r.unit.as_str(), r)).collect();
     let mut judged_now = 0;
+    // The judge's team setting and what it spent today: off, or out of its
+    // small daily budget, the check reads from outcomes alone.
+    let judge_settings =
+        common::rewards::judge::load(&state.dynamo, &state.config.settings_table_name, team).await;
+    let mut judge_spent = judge_spent_today(state, team, now).await;
     for rec in records.iter_mut() {
         let before = rec.clone();
         if let Some(r) = by_unit.get(rec.unit.as_str()) {
             if r.settlement.state == ledger::State::Settled {
                 rec.outcome_checked = true;
                 rec.outcome_contradicts = rec.credited > 0.0 && r.settlement.value <= 0.0;
+                rec.outcome_stood = r.settlement.value > 0.0;
                 if rec.outcome_contradicts && rec.reason.is_empty() {
                     rec.reason = "credited at merge, then reverted or tied to an incident".into();
                 }
             }
         }
-        // A judge of another family reads it, once, from what the ledger
+        // A judge of another Claude model reads it, once, from what the ledger
         // holds: the finding or the change's notes and what people did.
-        if rec.judge_agrees.is_none() && judged_now < JUDGE_PER_TICK {
+        if rec.judge_agrees.is_none()
+            && judged_now < JUDGE_PER_TICK
+            && judge_settings.may_spend(judge_spent)
+        {
             if let Some(model) = judge_model(&rec.worker_model) {
                 let facts: Vec<String> = events
                     .iter()
@@ -682,7 +838,13 @@ async fn check_independently(
                     &format!("credited {:.2}", rec.credited),
                 );
                 if let Some(reply) = ask_judge(state, team, &model, &system, &user).await {
-                    rec.judge_agrees = audit::parse_verdict(&reply);
+                    // A verdict counts only with evidence quoted from what
+                    // the judge was shown.
+                    rec.judge_agrees = audit::parse_judgment(&reply, &user);
+                    // A rough charge so one tick cannot pass the day's budget
+                    // before the hourly rows catch up.
+                    judge_spent += common::usage::list_usd_per_token(&model)
+                        * ((system.len() + user.len() + reply.len()) as f64 / 3.0);
                     rec.judge_model = model;
                     rec.reason = common::truncate_str(reply.trim(), 300).to_string();
                     judged_now += 1;
@@ -977,8 +1139,10 @@ mod tests {
             similar_range: Some((400_000, 900_000)),
             hard_limit_tokens: Some(4_000_000),
             why: "Sampled".into(),
+            usd_per_token: Some(6.0 / 900_000.0),
+            model: String::new(),
         };
-        let b = p.brief(Some(6.0 / 900_000.0), true);
+        let b = p.brief(true);
         assert!(b.contains("1.3M tokens (about $8.40)"), "{b}");
         assert!(b.contains("400k to 900k"));
         // The factor itself is never shown to the agent.
@@ -1008,9 +1172,20 @@ mod tests {
     }
 
     #[test]
-    fn a_judge_of_the_workers_own_family_is_not_used() {
-        std::env::remove_var("CODERHELM_JUDGE_MODEL");
-        assert_eq!(judge_model("claude-sonnet-5-5"), None);
+    fn the_judge_is_another_claude_model_by_default() {
+        assert_eq!(
+            judge_model("claude-opus-5-5").as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            judge_model("claude-sonnet-5-5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            judge_model("claude-haiku-4-5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(judge_model("").as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]

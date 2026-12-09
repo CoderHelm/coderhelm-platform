@@ -100,7 +100,7 @@ pub const ESSENTIAL: &[EssentialEmail] = &[
     EssentialEmail { id: "team_invite", label: "Team invites", why: "The only way an invited person learns how to join." },
     EssentialEmail { id: "plugin_approval", label: "Plugin approval requests", why: "A named approver must approve a plugin draft before it publishes." },
     EssentialEmail { id: "knowledge_signin", label: "Knowledge source sign-in alerts", why: "Tells admins when a knowledge source stopped syncing and needs signing in again." },
-    EssentialEmail { id: "reward_check", label: "Weekly check of credited results", why: "Tells admins and owners how a random tenth of the week's credited results held up when read again by a model of a different family, with a sample to read." },
+    EssentialEmail { id: "reward_check", label: "Weekly check of credited results", why: "Tells admins and owners how a random tenth of the week's credited results held up when read again by a separate Claude model in a clean context, with a sample to read." },
     EssentialEmail { id: "reward_frozen", label: "Agent budgets held at their base", why: "Tells admins and owners when the independent check found credit and outcomes drifting apart, so every agent runs on its base budget until an admin lifts the hold or the check recovers." },
     EssentialEmail { id: "token_warning", label: "Token limit warnings", why: "Tells the team before work stops at the monthly limit, and when it does. Each person can turn these off." },
     EssentialEmail { id: "token_spend", label: "Token spend alerts", why: "Tells a team's admins within the hour when a feature spends far more than usual, or reaches its daily ceiling and pauses." },
