@@ -175,6 +175,9 @@ pub struct SeenJiraUser {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMethod {
     Code,
+    /// The person signed in to Atlassian and Atlassian said which account
+    /// they are (`routes::atlassian_link`): the same proof as a code.
+    Atlassian,
     Manual,
     Email,
     Name,
@@ -184,6 +187,7 @@ impl LinkMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             LinkMethod::Code => "code",
+            LinkMethod::Atlassian => "atlassian",
             LinkMethod::Manual => "manual",
             LinkMethod::Email => "email",
             LinkMethod::Name => "name",
@@ -193,6 +197,7 @@ impl LinkMethod {
     /// A stored word; a link made before methods were kept was made with a code.
     pub fn parse(raw: &str) -> LinkMethod {
         match raw {
+            "atlassian" => LinkMethod::Atlassian,
             "manual" => LinkMethod::Manual,
             "email" => LinkMethod::Email,
             "name" => LinkMethod::Name,
@@ -205,17 +210,18 @@ impl LinkMethod {
         matches!(self, LinkMethod::Email | LinkMethod::Name)
     }
 
-    /// Only a signed one-time code proves the person controls the Jira
-    /// account. A match or a pick shows what is theirs and does nothing more:
-    /// starting runs and the needs list ask for proof.
+    /// Only a signed one-time code, or Atlassian itself saying who the
+    /// signed-in person is, proves the person controls the Jira account. A
+    /// match or a pick shows what is theirs and does nothing more: starting
+    /// runs and the needs list ask for proof.
     pub fn is_proof(self) -> bool {
-        matches!(self, LinkMethod::Code)
+        matches!(self, LinkMethod::Code | LinkMethod::Atlassian)
     }
 
     /// Who wins an account: a code over a pick over a match.
     pub fn rank(self) -> u8 {
         match self {
-            LinkMethod::Code => 3,
+            LinkMethod::Code | LinkMethod::Atlassian => 3,
             LinkMethod::Manual => 2,
             LinkMethod::Email | LinkMethod::Name => 1,
         }

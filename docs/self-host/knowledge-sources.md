@@ -102,6 +102,15 @@ This is the Confluence part of the one Atlassian connection (Settings, Integrati
 
 CoderHelm asks for `offline_access` too, so the sign-in renews itself.
 
+### Link with Atlassian (For you)
+
+The same app also serves **Link with Atlassian**, which lets each person link their own Jira account on For you in one click instead of pasting a code from Jira. Nothing else is needed in the secret, and nothing about the team's Confluence or Jira connection changes. In the app's console:
+
+1. Under **Authorization**, add a second callback URL, `<API URL>/auth/atlassian-link/callback`.
+2. Under **Permissions**, add the **User identity API** (`read:me`). It is the only scope this sign-in asks for: no Jira scope, and no refresh token (CoderHelm reads who the person is and which sites they can reach, then discards the sign-in).
+
+Without the two `atlassian_*` keys, the button is hidden and For you's dialog shows the code from Jira instead. A person can only link an Atlassian account that can reach the Jira site the team is connected to.
+
 ## Google Drive
 
 Google Drive connects only through Google sign-in, with an OAuth client of its own. CoderHelm reads `google_drive_client_id` and `google_drive_client_secret` and nothing else (a self-hosted install has no Google sign-in client to borrow; a `google_client_id` left in an old secret is never used for Drive). Without the two Drive keys, the add flow says "Google Drive sign-in isn't set up on this CoderHelm yet. Ask whoever runs CoderHelm to set up Google Drive sign-in." and the **Sign-in apps** section shows Google Drive as not set up.
