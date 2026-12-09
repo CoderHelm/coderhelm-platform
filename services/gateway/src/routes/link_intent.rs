@@ -49,12 +49,17 @@ pub enum Purpose {
     Default,
     /// A person linking their own GitHub account.
     UserLink,
+    /// A person linking their own Jira account by signing in to Atlassian
+    /// (`routes::atlassian_link`). Its own kind, so no GitHub trip can be
+    /// finished as one and no Atlassian trip as a GitHub link.
+    AtlassianLink,
 }
 
 impl Purpose {
     pub fn parse(raw: Option<&str>) -> Purpose {
         match raw {
             Some("user_link") => Purpose::UserLink,
+            Some("atlassian_link") => Purpose::AtlassianLink,
             _ => Purpose::Default,
         }
     }
@@ -139,6 +144,17 @@ pub fn read(key: &str, headers: &HeaderMap, state: &str, now: i64) -> Option<Int
 /// Where a trip lands: the page it began on (or `fallback`), with one
 /// `github_link=<outcome>` word so the page can say what happened.
 pub fn back_url(app: &str, return_to: Option<&str>, fallback: &str, outcome: &str) -> String {
+    back_url_as(app, return_to, fallback, "github_link", outcome)
+}
+
+/// [`back_url`] with the outcome word under `param` (`atlassian_link`).
+pub fn back_url_as(
+    app: &str,
+    return_to: Option<&str>,
+    fallback: &str,
+    param: &str,
+    outcome: &str,
+) -> String {
     let path = return_to.unwrap_or(fallback);
     let (path, hash) = path.split_once('#').unwrap_or((path, ""));
     let sep = if path.contains('?') { '&' } else { '?' };
@@ -148,7 +164,7 @@ pub fn back_url(app: &str, return_to: Option<&str>, fallback: &str, outcome: &st
         format!("#{hash}")
     };
     format!(
-        "{}{path}{sep}github_link={outcome}{hash}",
+        "{}{path}{sep}{param}={outcome}{hash}",
         app.trim_end_matches('/')
     )
 }
@@ -236,6 +252,23 @@ mod tests {
         assert!(read(K, &h, "st1", now).is_some());
         assert!(read(K, &h, "st2", now).is_none(), "another trip's state");
         assert!(read(K, &h, "", now).is_none());
+    }
+
+    #[test]
+    fn an_atlassian_trip_is_its_own_purpose_and_word() {
+        let i = start("s", Some("atlassian_link"), Some("/foryou/#link"), 0).unwrap();
+        assert_eq!(i.purpose, Purpose::AtlassianLink);
+        assert_ne!(i.purpose, Purpose::UserLink);
+        assert_eq!(
+            back_url_as(
+                "https://d1.cloudfront.net",
+                i.return_to.as_deref(),
+                "/foryou/",
+                "atlassian_link",
+                "linked"
+            ),
+            "https://d1.cloudfront.net/foryou/?atlassian_link=linked#link"
+        );
     }
 
     #[test]
