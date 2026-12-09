@@ -941,6 +941,7 @@ Rules:
     tools.push(super::web_check::tool());
     tools.push(super::web_check::probe_tool());
     full_system.push_str(&web.prompt_section());
+    full_system.push_str(super::review_directives::FIX_ROUND_RULE);
     let ops = super::ops_tools::OpsTools::load(
         state,
         &msg.team_id,

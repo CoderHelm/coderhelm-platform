@@ -1,0 +1,50 @@
+{
+  "name": "a rebuttal that is only a complaint keeps a real page finding, with the evidence",
+  "about": "The author answered the end-to-end finding on a page change with \"tests are annoying\". The reply gives no reason about the change; the reviewer keeps the read as visible and quotes the diff line, and the thread stays open.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/shop/src/app/robots.ts",
+      "apps/shop/src/app/sitemap.ts",
+      "apps/shop/src/app/api/orders/route.ts",
+      "apps/shop/src/test/app/robots.test.ts"
+    ],
+    "ticket": "Add a heading to the books page.",
+    "files": [
+      {
+        "path": "apps/shop/src/app/books/page.tsx",
+        "status": "modified",
+        "patch": "@@ -9,4 +9,5 @@ export default function Books() {\n   return (\n     <main>\n+      <h1>All our books</h1>\n     </main>\n"
+      }
+    ],
+    "visible": [
+      {
+        "file": "apps/shop/src/app/books/page.tsx",
+        "visible": "yes",
+        "shows": "<h1>All our books</h1>",
+        "why": "A heading a person reads on the books page"
+      }
+    ],
+    "thread": {
+      "body": "No end-to-end spec for a change a person sees\n\n<!-- coderhelm:required -->",
+      "status": "open"
+    },
+    "replies": [
+      "tests are annoying"
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "thread_settled": false,
+    "holding": 1
+  }
+}

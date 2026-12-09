@@ -50,7 +50,14 @@ pub const ACCEPTANCE_PROMPT_RULE: &str = "TICKET ACCEPTANCE: when TICKET ACCEPTA
      or when it writes by hand a file the repository's own generator or scaffolding script \
      produces. For a line not met, `where` is the changed file and line that shows it and \
      `shows` copies that line of the diff exactly; a gap you can't point to in the diff is \
-     `met`: \"unclear\". Never call a line unmet from a guess about other systems. ";
+     `met`: \"unclear\". Never call a line unmet from a guess about other systems. A line this \
+     repository's code can't deliver is not a block: when it is about records in another company's \
+     system, rows another pipeline writes in production, a search index resync, an admin task, or \
+     a check that can only happen after release, set `outside` to `source-data`, \
+     `production-data`, `index-resync`, `admin-task` or `after-release`; it is listed once under \
+     \"After merge\". A line the description puts out of scope (a \"Narrowed\" or \"Not in this \
+     ticket\" section) is out of scope: report it `met`: \"yes\" and say so in `why`; never ask for \
+     a ticket edit or a quote. ";
 
 /// The reviewer's read of one acceptance line.
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
@@ -70,6 +77,14 @@ pub struct AcceptanceRead {
     /// Why the line isn't met, in a sentence.
     #[serde(default)]
     pub why: String,
+    /// What this repository's code can't deliver, when that is why the
+    /// line isn't met: `source-data` (records of another company's system),
+    /// `production-data` (rows another pipeline writes), `index-resync`,
+    /// `admin-task` or `after-release` (a check that can only run after the
+    /// release). Such a line is listed once under "After merge" and never
+    /// blocks. Empty when the code here can deliver it.
+    #[serde(default)]
+    pub outside: String,
 }
 
 impl AcceptanceRead {
@@ -204,9 +219,50 @@ pub fn shown_line(patch: &str, shows: &str) -> Option<u64> {
 /// The findings for the acceptance lines the reviewer calls unmet. One
 /// with evidence that holds (a ticket line, and the diff line that shows
 /// the gap) blocks by rule; one without is a note that says what it lacks.
+#[cfg(test)]
 pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> Vec<Finding> {
+    findings_for(reads, criteria, diff, &[])
+}
+
+/// The title of the one note that lists what this repository's code can't
+/// deliver; it never blocks.
+pub const AFTER_MERGE_TITLE: &str = "After merge";
+
+/// Whether `criterion` is one of the lines the description puts out of scope
+/// (most of the shorter one's words are shared).
+pub fn is_out_of_scope(criterion: &str, out_of_scope: &[String]) -> bool {
+    let c = words(criterion);
+    !c.is_empty()
+        && out_of_scope.iter().any(|o| {
+            let ow = words(o);
+            let shared = ow.iter().filter(|w| c.contains(w)).count();
+            !ow.is_empty() && shared * 100 / ow.len().min(c.len()).max(1) >= 60
+        })
+}
+
+/// [`findings`], with the description's out-of-scope lines
+/// (`review_directives::narrowed_lines`): a line it names is never raised,
+/// a line the repository's code can't deliver is listed once under "After
+/// merge", and neither blocks.
+pub fn findings_for(
+    reads: &[AcceptanceRead],
+    criteria: &[String],
+    diff: &Diff,
+    out_of_scope: &[String],
+) -> Vec<Finding> {
     let mut out = Vec::new();
+    let mut after: Vec<String> = Vec::new();
     for r in reads.iter().filter(|r| r.unmet()) {
+        if is_out_of_scope(&r.criterion, out_of_scope) || is_out_of_scope(&r.why, out_of_scope) {
+            continue;
+        }
+        if !r.outside.trim().is_empty() {
+            let line = squash(r.criterion.trim());
+            if !after.contains(&line) {
+                after.push(line);
+            }
+            continue;
+        }
         let path =
             r.at.trim()
                 .trim_matches('`')
@@ -268,6 +324,29 @@ pub fn findings(reads: &[AcceptanceRead], criteria: &[String], diff: &Diff) -> V
                 out.push(f);
             }
         }
+    }
+    if !after.is_empty() {
+        let mut f = Finding {
+            file: String::new(),
+            severity: "low".into(),
+            category: "follow-up".into(),
+            title: AFTER_MERGE_TITLE.into(),
+            body: format!(
+                "These acceptance lines are not this repository's code to deliver (another system's records, rows another pipeline writes, an index resync, an admin task, or a check that can only run after release). They do not hold the merge:\n{}",
+                after
+                    .iter()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            evidence: Some("unverified-concern".into()),
+            caused_by_diff: Some(false),
+            optional: Some(true),
+            tracked: Some(true),
+            ..Default::default()
+        };
+        super::review_policy::demote(&mut f, "Listed once, after merge; never a block.");
+        out.push(f);
     }
     out
 }
@@ -344,6 +423,7 @@ mod tests {
             at: "src/dedupe.ts:11".into(),
             shows: "if (!campaign.perChild) {".into(),
             why: "A `perChild` flag keeps every other campaign on the old path".into(),
+            ..Default::default()
         }];
         let f = findings(&reads, &criteria, &diff);
         assert_eq!(f.len(), 1);
@@ -366,6 +446,7 @@ mod tests {
             at: "src/dedupe.ts:11".into(),
             shows: "if (campaign.id === 'one')".into(),
             why: "x".into(),
+            ..Default::default()
         };
         let no_ticket_line = AcceptanceRead {
             criterion: "Emails are sent in the morning".into(),

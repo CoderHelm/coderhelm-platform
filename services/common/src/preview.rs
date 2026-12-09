@@ -1075,7 +1075,7 @@ pub fn package_of(path: &str, tree: &[String]) -> String {
 /// A file a browser loads as a page: an app router `page`, a pages router
 /// page (not an API route), a `routes/` module, a `+page` file, or an
 /// `index.html` at a package's root, `public/` or `src/`.
-fn is_page_file(path: &str) -> bool {
+pub fn is_page_file(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     if is_test_file(&p) || p.contains("node_modules/") {
         return false;

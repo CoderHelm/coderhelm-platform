@@ -29,6 +29,8 @@
 //!   `review_rules::diff_check_findings`, the probe gate,
 //!   `review_acceptance`) and
 //!   `review_discipline::judge`, graded on which findings hold the merge.
+//! - `reply_context`: the review a reply answers, through
+//!   `review_thread_reply::review_section`: its findings are in the prompt.
 //! - `review_verify`: a pull request's verification run through
 //!   `review_verify::plan` and `review_verify::judge`, graded on the
 //!   commands it runs and whether it holds the merge.
@@ -762,7 +764,11 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     let changed: Vec<String> = diff.iter().map(|(p, _, _)| p.clone()).collect();
     let ticket = s(i, "ticket");
     let mut findings = Vec::new();
-    findings.extend(review_rules::e2e_finding(&changed, &tree));
+    // The reviewer's read of what the change shows a person (`visible`),
+    // as it made it with the thread's replies in front of it.
+    let visible: Vec<crate::passes::review_visible::VisibleRead> =
+        serde_json::from_value(i["visible"].clone()).unwrap_or_default();
+    findings.extend(review_rules::e2e_judged(&changed, &tree, &diff, &visible));
     findings.extend(review_rules::diff_check_findings(&diff, &[], ticket, false));
     // End-to-end code against another company's page: each changed spec's
     // text at the head (`head`, else its added lines), the probes the case
@@ -813,7 +819,28 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     let reads: Vec<review_acceptance::AcceptanceRead> =
         serde_json::from_value(i["acceptance"].clone()).unwrap_or_default();
     let criteria = crate::passes::stop_judge::acceptance(ticket);
-    findings.extend(review_acceptance::findings(&reads, &criteria, &diff));
+    let out_of_scope = crate::passes::review_directives::narrowed_lines(s(i, "description"));
+    findings.extend(review_acceptance::findings_for(
+        &reads,
+        &criteria,
+        &diff,
+        &out_of_scope,
+    ));
+    // The reviewer's own findings of the case (`findings`), each with the
+    // `directive` it tagged, through what people told CoderHelm on the pull
+    // request (`review_directives`).
+    let said: Vec<crate::passes::review_agent::Finding> =
+        serde_json::from_value(i["findings"].clone()).unwrap_or_default();
+    findings.extend(said);
+    if let Some(want) = c.expect["narrowed_lines"].as_u64() {
+        let got = crate::passes::review_directives::narrowed_lines(s(i, "description")).len();
+        if got as u64 != want {
+            return Err(format!(
+                "{got} narrowed lines in the description, want {want}"
+            ));
+        }
+    }
+    crate::passes::review_directives::enforce(&mut findings);
     review_discipline::judge(&mut findings, &review_discipline::Facts::default());
     let shown = || {
         findings
@@ -837,6 +864,15 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     for bad in strings(&e["absent"]) {
         if findings.iter().any(|f| f.title == bad) {
             return Err(format!("`{bad}` was raised: {}", shown()));
+        }
+    }
+    // A person's reply to a finding held by a required rule: the thread
+    // settles when the review judged it `answered` and the reason holds.
+    if let Some(want) = e["thread_settled"].as_bool() {
+        let t = &i["thread"];
+        let got = review_rules::settles(s(t, "body"), s(t, "status"));
+        if got != want {
+            return Err(format!("thread settled: {got}, want {want}"));
         }
     }
     if let Some(n) = e["holding"].as_u64() {
@@ -917,6 +953,41 @@ fn run_review_verify(c: &Case, _: &Model) -> Result<(), String> {
     Ok(())
 }
 
+/// The prompt a reply to a finding is written from: the review it answers,
+/// its holdings and its findings, quoted, never "I don't have it".
+fn run_reply_context(c: &Case, _: &Model) -> Result<(), String> {
+    use crate::passes::{review_sweep::ReviewRecord, review_thread_reply};
+    let i = &c.input;
+    let records: Vec<ReviewRecord> = i["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| ReviewRecord {
+            verdict: s(r, "verdict").into(),
+            posted_as: s(r, "verdict").into(),
+            head_sha: s(r, "head").into(),
+            created_at: s(r, "at").into(),
+            body: s(r, "body").into(),
+            fingerprint: None,
+            holding: strings(&r["holding"]),
+            posted_body: String::new(),
+            reviewer_build: String::new(),
+        })
+        .collect();
+    let got = review_thread_reply::review_section(&records, s(i, "head"));
+    for want in strings(&c.expect["contains"]) {
+        if !got.contains(&want) {
+            return Err(format!("the reply's prompt misses `{want}`: {got}"));
+        }
+    }
+    for bad in strings(&c.expect["excludes"]) {
+        if got.contains(&bad) {
+            return Err(format!("the reply's prompt has `{bad}`: {got}"));
+        }
+    }
+    Ok(())
+}
+
 fn run_one(c: &Case, model: &Model) -> Result<(), String> {
     match c.case.as_str() {
         "learning_threads" => run_learning_threads(c, model),
@@ -932,6 +1003,7 @@ fn run_one(c: &Case, model: &Model) -> Result<(), String> {
         "deploy_count" => run_deploy_count(c, model),
         "review_checks" => run_review_checks(c, model),
         "review_verify" => run_review_verify(c, model),
+        "reply_context" => run_reply_context(c, model),
         other => Err(format!("unknown case kind `{other}`")),
     }
 }

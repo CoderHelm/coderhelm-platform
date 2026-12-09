@@ -153,6 +153,7 @@ fn a_flag_that_narrows_an_acceptance_line_blocks_with_the_line_that_shows_it() {
         at: "src/reminders/dedupe.ts:21".into(),
         shows: "if (!list.perWishlist) {".into(),
         why: "The new `perWishlist` flag keeps every other list on per-customer dedupe".into(),
+        ..Default::default()
     };
     let f = review_acceptance::findings(std::slice::from_ref(&read), &criteria, &diff);
     assert_eq!(holding(&f), vec![review_acceptance::UNMET_TITLE]);
@@ -212,7 +213,7 @@ fn the_reviewer_is_asked_for_each_acceptance_line_and_the_review_reads_them() {
     assert!(AGENT.contains("\\\"acceptance\\\": [{{"));
     assert!(PR.contains("super::review_acceptance::section(&ticket_criteria)"));
     assert!(PR.contains("std::mem::take(&mut output.acceptance)"));
-    assert!(PR.contains("super::review_acceptance::findings("));
+    assert!(PR.contains("super::review_acceptance::findings_for("));
     assert!(PR.contains("super::review_rules::diff_check_findings("));
     assert!(PR.contains("super::review_acceptance::hand_written_outputs("));
     assert!(

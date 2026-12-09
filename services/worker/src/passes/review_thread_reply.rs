@@ -84,6 +84,43 @@ pub fn thread_for_root(threads: &[BotReviewThread], root: u64) -> Option<&BotRev
         .flatten()
 }
 
+/// The review a reply answers, written into the reply's prompt: the
+/// newest finished review of this head (else the newest review), its
+/// verdict, what held the merge and its findings as posted. A reply is
+/// never written without them: "I don't have the review's finding in front
+/// of me" left a person's reasoned rebuttal unanswered.
+pub fn review_section(records: &[super::review_sweep::ReviewRecord], head: &str) -> String {
+    let own = |r: &&super::review_sweep::ReviewRecord| r.is_review() && !r.failed();
+    let Some(r) = records
+        .iter()
+        .filter(own)
+        .find(|r| r.head_sha == head)
+        .or_else(|| records.iter().find(own))
+    else {
+        return String::new();
+    };
+    let short = &r.head_sha[..r.head_sha.len().min(7)];
+    let mut s = format!(
+        "\n\n## Your latest review (on `{short}`, {})\nThis is your own review: its findings are below, so answer from them and never say you don't have them or tell a person to look them up.\n",
+        r.verdict
+    );
+    if !r.holding.is_empty() {
+        s.push_str("Holding the merge:\n");
+        for h in r.holding.iter().take(12) {
+            s.push_str(&format!("- {}\n", common::truncate_str(h.trim(), 400)));
+        }
+    }
+    let body = if r.posted_body.trim().is_empty() {
+        r.body.trim()
+    } else {
+        r.posted_body.trim()
+    };
+    s.push('\n');
+    s.push_str(common::truncate_str(body, 6000));
+    s.push('\n');
+    s
+}
+
 /// What the reviewer is asked to answer: its finding, the thread so far,
 /// and the person's reply.
 pub fn answer_prompt(f: &AnsweredFinding, author: &str, reply: &str) -> String {
