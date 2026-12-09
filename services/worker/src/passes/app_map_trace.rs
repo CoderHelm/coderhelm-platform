@@ -100,6 +100,50 @@ pub fn pass_budget(spent_today: f64) -> f64 {
     BUDGET_USD.min((DAILY_BUDGET_USD - spent_today).max(0.0))
 }
 
+/// What tracing may cost one team in a day while the queue holds only
+/// entries whose code changed: keeping the map current, not making it.
+pub const MAINTENANCE_DAILY_BUDGET_USD: f64 = 3.0;
+/// What tracing may cost in a day while the queue holds only entries the
+/// last builds never finished (`why` "missing"): a few at a time, so they
+/// never take the day from the code that changed.
+pub const MISSING_DAILY_BUDGET_USD: f64 = 1.0;
+
+/// What the queue may cost today, from what is in it: a first map's or a
+/// new screen's journeys have the whole [`DAILY_BUDGET_USD`]; changed code
+/// alone has [`MAINTENANCE_DAILY_BUDGET_USD`]; entries never finished alone
+/// have [`MISSING_DAILY_BUDGET_USD`]. Before this, a push that changed 127
+/// entries and 49 that never finished spent the full $10 a day, weekends
+/// included, until the queue was empty.
+pub fn daily_budget(todo: &Value) -> f64 {
+    let whys: Vec<&str> = todo["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| e["why"].as_str().unwrap_or("new"))
+        .collect();
+    if whys.contains(&"new") {
+        DAILY_BUDGET_USD
+    } else if whys.contains(&"changed") {
+        MAINTENANCE_DAILY_BUDGET_USD
+    } else if whys.is_empty() {
+        DAILY_BUDGET_USD
+    } else {
+        MISSING_DAILY_BUDGET_USD
+    }
+}
+
+/// The next pass's budget under a daily budget of `daily`.
+pub fn pass_budget_under(daily: f64, spent_today: f64) -> f64 {
+    BUDGET_USD.min((daily - spent_today).max(0.0))
+}
+
+/// What the day has spent as the resume schedule reads it against
+/// [`DAILY_BUDGET_USD`]: the day's spend plus what the lower budget in force
+/// takes off, so a queue held to $3 waits for the reset at $3.
+pub fn day_spent_for_schedule(daily: f64, spent_today: f64) -> f64 {
+    spent_today + (DAILY_BUDGET_USD - daily).max(0.0)
+}
+
 /// Waits, in seconds, before reading a repository again within one pass
 /// after GitHub refused it (a 403, a 404, a 5xx, no answer).
 pub const READ_RETRY_SECS: [u64; 3] = [2, 6, 18];

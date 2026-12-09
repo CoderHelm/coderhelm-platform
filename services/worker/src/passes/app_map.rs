@@ -1551,7 +1551,11 @@ async fn flows_pass(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let spent_before = tr::spent_today(&spend, &today);
-    let budget = tr::pass_budget(spent_before);
+    // What the queue is made of sets the day's budget: a first map's
+    // journeys have all of it, changed code or unfinished entries alone
+    // have a fraction (`app_map_trace::daily_budget`).
+    let daily = tr::daily_budget(&todo);
+    let budget = tr::pass_budget_under(daily, spent_before);
     let repos = super::plan::fetch_team_repos(state, team_id).await;
     let folders = am::folders(&repos);
     let repo_of: BTreeMap<String, String> = folders
@@ -1719,7 +1723,7 @@ async fn flows_pass(
             .iter()
             .filter_map(|(_, r)| waits.get(r).copied())
             .collect(),
-        day_spent: spent_before + spent,
+        day_spent: tr::day_spent_for_schedule(daily, spent_before + spent),
     };
     let at = tr::next_resume(&end, now);
     let next = tr::reschedule(watch, at.unwrap_or(i64::MAX));

@@ -895,6 +895,12 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         // Usage
         .route("/usage", get(routes::api::get_usage))
+        // Where tokens went, and the daily ceilings
+        .route("/usage/where", get(routes::usage_where::get_where))
+        .route(
+            "/usage/watch",
+            axum::routing::put(routes::usage_where::put_watch),
+        )
         // Banners
         .route("/banners", get(routes::banners::list_banners))
         // Account management

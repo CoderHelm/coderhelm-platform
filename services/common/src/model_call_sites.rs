@@ -284,6 +284,97 @@ fn every_model_call_is_in_a_metered_helper_that_records_it() {
     );
 }
 
+/// Files that may build a call record or write the usage counters: the one
+/// recorder (`usage.rs`), the stream that fills a record from a reply, and
+/// Titan's record. Everything else records through them, so every call is
+/// counted under a feature (`other`, and the unattributed counter, when no
+/// scope names one) and, when it has one, a run or subject.
+const RECORDER_FILES: &[&str] = &[
+    "services/common/src/usage.rs",
+    "services/common/src/model_stream.rs",
+    "services/common/src/embed.rs",
+    "services/common/src/token_watch.rs",
+];
+
+/// Problems in one file: it writes the usage counters or builds a call
+/// record on its own, outside the recorder.
+pub fn check_recorder(rel: &str, src: &str) -> Vec<String> {
+    if RECORDER_FILES.contains(&rel) || rel == "services/common/src/model_call_sites.rs" {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = src.lines().collect();
+    if let Some(t) = lines.iter().position(|l| l.trim() == "#[cfg(test)]") {
+        lines.truncate(t);
+    }
+    let mut problems = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        for pat in [
+            "usage::add_expression(",
+            "usage::record_expression(",
+            "usage::hour_expression(",
+            "usage::own_add_expression(",
+            "CallRecord {",
+        ] {
+            if line.contains(pat) {
+                problems.push(format!(
+                    "{rel}:{}: `{pat}` writes or builds usage outside the recorder; call `UsageMeter::record` / `record_call`",
+                    i + 1
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn every_call_is_counted_by_the_one_recorder_under_a_feature() {
+    let root = root();
+    let mut files = Vec::new();
+    walk(&root.join("services"), "rs", &mut files);
+    let mut problems = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(&f).unwrap();
+        problems.extend(check_recorder(&rel, &src));
+    }
+    assert!(
+        problems.is_empty(),
+        "usage written outside the recorder:\n{}",
+        problems.join("\n")
+    );
+    // The recorder itself: a call with no feature is still counted, and
+    // counted as unattributed; every call lands on its hour row with its
+    // subject; the call's feature is always a field of the record.
+    let usage = std::fs::read_to_string(root.join("services/common/src/usage.rs")).unwrap();
+    for needle in [
+        "UNATTRIBUTED_COST",
+        "hour_expression(rec, recovered)",
+        "pub feature: String,",
+        "pub subject: String,",
+    ] {
+        assert!(usage.contains(needle), "the recorder lost `{needle}`");
+    }
+}
+
+#[test]
+fn usage_written_outside_the_recorder_fails() {
+    let src = "fn f() {\n    let r = CallRecord { call_id: String::new() };\n}\n";
+    assert_eq!(
+        check_recorder("services/worker/src/x.rs", src).len(),
+        1,
+        "a hand-built record is refused"
+    );
+    assert!(check_recorder("services/common/src/usage.rs", src).is_empty());
+}
+
 #[test]
 fn a_raw_call_outside_the_helpers_fails() {
     let src =

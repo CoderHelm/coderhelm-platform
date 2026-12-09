@@ -1,0 +1,7 @@
+# zj. `zj_a_reviewed_commit_is_never_paid_for_twice`
+
+**What happened:** About two thirds of the review spend on one install over nine days was review of commits that had already been reviewed. A new reviewer build sent every standing request for changes back to the reviewer through the review sweep (a few per team per tick, once per build, weekends included) and let a push, a label or a handoff review the same commit again. A person who kept rewording one pull request's description started dozens of reviews of one commit.
+
+**The guarantee:** A commit CoderHelm reviewed is reviewed again only because a person asked (the re-request button, a reply) or because the review didn't finish. A reviewer change never starts a paid review of a reviewed commit: an automatic trigger returns the standing verdict whichever reviewer build wrote it, and the review sweep leaves it alone. A commit gets at most three description reviews; the next push or a re-review ask reviews it again.
+
+**Where it's enforced:** `worker::passes::review_policy::start` (a verdict of another build still stands), `worker::passes::review_sweep::again` (only a review that didn't finish is sent again), `review_pr` with `common::review_description::cap_sk` and `MAX_PER_HEAD` (description reviews per commit).

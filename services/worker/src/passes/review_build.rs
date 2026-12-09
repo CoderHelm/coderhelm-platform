@@ -9,15 +9,11 @@
 //! existed has none. A carried verdict copies the build of the full review
 //! it rests on, so a carry never makes an old verdict look current.
 //!
-//! A verdict another build wrote is never carried to a new head, never
-//! returned as "already reviewed" for the same commit, and never held
-//! against a fresh review by the same-commit rule: the reviewer that wrote
-//! it has changed since, so the pull request is reviewed again. A standing
-//! request for changes from another build is picked up by the review sweep
-//! after a deploy ([`stale_hold`]), a few pull requests per team at a time
-//! (`review_sweep::STALE_PER_TEAM`), so it is reviewed again without anyone
-//! asking. A release that changes none of the reviewer's sources keeps the
-//! build, and nothing is reviewed again for it.
+//! A verdict another build wrote is never carried to a new head. It still
+//! stands for the commit it was written for: a deploy never starts a paid
+//! review of a reviewed commit (`review_policy::start` returns the verdict,
+//! the review sweep leaves it alone); a person's re-review ask reviews the
+//! commit with the current reviewer.
 
 use super::review_sweep::ReviewRecord;
 
@@ -46,30 +42,9 @@ pub fn latest_other_build(records: &[ReviewRecord]) -> bool {
         .is_some_and(|r| other_build(&r.reviewer_build))
 }
 
-/// CoderHelm's standing verdict on the pull request holds the merge and
-/// another reviewer build wrote it: the record, so the sweep reviews the
-/// head again. `records` is newest first. An approval from another build is
-/// left standing: it holds nothing, and a push reviews it again before any
-/// carry.
-pub fn stale_hold(records: &[ReviewRecord]) -> Option<&ReviewRecord> {
-    let latest = records.iter().find(|r| r.is_review() && !r.failed())?;
-    (latest.verdict != "APPROVE" && other_build(&latest.reviewer_build)).then_some(latest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rec(verdict: &str, posted_as: &str, build: &str) -> ReviewRecord {
-        ReviewRecord {
-            verdict: verdict.into(),
-            posted_as: posted_as.into(),
-            head_sha: "0a1b2c3d".into(),
-            created_at: "2026-03-02T10:00:00Z".into(),
-            reviewer_build: build.into(),
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn a_record_without_a_stamp_is_another_build() {
@@ -78,19 +53,5 @@ mod tests {
         assert!(other_build("0123456789abcdef"));
         assert!(!other_build(REVIEWER_BUILD));
         assert_eq!(carried_build(""), "");
-    }
-
-    #[test]
-    fn only_a_held_merge_from_another_build_is_swept() {
-        assert!(stale_hold(&[rec("REQUEST_CHANGES", "REQUEST_CHANGES", "")]).is_some());
-        // A carried request is a comment recorded as a request for changes.
-        assert!(stale_hold(&[rec("REQUEST_CHANGES", "COMMENT", "")]).is_some());
-        assert!(stale_hold(&[rec("REQUEST_CHANGES", "REQUEST_CHANGES", REVIEWER_BUILD)]).is_none());
-        assert!(stale_hold(&[rec("APPROVE", "APPROVE", "")]).is_none());
-        // An answered question isn't a verdict: the review under it decides.
-        let q = rec("QUESTION", "COMMENT", "");
-        assert!(stale_hold(&[q.clone(), rec("APPROVE", "APPROVE", "")]).is_none());
-        assert!(stale_hold(&[q, rec("REQUEST_CHANGES", "REQUEST_CHANGES", "")]).is_some());
-        assert!(stale_hold(&[]).is_none());
     }
 }

@@ -422,6 +422,8 @@ pub struct DynamoLimitCheck {
     pub settings_table: String,
     pub analytics_table: String,
     cache: std::sync::Mutex<HashMap<String, (std::time::Instant, TokenLimits)>>,
+    /// The feature ceilings' reads (`token_watch`).
+    pauses: crate::token_watch::PauseCache,
 }
 
 impl DynamoLimitCheck {
@@ -435,6 +437,7 @@ impl DynamoLimitCheck {
             settings_table: settings_table.to_string(),
             analytics_table: analytics_table.to_string(),
             cache: Default::default(),
+            pauses: Default::default(),
         }
     }
 
@@ -463,6 +466,21 @@ impl DynamoLimitCheck {
 
 #[async_trait::async_trait]
 impl crate::usage::LimitCheck for DynamoLimitCheck {
+    async fn feature_paused(&self, team_id: &str, feature: &str) -> Option<String> {
+        if self.settings_table.is_empty() || self.analytics_table.is_empty() {
+            return None;
+        }
+        self.pauses
+            .refusal(
+                &self.dynamo,
+                &self.analytics_table,
+                &self.settings_table,
+                team_id,
+                feature,
+            )
+            .await
+    }
+
     async fn reached(&self, team_id: &str) -> Option<String> {
         if self.settings_table.is_empty() || self.analytics_table.is_empty() {
             return None;

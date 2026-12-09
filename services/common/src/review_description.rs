@@ -52,6 +52,17 @@ pub fn seen_sk(owner: &str, name: &str, pr: u64, head: &str, hash: &str) -> Stri
     format!("REVIEWDESC#{owner}/{name}#{pr:06}#{head}#{hash}")
 }
 
+/// Description reviews one commit gets, whatever the edits say: a person who
+/// keeps rewording the description of one commit is answered the third time
+/// and then by the next push or a re-review ask. The edits were 49 reviews of
+/// one pull request in two days before this.
+pub const MAX_PER_HEAD: u32 = 3;
+
+/// The marker for the `n`th (1 based) description review of a commit.
+pub fn cap_sk(owner: &str, name: &str, pr: u64, head: &str, n: u32) -> String {
+    format!("REVIEWDESCCAP#{owner}/{name}#{pr:06}#{head}#{n}")
+}
+
 /// The slot the first edit of a burst holds while its review waits.
 pub fn settle_sk(owner: &str, name: &str, pr: u64, head: &str) -> String {
     format!("REVIEWDESCWAIT#{owner}/{name}#{pr:06}#{head}")
@@ -109,6 +120,10 @@ mod tests {
             "REVIEWDESCWAIT#acme/web#000042#abc"
         );
         assert_eq!(dedup_key("abc", "f00d"), "desc#abc#f00d");
+        assert_eq!(
+            cap_sk("acme", "web", 42, "abc", 2),
+            "REVIEWDESCCAP#acme/web#000042#abc#2"
+        );
         assert!(SETTLE_CLAIM_SECS < SETTLE_SECS as u64);
     }
 }
