@@ -165,7 +165,7 @@ pub fn summary(checked: u64, items: &[Item], freeze: &Freeze) -> String {
         let n = bad.len();
         s.push_str(&format!(
             "{held} held up, {n} {} ({}{}).",
-            if n == 1 { "didn't" } else { "didn't" },
+            "didn't",
             list.join("; "),
             if n > 3 { "; and more" } else { "" }
         ));
@@ -182,6 +182,7 @@ pub fn weekly(
     team: &str,
     d: &Drift,
     freeze: &Freeze,
+    hold_starts: bool,
     items: &[Item],
     board_link: &str,
 ) -> Option<(&'static str, Map<String, Value>)> {
@@ -225,7 +226,10 @@ pub fn weekly(
             )),
         );
     }
-    if freeze.frozen {
+    // The notice that budgets are held goes out once, when the hold starts;
+    // the weekly check after it is the ordinary one, and still says first
+    // that budgets are held.
+    if freeze.frozen && hold_starts {
         m.insert("reason".into(), json!(clip(&freeze_reason(freeze, d), 600)));
         Some(("reward_frozen", m))
     } else {
@@ -301,6 +305,7 @@ mod tests {
             "Acme",
             &drift(0),
             &Freeze::default(),
+            false,
             &[],
             &format!("{APP}/learning/"),
         );
@@ -310,11 +315,12 @@ mod tests {
             "Acme",
             &drift(0),
             &Freeze::default(),
+            false,
             &[item(1, "x", Finding::Held)],
             APP
         )
         .is_none());
-        assert!(weekly("Acme", &drift(4), &Freeze::default(), &[], APP).is_none());
+        assert!(weekly("Acme", &drift(4), &Freeze::default(), false, &[], APP).is_none());
     }
 
     #[test]
@@ -327,6 +333,7 @@ mod tests {
             "Acme Books",
             &drift(12),
             &Freeze::default(),
+            false,
             &items,
             &format!("{APP}/learning/"),
         )
@@ -370,6 +377,7 @@ mod tests {
             "Acme",
             &d,
             &Freeze::default(),
+            false,
             &items,
             &format!("{APP}/learning/"),
         )
@@ -396,8 +404,15 @@ mod tests {
         let mut d = drift(24);
         d.contradicted = 9;
         let items = vec![item(7, "Drop the old cache key", Finding::Incident)];
-        let (template, p) =
-            weekly("Acme", &d, &freeze, &items, &format!("{APP}/learning/")).unwrap();
+        let (template, p) = weekly(
+            "Acme",
+            &d,
+            &freeze,
+            true,
+            &items,
+            &format!("{APP}/learning/"),
+        )
+        .unwrap();
         assert_eq!(template, "reward_frozen");
         let r = render_of(template, &p);
         assert!(
@@ -426,7 +441,8 @@ mod tests {
         ];
         for t in dirty {
             let items = vec![item(1005, t, Finding::Held)];
-            let (template, p) = weekly("Acme", &drift(3), &Freeze::default(), &items, APP).unwrap();
+            let (template, p) =
+                weekly("Acme", &drift(3), &Freeze::default(), false, &items, APP).unwrap();
             let r = render_of(template, &p);
             for part in [&r.subject, &r.text, &r.html] {
                 for bad in ["REVIEW#", "#00", "+00:00", "run:", ".548268808"] {
@@ -437,7 +453,8 @@ mod tests {
         }
         // And nothing says "not judged".
         let items = vec![item(1, "A change", Finding::Held)];
-        let (template, p) = weekly("Acme", &drift(1), &Freeze::default(), &items, APP).unwrap();
+        let (template, p) =
+            weekly("Acme", &drift(1), &Freeze::default(), false, &items, APP).unwrap();
         let r = render_of(template, &p);
         assert!(!r.text.to_lowercase().contains("not judged"));
         assert!(!r.text.contains("different family"));
@@ -459,7 +476,7 @@ mod tests {
         }
         let mut it = item(5, "A change", Finding::Held);
         it.pull = "https://evil.example/x".into();
-        let (_, p) = weekly("Acme", &drift(1), &Freeze::default(), &[it], APP).unwrap();
+        let (_, p) = weekly("Acme", &drift(1), &Freeze::default(), false, &[it], APP).unwrap();
         assert!(!p.contains_key("chk1_pull"));
     }
 }

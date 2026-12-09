@@ -167,6 +167,8 @@ pub struct Connector {
     pub hidden_fields: Vec<String>,
     /// REST: the header the key is sent in (e.g. `X-Api-Key`).
     pub header_name: String,
+    /// REST: fixed, non-secret headers sent on every call (name, value).
+    pub fixed_headers: Vec<(String, String)>,
     /// REST: path prefixes agents may GET. Nothing outside them is read.
     pub paths: Vec<String>,
     /// `owner/name` repos whose work may use it. Empty: every repo.
@@ -196,6 +198,38 @@ fn strings(item: &Item, k: &str) -> Vec<String> {
         .map(|l| l.iter().filter_map(|x| x.as_s().ok().cloned()).collect())
         .unwrap_or_default()
 }
+/// A source's fixed headers as stored: a JSON array of `{"name","value"}`.
+pub fn fixed_headers_json(list: &[(String, String)]) -> String {
+    let v: Vec<Value> = list
+        .iter()
+        .map(|(n, v)| json!({"name": n, "value": v}))
+        .collect();
+    Value::Array(v).to_string()
+}
+
+/// The fixed headers from their stored text. Missing means none; a malformed
+/// value is ignored with a warning and never fails the read.
+pub fn fixed_headers_parse(raw: &str) -> Vec<(String, String)> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let parsed: Option<Vec<(String, String)>> =
+        serde_json::from_str::<Vec<Value>>(raw).ok().and_then(|a| {
+            a.iter()
+                .map(|h| {
+                    Some((
+                        h["name"].as_str()?.to_string(),
+                        h["value"].as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        });
+    parsed.unwrap_or_else(|| {
+        tracing::warn!("ignoring malformed fixed_headers");
+        Vec::new()
+    })
+}
+
 fn av_s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
@@ -257,6 +291,10 @@ impl Connector {
             ("indexes".to_string(), av_list(&self.indexes)),
             ("hidden_fields".to_string(), av_list(&self.hidden_fields)),
             ("header_name".to_string(), av_s(&self.header_name)),
+            (
+                "fixed_headers".to_string(),
+                av_s(&fixed_headers_json(&self.fixed_headers)),
+            ),
             ("paths".to_string(), av_list(&self.paths)),
             ("repos".to_string(), av_list(&self.repos)),
             ("instructions".to_string(), av_s(&self.instructions)),
@@ -298,6 +336,7 @@ impl Connector {
             indexes: strings(item, "indexes"),
             hidden_fields: strings(item, "hidden_fields"),
             header_name: s(item, "header_name"),
+            fixed_headers: fixed_headers_parse(&s(item, "fixed_headers")),
             paths: strings(item, "paths"),
             repos: strings(item, "repos"),
             instructions: s(item, "instructions"),

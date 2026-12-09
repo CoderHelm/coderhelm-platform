@@ -82,6 +82,7 @@ fn reward_case(one_failed: bool, frozen: bool) -> Value {
         "Acme Books",
         &d,
         &freeze,
+        frozen,
         &items,
         &format!("{APP}/learning/"),
     )

@@ -1,9 +1,12 @@
 //! The hourly token watch: each team's features, the last hour and the day,
 //! against their own usual (`common::token_watch`). A feature over its usual
-//! is told to the team's admins within the hour, with the feature, the
-//! dollars, who spent and a link; a feature at its daily ceiling is paused
-//! (the check before each model call reads the same ceiling) and told the
-//! same way. One notice per feature per hour or day.
+//! is shown on the Token limit page ("Where tokens went"), never by email.
+//! A feature at its daily ceiling is paused (the check before each model call
+//! reads the same ceiling). A team's admins get at most ONE email per UTC
+//! day, a digest of every feature, and only when a feature hit its ceiling
+//! and was paused, or a feature's day is over 3 times its 14 day median and
+//! over [`DIGEST_DAY_FLOOR_USD`]. Background features (app map, journey
+//! tracing, embeddings) are never in it unless paused.
 //!
 //! It runs on the review reminder's tick, which is every few minutes; each
 //! team is looked at once an hour.
@@ -13,6 +16,27 @@ use tracing::{info, warn};
 
 use crate::clients::email::{self, EmailEvent};
 use crate::WorkerState;
+
+/// A feature's day must be over this (dollars) as well as over 3 times its
+/// 14 day median before it is emailed.
+pub const DIGEST_DAY_FLOOR_USD: f64 = 25.0;
+
+/// Features that run on their own budgets: never emailed unless paused.
+fn background(feature: &str) -> bool {
+    feature == common::usage::feature::APP_MAP
+        || feature == common::usage::feature::EMBEDDING
+        || feature.contains("journey")
+}
+
+/// Whether a flag is worth an email: a pause, or a day far over its usual
+/// and over the floor. An hourly spike never is.
+fn emailable(f: &Flag) -> bool {
+    match f.why {
+        Why::Ceiling => true,
+        Why::Day => f.usd > DIGEST_DAY_FLOOR_USD && !background(&f.feature),
+        Why::Hour => false,
+    }
+}
 
 /// What the watch needs from the outside, so the whole of it is replayed
 /// (`incidents::zi_every_token_spender_is_seen_within_the_hour`) with no AWS.
@@ -72,23 +96,37 @@ pub async fn run<E: Env>(env: &E, now: chrono::DateTime<chrono::Utc>, link: &str
         let Some(inputs) = env.inputs(&team, now).await else {
             continue;
         };
+        let mut digest: Vec<(String, String, String)> = Vec::new();
         for flag in tw::evaluate(&inputs, &day) {
-            let sk = tw::notice_sk(&flag, &hour, &day);
             if flag.why == Why::Ceiling {
                 // The pause is written every hour it holds (idempotent); the
                 // check before each call already refuses without it.
                 env.pause(&team, &flag, &day, &now.to_rfc3339()).await;
-            }
-            if !env.claim(&team, &sk, 3 * 86_400).await {
-                continue;
-            }
-            let (head, detail) = tw::notice_text(&flag);
-            env.notify(&team, &head, &detail, link).await;
-            report.notices.push(format!("{}: {head}", flag.feature));
-            if flag.why == Why::Ceiling {
                 report.paused.push(flag.feature.clone());
             }
+            if emailable(&flag) {
+                let (head, detail) = tw::notice_text(&flag);
+                digest.push((flag.feature.clone(), head, detail));
+            }
         }
+        // One email per team per UTC day, whoever asks first (a conditional
+        // put, so a second tick or a retry finds it taken).
+        if digest.is_empty()
+            || !env
+                .claim(&team, &format!("TOKEN_WATCH#digest#{day}"), 3 * 86_400)
+                .await
+        {
+            continue;
+        }
+        let head = match digest.as_slice() {
+            [one] => one.1.clone(),
+            many => format!("{} features need a look today", many.len()),
+        };
+        let detail: Vec<String> = digest.iter().map(|d| format!("{}. {}", d.1, d.2)).collect();
+        env.notify(&team, &head, &detail.join(" "), link).await;
+        report
+            .notices
+            .extend(digest.iter().map(|d| format!("{}: {}", d.0, d.1)));
     }
     report
 }

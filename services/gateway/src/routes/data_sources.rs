@@ -18,7 +18,9 @@ use common::live::net::parse_endpoint;
 use common::live::opensearch::{check_endpoint, check_index, OpenSearch};
 use common::live::private_network::{self, Reach};
 use common::live::redact::{hidden_terms, is_hidden};
-use common::live::rest::{check_base, check_header, check_path, Rest, MAX_PATHS};
+use common::live::rest::{
+    check_base, check_fixed_headers, check_header, check_path, Rest, MAX_FIXED_HEADERS, MAX_PATHS,
+};
 use common::live::store::{self, Activity, Kind, Source};
 use common::live::{db, logs, redshift};
 use common::live::{secret, StepError};
@@ -30,6 +32,7 @@ use crate::models::Claims;
 use crate::AppState;
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Headers = Result<Vec<(String, String)>, (StatusCode, Json<Value>)>;
 
 /// Most characters of a lookup result returned to the dashboard.
 const TRY_RESULT_CHARS: usize = 20_000;
@@ -409,6 +412,7 @@ pub async fn create(
         created_by: claims.email.clone(),
         aws: None,
         header_name: String::new(),
+        fixed_headers: Vec::new(),
         paths: Vec::new(),
         user: String::new(),
         indexes: Vec::new(),
@@ -422,6 +426,31 @@ pub async fn create(
     Ok(Json(
         json!({ "source": source.public_json(), "checks": report.checks }),
     ))
+}
+
+/// The `fixed_headers` of a request body: a list of `{ name, value }`.
+fn fixed_headers_from(v: &Value) -> Headers {
+    let bad = || {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "Extra headers are a list of names and values.",
+        )
+    };
+    let list = v.as_array().ok_or_else(bad)?;
+    if list.len() > MAX_FIXED_HEADERS {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            &format!("At most {MAX_FIXED_HEADERS} extra headers."),
+        ));
+    }
+    list.iter()
+        .map(|h| {
+            Ok((
+                h["name"].as_str().ok_or_else(bad)?.to_string(),
+                h["value"].as_str().ok_or_else(bad)?.to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// Characters of a REST API's or cluster's name.
@@ -443,6 +472,12 @@ fn apply_reader_fields(source: &mut Source, body: &Value) -> Result<(), (StatusC
             if let Some(h) = body["header_name"].as_str() {
                 source.header_name = check_header(h).map_err(step)?;
             }
+            if !body["fixed_headers"].is_null() {
+                source.fixed_headers = fixed_headers_from(&body["fixed_headers"])?;
+            }
+            // Checked again whenever the key's header may have changed.
+            source.fixed_headers =
+                check_fixed_headers(&source.fixed_headers, &source.header_name).map_err(step)?;
             if let Some(paths) = string_list(&body["paths"], MAX_PATHS + 1) {
                 if paths.len() > MAX_PATHS {
                     return Err(fail(
@@ -599,7 +634,7 @@ async fn cluster_hint(url: &str) -> Option<String> {
     private_network::domain_hint(&host).await
 }
 
-/// POST /api/data-sources/rest  { name, url, header_name, paths, key, hidden_fields?, instructions? }
+/// POST /api/data-sources/rest  { name, url, header_name, fixed_headers?, paths, key, hidden_fields?, instructions? }
 pub async fn create_rest(
     state: State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -681,6 +716,7 @@ async fn create_reader(
         } else {
             String::new()
         },
+        fixed_headers: Vec::new(),
         paths: Vec::new(),
         user: String::new(),
         indexes: Vec::new(),
@@ -828,6 +864,7 @@ pub async fn update(
             source.url.clone(),
             source.paths.clone(),
             source.header_name.clone(),
+            source.fixed_headers.clone(),
             source.user.clone(),
             source.indexes.clone(),
             source.network.clone(),
@@ -837,6 +874,7 @@ pub async fn update(
             source.url.clone(),
             source.paths.clone(),
             source.header_name.clone(),
+            source.fixed_headers.clone(),
             source.user.clone(),
             source.indexes.clone(),
             source.network.clone(),
@@ -1754,6 +1792,7 @@ fn new_aws_source(kind: Kind, name: String, t: AwsTarget, email: &str) -> Source
         created_by: email.to_string(),
         aws: Some(t),
         header_name: String::new(),
+        fixed_headers: Vec::new(),
         paths: Vec::new(),
         user: String::new(),
         indexes: Vec::new(),
@@ -2226,6 +2265,56 @@ pub async fn private_network_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rest_source() -> Source {
+        let mut s = Source::from_connection(
+            &common::live::connectors::Connector {
+                site: "https://api.example.com".into(),
+                header_name: "X-Api-Key".into(),
+                paths: vec!["/v1".into()],
+                ..common::live::connectors::Connector::new(common::live::connectors::ConnKind::Rest)
+            },
+            "s1",
+        )
+        .unwrap();
+        s.kind = Kind::Rest;
+        s
+    }
+
+    #[test]
+    fn extra_headers_are_saved_checked_and_kept_when_left_out() {
+        let mut s = rest_source();
+        let body = json!({"fixed_headers": [{"name": "X-Camp-Initials", "value": "ABCD"}]});
+        apply_reader_fields(&mut s, &body).unwrap();
+        assert_eq!(
+            s.fixed_headers,
+            vec![("X-Camp-Initials".to_string(), "ABCD".to_string())]
+        );
+        // Left out: kept. An empty list: cleared.
+        apply_reader_fields(&mut s, &json!({"name": "x"})).unwrap();
+        assert_eq!(s.fixed_headers.len(), 1);
+        apply_reader_fields(&mut s, &json!({"fixed_headers": []})).unwrap();
+        assert!(s.fixed_headers.is_empty());
+        for bad in [
+            json!([{"name": "Authorization", "value": "x"}]),
+            json!([{"name": "X-A", "value": "line\nbreak"}]),
+            json!([{"name": "X-A"}]),
+            json!("X-A: b"),
+            json!([{"name": "X-1", "value": "v"}, {"name": "X-2", "value": "v"}, {"name": "X-3", "value": "v"}, {"name": "X-4", "value": "v"}, {"name": "X-5", "value": "v"}, {"name": "X-6", "value": "v"}]),
+        ] {
+            let mut s = rest_source();
+            let r = apply_reader_fields(&mut s, &json!({ "fixed_headers": bad }));
+            assert!(r.is_err(), "{bad}");
+        }
+        // Changing the key's header to one an extra header already uses is refused.
+        let mut s = rest_source();
+        apply_reader_fields(
+            &mut s,
+            &json!({"fixed_headers": [{"name": "X-Camp", "value": "A"}]}),
+        )
+        .unwrap();
+        assert!(apply_reader_fields(&mut s, &json!({"header_name": "x-camp"})).is_err());
+    }
 
     #[test]
     fn the_lookup_filter_matches_source_outcome_who_words_and_time() {

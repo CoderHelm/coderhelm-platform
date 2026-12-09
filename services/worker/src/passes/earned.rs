@@ -956,12 +956,30 @@ async fn check_independently(
     let decided = audit::decide_freeze(&d, &now_s, &was);
     if decided.frozen != was.frozen && st.set_freeze(team, &decided).await.is_ok() {
         report.frozen += usize::from(decided.frozen);
-        email_admins(state, team, &decided, &d, &recent).await;
+        // Told once per freeze, and only when it starts: ending one is not
+        // something an admin must act on.
+        if decided.frozen
+            && st
+                .first_sight(team, &format!("frozen#{}", decided.since))
+                .await
+        {
+            email_admins(state, team, &decided, &d, &recent, true).await;
+        }
     }
-    // The weekly sample, once a week, and only when something was checked.
-    if d.checked > 0 && st.first_sight(team, &format!("digest#{week}")).await {
-        email_admins(state, team, &decided, &d, &recent).await;
+    // The weekly sample, once a week, and only when something was checked and
+    // an outcome contradicted a credit.
+    if weekly_check_worth_sending(&d)
+        && !recent.is_empty()
+        && st.first_sight(team, &format!("digest#{week}")).await
+    {
+        email_admins(state, team, &decided, &d, &recent, false).await;
     }
+}
+
+/// The weekly check is mailed only when results were checked and an outcome
+/// contradicted a credit: otherwise there is nothing for a person to do.
+fn weekly_check_worth_sending(d: &audit::Drift) -> bool {
+    d.checked > 0 && d.contradicted > 0
 }
 
 async fn admin_emails(state: &WorkerState, team: &str) -> Vec<String> {
@@ -1028,13 +1046,11 @@ async fn item_of(
             .ok()
             .and_then(|o| o.item)
         {
-            let s = |k: &str| {
-                item.get(k)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            title = s("title");
+            title = item
+                .get("title")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
         }
     } else if let Some(sk) = r.unit.strip_prefix("review:") {
         if pr > 0 {
@@ -1082,6 +1098,7 @@ async fn email_admins(
     freeze: &earned::Freeze,
     d: &audit::Drift,
     recent: &[audit::Record],
+    hold_starts: bool,
 ) {
     let app = common::public_urls::app_url(&state.config.stage);
     // Only results that were really checked are named, the ones that did
@@ -1096,18 +1113,23 @@ async fn email_admins(
         .iter()
         .take(common::mail::templates::CHECK_MAX)
     {
-        items.push(item_of(state, team, &app, r).await);
+        items.push(item_of(state, team, app, r).await);
     }
     let team_name = match super::weekly_summary::team_name(state, team).await {
         n if n.trim().is_empty() => "Your team".to_string(),
         n => n,
     };
-    let Some((template, params)) =
-        audit_mail::weekly(&team_name, d, freeze, &items, &format!("{app}/learning/"))
-    else {
+    let Some((template, params)) = audit_mail::weekly(
+        &team_name,
+        d,
+        freeze,
+        hold_starts,
+        &items,
+        &format!("{app}/learning/"),
+    ) else {
         return;
     };
-    let host = common::public_urls::host_of(&app).to_string();
+    let host = common::public_urls::host_of(app).to_string();
     let Ok((t, v)) =
         common::mail::templates::check(template, &params, std::slice::from_ref(&host), false)
     else {
@@ -1256,6 +1278,22 @@ fn first_json(text: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_weekly_check_is_not_mailed_when_nothing_was_checked_or_contradicted() {
+        let d = |checked, contradicted| audit::Drift {
+            judged: checked,
+            disagreed: 0,
+            outranked: 0,
+            contradicted,
+            checked,
+            rate: 0.0,
+            lower: 0.0,
+        };
+        assert!(!super::weekly_check_worth_sending(&d(0, 0)));
+        assert!(!super::weekly_check_worth_sending(&d(12, 0)));
+        assert!(super::weekly_check_worth_sending(&d(12, 2)));
+    }
+
     use super::*;
 
     #[test]
