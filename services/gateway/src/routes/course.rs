@@ -1441,16 +1441,23 @@ async fn read_answer(
 pub async fn stuck_for_foryou(
     state: &Arc<AppState>,
     claims: &Claims,
+    fresh: bool,
 ) -> Vec<common::course_stuck::StuckDetail> {
     // For you loads often and every load would read the board, 90 days of
     // history and the stored facts: the answer is kept for a short
     // while per person (the answer is built for who is asking: their role and
     // their Jira link decide what they may act on).
     let who = format!("{}|{}", claims.team_id, super::foryou_link::user_of(claims));
-    if let Some(kept) = stuck_kept(&who, now()) {
+    // A fresh ask (the page's `?fresh=1`) skips this short memory and reads
+    // Jira again, so what it shows is as new as it says.
+    if let Some(kept) = stuck_kept(&who, now()).filter(|_| !fresh) {
         return kept;
     }
-    match read_answer(state, claims, &Params::default(), false).await {
+    let p = Params {
+        refresh: fresh.then_some(true),
+        ..Params::default()
+    };
+    match read_answer(state, claims, &p, false).await {
         Ok(a) => {
             keep_stuck(&who, a.stuck.clone(), now());
             a.stuck
@@ -1514,18 +1521,47 @@ pub async fn overview_value(
 ) -> Result<Value, Refusal> {
     let key = answer_key(claims, p);
     let t = now();
-    if let Some(Kept::Answer(at, v)) = kept_get(&key).filter(|_| p.refresh != Some(true)) {
+    let team = claims.team_id.as_str();
+    let name = nav_name(&key);
+    // This instance's memory first, then the table every instance reads.
+    let mut hit = match kept_get(&key) {
+        Some(Kept::Answer(at, v)) => Some((at, v, false)),
+        _ => None,
+    };
+    // A local read that is not fresh may be older than the table's: the newer
+    // of the two stands.
+    if hit
+        .as_ref()
+        .is_none_or(|(at, _, _)| t - at >= ANSWER_FRESH_SECS)
+        && p.refresh != Some(true)
+    {
+        let shared = super::foryou_cache::get(state, team, super::foryou_cache::KIND_NAV, &name)
+            .await
+            .filter(|k| k.usable(t))
+            .map(|k| (k.at, k.doc, k.dirty));
+        hit = match (hit, shared) {
+            (Some(l), Some(r)) => Some(if r.0 > l.0 { r } else { l }),
+            (l, r) => l.or(r),
+        };
+    }
+    if let Some((at, v, dirty)) = hit.filter(|_| p.refresh != Some(true)) {
         let age = (t - at).max(0);
-        if age < ANSWER_FRESH_SECS {
+        // A read a webhook touched is shown with its age and read again.
+        if age < ANSWER_FRESH_SECS && !dirty {
             return Ok(with_age(v, age));
         }
         if age < ANSWER_STALE_SECS {
             if kept_claim(&key) {
-                let (state, claims, p, key) =
-                    (state.clone(), claims.clone(), p.clone(), key.clone());
+                let (state, claims, p, key, name) = (
+                    state.clone(),
+                    claims.clone(),
+                    p.clone(),
+                    key.clone(),
+                    name.clone(),
+                );
                 tokio::spawn(async move {
                     if let Ok(fresh) = build_answer(&state, &claims, &p).await {
-                        kept_put(key.clone(), Kept::Answer(now(), fresh));
+                        keep_answer(&state, &claims.team_id, key.clone(), name, &fresh).await;
                     }
                     kept_release(&key);
                 });
@@ -1534,8 +1570,36 @@ pub async fn overview_value(
         }
     }
     let v = build_answer(state, claims, p).await?;
-    kept_put(key, Kept::Answer(now(), v.clone()));
+    {
+        let (state, team, v, key, name) = (
+            state.clone(),
+            team.to_string(),
+            v.clone(),
+            key.clone(),
+            name.clone(),
+        );
+        tokio::spawn(async move { keep_answer(&state, &team, key, name, &v).await });
+    }
     Ok(with_age(v, 0))
+}
+
+/// Keeps a finished answer here and in the table, so another instance serves it.
+async fn keep_answer(state: &AppState, team: &str, key: String, name: String, v: &Value) {
+    kept_put(key, Kept::Answer(now(), v.clone()));
+    super::foryou_cache::put(state, team, super::foryou_cache::KIND_NAV, &name, v).await;
+}
+
+/// The name a kept answer has in the table: a short hash of its key.
+fn nav_name(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(key.as_bytes());
+    h.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Drops what is kept for a team, here and in the table, after a change.
+async fn forget_all(state: &AppState, team: &str) {
+    forget_answers(team);
+    super::foryou_cache::touch(state, team, &[super::foryou_cache::KIND_NAV], None, true).await;
 }
 
 /// The answer with how old the whole answer is (the Jira read's own age is
@@ -1743,7 +1807,7 @@ pub async fn add_rule_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
-    forget_answers(&claims.team_id);
+    forget_all(state, &claims.team_id).await;
     let draft = Draft {
         subject_key: body.subject_key.clone(),
         kind: Some(body.kind),
@@ -1812,7 +1876,7 @@ pub async fn remove_rule_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't change the order of work."))?;
-    forget_answers(&claims.team_id);
+    forget_all(state, &claims.team_id).await;
     let team = claims.team_id.as_str();
     let store = rules_store(state);
     let snap = store
@@ -1977,7 +2041,7 @@ pub async fn accept_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
-    forget_answers(&claims.team_id);
+    forget_all(state, &claims.team_id).await;
     let (s, answer) = suggestion_by_id(state, claims, id).await?;
     let accept = match course_wire::accept_of(&answer, &s) {
         Ok(a) => a,
@@ -2119,7 +2183,7 @@ pub async fn dismiss_value(
     claims
         .require_role(1)
         .map_err(|c| refuse(c, "Your role can't act on suggestions."))?;
-    forget_answers(&claims.team_id);
+    forget_all(state, &claims.team_id).await;
     let (s, _) = suggestion_by_id(state, claims, id).await?;
     state
         .dynamo
@@ -2325,5 +2389,14 @@ mod tests {
         );
         let v = with_age(serde_json::json!({"age_seconds": 5}), 7);
         assert_eq!(v["age_seconds"], 12);
+    }
+
+    #[test]
+    fn a_kept_answers_name_in_the_table_is_stable_and_per_key() {
+        let a = super::nav_name("team-a|answer|u1||active|mine");
+        assert_eq!(a, super::nav_name("team-a|answer|u1||active|mine"));
+        assert_ne!(a, super::nav_name("team-a|answer|u1||active|everyone"));
+        assert_ne!(a, super::nav_name("team-a|answer|u2||active|mine"));
+        assert_eq!(a.len(), 24);
     }
 }
