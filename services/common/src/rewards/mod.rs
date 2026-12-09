@@ -23,6 +23,7 @@ pub mod bandit;
 pub mod brief;
 pub mod calibration;
 pub mod changes;
+pub mod chat;
 pub mod earned;
 pub mod earned_store;
 pub mod event;

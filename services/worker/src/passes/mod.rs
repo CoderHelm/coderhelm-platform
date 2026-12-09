@@ -2987,11 +2987,7 @@ async fn run_passes(
     // coder's bandit picked, for the coder itself.
     // The agent the run's strategy and outcomes are kept under: runs an
     // alert started are the alert-fix agent's; the rest are the coder's.
-    let earned_agent = if matches!(msg.source, common::messages::TicketSource::Alert) {
-        common::rewards::event::AGENT_ALERT_FIX
-    } else {
-        common::rewards::event::AGENT_CODER
-    };
+    let earned_agent = earned::agent_for_ticket(msg);
     let coder_learned = rewards::coder_learning_as(
         state,
         &msg.team_id,
