@@ -3170,32 +3170,17 @@ pub(crate) async fn finish_user_link(
         ));
     }
     let now = chrono::Utc::now().to_rfc3339();
-    // The profile name, filled from GitHub's public name only when the person
-    // has none: Jira's name match needs a full name to compare.
-    let have = super::run_close::profile_name(state, &claims)
-        .await
-        .unwrap_or_default();
-    let fill = name_to_fill(&have, github_name);
-    let mut set = String::from(
-        "SET github_id = :gid, github_login = :gl, gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
-    );
-    if fill.is_some() {
-        set.push_str(", #n = :name");
-    }
-    let mut update = state
+    state
         .dynamo
         .update_item()
         .table_name(&state.config.users_table_name)
         .key("pk", attr_s(&claims.team_id))
         .key("sk", attr_s(&claims.sub))
-        .update_expression(set)
-        .condition_expression("attribute_exists(pk)");
-    if let Some(name) = &fill {
-        update = update
-            .expression_attribute_names("#n", "name")
-            .expression_attribute_values(":name", attr_s(name));
-    }
-    update
+        .update_expression(
+            "SET github_id = :gid, github_login = :gl, \
+             gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
+        )
+        .condition_expression("attribute_exists(pk)")
         .expression_attribute_values(":gid", attr_n(github_id))
         .expression_attribute_values(":gl", attr_s(github_login))
         .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{github_id}")))
@@ -3204,6 +3189,7 @@ pub(crate) async fn finish_user_link(
         .send()
         .await
         .map_err(|e| SignInFailure::new(P, Reason::Server, "link_store", e))?;
+    fill_profile_name(state, &claims.team_id, &claims.sub, github_name).await;
     let token = jwt::create_session_token(
         &claims.sub,
         &claims.team_id,
@@ -3255,6 +3241,32 @@ async fn touch_last_login(state: &AppState, team_id: &str, user_id: &str) {
 pub(crate) fn name_to_fill(existing: &str, github: &str) -> Option<String> {
     let github = github.trim();
     (existing.trim().is_empty() && !github.is_empty()).then(|| github.to_string())
+}
+
+/// Writes GitHub's public name on a profile that has none. The write itself is
+/// conditioned on there being no name, so a name a person set (even one set
+/// a moment ago) is never replaced, and a failure only leaves the name empty.
+async fn fill_profile_name(state: &AppState, team_id: &str, user_sk: &str, github_name: &str) {
+    let Some(name) = name_to_fill("", github_name) else {
+        return;
+    };
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(user_sk))
+        .update_expression("SET #n = :name")
+        .condition_expression("attribute_exists(pk) AND (attribute_not_exists(#n) OR #n = :empty)")
+        .expression_attribute_names("#n", "name")
+        .expression_attribute_values(":name", attr_s(&name))
+        .expression_attribute_values(":empty", attr_s(""))
+        .send()
+        .await;
+    if let Err(e) = r {
+        // A name already there is the expected refusal.
+        info!(error = %e, "profile name not filled from GitHub");
+    }
 }
 
 /// The GitHub profile fields a sign-in may write.
