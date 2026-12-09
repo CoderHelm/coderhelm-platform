@@ -142,8 +142,13 @@ fn every_for_you_route_is_the_sessions_and_takes_no_user() {
     assert!(page.contains(
         "let key = read_key(installation, &format!(\"foryou#{}#{user}\", claims.team_id));"
     ));
-    assert!(page.contains("pub async fn get_for_you(\n    State(state): State<Arc<AppState>>,\n    Extension(claims): Extension<Claims>,\n) -> Result<Json<Value>, StatusCode> {"),
-        "GET /api/foryou has no query and no body: only the session");
+    // The page takes the session and one flag (`fresh`), never a person.
+    assert!(page.contains("pub async fn get_for_you(\n    State(state): State<Arc<AppState>>,\n    Extension(claims): Extension<Claims>,\n    axum::extract::Query(q): axum::extract::Query<ForYouQuery>,\n) -> Result<Json<Value>, StatusCode> {"),
+        "GET /api/foryou takes only the session and the fresh flag");
+    assert!(page.contains("pub struct ForYouQuery {\n    /// The page asks for a read that doesn't lean on kept answers (after it\n    /// showed kept ones with their age).\n    #[serde(default)]\n    pub fresh: Option<String>,\n}"),
+        "the page's query names no person");
+    assert!(page.contains("pub async fn get_stuck(\n    State(state): State<Arc<AppState>>,\n    Extension(claims): Extension<Claims>,\n    axum::extract::Query(q): axum::extract::Query<ForYouQuery>,\n) -> Json<Value> {"),
+        "GET /api/foryou/stuck is the session's own too");
     let link = code("gateway/src/routes/foryou_link.rs");
     assert!(link.contains(".strip_prefix(\"USER#\")"));
     assert_ne!(foryou::user_sk("dana"), foryou::user_sk("mara"));

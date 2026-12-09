@@ -249,6 +249,8 @@ pub mod red_reach;
 pub mod course_facts;
 /// Navigator's order rules, derived from facts with fixed rules and evidence.
 pub mod course_infer;
+/// Which tickets the Navigator page is about: the active sprint that holds the team's work, or a kanban board's in-progress columns.
+pub mod course_scope;
 /// Navigator's stuck detection, on the same signals as For you.
 pub mod course_stuck;
 /// Navigator's suggestions: ranking, ids, reviewers, the action each performs.

@@ -525,6 +525,10 @@ async fn process_jira_payload(
 
     let issue = payload.get("issue").ok_or(StatusCode::BAD_REQUEST)?;
 
+    // A ticket moved: what For you kept of Jira and of Navigator is read
+    // again on the next load.
+    super::foryou_cache::on_jira_event(state, team_id).await;
+
     // ── Handle comment events ────────────────────────────────────────────────
     if event_type.contains("comment") {
         return handle_jira_comment(state, started, team_id, installation_id, payload, issue).await;

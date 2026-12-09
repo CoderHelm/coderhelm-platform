@@ -356,6 +356,7 @@ async fn an_unknown_deploy_is_shown_as_unknown_with_its_reason() {
             opened_at: 1,
             review_requested_at: 0,
             approved_at: 0,
+            reviewed_at: 0,
             checks_red_since: 0,
             last_push_at: 0,
             merged_at: 100,
