@@ -66,7 +66,7 @@ async fn own_ticket(
             "Link your Jira account first (Connect Jira on the For you page).",
         ));
     };
-    let r = reads(state, claims, Some(&account)).await;
+    let r = reads(state, claims, Some(&account), false).await;
     let Sprint::Ok(list) = &r.sprint else {
         return Err(refuse(
             StatusCode::CONFLICT,

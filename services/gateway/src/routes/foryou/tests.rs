@@ -69,6 +69,7 @@ pub fn reads() -> Reads {
         sources: Vec::new(),
         site: "https://acme.atlassian.net".into(),
         read_at: NOW,
+        kept: Default::default(),
     }
 }
 

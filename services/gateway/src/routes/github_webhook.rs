@@ -531,6 +531,8 @@ async fn dispatch(
     ) {
         super::prs::on_webhook(state, team_id, event_type, payload).await;
     }
+    // What For you kept of Navigator's stuck work rests on these: read again.
+    super::foryou_cache::on_github_event(state, team_id, event_type).await;
     // A plan task's pull request moved: its plan's state follows.
     if matches!(
         event_type,
