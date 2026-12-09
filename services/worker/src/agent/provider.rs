@@ -23,6 +23,10 @@ pub struct ModelProvider {
     /// Provider, `review_model_route`). The strongest model unless the team
     /// switched to the measured route.
     pub review_route: ReviewRoute,
+    /// The model the allocator's strategy picked for review writing, within
+    /// what the team allows (`common::rewards::models`). Set once the
+    /// review's strategy is picked; never outside the allowed set.
+    pub review_override: Option<String>,
     /// Counts this team's model calls (set by `load_for_team`). Required:
     /// there is no provider, so no client, whose calls go uncounted.
     pub meter: common::usage::UsageMeter,
@@ -107,6 +111,7 @@ impl ModelProvider {
             heavy_model,
             heavy_model_chosen,
             review_route,
+            review_override: None,
             meter: common::usage::UsageMeter::dynamo(dynamo.clone(), &analytics_table, team_id),
             scope: super::policy::PolicyScope {
                 team: team_id.to_string(),
@@ -155,6 +160,13 @@ impl ModelProvider {
     /// chose the measured route. The critic that decides which findings are
     /// kept, and so what blocks, stays on the judgment model either way.
     pub fn review_model_id(&self) -> &str {
+        if let Some(m) = self
+            .review_override
+            .as_deref()
+            .filter(|m| self.allows(m, true))
+        {
+            return m;
+        }
         match self.review_route {
             ReviewRoute::Strongest => self.judgment_model_id(),
             ReviewRoute::MeasuredLight => MEASURED_LIGHT_MODEL,
@@ -169,6 +181,38 @@ impl ModelProvider {
     /// (`passes::replay`) gates any change here.
     pub fn judgment_model_id(&self) -> &str {
         self.heavy_model_id()
+    }
+
+    /// What the team's settings say, for the allocator's model choice.
+    pub fn team_models(&self) -> common::rewards::models::TeamModels {
+        common::rewards::models::TeamModels {
+            primary: self.primary_model.clone(),
+            heavy: self.heavy_model.clone(),
+            heavy_chosen: self.heavy_model_chosen,
+            review_strongest: self.review_route == ReviewRoute::Strongest,
+        }
+    }
+
+    /// Whether the team allows `model` for the review step (`review`) or the
+    /// implement step: the one place a strategy's model is checked again
+    /// before it runs.
+    pub fn allows(&self, model: &str, review: bool) -> bool {
+        use common::rewards::{event, models};
+        let agent = if review {
+            event::AGENT_REVIEWER
+        } else {
+            event::AGENT_CODER
+        };
+        models::guard(model, &models::allowed_models(agent, &self.team_models()))
+    }
+
+    /// The coder's model when the allocator's strategy chose one: only a
+    /// model the team allows runs; anything else falls back to the route.
+    pub fn implement_model_for<'a>(&'a self, chosen: Option<&'a str>, complexity: &str) -> &'a str {
+        match chosen.filter(|m| self.allows(m, false)) {
+            Some(m) => m,
+            None => self.implement_model_id(complexity),
+        }
     }
 
     /// The coder's model for a ticket of this complexity: simple tickets on
@@ -688,6 +732,7 @@ mod client_tests {
             heavy_model: heavy.into(),
             heavy_model_chosen: chosen,
             review_route: ReviewRoute::Strongest,
+            review_override: None,
             meter: common::usage::UsageMeter::memory("t").0,
             scope: Default::default(),
         }

@@ -50,6 +50,8 @@ Before CoderHelm can call a Claude model on Bedrock, someone in your company doe
 2. **Use case form.** The first time an account asks for an Anthropic model, Bedrock asks for a short description of how you will use it (**Submit use case details** on the same page). A person fills it in; it applies to every Anthropic model in the account.
 3. **Anthropic's terms (AWS Marketplace).** Each Anthropic model is offered through AWS Marketplace. Accepting its terms subscribes your account; this needs a user allowed to subscribe in Marketplace and a valid payment method on the account. It can take a few minutes to finish.
 
+Turn on both Claude Opus and Claude Sonnet, not one of them. The independent check of credited results is made by a separate Claude model in a clean context: Opus work is judged by Sonnet, and Sonnet and Haiku work by Opus. If the judge's model is not enabled, the call is refused, nothing is judged, and the Learning board says the check reads from what people and CI did alone. Teams can turn the judge off or set its small daily budget on the board.
+
 If a step is missing, every check (Setup, a switch, an update) names the model, says which step in one sentence, and links to the page. Then use **Check again**.
 
 ## Switch providers
