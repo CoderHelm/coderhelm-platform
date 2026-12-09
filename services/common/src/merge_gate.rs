@@ -52,7 +52,7 @@ pub const STATE_HEAD_MOVED: &str = "head_moved";
 /// updates its own PR's branch once (a resumable round on the run); the
 /// review of the new commit re-arms the gate. Otherwise a person resolves it.
 pub const STATE_CONFLICT: &str = "conflict";
-/// A Course deploy rule holds the merge: the ticket this pull request is for
+/// A Navigator deploy rule holds the merge: the ticket this pull request is for
 /// goes after another ticket's deploy, and that deploy is not met or not
 /// known. Nothing is wrong with the pull request; CoderHelm merges it when
 /// the deploy lands, and says what it waits on.

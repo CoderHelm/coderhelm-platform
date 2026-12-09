@@ -1,12 +1,12 @@
-//! Course, CoderHelm's project manager: the team's sprint (or board) with
+//! Navigator, CoderHelm's project manager: the team's sprint (or board) with
 //! where every ticket is, the order rules that hold work, what is stuck and
 //! what to do about it.
 //!
-//! - `GET /api/course?board=<project>&sprint=<id|active>`: the whole page.
-//! - `GET /api/course/item?key=ACME-12`: one ticket, with its rules.
-//! - `GET /api/course/boards`: the team's boards (Jira projects).
-//! - `POST /api/course/rules`, `DELETE /api/course/rules/:id`: order rules.
-//! - `POST /api/course/suggestions/:id/accept` and `/dismiss`.
+//! - `GET /api/navigator?board=<project>&sprint=<id|active>`: the whole page.
+//! - `GET /api/navigator/item?key=ACME-12`: one ticket, with its rules.
+//! - `GET /api/navigator/boards`: the team's boards (Jira projects).
+//! - `POST /api/navigator/rules`, `DELETE /api/navigator/rules/:id`: order rules.
+//! - `POST /api/navigator/suggestions/:id/accept` and `/dismiss`.
 //!
 //! One engine: the rules are `common::order_rules` (the plan's waits, a run's
 //! wait for a change, Jira "blocks" links and the people's own rules are all
@@ -832,7 +832,7 @@ pub async fn gather(
             read_at: t,
         };
         if let Err(e) = f.put_sprint(team, &snap).await {
-            warn!(team, error = %e, "Course: the sprint's tickets were not kept for the gates");
+            warn!(team, error = %e, "Navigator: the sprint's tickets were not kept for the gates");
         }
     }
     Ok(out("ok", String::new(), input))
@@ -1330,13 +1330,13 @@ pub async fn accept_value(
             .await?;
             Ok(json!({"done": true, "result": v, "message": format!("Started {ticket}.")}))
         }
-        // These change a ticket in Jira or need the person's own words; Course
+        // These change a ticket in Jira or need the person's own words; Navigator
         // doesn't change Jira statuses. It says where to do it.
         other => Ok(json!({
             "done": false,
             "action": other,
             "open": s.action.payload["href"].clone(),
-            "message": format!("{}: open the ticket to do it; Course doesn't change tickets in Jira.", s.action.label),
+            "message": format!("{}: open the ticket to do it; Navigator doesn't change tickets in Jira.", s.action.label),
         })),
     }
 }
@@ -1362,7 +1362,7 @@ pub async fn dismiss_value(
         .send()
         .await
         .map_err(|e| {
-            warn!(error = %e, "Course: dismissal not written");
+            warn!(error = %e, "Navigator: dismissal not written");
             refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong on our side. Try again.",
@@ -1373,7 +1373,7 @@ pub async fn dismiss_value(
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 
-/// GET /api/course
+/// GET /api/navigator
 pub async fn overview(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1382,7 +1382,7 @@ pub async fn overview(
     overview_value(&state, &claims, &p).await.map(Json)
 }
 
-/// GET /api/course/item
+/// GET /api/navigator/item
 pub async fn item(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1391,7 +1391,7 @@ pub async fn item(
     item_value(&state, &claims, &q).await.map(Json)
 }
 
-/// GET /api/course/boards
+/// GET /api/navigator/boards
 pub async fn boards(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1399,7 +1399,7 @@ pub async fn boards(
     boards_value(&state, &claims).await.map(Json)
 }
 
-/// POST /api/course/rules
+/// POST /api/navigator/rules
 pub async fn add_rule(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1414,7 +1414,7 @@ pub async fn add_rule(
     add_rule_value(&state, &claims, &body).await.map(Json)
 }
 
-/// DELETE /api/course/rules/:id
+/// DELETE /api/navigator/rules/:id
 pub async fn remove_rule(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1429,7 +1429,7 @@ pub async fn remove_rule(
     remove_rule_value(&state, &claims, &id).await.map(Json)
 }
 
-/// POST /api/course/suggestions/:id/accept
+/// POST /api/navigator/suggestions/:id/accept
 pub async fn accept(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1444,7 +1444,7 @@ pub async fn accept(
     accept_value(&state, &claims, &id).await.map(Json)
 }
 
-/// POST /api/course/suggestions/:id/dismiss
+/// POST /api/navigator/suggestions/:id/dismiss
 pub async fn dismiss(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,

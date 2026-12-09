@@ -2002,7 +2002,7 @@ async fn merge(
             return Ok(Next::Stop);
         }
     }
-    // Course: a deploy rule on this pull request's ticket holds the merge
+    // Navigator: a deploy rule on this pull request's ticket holds the merge
     // (and the queue entry) until the ticket it goes after is deployed. The
     // gate reads again on the slow timer and on every deploy event's check.
     if let Some(held) = super::order_gate::merge_hold(state, msg, github).await {

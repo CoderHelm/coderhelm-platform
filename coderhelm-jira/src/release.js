@@ -183,7 +183,7 @@ async function giveHandler(give) {
   return json(200, { given: { ok: true, key: req.key } });
 }
 
-// ── The team's sprint or board (CoderHelm's Course page) ────────────────────
+// ── The team's sprint or board (CoderHelm's Navigator page) ────────────────────
 
 /** One page of a JQL search, with each issue's changelog (when it entered its status). */
 async function searchPage(jql, ids, pageToken) {
@@ -224,7 +224,7 @@ async function hasOpenSprint(projects, ids) {
 }
 
 /**
- * The team's board for Course: the unfinished issues of the team's projects in
+ * The team's board for Navigator: the unfinished issues of the team's projects in
  * the open sprint (or one sprint by id), or, for a project with no sprints,
  * the unfinished issues on its board. One JQL, read-only, the scopes the app
  * already has. { kind: "auto" } tries the sprint first and falls back to the
@@ -313,7 +313,7 @@ async function readLinks(key) {
 }
 
 /**
- * "Blocks" link write (an order rule a person added in Course): `blocker`
+ * "Blocks" link write (an order rule a person added in Navigator): `blocker`
  * blocks `blocked`. Written once: a link already there is left as it is.
  * Uses the write scope the app already has, like "relates to".
  */
@@ -352,7 +352,7 @@ async function unlinkHandler(unlink) {
  * or { forge_secret, mine: { account_id?, email? } }
  * or { forge_secret, sprint: { account_id } }
  * or { forge_secret, give: { key, label, account_id } }
- * or { forge_secret, team_sprint: { projects, kind?, sprint_id? } } (Course's board)
+ * or { forge_secret, team_sprint: { projects, kind?, sprint_id? } } (Navigator's board)
  * or { forge_secret, team_sprint: { projects, boards: true } }
  * or { forge_secret, link: { blocker, blocked } } or { forge_secret, unlink: { blocker, blocked } }
  * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, links}] }

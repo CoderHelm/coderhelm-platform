@@ -167,7 +167,7 @@ pub async fn begin(
     usage.mark_recorded(&delta);
     info!(run_id, dependency = %dep.label(), "Waiting for another change to merge");
     // The wait is one kind of order rule: written beside the person's rules
-    // so Course shows it and refuses a rule that would close a loop with it.
+    // so Navigator shows it and refuses a rule that would close a loop with it.
     // The wait itself is unchanged whether or not this is written.
     if dep.rule_id.is_empty() {
         let now = chrono::Utc::now().timestamp();

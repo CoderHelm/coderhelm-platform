@@ -1,4 +1,4 @@
-//! yi. Course's order rules (invented tickets ACME-9 and ACME-12). A person
+//! yi. Navigator's order rules (invented tickets ACME-9 and ACME-12). A person
 //! says "ACME-12 starts after ACME-9 merges" and "ACME-12 is held until
 //! ACME-9 is in production". The order has to hold: a run that is about to
 //! start waits, the merge waits for the deploy, nothing starts or merges on
@@ -420,9 +420,9 @@ fn the_gates_sit_where_work_starts_and_merges() {
 fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     // MCP tools call the routes, as the person.
     for (tool, uri) in [
-        ("course_overview", "/api/course"),
-        ("course_item", "/api/course/item"),
-        ("course_add_rule", "/api/course/rules"),
+        ("navigator_overview", "/api/navigator"),
+        ("navigator_item", "/api/navigator/item"),
+        ("navigator_add_rule", "/api/navigator/rules"),
     ] {
         assert!(MCP.contains(&format!("name: \"{tool}\"")), "{tool}");
         assert!(MCP.contains(uri), "{uri}");

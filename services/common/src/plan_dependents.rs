@@ -22,7 +22,7 @@
 //!
 //! A task's wait is one kind of order rule (`crate::order_rules`, source
 //! `plan`): which tasks wait on a task is defined there, and the same wait is
-//! written there when the plan opens the task's ticket, so Course shows it
+//! written there when the plan opens the task's ticket, so Navigator shows it
 //! and refuses a rule that would close a loop with it. Releasing the task is
 //! still done here, on the task's own row, exactly as before.
 
@@ -208,7 +208,7 @@ pub async fn dependents_to_release(
         }
     };
     // Which tasks wait on this one is defined once, with the other orderings
-    // (`order_rules`), so Course's rules and a plan's agree.
+    // (`order_rules`), so Navigator's rules and a plan's agree.
     let tasks: Vec<String> =
         crate::order_rules::released_by(&store.plan_tasks(team, &plan_id).await?, &task_id);
     Ok((!tasks.is_empty()).then_some(Release {

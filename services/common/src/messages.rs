@@ -295,6 +295,39 @@ pub enum WorkerMessage {
     /// admin pressed Run now (`crate::skill_runs`).
     #[serde(rename = "skill_run")]
     SkillRun(crate::skill_runs::SkillRunMessage),
+    /// Read the plans and pull requests of a sprint's items for what they add
+    /// and use, and keep the facts by head (`crate::course_facts`).
+    #[serde(rename = "course_facts")]
+    CourseFacts(CourseFactsMessage),
+}
+
+/// One batch of items whose plan or pull request Navigator reads for facts.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CourseFactsMessage {
+    pub team_id: String,
+    pub installation_id: u64,
+    pub items: Vec<CourseFactsItem>,
+}
+
+/// One item to read: the ticket, and where its plan and pull request are.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CourseFactsItem {
+    /// The Jira key (`ACME-247`).
+    pub key: String,
+    /// The repository the item mainly changes (`owner/name`).
+    #[serde(default)]
+    pub repo: String,
+    /// Read the plan of the item's run (its `tasks.md` and `design.md`).
+    #[serde(default)]
+    pub plan: bool,
+    /// The item's pull request, with its head commit as the engine knows it:
+    /// an unchanged head is never read again.
+    #[serde(default)]
+    pub pr_repo: String,
+    #[serde(default)]
+    pub pr_number: u64,
+    #[serde(default)]
+    pub pr_head_sha: String,
 }
 
 /// One later check of an alert episode. A wait longer than SQS allows chains:
@@ -536,6 +569,7 @@ impl WorkerMessage {
             | WorkerMessage::AwsPermissionsSweep
             | WorkerMessage::HybridNameCheck
             | WorkerMessage::SupportSync
+            | WorkerMessage::CourseFacts(_)
             | WorkerMessage::AlertEpisodeCheck(_) => f::OTHER,
             WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
@@ -624,6 +658,7 @@ impl WorkerMessage {
             | WorkerMessage::HybridNameCheck
             | WorkerMessage::SupportSync
             | WorkerMessage::AlertEpisodeCheck(_)
+            | WorkerMessage::CourseFacts(_)
             | WorkerMessage::PluginTrigger(_)
             | WorkerMessage::PluginResults(_)
             | WorkerMessage::SkillRun(_) => None,

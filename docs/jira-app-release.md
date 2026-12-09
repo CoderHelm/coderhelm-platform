@@ -60,7 +60,7 @@ When a site is behind, the Integrations page's Jira row says which version it ru
 
 What each version lacks comes from `services/common/src/jira_app_features.json`: the first released version with each feature, from the app's git history and the version each release run deployed. Add a row when a release adds something a team would miss on an older site. The run summary reads the same table.
 
-Course (7.2.0) reads the team's whole sprint or board and writes "Blocks" links through the app's existing issues trigger (`team_sprint`, `link` and `unlink` in the request). It adds no web trigger and no scope, so it is a minor version every site receives by itself. A site still on an older version answers the sprint read without a `team_sprint` object, and Course says "Update the CoderHelm Jira app" instead of showing an empty sprint.
+Navigator (7.2.0) reads the team's whole sprint or board and writes "Blocks" links through the app's existing issues trigger (`team_sprint`, `link` and `unlink` in the request). It adds no web trigger and no scope, so it is a minor version every site receives by itself. A site still on an older version answers the sprint read without a `team_sprint` object, and Navigator says "Update the CoderHelm Jira app" instead of showing an empty sprint.
 
 These steps stay manual too:
 

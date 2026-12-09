@@ -94,7 +94,7 @@ export const EVENTS = [
 
 /**
  * Events a new app subscribes to that CoderHelm works without (security
- * fixes, and Course's deploy tracking): an app created before them is warned,
+ * fixes, and Navigator's deploy tracking): an app created before them is warned,
  * not failed.
  */
 export const OPTIONAL_EVENTS = ["dependabot_alert", "security_advisory", "deployment_status"];

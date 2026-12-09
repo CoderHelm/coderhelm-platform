@@ -1,4 +1,4 @@
-//! The Course page as data: stages, waves, the forecast and the answer the
+//! The Navigator page as data: stages, waves, the forecast and the answer the
 //! routes, the MCP tools and Chat all give.
 //!
 //! Pure: everything it needs is in [`Input`], which the gateway fills from
@@ -36,7 +36,7 @@ pub struct RawItem {
     pub blocked_by: Vec<String>,
 }
 
-/// One of the team's runs, as far as Course reads it.
+/// One of the team's runs, as far as Navigator reads it.
 #[derive(Debug, Clone, Default)]
 pub struct RunIn {
     pub ticket: String,

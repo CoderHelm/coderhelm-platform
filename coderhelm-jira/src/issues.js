@@ -209,7 +209,7 @@ function sprintFields(ids) {
   return [...base, ...[ids && ids.points, ids && ids.sprint].filter(Boolean)];
 }
 
-// ── The team's sprint or board (CoderHelm's Course page) ────────────────────
+// ── The team's sprint or board (CoderHelm's Navigator page) ────────────────────
 
 /** Pages one team read goes through, and issues per page: at most 200 issues. */
 const MAX_TEAM_PAGES = 4;
@@ -292,7 +292,7 @@ function sprintDetail(value) {
   return { ...base, start_date: String(raw.startDate || "") };
 }
 
-/** One issue of a team's board as Course reads it. */
+/** One issue of a team's board as Navigator reads it. */
 function teamIssueOf(raw, ids) {
   const base = sprintIssueOf(raw, ids);
   const f = (raw && raw.fields) || {};

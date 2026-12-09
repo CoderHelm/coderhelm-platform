@@ -1,4 +1,4 @@
-// Course reads a team's whole sprint or board and writes "Blocks" links through
+// Navigator reads a team's whole sprint or board and writes "Blocks" links through
 // the app's one existing issues trigger: no new web trigger and no new scope,
 // so this is a minor version every site receives by itself. Everything here is
 // invented (ACME).

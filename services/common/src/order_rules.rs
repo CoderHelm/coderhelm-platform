@@ -8,7 +8,7 @@
 //!   [`crate::change_wait`]);
 //! - a Jira "blocks" link between two tickets.
 //!
-//! Course adds the people's own rules (start after, deploy after, run in
+//! Navigator adds the people's own rules (start after, deploy after, run in
 //! parallel, run after the sprint is out). All of them are **rules** here,
 //! told apart by their [`Source`]. There is one definition of a rule, one
 //! cycle check, one way to ask whether a rule holds, and one gate that run
@@ -18,7 +18,7 @@
 //! rows are still read and still release their work the same way. They are
 //! also written here (new rows) and read from here (old rows are projected,
 //! see [`plan_rules`] and [`from_dependency`]), so a cycle across a plan task
-//! and a person's rule is refused, and the Course page shows one list.
+//! and a person's rule is refused, and the Navigator page shows one list.
 //!
 //! Storage: the settings table, `pk` = team, `sk` = `ORDER#<id>`, one JSON
 //! document per rule. A guard row (`ORDERVER`) carries a version that every
@@ -45,7 +45,7 @@ pub const MAX_RULES: usize = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// A person added it in Course, Chat or the MCP server.
+    /// A person added it in Navigator, Chat or the MCP server.
     Person,
     /// CoderHelm read the code and proposed it; binding once a person accepts.
     CoderhelmSuggested,

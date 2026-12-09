@@ -566,7 +566,7 @@ async fn route_event(
         "status" => handle_status(state, payload, installation_id, team_id).await,
         "repository" => handle_repository_event(state, payload, installation_id, team_id).await,
         "workflow_run" => handle_workflow_run(state, payload, installation_id, team_id).await,
-        // A deploy finished (Course): written down, waiting runs read again.
+        // A deploy finished (Navigator): written down, waiting runs read again.
         "deployment_status" => {
             super::course_hooks::on_deploy(state, payload, team_id, event_type).await;
             Ok(StatusCode::OK)
@@ -2122,7 +2122,7 @@ async fn handle_pull_request(
         return send_review_job(state, message, head, 0).await;
     }
 
-    // Course: a merge of any pull request is written down against the
+    // Navigator: a merge of any pull request is written down against the
     // tickets it finished, first, so the waiting runs read it below.
     if action == "closed" && payload["pull_request"]["merged"].as_bool() == Some(true) {
         super::course_hooks::on_merge(state, payload, team_id).await;
@@ -3925,7 +3925,7 @@ async fn handle_workflow_run(
     super::tests::enqueue_ingest(state, payload, installation_id, team_id).await;
     // A deploy CoderHelm started runs on any branch, its own or not.
     super::analytics::queue_deploy_run(state, payload, team_id).await;
-    // Any deploy workflow's success (a person's too): Course's deploy facts.
+    // Any deploy workflow's success (a person's too): Navigator's deploy facts.
     super::course_hooks::on_deploy(state, payload, team_id, "workflow_run").await;
 
     let wf = &payload["workflow_run"];

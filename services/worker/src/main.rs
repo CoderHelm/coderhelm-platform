@@ -961,6 +961,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::AlertEpisodeCheck(msg) => {
             passes::alert_episodes::run(&state, msg).await;
         }
+        models::WorkerMessage::CourseFacts(msg) => {
+            info!(team_id = %msg.team_id, items = msg.items.len(), "Navigator facts");
+            passes::course_facts::run(&state, msg).await;
+        }
         models::WorkerMessage::PluginSweep => {
             info!("Plugin source poll");
             if let Err(e) = passes::plugins::sweep(&state).await {

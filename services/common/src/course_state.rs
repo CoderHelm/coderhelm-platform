@@ -31,7 +31,7 @@ pub const DEPLOY_PREFIX: &str = "ORDERDEPLOY#";
 pub const CONTAINS_PREFIX: &str = "ORDERCONTAINS#";
 /// How long a kept compare answer stays.
 const CONTAINS_KEEP_SECS: i64 = 120 * 86_400;
-/// The sprint's tickets as Course last read them (one row per team).
+/// The sprint's tickets as Navigator last read them (one row per team).
 pub const SPRINT_SK: &str = "COURSE#SPRINT";
 /// How long a read of the sprint is trusted by a gate. Older: the sprint is
 /// not known, and a rule that needs it says so.
@@ -65,7 +65,7 @@ pub struct DeployMark {
     pub run_id: u64,
 }
 
-/// The sprint's tickets as Course last read them, kept so a gate that has no
+/// The sprint's tickets as Navigator last read them, kept so a gate that has no
 /// Jira of its own (a run about to start) can tell what "the rest of the
 /// sprint" is.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

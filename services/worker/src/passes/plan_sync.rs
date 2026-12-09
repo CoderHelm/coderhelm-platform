@@ -27,7 +27,7 @@ pub async fn refresh(state: &WorkerState, team_id: &str, plan_id: &str) {
 }
 
 /// The plan's task waits are order rules too (`common::order_rules`): written
-/// beside the people's rules so Course lists them and refuses a rule that
+/// beside the people's rules so Navigator lists them and refuses a rule that
 /// would close a loop with them. Best effort; the plan's own waiting does
 /// not depend on it.
 async fn sync_order_rules(state: &WorkerState, team_id: &str, plan_id: &str) {

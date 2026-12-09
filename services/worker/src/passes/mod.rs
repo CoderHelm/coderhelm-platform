@@ -1301,6 +1301,8 @@ pub(crate) mod code_map;
 mod completeness;
 pub mod conventions;
 pub mod conversation;
+/// Navigator: what each sprint item's plan and pull request add and use.
+pub mod course_facts;
 mod covering;
 mod cross_repo;
 pub mod customer_guard;
@@ -1384,7 +1386,7 @@ pub mod onboard;
 pub mod one_run;
 pub mod open_pr_choice;
 pub mod ops_tools;
-/// A run about to start, under the team's order rules (Course).
+/// A run about to start, under the team's order rules (Navigator).
 pub mod order_gate;
 pub mod outcome;
 pub mod outcome_learning;
@@ -1662,7 +1664,7 @@ pub async fn orchestrate_ticket(
         return Err(reason.into());
     }
 
-    // The team's order rules (Course): a ticket that starts after another
+    // The team's order rules (Navigator): a ticket that starts after another
     // change waits like any run waiting on a change, and goes on by itself.
     if !is_continuation && order_gate::hold(state, &msg, &run_id, &usage).await {
         return Ok(());
