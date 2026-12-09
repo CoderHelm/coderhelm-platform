@@ -38,6 +38,7 @@ const WEBHOOK: &str = include_str!("../../../../gateway/src/routes/github_webhoo
 const ORCHESTRATE: &str = include_str!("../mod.rs");
 const CHANGE_WAIT: &str = include_str!("../change_wait.rs");
 const AWAIT_MERGE: &str = include_str!("../await_merge.rs");
+const ORDER_GATE: &str = include_str!("../order_gate.rs");
 
 fn rule(subject: &str, kind: RuleKind, object: Option<&str>) -> Rule {
     let d = Draft {
@@ -443,4 +444,29 @@ fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     assert!(COURSE.contains("item_value(&state, &claims, &q).await.map(Json)"));
     // A suggestion's action comes from what CoderHelm computes, never from the request.
     assert!(COURSE.contains("let s = suggestion_by_id(state, claims, id).await?;"));
+}
+
+#[test]
+fn a_wait_that_could_not_be_written_is_no_wait_and_the_run_starts() {
+    // `begin` says whether the wait was written, and the gate answers with it.
+    assert!(CHANGE_WAIT.contains("dep: Dependency,\n    usage: &TokenUsage,\n) -> bool {"));
+    assert!(
+        ORDER_GATE.contains("super::change_wait::begin(state, msg, run_id, dep, usage).await\n}")
+    );
+}
+
+#[test]
+fn a_pull_requests_run_is_looked_for_page_by_page() {
+    // A filter applies after a page's limit: the run is read until it is found.
+    let f = ORDER_GATE
+        .split("async fn run_ticket_of_pr(")
+        .nth(1)
+        .unwrap();
+    let f = f.split("pub async fn merge_hold(").next().unwrap();
+    assert!(f.contains("set_exclusive_start_key("));
+    assert!(f.contains("last_evaluated_key()"));
+    assert!(
+        !f.contains(".ok()?"),
+        "a read that failed is logged, not swallowed"
+    );
 }

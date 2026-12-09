@@ -820,7 +820,12 @@ pub async fn gather(
     input.states = states;
 
     // The sprint's tickets are kept for the gates (a run about to start has no Jira).
-    if sprint_id.is_none() && input.sprint.is_some() {
+    if keep_sprint_snapshot(
+        sprint_id.as_deref(),
+        input.sprint.is_some(),
+        wanted.len(),
+        projects.len(),
+    ) {
         let snap = SprintSnapshot {
             keys: sprint_keys,
             done,
@@ -831,6 +836,18 @@ pub async fn gather(
         }
     }
     Ok(out("ok", String::new(), input))
+}
+
+/// Whether this read is the team's sprint, to be kept for the gates: the
+/// active sprint of every enabled project. A board filtered to one project,
+/// or a sprint someone picked by id, would drop the other tickets from it.
+fn keep_sprint_snapshot(
+    sprint_id: Option<&str>,
+    has_sprint: bool,
+    read_projects: usize,
+    enabled_projects: usize,
+) -> bool {
+    sprint_id.is_none() && has_sprint && read_projects == enabled_projects
 }
 
 fn merge_rules(mut stored: Vec<Rule>, legacy: Vec<Rule>) -> Vec<Rule> {
@@ -1221,7 +1238,10 @@ async fn suggestion_by_id(
         &course_view::cycle_times(&g.input.runs, &g.input.prs),
     );
     let proposed = b.infer(&facts);
-    course_view::visible_suggestions(&g.input, b.as_ref(), &facts, &proposed, now())
+    let now = now();
+    let stuck = course_view::stuck_of(&g.input, b.as_ref(), &facts, now);
+    course_view::suggestions_with_stuck(&g.input, b.as_ref(), &facts, &proposed, &stuck, now)
+        .0
         .into_iter()
         .find(|s| s.id == id)
         .ok_or_else(|| {
@@ -1437,4 +1457,25 @@ pub async fn dismiss(
         ));
     }
     dismiss_value(&state, &claims, &id).await.map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_sprint_snapshot;
+
+    #[test]
+    fn a_board_filtered_to_one_project_never_replaces_the_teams_sprint() {
+        // Two projects enabled, one board opened: not the team's sprint.
+        assert!(!keep_sprint_snapshot(None, true, 1, 2));
+        // Every project read, the active sprint: it is kept.
+        assert!(keep_sprint_snapshot(None, true, 2, 2));
+        // A single enabled project is the whole team.
+        assert!(keep_sprint_snapshot(None, true, 1, 1));
+    }
+
+    #[test]
+    fn a_picked_sprint_or_no_sprint_is_not_kept() {
+        assert!(!keep_sprint_snapshot(Some("41"), true, 2, 2));
+        assert!(!keep_sprint_snapshot(None, false, 2, 2));
+    }
 }

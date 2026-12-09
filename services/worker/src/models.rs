@@ -226,6 +226,7 @@ impl TokenUsage {
         let cost = call.cost_usd(model_id);
         self.cost_usd += cost;
         common::usage::note_run_spend(cost);
+        common::usage::note_run_tokens(call.uncached_input + call.output);
     }
 
     /// Add another usage's tokens and cost (tool calls are not merged).

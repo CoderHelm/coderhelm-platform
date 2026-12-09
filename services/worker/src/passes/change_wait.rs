@@ -116,14 +116,15 @@ async fn record(
 
 /// The run waits for `dep`: kept on the run (its page shows it), the
 /// ticket told once, the continuation kept for when it merges. Never a
-/// failure and never a plan-check failure.
+/// failure and never a plan-check failure. `false`: the wait could not be
+/// written, so the run is not waiting (the caller carries on with it).
 pub async fn begin(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
     mut dep: Dependency,
     usage: &TokenUsage,
-) {
+) -> bool {
     let earlier = record(state, &msg.team_id, run_id)
         .await
         .and_then(|r| Dependency::from_json(s(&r, cw::FIELD)));
@@ -161,7 +162,7 @@ pub async fn begin(
         .await;
     if let Err(e) = res {
         warn!(run_id, error = %e, "Could not set the run waiting for another change");
-        return;
+        return false;
     }
     usage.mark_recorded(&delta);
     info!(run_id, dependency = %dep.label(), "Waiting for another change to merge");
@@ -183,6 +184,7 @@ pub async fn begin(
         add_progress_note(state, &msg.team_id, run_id, &line).await;
         tell_ticket(state, msg, &line, "Waiting for another change").await;
     }
+    true
 }
 
 async fn tell_ticket(state: &WorkerState, msg: &TicketMessage, line: &str, title: &str) {

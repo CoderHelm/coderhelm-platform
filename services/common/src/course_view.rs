@@ -141,7 +141,9 @@ pub fn stage_of(category: &str, runs: &[&RunIn], prs: &[&PrIn], st: Option<&Item
             return Stage::Building;
         }
     }
-    if prs.is_empty() && runs.is_empty() && category == "done" {
+    // Jira says done and nothing is open, merged or running: done without
+    // code, even when a pull request was closed unmerged or a run ended.
+    if category == "done" {
         return Stage::DoneNoCode;
     }
     if category == "indeterminate" {
@@ -371,9 +373,9 @@ pub fn build(input: &Input, brain: &dyn CourseBrain, now: i64) -> Value {
     let cycle = cycle_times(&input.runs, &input.prs);
     let facts = facts_of(input, &cycle);
     let proposed = brain.infer(&facts);
-    let stuck = stuck_all(input, brain.stuck(&facts, now), &facts);
-    let mut suggestions = visible_suggestions(input, brain, &facts, &proposed, now);
-    let stuck_links = link_stuck(&stuck, &mut suggestions);
+    let stuck = stuck_of(input, brain, &facts, now);
+    let (suggestions, stuck_links) =
+        suggestions_with_stuck(input, brain, &facts, &proposed, &stuck, now);
 
     let sprint_keys: Vec<String> = input.raw.iter().map(|r| r.key.clone()).collect();
     let state_of = |k: &str| {
@@ -938,6 +940,59 @@ pub fn visible_suggestions(
     proposed: &[crate::course_model::ProposedRule],
     now: i64,
 ) -> Vec<Suggestion> {
+    let mut all = candidate_suggestions(input, brain, facts, proposed, now);
+    retain_undismissed(input, &mut all);
+    all
+}
+
+fn retain_undismissed(input: &Input, all: &mut Vec<Suggestion>) {
+    all.retain(|s| {
+        !input
+            .dismissed
+            .iter()
+            .any(|(id, fp)| *id == s.id && *fp == s.fingerprint)
+    });
+}
+
+/// The stuck rows: the brain's, and the tickets waiting on a stuck one.
+pub fn stuck_of(
+    input: &Input,
+    brain: &dyn CourseBrain,
+    facts: &CourseFacts,
+    now: i64,
+) -> Vec<Stuck> {
+    stuck_all(input, brain.stuck(facts, now), facts)
+}
+
+/// The suggestions a person can see, with the stuck rows' own actions among
+/// them (so a row's `suggestion_id` can be accepted or dismissed like any
+/// other), and for each stuck row the id of its suggestion. A stuck row whose
+/// suggestion was dismissed has none.
+pub fn suggestions_with_stuck(
+    input: &Input,
+    brain: &dyn CourseBrain,
+    facts: &CourseFacts,
+    proposed: &[crate::course_model::ProposedRule],
+    stuck: &[Stuck],
+    now: i64,
+) -> (Vec<Suggestion>, Vec<Option<String>>) {
+    let mut all = candidate_suggestions(input, brain, facts, proposed, now);
+    let links = link_stuck(stuck, &mut all);
+    retain_undismissed(input, &mut all);
+    let links = links
+        .into_iter()
+        .map(|l| l.filter(|id| all.iter().any(|s| s.id == *id)))
+        .collect();
+    (all, links)
+}
+
+fn candidate_suggestions(
+    input: &Input,
+    brain: &dyn CourseBrain,
+    facts: &CourseFacts,
+    proposed: &[crate::course_model::ProposedRule],
+    now: i64,
+) -> Vec<Suggestion> {
     let mut all = brain.suggest(facts, now);
     for p in proposed {
         let Some(draft) = proposed_draft(p) else {
@@ -985,12 +1040,6 @@ pub fn visible_suggestions(
             fingerprint,
         });
     }
-    all.retain(|s| {
-        !input
-            .dismissed
-            .iter()
-            .any(|(id, fp)| *id == s.id && *fp == s.fingerprint)
-    });
     all
 }
 
@@ -1450,6 +1499,43 @@ mod tests {
             build(&i, &StuckWithAction, NOW)["stuck"][0]["suggestion_id"],
             id.as_str()
         );
+    }
+
+    #[test]
+    fn a_stuck_rows_suggestion_is_found_by_the_route_and_a_dismissal_hides_it() {
+        let mut i = input(vec![raw("ACME-1", "indeterminate")]);
+        let cycle = cycle_times(&i.runs, &i.prs);
+        let facts = facts_of(&i, &cycle);
+        let stuck = stuck_of(&i, &StuckWithAction, &facts, NOW);
+        // The route reads the same set the page does: the stuck row's
+        // own suggestion is among it, so accepting its id is not a 404.
+        let (all, links) = suggestions_with_stuck(&i, &StuckWithAction, &facts, &[], &stuck, NOW);
+        let id = links[0].clone().unwrap();
+        assert!(all.iter().any(|s| s.id == id));
+        // Dismissed at its fingerprint: gone from the list, and the row no
+        // longer points at it.
+        let fp = all.iter().find(|s| s.id == id).unwrap().fingerprint.clone();
+        i.dismissed = vec![(id.clone(), fp)];
+        let (all, links) = suggestions_with_stuck(&i, &StuckWithAction, &facts, &[], &stuck, NOW);
+        assert!(all.iter().all(|s| s.id != id));
+        assert_eq!(links[0], None);
+        let v = build(&i, &StuckWithAction, NOW);
+        assert!(v["stuck"][0]["suggestion_id"].is_null());
+    }
+
+    #[test]
+    fn a_done_ticket_with_a_closed_unmerged_pull_request_is_done_without_code() {
+        let p = pr("acme/web", 7, "closed", &["ACME-1"]);
+        assert_eq!(
+            stage_of("done", &[], &[&p], None),
+            Stage::DoneNoCode,
+            "Jira says done and nothing is open, merged or running"
+        );
+        // A ticket that is not done in Jira stays to plan.
+        assert_eq!(stage_of("new", &[], &[&p], None), Stage::ToPlan);
+        // An open pull request still wins.
+        let open = pr("acme/web", 8, "open", &["ACME-1"]);
+        assert_eq!(stage_of("done", &[], &[&open], None), Stage::InReview);
     }
 
     #[test]

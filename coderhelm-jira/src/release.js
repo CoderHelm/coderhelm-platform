@@ -22,6 +22,7 @@ const {
   labelSteps,
   projectKeys,
   teamSprintJql,
+  openSprintProbeJql,
   teamIssueOf,
   teamFields,
   sprintDetail,
@@ -212,6 +213,16 @@ async function searchBounded(jql, ids) {
   return { ok: true, issues, truncated: true };
 }
 
+/** Whether any of the projects has an open sprint, whatever its issues' status. */
+async function hasOpenSprint(projects, ids) {
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jql: openSprintProbeJql(projects), maxResults: 1, fields: ["summary", ...(ids.sprint ? [ids.sprint] : [])] }),
+  });
+  return res.ok && (((await res.json()) || {}).issues || []).length > 0;
+}
+
 /**
  * The team's board for Course: the unfinished issues of the team's projects in
  * the open sprint (or one sprint by id), or, for a project with no sprints,
@@ -234,7 +245,11 @@ async function teamSprintHandler(req) {
   if (!read.ok) {
     return json(200, { issues: [], team_sprint: { found: false, why: `Jira answered ${read.status} to the sprint search` } });
   }
-  if (auto && read.issues.length === 0) {
+  // The board is read only when the projects have no open sprint. An open
+  // sprint with nothing left to do (all Done, or not filled yet), or a sprint
+  // asked for by id, is an empty sprint, never the whole backlog.
+  const bySprint = req.sprint_id !== undefined && req.sprint_id !== null && req.sprint_id !== "" && req.sprint_id !== "active";
+  if (auto && !bySprint && read.issues.length === 0 && !(await hasOpenSprint(projects, ids))) {
     kind = "kanban";
     jql = teamSprintJql(projects, kind, null);
     read = await searchBounded(jql, ids);
@@ -270,7 +285,7 @@ async function boardsHandler(req) {
     let name = key;
     const proj = await api.asApp().requestJira(route`/rest/api/3/project/${key}`).catch(() => null);
     if (proj && proj.ok) name = ((await proj.json()) || {}).name || key;
-    const jql = teamSprintJql([key], "scrum", null);
+    const jql = openSprintProbeJql([key]);
     const ids = await siteFields();
     const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
       method: "POST",

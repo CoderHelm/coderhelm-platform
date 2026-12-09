@@ -182,11 +182,24 @@ pub fn env_class(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `branch` is the repository's default branch (a `refs/heads/`
+/// prefix is allowed). A deploy of any other ref says nothing about what the
+/// default branch has shipped.
+fn on_default_branch(payload: &serde_json::Value, branch: &str) -> bool {
+    let default = payload["repository"]["default_branch"]
+        .as_str()
+        .unwrap_or("");
+    !default.is_empty() && branch.strip_prefix("refs/heads/").unwrap_or(branch) == default
+}
+
 /// What a `deployment_status` event says about a deploy: `(env, sha)` when it
-/// is a success to staging or production.
+/// is a success to staging or production of the default branch.
 pub fn deploy_from_status(payload: &serde_json::Value) -> Option<DeployMark> {
     let status = &payload["deployment_status"];
     if status["state"].as_str() != Some("success") {
+        return None;
+    }
+    if !on_default_branch(payload, payload["deployment"]["ref"].as_str().unwrap_or("")) {
         return None;
     }
     let env = env_class(
@@ -221,10 +234,7 @@ pub fn deploy_from_workflow_run(payload: &serde_json::Value) -> Option<DeployMar
     if !crate::deploy_stats::says_deploy(name) {
         return None;
     }
-    let default = payload["repository"]["default_branch"]
-        .as_str()
-        .unwrap_or("");
-    if run["head_branch"].as_str().unwrap_or("") != default || default.is_empty() {
+    if !on_default_branch(payload, run["head_branch"].as_str().unwrap_or("")) {
         return None;
     }
     let env = env_class(name)?;
@@ -1013,8 +1023,8 @@ mod tests {
     fn deploys_are_read_from_status_events_and_deploy_workflow_runs() {
         let status = json!({
             "deployment_status": {"state": "success", "environment": "Production", "created_at": "2026-12-01T10:00:00Z"},
-            "deployment": {"sha": "abc", "environment": "Production"},
-            "repository": {"full_name": "Acme/Api"}
+            "deployment": {"sha": "abc", "environment": "Production", "ref": "main"},
+            "repository": {"full_name": "Acme/Api", "default_branch": "main"}
         });
         let m = deploy_from_status(&status).unwrap();
         assert_eq!(
@@ -1024,6 +1034,14 @@ mod tests {
         let mut failed = status.clone();
         failed["deployment_status"]["state"] = json!("failure");
         assert!(deploy_from_status(&failed).is_none());
+        let mut feature = status.clone();
+        feature["deployment"]["ref"] = json!("feature/x");
+        assert!(
+            deploy_from_status(&feature).is_none(),
+            "a feature branch's deploy is not what the default branch shipped"
+        );
+        feature["deployment"]["ref"] = json!("refs/heads/main");
+        assert!(deploy_from_status(&feature).is_some());
         let mut preview = status.clone();
         preview["deployment_status"]["environment"] = json!("pr-42");
         assert!(

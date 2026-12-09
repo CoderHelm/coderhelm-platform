@@ -107,6 +107,7 @@ MAX_RUN_PASSES = 300
 MAX_RUN_CONTINUATIONS = 50
 MAX_RUN_WORKED_SECS = 57600
 MAX_RUN_SPEND_USD = 200.0
+MAX_RUN_TOKENS = 4000000
 ROUND_LABELS = {
     "ci_fix": "CI fix round",
     "review_fix": "review fix round",
@@ -523,6 +524,8 @@ def over_ceiling(run):
         except (TypeError, ValueError):
             return 0.0
 
+    if max(num("ceil_tokens"), num("tokens_in") + num("tokens_out")) > MAX_RUN_TOKENS:
+        return ("ceiling_tokens", f"the limit of {MAX_RUN_TOKENS // 1000000} million tokens of model use")
     if num("ceil_spend_usd") > MAX_RUN_SPEND_USD:
         return ("ceiling_spend", f"the limit of ${MAX_RUN_SPEND_USD:.0f} of model use")
     if num("ceil_worked_secs") > MAX_RUN_WORKED_SECS:
@@ -756,7 +759,7 @@ def handler(event, context):
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
-            "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, "
+            "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             + ", ".join(WAIT_FIELDS)
         ),
