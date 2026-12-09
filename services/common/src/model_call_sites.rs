@@ -299,7 +299,11 @@ const RECORDER_FILES: &[&str] = &[
 /// Problems in one file: it writes the usage counters or builds a call
 /// record on its own, outside the recorder.
 pub fn check_recorder(rel: &str, src: &str) -> Vec<String> {
-    if RECORDER_FILES.contains(&rel) || rel == "services/common/src/model_call_sites.rs" {
+    // The incident cases are test code from their first line.
+    if RECORDER_FILES.contains(&rel)
+        || rel == "services/common/src/model_call_sites.rs"
+        || rel.contains("/passes/incidents/")
+    {
         return Vec::new();
     }
     let mut lines: Vec<&str> = src.lines().collect();

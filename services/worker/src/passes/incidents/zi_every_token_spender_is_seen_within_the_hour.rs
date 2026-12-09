@@ -72,8 +72,14 @@ impl Env for Sim {
         }
         // The day so far: the hours since midnight (hour 0 is midnight).
         let mut today = BTreeMap::new();
+        let mut day_top: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
         for (_, rows) in hours.range(0..h) {
-            for (f, _, u) in rows {
+            for (f, s, u) in rows {
+                *day_top
+                    .entry(f.clone())
+                    .or_default()
+                    .entry(s.clone())
+                    .or_default() += u;
                 let e: &mut Spend = today
                     .entry(f.clone())
                     .or_insert(Spend { usd: 0.0, calls: 0 });
@@ -104,7 +110,15 @@ impl Env for Sim {
             past_same_hour: vec![],
             settings: self.settings.lock().unwrap().clone(),
             hour_top,
-            day_top: BTreeMap::new(),
+            day_top: day_top
+                .into_iter()
+                .map(|(f, m)| {
+                    let mut v: Vec<(String, f64, u64)> =
+                        m.into_iter().map(|(s, u)| (s, u, 1)).collect();
+                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    (f, v)
+                })
+                .collect(),
         }
     }
     async fn claim(&self, _team: &str, sk: &str, _ttl: u64) -> bool {
@@ -210,7 +224,7 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
     assert_eq!(first_notice, Some(10), "told within the hour after it started");
     let notices = sim.notices.lock().unwrap().clone();
     let first = &notices.iter().find(|n| n.1.starts_with("run ")).unwrap();
-    assert!(first.2.contains("run run_loop"), "names the run: {}", first.2);
+    assert!(first.2.contains("run loop $18.00"), "names the run: {}", first.2);
     assert!(first.2.contains(LINK), "links to the usage page");
     // The default ceiling is four times the usual day (floor $25): the third
     // loop hour crosses it and the feature is paused, once told.
