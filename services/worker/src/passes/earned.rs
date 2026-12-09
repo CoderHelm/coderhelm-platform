@@ -719,14 +719,32 @@ async fn check_independently(
     let decided = audit::decide_freeze(&d, &now_s, &was);
     if decided.frozen != was.frozen && st.set_freeze(team, &decided).await.is_ok() {
         report.frozen += usize::from(decided.frozen);
-        let sample = audit::weekly_sample(&recent);
-        email_admins(state, team, &decided, &d, &sample, true).await;
+        // Told once per freeze, and only when it starts: ending one is not
+        // something an admin must act on.
+        if decided.frozen
+            && st
+                .first_sight(team, &format!("frozen#{}", decided.since))
+                .await
+        {
+            let sample = audit::weekly_sample(&recent);
+            email_admins(state, team, &decided, &d, &sample, true).await;
+        }
     }
-    // The weekly sample, once a week.
-    if st.first_sight(team, &format!("digest#{week}")).await && !recent.is_empty() {
+    // The weekly sample, once a week, and only when something was checked and
+    // an outcome contradicted a credit.
+    if weekly_check_worth_sending(&d)
+        && !recent.is_empty()
+        && st.first_sight(team, &format!("digest#{week}")).await
+    {
         let sample = audit::weekly_sample(&recent);
         email_admins(state, team, &decided, &d, &sample, false).await;
     }
+}
+
+/// The weekly check is mailed only when results were checked and an outcome
+/// contradicted a credit: otherwise there is nothing for a person to do.
+fn weekly_check_worth_sending(d: &audit::Drift) -> bool {
+    d.checked > 0 && d.contradicted > 0
 }
 
 async fn admin_emails(state: &WorkerState, team: &str) -> Vec<String> {
@@ -947,6 +965,21 @@ fn first_json(text: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_weekly_check_is_not_mailed_when_nothing_was_checked_or_contradicted() {
+        let d = |checked, contradicted| audit::Drift {
+            judged: checked,
+            disagreed: 0,
+            contradicted,
+            checked,
+            rate: 0.0,
+            lower: 0.0,
+        };
+        assert!(!super::weekly_check_worth_sending(&d(0, 0)));
+        assert!(!super::weekly_check_worth_sending(&d(12, 0)));
+        assert!(super::weekly_check_worth_sending(&d(12, 2)));
+    }
+
     use super::*;
 
     #[test]
