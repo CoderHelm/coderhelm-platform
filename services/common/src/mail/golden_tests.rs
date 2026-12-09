@@ -14,6 +14,81 @@ const APP: &str = "https://helm.example.org";
 const HOST: &str = "helm.example.org";
 const RELAY_FROM: &str = "notifications@notify.coderhelm.com";
 
+/// The weekly check of credited results as the worker builds it: every
+/// result held up, or one was reverted, with or without budgets held.
+fn reward_case(one_failed: bool, frozen: bool) -> Value {
+    use crate::rewards::audit::Drift;
+    use crate::rewards::audit_mail::{weekly, Finding, Item};
+    use crate::rewards::earned::Freeze;
+    let it = |pr: u64, title: &str, agent: &str, finding| Item {
+        agent: agent.into(),
+        repo: "acme/web".into(),
+        pr,
+        title: title.into(),
+        page: if agent == "reviewer" {
+            format!("{APP}/reviewer/pr?repo=acme/web&pr={pr}")
+        } else {
+            format!("{APP}/runs/detail?id=r{pr}")
+        },
+        pull: format!("https://github.com/acme/web/pull/{pr}"),
+        finding,
+    };
+    let mut items = vec![
+        it(
+            214,
+            "Show the gift wrap option at checkout",
+            "coder",
+            Finding::Held,
+        ),
+        it(
+            219,
+            "Retry the webhook send on a timeout",
+            "reviewer",
+            Finding::Held,
+        ),
+    ];
+    let mut d = Drift {
+        judged: 12,
+        disagreed: 0,
+        outranked: 0,
+        contradicted: 0,
+        checked: 12,
+        rate: 0.0,
+        lower: 0.0,
+    };
+    if one_failed {
+        items.insert(
+            0,
+            it(
+                223,
+                "Cache the price lookup for a minute",
+                "coder",
+                Finding::Reverted,
+            ),
+        );
+        d.contradicted = if frozen { 9 } else { 1 };
+        d.checked = if frozen { 24 } else { 12 };
+    }
+    let freeze = if frozen {
+        Freeze {
+            frozen: true,
+            reason: "9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)".into(),
+            since: "2026-12-09T00:00:00Z".into(),
+        }
+    } else {
+        Freeze::default()
+    };
+    let (_, params) = weekly(
+        "Acme Books",
+        &d,
+        &freeze,
+        &items,
+        &format!("{APP}/learning/"),
+    )
+    .expect("something was checked");
+    Value::Object(params)
+}
+
 /// One email: a case name, its template and parameters, and the
 /// organization the install names.
 fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
@@ -62,15 +137,21 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "reward_check_all_held",
             "reward_check",
+            reward_case(false, false),
+            Some("Acme"),
+        ),
+        (
+            "reward_check_some_contradicted",
             "reward_check",
-            json!({"summary": "12 results were read again by a separate Claude model in a clean context; 1 disagreed with the credit and 0 had an outcome that contradicted it (8% of 12 checked).", "sample": "- run:r1 (coder, acme/web): the checker agreed.\n- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
+            reward_case(true, false),
             Some("Acme"),
         ),
         (
             "reward_frozen",
             "reward_frozen",
-            json!({"reason": "9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)", "sample": "- run:r2 (coder, acme/api): the checker disagreed.", "link": format!("{APP}/learning/")}),
+            reward_case(true, true),
             Some("Acme"),
         ),
         (

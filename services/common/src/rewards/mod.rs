@@ -18,6 +18,7 @@
 //! ([`changes`]). All records are per team ([`store`]).
 
 pub mod audit;
+pub mod audit_mail;
 pub mod bandit;
 pub mod brief;
 pub mod calibration;

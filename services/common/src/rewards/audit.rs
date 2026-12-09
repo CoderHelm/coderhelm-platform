@@ -220,6 +220,28 @@ pub struct Record {
     /// on a result like this is recorded but not counted as drift.
     #[serde(default)]
     pub outcome_stood: bool,
+    /// The pull request the result is about (0 when unknown).
+    #[serde(default)]
+    pub pr: u64,
+    /// What the later outcome was when it contradicted the credit:
+    /// `reverted`, `incident` or `closed` (empty otherwise).
+    #[serde(default)]
+    pub found: String,
+}
+
+impl Record {
+    /// The pull request number: the one kept, else the one a review's key
+    /// carries (`review:REVIEW#owner/repo#001005#time`).
+    pub fn pull_number(&self) -> u64 {
+        if self.pr > 0 {
+            return self.pr;
+        }
+        let parts: Vec<&str> = self.unit.split('#').collect();
+        if self.unit.starts_with("review:") && parts.len() >= 3 {
+            return parts[2].parse().unwrap_or(0);
+        }
+        0
+    }
 }
 
 /// How far credit and checks disagree.
@@ -328,45 +350,6 @@ pub fn weekly_sample(records: &[Record]) -> Vec<Record> {
     v
 }
 
-/// The email body for admins: the sample and the drift, in plain words.
-pub fn digest(team_name: &str, sample: &[Record], d: &Drift, freeze: &Freeze) -> (String, String) {
-    let subject = if freeze.frozen {
-        format!("CoderHelm budgets are held at 1x for {team_name}")
-    } else {
-        format!("CoderHelm weekly check of credited results for {team_name}")
-    };
-    let mut body = String::new();
-    if freeze.frozen {
-        body.push_str(&format!(
-            "Every budget factor is held at 1x since {}. {}.\n\n",
-            freeze.since, freeze.reason
-        ));
-    }
-    body.push_str(&format!(
-        "This week's check: {} results were read again by a separate Claude model in a clean context; {} \
-         disagreed with the credit and {} had an outcome that contradicted it ({:.0}% of {} \
-         checked).\n\nA sample to read:\n",
-        d.judged,
-        d.disagreed,
-        d.contradicted,
-        d.rate * 100.0,
-        d.checked
-    ));
-    for r in sample {
-        let verdict = match (r.judge_agrees, r.outcome_contradicts) {
-            (Some(false), _) => "the checker disagreed",
-            (_, true) => "the outcome contradicted the credit",
-            (Some(true), _) => "the checker agreed",
-            _ => "not judged",
-        };
-        body.push_str(&format!(
-            "- {} ({}, {}): {}. {}\n",
-            r.unit, r.agent, r.repo, verdict, r.reason
-        ));
-    }
-    (subject, body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +369,8 @@ mod tests {
             worker_model: "claude-sonnet-5-5".into(),
             reason: "reason".into(),
             outcome_stood: false,
+            pr: 0,
+            found: String::new(),
         }
     }
 
@@ -562,16 +547,5 @@ mod tests {
         let s = weekly_sample(&recs);
         assert_eq!(s.len(), WEEKLY_SAMPLE);
         assert_eq!(s[0].unit, "run:99");
-        let (subject, body) = digest("Acme", &s, &drift(&recs), &Freeze::default());
-        assert!(subject.contains("weekly check"));
-        assert!(body.contains("the checker disagreed"));
-        let frozen = Freeze {
-            frozen: true,
-            reason: "x".into(),
-            since: "2026-12-09".into(),
-        };
-        let (subject, body) = digest("Acme", &s, &drift(&recs), &frozen);
-        assert!(subject.contains("held at 1x"));
-        assert!(body.contains("held at 1x since 2026-12-09"));
     }
 }

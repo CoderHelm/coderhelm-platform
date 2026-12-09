@@ -16,7 +16,7 @@ A self-hosted install sends the emails it needs, and nothing else until you turn
 | Team invites | Essential | The only way an invited person learns how to join. |
 | Plugin approval requests | Essential | A named approver must approve a plugin draft before it publishes. |
 | Knowledge source sign-in alerts | Essential | Tells admins a knowledge source stopped syncing. |
-| Weekly check of credited results | Essential | Tells admins how a random tenth of credited results held up when read again by a separate Claude model in a clean context. |
+| Weekly check of credited results | Essential | Tells admins how a random tenth of credited results held up when read again by a separate Claude model in a clean context, listing each pull request checked with links and what was found. It is not sent in a week when nothing was checked. |
 | Agent budgets held at their base | Essential | Tells admins that every agent runs on its base budget because credit and outcomes drifted apart. |
 | Token limit warnings | Essential | Tells the team at 80% and 95% of a monthly limit, once each a month, with the day it runs out at this pace, and when it is reached. Runs that reach it pause and go on by themselves. Each person can turn these off. |
 | Support ticket updates | Essential | Replies and status changes on tickets someone filed. |

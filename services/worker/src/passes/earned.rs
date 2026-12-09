@@ -23,7 +23,9 @@ use crate::models::TokenUsage;
 use crate::WorkerState;
 use common::rewards::event::{self as rev, RewardEvent, RewardKind};
 use common::rewards::store::Store;
-use common::rewards::{audit, brief, changes, earned, earned_store, ledger, strategies};
+use common::rewards::{
+    audit, audit_mail, brief, changes, earned, earned_store, ledger, strategies,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
@@ -462,7 +464,10 @@ async fn record_hand_backs(
             .query()
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :t")
-            .filter_expression("attribute_exists(earned_agent) AND attribute_exists(waiting_on)")
+            .filter_expression(
+                "attribute_exists(earned_agent) AND (attribute_exists(waiting_on) OR \
+                 attribute_exists(earned_stop_at))",
+            )
             .expression_attribute_values(":t", Av::S(team.to_string()))
             .set_exclusive_start_key(start.take())
             .send()
@@ -471,9 +476,14 @@ async fn record_hand_backs(
             break;
         };
         for i in page.items() {
-            let handed = common::run_wait::WaitingOn::of_item(i)
-                .map(|w| !w.handback.is_empty())
-                .unwrap_or(false);
+            // A run that stopped to ask a person, or that stopped at the
+            // budget it earned, handed its work back: neither is a result of
+            // the strategy, for or against it.
+            let at_budget = i.contains_key("earned_stop_at");
+            let handed = at_budget
+                || common::run_wait::WaitingOn::of_item(i)
+                    .map(|w| !w.handback.is_empty())
+                    .unwrap_or(false);
             if !handed {
                 continue;
             }
@@ -505,7 +515,11 @@ async fn record_hand_backs(
                 &format!("handed_back#{run}"),
             )
             .with_repo(&format!("{}/{}", s("repo_owner"), s("repo_name")), 0)
-            .with_detail("Stopped and asked a person")
+            .with_detail(if at_budget {
+                "Stopped at its earned budget and handed back what is done and what is left"
+            } else {
+                "Stopped and asked a person"
+            })
             .with_source("worker:hand_back")
             .with_cost(n("cost_usd"))
             .with_tokens((n("tokens_in") + n("tokens_out")) as u64);
@@ -717,6 +731,23 @@ async fn ask_judge(
     .ok()
 }
 
+/// What contradicted a credit, from the unit's own events: `reverted`,
+/// `incident` or `closed`.
+fn found_of(events: &[RewardEvent], unit: &str) -> &'static str {
+    let has = |k: RewardKind| {
+        events
+            .iter()
+            .any(|e| ledger::unit_of(e) == unit && e.counts() && e.kind == Some(k))
+    };
+    if has(RewardKind::PrReverted) {
+        "reverted"
+    } else if has(RewardKind::IncidentLinked) {
+        "incident"
+    } else {
+        "closed"
+    }
+}
+
 /// Dollars the judge's feature spent today, from the usage rows.
 async fn judge_spent_today(
     state: &WorkerState,
@@ -780,6 +811,12 @@ async fn check_independently(
             outcome_contradicts: false,
             outcome_checked: r.settlement.state == ledger::State::Settled,
             outcome_stood: false,
+            pr: events
+                .iter()
+                .find(|e| ledger::unit_of(e) == r.unit && e.pr > 0)
+                .map(|e| e.pr)
+                .unwrap_or(0),
+            found: String::new(),
             judge_model: String::new(),
             worker_model,
             reason: String::new(),
@@ -804,8 +841,12 @@ async fn check_independently(
                 rec.outcome_checked = true;
                 rec.outcome_contradicts = rec.credited > 0.0 && r.settlement.value <= 0.0;
                 rec.outcome_stood = r.settlement.value > 0.0;
-                if rec.outcome_contradicts && rec.reason.is_empty() {
-                    rec.reason = "credited at merge, then reverted or tied to an incident".into();
+                if rec.outcome_contradicts {
+                    rec.found = found_of(events, &rec.unit).into();
+                    if rec.reason.is_empty() {
+                        rec.reason =
+                            "credited at merge, then reverted or tied to an incident".into();
+                    }
                 }
             }
         }
@@ -881,13 +922,11 @@ async fn check_independently(
     let decided = audit::decide_freeze(&d, &now_s, &was);
     if decided.frozen != was.frozen && st.set_freeze(team, &decided).await.is_ok() {
         report.frozen += usize::from(decided.frozen);
-        let sample = audit::weekly_sample(&recent);
-        email_admins(state, team, &decided, &d, &sample, true).await;
+        email_admins(state, team, &decided, &d, &recent).await;
     }
-    // The weekly sample, once a week.
-    if st.first_sight(team, &format!("digest#{week}")).await && !recent.is_empty() {
-        let sample = audit::weekly_sample(&recent);
-        email_admins(state, team, &decided, &d, &sample, false).await;
+    // The weekly sample, once a week, and only when something was checked.
+    if d.checked > 0 && st.first_sight(team, &format!("digest#{week}")).await {
+        email_admins(state, team, &decided, &d, &recent).await;
     }
 }
 
@@ -930,57 +969,131 @@ async fn admin_emails(state: &WorkerState, team: &str) -> Vec<String> {
     out
 }
 
+/// What a checked result is called and where it lives: the pull request's
+/// title and number, its CoderHelm page and its GitHub address.
+async fn item_of(
+    state: &WorkerState,
+    team: &str,
+    app: &str,
+    r: &audit::Record,
+) -> audit_mail::Item {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let pr = r.pull_number();
+    let (mut title, mut page) = (String::new(), String::new());
+    if let Some(run) = r.unit.strip_prefix("run:") {
+        let run = run.split(':').next().unwrap_or("");
+        page = format!("{app}/runs/detail?id={run}");
+        if let Some(item) = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", Av::S(team.to_string()))
+            .key("run_id", Av::S(run.to_string()))
+            .send()
+            .await
+            .ok()
+            .and_then(|o| o.item)
+        {
+            let s = |k: &str| {
+                item.get(k)
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            title = s("title");
+        }
+    } else if let Some(sk) = r.unit.strip_prefix("review:") {
+        if pr > 0 {
+            page = format!("{app}/reviewer/pr?repo={}&pr={pr}", r.repo);
+        }
+        if let Some(item) = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", Av::S(team.to_string()))
+            .key("sk", Av::S(sk.to_string()))
+            .send()
+            .await
+            .ok()
+            .and_then(|o| o.item)
+        {
+            title = item
+                .get("pr_title")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+    audit_mail::Item {
+        agent: r.agent.clone(),
+        repo: r.repo.clone(),
+        pr,
+        title,
+        page,
+        pull: if pr > 0 && !r.repo.is_empty() {
+            format!("https://github.com/{}/pull/{pr}", r.repo)
+        } else {
+            String::new()
+        },
+        finding: audit_mail::finding_of(r),
+    }
+}
+
+/// Mails the admins the check of credited results as the standard
+/// CoderHelm email (`reward_check`, or `reward_frozen` when drift holds
+/// budgets). Nothing is built when nothing was checked.
 async fn email_admins(
     state: &WorkerState,
     team: &str,
     freeze: &earned::Freeze,
     d: &audit::Drift,
-    sample: &[audit::Record],
-    frozen_now: bool,
+    recent: &[audit::Record],
 ) {
-    use common::mail::templates::fit;
     let app = common::public_urls::app_url(&state.config.stage);
-    let (subject, body) = audit::digest("your team", sample, d, freeze);
-    let sample_text: String = body
-        .split("A sample to read:\n")
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
-    let summary = body
-        .split("A sample to read:")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let (template, params) = if frozen_now && freeze.frozen {
-        (
-            "reward_frozen",
-            serde_json::json!({
-                "reason": fit(&freeze.reason, 1500),
-                "sample": fit(&sample_text, 3000),
-                "link": format!("{app}/learning/"),
-            }),
-        )
-    } else {
-        (
-            "reward_check",
-            serde_json::json!({
-                "summary": fit(&summary, 1500),
-                "sample": fit(&sample_text, 3000),
-                "link": format!("{app}/learning/"),
-            }),
-        )
+    // Only results that were really checked are named, the ones that did
+    // not hold first.
+    let checked: Vec<audit::Record> = recent
+        .iter()
+        .filter(|r| r.judge_agrees.is_some() || r.outcome_checked || r.outcome_contradicts)
+        .cloned()
+        .collect();
+    let mut items = Vec::new();
+    for r in audit::weekly_sample(&checked)
+        .iter()
+        .take(common::mail::templates::CHECK_MAX)
+    {
+        items.push(item_of(state, team, &app, r).await);
+    }
+    let team_name = match super::weekly_summary::team_name(state, team).await {
+        n if n.trim().is_empty() => "Your team".to_string(),
+        n => n,
     };
+    let Some((template, params)) =
+        audit_mail::weekly(&team_name, d, freeze, &items, &format!("{app}/learning/"))
+    else {
+        return;
+    };
+    let host = common::public_urls::host_of(&app).to_string();
+    let Ok((t, v)) =
+        common::mail::templates::check(template, &params, std::slice::from_ref(&host), false)
+    else {
+        warn!(
+            team_id = team,
+            "The reward check email did not pass its own template check"
+        );
+        return;
+    };
+    let email = common::mail::templates::render(t, &v, &host, None, None);
     for to in admin_emails(state, team).await {
         let mail = common::mail::Mail {
             kind: template.into(),
             to: to.clone(),
             template,
-            params: params.as_object().cloned().unwrap_or_default(),
+            params: params.clone(),
             ses: common::mail::SesBody::Simple {
-                subject: subject.clone(),
-                text: body.clone(),
-                html: None,
+                subject: email.subject.clone(),
+                text: email.text.clone(),
+                html: Some(email.html.clone()),
                 headers: vec![],
             },
         };
