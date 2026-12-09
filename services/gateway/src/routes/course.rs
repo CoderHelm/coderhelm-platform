@@ -1115,14 +1115,16 @@ pub async fn stuck_for_foryou(
     claims: &Claims,
 ) -> Vec<common::course_stuck::StuckDetail> {
     // For you loads often and every load would read the board, 90 days of
-    // history and the stored facts: the team's answer is kept for a short
-    // while and shared by everyone on the team who opens For you.
-    if let Some(kept) = stuck_kept(&claims.team_id, now()) {
+    // history and the stored facts: the answer is kept for a short
+    // while per person (the answer is built for who is asking: their role and
+    // their Jira link decide what they may act on).
+    let who = format!("{}|{}", claims.team_id, super::foryou_link::user_of(claims));
+    if let Some(kept) = stuck_kept(&who, now()) {
         return kept;
     }
     match read_answer(state, claims, &Params::default(), false).await {
         Ok(a) => {
-            keep_stuck(&claims.team_id, a.stuck.clone(), now());
+            keep_stuck(&who, a.stuck.clone(), now());
             a.stuck
         }
         Err(_) => Vec::new(),
@@ -1848,10 +1850,12 @@ pub async fn dismiss(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn for_you_shares_a_teams_stuck_work_for_a_short_while() {
-        let team = "team-keep-test";
+    fn for_you_keeps_a_persons_stuck_work_for_a_short_while() {
+        let team = "team-keep-test|user-a";
         assert!(stuck_kept(team, 1_000).is_none());
         keep_stuck(team, Vec::new(), 1_000);
+        // Another person of the same team has their own answer.
+        assert!(stuck_kept("team-keep-test|user-b", 1_001).is_none());
         assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS - 1).is_some());
         assert!(stuck_kept(team, 1_000 + STUCK_KEPT_SECS).is_none());
         assert!(stuck_kept("another-team", 1_001).is_none());
