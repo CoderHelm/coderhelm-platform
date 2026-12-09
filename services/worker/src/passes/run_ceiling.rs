@@ -571,7 +571,7 @@ pub async fn worked<F: std::future::Future>(
             sig.hit.notified().await;
             let run_id = common::usage::current_run();
             if let (Some(team), false) = (team.as_deref(), run_id.is_empty()) {
-                super::earned::hand_back_at_budget(state, team, &run_id).await;
+                Box::pin(super::earned::hand_back_at_budget(state, team, &run_id)).await;
             }
             sig.ack.notify_one();
             std::future::pending::<()>().await
