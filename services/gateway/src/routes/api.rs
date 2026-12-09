@@ -6050,7 +6050,22 @@ pub async fn get_budget(
         error!("Failed to fetch token limit: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    Ok(Json(budget_json(&limits)))
+    let mut body = budget_json(&limits);
+    // The team's limits for one run (their defaults until set).
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&claims.team_id))
+        .key("sk", attr_s(common::token_limits::SETTINGS_SK))
+        .send()
+        .await
+        .ok();
+    let run = common::run_limits::RunLimits::from_item(item.as_ref().and_then(|i| i.item()));
+    body[common::run_limits::FIELD_RUN_TOKENS] = json!(run.run_tokens);
+    body[common::run_limits::FIELD_DAY_TOKENS] = json!(run.day_tokens);
+    body[common::run_limits::FIELD_STALE_DAYS] = json!(run.stale_days);
+    Ok(Json(body))
 }
 
 /// The limits body: each of the three limits (0 = no limit). A team still on
@@ -6091,6 +6106,71 @@ pub async fn update_budget(
     Json(body): Json<Value>,
 ) -> Result<StatusCode, StatusCode> {
     claims.require_role(3)?; // admin or owner
+                             // The limits for one run: set, or back to their defaults with 0 or null.
+    if common::run_limits::RunLimits::in_body(&body) {
+        let mut set: Vec<(&str, u64)> = Vec::new();
+        let mut unset: Vec<&str> = Vec::new();
+        for field in [
+            common::run_limits::FIELD_RUN_TOKENS,
+            common::run_limits::FIELD_DAY_TOKENS,
+            common::run_limits::FIELD_STALE_DAYS,
+        ] {
+            match body.get(field) {
+                None => {}
+                Some(Value::Null) => unset.push(field),
+                Some(v) => match v.as_u64() {
+                    Some(0) => unset.push(field),
+                    Some(n) => set.push((field, n)),
+                    None => return Err(StatusCode::BAD_REQUEST),
+                },
+            }
+        }
+        let mut expr = String::new();
+        if !set.is_empty() {
+            expr.push_str("SET ");
+            expr.push_str(
+                &set.iter()
+                    .enumerate()
+                    .map(|(i, (f, _))| format!("{f} = :v{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if !unset.is_empty() {
+            if !expr.is_empty() {
+                expr.push(' ');
+            }
+            expr.push_str("REMOVE ");
+            expr.push_str(&unset.join(", "));
+        }
+        if !expr.is_empty() {
+            let mut req = state
+                .dynamo
+                .update_item()
+                .table_name(&state.config.settings_table_name)
+                .key("pk", attr_s(&claims.team_id))
+                .key("sk", attr_s(common::token_limits::SETTINGS_SK))
+                .update_expression(expr);
+            for (i, (_, n)) in set.iter().enumerate() {
+                req = req.expression_attribute_values(
+                    format!(":v{i}"),
+                    aws_sdk_dynamodb::types::AttributeValue::N(n.to_string()),
+                );
+            }
+            req.send().await.map_err(|e| {
+                error!("Failed to update the run limits: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        }
+        // A body with only these: the monthly limits are left as they are.
+        let monthly = common::token_limits::LimitKind::ALL
+            .iter()
+            .any(|k| body.get(k.field()).is_some())
+            || body.get("max_tokens").is_some();
+        if !monthly {
+            return Ok(StatusCode::OK);
+        }
+    }
     let parsed = common::token_limits::parse_new_limits(&body).map_err(|bad| {
         warn!(field = bad.0, "Rejected token limit: not a whole number");
         StatusCode::BAD_REQUEST

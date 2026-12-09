@@ -205,6 +205,10 @@ pub struct Totals {
     /// New input plus output tokens, the larger of what messages added as
     /// they ended (`ceil_tokens`) and what the run record's usage holds.
     pub tokens: u64,
+    /// New input plus output tokens the run used today (UTC).
+    pub day_tokens: u64,
+    /// The team's limits for its runs (the defaults until read).
+    pub limits: common::run_limits::RunLimits,
 }
 
 /// Which ceiling a run is over.
@@ -215,6 +219,7 @@ pub enum Over {
     WorkedTime,
     Spend,
     Tokens,
+    DayTokens,
 }
 
 impl Over {
@@ -226,10 +231,17 @@ impl Over {
             Over::WorkedTime => "ceiling_worked_time",
             Over::Spend => "ceiling_spend",
             Over::Tokens => "ceiling_tokens",
+            Over::DayTokens => "ceiling_day_tokens",
         }
     }
 
+    #[cfg(test)]
     pub fn reason(self) -> String {
+        Self::reason_with(self, &common::run_limits::RunLimits::default())
+    }
+
+    /// The reason with the team's own numbers.
+    pub fn reason_with(self, l: &common::run_limits::RunLimits) -> String {
         let what = match self {
             Over::Passes => format!("it reached the limit of {MAX_RUN_PASSES} steps of work"),
             Over::Continuations => {
@@ -243,10 +255,19 @@ impl Over {
             Over::Tokens => {
                 return format!(
                     "CoderHelm stopped this run: across all its rounds, reviews and resumes it used \
-                     {} million tokens, the most one run may, and nothing further runs on it until \
+                     {:.1} million tokens, the most one run may, and nothing further runs on it until \
                      a person acts. Everything it did is on its branch and pull request. Press Retry \
                      on the run to start it again from there.",
-                    MAX_RUN_TOKENS / 1_000_000
+                    l.run_tokens as f64 / 1_000_000.0
+                );
+            }
+            Over::DayTokens => {
+                return format!(
+                    "CoderHelm stopped this run: it used {:.1} million tokens today, the most one \
+                     run may in a day, and nothing further runs on it until a person acts. \
+                     Everything it did is on its branch and pull request. Press Retry on the run \
+                     to start it again from there.",
+                    l.day_tokens as f64 / 1_000_000.0
                 );
             }
         };
@@ -260,8 +281,11 @@ impl Over {
 impl Totals {
     /// Whether this run is over its ceiling.
     pub fn over(&self) -> Option<Over> {
-        if self.tokens > MAX_RUN_TOKENS {
+        if self.tokens > self.limits.run_tokens {
             return Some(Over::Tokens);
+        }
+        if self.day_tokens > self.limits.day_tokens {
+            return Some(Over::DayTokens);
         }
         if self.spend_usd > MAX_RUN_SPEND_USD {
             return Some(Over::Spend);
@@ -278,7 +302,10 @@ impl Totals {
         None
     }
 
-    pub fn from_item(item: &std::collections::HashMap<String, AttributeValue>) -> Self {
+    pub fn from_item(
+        item: &std::collections::HashMap<String, AttributeValue>,
+        limits: common::run_limits::RunLimits,
+    ) -> Self {
         let n = |k: &str| -> f64 {
             item.get(k)
                 .and_then(|v| v.as_n().ok())
@@ -291,12 +318,25 @@ impl Totals {
             worked_secs: n("ceil_worked_secs") as u64,
             spend_usd: n("ceil_spend_usd"),
             tokens: (n("ceil_tokens") as u64).max(n("tokens_in") as u64 + n("tokens_out") as u64),
+            day_tokens: if item
+                .get("ceil_day")
+                .and_then(|v| v.as_s().ok())
+                .is_some_and(|d| *d == today())
+            {
+                n("ceil_day_tokens") as u64
+            } else {
+                0
+            },
+            limits,
         }
     }
 
     /// Tokens left, never below nothing.
     pub fn tokens_left(&self) -> u64 {
-        MAX_RUN_TOKENS.saturating_sub(self.tokens)
+        self.limits
+            .run_tokens
+            .saturating_sub(self.tokens)
+            .min(self.limits.day_tokens.saturating_sub(self.day_tokens))
     }
 
     /// What is left to spend, never below nothing.
@@ -354,12 +394,21 @@ impl EntryGate for DynamoGate<'_> {
             return;
         };
         let state = self.state;
-        super::run_guard::record_stop(state, team_id, run_id, over.code(), &over.reason()).await;
-        // The token ceiling is a person's to lift, and nothing wakes the run.
-        // The decision is the judge's rule path (`cannot_proceed`: recorded,
-        // no model call): going on is impossible, so it holds.
-        if over == Over::Tokens {
-            let reason = over.reason();
+        let limits = load_limits(state, team_id).await;
+        super::run_guard::record_stop(
+            state,
+            team_id,
+            run_id,
+            over.code(),
+            &over.reason_with(&limits),
+        )
+        .await;
+        // The token ceiling is a person's to lift: no judge weighs it (a
+        // judge call is itself a model call), and nothing wakes the run.
+        if matches!(over, Over::Tokens | Over::DayTokens) {
+            // The decision is the judge's rule path (`cannot_proceed`:
+            // recorded, no model call): going on is impossible, so it holds.
+            let reason = over.reason_with(&limits);
             let judged = super::stop_judge::cannot_proceed(
                 state,
                 team_id,
@@ -389,6 +438,12 @@ impl EntryGate for DynamoGate<'_> {
     }
 }
 
+/// The run record's fields a `Totals` is read from: every reader of a run's
+/// counts (this entry guard and the run guard) asks for all of them, so none
+/// reads a day count of nothing.
+pub(crate) const TOTALS_FIELDS: &str = "ceil_passes, ceil_continuations, ceil_worked_secs, \
+     ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens";
+
 pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<Totals> {
     match state
         .dynamo
@@ -396,17 +451,45 @@ pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Op
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .projection_expression(
-            "ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, \
-             tokens_in, tokens_out",
-        )
+        .projection_expression(TOTALS_FIELDS)
         .send()
         .await
     {
-        Ok(out) => out.item().map(Totals::from_item),
+        Ok(out) => match out.item() {
+            Some(item) => Some(Totals::from_item(item, load_limits(state, team_id).await)),
+            None => None,
+        },
         Err(e) => {
             warn!(run_id, error = %e, "Run ceiling: could not read the run");
             None
+        }
+    }
+}
+
+/// The date the day's token count is kept under.
+fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// The team's limits for its runs: the defaults, or what its settings
+/// item says. A read that fails keeps the defaults.
+pub(crate) async fn load_limits(
+    state: &WorkerState,
+    team_id: &str,
+) -> common::run_limits::RunLimits {
+    match state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(common::token_limits::SETTINGS_SK))
+        .send()
+        .await
+    {
+        Ok(out) => common::run_limits::RunLimits::from_item(out.item()),
+        Err(e) => {
+            warn!(team_id, error = %e, "Run ceiling: could not read the team's run limits");
+            common::run_limits::RunLimits::default()
         }
     }
 }
@@ -422,14 +505,14 @@ pub async fn worked<F: std::future::Future>(
     let run = message
         .run_ref()
         .map(|(t, r)| (t.to_string(), r.to_string()));
-    let (left, tokens_left) = match &run {
-        Some((t, r)) => load(state, t, r)
-            .await
-            .map_or((MAX_RUN_SPEND_USD, MAX_RUN_TOKENS), |t| {
-                (t.spend_left(), t.tokens_left())
-            }),
-        None => (MAX_RUN_SPEND_USD, MAX_RUN_TOKENS),
+    let loaded = match &run {
+        Some((t, r)) => load(state, t, r).await,
+        None => None,
     };
+    let limits = loaded.as_ref().map(|t| t.limits).unwrap_or_default();
+    let (left, tokens_left) = loaded.map_or((MAX_RUN_SPEND_USD, MAX_RUN_TOKENS), |t| {
+        (t.spend_left(), t.tokens_left())
+    });
     let id = ulid::Ulid::new().to_string();
     let started = now_epoch();
     if let Some((t, r)) = &run {
@@ -445,7 +528,7 @@ pub async fn worked<F: std::future::Future>(
     let allowance = Arc::new(allowance);
     let out = common::usage::with_run_allowance(allowance.clone(), fut).await;
     if let Some((t, r)) = &run {
-        add_tokens(state, t, r, allowance.take_tokens()).await;
+        add_tokens(state, t, r, allowance.take_tokens(), &limits).await;
         mark_left(state, t, r, &id, started).await;
     }
     out
@@ -453,22 +536,58 @@ pub async fn worked<F: std::future::Future>(
 
 /// Adds the tokens a message used to the run's lifetime count, which only
 /// ever grows. Retried: a lost write would let a loop run on.
-async fn add_tokens(state: &WorkerState, team_id: &str, run_id: &str, tokens: u64) {
+async fn add_tokens(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    tokens: u64,
+    limits: &common::run_limits::RunLimits,
+) {
     if tokens == 0 {
         return;
     }
+    let day = today();
     for _ in 0..3 {
-        let sent = state
+        // Today's count adds while the record holds today.
+        let same_day = state
             .dynamo
             .update_item()
             .table_name(&state.config.runs_table_name)
             .key("team_id", attr_s(team_id))
             .key("run_id", attr_s(run_id))
-            .update_expression("ADD ceil_tokens :n")
-            .condition_expression("attribute_exists(run_id)")
+            .update_expression(
+                "SET ceil_limit_run = :lr, ceil_limit_day = :ld ADD ceil_tokens :n, ceil_day_tokens :n",
+            )
+            .expression_attribute_values(":lr", attr_n(limits.run_tokens))
+            .expression_attribute_values(":ld", attr_n(limits.day_tokens))
+            .condition_expression("attribute_exists(run_id) AND ceil_day = :d")
             .expression_attribute_values(":n", attr_n(tokens))
+            .expression_attribute_values(":d", attr_s(&day))
             .send()
             .await;
+        let sent = match same_day {
+            Err(e) if common::run_fail::is_condition_failed(&e) => {
+                // A new day: the count starts again from this step.
+                state
+                    .dynamo
+                    .update_item()
+                    .table_name(&state.config.runs_table_name)
+                    .key("team_id", attr_s(team_id))
+                    .key("run_id", attr_s(run_id))
+                    .update_expression(
+                        "SET ceil_day = :d, ceil_day_tokens = :n, ceil_limit_run = :lr, \
+                         ceil_limit_day = :ld ADD ceil_tokens :n",
+                    )
+                    .expression_attribute_values(":lr", attr_n(limits.run_tokens))
+                    .expression_attribute_values(":ld", attr_n(limits.day_tokens))
+                    .condition_expression("attribute_exists(run_id)")
+                    .expression_attribute_values(":n", attr_n(tokens))
+                    .expression_attribute_values(":d", attr_s(&day))
+                    .send()
+                    .await
+            }
+            other => other,
+        };
         match sent {
             Ok(_) => return,
             Err(e) if common::run_fail::is_condition_failed(&e) => return,
@@ -603,6 +722,7 @@ mod tests {
             worked_secs: MAX_RUN_WORKED_SECS,
             spend_usd: MAX_RUN_SPEND_USD,
             tokens: MAX_RUN_TOKENS,
+            ..Default::default()
         };
         assert_eq!(at.over(), None, "at the ceiling is still under it");
         let over = |f: fn(&mut Totals)| {
@@ -673,6 +793,99 @@ mod tests {
         assert!(refused);
     }
 
+    /// A run that spends a lot in a day stops within the day, long before its
+    /// life total is near, and a new day starts its count again.
+    #[test]
+    fn a_run_that_spends_fast_stops_within_the_day() {
+        let t = Totals {
+            tokens: 2_100_000,
+            day_tokens: 2_100_000,
+            ..Default::default()
+        };
+        assert_eq!(t.over(), Some(Over::DayTokens));
+        assert!(Over::DayTokens.reason().contains("today"));
+        // The same run the next day: the day's count is not today's.
+        let item = std::collections::HashMap::from([
+            (
+                "ceil_day".to_string(),
+                AttributeValue::S("2020-01-01".into()),
+            ),
+            (
+                "ceil_day_tokens".to_string(),
+                AttributeValue::N("9000000".into()),
+            ),
+            (
+                "ceil_tokens".to_string(),
+                AttributeValue::N("2100000".into()),
+            ),
+        ]);
+        assert_eq!(
+            Totals::from_item(&item, common::run_limits::RunLimits::default()).over(),
+            None
+        );
+        // A team's own limit holds the tokens left to it.
+        let t = Totals {
+            tokens: 900_000,
+            limits: common::run_limits::RunLimits {
+                run_tokens: 1_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(t.tokens_left(), 100_000);
+    }
+
+    #[test]
+    fn every_count_a_total_reads_is_asked_for() {
+        for f in [
+            "ceil_passes",
+            "ceil_continuations",
+            "ceil_worked_secs",
+            "ceil_spend_usd",
+            "ceil_tokens",
+            "tokens_in",
+            "tokens_out",
+            "ceil_day",
+            "ceil_day_tokens",
+        ] {
+            assert!(TOTALS_FIELDS.contains(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_teams_own_limits_decide_when_a_run_is_over() {
+        let today = today();
+        let item = std::collections::HashMap::from([
+            ("ceil_day".to_string(), AttributeValue::S(today)),
+            (
+                "ceil_day_tokens".to_string(),
+                AttributeValue::N("600000".into()),
+            ),
+            (
+                "ceil_tokens".to_string(),
+                AttributeValue::N("700000".into()),
+            ),
+        ]);
+        let team = common::run_limits::RunLimits {
+            run_tokens: 5_000_000,
+            day_tokens: 500_000,
+            ..Default::default()
+        };
+        // Over the team's day limit, under the default's.
+        assert_eq!(Totals::from_item(&item, team).over(), Some(Over::DayTokens));
+        assert_eq!(
+            Totals::from_item(&item, common::run_limits::RunLimits::default()).over(),
+            None
+        );
+        // A lower run limit ends it on the run's own count.
+        let low = common::run_limits::RunLimits {
+            run_tokens: 650_000,
+            day_tokens: 9_000_000,
+            ..Default::default()
+        };
+        assert_eq!(Totals::from_item(&item, low).over(), Some(Over::Tokens));
+    }
+
     #[test]
     fn the_token_stop_waits_on_a_person_in_plain_words() {
         let why = Over::Tokens.reason();
@@ -692,7 +905,10 @@ mod tests {
             ("tokens_in".to_string(), AttributeValue::N("3900000".into())),
             ("tokens_out".to_string(), AttributeValue::N("200000".into())),
         ]);
-        assert_eq!(Totals::from_item(&item).over(), Some(Over::Tokens));
+        assert_eq!(
+            Totals::from_item(&item, common::run_limits::RunLimits::default()).over(),
+            Some(Over::Tokens)
+        );
     }
 
     /// The numbers are big enough for what the existing caps allow, and the
@@ -736,6 +952,7 @@ mod tests {
             Over::WorkedTime,
             Over::Spend,
             Over::Tokens,
+            Over::DayTokens,
         ] {
             assert!(src.contains(over.code()), "{}", over.code());
         }
