@@ -2229,6 +2229,7 @@ mod tests {
             heavy_model: "team-heavy".into(),
             heavy_model_chosen: true,
             review_route: Default::default(),
+            review_override: None,
             meter: common::usage::UsageMeter::memory("t").0,
             scope: Default::default(),
         };

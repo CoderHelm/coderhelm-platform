@@ -8,7 +8,8 @@
 use axum::extract::{Query, State};
 use axum::{http::StatusCode, Extension, Json};
 use common::rewards::{
-    audit, bandit, earned, earned_store, event::AGENTS, health, store::Store, strategies, summary,
+    attempts, audit, bandit, earned, earned_store, event::AGENTS, health, judge, models,
+    store::Store, strategies, summary,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -288,10 +289,15 @@ pub async fn get_strategies(
     let states = st.states(team).await.map_err(internal)?;
     let frozen = earned_store::frozen_from(&states);
     let all_changes = st.changes(team).await.map_err(internal)?;
+    let team_models = team_models(&state, team).await;
     let mut agents = vec![];
     for agent in AGENTS {
         let mut strats = strategies::builtin(agent);
         strats.extend(st.trial_strategies(team, agent).await);
+        // Where the team allows a cheaper and a stronger model for the
+        // step, choosing the model is a strategy too.
+        let allowed = models::allowed_models(agent, &team_models);
+        strats.extend(models::model_variants(agent, &allowed));
         let rows = st.stat_rows(team, agent).await.map_err(internal)?;
         let pulls: std::collections::BTreeMap<String, u64> = st
             .arm_stats(team, agent, &weights)
@@ -328,6 +334,9 @@ pub async fn get_strategies(
         if let Some(list) = b["strategies"].as_array_mut() {
             for item in list {
                 let key = item["key"].as_str().unwrap_or("").to_string();
+                // The model a model strategy runs on; the others run on the
+                // step's own route (null).
+                item["model"] = json!(models::resolve(&key, &allowed));
                 let sk = common::rewards::changes::state_sk(
                     common::rewards::changes::TEAM_REPO,
                     common::rewards::changes::KIND_RETIRE,
@@ -342,6 +351,9 @@ pub async fn get_strategies(
     }
     let audits = st.audits(team).await.map_err(internal)?;
     let drift = audit::drift(&audits);
+    let judge_settings = judge::load(&state.dynamo, &state.config.settings_table_name, team).await;
+    let judge_spent = judge_spent_today(&state, team).await;
+    let attempts_view = attempts_view(&state, &st, team).await;
     let freeze_sk = common::rewards::changes::state_sk(
         common::rewards::changes::TEAM_REPO,
         common::rewards::changes::KIND_FREEZE,
@@ -366,11 +378,19 @@ pub async fn get_strategies(
             "judged": drift.judged,
             "checked": drift.checked,
             "disagreed": drift.disagreed,
+            "outranked": drift.outranked,
             "contradicted": drift.contradicted,
             "rate": drift.rate,
             "tolerance": audit::TOLERANCE,
             "sample_share": audit::SAMPLE_SHARE,
+            "judge": {
+                "enabled": judge_settings.enabled,
+                "daily_usd": judge_settings.daily_usd,
+                "spent_today_usd": judge_spent,
+                "line": judge_settings.board_line(judge_spent),
+            },
         },
+        "attempts": attempts_view,
         "rescore": st.rescore_progress(team).await,
         "proposals": st.proposals(team).await,
         "ranges": {"min_factor": earned::MULT_MIN, "max_factor": earned::MULT_MAX},
@@ -383,10 +403,199 @@ pub struct StrategyBody {
     strategy: String,
 }
 
-/// Whether `key` names a strategy of `agent`: a built-in one or a variant in
-/// trial.
+/// The team's model settings, for the allowed models of each step.
+async fn team_models(state: &AppState, team: &str) -> models::TeamModels {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(team.to_string()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("SETTINGS#MODEL_PROVIDER".into()),
+        )
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item);
+    models::TeamModels::from_item(item.as_ref())
+}
+
+/// Dollars the judge's own feature spent today.
+async fn judge_spent_today(state: &AppState, team: &str) -> f64 {
+    common::token_watch::load_day(
+        &state.dynamo,
+        &state.config.analytics_table_name,
+        team,
+        &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+    )
+    .await
+    .get(common::usage::feature::REWARD_JUDGE)
+    .map(|s| s.usd)
+    .unwrap_or(0.0)
+}
+
+/// What the board says about two attempts: the admin's switch, and whether
+/// the allocator's record supports it for risky work.
+async fn attempts_view(state: &AppState, st: &Store, team: &str) -> Value {
+    let settings = attempts::load(&state.dynamo, &state.config.settings_table_name, team).await;
+    let rows = st
+        .stat_rows(team, common::rewards::event::AGENT_CODER)
+        .await
+        .unwrap_or_default();
+    let rec = |key: &str| {
+        earned_store::record_of(
+            &rows,
+            common::rewards::event::AGENT_CODER,
+            key,
+            "",
+            attempts::RISKY_WORK,
+        )
+    };
+    let (light, strong) = (rec(models::LIGHTER), rec(models::STRONGER));
+    json!({
+        "off": settings.off,
+        "supported": attempts::pays(&light, &strong),
+        "lighter": {"settled": light.n, "per_dollar": light.per_dollar()},
+        "stronger": {"settled": strong.n, "per_dollar": strong.per_dollar()},
+    })
+}
+
+/// GET /api/settings/judge: the independent judge's setting.
+pub async fn get_judge_setting(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Json<Value> {
+    let s = judge::load(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await;
+    let spent = judge_spent_today(&state, &claims.team_id).await;
+    Json(json!({
+        "enabled": s.enabled,
+        "daily_usd": s.daily_usd,
+        "max_daily_usd": judge::MAX_DAILY_USD,
+        "line": s.board_line(spent),
+        "can_manage": claims.holder().holds("learning"),
+    }))
+}
+
+/// PUT /api/settings/judge: `{"enabled": bool, "daily_usd": number}`
+/// (admins). Off, or out of its budget for the day, the check reads what
+/// people and CI did alone.
+pub async fn put_judge_setting(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(s) = claims.require_role(3) {
+        return Err((s, Json(json!({ "error": "Only admins can change this." }))));
+    }
+    let current = judge::load(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await;
+    let next = parse_judge_body(&body, current)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    judge::save(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &next,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Could not save the judge setting");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Could not save the setting." })),
+        )
+    })?;
+    Ok(Json(
+        json!({"enabled": next.enabled, "daily_usd": next.daily_usd}),
+    ))
+}
+
+/// The judge setting a PUT body asks for, on top of the saved one.
+pub fn parse_judge_body(
+    body: &Value,
+    current: judge::JudgeSettings,
+) -> Result<judge::JudgeSettings, String> {
+    let mut next = current;
+    if let Some(v) = body.get("enabled") {
+        next.enabled = v.as_bool().ok_or("`enabled` must be true or false")?;
+    }
+    if let Some(v) = body.get("daily_usd") {
+        let n = v.as_f64().ok_or("`daily_usd` must be a number")?;
+        if !(0.0..=judge::MAX_DAILY_USD).contains(&n) {
+            return Err(format!(
+                "`daily_usd` must be between 0 and {}",
+                judge::MAX_DAILY_USD
+            ));
+        }
+        next.daily_usd = n;
+    }
+    Ok(next)
+}
+
+/// GET /api/settings/two-attempts: the admin's switch and the evidence.
+pub async fn get_attempts_setting(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Json<Value> {
+    let st = store(&state);
+    let mut v = attempts_view(&state, &st, &claims.team_id).await;
+    v["can_manage"] = json!(claims.holder().holds("learning"));
+    Json(v)
+}
+
+/// PUT /api/settings/two-attempts: `{"off": bool}` (admins). Off always
+/// wins; on only means the allocator may use it when its record supports it.
+pub async fn put_attempts_setting(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(s) = claims.require_role(3) {
+        return Err((s, Json(json!({ "error": "Only admins can change this." }))));
+    }
+    let Some(off) = body.get("off").and_then(Value::as_bool) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "`off` must be true or false" })),
+        ));
+    };
+    attempts::save(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &attempts::AttemptSettings { off },
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Could not save the two attempts setting");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Could not save the setting." })),
+        )
+    })?;
+    Ok(Json(json!({"off": off})))
+}
+
+/// Whether `key` names a strategy of `agent`: a built-in one, a model
+/// strategy or a variant in trial.
 async fn real_strategy(st: &Store, team: &str, agent: &str, key: &str) -> bool {
     if strategies::builtin(agent).iter().any(|s| s.key == key) {
+        return true;
+    }
+    if models::has_model_choice(agent) && (key == models::LIGHTER || key == models::STRONGER) {
         return true;
     }
     st.trial_strategies(team, agent)
@@ -1077,5 +1286,18 @@ mod tests {
         assert!(valid_change_id(&ulid::Ulid::new().to_string()));
         assert!(!valid_change_id("../../x"));
         assert!(!valid_change_id(""));
+    }
+
+    #[test]
+    fn the_judge_setting_body_is_checked() {
+        let cur = judge::JudgeSettings::default();
+        let off = parse_judge_body(&json!({"enabled": false}), cur).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.daily_usd, judge::DEFAULT_DAILY_USD);
+        let set = parse_judge_body(&json!({"daily_usd": 5.0}), cur).unwrap();
+        assert_eq!(set.daily_usd, 5.0);
+        assert!(parse_judge_body(&json!({"daily_usd": -1}), cur).is_err());
+        assert!(parse_judge_body(&json!({"daily_usd": 9999}), cur).is_err());
+        assert!(parse_judge_body(&json!({"enabled": "yes"}), cur).is_err());
     }
 }

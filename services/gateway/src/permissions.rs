@@ -142,6 +142,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "learning::get_outcome_lessons",
             "learning::get_reviewer_asks",
             "learning::get_guide_setting",
+            "learning::get_judge_setting",
+            "learning::get_attempts_setting",
             "tests::summary",
             "tests::list_tests",
             "api::get_usage",
@@ -630,6 +632,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "learning::put_weights",
             "learning::forget_reviewer",
             "learning::put_guide_setting",
+            "learning::put_judge_setting",
+            "learning::put_attempts_setting",
         ],
     },
     Capability {

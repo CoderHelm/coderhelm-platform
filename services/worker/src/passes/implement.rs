@@ -990,7 +990,13 @@ pub async fn run(
     let mut messages = vec![("user".to_string(), content_blocks)];
 
     // Simple on primary, medium on the measured route, complex on heavy.
-    let model_id = provider.implement_model_id(complexity);
+    // The model the run's strategy chose, when it chose one and the team
+    // allows it; else the route for this complexity.
+    let chosen_model = match run_id {
+        Some(rid) => super::rewards::chosen_model(state, &msg.team_id, rid).await,
+        None => None,
+    };
+    let model_id = provider.implement_model_for(chosen_model.as_deref(), complexity);
     let opts = llm::ConverseOptions {
         max_turns: match complexity {
             "simple" => 40,

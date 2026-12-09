@@ -23,7 +23,7 @@ use crate::models::TokenUsage;
 use crate::WorkerState;
 use common::rewards::event::{self as rev, RewardEvent, RewardKind};
 use common::rewards::store::Store;
-use common::rewards::{audit, brief, changes, earned, earned_store, ledger, strategies};
+use common::rewards::{audit, brief, changes, earned, earned_store, ledger, models, strategies};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
@@ -62,6 +62,9 @@ pub struct Pick {
     /// The model the team's settings give this work; the brief's dollars
     /// are priced on it.
     pub model: String,
+    /// The strategy chose `model` (a model strategy); otherwise it is the
+    /// step's own route and nothing is recorded as a choice.
+    pub model_chosen: bool,
 }
 
 /// The kind of work a ticket is, for comparing strategies within it.
@@ -93,6 +96,20 @@ pub async fn pick_with(
     let st = store(state);
     let mut all = strategies::builtin(agent);
     all.extend(st.trial_strategies(team, agent).await);
+    // Where a cheaper and a stronger model are both allowed for the step,
+    // the choice of model is a strategy too (`rewards::models`).
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .ok();
+    let allowed = provider
+        .as_ref()
+        .map(|p| models::allowed_models(agent, &p.team_models()))
+        .unwrap_or_default();
+    all.extend(models::model_variants(agent, &allowed));
     let default = strategies::default_key(agent);
     let weights = st.weights(team).await;
     let rows = st.stat_rows(team, agent).await.unwrap_or_default();
@@ -133,7 +150,15 @@ pub async fn pick_with(
     let observed = range.map(|(lo, hi)| (lo + hi) / 2);
     let base = strategies::base_tokens(agent, observed);
     let limits = super::run_ceiling::load_limits(state, team).await;
-    let model = model_for(state, team, agent, work).await;
+    // The model the chosen strategy runs on, only ever one the team allows;
+    // a strategy that does not choose one runs on the step's own route.
+    let chosen_model =
+        models::resolve(&chosen.key, &allowed).filter(|m| models::guard(m, &allowed));
+    let model = match (&chosen_model, &provider) {
+        (Some(m), _) => m.clone(),
+        (None, Some(p)) => model_for(p, agent, work),
+        (None, None) => String::new(),
+    };
     let usd_per_token = earned_store::usd_per_token_observed(&rows, agent, repo, work)
         .or_else(|| (!model.is_empty()).then(|| common::usage::list_usd_per_token(&model)));
     // The real ceiling of the agent's feature: what token-watch leaves of
@@ -156,6 +181,7 @@ pub async fn pick_with(
         why: format!("{:?}", choice.why),
         usd_per_token,
         model,
+        model_chosen: chosen_model.is_some(),
     }
 }
 
@@ -186,17 +212,8 @@ pub async fn feature_ceiling_tokens(
     Some((room / price).floor() as u64)
 }
 
-/// The model the team's settings give `agent`'s work.
-async fn model_for(state: &WorkerState, team: &str, agent: &str, work: &str) -> String {
-    let Ok(p) = crate::agent::provider::ModelProvider::load_for_team(
-        &state.dynamo,
-        &state.config.settings_table_name,
-        team,
-    )
-    .await
-    else {
-        return String::new();
-    };
+/// The model the step's own route gives `agent`'s work.
+fn model_for(p: &crate::agent::provider::ModelProvider, agent: &str, work: &str) -> String {
     match agent {
         rev::AGENT_REVIEWER => p.review_model_id().to_string(),
         rev::AGENT_CODER | rev::AGENT_FEEDBACK | rev::AGENT_ALERT_FIX | rev::AGENT_SECURITY_FIX => {
@@ -1141,6 +1158,7 @@ mod tests {
             why: "Sampled".into(),
             usd_per_token: Some(6.0 / 900_000.0),
             model: String::new(),
+            model_chosen: false,
         };
         let b = p.brief(true);
         assert!(b.contains("1.3M tokens (about $8.40)"), "{b}");
