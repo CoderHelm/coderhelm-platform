@@ -4,7 +4,8 @@
 //! Every request is built here: the path must start with one of the team's
 //! allowed prefixes and can't climb out of it (`..`, `//`, a scheme or a host
 //! in the path are refused), the query is plain key/value pairs, and only GET
-//! is ever sent. Results go through the same redaction as every other source:
+//! is ever sent, never with a body. The team's fixed, non-secret headers go
+//! on every call beside the key. Results go through the same redaction as every other source:
 //! hidden fields by name, and emails, card numbers and keys in text.
 
 use serde_json::Value;
@@ -68,6 +69,91 @@ pub fn check_header(raw: &str) -> Result<String, StepError> {
             "Use the header the API documents, like X-Api-Key or Authorization.",
         ))
     }
+}
+
+/// Fixed headers a REST source may send on every call.
+pub const MAX_FIXED_HEADERS: usize = 5;
+/// Characters a fixed header's value may have, exclusive.
+const MAX_FIXED_VALUE: usize = 200;
+
+/// Whether `v` reads like a key or token: long, no spaces, mixed letters and
+/// digits, and varied (high entropy).
+fn key_like(v: &str) -> bool {
+    if v.chars().count() <= 40 || v.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if !(v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic())) {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in v.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = v.chars().count() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&k| {
+            let p = k as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.5
+}
+
+/// The fixed headers of a REST source, checked: at most five, each name valid
+/// as [`check_header`] and not one that carries credentials, routing or the
+/// body's framing, nor the key's own header; each value a short single line
+/// that isn't a key. Returns them with names and values trimmed.
+pub fn check_fixed_headers(
+    list: &[(String, String)],
+    key_header: &str,
+) -> Result<Vec<(String, String)>, StepError> {
+    if list.len() > MAX_FIXED_HEADERS {
+        return Err(refused(
+            format!("At most {MAX_FIXED_HEADERS} extra headers."),
+            "Remove one, or ask the API owner for a single header.",
+        ));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in list {
+        let name = check_header(name)?;
+        let low = name.to_ascii_lowercase();
+        let refused_name = matches!(low.as_str(), "authorization")
+            || low.starts_with("proxy-")
+            || low.starts_with("content-")
+            || low.starts_with("x-forwarded-")
+            || low.eq_ignore_ascii_case(key_header.trim());
+        if refused_name {
+            return Err(refused(
+                format!("{name} can't be an extra header."),
+                "Put the key in the key field. Extra headers can't be Authorization, Cookie, Proxy-*, Host, Content-*, X-Forwarded-* or the key's own header.",
+            ));
+        }
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            return Err(refused(
+                format!("{name} is listed twice."),
+                "Each extra header goes in once.",
+            ));
+        }
+        let v = value.trim();
+        if v.is_empty()
+            || v.chars().count() >= MAX_FIXED_VALUE
+            || !v.chars().all(|c| c.is_ascii() && !c.is_ascii_control())
+        {
+            return Err(refused(
+                format!("The value for {name} isn't a short single line of plain text."),
+                "Use under 200 characters, on one line, with no control characters.",
+            ));
+        }
+        if key_like(v) {
+            return Err(refused(
+                format!("The value for {name} looks like a key."),
+                "Put keys in the key field. Extra headers are shown on the page and aren't secret.",
+            ));
+        }
+        out.push((name, v.to_string()));
+    }
+    Ok(out)
 }
 
 /// A path as it may be requested: starts with `/`, plain URL path characters,
@@ -185,16 +271,21 @@ impl Rest<'_> {
         let qs = query_string(query)?;
         let base = check_base(&self.conn.site)?;
         let header = check_header(&self.conn.header_name)?;
-        let asked = format!("GET {path}{qs}");
+        let fixed = check_fixed_headers(&self.conn.fixed_headers, &header)?;
+        let mut asked = format!("GET {path}{qs}");
+        if !fixed.is_empty() {
+            let shown: Vec<String> = fixed.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+            asked.push_str(&format!(" (headers {})", shown.join(", ")));
+        }
+        let mut headers = vec![(header, self.key.to_string())];
+        headers.extend(fixed);
+        headers.push(("Accept".to_string(), "application/json".to_string()));
         let reply = self
             .http
             .send(Request {
                 method: Method::Get,
                 url: format!("{base}{path}{qs}"),
-                headers: vec![
-                    (header, self.key.to_string()),
-                    ("Accept".to_string(), "application/json".to_string()),
-                ],
+                headers,
                 body: None,
             })
             .await
@@ -398,6 +489,103 @@ mod tests {
             .get("/v1/org/7/programs/../customers", None)
             .await
             .is_err());
+        assert!(http.sent().is_empty());
+    }
+
+    fn hdrs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn fixed_headers_are_validated() {
+        let ok =
+            check_fixed_headers(&hdrs(&[(" X-Camp-Initials ", " ABCD ")]), "X-Api-Key").unwrap();
+        assert_eq!(ok, hdrs(&[("X-Camp-Initials", "ABCD")]));
+        assert!(check_fixed_headers(&[], "X-Api-Key").unwrap().is_empty());
+        for name in [
+            "Authorization",
+            "authorization",
+            "Cookie",
+            "Proxy-Authorization",
+            "Host",
+            "Content-Type",
+            "content-length",
+            "X-Forwarded-For",
+            "x-api-key",
+            "Bad Name",
+            "",
+        ] {
+            assert!(
+                check_fixed_headers(&hdrs(&[(name, "v")]), "X-Api-Key").is_err(),
+                "{name}"
+            );
+        }
+        assert!(check_fixed_headers(&hdrs(&[("A", "1"), ("a", "2")]), "K").is_err());
+        let six: Vec<(String, String)> = (0..6).map(|i| (format!("X-H{i}"), "v".into())).collect();
+        assert!(check_fixed_headers(&six, "K").is_err());
+        assert!(check_fixed_headers(&six[..5], "K").is_ok());
+    }
+
+    #[test]
+    fn fixed_header_values_are_short_plain_and_not_keys() {
+        let f = |v: &str| check_fixed_headers(&hdrs(&[("X-Camp", v)]), "K");
+        assert!(f("ABCD").is_ok());
+        assert!(f("").is_err());
+        assert!(f("a\nb").is_err());
+        assert!(f("a\tb").is_err());
+        assert!(f(&"a".repeat(199)).is_ok());
+        assert!(f(&"a".repeat(200)).is_err());
+        // Long plain text with spaces is fine; a long random token is not.
+        assert!(f("Summer day camp, north campus, registration desk for families").is_ok());
+        let e = f("sk9Qx7LmP2vT8aZc4RwB1nHd6YeU3fJgK5oX0iVs").map(|_| ());
+        assert!(e.is_ok(), "40 characters is allowed");
+        let e = f("sk9Qx7LmP2vT8aZc4RwB1nHd6YeU3fJgK5oX0iVsMq").unwrap_err();
+        assert!(e.fix.contains("key field"), "{}", e.fix);
+    }
+
+    #[tokio::test]
+    async fn fixed_headers_go_on_every_call_beside_the_key_and_no_body_is_sent() {
+        let http = Fake::answering(vec![(200, r#"{"id":1}"#), (200, r#"{"id":2}"#)]);
+        let mut c = conn();
+        c.fixed_headers = hdrs(&[("X-Camp-Initials", "ABCD")]);
+        let r = Rest {
+            conn: &c,
+            key: "k-123",
+            http: &http,
+        };
+        let a = r.get("/v1/org/7/programs", None).await.unwrap();
+        r.get("/v1/org/7/programs/2", Some(&json!({"page": 1})))
+            .await
+            .unwrap();
+        assert!(a.asked.contains("X-Camp-Initials: ABCD"), "{}", a.asked);
+        assert!(!a.asked.contains("k-123"));
+        for req in http.sent() {
+            assert_eq!(req.method, Method::Get);
+            assert!(req.body.is_none(), "a GET never carries a body");
+            assert!(req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Api-Key" && v == "k-123"));
+            assert!(req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Camp-Initials" && v == "ABCD"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_fixed_header_stops_the_call_before_it_is_sent() {
+        let http = Fake::answering(vec![(200, "{}")]);
+        let mut c = conn();
+        c.fixed_headers = hdrs(&[("Authorization", "Bearer x")]);
+        let r = Rest {
+            conn: &c,
+            key: "k",
+            http: &http,
+        };
+        assert!(r.get("/v1/org/7/programs", None).await.is_err());
         assert!(http.sent().is_empty());
     }
 }

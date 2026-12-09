@@ -213,6 +213,7 @@ mod tests {
             created_by: String::new(),
             aws: Some(t.clone()),
             header_name: String::new(),
+            fixed_headers: Vec::new(),
             paths: Vec::new(),
             user: String::new(),
             indexes: Vec::new(),
