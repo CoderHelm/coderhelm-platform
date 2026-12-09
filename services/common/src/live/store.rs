@@ -84,6 +84,8 @@ pub struct Source {
     pub aws: Option<AwsTarget>,
     /// REST: the header the key is sent in (e.g. `X-Api-Key`).
     pub header_name: String,
+    /// REST: fixed, non-secret headers sent on every call (name, value).
+    pub fixed_headers: Vec<(String, String)>,
     /// REST: path prefixes agents may GET. Nothing outside them is read.
     pub paths: Vec<String>,
     /// Search: the cluster user the key (its password) belongs to.
@@ -173,6 +175,10 @@ impl Source {
             ("created_at".to_string(), av_s(&self.created_at)),
             ("created_by".to_string(), av_s(&self.created_by)),
             ("header_name".to_string(), av_s(&self.header_name)),
+            (
+                "fixed_headers".to_string(),
+                av_s(&super::connectors::fixed_headers_json(&self.fixed_headers)),
+            ),
             ("paths".to_string(), av_list(&self.paths)),
             ("user".to_string(), av_s(&self.user)),
             ("indexes".to_string(), av_list(&self.indexes)),
@@ -219,6 +225,7 @@ impl Source {
             created_by: s(item, "created_by"),
             aws: serde_json::from_str(&s(item, "aws")).ok(),
             header_name: s(item, "header_name"),
+            fixed_headers: super::connectors::fixed_headers_parse(&s(item, "fixed_headers")),
             paths: list(item, "paths"),
             user: s(item, "user"),
             indexes: list(item, "indexes"),
@@ -243,6 +250,7 @@ impl Source {
             status: self.status.clone(),
             site: self.url.clone(),
             header_name: self.header_name.clone(),
+            fixed_headers: self.fixed_headers.clone(),
             paths: self.paths.clone(),
             email: self.user.clone(),
             indexes: self.indexes.clone(),
@@ -297,6 +305,7 @@ impl Source {
             created_by: c.updated_by.clone(),
             aws: None,
             header_name: c.header_name.clone(),
+            fixed_headers: c.fixed_headers.clone(),
             paths: c.paths.clone(),
             user: c.email.clone(),
             indexes: c.indexes.clone(),
@@ -339,6 +348,7 @@ impl Source {
             "created_at": self.created_at,
             "created_by": self.created_by,
             "header_name": self.header_name,
+            "fixed_headers": self.fixed_headers.iter().map(|(n, v)| json!({"name": n, "value": v})).collect::<Vec<_>>(),
             "paths": self.paths,
             "user": self.user,
             "indexes": self.indexes,
@@ -885,6 +895,7 @@ mod tests {
             created_by: "a@example.com".into(),
             aws: None,
             header_name: String::new(),
+            fixed_headers: Vec::new(),
             paths: Vec::new(),
             user: String::new(),
             indexes: Vec::new(),
@@ -936,6 +947,47 @@ mod tests {
         assert!(!text.contains("c2VhbGVk"));
         assert!(v.get("key_sealed").is_none());
         assert_eq!(v["key_hint"], "9x2k");
+    }
+
+    #[test]
+    fn fixed_headers_are_shown_saved_and_reach_the_reader() {
+        let mut src = source();
+        src.fixed_headers = vec![("X-Camp-Initials".into(), "ABCD".into())];
+        let v = src.public_json();
+        assert_eq!(
+            v["fixed_headers"],
+            json!([{"name": "X-Camp-Initials", "value": "ABCD"}])
+        );
+        assert_eq!(Source::from_item(&src.to_item("TEAM#1")).unwrap(), src);
+        assert_eq!(src.reader().fixed_headers, src.fixed_headers);
+        assert_eq!(source().public_json()["fixed_headers"], json!([]));
+        // The stored shape: a string holding a JSON array of name and value objects.
+        let mut item = source().to_item("TEAM#1");
+        item.insert(
+            "fixed_headers".into(),
+            AttributeValue::S(r#"[{"name":"X-Header","value":"VAL"}]"#.into()),
+        );
+        assert_eq!(
+            Source::from_item(&item).unwrap().fixed_headers,
+            vec![("X-Header".to_string(), "VAL".to_string())]
+        );
+        assert_eq!(
+            source().to_item("TEAM#1")["fixed_headers"],
+            AttributeValue::S("[]".into())
+        );
+        // Missing means none; malformed is ignored, never failing the read.
+        item.remove("fixed_headers");
+        assert!(Source::from_item(&item).unwrap().fixed_headers.is_empty());
+        for bad in [
+            "not json",
+            r#"{"name":"A"}"#,
+            r#"[{"name":"A"}]"#,
+            r#"[["A","B"]]"#,
+        ] {
+            item.insert("fixed_headers".into(), AttributeValue::S(bad.into()));
+            let s = Source::from_item(&item).expect(bad);
+            assert!(s.fixed_headers.is_empty(), "{bad}");
+        }
     }
 
     #[test]
