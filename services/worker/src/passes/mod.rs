@@ -1664,6 +1664,10 @@ pub async fn orchestrate_ticket(
         return Err(reason.into());
     }
 
+    // The record is there: from here every model call of this message is
+    // added to it as the call is counted (`common::usage::DynamoStore`).
+    common::usage::bind_run(&run_id);
+
     // The team's order rules (Navigator): a ticket that starts after another
     // change waits like any run waiting on a change, and goes on by itself.
     if !is_continuation && order_gate::hold(state, &msg, &run_id, &usage).await {

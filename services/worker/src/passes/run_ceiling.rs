@@ -435,7 +435,14 @@ pub async fn worked<F: std::future::Future>(
     if let Some((t, r)) = &run {
         mark_entered(state, t, r, &id, started).await;
     }
-    let allowance = Arc::new(RunAllowance::new(left).with_tokens_left(tokens_left));
+    let mut allowance = RunAllowance::new(left).with_tokens_left(tokens_left);
+    // Every model call of the message is added to its run's record by the
+    // call's own write, so the record holds every call: the steps that ended,
+    // the ones cut off, and a run that had ended already.
+    if let Some((_, r)) = message.usage_run_ref() {
+        allowance = allowance.for_run(r);
+    }
+    let allowance = Arc::new(allowance);
     let out = common::usage::with_run_allowance(allowance.clone(), fut).await;
     if let Some((t, r)) = &run {
         add_tokens(state, t, r, allowance.take_tokens()).await;
