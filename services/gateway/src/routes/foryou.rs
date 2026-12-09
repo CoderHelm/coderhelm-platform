@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use super::chat_work_needs as needs;
+use super::foryou_cache;
 use super::foryou_link::user_of;
 use super::run_checks::{read_key, TtlCache};
 use crate::models::Claims;
@@ -47,6 +48,9 @@ pub type Item = HashMap<String, AttributeValue>;
 
 /// How long one person's heavy reads are reused.
 const READ_TTL: Duration = Duration::from_secs(30);
+/// How long For you waits on any one outside read (Jira, GitHub) before it
+/// goes on without it and says so. The page is never held longer.
+pub const FOR_YOU_BUDGET: Duration = Duration::from_millis(3_000);
 /// How far the history is read: expertise for review suggestions.
 const HISTORY_DAYS: i64 = 90;
 
@@ -80,6 +84,9 @@ pub struct Reads {
     pub sources: Vec<Value>,
     pub site: String,
     pub read_at: i64,
+    /// What came from kept Jira answers (their age; whether the page should
+    /// ask again).
+    pub kept: foryou_cache::Served,
 }
 
 /// Longest text of one item's reason; the page cuts it at a word with a
@@ -281,6 +288,7 @@ pub async fn reads(
     state: &Arc<AppState>,
     claims: &Claims,
     jira_account: Option<&str>,
+    fresh: bool,
 ) -> Arc<Reads> {
     let installation = super::api::get_team_installation_id(state, &claims.team_id)
         .await
@@ -288,8 +296,10 @@ pub async fn reads(
     let user = user_of(claims);
     let key = read_key(installation, &format!("foryou#{}#{user}", claims.team_id));
     let at = Instant::now();
-    if let Some(hit) = READS.get(&key, at) {
-        return hit;
+    if !fresh {
+        if let Some(hit) = READS.get(&key, at) {
+            return hit;
+        }
     }
     let team = claims.team_id.as_str();
     let holder = super::roles::holder_for(state, claims).await;
@@ -317,7 +327,10 @@ pub async fn reads(
         runs: runs.clone(),
         inner: needs::Dynamo { state },
     };
-    let http = common::mcp_remote::http::GuardedHttps;
+    // The Jira app's answers come through the kept ones: a call that is slow
+    // or down never holds the page (see `foryou_cache`).
+    let live = common::mcp_remote::http::GuardedHttps;
+    let http = foryou_cache::KeptHttp::new(state, team, fresh, &live);
     let src = needs::Sources {
         team,
         store: &store,
@@ -328,7 +341,7 @@ pub async fn reads(
         github: None,
         repos: &[],
         readable: &readable,
-        budget: needs::SOURCE_BUDGET,
+        budget: FOR_YOU_BUDGET,
     };
     let me = needs::Me {
         user: claims.sub.clone(),
@@ -348,26 +361,32 @@ pub async fn reads(
         let Some(account) = jira_account else {
             return Sprint::NotLinked;
         };
-        match tokio::time::timeout(needs::SOURCE_BUDGET, ask_sprint(&http, app, account)).await {
+        match tokio::time::timeout(FOR_YOU_BUDGET, ask_sprint(&http, app, account)).await {
             Ok(s) => s,
             Err(_) => Sprint::Failed("Jira didn't answer in time".into()),
         }
     };
-    let (report, sprint, history, given, seen_users) = tokio::join!(
+    let (report, sprint, (history, history_failed), given, seen_users) = tokio::join!(
         Box::pin(needs::gather(&src, me, chrono::Utc::now())),
         sprint_fut,
         async {
-            common::pr_history::all_since(
+            let read = common::pr_history::all_since(
                 &state.dynamo,
                 &state.config.settings_table_name,
                 team,
                 t - HISTORY_DAYS * 86_400,
-            )
-            .await
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "For you: history not read");
-                Vec::new()
-            })
+            );
+            match tokio::time::timeout(FOR_YOU_BUDGET, read).await {
+                Ok(Ok(h)) => (h, None),
+                Ok(Err(e)) => {
+                    warn!(error = %e, "For you: history not read");
+                    (Vec::new(), Some("it couldn't be read".to_string()))
+                }
+                Err(_) => {
+                    warn!("For you: history not read in time");
+                    (Vec::new(), Some("it didn't answer in time".to_string()))
+                }
+            }
         },
         given_rows(state, team),
         async {
@@ -388,6 +407,9 @@ pub async fn reads(
             needs::Read::Off(w) => json!({"name": s.name, "read": "off", "detail": w}),
         })
         .collect();
+    if let Some(why) = history_failed {
+        sources.push(json!({"name": "Review history", "read": "failed", "detail": why}));
+    }
     sources.push(match &sprint {
         Sprint::Ok(_) => json!({"name": "Sprint", "read": "ok", "detail": ""}),
         Sprint::NotLinked => json!({"name": "Sprint", "read": "off", "detail": needs::NOT_LINKED}),
@@ -409,8 +431,13 @@ pub async fn reads(
             .map(|a| a.site.clone())
             .unwrap_or_default(),
         read_at: t,
+        kept: http.served(),
     });
-    READS.put(key, v.clone(), READ_TTL, at);
+    // A read that leaned on an old kept answer isn't kept here: the page's
+    // next ask makes it again.
+    if !v.kept.stale {
+        READS.put(key, v.clone(), READ_TTL, at);
+    }
     v
 }
 
@@ -425,6 +452,14 @@ pub async fn forget(state: &AppState, claims: &Claims) {
         &format!("foryou#{}#{}", claims.team_id, user_of(claims)),
     );
     READS.put(key, Arc::new(empty_reads()), Duration::ZERO, Instant::now());
+    // What the person just did changes their tickets: the kept Jira answers
+    // and Navigator's slice are read again.
+    foryou_cache::purge(
+        state,
+        &claims.team_id,
+        &[foryou_cache::KIND_HTTP, foryou_cache::KIND_STUCK],
+    )
+    .await;
 }
 
 fn empty_reads() -> Reads {
@@ -438,6 +473,7 @@ fn empty_reads() -> Reads {
         sources: Vec::new(),
         site: String::new(),
         read_at: 0,
+        kept: foryou_cache::Served::default(),
     }
 }
 
@@ -1693,6 +1729,12 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             "muted_kinds": prefs.muted_kinds,
         },
         "synced_at": iso(reads.read_at),
+        // Jira answers that came from a kept read: how old the oldest is, and
+        // whether the page should ask again for a fresh one.
+        "kept": {
+            "as_of": reads.kept.oldest.and_then(iso),
+            "stale": reads.kept.stale,
+        },
         "sources": reads.sources,
     })
 }
@@ -1717,31 +1759,103 @@ async fn jira_name(state: &AppState, team: &str, account: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What `GET /api/foryou` takes.
+#[derive(Deserialize, Default)]
+pub struct ForYouQuery {
+    /// The page asks for a read that doesn't lean on kept answers (after it
+    /// showed kept ones with their age).
+    #[serde(default)]
+    pub fresh: Option<String>,
+}
+
+/// Milliseconds each step of one page took, for the "For you read" log line
+/// (the gateway's own request line carries only the total).
+#[derive(Default)]
+struct Steps(std::sync::Mutex<Vec<(&'static str, u128)>>);
+
+impl Steps {
+    async fn time<T>(&self, name: &'static str, f: impl std::future::Future<Output = T>) -> T {
+        let at = Instant::now();
+        let out = f.await;
+        if let Ok(mut v) = self.0.lock() {
+            v.push((name, at.elapsed().as_millis()));
+        }
+        out
+    }
+    fn said(&self) -> String {
+        self.0
+            .lock()
+            .map(|v| {
+                v.iter()
+                    .map(|(n, ms)| format!("{n}={ms}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// GET /api/foryou — the session user's own page. Takes no user: a person
 /// can only ever read their own.
+///
+/// Every read that doesn't depend on another runs at once, and an outside
+/// one (Jira, GitHub) is held to [`FOR_YOU_BUDGET`]. Navigator's stuck work
+/// is not here: it has its own endpoint (`get_stuck`), loaded after this one.
 pub async fn get_for_you(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    axum::extract::Query(q): axum::extract::Query<ForYouQuery>,
 ) -> Result<Json<Value>, StatusCode> {
     let user = user_of(&claims);
+    let fresh = q.fresh.as_deref().is_some_and(|f| f == "1");
+    let steps = Steps::default();
+    let whole = Instant::now();
     // A person with no link is matched by their email, then by a name only
     // one Jira user has (stored with how); a person's own link always wins.
-    let (jira, jira_method, jira_conflict) =
-        super::foryou_link::linked_or_matched(&state, &claims, &user).await;
-    let (reads, prs, name, jira_name, repos) = tokio::join!(
-        reads(&state, &claims, jira.as_deref()),
-        super::prs::read_all(&state, &claims.team_id),
-        super::run_close::profile_name(&state, &claims),
+    let (jira, jira_method, jira_conflict) = steps
+        .time(
+            "link",
+            super::foryou_link::linked_or_matched(&state, &claims, &user),
+        )
+        .await;
+    let (reads, (prs, gathered), name, jira_name, repos, nudges) = tokio::join!(
+        steps.time("reads", reads(&state, &claims, jira.as_deref(), fresh)),
+        // The signals read the team's own records, so they follow the
+        // pull request read, side by side with everything else.
         async {
+            let prs = steps
+                .time("prs", super::prs::read_all(&state, &claims.team_id))
+                .await;
+            // A page whose pull requests couldn't be read has no signals.
+            let gathered = match &prs {
+                Ok((data, _)) => {
+                    let records = common::pr_view::records_of(&claims.team_id, &data.0);
+                    Some(
+                        steps
+                            .time(
+                                "signals",
+                                super::foryou_signals::gather(
+                                    &state, &claims, &records, &data.1, false,
+                                ),
+                            )
+                            .await,
+                    )
+                }
+                Err(_) => None,
+            };
+            (prs, gathered)
+        },
+        steps.time("name", super::run_close::profile_name(&state, &claims)),
+        steps.time("jira_name", async {
             match &jira {
                 Some(a) => jira_name(&state, &claims.team_id, a).await,
                 None => String::new(),
             }
-        },
-        super::brain::load_repos(&state, &claims.team_id),
+        }),
+        steps.time("repos", super::brain::load_repos(&state, &claims.team_id)),
+        steps.time("nudges", super::foryou_nudge::live(&state, &claims.team_id)),
     );
     let t = now();
-    let signal_source = prs.as_ref().ok().map(|(d, _)| d.clone());
     let (rows, records, mut sources) = match prs {
         Ok((data, _)) => {
             let viewer = claims.github_login.as_deref();
@@ -1794,35 +1908,32 @@ pub async fn get_for_you(
         }
         _ => Vec::new(),
     };
-    let (repo_tests, nudges, gathered, navigator_stuck) = tokio::join!(
-        super::foryou_tests::for_repos(&state, &claims.team_id, &single),
-        super::foryou_nudge::live(&state, &claims.team_id),
-        async {
-            // The signals read the team's own records; a page whose pull
-            // requests couldn't be read has none.
-            match &signal_source {
-                Some(data) => Some(
-                    super::foryou_signals::gather(&state, &claims, &records, &data.1, false).await,
-                ),
-                None => None,
-            }
-        },
-        async {
-            // What Navigator finds stuck on the team's board, for the people it
-            // concerns. A board that can't be read adds nothing here (Navigator
-            // itself says why).
+    // Which repositories have tests depends on the sprint, so it follows it;
+    // GitHub is held to the budget, and a repository it didn't answer for
+    // simply has no "tests" fact.
+    let repo_tests = match steps
+        .time(
+            "tests",
             tokio::time::timeout(
-                needs::SOURCE_BUDGET,
-                super::course::stuck_for_foryou(&state, &claims),
-            )
-            .await
-            .unwrap_or_default()
-        },
+                FOR_YOU_BUDGET,
+                super::foryou_tests::for_repos(&state, &claims.team_id, &single),
+            ),
+        )
+        .await
+    {
+        Ok(t) => t,
+        Err(_) => {
+            sources.push(json!({"name": "Repository tests", "read": "failed", "detail": "GitHub didn't answer in time"}));
+            Default::default()
+        }
+    };
+    tracing::info!(
+        total_ms = whole.elapsed().as_millis() as u64,
+        steps = %steps.said(),
+        fresh,
+        kept_stale = reads.kept.stale,
+        "For you read"
     );
-    let gathered = gathered.map(|mut g| {
-        g.course = navigator_stuck;
-        g
-    });
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();
@@ -1854,6 +1965,100 @@ pub async fn get_for_you(
         }
     }
     Err(StatusCode::CONFLICT)
+}
+
+/// How long Navigator's slice may take before the page goes on without it.
+const STUCK_BUDGET: Duration = Duration::from_secs(8);
+
+/// GET /api/foryou/stuck — what Navigator finds stuck on the team's board,
+/// for the people it concerns, as For you items. It is its own request so the
+/// page paints without it; a kept answer is shown at once with its age
+/// (`as_of`, `stale`), and `?fresh=1` asks Navigator again.
+pub async fn get_stuck(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    axum::extract::Query(q): axum::extract::Query<ForYouQuery>,
+) -> Json<Value> {
+    let user = user_of(&claims);
+    let team = claims.team_id.as_str();
+    let fresh = q.fresh.as_deref().is_some_and(|f| f == "1");
+    let t = now();
+    let login = claims.github_login.clone().unwrap_or_default();
+    let kept = foryou_cache::get(&state, team, foryou_cache::KIND_STUCK, &user)
+        .await
+        .filter(|k| k.usable(t));
+    let from_kept = |k: &foryou_cache::Kept| k.doc["rows"].as_array().cloned().unwrap_or_default();
+    let (rows, as_of, stale, read, detail) = match (&kept, fresh) {
+        (Some(k), false) => (from_kept(k), k.at, !k.fresh(t), "ok", ""),
+        _ => {
+            match tokio::time::timeout(
+                STUCK_BUDGET,
+                super::course::stuck_for_foryou(&state, &claims),
+            )
+            .await
+            {
+                Ok(list) => {
+                    let rows = foryou_signals::course_items(&login, &list, &[]);
+                    foryou_cache::put(
+                        &state,
+                        team,
+                        foryou_cache::KIND_STUCK,
+                        &user,
+                        &json!({ "rows": rows }),
+                    )
+                    .await;
+                    (rows, t, false, "ok", "")
+                }
+                Err(_) => match &kept {
+                    Some(k) => (
+                        from_kept(k),
+                        k.at,
+                        true,
+                        "ok",
+                        "Navigator didn't answer in time, so this is the last read",
+                    ),
+                    None => (
+                        Vec::new(),
+                        t,
+                        false,
+                        "failed",
+                        "Navigator didn't answer in time",
+                    ),
+                },
+            }
+        }
+    };
+    // The person's snoozes and done marks apply as to any row.
+    let (prefs, _) = read_prefs(&state, team, &user).await;
+    let (mut items, mut later) = (Vec::new(), Vec::new());
+    for item in rows {
+        let key = item["key"].as_str().unwrap_or("").to_string();
+        let since = item["since"].as_str().unwrap_or("").to_string();
+        match foryou::standing(prefs.marks.get(&key), &since, t) {
+            Standing::Open => items.push(item),
+            Standing::Snoozed(until) => {
+                let mut it = item;
+                it["snoozed_until"] = json!(iso(until));
+                it["later"] = json!("snoozed");
+                later.push(it);
+            }
+            Standing::Done => {}
+        }
+    }
+    items.sort_by(|a, b| {
+        a["since"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["since"].as_str().unwrap_or(""))
+    });
+    Json(json!({
+        "state": read,
+        "detail": detail,
+        "items": items,
+        "later": later,
+        "as_of": iso(as_of),
+        "stale": stale,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2002,7 +2207,7 @@ pub async fn suggestion_act(
             format!("ticket:{rest}")
         }
     });
-    let r = reads(&state, &claims, jira.as_deref()).await;
+    let r = reads(&state, &claims, jira.as_deref(), false).await;
     let sprint_end = match &r.sprint {
         Sprint::Ok(list) => list
             .iter()

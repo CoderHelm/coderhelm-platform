@@ -423,8 +423,16 @@ pub async fn gather(
         })
         .take(CHANGES_READ)
         .collect();
+    // GitHub is asked for the owners and the changes since a review; a read
+    // that doesn't answer within the budget adds nothing (the signal is
+    // built from the records without it) and the page goes on.
+    let budget = super::foryou::FOR_YOU_BUDGET;
     let (repos, held, claim_list, changed_list) = tokio::join!(
-        repo_facts(state, team, &red),
+        async {
+            tokio::time::timeout(budget, repo_facts(state, team, &red))
+                .await
+                .unwrap_or_default()
+        },
         async {
             if is_admin {
                 held_update(state, claims, t).await
@@ -433,11 +441,18 @@ pub async fn gather(
             }
         },
         claims_of(state, team, t),
-        futures::future::join_all(
-            stale
-                .iter()
-                .map(|(repo, from, to)| changes_since(state, team, repo, from, to))
-        ),
+        async {
+            tokio::time::timeout(
+                budget,
+                futures::future::join_all(
+                    stale
+                        .iter()
+                        .map(|(repo, from, to)| changes_since(state, team, repo, from, to)),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| stale.iter().map(|_| BTreeMap::new()).collect())
+        },
     );
     // `changes_since` answers by repository; the key the signals read is
     // `owner/name#number`.
