@@ -45,6 +45,8 @@ const STORE_BUDGET: Duration = Duration::from_millis(1500);
 /// The kinds of kept reads.
 pub const KIND_HTTP: &str = "http";
 pub const KIND_STUCK: &str = "stuck";
+/// Navigator's own finished answers, kept so every instance serves them.
+pub const KIND_NAV: &str = "nav";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -231,13 +233,13 @@ pub async fn on_github_event(state: &AppState, team: &str, event_type: &str) {
             | "workflow_run"
             | "deployment_status"
     ) {
-        touch(state, team, &[KIND_STUCK], None, false).await;
+        touch(state, team, &[KIND_STUCK, KIND_NAV], None, false).await;
     }
 }
 
 /// A Jira event: the sprint and the tickets moved.
 pub async fn on_jira_event(state: &AppState, team: &str) {
-    touch(state, team, &[KIND_HTTP, KIND_STUCK], None, false).await;
+    touch(state, team, &[KIND_HTTP, KIND_STUCK, KIND_NAV], None, false).await;
 }
 
 /// What a [`KeptHttp`] answered from a kept read.
