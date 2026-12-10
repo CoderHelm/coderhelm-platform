@@ -1689,9 +1689,9 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
 
     // Accounts.
     let suggestion = match &v.jira_conflict {
-        Some((id, name)) if !prefs.identity_no.contains(id) => Some(json!({"account_id": id, "name": name, "seen_on": [], "why": "More than one person here fits this Jira user, so CoderHelm links nobody. Is this you? Saying yes gives you a code to link it from Jira."})),
+        Some((id, name)) if !prefs.identity_no.contains(id) => Some(json!({"account_id": id, "name": name, "seen_on": [], "why": "More than one person here fits this Jira user, so CoderHelm links nobody. Is this you?"})),
         _ => foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
-            json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked: saying yes gives you a code to link it from Jira."})
+            json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked yet: yes links it to you."})
         }),
     };
     let jira_state = match (&v.jira, &reads.sprint) {
