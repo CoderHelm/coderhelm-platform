@@ -173,6 +173,8 @@ fn body(p: &Parts) -> Value {
             "over": gone == all && !p.view.window.days.contains(&p.now.date_naive()),
         })),
         "months": p.months,
+        // False for a month that has only its token total.
+        "detailed": p.view.detailed,
         "total": {
             "usd": usd(spend.usd),
             "calls": spend.calls,
@@ -626,6 +628,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 12, 10, 21, 0, 0).unwrap();
         let f = spent(features);
         sv::View {
+            detailed: true,
             spend: sv::Spend {
                 usd: f.values().map(|s| s.usd).sum(),
                 calls: f.values().map(|s| s.calls).sum(),

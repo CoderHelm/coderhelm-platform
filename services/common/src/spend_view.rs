@@ -182,6 +182,13 @@ fn num(item: &Item, k: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Whether a month was counted call by call. One from before that has a token
+/// total and nothing else to stand on: no features, no models, and dollars
+/// nothing can prove, so none are shown.
+fn by_call(month: &Item) -> bool {
+    num(month, "model_calls") > 0.0
+}
+
 /// One model's tokens, calls and recorded dollars.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelUse {
@@ -300,8 +307,8 @@ pub struct Compare {
     pub month: String,
     /// Its first days that are compared.
     pub days: i64,
-    /// `None` when its days can't be added up: it was first counted part
-    /// way through, so a share of it would be wrong.
+    /// `None` when its days can't be added up: it was first counted call by
+    /// call part way through, or not at all, so a share of it would be wrong.
     pub usd: Option<f64>,
 }
 
@@ -311,8 +318,15 @@ pub fn compare(rows: &Rows, first: NaiveDate, days: i64) -> Option<Compare> {
     let before = month_before(first);
     let row = rows.get(&month_key(before))?;
     let whole = num(row, "total_cost_usd");
-    if whole <= 0.0 {
+    if whole <= 0.0 && !by_call(row) {
         return None;
+    }
+    if !by_call(row) {
+        return Some(Compare {
+            month: month_key(before),
+            days: days.min(days_in(before)),
+            usd: None,
+        });
     }
     let len = days_in(before);
     let n = days.min(len);
@@ -595,12 +609,12 @@ pub async fn read_rows(
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MonthSpend {
     pub month: String,
-    pub usd: f64,
+    pub tokens: u64,
+    /// False for a month that has only its token total.
+    pub detailed: bool,
 }
 
-/// Months with spend counted call by call, newest first. Older rows hold a
-/// total with no features, no models and unproven dollars, so they are not
-/// offered.
+/// Every month with tokens, newest first.
 pub async fn months(db: &Client, table: &str, team: &str) -> Result<Vec<MonthSpend>, String> {
     let s = |v: &str| AttributeValue::S(v.to_string());
     // Month rows are the only ones whose key starts with a digit.
@@ -611,7 +625,7 @@ pub async fn months(db: &Client, table: &str, team: &str) -> Result<Vec<MonthSpe
         .expression_attribute_values(":t", s(team))
         .expression_attribute_values(":a", s("2000-01"))
         .expression_attribute_values(":b", s("2999-12"))
-        .projection_expression("period, model_calls, total_cost_usd")
+        .projection_expression("period, model_calls, total_tokens_in, total_tokens_out, cache_read_tokens, cache_write_tokens")
         .scan_index_forward(false)
         .limit(MAX_MONTHS)
         .send()
@@ -623,13 +637,14 @@ pub async fn months(db: &Client, table: &str, team: &str) -> Result<Vec<MonthSpe
 fn months_of(items: &[Item]) -> Vec<MonthSpend> {
     items
         .iter()
-        .filter(|i| num(i, "model_calls") > 0.0)
         .filter_map(|i| {
             let month = i.get("period")?.as_s().ok()?.clone();
             Period::parse(&month)?;
-            Some(MonthSpend {
+            let tokens = usage::total_slice(i).total();
+            (tokens > 0).then(|| MonthSpend {
                 month,
-                usd: num(i, "total_cost_usd"),
+                tokens,
+                detailed: by_call(i),
             })
         })
         .collect()
@@ -638,6 +653,9 @@ fn months_of(items: &[Item]) -> Vec<MonthSpend> {
 /// Everything one view of a period is made from.
 #[derive(Debug, Clone)]
 pub struct View {
+    /// False for a month that has only its token total: then `spend` holds
+    /// that and no dollars.
+    pub detailed: bool,
     pub spend: Spend,
     pub window: Window,
     pub compare: Option<Compare>,
@@ -731,10 +749,18 @@ pub async fn load(
     }
 
     let mut spend = Spend::default();
+    let mut detailed = true;
     match month {
         Some(first) => {
             if let Some(i) = rows.get(&month_key(first)) {
                 spend.add(i);
+                detailed = by_call(i) || spend.tokens == 0;
+                if !detailed {
+                    spend = Spend {
+                        tokens: spend.tokens,
+                        ..Default::default()
+                    };
+                }
             }
         }
         None => spend = window_spend(&rows, &w),
@@ -742,6 +768,7 @@ pub async fn load(
     let month_days = month.map(|m| (w.days.len() as i64, days_in(m)));
     let compare = month
         .zip(month_days)
+        .filter(|_| detailed)
         .and_then(|(m, (gone, _))| compare(&rows, m, gone));
     let (who, first_named) = who_spent(&rows, &w);
     let spent_before = |d: NaiveDate| {
@@ -763,6 +790,7 @@ pub async fn load(
         Default::default()
     };
     Ok(View {
+        detailed,
         spend,
         window: w,
         compare,
@@ -1127,19 +1155,30 @@ mod tests {
     }
 
     #[test]
-    fn only_months_counted_call_by_call_are_offered() {
-        let row = |p: &str, calls: &str| {
+    fn a_month_from_before_calls_were_counted_has_only_its_tokens() {
+        let row = |p: &str, calls: &str, tokens: &str| {
             Item::from([
                 ("period".to_string(), AttributeValue::S(p.into())),
                 ("model_calls".to_string(), AttributeValue::N(calls.into())),
+                (
+                    "total_tokens_in".to_string(),
+                    AttributeValue::N(tokens.into()),
+                ),
                 ("total_cost_usd".to_string(), AttributeValue::N("3".into())),
             ])
         };
-        let mut old = row("2026-09", "0");
-        old.remove("model_calls");
-        let got = months_of(&[row("2026-12", "4"), row("2026-11", "9"), old]);
-        let names: Vec<&str> = got.iter().map(|m| m.month.as_str()).collect();
-        assert_eq!(names, ["2026-12", "2026-11"]);
+        let rows = [
+            row("2026-12", "4", "90"),
+            row("2026-11", "0", "70"),
+            row("2026-10", "0", "0"),
+        ];
+        let got = months_of(&rows);
+        let names: Vec<(&str, bool)> = got.iter().map(|m| (m.month.as_str(), m.detailed)).collect();
+        // One with no tokens is not offered at all.
+        assert_eq!(names, [("2026-12", true), ("2026-11", false)]);
+        // Its dollars are never held against another month's.
+        let rows = Rows::from([("2026-11".to_string(), rows[1].clone())]);
+        assert_eq!(compare(&rows, d("2026-12-01"), 10).unwrap().usd, None);
     }
 
     #[test]

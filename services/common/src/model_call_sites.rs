@@ -497,8 +497,10 @@ pub fn check_features(rel: &str, src: &str) -> Vec<String> {
         "services/common/src/model_stream.rs",
         "services/common/src/spend_view.rs",
         "services/common/src/model_call_sites.rs",
+        "services/gateway/src/routes/usage_where.rs",
     ];
-    if rel.contains("/passes/incidents/") || rel.ends_with("/fake_aws.rs") {
+    let test_code = ["/passes/incidents/", "/tests/", "/tests.rs", "/fake_aws.rs"];
+    if test_code.iter().any(|t| rel.contains(t)) {
         return Vec::new();
     }
     let lines = shipped(src);

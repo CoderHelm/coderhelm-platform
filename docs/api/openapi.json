@@ -7447,9 +7447,16 @@
             "type": "integer"
           },
           "feature": {
-            "description": "The feature, such as `coder`, `reviewer`, `plan_chat` or `log_analyzer`.",
+            "description": "The feature, such as `run`, `review`, `feedback` or `log_analysis`.",
             "examples": [
-              "reviewer"
+              "review"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "description": "The feature's name as people see it.",
+            "examples": [
+              "PR reviews"
             ],
             "type": "string"
           },
@@ -7483,6 +7490,7 @@
         },
         "required": [
           "feature",
+          "label",
           "total_tokens",
           "tokens_in",
           "cache_read_tokens",
