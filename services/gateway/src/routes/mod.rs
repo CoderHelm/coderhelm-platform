@@ -51,6 +51,7 @@ pub mod entra_sso;
 pub mod followup_dedupe;
 pub mod foryou;
 pub mod foryou_cache;
+pub mod foryou_decisions;
 #[cfg(test)]
 mod foryou_fast_tests;
 pub mod foryou_give;

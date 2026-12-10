@@ -16,7 +16,10 @@
 //!   (`common::foryou::fit`).
 //! - **Private stats**: what waits on you, your pull requests waiting on
 //!   others, and your median review turnaround from the pull request
-//!   history. Nothing is ranked or compared with anyone.
+//!   history, with the whole team's median beside it. Nobody is named,
+//!   ranked or compared.
+//! - **Plans and security findings** that wait on a person
+//!   (`foryou_decisions`).
 //! - **Suggestions**, one per row, with their lifecycle
 //!   (`common::foryou::reconcile`).
 //!
@@ -822,6 +825,9 @@ pub struct Input<'a> {
     /// What the signals read (`foryou_signals::gather`); `None` for a page
     /// built without them (an older read, a test).
     pub gathered: Option<&'a super::foryou_signals::Gathered>,
+    /// Plans and security findings that wait on a person
+    /// (`foryou_decisions`).
+    pub decisions: &'a [Value],
 }
 
 /// The page, for one person, from what was read. Changes `prefs` only in
@@ -873,7 +879,12 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                         .or_else(|| first_person(&row.next.from))
                         .filter(|p| !p.eq_ignore_ascii_case(&login))
                 };
+                // How much there is to read, for a pull request you review.
+                let lines = row.size.as_ref().map_or(0, |s| s.additions + s.deletions);
+                let size = (g == foryou::PrGroup::Reviews && lines > 0)
+                    .then(|| json!({"lines": lines, "minutes": foryou::review_minutes(lines)}));
                 let item = json!({
+                    "size": size,
                     "key": key,
                     "group": if g == foryou::PrGroup::Reviews { "reviews" } else { "returned" },
                     "kind": row.state,
@@ -938,6 +949,9 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     };
     let ask_tickets: Vec<String> = sprint_keys.iter().cloned().collect();
     let mut unowned: Vec<Value> = Vec::new();
+    // The runs that ask this person something: the list of work in progress
+    // says "waiting on you" for these and no other, so the two never differ.
+    let mut asked: BTreeSet<String> = BTreeSet::new();
     for n in &reads.report.needs {
         if !n.urgency.is_need() {
             continue;
@@ -981,6 +995,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                         continue;
                     }
                 }
+                asked.insert(run_id.clone());
                 let is_plan = n.detail.contains(foryou::PLAN_QUESTION);
                 let clean = common::rendered::strip_ansi(&n.detail);
                 let question = clean
@@ -1094,6 +1109,11 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         }
     }
 
+    for d in input.decisions {
+        let since = d["since"].as_str().unwrap_or("").to_string();
+        place("asks", d.clone(), &since, &mut later);
+    }
+
     // CoderHelm working for you.
     let me_needs = needs::Me {
         user: v.user.clone(),
@@ -1122,8 +1142,21 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         if !active || !(needs::run_is_mine(r, &me_needs, &mine) || given_to_me) {
             continue;
         }
-        let (stage, stage_label) = stage_of(r);
+        let (stage, mut stage_label) = stage_of(r);
         let id = st(r, "run_id");
+        let on_you = stage == "waiting" && asked.contains(id);
+        let mut note = format!(
+            "CoderHelm is {}.",
+            common::pr_view::what_of(st(r, "current_pass"))
+        );
+        if stage == "waiting" && !on_you {
+            stage_label = "Paused".into();
+            note = if super::api::pause_of(r).is_some() {
+                "The team's token limit is reached. It goes on by itself.".into()
+            } else {
+                "It has no question for you. Open the run to see why it stopped.".into()
+            };
+        }
         let pr = st(r, "pr_url");
         working.push(json!({
             "run_id": id,
@@ -1133,8 +1166,8 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             "started_at": st(r, "created_at"),
             "stage": stage,
             "stage_label": stage_label,
-            "note": format!("CoderHelm is {}.", common::pr_view::what_of(st(r, "current_pass"))),
-            "waiting_on_you": stage == "waiting",
+            "note": note,
+            "waiting_on_you": on_you,
             "plan_first": reads.given.get(tk).is_some_and(|g| g.plan_first),
             "owner": "you",
             "delegate": "CoderHelm",
@@ -1155,12 +1188,18 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             let status = st(r, "status");
             let done = !common::pr_view::RUN_ACTIVE.contains(&status)
                 && status != common::run_status::NEEDS_INPUT;
+            let on_you = stage == "waiting" && asked.contains(st(r, "run_id"));
+            let label = if stage == "waiting" && !on_you {
+                "Paused".to_string()
+            } else {
+                label
+            };
             json!({
                 "run_id": st(r, "run_id"),
                 "status": status,
                 "stage": if done { "done" } else { stage },
                 "label": if done { status.replace('_', " ") } else { label },
-                "waiting_on_you": stage == "waiting",
+                "waiting_on_you": on_you,
                 "plan_first": given.is_some_and(|g| g.plan_first),
             })
         });
@@ -1457,7 +1496,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             .as_ref()
             .map(|s| s.additions + s.deletions)
             .unwrap_or(0);
-        let minutes = (lines / 10).clamp(5, 60);
+        let minutes = foryou::review_minutes(lines);
         let opened = row
             .ready_at
             .clone()
@@ -1548,6 +1587,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 "action": Value::Null,
                 "href": row.url,
                 "suggested": true,
+                "size": row.size.as_ref().map(|s| s.additions + s.deletions).filter(|l| *l > 0).map(|l| json!({"lines": l, "minutes": foryou::review_minutes(l)})),
                 "pr": {"repo": row.repo, "number": row.number},
             }));
         }
@@ -1702,7 +1742,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     let longest = waiting
         .first()
         .map(|i| json!({"where": i["where"], "since": i["since"]}));
-    let turnaround = {
+    let (turnaround, team_time) = {
         let mut logs: Vec<(
             Vec<common::pr_record::RequestEvent>,
             Vec<common::pr_record::ReviewEvent>,
@@ -1721,7 +1761,10 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 logs.push((h.request_log.clone(), h.review_log.clone()));
             }
         }
-        foryou::review_turnaround(&logs, &login, now)
+        (
+            foryou::review_turnaround(&logs, &login, now),
+            foryou::team_review_time(&logs, now),
+        )
     };
 
     // Accounts.
@@ -1769,6 +1812,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             "waiting_on_you": {"count": need_count, "oldest": oldest},
             "waiting_on_others": {"count": waiting.len(), "longest": longest},
             "review_turnaround": turnaround.map(|(m, n)| json!({"median_secs": m, "reviews": n, "days": foryou::TURNAROUND_DAYS})),
+            "team_review": team_time.map(|(m, n)| json!({"median_secs": m, "reviews": n, "days": foryou::TURNAROUND_DAYS})),
         },
         "suggestions": visible,
         "suggestion_summary": summary,
@@ -1953,7 +1997,7 @@ async fn compute_page(
             super::foryou_link::linked_or_matched(&state, &claims, &user),
         )
         .await;
-    let (reads, (prs, gathered), name, jira_name, repos, nudges) = tokio::join!(
+    let (reads, (prs, gathered), name, jira_name, repos, nudges, decisions) = tokio::join!(
         steps.time("reads", reads(&state, &claims, jira.as_deref(), fresh)),
         // The signals read the team's own records, so they follow the
         // pull request read, side by side with everything else.
@@ -1987,6 +2031,10 @@ async fn compute_page(
         }),
         steps.time("repos", super::brain::load_repos(&state, &claims.team_id)),
         steps.time("nudges", super::foryou_nudge::live(&state, &claims.team_id)),
+        steps.time(
+            "decisions",
+            super::foryou_decisions::read(&state, &claims.team_id),
+        ),
     );
     let t = now();
     let (rows, records, mut sources) = match prs {
@@ -2082,6 +2130,7 @@ async fn compute_page(
                 repo_tests: &repo_tests,
                 nudges: &nudges,
                 gathered: gathered.as_ref(),
+                decisions: &decisions.rows,
             },
             &mut prefs,
         );
@@ -2097,6 +2146,8 @@ async fn compute_page(
             }
             Some(v.unwrap_or(0) + 1)
         };
+        // Which lists are in this answer already: the page reads the others.
+        out["decisions_read"] = decisions.read();
         out["kept"]["signals_pending"] = json!(signals_pending);
         if tests_updating {
             out["kept"]["updating"] = json!(true);

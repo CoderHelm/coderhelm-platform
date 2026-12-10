@@ -119,6 +119,7 @@ pub fn page(v: &Viewer, rows: &[Row], records: &[PrRecord], r: &Reads, prefs: &m
             repo_tests: &BTreeMap::new(),
             nudges: &BTreeMap::new(),
             gathered: None,
+            decisions: &[],
         },
         prefs,
     )
@@ -192,6 +193,14 @@ fn needs_are_grouped_by_whose_turn_it_is_and_counted() {
     assert_eq!(keys(&out["needs"]["reviews"]), vec!["pr:acme/web#482"]);
     assert_eq!(out["needs"]["reviews"][0]["label"], "Review requested");
     assert_eq!(out["needs"]["reviews"][0]["who"], "theo");
+    // 84 changed lines to read; your own returned pull request has no size.
+    assert_eq!(
+        out["needs"]["reviews"][0]["size"],
+        json!({"lines": 84, "minutes": 8})
+    );
+    assert!(out["needs"]["returned"][0]["size"].is_null());
+    // One review says nothing about a team.
+    assert!(out["stats"]["team_review"].is_null());
     assert!(out["needs"]["reviews"][0]["action"]["href"]
         .as_str()
         .unwrap()
@@ -210,11 +219,16 @@ fn needs_are_grouped_by_whose_turn_it_is_and_counted() {
         !out.to_string().contains("acme/web#1\""),
         "someone else's pull request that isn't your turn stays off your page"
     );
-    // Only the three numbers: no streaks, counts of lines or rankings.
+    // Only these numbers: no streaks, counts of lines or rankings.
     let stats = out["stats"].as_object().unwrap();
     assert_eq!(
         stats.keys().cloned().collect::<Vec<_>>(),
-        vec!["review_turnaround", "waiting_on_others", "waiting_on_you"]
+        vec![
+            "review_turnaround",
+            "team_review",
+            "waiting_on_others",
+            "waiting_on_you"
+        ]
     );
 }
 
@@ -527,6 +541,72 @@ fn a_review_nobody_was_asked_for_is_suggested_on_its_own_row_and_withdrawn_when_
 }
 
 #[test]
+fn a_run_that_asks_nothing_is_paused_not_waiting_on_you() {
+    let mut r = reads();
+    // Dana's own waiting run, and nothing in it for her to answer.
+    r.runs = vec![dana_run("01RUN")];
+    let mut p = Prefs::default();
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    assert_eq!(out["needs"]["asks"], json!([]));
+    assert_eq!(out["working"][0]["waiting_on_you"], false);
+    assert_eq!(out["working"][0]["stage_label"], "Paused");
+    // With a question, both lists say it waits on her.
+    r.report.needs = vec![needs::Need {
+        kind: "run",
+        urgency: needs::Urgency::Now,
+        rank: 60,
+        what: "BOOK-101 Store stock counts as whole numbers".into(),
+        loc: "acme/api".into(),
+        detail: "1. Round down or up?".into(),
+        action: "Answer".into(),
+        link: "/runs/detail?id=01RUN".into(),
+        since: iso(NOW - 600).unwrap_or_default(),
+    }];
+    let out = page(&dana(), &[], &[], &r, &mut p);
+    assert_eq!(keys(&out["needs"]["asks"]), vec!["run:01RUN"]);
+    assert_eq!(out["working"][0]["waiting_on_you"], true);
+    assert_eq!(out["working"][0]["stage_label"], "Waiting on you");
+}
+
+#[test]
+fn plans_and_findings_are_counted_with_the_rest_and_can_be_snoozed() {
+    let since = iso(NOW - DAY).unwrap();
+    let rows: Vec<Value> = ["plan:01PLAN", "security:f1"]
+        .iter()
+        .map(|k| json!({"key": k, "group": "asks", "since": since}))
+        .collect();
+    let r = reads();
+    let mut p = Prefs::default();
+    p.set_mark(
+        "security:f1",
+        Mark {
+            snoozed_until: NOW + 3600,
+            at: NOW,
+            ..Default::default()
+        },
+    );
+    let out = build(
+        &Input {
+            viewer: &dana(),
+            rows: &[],
+            records: &[],
+            reads: &r,
+            team_repos: &[],
+            layout: p.layout.normalized(),
+            now: NOW,
+            repo_tests: &BTreeMap::new(),
+            nudges: &BTreeMap::new(),
+            gathered: None,
+            decisions: &rows,
+        },
+        &mut p,
+    );
+    assert_eq!(keys(&out["needs"]["asks"]), vec!["plan:01PLAN"]);
+    assert_eq!(out["header"]["needs"], 1);
+    assert_eq!(out["later"][0]["key"], "security:f1");
+}
+
+#[test]
 fn review_turnaround_is_only_yours() {
     let mut r = reads();
     let mut h = merged_by("jun", 300, &[]);
@@ -674,6 +754,7 @@ fn page_with(
             repo_tests,
             nudges,
             gathered: None,
+            decisions: &[],
         },
         &mut prefs,
     )
@@ -826,6 +907,7 @@ mod signals {
                 repo_tests: &BTreeMap::new(),
                 nudges: &BTreeMap::new(),
                 gathered: Some(g),
+                decisions: &[],
             },
             &mut prefs,
         )
@@ -934,6 +1016,7 @@ mod signals {
                 repo_tests: &BTreeMap::new(),
                 nudges: &BTreeMap::new(),
                 gathered: Some(&g),
+                decisions: &[],
             },
             &mut prefs,
         );
@@ -972,6 +1055,7 @@ mod signals {
                 repo_tests: &BTreeMap::new(),
                 nudges: &BTreeMap::new(),
                 gathered: Some(&g),
+                decisions: &[],
             },
             &mut prefs,
         );

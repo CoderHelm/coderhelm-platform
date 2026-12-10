@@ -1424,6 +1424,47 @@ pub fn review_turnaround(
     crate::pr_history::percentile(&waits, 50).map(|m| (m, n))
 }
 
+/// The same wait for everyone a review was asked of, as one number with
+/// nobody named: the team's median beside your own. `None` under
+/// [`TEAM_REVIEWS_MIN`] reviews, which say nothing about a team.
+pub fn team_review_time(
+    logs: &[(
+        Vec<crate::pr_record::RequestEvent>,
+        Vec<crate::pr_record::ReviewEvent>,
+    )],
+    now: i64,
+) -> Option<(i64, usize)> {
+    let since = now - TURNAROUND_DAYS * 86_400;
+    let name = |w: &str| w.trim_start_matches('@').to_ascii_lowercase();
+    let mut waits: Vec<i64> = Vec::new();
+    for (requests, reviews) in logs {
+        for r in requests.iter().filter(|r| r.at >= since) {
+            let first = reviews
+                .iter()
+                .filter(|v| v.human && name(&v.who) == name(&r.who) && v.at >= r.at)
+                .map(|v| v.at)
+                .min();
+            if let Some(at) = first {
+                if r.removed_at == 0 || r.removed_at >= at {
+                    waits.push(at - r.at);
+                }
+            }
+        }
+    }
+    let n = waits.len();
+    (n >= TEAM_REVIEWS_MIN)
+        .then(|| crate::pr_history::percentile(&waits, 50).map(|m| (m, n)))
+        .flatten()
+}
+
+/// The fewest reviews the team's own time is said from.
+pub const TEAM_REVIEWS_MIN: usize = 5;
+
+/// How long a change of this many lines takes to read, about.
+pub fn review_minutes(lines: u32) -> u32 {
+    (lines / 10).clamp(5, 60)
+}
+
 // ── Suggestions ─────────────────────────────────────────────────────────────
 
 /// Why a person may dismiss a suggestion, and the fixed change each makes.
@@ -2691,6 +2732,20 @@ mod tests {
         ];
         assert_eq!(review_turnaround(&logs, "dana", NOW), Some((5 * 3600, 3)));
         assert_eq!(review_turnaround(&logs, "jun", NOW), None);
+        // The team: everyone asked, never a bot, and only over enough reviews.
+        assert_eq!(team_review_time(&logs, NOW), None);
+        let mut more = logs;
+        more.push((
+            vec![req("mara", NOW - day, 0), req("coderhelm", NOW - day, 0)],
+            vec![
+                rev("mara", NOW - day + 7200),
+                crate::pr_record::ReviewEvent {
+                    human: false,
+                    ..rev("coderhelm", NOW - day + 5)
+                },
+            ],
+        ));
+        assert_eq!(team_review_time(&more, NOW), Some((7200, 5)));
     }
 
     fn sug(key: &str, basis: &str) -> Suggestion {
