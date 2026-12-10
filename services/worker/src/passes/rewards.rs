@@ -1214,15 +1214,27 @@ pub async fn coder_learning_as(
         _ => agent.to_string(),
     };
     let known = coder_arm_of(&run);
-    let mut picked = super::earned::pick_with(
-        state,
-        team_id,
-        &agent,
-        repo,
-        work,
-        (!known.is_empty()).then_some(known.as_str()),
-    )
-    .await;
+    // The second of two attempts runs a prompt strategy other than the
+    // first's, on the same lighter model, with the half of the budget the
+    // pair gave it (`common::two_attempts`).
+    let second =
+        common::two_attempts::link_of_item(&run).filter(|l| l.is_second() && known.is_empty());
+    let second_arm = match &second {
+        Some(_) => super::two_attempts::second_strategy(state, team_id, repo).await,
+        None => None,
+    };
+    let forced = match (&second_arm, known.is_empty()) {
+        (Some((arm, _)), _) => Some(arm.as_str()),
+        (None, false) => Some(known.as_str()),
+        (None, true) => None,
+    };
+    let mut picked = super::earned::pick_with(state, team_id, &agent, repo, work, forced).await;
+    if let (Some(link), Some((_, model))) = (&second, &second_arm) {
+        picked.model = model.clone();
+        picked.model_chosen = true;
+        picked.budget_tokens =
+            common::two_attempts::attempt_budget(link, picked.budget_tokens, None);
+    }
     if known.is_empty() {
         // Only the first writer counts the pull: a continuation racing its
         // own start doesn't count twice.

@@ -7,8 +7,8 @@
 //! half of the earned budget ([`split`]). CI and people's actions pick the
 //! winner; the separate Claude judge only breaks a tie between two attempts
 //! CI cannot tell apart, and a tie after that goes to the cheaper one
-//! ([`choose`]). The loser's pull request is closed with a note
-//! ([`loser_note`]).
+//! ([`choose`]). The loser's pull request is closed with one short line
+//! (`two_attempts::loser_line`).
 //!
 //! It is off for a team until the evidence supports it, and an admin's off
 //! switch ([`AttemptSettings`]) always wins. Nothing here can start work
@@ -207,19 +207,6 @@ pub fn choose(a: &Attempt, b: &Attempt, judge: Option<usize>) -> (usize, Why) {
         return (if a.cost_usd < b.cost_usd { 0 } else { 1 }, Why::Cheaper);
     }
     (0, Why::Cheaper)
-}
-
-/// The note on the pull request that was not kept.
-pub fn loser_note(winner_pr: u64, why: Why) -> String {
-    let reason = match why {
-        Why::Person => "a person chose the other one",
-        Why::Ci => "the other one's checks did better",
-        Why::Judge => "a separate Claude model, reading only the two changes, preferred the other one, and their checks could not tell them apart",
-        Why::Cheaper => "the two could not be told apart, so the cheaper one was kept",
-    };
-    format!(
-        "CoderHelm tried this ticket twice and kept #{winner_pr}: {reason}. This pull request is closed and its branch is left in place; reopen it if you prefer it."
-    )
 }
 
 /// The question put to the judge when CI cannot tell two attempts apart:
@@ -487,14 +474,5 @@ mod tests {
         assert_eq!(parse_pair("A", &user), None);
         assert_eq!(parse_pair("A\nEVIDENCE: a line never shown", &user), None);
         assert_eq!(parse_pair("Neither\nEVIDENCE: +let a = 1;", &user), None);
-    }
-
-    #[test]
-    fn the_loser_is_closed_with_a_plain_note() {
-        for why in [Why::Person, Why::Ci, Why::Judge, Why::Cheaper] {
-            let n = loser_note(12, why);
-            assert!(n.contains("#12") && n.starts_with("CoderHelm tried this ticket twice"));
-            assert!(!n.contains('\u{2192}'));
-        }
     }
 }

@@ -1288,6 +1288,7 @@ mod tests {
         // The ended run's own (stale) note isn't carried after a merge.
         let stale = TicketMessage {
             merged_note: Some("## Already merged for this ticket\n- A\n- B".into()),
+            attempt: None,
             ..msg.clone()
         };
         let after = fresh_run(&stale, &direction, &answers, &ended);

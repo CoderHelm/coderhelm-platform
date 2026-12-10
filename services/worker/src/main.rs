@@ -756,6 +756,14 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // A sweep GitHub's budget skipped looks again once the budget
             // refills, not at the next scheduled sweep.
             passes::ready::sweep_follow_up(&state, &[drafts.retry_in, watch.retry_in]).await;
+            // Pairs of two attempts at a ticket whose checks have settled:
+            // one is kept and goes on, the other is closed.
+            let pairs = as_sweep(who::SWEEP_DRAFTS, passes::two_attempts::sweep(&state)).await;
+            info!(
+                open = pairs.open,
+                settled = pairs.settled,
+                "Two attempts selection done"
+            );
             // Deploy counts that stopped between passes carry on without
             // waiting for someone to open Analytics.
             let resumed = as_sweep(who::SWEEP_DEPLOYS, passes::deploy_stats::sweep(&state)).await;

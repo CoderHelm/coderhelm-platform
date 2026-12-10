@@ -7391,6 +7391,27 @@ pub fn human_converted_to_draft(timeline: &serde_json::Value) -> Option<String> 
     (!is_bot && !login.is_empty()).then(|| login.to_string())
 }
 
+/// Whether a person marked the pull request ready: its last ready or draft
+/// event is a ready-for-review by someone who is not CoderHelm.
+pub fn human_marked_ready(timeline: &serde_json::Value) -> bool {
+    let Some(events) = timeline.as_array() else {
+        return false;
+    };
+    let Some(last) = events.iter().rev().find(|e| {
+        matches!(
+            e["event"].as_str(),
+            Some("convert_to_draft") | Some("ready_for_review")
+        )
+    }) else {
+        return false;
+    };
+    let login = last["actor"]["login"].as_str().unwrap_or("");
+    let is_bot = last["actor"]["type"].as_str() == Some("Bot")
+        || login.ends_with("[bot]")
+        || login.to_ascii_lowercase().contains("coderhelm");
+    last["event"].as_str() == Some("ready_for_review") && !is_bot && !login.is_empty()
+}
+
 #[cfg(test)]
 mod human_draft_tests {
     use super::human_converted_to_draft;
@@ -7398,6 +7419,24 @@ mod human_draft_tests {
 
     fn ev(event: &str, login: &str, kind: &str) -> serde_json::Value {
         json!({"event": event, "actor": {"login": login, "type": kind}})
+    }
+
+    #[test]
+    fn a_person_marking_it_ready_is_read_and_a_bot_is_not() {
+        use super::human_marked_ready;
+        let human = json!([
+            ev("convert_to_draft", "coderhelm[bot]", "Bot"),
+            ev("ready_for_review", "alice", "User")
+        ]);
+        assert!(human_marked_ready(&human));
+        let bot = json!([ev("ready_for_review", "coderhelm[bot]", "Bot")]);
+        assert!(!human_marked_ready(&bot));
+        let back = json!([
+            ev("ready_for_review", "alice", "User"),
+            ev("convert_to_draft", "alice", "User")
+        ]);
+        assert!(!human_marked_ready(&back));
+        assert!(!human_marked_ready(&json!([])));
     }
 
     #[test]

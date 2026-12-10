@@ -964,6 +964,7 @@ pub fn ticket_of_run(
         followup_of: None,
         after_merge: false,
         merged_note: None,
+        attempt: None,
     })
 }
 
