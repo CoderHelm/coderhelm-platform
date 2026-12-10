@@ -1061,6 +1061,13 @@ pub struct RunDraftHold {
     /// False for every hold CoderHelm settles itself.
     #[schema(example = true)]
     pub needs_person: bool,
+    /// What the wait is until, as one sentence: when CoderHelm looks again
+    /// and what happens then. Null for a hold written before holds had a
+    /// deadline.
+    #[schema(
+        example = "CoderHelm looks again by 2026-11-06T23:17:25Z; then it acts again on the pull request."
+    )]
+    pub until: Option<String>,
 }
 
 /// One reason a pull request stays a draft.
@@ -1096,6 +1103,7 @@ pub(crate) fn draft_hold_of(item: &run_search::Item) -> Option<RunDraftHold> {
             .collect(),
         pr_number: h.pr_number,
         needs_person: h.needs_person(),
+        until: common::wait_model::until_words(&h),
         since: Some(h.since).filter(|s| !s.is_empty()),
     })
 }

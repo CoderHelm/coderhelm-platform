@@ -182,6 +182,8 @@ pub mod setup;
 pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
+/// One model for every wait: what, why required, wake, deadline.
+pub mod wait_model;
 // Which repo a log group's or alarm's code lives in, from evidence.
 /// Sealed credentials for a team's MCP servers (KMS, bound to team and server).
 pub mod envelope;

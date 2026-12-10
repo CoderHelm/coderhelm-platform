@@ -531,6 +531,11 @@ async fn dispatch(
     ) {
         super::prs::on_webhook(state, team_id, event_type, payload).await;
     }
+    // The run's check wait follows each check (a start, a hold for an
+    // approval, a finish), so it never names a check that has ended.
+    if event_type == "check_run" {
+        super::run_ci_wait::on_check_run(state, team_id, payload).await;
+    }
     // What For you kept of Navigator's stuck work rests on these: read again.
     super::foryou_cache::on_github_event(state, team_id, event_type).await;
     // A plan task's pull request moved: its plan's state follows.

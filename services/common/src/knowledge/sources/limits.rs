@@ -8,19 +8,17 @@
 //!
 //! Embedding is what a sync costs: Titan Text Embeddings V2, priced from
 //! the price table ([`crate::usage::embedding_cost_usd`]). A large first sync
-//! shows its estimate before it starts ([`super::LARGE_SYNC_ITEMS`]), and
-//! every sync's embeddings count against the team's monthly token limit
-//! ([`token_room`]).
+//! shows its estimate before it starts ([`super::LARGE_SYNC_ITEMS`]).
 //!
-//! Model calls alone can fill that limit (they are most of what it counts,
-//! and they never count embeddings), and embedding costs a small fraction
-//! of a model call per token. So knowledge syncs keep a share of the limit
-//! for themselves ([`EMBEDDING_SHARE_PERCENT`]): while the month's
-//! embeddings are under that share a sync goes on even when model calls
-//! used the rest, and past it a sync goes on only while the limit as a
-//! whole has room. A runaway sync still stops; a busy month of model calls
-//! no longer starves the knowledge base. When a sync does stop it says so,
-//! and goes on by itself when there is room again.
+//! Embeddings have their own monthly allowance ([`EMBEDDING_TOKENS_PER_MONTH`],
+//! or the team's own number in its knowledge settings), counted from the
+//! month's embeddings alone. They never wait on the team's monthly limit on
+//! model tokens: model calls fill that limit, embedding costs a small
+//! fraction of a model call per token, and a knowledge base went stale for
+//! days because a busy month of model calls (and a share of the limit that
+//! a large base used up in a day) stopped its sync. A runaway sync still
+//! stops at its own allowance, says so, and goes on by itself when the month
+//! turns or the allowance is raised.
 
 use std::collections::HashMap;
 
@@ -39,9 +37,10 @@ pub const SETTINGS_SK: &str = "KNOWLEDGE#SETTINGS";
 /// to the limit; a first sync's estimate samples the items themselves.
 pub const TOKENS_PER_ITEM: u64 = 800;
 
-/// The part of the team's monthly token limit kept for knowledge syncs'
-/// embeddings, whatever model calls used (percent).
-pub const EMBEDDING_SHARE_PERCENT: u64 = 10;
+/// Embedding tokens a team's knowledge syncs may use in a month unless the
+/// team sets its own: about two US dollars at Titan's price, enough for
+/// many tens of thousands of pages.
+pub const EMBEDDING_TOKENS_PER_MONTH: u64 = 100_000_000;
 
 /// The analytics counter Titan embeddings are added to (see
 /// [`crate::usage::own_add_expression`]).
@@ -53,6 +52,10 @@ pub struct Settings {
     /// Items one source keeps (0: the default).
     #[serde(default)]
     pub items_per_source: u32,
+    /// Embedding tokens the team's syncs may use a month (0: the default,
+    /// [`EMBEDDING_TOKENS_PER_MONTH`]).
+    #[serde(default)]
+    pub embedding_tokens_per_month: u64,
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
@@ -60,6 +63,15 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The month's embedding allowance in force.
+    pub fn embedding_budget(&self) -> u64 {
+        if self.embedding_tokens_per_month == 0 {
+            EMBEDDING_TOKENS_PER_MONTH
+        } else {
+            self.embedding_tokens_per_month
+        }
+    }
+
     /// The per-source limit in force.
     pub fn items_per_source(&self) -> u32 {
         if self.items_per_source == 0 {
@@ -144,60 +156,42 @@ pub fn estimate(items: u64, sample: &[u64], token_left: Option<u64>, at: &str) -
     }
 }
 
-/// Where a team stands against its monthly token limit, embeddings
-/// included.
+/// Where a team stands against its monthly embedding allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenRoom {
+    /// The month's allowance.
     pub limit: u64,
-    /// Model calls' new tokens and embeddings this month.
+    /// Embedding tokens this month.
     pub used: u64,
-    /// Embedding tokens a knowledge sync may still use: what the limit has
-    /// left, or what is left of the share kept for embeddings, whichever is
-    /// more.
+    /// Embedding tokens a knowledge sync may still use this month.
     pub left: u64,
-    /// The share of the limit kept for embeddings
-    /// ([`EMBEDDING_SHARE_PERCENT`]).
+    /// The allowance again (kept for readers of the older shape).
     pub share: u64,
     /// Embedding tokens this month.
     pub embedded: u64,
 }
 
-/// The team's room under its monthly limit on new tokens, given the month's
-/// totals item: the team's own new tokens plus the embeddings CoderHelm
-/// meters for it. `None` when the team has no such limit.
-pub fn room_of(
-    limits: &crate::token_limits::TokenLimits,
-    month: Option<&HashMap<String, AttributeValue>>,
-) -> Option<TokenRoom> {
-    use crate::token_limits::LimitKind;
-    let limit = limits
-        .limits
-        .iter()
-        .find(|l| matches!(l.kind, LimitKind::NewTokens | LimitKind::Legacy { .. }))
-        .copied()?;
-    let totals = crate::usage::UsageTotals::from_item(month);
+/// The team's room under its embedding allowance, given the month's totals
+/// item. Model calls play no part.
+pub fn room_of(budget: u64, month: Option<&HashMap<String, AttributeValue>>) -> TokenRoom {
     let embedded = month
         .and_then(|m| m.get(EMBEDDING_TOKENS_ATTR))
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<f64>().ok())
         .map(|f| f.max(0.0) as u64)
         .unwrap_or(0);
-    let used = limit.kind.used(&totals).saturating_add(embedded);
-    let share = (u128::from(limit.max) * u128::from(EMBEDDING_SHARE_PERCENT) / 100) as u64;
-    Some(TokenRoom {
-        limit: limit.max,
-        used,
-        left: limit
-            .max
-            .saturating_sub(used)
-            .max(share.saturating_sub(embedded)),
-        share,
+    TokenRoom {
+        limit: budget,
+        used: embedded,
+        left: budget.saturating_sub(embedded),
+        share: budget,
         embedded,
-    })
+    }
 }
 
-/// Reads the team's room under its monthly token limit (`None`: no limit,
-/// or it couldn't be read; the sync then goes ahead, like model calls do).
+/// Reads the team's room under its monthly embedding allowance (`None` only
+/// when the tables aren't set up or the month's totals couldn't be read: the
+/// sync then goes ahead).
 pub async fn token_room(
     dynamo: &aws_sdk_dynamodb::Client,
     settings_table: &str,
@@ -207,13 +201,11 @@ pub async fn token_room(
     if settings_table.is_empty() || analytics_table.is_empty() {
         return None;
     }
-    let limits = crate::token_limits::load(dynamo, settings_table, team)
+    let budget = load(dynamo, settings_table, team)
         .await
-        .map_err(|e| tracing::warn!(error = %e, "Token limits not read for a knowledge sync"))
-        .ok()?;
-    if limits.is_empty() {
-        return None;
-    }
+        .map_err(|e| tracing::warn!(error = %e, "Knowledge settings not read for a sync; the default allowance applies"))
+        .unwrap_or_default()
+        .embedding_budget();
     let month = chrono::Utc::now().format("%Y-%m").to_string();
     let item = dynamo
         .get_item()
@@ -224,7 +216,7 @@ pub async fn token_room(
         .await
         .map_err(|e| tracing::warn!(error = %e, "Month usage not read for a knowledge sync"))
         .ok()?;
-    room_of(&limits, item.item())
+    Some(room_of(budget, item.item()))
 }
 
 /// Reads the team's knowledge settings (none saved: the defaults).
@@ -312,32 +304,9 @@ mod tests {
     }
 
     #[test]
-    fn embeddings_count_against_the_new_token_limit() {
-        let limits_item: HashMap<String, AttributeValue> = HashMap::from([(
-            crate::token_limits::MAX_NEW_TOKENS.to_string(),
-            AttributeValue::N("1000000".into()),
-        )]);
-        let limits = crate::token_limits::TokenLimits::from_item(Some(&limits_item));
-        let month: HashMap<String, AttributeValue> = HashMap::from([
-            (
-                "total_tokens_in".to_string(),
-                AttributeValue::N("100000".into()),
-            ),
-            (
-                "total_tokens_out".to_string(),
-                AttributeValue::N("50000".into()),
-            ),
-            (
-                EMBEDDING_TOKENS_ATTR.to_string(),
-                AttributeValue::N("250000".into()),
-            ),
-        ]);
-        let r = room_of(&limits, Some(&month)).unwrap();
-        assert_eq!((r.limit, r.used, r.left), (1_000_000, 400_000, 600_000));
-        assert_eq!((r.share, r.embedded), (100_000, 250_000));
-        // Model calls filled the limit: embeddings still have their share.
-        let busy = |calls: &str, embedded: &str| {
-            let m: HashMap<String, AttributeValue> = HashMap::from([
+    fn embeddings_have_their_own_allowance_and_model_calls_never_touch_it() {
+        let month = |calls: &str, embedded: &str| -> HashMap<String, AttributeValue> {
+            HashMap::from([
                 (
                     "total_tokens_in".to_string(),
                     AttributeValue::N(calls.into()),
@@ -346,18 +315,24 @@ mod tests {
                     EMBEDDING_TOKENS_ATTR.to_string(),
                     AttributeValue::N(embedded.into()),
                 ),
-            ]);
-            room_of(&limits, Some(&m)).unwrap()
+            ])
         };
-        let r = busy("990000", "40000");
-        assert_eq!((r.used, r.left), (1_030_000, 60_000));
-        // The share used up as well: no room until the month starts again
-        // or the limit is raised.
-        assert_eq!(busy("990000", "100000").left, 0);
-        // Few model calls: embeddings may use what the limit has left.
-        assert_eq!(busy("100000", "150000").left, 750_000);
-        // No limit: nothing to count against.
-        let none = crate::token_limits::TokenLimits::from_item(None);
-        assert_eq!(room_of(&none, Some(&month)), None);
+        let budget = Settings::default().embedding_budget();
+        assert_eq!(budget, EMBEDDING_TOKENS_PER_MONTH);
+        // A month of model calls that filled any limit leaves embeddings alone.
+        let r = room_of(budget, Some(&month("999999999999", "250000")));
+        assert_eq!((r.used, r.left), (250_000, budget - 250_000));
+        // Only the month's embeddings use the allowance up.
+        assert_eq!(
+            room_of(budget, Some(&month("0", &budget.to_string()))).left,
+            0
+        );
+        assert_eq!(room_of(budget, None).left, budget);
+        // A team's own number stands.
+        let own = Settings {
+            embedding_tokens_per_month: 5_000_000,
+            ..Default::default()
+        };
+        assert_eq!(room_of(own.embedding_budget(), None).left, 5_000_000);
     }
 }

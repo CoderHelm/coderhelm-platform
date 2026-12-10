@@ -173,7 +173,26 @@ pub fn ticket_key(k: &str) -> bool {
         && rest.bytes().any(|b| b.is_ascii_digit())
 }
 
-fn st<'a>(item: &'a Item, k: &str) -> &'a str {
+/// The run's progress notes, oldest first, one line each.
+pub fn notes_of(item: &Item) -> Vec<String> {
+    item.get("progress_notes")
+        .and_then(|v| v.as_l().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_m().ok())
+        .map(|m| {
+            let g = |f: &str| {
+                m.get(f)
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            format!("{}: {}", g("timestamp"), clip(&g("message"), 240))
+        })
+        .collect()
+}
+
+pub(super) fn st<'a>(item: &'a Item, k: &str) -> &'a str {
     item.get(k)
         .and_then(|v| v.as_s().ok())
         .map(String::as_str)
@@ -366,22 +385,7 @@ pub fn record_with(item: &Item, review: Option<&super::run_checks::RunPrReview>)
             clip(&common::run_questions::plain(&a.questions), 800)
         ));
     }
-    let notes: Vec<String> = item
-        .get("progress_notes")
-        .and_then(|v| v.as_l().ok())
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.as_m().ok())
-        .map(|m| {
-            let g = |f: &str| {
-                m.get(f)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            format!("{}: {}", g("timestamp"), clip(&g("message"), 240))
-        })
-        .collect();
+    let notes = notes_of(item);
     if !notes.is_empty() {
         let start = notes.len().saturating_sub(3);
         lines.push(format!("Latest notes:\n{}", notes[start..].join("\n")));
@@ -449,7 +453,11 @@ where
     )
 }
 
-async fn get_run(state: &AppState, team_id: &str, run_id: &str) -> Result<Option<Item>, String> {
+pub(super) async fn get_run(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<Item>, String> {
     state
         .dynamo
         .get_item()
@@ -464,7 +472,11 @@ async fn get_run(state: &AppState, team_id: &str, run_id: &str) -> Result<Option
 
 /// The team's listed runs that match, best and newest first (what the list
 /// reads of each). Only `team_id`'s partition is read.
-async fn matching(state: &AppState, team_id: &str, ask: &RunAsk) -> Result<Vec<Item>, String> {
+pub(super) async fn matching(
+    state: &AppState,
+    team_id: &str,
+    ask: &RunAsk,
+) -> Result<Vec<Item>, String> {
     let (projection, names) = projection();
     let mut items: Vec<Item> = Vec::new();
     let mut start: Option<Item> = None;
@@ -498,7 +510,7 @@ async fn matching(state: &AppState, team_id: &str, ask: &RunAsk) -> Result<Vec<I
 }
 
 /// The run's main pull request, as the run page reads its review verdict.
-fn primary_pr(item: &Item) -> Option<(String, u64)> {
+pub(super) fn primary_pr(item: &Item) -> Option<(String, u64)> {
     let prs = common::run_prs::from_item(item);
     common::run_prs::primary(&prs, st(item, "repo"))
         .map(|p| (p.repo.clone(), p.pr_number))

@@ -4205,7 +4205,12 @@ pub async fn run(
                 return Ok(());
             }
             // Green (or NoChecks — a pass with no checks now visible) → review.
-            CiVerdict::Green | CiVerdict::NoChecks => {}
+            // The wait on checks is over: its record never outlives it
+            // (`common::wait_model`; it once kept naming two checks as
+            // running on a run that finished green).
+            CiVerdict::Green | CiVerdict::NoChecks => {
+                super::wait_settle::clear_ci_wait(state, &msg.team_id, &msg.run_id).await;
+            }
         }
 
         // CI passed — run review (include any PR review/comment feedback)

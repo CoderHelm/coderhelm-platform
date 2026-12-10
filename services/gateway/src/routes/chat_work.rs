@@ -40,11 +40,14 @@ pub const NEEDS_ME: &str = "work_needs_me";
 pub const COURSE: &str = "work_navigator";
 
 /// Every tool of this source, in the order they are offered.
-pub const TOOLS: [&str; 7] = [
+pub const TOOLS: [&str; 10] = [
     NEEDS_ME,
     TICKETS,
     PULL_REQUESTS,
+    super::chat_work_pr_read::CHANGES,
+    super::chat_work_pr_read::MERGE_STATE,
     RUNS,
+    super::chat_work_pr_read::RUN_GAPS,
     FINDINGS,
     RECORDS,
     COURSE,
@@ -254,6 +257,12 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
             }}
         }));
     }
+    out.extend(super::chat_work_pr_read::defs(
+        repos,
+        can_github,
+        may(readable, "pull_requests"),
+        may(readable, "runs"),
+    ));
     if may(readable, "runs") {
         out.push(json!({
             "name": RUNS,
@@ -334,6 +343,9 @@ pub fn label(name: &str, input: &Value) -> String {
         COURSE => "Looked at the sprint in Navigator".into(),
         TICKETS => about("tickets"),
         PULL_REQUESTS => about("pull requests"),
+        n if super::chat_work_pr_read::TOOLS.contains(&n) => {
+            super::chat_work_pr_read::label(n, input)
+        }
         RUNS if input["status"] == "active" && what.is_none() => {
             "Looked up what's running now".into()
         }
@@ -435,7 +447,9 @@ pub fn put_first(tools: &mut [Value], h: &super::chat_hints::Hints) {
             RUNS if h.running => 0,
             TICKETS => 1,
             PULL_REQUESTS => 2,
+            super::chat_work_pr_read::CHANGES | super::chat_work_pr_read::MERGE_STATE => 2,
             RUNS => 3,
+            super::chat_work_pr_read::RUN_GAPS => 3,
             FINDINGS => 4,
             RECORDS => 5,
             NEEDS_ME => 6,
@@ -461,6 +475,7 @@ pub fn must_look(
                 .into(),
             always: true,
             if_called: Vec::new(),
+            min_looks: 0,
         });
     }
     h.about_work().then(|| super::chat_agent::MustLook {
@@ -472,6 +487,7 @@ pub fn must_look(
         what: "the team's tickets, pull requests and CoderHelm's runs".into(),
         always: false,
         if_called: Vec::new(),
+        min_looks: 0,
     })
 }
 
@@ -717,6 +733,22 @@ pub async fn call(
                 }
             }
         }
+        super::chat_work_pr_read::CHANGES | super::chat_work_pr_read::MERGE_STATE => {
+            if !may(&ctx.readable, "pull_requests") {
+                return refused();
+            }
+            if name == super::chat_work_pr_read::CHANGES {
+                super::chat_work_pr_read::changes(ctx, reg, input).await
+            } else {
+                super::chat_work_pr_read::merge_state(ctx, reg, input).await
+            }
+        }
+        super::chat_work_pr_read::RUN_GAPS => {
+            if !may(&ctx.readable, "runs") {
+                return refused();
+            }
+            super::chat_work_pr_read::run_gaps(ctx, reg, input).await
+        }
         FINDINGS | RECORDS => {
             let k = input["kind"].as_str().unwrap_or("");
             let Some(kind) = kind(k).filter(|x| x.tool == name) else {
@@ -863,11 +895,25 @@ async fn tickets(
     let mut keys: Vec<String> = key.iter().filter(|k| t::valid_key(k)).cloned().collect();
     let mut issues: Vec<Value> = Vec::new();
     let mut jira_error: Option<String> = None;
+    let mut app = app.clone();
     if key.is_none() {
         // Jira's text search, then the keys the matching runs worked on.
-        match t::ask_jira(&http, app, &[], query.as_deref()).await {
+        match t::ask_jira(&http, &app, &[], query.as_deref()).await {
             Ok(found) => issues = found,
             Err(e) => jira_error = Some(e),
+        }
+        // A stale link is put right once and the search made again.
+        if jira_error.as_deref().is_some_and(t::is_stale_link) {
+            if let Some(fresh) = t::reload_after_stale(&ctx.state, &ctx.claims.team_id).await {
+                if let Some(a) = fresh.app {
+                    app = a;
+                    jira_error = None;
+                    match t::ask_jira(&http, &app, &[], query.as_deref()).await {
+                        Ok(found) => issues = found,
+                        Err(e) => jira_error = Some(e),
+                    }
+                }
+            }
         }
         for k in t::keys_of(&found_runs) {
             if !issues.iter().any(|i| i["key"] == k.as_str()) {
@@ -875,8 +921,19 @@ async fn tickets(
             }
         }
     }
+    let asked_keys = keys.clone();
     if !keys.is_empty() && jira_error.is_none() {
-        match t::ask_jira(&http, app, &keys, None).await {
+        let mut tried = t::ask_jira(&http, &app, &keys, None).await;
+        if matches!(&tried, Err(e) if t::is_stale_link(e)) {
+            if let Some(a) = t::reload_after_stale(&ctx.state, &ctx.claims.team_id)
+                .await
+                .and_then(|f| f.app)
+            {
+                app = a;
+                tried = t::ask_jira(&http, &app, &keys, None).await;
+            }
+        }
+        match tried {
             Ok(found) => issues.extend(found),
             Err(e) => jira_error = Some(e),
         }
@@ -889,7 +946,7 @@ async fn tickets(
     // Tickets the runs know that Jira didn't return (another tracker, or
     // Jira out of reach).
     let why = match &jira_error {
-        Some(e) => format!("Jira couldn't be read ({e}), so this is what CoderHelm's runs know."),
+        Some(e) => format!("Jira is connected, but {e}, so this is what CoderHelm's runs know."),
         None => "Jira didn't return this ticket, so this is what CoderHelm's runs know.".into(),
     };
     for r in t::from_runs(&found_runs, &site, &why) {
@@ -902,7 +959,7 @@ async fn tickets(
             out.push(r);
         }
     }
-    let note = if found_runs.is_empty() {
+    let mut note = if found_runs.is_empty() {
         String::new()
     } else {
         format!(
@@ -910,6 +967,12 @@ async fn tickets(
             found_runs.len()
         )
     };
+    if jira_error.is_none() {
+        let missing = t::missing_note(&asked_keys, &issues);
+        if !missing.is_empty() {
+            note.push_str(&format!("\n({missing})"));
+        }
+    }
     register(reg, out, "tickets", &note)
 }
 
@@ -980,7 +1043,10 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, [NEEDS_ME, RUNS]);
+        assert_eq!(
+            names,
+            [NEEDS_ME, super::super::chat_work_pr_read::RUN_GAPS, RUNS]
+        );
         // A role that reads none of runs, tickets or pull requests isn't
         // offered what needs them.
         let only_infra = defs(&["infra"], &repos, true);

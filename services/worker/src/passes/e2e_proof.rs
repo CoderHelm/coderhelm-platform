@@ -607,8 +607,12 @@ pub(crate) async fn standing(
     if !ep::on_head(&proofs, head).is_empty() {
         return standing_of(&proofs, head);
     }
-    let up =
-        preview.is_some_and(|p| p.head == head && matches!(p.stage, Stage::Ready | Stage::Checked));
+    // A change with no end-to-end test required (nothing a person sees)
+    // owes no two-way proof: waiting for one never ends, because nothing
+    // makes the proof (`ready::decide` never waits on it either).
+    let up = preview.is_some_and(|p| {
+        p.head == head && p.e2e_required && matches!(p.stage, Stage::Ready | Stage::Checked)
+    });
     if up && !criteria_of(state, team_id, run_id).await.is_empty() {
         Standing::Pending
     } else {

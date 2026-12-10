@@ -122,6 +122,9 @@ impl chat_agent::Model for Counted<'_> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answered {
     pub intent: &'static str,
+    /// How the answer ended: `answered`, `model_down` (the model could not
+    /// be reached) or `no_lookup` (nothing to read and nothing to ask).
+    pub outcome: &'static str,
     pub turns: usize,
     pub forced_answer: bool,
     pub calls: usize,
@@ -143,6 +146,7 @@ impl Answered {
     ) -> Answered {
         Answered {
             intent,
+            outcome: "answered",
             turns: model.turns(),
             forced_answer: model.forced(),
             calls: 0,
@@ -152,6 +156,31 @@ impl Answered {
             grounded: false,
             cited: 0,
         }
+    }
+
+    /// An answer that ended before any model call.
+    pub fn without_model(
+        started: Instant,
+        intent: &'static str,
+        outcome: &'static str,
+    ) -> Answered {
+        Answered {
+            intent,
+            outcome,
+            turns: 0,
+            forced_answer: false,
+            calls: 0,
+            tool_errors: 0,
+            secs: (started.elapsed().as_millis() as f64 / 100.0).round() / 10.0,
+            rechecked: false,
+            grounded: false,
+            cited: 0,
+        }
+    }
+
+    /// The same line for an answer that ended without the loop's result.
+    pub fn ended(self, outcome: &'static str) -> Answered {
+        Answered { outcome, ..self }
     }
 
     pub fn with(self, out: &chat_agent::Answered) -> Answered {
@@ -168,6 +197,7 @@ impl Answered {
         info!(
             team_id,
             intent = self.intent,
+            outcome = self.outcome,
             turns = self.turns,
             forced_answer = self.forced_answer,
             calls = self.calls,
@@ -235,6 +265,35 @@ mod tests {
         assert!(a.forced_answer);
         assert_eq!((a.turns, a.tool_errors), (2, 1));
         assert_eq!(a.intent, "lookup");
+    }
+
+    /// Every way an answer ends logs the same fields: the model-less
+    /// ending, the model being down, and a finished answer, and the
+    /// answering code logs on each (an ending that skipped the line left
+    /// most answers in the log without turns, time or tool errors).
+    #[test]
+    fn every_ending_of_an_answer_logs_turns_time_and_tool_errors() {
+        let none = Answered::without_model(Instant::now(), "lookup", "no_lookup");
+        assert_eq!(
+            (none.turns, none.tool_errors, none.outcome),
+            (0, 0, "no_lookup")
+        );
+        let m = Counted::new(&Echo);
+        let done = Answered::of(&m, Instant::now(), "status", 2);
+        assert_eq!(done.outcome, "answered");
+        assert_eq!(done.ended("model_down").outcome, "model_down");
+        let src = include_str!("brain.rs");
+        let answering =
+            &src[src.find("async fn answer(").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        for ending in ["\"no_lookup\"", "\"model_down\"", ".with(&out)"] {
+            let at = answering.find(ending).unwrap_or_else(|| panic!("{ending}"));
+            assert!(
+                answering[at..].contains(".log(&run.team_id)"),
+                "{ending} is not logged"
+            );
+        }
+        // One "Chat answered" line per answer: the delivery event is another.
+        assert!(!src[..src.find("#[cfg(test)]").unwrap()].contains("\"Chat answered\"\n"));
     }
 
     #[test]

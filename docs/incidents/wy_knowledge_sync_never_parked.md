@@ -6,8 +6,8 @@
 
 **The guarantee:**
 
-- Knowledge syncs keep a share of the monthly token limit for their embeddings, whatever model calls used (`limits::EMBEDDING_SHARE_PERCENT`). Embeddings still count against the limit; past their share a sync goes on only while the limit as a whole has room.
-- A budget stop says why and the day it resumes by itself ("Resumes by itself on April 1, or as soon as the limit is raised"). It looks for room every `BUDGET_RECHECK_SECS`, and never later than the start of the month, without asking the provider for anything while there is none, so it goes on as soon as there is room.
-- Saving the token limit in Settings starts every budget-stopped source at once (`resume_budget_stopped`).
+- Knowledge syncs have an embedding allowance of their own (`limits::EMBEDDING_TOKENS_PER_MONTH`, or the team's number in its Knowledge settings), counted from the month's embeddings alone. Model calls never use it up, and it never waits on the model token limit: a first fix kept a 10 percent share of that limit for embeddings, and a large base passed the share in a day and stayed stopped until the month turned.
+- A budget stop says why and the day it resumes by itself ("Resumes by itself on April 1, or as soon as the allowance is raised in the Knowledge settings"). It looks for room every `BUDGET_RECHECK_SECS`, and never later than the start of the month, without asking the provider for anything while there is none, so it goes on as soon as there is room.
+- Raising the embedding allowance in the Knowledge settings starts every budget-stopped source at once (`resume_budget_stopped`).
 - A passing stop (a timeout, a 5xx, throttling) backs off: a minute, then twice as long each stop in a row, up to a quarter of the source's interval. The worker queues that retry itself; the sweep is the backstop for longer waits and for a sync whose hold ran out.
 - Every stop leaves the source due again, and the page says when ("Retrying at 3:40 PM"), with a Retry button in the problem box and on the source that starts a sync now and shows how it went.

@@ -33,6 +33,8 @@ pub enum Limit {
     Mcp,
     /// A knowledge source's page or file (a Drive PDF, a web page).
     Document,
+    /// A web page Chat reads once for one answer: small, and quick to give up.
+    Page,
 }
 
 impl Limit {
@@ -41,11 +43,12 @@ impl Limit {
             Limit::Metadata => 256 * 1024,
             Limit::Mcp => 4 * 1024 * 1024,
             Limit::Document => crate::knowledge::MAX_FILE_BYTES as usize,
+            Limit::Page => 1024 * 1024,
         }
     }
     pub fn timeout(self) -> Duration {
         match self {
-            Limit::Metadata => Duration::from_secs(15),
+            Limit::Metadata | Limit::Page => Duration::from_secs(15),
             Limit::Mcp | Limit::Document => Duration::from_secs(60),
         }
     }

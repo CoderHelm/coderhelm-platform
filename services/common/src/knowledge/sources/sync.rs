@@ -38,7 +38,7 @@
 //! changed ([`retry_due`]). Only permanent refusals (deleted, no access,
 //! a bad item) are "couldn't read". A large first sync waits for an admin to
 //! see what it will cost ([`super::LARGE_SYNC_ITEMS`]), and every embedding
-//! counts against the team's monthly token limit ([`Ctx::token_room`]).
+//! counts against the team's monthly embedding allowance ([`Ctx::token_room`]).
 //!
 //! No stop waits for a person. A whole sync that stopped for a passing
 //! reason tries again by itself after a backoff ([`super::next_sync`]); one
@@ -179,8 +179,8 @@ pub fn budget_error(now: i64) -> SourceError {
         .unwrap_or_default()
         .format("%B %-d");
     SourceError {
-        message: "Your team's monthly token limit is reached, and so is the share of it kept for knowledge syncs.".into(),
-        fix: format!("Stopped because the monthly token limit is reached. Resumes by itself on {resumes}, or as soon as the limit is raised."),
+        message: "This month's embedding allowance for knowledge syncs is used up.".into(),
+        fix: format!("Stopped because this month's embedding allowance is used up (it doesn't depend on the model token limit). Resumes by itself on {resumes}, or as soon as the allowance is raised in the Knowledge settings."),
         action: "budget".into(),
         at: rfc3339(now),
     }
@@ -2108,7 +2108,7 @@ mod tests {
         let e = s.error.clone().unwrap();
         assert!(e.fix.contains("Resumes by itself on"), "{}", e.fix);
         assert!(
-            e.fix.contains("as soon as the limit is raised"),
+            e.fix.contains("as soon as the allowance is raised"),
             "{}",
             e.fix
         );

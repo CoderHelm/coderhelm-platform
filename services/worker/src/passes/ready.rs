@@ -641,9 +641,14 @@ fn decide_raw(f: &Facts) -> Decision {
         // Each criterion proven both ways before it is done: a test that
         // passes on staging too, or fails on the preview, is the coder's.
         match &f.two_way {
-            super::e2e_proof::Standing::Pending => {
+            // Only a change that requires an end-to-end test owes the proof.
+            // A wait for something not required never ends, so it is never
+            // made, and a hold already kept for it is released by the next
+            // decision (the sweep decides held drafts after a release).
+            super::e2e_proof::Standing::Pending if p.e2e_required => {
                 proof_wait.get_or_insert_with(|| TWO_WAY_WAIT.to_string());
             }
+            super::e2e_proof::Standing::Pending => {}
             super::e2e_proof::Standing::Fixing(n) => {
                 wait.get_or_insert_with(|| {
                     format!(
@@ -1214,11 +1219,12 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 until: None,
             };
             write_body(ctx, &facts.body, &wait).await;
-            if let Some(h) = DraftHold::new(
+            if let Some(h) = made_hold(
                 Kind::Waiting,
                 vec![Reason::new(RECHECK_WHY, "")],
                 ctx.pr,
                 &pr_url,
+                common::wait_model::Required::decided(),
             ) {
                 record_hold(ctx.state, ctx.team_id, &run_id, h).await;
             }
@@ -1252,7 +1258,13 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 warn!(pr = ctx.pr, run_id = %run_id, reasons = ?lines, "The PR stays a draft");
             }
             write_body(ctx, &facts.body, &decision).await;
-            if let Some(h) = DraftHold::new(Kind::Held, reasons.clone(), ctx.pr, &pr_url) {
+            if let Some(h) = made_hold(
+                Kind::Held,
+                reasons.clone(),
+                ctx.pr,
+                &pr_url,
+                common::wait_model::Required::decided(),
+            ) {
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
             }
             Outcome::Held
@@ -1260,9 +1272,13 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
         Decision::Wait { why, .. } => {
             info!(pr = ctx.pr, run_id = %run_id, why = %why, "The PR stays a draft for now");
             write_body(ctx, &facts.body, &decision).await;
-            if let Some(mut h) =
-                DraftHold::new(Kind::Waiting, vec![Reason::new(why, "")], ctx.pr, &pr_url)
-            {
+            if let Some(mut h) = made_hold(
+                Kind::Waiting,
+                vec![Reason::new(why, "")],
+                ctx.pr,
+                &pr_url,
+                required_for(why, &facts),
+            ) {
                 // CoderHelm's attempts on this head carry over the wait.
                 h.retried = carried_retries(facts.prior.as_ref(), &facts.head);
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
@@ -1284,7 +1300,7 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
             .await;
             info!(pr = ctx.pr, run_id = %run_id, why = %why, attempt, started, "A wait stalled on this head: CoderHelm acts again");
             write_body(ctx, &facts.body, &decision).await;
-            if let Some(mut h) = DraftHold::new(
+            if let Some(mut h) = made_hold(
                 Kind::Waiting,
                 vec![Reason::new(
                     format!("CoderHelm acts again on a stalled wait ({why})"),
@@ -1292,6 +1308,7 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 )],
                 ctx.pr,
                 &pr_url,
+                required_for(why, &facts),
             ) {
                 h.retried = *attempt;
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
@@ -1314,7 +1331,13 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 warn!(pr = ctx.pr, run_id = %run_id, reasons = ?lines, "The PR was marked ready to be proven and isn't");
                 (Kind::Held, reasons.clone())
             };
-            if let Some(mut h) = DraftHold::new(kind, reasons, ctx.pr, &pr_url) {
+            if let Some(mut h) = made_hold(
+                kind,
+                reasons,
+                ctx.pr,
+                &pr_url,
+                common::wait_model::Required::decided(),
+            ) {
                 h.ready = true;
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
             }
@@ -1323,6 +1346,39 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
             } else {
                 Outcome::Held
             }
+        }
+    }
+}
+
+/// The fact that makes a wait required, read from the facts the decision
+/// was made on: the end-to-end waits only exist for a change that
+/// requires an end-to-end test (`common::wait_model`).
+fn required_for(why: &str, f: &Facts) -> common::wait_model::Required {
+    use common::wait_model::Required;
+    if why == TWO_WAY_WAIT || why == E2E_WAIT {
+        let on = f.preview.as_ref().is_some_and(|p| p.e2e_required);
+        return Required::fact("e2e_required", on);
+    }
+    Required::decided()
+}
+
+/// A draft hold, made the one way (`common::wait_model::hold`): with what
+/// wakes it, a deadline and what happens at it. A refusal is logged and no
+/// hold is made.
+fn made_hold(
+    kind: Kind,
+    reasons: Vec<Reason>,
+    pr: u64,
+    pr_url: &str,
+    required: common::wait_model::Required,
+) -> Option<DraftHold> {
+    match common::wait_model::hold(common::wait_model::spec(
+        kind, reasons, pr, pr_url, required,
+    )) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            warn!(pr, refused = ?e, "No hold is made for a wait that is not required");
+            None
         }
     }
 }
@@ -2098,7 +2154,7 @@ async fn retry_or_give_up(ctx: &Ctx<'_>, run_id: &str, pr_url: &str, r: Refused)
             } else {
                 info!(pr = ctx.pr, attempt, wait_secs = r.wait_secs, what = %r.what, "Mark-ready still refused — trying again later");
             }
-            if let Some(h) = DraftHold::new(
+            if let Some(mut h) = made_hold(
                 Kind::Waiting,
                 vec![Reason::new(
                     format!(
@@ -2110,7 +2166,10 @@ async fn retry_or_give_up(ctx: &Ctx<'_>, run_id: &str, pr_url: &str, r: Refused)
                 )],
                 ctx.pr,
                 pr_url,
+                common::wait_model::Required::decided(),
             ) {
+                // Its wake is the delayed mark-ready message just sent.
+                h.wake = common::wait_model::Wake::Timer(delay).label();
                 record_hold(ctx.state, ctx.team_id, run_id, h).await;
             }
             return Outcome::Retrying;
@@ -2134,11 +2193,12 @@ async fn retry_or_give_up(ctx: &Ctx<'_>, run_id: &str, pr_url: &str, r: Refused)
                 .await;
         }
     }
-    if let Some(h) = DraftHold::new(
+    if let Some(h) = made_hold(
         Kind::Failed,
         vec![Reason::new(what, "CoderHelm tries again within the hour.")],
         ctx.pr,
         pr_url,
+        common::wait_model::Required::decided(),
     ) {
         record_hold(ctx.state, ctx.team_id, run_id, h).await;
     }

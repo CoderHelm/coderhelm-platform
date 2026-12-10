@@ -1732,7 +1732,7 @@ pub async fn retry_items(
 
 /// POST /api/knowledge/:kb_id/sources/:source_id/approve — an admin starts
 /// a large first sync after seeing its embedding estimate. Refused when the
-/// estimate is more than the team has left under its monthly token limit.
+/// estimate is more than the team has left under its monthly embedding allowance.
 pub async fn approve_source(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -1790,7 +1790,7 @@ pub fn approval_refused(
     let (e, r) = (estimate?, room?);
     (e.tokens > r.left).then(|| {
         format!(
-            "This sync needs about {} embedding tokens and {} are left of your team's monthly token limit. Raise the limit in Settings, or lower this source's limit so it brings in fewer items.",
+            "This sync needs about {} embedding tokens and {} are left of this month's embedding allowance for knowledge syncs. Raise it in the Knowledge settings, or lower this source's limit so it brings in fewer items.",
             common::token_limits::short_tokens(e.tokens),
             common::token_limits::short_tokens(r.left)
         )
@@ -1816,6 +1816,7 @@ pub fn settings_json(
             "tokens_per_item": ks::limits::TOKENS_PER_ITEM,
         },
         "token_budget": room.map(|r| json!({ "limit": r.limit, "used": r.used, "left": r.left })),
+        "embedding_tokens_per_month": s.embedding_budget(),
         "updated_at": s.updated_at,
         "updated_by": s.updated_by,
         "can_edit": can_edit,
@@ -1851,7 +1852,11 @@ pub async fn get_settings(
 
 #[derive(Deserialize)]
 pub struct SettingsInput {
-    pub items_per_source: i64,
+    #[serde(default)]
+    pub items_per_source: Option<i64>,
+    /// Embedding tokens the team's syncs may use a month.
+    #[serde(default)]
+    pub embedding_tokens_per_month: Option<u64>,
 }
 
 /// PUT /api/knowledge/settings — admins set how many items a source keeps.
@@ -1863,13 +1868,29 @@ pub async fn put_settings(
     Json(input): Json<SettingsInput>,
 ) -> Reply {
     claims.require_role(3).map_err(forbidden)?;
-    let n = ks::limits::check_items(input.items_per_source)
-        .map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?;
     let table = &state.config.settings_table_name;
     let mut s = ks::limits::load(&state.dynamo, table, &claims.team_id)
         .await
         .map_err(|e| internal("knowledge settings", e))?;
+    let n = match input.items_per_source {
+        Some(v) => ks::limits::check_items(v).map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?,
+        None => s.items_per_source(),
+    };
+    if let Some(t) = input.embedding_tokens_per_month {
+        if !(1_000_000..=10_000_000_000).contains(&t) {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Pick an embedding allowance from 1,000,000 to 10,000,000,000 tokens a month.",
+            ));
+        }
+    }
     let raised = n > s.items_per_source();
+    let allowance_raised = input
+        .embedding_tokens_per_month
+        .is_some_and(|t| t > s.embedding_budget());
+    if let Some(t) = input.embedding_tokens_per_month {
+        s.embedding_tokens_per_month = t;
+    }
     s.items_per_source = n;
     s.updated_at = now();
     s.updated_by = claims.email.clone();
@@ -1899,6 +1920,9 @@ pub async fn put_settings(
                 warn!(error = %e, "Knowledge sync after a raised limit not started; the sweep starts it");
             }
         }
+    }
+    if allowance_raised {
+        resume_budget_stopped(&state, &claims.team_id).await;
     }
     info!(team = %claims.team_id, items_per_source = n, "Knowledge settings saved");
     Ok(Json(settings_reply(&state, &claims, &s).await))

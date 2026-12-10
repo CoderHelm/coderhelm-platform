@@ -11,8 +11,9 @@ use axum::Extension;
 use common::mcp_remote::http::{Http, HttpError, HttpRequest, HttpResponse, Limit};
 use serde_json::{json, Value};
 
-use super::foryou::{self, ForYouQuery, Sprint};
+use super::foryou::{self, ForYouQuery};
 use super::foryou_cache::{self, KeptHttp};
+use super::team_jira;
 use crate::fake_aws;
 use crate::models::Claims;
 
@@ -69,14 +70,17 @@ fn navigator_is_not_read_inside_the_page() {
 #[test]
 fn the_slow_reads_are_held_to_the_budget() {
     let src = page_source();
-    assert!(src.contains("FOR_YOU_BUDGET"), "the tests read is bounded");
+    assert!(
+        src.contains("kept_for_repos"),
+        "the tests read is the kept one, never GitHub inline"
+    );
     let all = include_str!("foryou.rs");
     let reads_from = all.find("pub async fn reads(").unwrap();
     let reads_to = all[reads_from..].find("pub async fn forget").unwrap();
     let reads = &all[reads_from..reads_from + reads_to];
     assert!(
-        reads.contains("KeptHttp::new"),
-        "Jira goes through kept answers"
+        reads.contains("KeptHttp::new") && reads.contains("sprint_of("),
+        "Jira goes through kept answers and the kept team sprint"
     );
     assert!(
         !reads.contains("needs::SOURCE_BUDGET"),
@@ -140,112 +144,239 @@ fn app() -> super::chat_work_tickets::JiraApp {
     }
 }
 
-#[tokio::test]
-async fn a_slow_jira_cannot_hold_the_page_past_its_budget() {
-    let f = fake_aws::start().await;
-    let state = fake_aws::state(&f.url);
-    let slow = Slow {
-        calls: AtomicUsize::new(0),
-    };
-    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
-    let at = Instant::now();
-    let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
-    let took = at.elapsed();
-    assert!(
-        took < foryou_cache::LIVE_BUDGET + Duration::from_millis(1500),
-        "a Jira that never answers held the sprint for {took:?}"
-    );
-    match sprint {
-        Sprint::Failed(why) => assert!(why.contains("in time"), "{why}"),
-        other => panic!("expected the sprint to say Jira didn't answer, got {other:?}"),
-    }
-    assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+/// The Jira app's answer to the team sprint read.
+struct TeamSprint {
+    calls: AtomicUsize,
 }
-
-fn sprint_body() -> Value {
-    json!({"sprint": {"found": true}, "issues": [{"key": "BOOK-1"}]})
-}
-
-#[tokio::test]
-async fn a_kept_sprint_stands_in_for_a_slow_jira_and_says_how_old_it_is() {
-    let f = fake_aws::start().await;
-    let state = fake_aws::state(&f.url);
-    // The sprint was read two minutes ago.
-    let body = json!({ "forge_secret": "s", "sprint": { "account_id": "acct-1" } });
-    let req = HttpRequest::json(&app().issues_url, &body, Limit::Metadata);
-    let slow = Slow {
-        calls: AtomicUsize::new(0),
-    };
-    {
-        let live = KeptHttp::new(&state, "TEAM#1", "dana", true, &Ok200);
-        live.send(req.clone()).await.expect("live read");
-    }
-    // Make it old (two minutes) by writing the row back dated.
-    let rows = f.store.items("settings", "TEAM#1");
-    assert_eq!(rows.len(), 1, "the read was kept");
-    let sk = rows[0]["sk"].as_str().unwrap().to_string();
-    f.store.put(
-        "settings",
-        &[
-            ("pk", json!("TEAM#1")),
-            ("sk", json!(sk)),
-            ("doc", rows[0]["doc"].clone()),
-            ("at", json!(chrono::Utc::now().timestamp() - 120)),
-        ],
-    );
-    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
-    let at = Instant::now();
-    let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
-    // Older than fresh: shown at once, without asking Jira on this call.
-    assert!(at.elapsed() < Duration::from_millis(1200));
-    assert_eq!(slow.calls.load(Ordering::SeqCst), 0);
-    assert!(
-        matches!(sprint, Sprint::Ok(ref l) if l.len() == 1),
-        "{sprint:?}"
-    );
-    let served = http.served();
-    assert!(served.stale, "the page must ask again");
-    assert!(served
-        .oldest
-        .is_some_and(|t| t <= chrono::Utc::now().timestamp() - 119));
-    // A fresh ask that finds Jira down still shows the kept read, flagged old.
-    let http = KeptHttp::new(&state, "TEAM#1", "dana", true, &slow);
-    let sprint = foryou::ask_sprint(&http, &app(), "acct-1").await;
-    assert!(matches!(sprint, Sprint::Ok(_)), "{sprint:?}");
-    assert!(http.served().stale);
-}
-
-struct Ok200;
 
 #[async_trait::async_trait]
-impl Http for Ok200 {
+impl Http for TeamSprint {
     async fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let body = json!({
+            "team_sprint": {"found": true, "kind": "scrum"},
+            "issues": [
+                {"key": "BOOK-1", "assignee_id": "acct-dana", "status_category": "indeterminate"},
+                {"key": "BOOK-2", "assignee_id": "acct-sam", "status_category": "new"},
+                {"key": "BOOK-3", "assignee_id": "acct-dana", "status_category": "done"},
+            ]
+        });
         Ok(HttpResponse {
             status: 200,
             headers: Vec::new(),
-            body: serde_json::to_vec(&sprint_body()).unwrap(),
+            body: serde_json::to_vec(&body).unwrap(),
         })
     }
 }
 
+fn projects() -> Vec<String> {
+    vec!["BOOK".to_string()]
+}
+
 #[tokio::test]
-async fn a_fresh_kept_read_is_used_without_asking_jira() {
+async fn a_slow_jira_never_holds_a_request_that_has_the_team_sprint_kept() {
     let f = fake_aws::start().await;
     let state = fake_aws::state(&f.url);
-    let body = json!({ "forge_secret": "s", "sprint": { "account_id": "acct-2" } });
-    let req = HttpRequest::json(&app().issues_url, &body, Limit::Metadata);
-    KeptHttp::new(&state, "TEAM#1", "dana", false, &Ok200)
-        .send(req.clone())
+    let team = "TEAM#ts1";
+    // The first read of a team is the only one that waits.
+    let first = std::sync::Arc::new(TeamSprint {
+        calls: AtomicUsize::new(0),
+    });
+    team_jira::use_http(team, first.clone());
+    let got = team_jira::read(&state, team, &app(), &projects(), None, false)
+        .await
+        .expect("the first read");
+    assert_eq!(got.board.issues.len(), 3);
+    // Jira goes slow, and the kept board is old and then forced: every
+    // request still answers at once, from what is kept.
+    let slow = std::sync::Arc::new(Slow {
+        calls: AtomicUsize::new(0),
+    });
+    team_jira::use_http(team, slow.clone());
+    for force in [false, true] {
+        let at = Instant::now();
+        let got = team_jira::read(&state, team, &app(), &projects(), None, force)
+            .await
+            .expect("kept");
+        assert!(
+            at.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            at.elapsed()
+        );
+        assert_eq!(got.board.issues.len(), 3);
+        assert_eq!(got.updating, force, "a forced read runs behind it");
+    }
+}
+
+#[tokio::test]
+async fn a_pick_shows_the_persons_tickets_from_the_kept_sprint_with_no_jira_call() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let team = "TEAM#ts2";
+    let jira = std::sync::Arc::new(TeamSprint {
+        calls: AtomicUsize::new(0),
+    });
+    team_jira::use_http(team, jira.clone());
+    team_jira::read(&state, team, &app(), &projects(), None, false)
         .await
         .unwrap();
-    let slow = Slow {
+    let calls = jira.calls.load(Ordering::SeqCst);
+    // Linked as Dana, then changed to Sam: each view is the same kept board
+    // filtered, and Jira is not asked.
+    let at = Instant::now();
+    let got = team_jira::read(&state, team, &app(), &projects(), None, false)
+        .await
+        .unwrap();
+    let dana = team_jira::tickets_of(&got.board, "acct-dana");
+    let sam = team_jira::tickets_of(&got.board, "acct-sam");
+    assert!(at.elapsed() < Duration::from_millis(500));
+    assert_eq!(dana.len(), 1);
+    assert_eq!(dana[0]["key"], "BOOK-1");
+    assert_eq!(sam[0]["key"], "BOOK-2");
+    assert_eq!(jira.calls.load(Ordering::SeqCst), calls, "no Jira call");
+}
+
+#[tokio::test]
+async fn a_webhook_reads_the_team_sprint_again_and_marks_what_was_built_from_it() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let team = "TEAM#ts3";
+    let jira = std::sync::Arc::new(TeamSprint {
         calls: AtomicUsize::new(0),
-    };
-    let http = KeptHttp::new(&state, "TEAM#1", "dana", false, &slow);
-    let r = http.send(req).await.unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(slow.calls.load(Ordering::SeqCst), 0);
-    assert!(!http.served().stale);
+    });
+    team_jira::use_http(team, jira.clone());
+    team_jira::read(&state, team, &app(), &projects(), None, false)
+        .await
+        .unwrap();
+    foryou_cache::put(
+        &state,
+        team,
+        foryou_cache::KIND_PAGE,
+        "dana",
+        &json!({"page": {}}),
+    )
+    .await;
+    // The board changed in Jira: a read that lands marks the pages.
+    team_jira::use_http(team, std::sync::Arc::new(Changed));
+    team_jira::read(&state, team, &app(), &projects(), None, true)
+        .await
+        .unwrap();
+    let mut marked = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let page = foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, "dana")
+            .await
+            .unwrap();
+        if page.dirty {
+            marked = true;
+            break;
+        }
+    }
+    assert!(marked, "the page built from the old board is marked");
+}
+
+struct Changed;
+
+#[async_trait::async_trait]
+impl Http for Changed {
+    async fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = json!({
+            "team_sprint": {"found": true, "kind": "scrum"},
+            "issues": [{"key": "BOOK-9", "assignee_id": "acct-dana", "status_category": "new"}]
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }
+}
+
+fn mine_request() -> HttpRequest {
+    let body = json!({ "forge_secret": "s", "mine": { "account_id": "acct-1" } });
+    HttpRequest::json(&app().issues_url, &body, Limit::Metadata)
+}
+
+#[tokio::test]
+async fn a_persons_jira_read_never_waits_for_jira_kept_or_not() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let team = "TEAM#ts4";
+    let slow = std::sync::Arc::new(Slow {
+        calls: AtomicUsize::new(0),
+    });
+    team_jira::use_http(team, slow.clone());
+    // Nothing kept for this person: no wait, no failure; it is read behind.
+    let http = KeptHttp::new(&state, team, "dana", false);
+    let at = Instant::now();
+    assert!(http.send(mine_request()).await.is_err());
+    assert!(at.elapsed() < Duration::from_millis(500));
+    let served = http.served();
+    assert!(served.pending && served.updating && served.stale);
+    // A kept answer is shown at once with its age while Jira is slow; a
+    // fresh ask reads behind it.
+    for fresh in [false, true] {
+        foryou_cache::put(
+            &state,
+            team,
+            foryou_cache::KIND_HTTP,
+            &super_name("dana", &mine_request()),
+            &json!({"status": 200, "body": "{\"issues\":[]}"}),
+        )
+        .await;
+        let http = KeptHttp::new(&state, team, "dana", fresh);
+        let at = Instant::now();
+        let r = http.send(mine_request()).await.expect("the kept answer");
+        assert_eq!(r.status, 200);
+        assert!(at.elapsed() < Duration::from_millis(500));
+        assert_eq!(http.served().updating, fresh);
+        assert!(!http.served().pending);
+    }
+}
+
+fn super_name(owner: &str, req: &HttpRequest) -> String {
+    foryou_cache::request_name(owner, req)
+}
+
+#[test]
+fn no_request_path_calls_jira_or_github_inline() {
+    // The page and the sprint read: no direct Jira transport, no per-person sprint call.
+    let foryou_src = include_str!("foryou.rs");
+    for banned in ["GuardedHttps", "ask_sprint", "foryou_tests::for_repos("] {
+        assert!(
+            !foryou_src.contains(banned),
+            "For you's request path must not use {banned}"
+        );
+    }
+    // Navigator's board read goes through the kept team sprint only.
+    let course = include_str!("course.rs");
+    let from = course.find("async fn read_board(").unwrap();
+    let to = course[from..]
+        .find("/// How long the team's pace is kept")
+        .unwrap();
+    let read_board = &course[from..from + to];
+    assert!(read_board.contains("team_jira::read("));
+    assert!(!read_board.contains("ask("));
+    // The team's pace is kept the same way: the request reads what is kept and
+    // the Jira app is asked only from the background function.
+    let from = course.find("fn read_pace(").unwrap();
+    let to = course[from..].find("fn fetch_pace(").unwrap();
+    assert!(!course[from..from + to].contains("ask("));
+    // The team's pace is kept the same way: the request reads what is kept and
+    // the Jira app is asked only from the background function.
+    let from = course.find("fn read_pace(").unwrap();
+    let to = course[from..].find("fn fetch_pace(").unwrap();
+    assert!(!course[from..from + to].contains("ask("));
+    // The one function that calls the Jira app for the sprint is the
+    // background refresh in `team_jira`.
+    let team = include_str!("team_jira.rs");
+    assert!(team.contains("async fn refresh_now("));
+    // GitHub's tests read happens only inside the background reader.
+    let tests = include_str!("foryou_tests.rs");
+    let kept = tests.find("pub async fn kept_for_repos(").unwrap();
+    let body_end = tests[kept..].find("fn read_in_background").unwrap();
+    assert!(!tests[kept..kept + body_end].contains("read(&state, &token"));
+    assert!(!tests[kept..kept + body_end].contains("github_token"));
 }
 
 #[tokio::test]

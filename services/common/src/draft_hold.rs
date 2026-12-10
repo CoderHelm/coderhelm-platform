@@ -149,6 +149,17 @@ pub struct DraftHold {
     /// this head (`ready::MAX_STALL_RETRIES`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub retried: u32,
+    /// What wakes it to be decided again (`wait_model::Wake::label`).
+    /// Empty on a hold written before holds carried one: the sweep wakes
+    /// those like any other.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wake: String,
+    /// When it is due for its deadline action (RFC 3339), when it has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deadline: String,
+    /// What happens at the deadline (`wait_model::AtDeadline::label`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at_deadline: String,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -161,7 +172,10 @@ pub const WAIT_LIMIT_SECS: i64 = 2 * 3600;
 
 impl DraftHold {
     /// A hold, or `None` when there is no reason: a hold is never for
-    /// nothing.
+    /// nothing. Production code makes a hold through
+    /// [`crate::wait_model::hold`] (what it waits for, why it is required,
+    /// what wakes it, its deadline); a test reads the sources and fails if
+    /// any other code calls this.
     pub fn new(kind: Kind, reasons: Vec<Reason>, pr_number: u64, pr_url: &str) -> Option<Self> {
         let mut reasons: Vec<Reason> = reasons
             .into_iter()
@@ -184,6 +198,9 @@ impl DraftHold {
             ready: false,
             retried: 0,
             version: String::new(),
+            wake: String::new(),
+            deadline: String::new(),
+            at_deadline: String::new(),
         })
     }
 

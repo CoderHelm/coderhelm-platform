@@ -152,6 +152,9 @@ pub struct Hints {
     pub findings: bool,
     /// It asks what is waiting on the asker.
     pub needs_me: bool,
+    /// It asks about a journey or a flow through the app (which journeys go
+    /// through something, how a user gets from here to there).
+    pub journey: bool,
 }
 
 /// The most of each kind a question carries into the note.
@@ -212,6 +215,9 @@ pub fn read(question: &str) -> Hints {
     h.status = h.running || STATUS_WORDS.iter().any(|w| has_word(&lower, w));
     let plain = lower.replace('\u{2019}', "'");
     h.needs_me = NEEDS_ME_WORDS.iter().any(|w| has_word(&plain, w));
+    h.journey = ["journey", "journeys", "user flow", "user flows"]
+        .iter()
+        .any(|w| has_word(&plain, w));
     h
 }
 
@@ -267,6 +273,31 @@ pub fn says_nothing_found(answer: &str) -> bool {
     ];
     let a = answer.to_lowercase().replace('\u{2019}', "'");
     PHRASES.iter().any(|p| a.contains(p))
+}
+
+/// An answer that says the thing asked about does not exist (as opposed to
+/// a lookup that failed): "the map shows no such journey", "none exists".
+pub fn says_none_exists(answer: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "no such",
+        "none exist",
+        "doesn't exist",
+        "does not exist",
+        "isn't one",
+        "is not one",
+        "not on the map",
+        "isn't on the map",
+        "doesn't show",
+        "does not show",
+        "no journey",
+        "no flow",
+        "no trace",
+        "isn't traced",
+        "not traced",
+        "nothing on the map",
+    ];
+    let a = answer.to_lowercase().replace('\u{2019}', "'");
+    says_nothing_found(&a) || PHRASES.iter().any(|p| a.contains(p))
 }
 
 /// An answer that says it guessed a field, column or type name instead of
@@ -379,5 +410,17 @@ mod tests {
         assert!(!says_nothing_found("The ticket is in review [S1]."));
         assert!(says_it_guessed("I looked under a field name I guessed."));
         assert!(!says_it_guessed("The page field is `slug` [S2]."));
+    }
+
+    /// A journey question is read as one, and "none exists" is told apart
+    /// from a failed lookup.
+    #[test]
+    fn a_journey_question_is_read_and_none_exists_is_told_apart() {
+        assert!(read("which journeys go through the payment calls, and which repo?").journey);
+        assert!(read("what user flows touch booking").journey);
+        assert!(!read("what is the journeyman wage").journey);
+        assert!(says_none_exists("The app map shows no such journey."));
+        assert!(says_none_exists("None exists on the map."));
+        assert!(!says_none_exists("Three journeys reach the payment calls."));
     }
 }

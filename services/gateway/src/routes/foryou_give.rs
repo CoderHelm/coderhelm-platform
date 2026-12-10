@@ -270,7 +270,7 @@ pub async fn give(
             return Err(refuse(StatusCode::CONFLICT, &format!("Jira didn't take it: {why}.")))
         }
     }
-    super::foryou::forget(&state, &claims).await;
+    super::foryou::person_changed(&state, &claims).await;
     info!(team_id = %claims.team_id, plan_first = body.plan_first, "For you: a ticket was given to CoderHelm");
     Ok((
         StatusCode::ACCEPTED,

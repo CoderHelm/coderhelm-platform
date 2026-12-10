@@ -4816,6 +4816,16 @@
               "null"
             ]
           },
+          "environment": {
+            "description": "For a check that is `waiting`: the environment (or environments)\nwhose required reviewers must approve it, when GitHub says. Null\notherwise.",
+            "examples": [
+              "staging"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "description": "The check's name (a check run's name or a commit status's context).",
             "examples": [
@@ -4841,7 +4851,7 @@
             ]
           },
           "state": {
-            "description": "`passed`, `failed`, `running`, `queued` or `skipped`. A required check\nthat hasn't reported yet is `queued`.",
+            "description": "`passed`, `failed`, `running`, `waiting` (held for an approval in\nGitHub), `queued` or `skipped`. A required check that hasn't reported\nyet is `queued`.",
             "examples": [
               "passed"
             ],
@@ -4912,6 +4922,15 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "waiting": {
+            "description": "Held for an approval in GitHub (an environment's required reviewers).",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -4919,6 +4938,7 @@
           "failed",
           "running",
           "queued",
+          "waiting",
           "skipped"
         ],
         "type": "object"
@@ -4943,6 +4963,17 @@
               "9fceb02d0ae598e95dc970b74767f19372d61af8"
             ],
             "type": "string"
+          },
+          "slow_after_secs": {
+            "description": "How long a check may run before it is past this repository's usual\n(seconds); null until the repository has finished enough checks to\nhave a usual. The page flags a check running longer than this.",
+            "examples": [
+              900
+            ],
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5258,6 +5289,16 @@
               "Finished, but pull request #318 stays a draft: Security items are open under Open items. Fix them on this branch, then delete each security line once a person has checked it."
             ],
             "type": "string"
+          },
+          "until": {
+            "description": "What the wait is until, as one sentence: when CoderHelm looks again\nand what happens then. Null for a hold written before holds had a\ndeadline.",
+            "examples": [
+              "CoderHelm looks again by 2026-11-06T23:17:25Z; then it acts again on the pull request."
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

@@ -155,3 +155,86 @@ pub async fn for_repos(
     }
     out
 }
+
+// ── Kept per repository ─────────────────────────────────────────────────────
+
+fn doc_of(t: &RepoTests) -> Value {
+    serde_json::json!({"command": t.command, "ci": t.ci, "test_paths": t.test_paths})
+}
+
+fn tests_of(v: &Value) -> Option<RepoTests> {
+    Some(RepoTests {
+        command: v["command"].as_str().map(str::to_string),
+        ci: v["ci"].as_str()?.to_string(),
+        test_paths: v["test_paths"]
+            .as_array()?
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect(),
+    })
+}
+
+/// What each repository holds for tests, from the kept reads only: no GitHub
+/// call on the request's path. A repository never read, or read before a push
+/// or a CI run touched it, is read again in the background and the team's
+/// pages are marked when it lands. The second value says a read is running.
+pub async fn kept_for_repos(
+    state: &std::sync::Arc<AppState>,
+    team: &str,
+    repos: &[String],
+) -> (BTreeMap<String, RepoTests>, bool) {
+    use super::foryou_cache as store;
+    let mut out = BTreeMap::new();
+    let mut updating = false;
+    let t = chrono::Utc::now().timestamp();
+    let rows = futures::future::join_all(repos.iter().take(REPOS_PER_PAGE).map(|r| async move {
+        let name = r.to_ascii_lowercase().replace('#', "_");
+        (
+            r,
+            name.clone(),
+            store::get(state, team, store::KIND_TESTS, &name).await,
+        )
+    }))
+    .await;
+    for (repo, name, kept) in rows {
+        let held = kept.as_ref().and_then(|k| tests_of(&k.doc));
+        if let Some(h) = &held {
+            out.insert(repo.clone(), h.clone());
+        }
+        let current = kept
+            .as_ref()
+            .is_some_and(|k| !k.dirty && k.age(t) < KEEP.as_secs() as i64);
+        if !current {
+            updating = true;
+            read_in_background(state, team, repo, &name);
+        }
+    }
+    (out, updating)
+}
+
+fn read_in_background(state: &std::sync::Arc<AppState>, team: &str, repo: &str, name: &str) {
+    use super::foryou_cache as store;
+    let (state, team, repo, name) = (
+        state.clone(),
+        team.to_string(),
+        repo.to_string(),
+        name.to_string(),
+    );
+    store::spawn_once(format!("tests#{team}#{name}"), async move {
+        let Some(token) = super::brain::github_token(&state, &team).await else {
+            return;
+        };
+        // A repository that can't be read keeps what it had.
+        if let Some(t) = read(&state, &token, &repo).await {
+            store::put(&state, &team, store::KIND_TESTS, &name, &doc_of(&t)).await;
+            store::touch(
+                &state,
+                &team,
+                &[store::KIND_PAGE, store::KIND_NAV],
+                None,
+                false,
+            )
+            .await;
+        }
+    });
+}

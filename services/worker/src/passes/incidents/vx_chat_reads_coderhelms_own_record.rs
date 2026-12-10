@@ -76,10 +76,10 @@ fn a_failing_wiki_says_so_on_every_passage() {
         line.contains("failing since 2030-04-01T22:30:00Z"),
         "{line}"
     );
-    assert!(h.warning().unwrap().contains("first line"));
+    assert!(h.warning().unwrap().contains("once, plainly"));
     // Wired: passages, the search result, the notes and the setup check.
     assert!(BRAIN.contains("add_hits_with_health(&found.hits, &|kb| run.health_line(kb))"));
-    assert!(BRAIN.contains("notes.push_str(&run.health_warnings(&run.kb_ids));"));
+    assert!(BRAIN.contains("notes.push_str(&run.health_warnings_after(&run.kb_ids, history));"));
     assert!(BRAIN.contains("l => format!(\"{name} (sync: {l})\")"));
 }
 

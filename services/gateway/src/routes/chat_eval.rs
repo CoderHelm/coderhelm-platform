@@ -581,6 +581,50 @@ impl<'a> WorkBox<'a> {
                     "pull requests",
                 ))
             }
+            n @ (super::chat_work_pr_read::CHANGES | super::chat_work_pr_read::MERGE_STATE)
+                if kind_ok("pull_requests") =>
+            {
+                // One made-up pull request: red e2e, one approval of two.
+                use super::chat_work_pr_read as pr_read;
+                let pr = json!({"number": 88, "state": "open", "draft": false, "mergeable": false,
+                    "mergeable_state": "blocked", "title": "Add gift cards to the checkout page",
+                    "head": {"ref": "coderhelm/har-27", "sha": "abc1234def"}, "base": {"ref": "main"},
+                    "additions": 40, "deletions": 6, "changed_files": 2,
+                    "html_url": format!("https://github.com/{WEB}/pull/88")});
+                let text = if n == pr_read::CHANGES {
+                    let files = vec![
+                        json!({"filename": "src/cart/gift.ts", "status": "added", "additions": 38, "deletions": 0, "patch": "@@ -0,0 +1,3 @@\n+export function applyGift() {}"}),
+                        json!({"filename": "src/cart/total.ts", "status": "modified", "additions": 2, "deletions": 6, "patch": "@@ -4 +4 @@\n-old\n+new"}),
+                    ];
+                    let commits = vec![
+                        json!({"sha": "abc1234def", "commit": {"message": "Add gift cards", "author": {"name": "coderhelm", "date": "2026-11-12"}}}),
+                    ];
+                    pr_read::render_changes(WEB, &pr, &files, &commits, input["file"].as_str())
+                } else {
+                    let checks = json!({"check_runs": [{"name": "build", "status": "completed", "conclusion": "success"},
+                        {"name": "e2e", "status": "completed", "conclusion": "failure"}]});
+                    let reviews = json!([{"user": {"login": "dana"}, "state": "APPROVED"}]);
+                    let rules = pr_read::read_rules(
+                        Some(
+                            &json!({"required_pull_request_reviews": {"required_approving_review_count": 2}}),
+                        ),
+                        None,
+                    );
+                    pr_read::merge_report(&pr, Some(&checks), Some(&reviews), &rules)
+                };
+                Ok((
+                    vec![Found {
+                        kind: "pull_request",
+                        title: "#88 Add gift cards to the checkout page".into(),
+                        loc: WEB.into(),
+                        as_of: "2026-11-12 10:00 UTC".into(),
+                        passage: text,
+                        href: None,
+                        url: Some(format!("https://github.com/{WEB}/pull/88")),
+                    }],
+                    "pull request details",
+                ))
+            }
             work::FINDINGS => {
                 let k = input["kind"].as_str().unwrap_or("");
                 if !kind_ok(k) {
