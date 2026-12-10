@@ -54,7 +54,7 @@ pub const RED_LOOKBACK_SECS: i64 = 6 * 3_600;
 pub const CLAIM_SECS: i64 = 6 * 3_600;
 
 /// The people who own one repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepoFacts {
     /// `owner/name`.
     pub repo: String,
@@ -65,7 +65,7 @@ pub struct RepoFacts {
 }
 
 /// One deploy run of a repository and how it ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Deploy {
     pub repo: String,
     pub env: String,
@@ -105,7 +105,7 @@ pub struct BlockedMerge {
 }
 
 /// An install update held for an admin's approval.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldUpdate {
     pub version: String,
     pub why: String,
@@ -113,7 +113,7 @@ pub struct HeldUpdate {
 }
 
 /// What a person already asked CoderHelm to do about an item.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActClaim {
     /// The item's key.
     pub key: String,
@@ -128,7 +128,7 @@ pub struct ActClaim {
 }
 
 /// What changed on a pull request since a reviewer looked at it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Changed {
     pub commits: u32,
     pub files: Vec<String>,

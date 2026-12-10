@@ -218,9 +218,11 @@ async fn ask(app: &super::chat_work_tickets::JiraApp, body: Value) -> Result<Val
 const BOARD_FRESH_SECS: i64 = 20;
 const BOARD_STALE_SECS: i64 = 300;
 const BOARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
-/// The same for a finished answer.
+/// The same for a finished answer. A kept answer is shown, with its age,
+/// for as long as the table keeps it usable (`foryou_cache::USABLE_SECS`)
+/// while a new one is made behind it: a cold open never waits for the board.
 const ANSWER_FRESH_SECS: i64 = 10;
-const ANSWER_STALE_SECS: i64 = 90;
+const ANSWER_STALE_SECS: i64 = super::foryou_cache::USABLE_SECS;
 
 #[derive(Clone)]
 struct KeptRead {
@@ -2250,7 +2252,29 @@ pub async fn boards(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, Refusal> {
-    boards_value(&state, &claims).await.map(Json)
+    use super::foryou_cache as kept;
+    let (team, t) = (claims.team_id.as_str(), now());
+    // The boards change rarely: the kept read answers at once, with its age,
+    // and a new one is read behind it when it is old or a Jira event touched it.
+    if let Some(k) = kept::get(&state, team, kept::KIND_BOARDS, "all")
+        .await
+        .filter(|k| k.usable(t))
+    {
+        if !k.fresh(t) {
+            let (state, claims) = (state.clone(), claims.clone());
+            kept::spawn_once(format!("boards#{}", claims.team_id), async move {
+                if let Ok(v) = boards_value(&state, &claims).await {
+                    kept::put(&state, &claims.team_id, kept::KIND_BOARDS, "all", &v).await;
+                }
+            });
+        }
+        let mut v = k.doc.clone();
+        v["age_seconds"] = json!(k.age(t));
+        return Ok(Json(v));
+    }
+    let v = boards_value(&state, &claims).await?;
+    kept::put(&state, team, kept::KIND_BOARDS, "all", &v).await;
+    Ok(Json(v))
 }
 
 /// POST /api/navigator/rules
@@ -2315,6 +2339,13 @@ pub async fn dismiss(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kept_answer_is_shown_with_its_age_for_as_long_as_it_is_usable() {
+        // A cold open serves the last kept answer and renews it behind: it
+        // never waits ninety seconds' worth of age for a new board read.
+        const { assert!(super::ANSWER_STALE_SECS >= 1800) };
+    }
+
     #[test]
     fn for_you_keeps_a_persons_stuck_work_for_a_short_while() {
         let team = "team-keep-test|user-a";

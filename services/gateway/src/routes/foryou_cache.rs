@@ -47,6 +47,13 @@ pub const KIND_HTTP: &str = "http";
 pub const KIND_STUCK: &str = "stuck";
 /// Navigator's own finished answers, kept so every instance serves them.
 pub const KIND_NAV: &str = "nav";
+/// A person's signals (the team's red branches, deploys, owners, asks), made
+/// in the background and only read by a page load.
+pub const KIND_SIG: &str = "sig";
+/// A person's whole For you page, with its version.
+pub const KIND_PAGE: &str = "page";
+/// The team's Jira boards (Navigator's board list).
+pub const KIND_BOARDS: &str = "boards";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -233,13 +240,51 @@ pub async fn on_github_event(state: &AppState, team: &str, event_type: &str) {
             | "workflow_run"
             | "deployment_status"
     ) {
-        touch(state, team, &[KIND_STUCK, KIND_NAV], None, false).await;
+        touch(
+            state,
+            team,
+            &[KIND_STUCK, KIND_NAV, KIND_SIG, KIND_PAGE],
+            None,
+            false,
+        )
+        .await;
     }
+}
+
+/// Runs `work` in the background unless the same `key` is already running
+/// (one refresh at a time per kept read, on this instance). Returns whether
+/// it started.
+pub fn spawn_once<F>(key: String, work: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let started = RUNNING
+        .lock()
+        .map(|mut r| r.insert(key.clone()))
+        .unwrap_or(false);
+    if started {
+        tokio::spawn(async move {
+            work.await;
+            if let Ok(mut r) = RUNNING.lock() {
+                r.remove(&key);
+            }
+        });
+    }
+    started
 }
 
 /// A Jira event: the sprint and the tickets moved.
 pub async fn on_jira_event(state: &AppState, team: &str) {
-    touch(state, team, &[KIND_HTTP, KIND_STUCK, KIND_NAV], None, false).await;
+    touch(
+        state,
+        team,
+        &[KIND_HTTP, KIND_STUCK, KIND_NAV, KIND_PAGE, KIND_BOARDS],
+        None,
+        false,
+    )
+    .await;
 }
 
 /// What a [`KeptHttp`] answered from a kept read.

@@ -534,9 +534,30 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     if ors.len() > 1 {
         return ors.iter().any(|p| holds(p, item, c));
     }
-    let ands = split_top(e, " AND ");
+    let mut ands: Vec<String> = Vec::new();
+    for part in split_top(e, " AND ") {
+        // `x BETWEEN :a AND :b` holds its own AND: the two halves stay one term.
+        match ands.last_mut() {
+            Some(last) if last.contains(" BETWEEN ") && !last.contains(" AND ") => {
+                last.push_str(" AND ");
+                last.push_str(part.trim());
+            }
+            _ => ands.push(part.trim().to_string()),
+        }
+    }
     if ands.len() > 1 {
         return ands.iter().all(|p| holds(p, item, c));
+    }
+    if let Some((l, r)) = e.split_once(" BETWEEN ") {
+        let (lo, hi) = r.split_once(" AND ").expect("BETWEEN has two bounds");
+        let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
+        let (lo, hi) = (c.value(lo.trim()), c.value(hi.trim()));
+        return have.is_some_and(
+            |h| match (h["S"].as_str(), lo["S"].as_str(), hi["S"].as_str()) {
+                (Some(h), Some(lo), Some(hi)) => lo <= h && h <= hi,
+                _ => num(&lo) <= num(&h) && num(&h) <= num(&hi),
+            },
+        );
     }
     if e.starts_with('(') && e.ends_with(')') {
         return holds(&e[1..e.len() - 1], item, c);

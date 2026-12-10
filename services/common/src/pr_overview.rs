@@ -120,7 +120,7 @@ pub struct Input<'a> {
 }
 
 /// One open security alert (Dependabot), with whether a pull request fixes it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Alert {
     pub repo: String,
     pub id: String,

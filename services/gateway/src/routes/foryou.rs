@@ -457,7 +457,11 @@ pub async fn forget(state: &AppState, claims: &Claims) {
     foryou_cache::touch(
         state,
         &claims.team_id,
-        &[foryou_cache::KIND_HTTP, foryou_cache::KIND_STUCK],
+        &[
+            foryou_cache::KIND_HTTP,
+            foryou_cache::KIND_STUCK,
+            foryou_cache::KIND_PAGE,
+        ],
         Some(&user_of(claims)),
         true,
     )
@@ -1766,6 +1770,10 @@ pub struct ForYouQuery {
     /// showed kept ones with their age).
     #[serde(default)]
     pub fresh: Option<String>,
+    /// The version of the page the caller already shows: when nothing changed
+    /// since, the answer is `304` with no body.
+    #[serde(default)]
+    pub since: Option<String>,
 }
 
 /// Milliseconds each step of one page took, for the "For you read" log line
@@ -1805,9 +1813,79 @@ pub async fn get_for_you(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Query(q): axum::extract::Query<ForYouQuery>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
+    use axum::response::IntoResponse;
     let user = user_of(&claims);
+    let team = claims.team_id.as_str();
     let fresh = q.fresh.as_deref().is_some_and(|f| f == "1");
+    let t = now();
+    // The person's kept page: served as it is, with its age, and made again
+    // in the background when a webhook touched it or it is old. A poll that
+    // already shows this version gets `304` and nothing else. The page is
+    // only ever computed inline for the very first load, for `?fresh=1` (the
+    // page asked for it after painting), or after the person changed their
+    // own settings.
+    if !fresh {
+        let kept = foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, &user)
+            .await
+            .filter(|k| k.usable(t));
+        if let Some(k) = kept {
+            let (_, v) = read_prefs(&state, team, &user).await;
+            if k.doc["prefs_v"].as_i64() == v {
+                if !k.fresh(t) {
+                    refresh_page_in_background(&state, &claims);
+                }
+                let version = k.doc["version"].as_str().unwrap_or_default();
+                if !version.is_empty() && q.since.as_deref() == Some(version) {
+                    return Ok(StatusCode::NOT_MODIFIED.into_response());
+                }
+                let mut out = k.doc["page"].clone();
+                if out.is_object() {
+                    out["version"] = json!(version);
+                    out["kept"]["page_as_of"] = json!(iso(k.at));
+                    out["kept"]["page_stale"] = json!(!k.fresh(t));
+                    return Ok(Json(out).into_response());
+                }
+            }
+        }
+    }
+    // Boxed: the page's read is a large future, and a debug build's test
+    // thread has a small stack.
+    let out = Box::pin(compute_page(&state, &claims, fresh)).await?;
+    Ok(Json(out).into_response())
+}
+
+/// The version of a page: what it says, without the clock of this read.
+fn version_of(out: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut v = out.clone();
+    if let Some(o) = v.as_object_mut() {
+        for k in ["synced_at", "kept", "version"] {
+            o.remove(k);
+        }
+    }
+    let h = Sha256::digest(serde_json::to_string(&v).unwrap_or_default().as_bytes());
+    h.iter().take(10).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Makes the person's page again off the request's path and keeps it.
+fn refresh_page_in_background(state: &Arc<AppState>, claims: &Claims) {
+    let (state, claims) = (state.clone(), claims.clone());
+    let key = format!("page#{}#{}", claims.team_id, user_of(&claims));
+    foryou_cache::spawn_once(key, async move {
+        let _ = Box::pin(compute_page(&state, &claims, true)).await;
+    });
+}
+
+/// Reads and builds the person's page, and keeps it (`foryou_cache`).
+async fn compute_page(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    fresh: bool,
+) -> Result<Value, StatusCode> {
+    let state = state.clone();
+    let claims = claims.clone();
+    let user = user_of(&claims);
     let steps = Steps::default();
     let whole = Instant::now();
     // A person with no link is matched by their email, then by a name only
@@ -1834,9 +1912,7 @@ pub async fn get_for_you(
                         steps
                             .time(
                                 "signals",
-                                super::foryou_signals::gather(
-                                    &state, &claims, &records, &data.1, false,
-                                ),
+                                super::foryou_signals::kept(&state, &claims, &records, &data.1),
                             )
                             .await,
                     )
@@ -1941,6 +2017,8 @@ pub async fn get_for_you(
         kept_stale = reads.kept.stale,
         "For you read"
     );
+    let signals_pending = gathered.as_ref().is_some_and(|g| g.pending);
+    let signals_as_of = gathered.as_ref().and_then(|g| g.as_of);
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();
@@ -1963,19 +2041,58 @@ pub async fn get_for_you(
         if let Some(list) = out["sources"].as_array_mut() {
             list.append(&mut sources);
         }
-        if prefs == before {
-            return Ok(Json(out));
-        }
-        prefs.tidy(t);
-        if write_prefs(&state, &claims.team_id, &user, &prefs, v).await? {
-            return Ok(Json(out));
-        }
+        let kept_v = if prefs == before {
+            v
+        } else {
+            prefs.tidy(t);
+            if !write_prefs(&state, &claims.team_id, &user, &prefs, v).await? {
+                continue;
+            }
+            Some(v.unwrap_or(0) + 1)
+        };
+        out["kept"]["signals_pending"] = json!(signals_pending);
+        out["kept"]["signals_as_of"] = json!(signals_as_of.and_then(iso));
+        let version = version_of(&out);
+        out["version"] = json!(version);
+        foryou_cache::put(
+            &state,
+            &claims.team_id,
+            foryou_cache::KIND_PAGE,
+            &user,
+            &json!({"page": out, "version": version, "prefs_v": kept_v}),
+        )
+        .await;
+        return Ok(out);
     }
     Err(StatusCode::CONFLICT)
 }
 
 /// How long Navigator's slice may take before the page goes on without it.
 const STUCK_BUDGET: Duration = Duration::from_secs(8);
+
+/// Reads Navigator's stuck work for the person and keeps it.
+async fn make_stuck(state: &Arc<AppState>, claims: &Claims, fresh: bool) -> Vec<Value> {
+    let login = claims.github_login.clone().unwrap_or_default();
+    let list = super::course::stuck_for_foryou(state, claims, fresh).await;
+    let rows = foryou_signals::course_items(&login, &list, &[]);
+    foryou_cache::put(
+        state,
+        &claims.team_id,
+        foryou_cache::KIND_STUCK,
+        &user_of(claims),
+        &json!({ "rows": rows }),
+    )
+    .await;
+    rows
+}
+
+fn refresh_stuck_in_background(state: &Arc<AppState>, claims: &Claims) {
+    let (state, claims) = (state.clone(), claims.clone());
+    let key = format!("stuck#{}#{}", claims.team_id, user_of(&claims));
+    foryou_cache::spawn_once(key, async move {
+        let _ = tokio::time::timeout(STUCK_BUDGET, make_stuck(&state, &claims, true)).await;
+    });
+}
 
 /// GET /api/foryou/stuck — what Navigator finds stuck on the team's board,
 /// for the people it concerns, as For you items. It is its own request so the
@@ -1990,48 +2107,31 @@ pub async fn get_stuck(
     let team = claims.team_id.as_str();
     let fresh = q.fresh.as_deref().is_some_and(|f| f == "1");
     let t = now();
-    let login = claims.github_login.clone().unwrap_or_default();
     let kept = foryou_cache::get(&state, team, foryou_cache::KIND_STUCK, &user)
         .await
         .filter(|k| k.usable(t));
     let from_kept = |k: &foryou_cache::Kept| k.doc["rows"].as_array().cloned().unwrap_or_default();
-    let (rows, as_of, stale, read, detail) = match (&kept, fresh) {
-        (Some(k), false) => (from_kept(k), k.at, !k.fresh(t), "ok", ""),
-        _ => {
-            match tokio::time::timeout(
-                STUCK_BUDGET,
-                super::course::stuck_for_foryou(&state, &claims, fresh),
-            )
-            .await
-            {
-                Ok(list) => {
-                    let rows = foryou_signals::course_items(&login, &list, &[]);
-                    foryou_cache::put(
-                        &state,
-                        team,
-                        foryou_cache::KIND_STUCK,
-                        &user,
-                        &json!({ "rows": rows }),
-                    )
-                    .await;
-                    (rows, t, false, "ok", "")
-                }
-                Err(_) => match &kept {
-                    Some(k) => (
-                        from_kept(k),
-                        k.at,
-                        true,
-                        "ok",
-                        "Navigator didn't answer in time, so this is the last read",
-                    ),
-                    None => (
-                        Vec::new(),
-                        t,
-                        false,
-                        "failed",
-                        "Navigator didn't answer in time",
-                    ),
-                },
+    let (rows, as_of, stale, read, detail) = match &kept {
+        // A kept read is always what answers, with its age. One that is old
+        // (or that the page asks to renew) is made again in the background
+        // and shown by the next look: nothing waits on Navigator.
+        Some(k) => {
+            if fresh || !k.fresh(t) {
+                refresh_stuck_in_background(&state, &claims);
+            }
+            (from_kept(k), k.at, !k.fresh(t), "ok", "")
+        }
+        // Nothing was ever kept for this person: the first read waits.
+        None => {
+            match tokio::time::timeout(STUCK_BUDGET, make_stuck(&state, &claims, fresh)).await {
+                Ok(rows) => (rows, t, false, "ok", ""),
+                Err(_) => (
+                    Vec::new(),
+                    t,
+                    false,
+                    "failed",
+                    "Navigator didn't answer in time",
+                ),
             }
         }
     };
