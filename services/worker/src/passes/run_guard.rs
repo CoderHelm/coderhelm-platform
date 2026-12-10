@@ -339,7 +339,49 @@ impl Target {
     }
 }
 
+/// Why a run's next step is asked for ([`on_continuation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    /// The run goes on with its work: counted against its progress.
+    Work,
+    /// A step the run asks for by design (the changed tests' sandbox runs
+    /// need a whole one): no sign of a loop, never counted
+    /// ([`Target::owed`]).
+    Owed,
+    /// The same pass again from its checkpoint, sent by the recovery path
+    /// (`recover`) after an error that passes by itself or a state it
+    /// repaired: the wait an outage costs, not work that closed nothing, so
+    /// it is never counted. Retries during an outage once read as
+    /// continuations that closed nothing, and stopped a run whose tasks were
+    /// all done. What bounds retries is the recovery path's own count of
+    /// tries for each error and the run's ceiling, which counts every step.
+    Retry,
+}
+
 impl GuardState {
+    /// A retry of a pass after an error that passes by itself
+    /// ([`NextStep::Retry`]): what it spent is counted, and nothing else.
+    pub fn on_retry(&mut self, spent: f64) {
+        self.spend_usd += spent.max(0.0);
+    }
+
+    /// One hand-off to a next step, by why it is asked for: only the run's
+    /// own work is counted against its progress, with what it is for
+    /// (`target`, read for work only).
+    pub fn on_next_step(&mut self, step: NextStep, spent: f64, target: &Target) {
+        match step {
+            NextStep::Retry => self.on_retry(spent),
+            NextStep::Owed => self.on_continuation_to(
+                spent,
+                &Target {
+                    owed: true,
+                    ..Default::default()
+                },
+            ),
+            NextStep::Work => self.on_continuation_to(spent, target),
+        }
+    }
+
     /// A continuation with what it is for. Before the work is done this is
     /// [`Self::on_continuation`]. After it, the run goes on only while it
     /// converges: a check runs that hadn't, or the open items fall below their
@@ -742,33 +784,30 @@ pub fn take_reentry(run_id: &str, pass: &str) -> bool {
 /// A step is about to hand off (from `try_auto_continue`, so every
 /// continuation). `scope` is the repository whose checks the run keeps
 /// (`owner/repo`): after the work, the continuation's target is what they
-/// left open ([`Target::of`]). `owed`: the run asked for this step by design.
+/// left open ([`Target::of`]). `step` says why the next step is asked for:
+/// only the run's own work is counted against its progress ([`NextStep`]).
 /// `Some(reason)` when the next step must not start.
 pub async fn on_continuation(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     scope: &str,
-    owed: bool,
+    step: NextStep,
 ) -> Option<String> {
     let mut l = load(state, team_id, run_id).await?;
     if l.stopped.is_some() {
         return l.stopped;
     }
     let spent = take_spend();
-    let target = if owed {
-        Target {
-            owed: true,
-            ..Default::default()
-        }
-    } else if l.guard.work_done {
+    // What the checks left open is read only for the run's own work.
+    let target = if step == NextStep::Work && l.guard.work_done {
         LedgerCell::load(state, team_id, run_id, scope)
             .await
             .update(|ledger| Target::of(ledger))
     } else {
         Target::default()
     };
-    l.guard.on_continuation_to(spent, &target);
+    l.guard.on_next_step(step, spent, &target);
     l.totals.continuations = l.totals.continuations.saturating_add(1);
     l.totals.spend_usd += spent;
     save(state, team_id, run_id, &l.guard, 0, 1, spent).await;
@@ -937,15 +976,49 @@ pub(crate) async fn claim_notification(state: &WorkerState, team_id: &str, run_i
         .is_ok()
 }
 
-/// What the run page says when a stop that ships ([`ships_code`]) found no
-/// branch to open its draft from: what stopped, and that nothing was
-/// opened, never "shipped on the pull request".
-pub(crate) fn unshipped_reason(g: &GuardState, why: &str) -> String {
+/// What the run page says when a stop that ships ([`ships_code`]) found
+/// nothing to open its draft from (`why`: no branch, or no work on it), or
+/// couldn't open it and had nowhere left to wait: what stopped, and where
+/// the work is. Never "shipped on the pull request", and never "no pull
+/// request was opened" for a run whose record holds one (`pr`, 0 when it
+/// holds none): a run with its pull request open and its tasks done once
+/// ended saying none was opened. What stalled is the count that stopped
+/// it: the stale continuations of a [`Trip::Converged`], never every step
+/// taken since the work.
+///
+/// It promises nothing about what a later run takes up. It once said "Its
+/// plan is kept: ... Retry goes on from it", and Retry planned from
+/// nothing: that word alone made the retry start over
+/// (`run_status::retry_resumes`). A guard stop's words are no longer read
+/// for that (`run_status::retry_resumes_stop`), and a test holds these
+/// words to it all the same.
+pub(crate) fn unshipped_reason(
+    code: &str,
+    g: &GuardState,
+    why: &super::stop_pr::OpenError,
+    pr: u64,
+) -> String {
+    let stalled = if code == CONVERGED && g.nothing_left {
+        "its tasks are done and nothing it can act on is open".to_string()
+    } else if code == CONVERGED {
+        format!(
+            "its tasks are done and its last {} continuation(s) closed nothing that was open",
+            g.stale
+        )
+    } else {
+        format!(
+            "{} continuation(s) in a row finished no further planned task",
+            g.continuations
+        )
+    };
+    let work = if pr > 0 {
+        format!("what it built is on pull request #{pr}, with nothing more to add to it")
+    } else {
+        format!("no pull request was opened because {why}")
+    };
     format!(
-        "CoderHelm stopped this run: {} continuation(s) in a row finished no further planned task \
-         ({} task(s) done at best), and no pull request was opened because no branch held the \
-         work ({why}). Its plan is kept: a comment on the ticket or Retry goes on from it.",
-        g.continuations.max(g.after_work),
+        "CoderHelm stopped this run: {stalled} ({} task(s) done at best), and {work}. Retry on \
+         the run starts it again.",
         g.tasks_done
     )
 }
@@ -1022,18 +1095,63 @@ pub async fn end_if_stopped(
             super::stop_pr::open_with(state, msg, run_id, branch, &reason, &items, notify, &judged)
                 .await
         }
-        None => Err("no branch to open a pull request from".into()),
+        None => Err(super::stop_pr::OpenError::NoBranch),
     };
     match opened {
-        Err(e) => {
-            // Nothing to open (no work yet): still never silent, and never
-            // a claim that the work was shipped on a pull request.
+        // Nothing to open (no branch, or no work on it): still never
+        // silent, and never a claim about a pull request the record
+        // doesn't bear out. Only this ends the run as stopped.
+        Err(e) if e.nothing_to_open() => {
             warn!(run_id, error = %e, "Run guard: no draft pull request for the stopped run");
+            let (pr, _) = run_pr(state, &msg.team_id, run_id).await;
             let reason = match load(state, &msg.team_id, run_id).await {
-                Some(l) if ships_code(&l.stop_code) => unshipped_reason(&l.guard, &e.to_string()),
+                Some(l) if ships_code(&l.stop_code) => {
+                    unshipped_reason(&l.stop_code, &l.guard, &e, pr)
+                }
                 _ => reason,
             };
             super::mark_run_stopped_by_guard(state, msg, run_id, &reason, &judged).await;
+        }
+        // GitHub couldn't be reached: that says nothing about the work and
+        // never ends a run. With its pull request on the record the run
+        // waits on it; without one it is parked and looks again by itself.
+        Err(super::stop_pr::OpenError::Unreachable(why)) => {
+            warn!(run_id, error = %why, "Run guard: GitHub can't be reached for the stopped run's pull request");
+            if wait_out_unreachable(state, msg, run_id, &why).await == Waited::No {
+                // Nowhere left to wait (no queue, or it looked for about a
+                // week), and no pull request on the record: the stop stands,
+                // with the true reason no pull request is open.
+                let reason = match load(state, &msg.team_id, run_id).await {
+                    Some(l) if ships_code(&l.stop_code) => unshipped_reason(
+                        &l.stop_code,
+                        &l.guard,
+                        &super::stop_pr::OpenError::Unreachable(why.clone()),
+                        0,
+                    ),
+                    _ => format!(
+                        "{} {why} The work so far is kept on its branch.",
+                        reason.trim()
+                    ),
+                };
+                super::mark_run_stopped_by_guard(state, msg, run_id, &reason, &judged).await;
+            }
+        }
+        // GitHub answered and refused the pull request: the run waits on a
+        // person with GitHub's words, never failed.
+        Err(e) => {
+            let why = e.to_string();
+            warn!(run_id, error = %why, "Run guard: GitHub refused the stopped run's pull request");
+            super::stop_pr::wait_refused(
+                state,
+                msg,
+                run_id,
+                branch.unwrap_or_default(),
+                &reason,
+                &why,
+                notify,
+                &judged,
+            )
+            .await;
         }
         // The work is shipped: a stop that ships ends here, and the pull
         // request's own rounds (CI's errors, comments) are free to run.
@@ -1042,6 +1160,158 @@ pub async fn end_if_stopped(
         }
     }
     true
+}
+
+/// What a run did about GitHub being unreachable ([`wait_out_unreachable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// It waits on its pull request (the number), whose checks and
+    /// comments resume it.
+    OnPullRequest(u64),
+    /// It is parked at its step and looks again by itself.
+    Parked,
+    /// It couldn't be set to wait.
+    No,
+}
+
+impl Waited {
+    /// Where a run waits while GitHub can't be reached, by the pull
+    /// request its record holds (0: none).
+    pub(crate) fn on(pr: u64) -> Waited {
+        if pr > 0 {
+            Waited::OnPullRequest(pr)
+        } else {
+            Waited::Parked
+        }
+    }
+}
+
+/// The line a run's page shows while GitHub can't be reached.
+pub(crate) fn unreachable_line(why: &str, pr: u64) -> String {
+    let why = why.trim().trim_end_matches('.');
+    if pr > 0 {
+        format!(
+            "GitHub can't be reached right now ({why}). Nothing is wrong with the work: the run \
+             waits on pull request #{pr} and goes on from it by itself."
+        )
+    } else {
+        format!(
+            "GitHub can't be reached right now ({why}). Nothing is wrong with the work: the run \
+             looks again every few minutes and goes on by itself from where it stopped."
+        )
+    }
+}
+
+/// GitHub can't be reached (no token from CoderHelm's broker, GitHub not
+/// answering) at a point where the run would otherwise end. An unreachable
+/// service never ends a run: one whose record holds its pull request goes
+/// back to waiting on it (a stop that ships is taken back, as
+/// [`settle_open_pr`] does), where its checks, a comment and the sweep
+/// resume it; one without a pull request is parked at its step with its
+/// continuation kept, and looks again by itself (`park_unreachable`).
+pub(crate) async fn wait_out_unreachable(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    why: &str,
+) -> Waited {
+    let (pr, _) = run_pr(state, &msg.team_id, run_id).await;
+    match Waited::on(pr) {
+        Waited::OnPullRequest(pr) => {
+            lift_shipped_stop(state, &msg.team_id, run_id).await;
+            wait_on_pr_checks(state, &msg.team_id, run_id).await;
+            send_pr_resume(state, msg, run_id).await;
+            let line = unreachable_line(why, pr);
+            add_progress_note(state, &msg.team_id, run_id, &line).await;
+            info!(
+                run_id,
+                pr, "GitHub can't be reached: the run waits on its pull request"
+            );
+            Waited::OnPullRequest(pr)
+        }
+        _ if super::park_unreachable(state, msg, run_id, why).await => Waited::Parked,
+        _ => Waited::No,
+    }
+}
+
+/// The run goes back to waiting on its pull request's checks while GitHub
+/// can't be reached: its status and nothing else. Nothing of its work was
+/// deferred, so nothing is written as deferred; the run's note says why it
+/// waits. No GitHub wait is written on it either, so the parked-wait sweep
+/// (`common::ci_watch::parked`) picks it up when nothing else does.
+async fn wait_on_pr_checks(state: &WorkerState, team_id: &str, run_id: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let res = pr_wait_update(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        (team_id, run_id),
+        &now,
+    )
+    .send()
+    .await;
+    if let Err(e) = res {
+        warn!(run_id, error = %e, "Run guard: could not put the run back on its pull request");
+    }
+}
+
+/// The resume a run waiting on its pull request gets, as one that has just
+/// opened it does: it reads the pull request's checks, takes a read that
+/// fails for an outage as checks still pending, and looks again until it
+/// can read them. Sent no sooner than the broker is asked again. Without
+/// it the parked-wait sweep picks the run up all the same, an hour later.
+async fn send_pr_resume(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
+    if state.config.ci_fix_queue_url.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let hold = common::hybrid::client::token_backoff_at(msg.installation_id, now);
+    let delay = super::recover::retry_not_before(hold.as_ref(), now).max(PR_RESUME_DELAY_SECS);
+    let body = serde_json::json!({
+        "type": "resume",
+        "team_id": msg.team_id,
+        "run_id": run_id,
+        "installation_id": msg.installation_id,
+    });
+    if let Err(e) = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ci_fix_queue_url)
+        .message_body(body.to_string())
+        .delay_seconds(delay as i32)
+        .send()
+        .await
+    {
+        warn!(run_id, error = %e, "Run guard: the wait on the pull request has no resume queued; the parked-wait sweep picks it up");
+    }
+}
+
+/// The least delay of the resume [`send_pr_resume`] queues (the pipeline's
+/// own resume after it opens a pull request waits as long).
+const PR_RESUME_DELAY_SECS: u32 = 120;
+
+/// The write [`wait_on_pr_checks`] sends, built apart so it can be read as
+/// DynamoDB reads it.
+pub(crate) fn pr_wait_update(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    (team_id, run_id): (&str, &str),
+    now: &str,
+) -> common::run_ending::StatusUpdate {
+    dynamo
+        .update_item()
+        .table_name(table)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t, current_pass = :cp")
+        .condition_expression(run_status::not_ended("#s"))
+        .ended_values()
+        .expression_attribute_names("#s", "status")
+        .run_status(
+            ":s",
+            &common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id),
+        )
+        .expression_attribute_values(":t", attr_s(now))
+        .expression_attribute_values(":cp", attr_s(run_status::AWAITING_CI))
 }
 
 /// A run that already has its pull request (a resume or feedback step): when

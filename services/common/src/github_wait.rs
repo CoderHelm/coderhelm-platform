@@ -86,13 +86,52 @@ pub struct GitHubWait {
     pub pass: String,
     #[serde(default)]
     pub cause: Cause,
+    /// Looks a run parked on an outage has taken ([`look`]): each time its
+    /// message comes back it asks whether GitHub can be reached again
+    /// before any step starts, and is sent on when it can't.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub looks: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl GitHubWait {
     /// Nothing to carry: the run never waited.
     pub fn is_idle(&self) -> bool {
-        self.until == 0 && self.waits == 0
+        self.until == 0 && self.waits == 0 && self.looks == 0
     }
+}
+
+/// Looks one run takes while the service that gives it GitHub stays
+/// unreachable: about a week at one SQS delay each. An outage ends long
+/// before; past it the run's step starts and its own error path decides.
+pub const MAX_LOOKS: u32 = 7 * 24 * 4;
+
+/// The shortest wait between two looks.
+pub const MIN_LOOK_SECS: u64 = 60;
+
+/// The wait a run parked on an outage carries to its next look: the same
+/// run and step, the waits it took unchanged (a look is not a wait for a
+/// reset: nobody said when the outage ends), one more look, and `until`
+/// no sooner than `retry_in` seconds (when the service is asked again) and
+/// at most one SQS delay away. `None` once it looked [`MAX_LOOKS`] times.
+pub fn look(prior: &GitHubWait, pass: &str, retry_in: u64, now: u64) -> Option<GitHubWait> {
+    if prior.looks >= MAX_LOOKS {
+        return None;
+    }
+    Some(GitHubWait {
+        until: now + retry_in.clamp(MIN_LOOK_SECS, MAX_HOP_SECS),
+        waits: prior.waits,
+        pass: if pass.is_empty() {
+            prior.pass.clone()
+        } else {
+            pass.to_string()
+        },
+        cause: Cause::Outage,
+        looks: prior.looks + 1,
+    })
 }
 
 /// [`GitHubWait::is_idle`] for a boxed field (serde passes the field).
@@ -128,6 +167,7 @@ pub fn next_wait(cause: Cause, wait_secs: u64, prior: &GitHubWait, now: u64) -> 
         waits: prior.waits + 1,
         pass: prior.pass.clone(),
         cause,
+        looks: prior.looks,
     })
 }
 
@@ -302,10 +342,49 @@ mod tests {
             waits: 1,
             pass: "implement".into(),
             cause: Cause::RateLimit,
+            looks: 0,
         };
+        assert!(!serde_json::to_string(&w).unwrap().contains("looks"));
         let back: GitHubWait = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         assert_eq!(back, w);
         let old: GitHubWait = serde_json::from_str("{}").unwrap();
         assert!(old.is_idle());
+    }
+
+    /// A run parked on an outage looks again no sooner than the service is
+    /// asked again and at most one SQS delay later; a look takes none of
+    /// the run's waits, and the looks are bounded.
+    #[test]
+    fn a_parked_run_looks_again_paced_by_the_service_and_bounded() {
+        let now = 1_000_000;
+        let first = look(&GitHubWait::default(), "implement", 30, now).unwrap();
+        assert_eq!(
+            (first.until, first.waits, first.looks),
+            (now + MIN_LOOK_SECS, 0, 1)
+        );
+        assert_eq!(
+            (first.cause, first.pass.as_str()),
+            (Cause::Outage, "implement")
+        );
+        assert!(!first.is_idle());
+        // The service says ten minutes: the look comes after them.
+        let second = look(&first, "", 600, now).unwrap();
+        assert_eq!((second.until, second.looks), (now + 600, 2));
+        assert_eq!(second.pass, "implement", "the pass it was in is kept");
+        // Never further than one SQS delay, so it is seen within minutes
+        // of the service coming back.
+        assert_eq!(
+            look(&second, "", 3_600, now).unwrap().until,
+            now + MAX_HOP_SECS
+        );
+        // It round-trips, and an older worker's message reads as no looks.
+        let back: GitHubWait =
+            serde_json::from_str(&serde_json::to_string(&second).unwrap()).unwrap();
+        assert_eq!(back, second);
+        let spent = GitHubWait {
+            looks: MAX_LOOKS,
+            ..Default::default()
+        };
+        assert!(look(&spent, "implement", 30, now).is_none());
     }
 }

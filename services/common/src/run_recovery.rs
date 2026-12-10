@@ -300,6 +300,10 @@ const TRANSIENT_MARKS: &[&str] = &[
     "no response",
 ];
 
+/// The codes of an outage of CoderHelm's own servers, as an error's text
+/// carries them (`hybrid::client::CallError` writes its code in brackets).
+const OUTAGE_CODES: &[&str] = &["(broker_unavailable)", "(broker_unreachable)"];
+
 /// Reads an error (its text with its causes, `run_fail::error_text`).
 pub fn classify(text: &str) -> Classified {
     let raw = text.trim();
@@ -324,6 +328,13 @@ pub fn classify(text: &str) -> Classified {
     // wording: a pause that resumes by itself, never a person's step.
     if crate::token_room::refusal(raw).is_some() {
         return mk(Kind::TokenLimit, None, Some(HumanOnly::UsageLimit));
+    }
+
+    // CoderHelm's own servers didn't answer (the codes `hybrid::client`
+    // gives an outage, which every such error carries wherever it was
+    // wrapped): it passes by itself, and no person has anything to do.
+    if contains_any(&t, OUTAGE_CODES) {
+        return mk(Kind::Transient, None, None);
     }
 
     // Only a person has it.
@@ -1271,5 +1282,40 @@ mod tests {
         assert!(back.healed_at_version("v1"));
         assert!(!back.healed_at_version("v2"));
         assert_eq!(Ledger::from_json("not json"), Ledger::default());
+    }
+
+    /// CoderHelm's own servers not answering is read as passing by itself,
+    /// by the code its error carries, wherever a pass wrapped it: never an
+    /// error nobody classified (parked after three tries), and never a
+    /// person's step.
+    #[test]
+    fn an_outage_of_coderhelms_own_servers_is_transient_wherever_it_is_wrapped() {
+        use crate::hybrid::client::{answer_error, CallError, UNAVAILABLE, UNREACHABLE};
+        let gateway = answer_error(404, &serde_json::Value::Null);
+        let silent = CallError {
+            status: None,
+            code: UNREACHABLE.into(),
+            message: "CoderHelm's servers didn't answer: operation timed out".into(),
+            retry_at: None,
+        };
+        for e in [&gateway, &silent] {
+            assert!(OUTAGE_CODES.contains(&format!("({})", e.code).as_str()));
+            for text in [
+                e.to_string(),
+                format!("GitHub rejected the coder's writes to the branch: src/a.ts: {e}"),
+            ] {
+                let c = classify(&text);
+                assert_eq!(c.kind, Kind::Transient, "{text}");
+                assert_eq!(c.person, None);
+                assert!(c.kind.resumable());
+            }
+        }
+        assert_eq!(gateway.code, UNAVAILABLE);
+        // A refusal the broker gave with its own reason is not an outage.
+        let refused = answer_error(
+            403,
+            &serde_json::json!({"code": "broker_not_linked", "error": "That GitHub installation isn't linked to this install."}),
+        );
+        assert_ne!(classify(&refused.to_string()).kind, Kind::Transient);
     }
 }

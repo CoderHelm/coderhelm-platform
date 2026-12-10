@@ -420,6 +420,7 @@ mod tests {
             status: Some(400),
             code: c.into(),
             message: String::new(),
+            retry_at: None,
         };
         assert_eq!(hosted_refusal(&e("sign_in_unavailable")), Reason::NotSetUp);
         assert_eq!(hosted_refusal(&e("redirect_not_allowed")), Reason::NotSetUp);
@@ -432,6 +433,7 @@ mod tests {
             status: Some(400),
             code: c.into(),
             message: String::new(),
+            retry_at: None,
         };
         assert_eq!(exchange_refusal(&e("github_refused")), Reason::Provider);
         assert_eq!(exchange_refusal(&e("invalid_grant")), Reason::Provider);

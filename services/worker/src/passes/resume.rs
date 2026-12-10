@@ -10502,6 +10502,173 @@ async fn complete_run_with_status(
     .await
 }
 
+/// The write that ends a run on its pull request ([`end_run`]): delivered
+/// (`completed`, `merged`), or waiting on a person (`wait`). Built apart
+/// from its send, so the request can be read as DynamoDB reads it.
+///
+/// The run's own condition (never over a run a person ended) is set before
+/// the status write, which joins the plan gate to it. It was set after,
+/// which replaced the gate and left the gate's name and value unused:
+/// DynamoDB refused the whole write, and a fix round that had finished
+/// read "didn't finish: the review fix round hit an error".
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ending_update(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    (team_id, run_id): (&str, &str),
+    status: &str,
+    wait: Option<(
+        &super::stop_judge::Judged,
+        &super::supervisor::HandBack,
+        &WaitingOn,
+    )>,
+    (pr_url, pr_number, branch): (&str, u64, &str),
+    delta: &crate::models::UsageDelta,
+    duration: u64,
+    now: &str,
+) -> common::run_ending::StatusUpdate {
+    let set_status = if wait.is_some() {
+        "#s = :s, status_run_id = :sri, waiting_on = :wo"
+    } else {
+        "#s = :s, status_run_id = :sri"
+    };
+    let update = dynamo
+        .update_item()
+        .table_name(table)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(format!(
+            "SET {set_status}, pr_url = :pr, pr_number = :pn, branch = :b, \
+             tokens_in = if_not_exists(tokens_in, :uzero) + :ti, tokens_out = if_not_exists(tokens_out, :uzero) + :to, \
+             cache_read_tokens = if_not_exists(cache_read_tokens, :uzero) + :crt, cache_write_tokens = if_not_exists(cache_write_tokens, :uzero) + :cwt, \
+             cost_usd = if_not_exists(cost_usd, :uzero) + :c, duration_s = :d, updated_at = :t, current_pass = :cp \
+             REMOVE error_message, #err",
+        ))
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#err", "error")
+        // A person ending the run is final: never written over.
+        .condition_expression(common::run_status::not_ended("#s"))
+        .ended_values();
+    // Every ending through the one gate (`common::run_ending`): a wait on a
+    // person with what they do, or the pull request it delivered.
+    let update = match wait {
+        // Only with the stop judge's decision in hand.
+        Some((_judged, hb, w)) => update.needs_input(run_id, w, hb),
+        None => update.run_status(
+            ":s",
+            &common::run_ending::gate(
+                run_id,
+                &common::run_ending::delivered(status, pr_number, pr_url),
+            ),
+        ),
+    };
+    update
+        .expression_attribute_values(":pr", attr_s(pr_url))
+        .expression_attribute_values(":pn", attr_n(pr_number))
+        .expression_attribute_values(":b", attr_s(branch))
+        .usage_values(delta)
+        .expression_attribute_values(":d", attr_n(duration))
+        .expression_attribute_values(":t", attr_s(now))
+        .expression_attribute_values(":cp", attr_s("done"))
+}
+
+/// Adds what this invocation's model calls used to the run's record, in a
+/// write of its own (see [`end_run`]; a ticket step that ends in a wait
+/// writes them the same way). What was written is marked on `usage`, so a
+/// later write adds only what is left.
+pub(crate) async fn record_usage(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    usage: &TokenUsage,
+) {
+    let delta = usage.unrecorded();
+    if delta.input_tokens == 0
+        && delta.output_tokens == 0
+        && delta.cache_read_tokens == 0
+        && delta.cache_write_tokens == 0
+        && delta.cost_usd <= 0.0
+    {
+        return;
+    }
+    let res = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(
+            "SET tokens_in = if_not_exists(tokens_in, :uzero) + :ti, tokens_out = if_not_exists(tokens_out, :uzero) + :to, \
+             cache_read_tokens = if_not_exists(cache_read_tokens, :uzero) + :crt, cache_write_tokens = if_not_exists(cache_write_tokens, :uzero) + :cwt, \
+             cost_usd = if_not_exists(cost_usd, :uzero) + :c",
+        )
+        .condition_expression("attribute_exists(run_id)")
+        .usage_values(&delta)
+        .send()
+        .await;
+    match res {
+        Ok(_) => usage.mark_recorded(&delta),
+        Err(e) => {
+            warn!(run_id, error = %e, "Could not record the round's tokens before its ending")
+        }
+    }
+}
+
+/// Why the condition of a run's ending refused the write ([`end_refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndRefused {
+    /// A person cancelled or closed the run: their ending stands.
+    EndedByPerson,
+    /// The run's plan still has tasks in a repository it can write to
+    /// (`run_ending::PLAN_GATE`): it isn't ended, and the owed step runs.
+    PlanOwes,
+    /// Neither, by the record.
+    Unknown,
+}
+
+/// Which half of the ending's condition refused it, from the run's status
+/// and what its plan owes, as the record has them now. The log once said
+/// "Run is cancelled" for both.
+pub(crate) fn end_refused(status: &str, plan_owed: u64) -> EndRefused {
+    if common::run_status::ended_by_person(status) {
+        EndRefused::EndedByPerson
+    } else if plan_owed > 0 {
+        EndRefused::PlanOwes
+    } else {
+        EndRefused::Unknown
+    }
+}
+
+/// The run's status and how many repositories its plan still owes.
+async fn ending_record(state: &WorkerState, team_id: &str, run_id: &str) -> (String, u64) {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#s, #o")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#o", common::plan_repos::OWED_FIELD)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .unwrap_or_default();
+    let status = item
+        .get("status")
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default();
+    let owed = item
+        .get(common::plan_repos::OWED_FIELD)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    (status, owed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn end_run(
     state: &WorkerState,
@@ -10516,70 +10683,44 @@ async fn end_run(
     hand_back: Option<&super::supervisor::HandBack>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = chrono::Utc::now().to_rfc3339();
+    // The round's tokens first, in their own write: an ending that is
+    // refused (a person ended the run meanwhile, its plan still owes a
+    // repository) or fails never loses them. They rode on the ending's own
+    // write, and went with it whenever it was refused.
+    record_usage(state, &msg.team_id, run_id, usage).await;
     let delta = usage.unrecorded();
     // Waiting on a person is always for something named, only after the
     // stop judge decided it, and only for a reason on the human-only list.
-    let wait = (status == common::run_status::NEEDS_INPUT && judged.is_some())
-        .then_some(hand_back)
+    let wait = (status == common::run_status::NEEDS_INPUT)
+        .then_some(judged.zip(hand_back))
         .flatten()
-        .map(|hb| {
+        .map(|(judged, hb)| {
             (
+                judged,
                 hb,
                 wait.cloned()
                     .unwrap_or_else(|| super::stop_pr::review_wait(pr_number, pr_url, "")),
             )
         });
-    let set_status = if wait.is_some() {
-        "#s = :s, status_run_id = :sri, waiting_on = :wo"
-    } else {
-        "#s = :s, status_run_id = :sri"
-    };
-    let update = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&msg.team_id))
-        .key("run_id", attr_s(run_id))
-        .update_expression(format!(
-            "SET {set_status}, pr_url = :pr, pr_number = :pn, branch = :b, \
-             tokens_in = if_not_exists(tokens_in, :uzero) + :ti, tokens_out = if_not_exists(tokens_out, :uzero) + :to, \
-             cache_read_tokens = if_not_exists(cache_read_tokens, :uzero) + :crt, cache_write_tokens = if_not_exists(cache_write_tokens, :uzero) + :cwt, \
-             cost_usd = if_not_exists(cost_usd, :uzero) + :c, duration_s = :d, updated_at = :t, current_pass = :cp \
-             REMOVE error_message, #err",
-        ))
-        .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#err", "error");
-    // Every ending through the one gate (`common::run_ending`): a wait on a
-    // person with what they do, or the pull request it delivered.
-    let update = match &wait {
-        Some((hb, w)) => update.needs_input(run_id, w, hb),
-        None => {
-            debug_assert!(
-                status == common::run_status::COMPLETED || status == common::run_status::MERGED,
-                "end_run ends a run delivered on its pull request: {status}"
-            );
-            update.run_status(
-                ":s",
-                &common::run_ending::gate(
-                    run_id,
-                    &common::run_ending::delivered(status, pr_number, pr_url),
-                ),
-            )
-        }
-    };
-    let res = update
-        .expression_attribute_values(":pr", attr_s(pr_url))
-        .expression_attribute_values(":pn", attr_n(pr_number))
-        .expression_attribute_values(":b", attr_s(branch))
-        .usage_values(&delta)
-        .expression_attribute_values(":d", attr_n(duration))
-        .expression_attribute_values(":t", attr_s(&now))
-        .expression_attribute_values(":cp", attr_s("done"))
-        // Cancel is terminal: never overwrite a cancelled run with a completion.
-        .condition_expression(common::run_status::not_ended("#s"))
-        .ended_values()
-        .send()
-        .await;
+    debug_assert!(
+        wait.is_some()
+            || status == common::run_status::COMPLETED
+            || status == common::run_status::MERGED,
+        "end_run ends a run delivered on its pull request: {status}"
+    );
+    let res = ending_update(
+        &state.dynamo,
+        &state.config.runs_table_name,
+        (&msg.team_id, run_id),
+        status,
+        wait.as_ref().map(|(judged, hb, w)| (*judged, *hb, w)),
+        (pr_url, pr_number, branch),
+        &delta,
+        duration,
+        &now,
+    )
+    .send()
+    .await;
     match res {
         Ok(_) => {
             usage.mark_recorded(&delta);
@@ -10587,8 +10728,22 @@ async fn end_run(
             super::run_files::record_with_app(state, msg, run_id, branch).await;
             super::webhooks::emit_run(state, &msg.team_id, run_id, status).await
         }
-        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => {
-            info!(run_id, "Run is cancelled — not overwriting with completion");
+        Err(e) if common::run_fail::is_condition_failed(&e) => {
+            // Which half of the condition refused, from the record: a
+            // person ended the run, or its plan still owes a repository
+            // (the step that asked queues it, `plan_continue::after_step`).
+            let (now_status, owed) = ending_record(state, &msg.team_id, run_id).await;
+            match end_refused(&now_status, owed) {
+                EndRefused::EndedByPerson => {
+                    info!(run_id, status = %now_status, "A person ended the run: its ending is left as they set it")
+                }
+                EndRefused::PlanOwes => {
+                    info!(run_id, owed, "The run's plan still owes a repository: it is not ended, and the owed step is queued")
+                }
+                EndRefused::Unknown => {
+                    warn!(run_id, status = %now_status, "The run's ending was refused and its record doesn't say why")
+                }
+            }
             return Ok(());
         }
         Err(e) => return Err(e.into()),
@@ -10670,6 +10825,7 @@ async fn send_github_wait(
         waits: msg.github_wait.waits + 1,
         pass: String::new(),
         cause,
+        looks: msg.github_wait.looks,
     };
     let first =
         common::github_wait::hop(until, now).unwrap_or(common::github_wait::RESET_SLACK_SECS + 1);

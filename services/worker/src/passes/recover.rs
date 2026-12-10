@@ -86,6 +86,90 @@ pub struct At<'a> {
     /// `run_recovery::progress_mark`.
     pub mark: &'a str,
     pub now: &'a str,
+    /// Seconds before which trying again can't work: the token broker's
+    /// client holds its last error until then and hands it to every caller
+    /// without asking ([`retry_not_before`]). 0 when nothing holds one.
+    pub not_before_secs: u32,
+    /// The error is CoderHelm's own servers not answering for the run's
+    /// GitHub token ([`unreachable`]). Once its tries are spent the run
+    /// waits for them (`run_guard::wait_out_unreachable`, which says so on
+    /// the run page), so no person's step is written here: nobody is asked
+    /// to watch CoderHelm's servers.
+    pub unreachable: bool,
+}
+
+/// Seconds added after the time the broker is asked again, so the step
+/// starts after it.
+pub const HOLD_SLACK_SECS: u64 = 5;
+
+/// The broker's error inside `e`, when the GitHub token couldn't be had
+/// (the client keeps its type through the GitHub client).
+pub(crate) fn broker_error<'a>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a common::hybrid::client::CallError> {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if let Some(c) = err.downcast_ref::<common::hybrid::client::CallError>() {
+            return Some(c);
+        }
+        cur = err.source();
+    }
+    None
+}
+
+/// The error the token broker's client holds for the run's installation
+/// at `now` (epoch seconds): the one `err` carries when it kept its type,
+/// else the one the client itself reports (a pass often wraps the error in
+/// its own words).
+pub(crate) fn broker_hold(
+    err: &(dyn std::error::Error + 'static),
+    installation_id: u64,
+    now: i64,
+) -> Option<common::hybrid::client::CallError> {
+    broker_error(err)
+        .filter(|c| c.retry_at.is_some())
+        .cloned()
+        .or_else(|| common::hybrid::client::token_backoff_at(installation_id, now))
+}
+
+/// How long a retry waits at least, given the broker's hold (`hold`) at
+/// `now` (epoch seconds): until the broker is asked again and a moment
+/// more, and never past one SQS delay. A retry sent sooner met the same
+/// held error at once, with the broker never asked, and such retries used
+/// a run's stale steps up during an outage.
+pub fn retry_not_before(hold: Option<&common::hybrid::client::CallError>, now: i64) -> u32 {
+    hold.and_then(|h| h.retry_in(now))
+        .map(|secs| (secs + HOLD_SLACK_SECS).min(common::github_wait::MAX_HOP_SECS) as u32)
+        .unwrap_or(0)
+}
+
+/// The outage that keeps the run from GitHub at `now`, when there is one:
+/// CoderHelm's token broker not answering (`hybrid::client`), by the type
+/// of the error or of what the client holds for the installation, never by
+/// an error's words. A refusal the broker gave with its reason is not one.
+pub(crate) fn unreachable(
+    err: &(dyn std::error::Error + 'static),
+    installation_id: u64,
+    now: i64,
+) -> Option<common::hybrid::client::CallError> {
+    broker_hold(err, installation_id, now).filter(|c| c.is_outage())
+}
+
+/// Asks for the installation's token as a step would: `Some` while the
+/// broker is in an outage (asked at most once per its hold), `None` when a
+/// token can be had, the install has its own GitHub app, or the broker
+/// refused with a reason of its own (the step meets that itself).
+pub(crate) async fn unreachable_now(
+    state: &WorkerState,
+    installation_id: u64,
+) -> Option<common::hybrid::client::CallError> {
+    if !common::hybrid::client::github_via_broker(&state.secrets.github_private_key) {
+        return None;
+    }
+    common::hybrid::client::github_token(&state.http, installation_id)
+        .await
+        .err()
+        .filter(|e| e.is_outage())
 }
 
 /// What the run does after [`recover`].
@@ -121,12 +205,21 @@ pub async fn recover(
     let mut ledger = store.ledger().await;
     match rr::next(c, &ledger, at.mark) {
         Next::NeedsYou(n) => {
-            // A pause on the token limit is no one's step: its one line.
+            // A pause on the token limit is no one's step: its one line. An
+            // outage of CoderHelm's own servers that outlasted the tries is
+            // no one's step either: the run waits for them, and that wait
+            // writes its own line.
+            let waits_out = at.unreachable
+                && n.pause.is_none()
+                && n.why == common::handback::HumanOnly::Unrepaired;
             let note = match &n.pause {
-                Some(p) => p.line.clone(),
-                None => format!("Stopped for a person: {} {}.", n.detail, n.action),
+                Some(p) => Some(p.line.clone()),
+                None if waits_out => None,
+                None => Some(format!("Stopped for a person: {} {}.", n.detail, n.action)),
             };
-            store.note(&note).await;
+            if let Some(note) = note {
+                store.note(&note).await;
+            }
             Recovered::NeedsYou(n)
         }
         Next::Park => {
@@ -136,6 +229,7 @@ pub async fn recover(
         Next::Retry { delay_secs } => {
             ledger.record(c, "retry", at.mark, at.now);
             store.save_ledger(&ledger).await;
+            let delay_secs = delay_secs.max(at.not_before_secs);
             let note = format!(
                 "{} Trying the same pass again from its checkpoint in {delay_secs} seconds.",
                 c.plain
@@ -158,7 +252,7 @@ pub async fn recover(
                     );
                     store.note(&note).await;
                     Recovered::Resume {
-                        delay_secs: steps::STEP_DELAY_SECS.max(0) as u32,
+                        delay_secs: (steps::STEP_DELAY_SECS.max(0) as u32).max(at.not_before_secs),
                         base: done.base,
                         note,
                     }
@@ -172,7 +266,7 @@ pub async fn recover(
                     );
                     store.note(&note).await;
                     Recovered::Resume {
-                        delay_secs: rr::backoff_secs(0),
+                        delay_secs: rr::backoff_secs(0).max(at.not_before_secs),
                         base: None,
                         note,
                     }
@@ -535,19 +629,23 @@ pub async fn after_error(
         checkpoint.as_ref().map_or("", |(p, _, _)| p.as_str()),
         &step_mark,
     );
-    let now = chrono::Utc::now().to_rfc3339();
+    let clock = chrono::Utc::now();
+    let now = clock.to_rfc3339();
     let store = DynamoRun {
         state,
         team_id: &msg.team_id,
         run_id,
     };
     info!(run_id, kind = c.kind.code(), signature = %c.signature, "A pass error: recovering");
+    let hold = broker_hold(err, msg.installation_id, clock.timestamp());
     let at = At {
         owner: &msg.repo_owner,
         repo: &msg.repo_name,
         base: &msg.base_branch,
         mark: &mark,
         now: &now,
+        not_before_secs: retry_not_before(hold.as_ref(), clock.timestamp()),
+        unreachable: hold.as_ref().is_some_and(|h| h.is_outage()),
     };
     match recover(&github, &store, &c, &at).await {
         Recovered::NeedsYou(n) => AfterError::NeedsYou(n),
@@ -562,7 +660,17 @@ pub async fn after_error(
                 next.base_branch = b;
             }
             let why = common::truncate_str(&note, 300).to_string();
-            match super::send_next_step(state, &next, run_id, &why, false, delay_secs as i32).await
+            // A retry is its own kind of step: the run guard never counts
+            // it as work that closed nothing (`run_guard::NextStep`).
+            match super::send_next_step(
+                state,
+                &next,
+                run_id,
+                &why,
+                super::run_guard::NextStep::Retry,
+                delay_secs as i32,
+            )
+            .await
             {
                 super::Handoff::Continued => AfterError::Continued,
                 super::Handoff::Stopped(why) => {
@@ -574,7 +682,7 @@ pub async fn after_error(
     }
 }
 
-async fn still_running(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+pub(crate) async fn still_running(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
     state
         .dynamo
         .get_item()
@@ -1017,6 +1125,13 @@ async fn heal_one(
         base: if base.is_empty() { "main" } else { base },
         mark: &mark,
         now: &now,
+        not_before_secs: retry_not_before(
+            common::hybrid::client::token_backoff(installation).as_ref(),
+            chrono::Utc::now().timestamp(),
+        ),
+        // The sweep has no wait of its own to hand a spent outage to: its
+        // stop for a person says why, as it always has.
+        unreachable: false,
     };
     match recover(&github, &store, &c, &at).await {
         Recovered::NeedsYou(n) => {
@@ -1518,6 +1633,8 @@ pub(crate) mod replay {
                     base: &base,
                     mark: &mark,
                     now: "t",
+                    not_before_secs: 0,
+                    unreachable: false,
                 };
                 match recover(&self.host, &self.run, &c, &at).await {
                     Recovered::Resume { base, .. } => {
@@ -1567,6 +1684,8 @@ mod tests {
             base: "main",
             mark,
             now: "t",
+            not_before_secs: 0,
+            unreachable: false,
         }
     }
 

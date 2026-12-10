@@ -2900,7 +2900,11 @@ pub async fn retry_run(
             .unwrap_or("")
     };
     let error = format!("{} {}", text("error_message"), text("error"));
-    if common::run_status::retry_resumes(text("current_pass"), &error) {
+    if common::run_status::retry_resumes_stop(
+        text("current_pass"),
+        text(common::run_recovery::FIELD_ERROR_KIND),
+        &error,
+    ) {
         ticket.resume_from = Some(run_id.clone());
     }
     // Dashboard retry: force-delete existing lock so re-enqueue always succeeds
@@ -3677,6 +3681,7 @@ pub async fn cancel_run(
             "SET #s = :s, status_run_id = :sri, updated_at = :t, cancelled_by = :cb, cancel_reason = :cr",
         )
         .expression_attribute_names("#s", "status")
+        .condition_expression("#s = :running")
         // Stopped by the person who cancelled, named (`common::run_ending`).
         .run_status(
             ":s",
@@ -3693,7 +3698,6 @@ pub async fn cancel_run(
         .expression_attribute_values(":t", attr_s(&now))
         .expression_attribute_values(":cb", attr_s(&claims.email))
         .expression_attribute_values(":cr", attr_s("cancelled_by_user"))
-        .condition_expression("#s = :running")
         .expression_attribute_values(":running", attr_s("running"))
         .send()
         .await

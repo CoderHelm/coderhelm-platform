@@ -350,13 +350,15 @@ fn every_pass_continuation_and_round_goes_through_the_guard() {
     assert!(back.contains("attribute_not_exists(guard_open)"));
     // Both ways a ticket step ends go to the one ending, and so does an
     // error whose recovery couldn't queue the next step because the guard
-    // fired on it (`yb_large_plan_keeps_its_work`).
+    // fired on it (`yb_large_plan_keeps_its_work`), and a run the guard
+    // stopped that was parked while GitHub couldn't be reached, once GitHub
+    // answers again (`ze_outage_never_ends_a_run`).
     let orch = fn_of(
         src,
         "\npub async fn orchestrate_ticket(",
         "\nfn run_origin_agent(",
     );
-    assert_eq!(orch.matches("run_guard::end_if_stopped(").count(), 3);
+    assert_eq!(orch.matches("run_guard::end_if_stopped(").count(), 4);
     // So do a resume's and a feedback round's.
     let main = include_str!("../../main.rs");
     assert_eq!(main.matches("run_guard::settle_open_pr(").count(), 2);

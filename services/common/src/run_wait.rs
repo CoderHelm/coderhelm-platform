@@ -243,12 +243,25 @@ pub fn asks_something(item: &HashMap<String, AttributeValue>) -> bool {
 pub trait NeedsInput {
     /// Sets `:s` to `needs_input`, `:sri` to its `status_run_id` and `:wo`
     /// to `wait` with the hand-back's reason. The update expression names
-    /// them: `#s = :s, status_run_id = :sri, waiting_on = :wo`.
-    fn needs_input(self, run_id: &str, wait: &WaitingOn, why: &HandBack) -> Self;
+    /// them: `#s = :s, status_run_id = :sri, waiting_on = :wo`. Like
+    /// `run_ending::EndWrite::run_status`, it comes last of the
+    /// expressions: the caller's own condition and names are set before
+    /// it, and what it returns takes values and is sent.
+    fn needs_input(
+        self,
+        run_id: &str,
+        wait: &WaitingOn,
+        why: &HandBack,
+    ) -> crate::run_ending::StatusUpdate;
 }
 
 impl NeedsInput for UpdateItemFluentBuilder {
-    fn needs_input(self, run_id: &str, wait: &WaitingOn, why: &HandBack) -> Self {
+    fn needs_input(
+        self,
+        run_id: &str,
+        wait: &WaitingOn,
+        why: &HandBack,
+    ) -> crate::run_ending::StatusUpdate {
         use crate::run_ending::EndWrite;
         let (w, wo) = needs_input_write(run_id, wait, why);
         self.run_status(":s", &w)

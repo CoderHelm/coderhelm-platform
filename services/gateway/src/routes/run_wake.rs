@@ -56,12 +56,17 @@ pub fn comment_wakes(item: &Item) -> (bool, String) {
 
 /// The run a ticket run started for a waiting run takes up (its plan and
 /// branch), as Retry does: unless the plan was what stopped it
-/// (`run_status::retry_resumes`).
+/// (`run_status::retry_resumes_stop`).
 pub fn resumed_from(item: &Item) -> Option<String> {
     let run_id = text(item, "run_id");
     let error = format!("{} {}", text(item, "error_message"), text(item, "error"));
-    (!run_id.is_empty() && common::run_status::retry_resumes(text(item, "current_pass"), &error))
-        .then(|| run_id.to_string())
+    (!run_id.is_empty()
+        && common::run_status::retry_resumes_stop(
+            text(item, "current_pass"),
+            text(item, common::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        ))
+    .then(|| run_id.to_string())
 }
 
 /// What GitHub's installation event grants: the repositories added (`Some`

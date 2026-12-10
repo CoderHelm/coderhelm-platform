@@ -158,9 +158,10 @@ fn a_run_stopped_mid_implement_opens_the_standard_held_draft() {
     );
     assert!(!run.contains("salvage_timeout_pr"));
     let stop = include_str!("../stop_pr.rs");
-    let open_with = fn_src(stop, "pub async fn open_with(");
-    assert!(open_with.contains("outcome::ticket_line_for(msg)"));
-    assert!(open_with.contains("not_finished("));
+    // (`open_with` gives the stop's errors their type; its work is `opened`.)
+    let opened = fn_src(stop, "\nasync fn opened(");
+    assert!(opened.contains("outcome::ticket_line_for(msg)"));
+    assert!(opened.contains("not_finished("));
     // The stop sentence names the task the steps were stuck on.
     let why = crate::passes::steps::stall_reason(
         3,

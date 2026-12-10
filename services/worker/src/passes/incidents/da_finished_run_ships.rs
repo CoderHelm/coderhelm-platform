@@ -137,7 +137,7 @@ fn the_pipeline_targets_each_continuation_and_takes_back_a_shipping_stop() {
     let src = include_str!("../mod.rs");
     let cont = fn_src(src, "\nasync fn try_auto_continue(");
     assert!(
-        cont.contains("run_guard::on_continuation(state, &msg.team_id, run_id, &scope, owed)"),
+        cont.contains("run_guard::on_continuation(state, &msg.team_id, run_id, &scope, step)"),
         "{cont}"
     );
     // The hand-off in the checks (the last mention: a test lists it first).

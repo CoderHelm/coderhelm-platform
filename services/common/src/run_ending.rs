@@ -234,13 +234,18 @@ pub enum Stop {
     Unproven { wanted: String, missing: String },
 }
 
+/// The reason code of a [`Stop::Guard`] (kept on the run as its ending's
+/// `reason` and its `error_kind`): a stop CoderHelm's own run guard made,
+/// whose sentence is CoderHelm's and never an error to read for its words.
+pub const GUARD_STOP: &str = "guard";
+
 impl Stop {
     fn code(&self) -> String {
         match self {
             Stop::RedCi(_) => "red_ci".into(),
             Stop::Error { kind, .. } => format!("error:{kind}"),
             Stop::ReviewOpen { .. } => "review_open".into(),
-            Stop::Guard { .. } => "guard".into(),
+            Stop::Guard { .. } => GUARD_STOP.into(),
             Stop::CancelledBy { .. } => "cancelled".into(),
             Stop::ClosedBy { .. } => "closed".into(),
             Stop::Superseded { .. } => "superseded".into(),
@@ -719,16 +724,140 @@ pub fn for_job(status: &str, run_id: &str, answered_at: &str, error: &str) -> Wr
     )
 }
 
+/// A run status update with its status write set ([`EndWrite::run_status`],
+/// `run_wait::NeedsInput::needs_input`). It takes values and is sent, and
+/// that is all: its expressions, its names and its condition are final.
+///
+/// The helper writes the ending into the update expression and joins the
+/// plan gate onto the condition. A caller that set its own condition after
+/// the helper replaced the gate: DynamoDB refused the whole request for the
+/// gate's name and value left unused, and the run's ending, its pull
+/// request and its tokens were lost with it. So a caller's own condition
+/// and names go on the builder before the helper is called, where the gate
+/// is joined to the condition (`(caller's) AND gate`), and after the helper
+/// there is no way to set either. Nothing else makes one.
+#[derive(Debug, Clone)]
+#[must_use = "a status update does nothing until it is sent"]
+pub struct StatusUpdate(UpdateItemFluentBuilder);
+
+impl StatusUpdate {
+    /// A value an expression already written names.
+    pub fn expression_attribute_values(self, k: impl Into<String>, v: AttributeValue) -> Self {
+        Self(self.0.expression_attribute_values(k, v))
+    }
+
+    /// Sends the update.
+    pub async fn send(
+        self,
+    ) -> Result<
+        aws_sdk_dynamodb::operation::update_item::UpdateItemOutput,
+        aws_sdk_dynamodb::error::SdkError<
+            aws_sdk_dynamodb::operation::update_item::UpdateItemError,
+        >,
+    > {
+        self.0.send().await
+    }
+
+    /// The request as it stands, to read (as DynamoDB reads it:
+    /// [`placeholders`]).
+    pub fn request(&self) -> &UpdateItemFluentBuilder {
+        &self.0
+    }
+}
+
+/// What DynamoDB refuses an update for before it looks at the item: a name
+/// or a value given that no expression uses, or one an expression uses
+/// that was never given. `Err` says which, in DynamoDB's own order (names
+/// first). The plan gate once lost its condition to a caller's and left
+/// `#plan_owed` unused; every status update is checked with this.
+pub fn placeholders(update: &UpdateItemFluentBuilder) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut used: (BTreeSet<String>, BTreeSet<String>) = Default::default();
+    for expr in [
+        update.get_update_expression(),
+        update.get_condition_expression(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let b = expr.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'#' || b[i] == b':' {
+                let start = i;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i > start + 1 {
+                    let token = expr[start..i].to_string();
+                    if b[start] == b'#' {
+                        used.0.insert(token);
+                    } else {
+                        used.1.insert(token);
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+    let names: BTreeSet<String> = update
+        .get_expression_attribute_names()
+        .iter()
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    let values: BTreeSet<String> = update
+        .get_expression_attribute_values()
+        .iter()
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    let list = |s: Vec<&String>| s.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+    let unused: Vec<&String> = names.difference(&used.0).collect();
+    if !unused.is_empty() {
+        return Err(format!(
+            "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
+            list(unused)
+        ));
+    }
+    let unused: Vec<&String> = values.difference(&used.1).collect();
+    if !unused.is_empty() {
+        return Err(format!(
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
+            list(unused)
+        ));
+    }
+    let missing: Vec<&String> = used.0.difference(&names).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "An expression attribute name used in the document path is not defined; attribute \
+             name: {}",
+            list(missing)
+        ));
+    }
+    let missing: Vec<&String> = used.1.difference(&values).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "An expression attribute value used in expression is not defined; attribute value: {}",
+            list(missing)
+        ));
+    }
+    Ok(())
+}
+
 /// Sets a [`Write`] on an update.
 pub trait EndWrite {
     /// Sets `status_value` (the status placeholder the expression names) and
-    /// `:sri`, and adds the ending to the SET clause. Call it after
-    /// `update_expression`.
-    fn run_status(self, status_value: &str, w: &Write) -> Self;
+    /// `:sri`, adds the ending to the SET clause, and holds a done or
+    /// waiting ending to the plan gate on top of the condition the builder
+    /// has. Call it last of the expressions: after `update_expression`, and
+    /// after the caller's own `condition_expression` and names if it has
+    /// them. What it returns takes values and is sent ([`StatusUpdate`]).
+    fn run_status(self, status_value: &str, w: &Write) -> StatusUpdate;
 }
 
 impl EndWrite for UpdateItemFluentBuilder {
-    fn run_status(self, status_value: &str, w: &Write) -> Self {
+    fn run_status(self, status_value: &str, w: &Write) -> StatusUpdate {
         let mut b = self
             .expression_attribute_values(status_value, w.status_attr())
             .expression_attribute_values(":sri", w.sri_attr());
@@ -743,7 +872,7 @@ impl EndWrite for UpdateItemFluentBuilder {
                 .expression_attribute_names("#plan_owed", crate::plan_repos::OWED_FIELD)
                 .expression_attribute_values(":plan_owed_none", AttributeValue::N("0".into()));
         }
-        match &w.ending {
+        StatusUpdate(match &w.ending {
             Some(e) => {
                 let expr = b.get_update_expression().clone().unwrap_or_default();
                 debug_assert!(
@@ -755,7 +884,7 @@ impl EndWrite for UpdateItemFluentBuilder {
                     .expression_attribute_values(":run_ending", e.clone())
             }
             None => b,
-        }
+        })
     }
 }
 
@@ -1239,9 +1368,11 @@ mod tests {
         );
         let _ = offline_update()
             .update_expression("SET #s = :s, status_run_id = :sri")
+            .expression_attribute_names("#s", "status")
             .run_status(":s", &asked);
         let _ = offline_update()
             .update_expression("SET #s = :s, status_run_id = :sri")
+            .expression_attribute_names("#s", "status")
             .run_status(":s", &working(Working::Running, "R-not-gated-note"));
         let taken = take_gated();
         assert!(taken.contains(&"R-gated-note".to_string()), "{taken:?}");
@@ -1252,20 +1383,33 @@ mod tests {
             let b = offline_update()
                 .update_expression("SET #s = :s, status_run_id = :sri")
                 .condition_expression("#s = :was")
-                .run_status(":s", w);
-            let cond = b.get_condition_expression().clone().unwrap_or_default();
+                .expression_attribute_names("#s", "status")
+                .run_status(":s", w)
+                .expression_attribute_values(":was", s(st::RUNNING));
+            let cond = b
+                .request()
+                .get_condition_expression()
+                .clone()
+                .unwrap_or_default();
             assert_eq!(cond, format!("(#s = :was) AND {PLAN_GATE}"));
             assert_eq!(
-                b.get_expression_attribute_names()
+                b.request()
+                    .get_expression_attribute_names()
                     .as_ref()
                     .and_then(|n| n.get("#plan_owed"))
                     .map(String::as_str),
                 Some(crate::plan_repos::OWED_FIELD)
             );
+            // DynamoDB takes it: every name and value given is used.
+            assert_eq!(placeholders(b.request()), Ok(()));
             let alone = offline_update()
                 .update_expression("SET #s = :s")
+                .expression_attribute_names("#s", "status")
                 .run_status(":s", w);
-            assert_eq!(alone.get_condition_expression().as_deref(), Some(PLAN_GATE));
+            assert_eq!(
+                alone.request().get_condition_expression().as_deref(),
+                Some(PLAN_GATE)
+            );
         }
         // A stop is never held by the plan: an error or a person's cancel
         // is written as it is.
@@ -1278,6 +1422,378 @@ mod tests {
         );
         assert!(!stopped.plan_gated());
         assert!(!working(Working::Running, "R1").plan_gated());
+    }
+
+    /// The write that ended a resumed fix round set its own condition after
+    /// the status write: the plan gate's condition was replaced, its name
+    /// and value stayed, and DynamoDB refused the request in these words.
+    /// The status write now returns a [`StatusUpdate`], which has no way to
+    /// set a condition or an expression; the caller's condition goes first
+    /// and holds both halves.
+    #[test]
+    fn a_condition_set_after_the_gate_is_what_dynamo_refused() {
+        let done = gate(
+            "R1",
+            &delivered(
+                st::COMPLETED,
+                41,
+                "https://github.com/acme/bookstore-web/pull/41",
+            ),
+        );
+        let not_ended = st::not_ended("#s");
+        // The old order, written out on the raw request.
+        let gated = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri")
+            .expression_attribute_names("#s", "status")
+            .run_status(":s", &done);
+        let old = crate::run_status::EndedValues::ended_values(
+            gated
+                .request()
+                .clone()
+                .condition_expression(not_ended.clone()),
+        );
+        assert_eq!(
+            placeholders(&old),
+            Err(
+                "Value provided in ExpressionAttributeNames unused in expressions: keys: \
+                 {#plan_owed}"
+                    .to_string()
+            )
+        );
+        // The caller's condition first: both halves hold, and DynamoDB
+        // takes the request.
+        let new = crate::run_status::EndedValues::ended_values(
+            offline_update()
+                .update_expression("SET #s = :s, status_run_id = :sri")
+                .expression_attribute_names("#s", "status")
+                .condition_expression(not_ended.clone())
+                .run_status(":s", &done),
+        );
+        assert_eq!(placeholders(new.request()), Ok(()));
+        assert_eq!(
+            new.request().get_condition_expression().as_deref(),
+            Some(format!("({not_ended}) AND {PLAN_GATE}").as_str())
+        );
+        // A value never given, and a value nothing uses, are refused too.
+        let missing = offline_update()
+            .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
+            .expression_attribute_names("#s", "status")
+            .run_status(":s", &working(Working::Running, "R1"));
+        let why = placeholders(missing.request()).unwrap_err();
+        assert!(why.contains("not defined") && why.contains(":t"), "{why}");
+        // `:sri` is given by the status write whether or not the caller's
+        // expression names it.
+        let unused = offline_update()
+            .update_expression("SET #s = :s")
+            .expression_attribute_names("#s", "status")
+            .run_status(":s", &working(Working::Running, "R1"));
+        let why = placeholders(unused.request()).unwrap_err();
+        assert!(
+            why.contains("ExpressionAttributeValues unused") && why.contains(":sri"),
+            "{why}"
+        );
+    }
+
+    /// The arguments of the call whose `(` is at `open`, braces and quotes
+    /// minded.
+    fn call_args(text: &str, open: usize) -> &str {
+        let b = text.as_bytes();
+        let (mut i, mut depth) = (open + 1, 1usize);
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[open + 1..i];
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        &text[open + 1..]
+    }
+
+    /// Every string literal in `text`, as written.
+    fn literals(text: &str) -> Vec<String> {
+        let b = text.as_bytes();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < b.len() {
+            if b[i] == b'"' {
+                let start = i + 1;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                out.push(text[start..i.min(b.len())].to_string());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The `{name}` holes of a format string.
+    fn holes(lit: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = lit;
+        while let Some(a) = rest.find('{') {
+            let Some(len) = rest[a..].find('}') else {
+                break;
+            };
+            let name = &rest[a + 1..a + len];
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                out.push(name.to_string());
+            }
+            rest = &rest[a + len + 1..];
+        }
+        out
+    }
+
+    /// One status update as its source writes it: the expressions, and the
+    /// names and values the caller gives.
+    #[derive(Default)]
+    struct Written {
+        update: Vec<String>,
+        condition: Vec<String>,
+        names: Vec<String>,
+        values: Vec<String>,
+        /// What couldn't be read from the source (a key built at run time).
+        unread: Vec<String>,
+    }
+
+    /// The literals of an expression argument, with the literals of each
+    /// `let` a format hole or a bare name points at.
+    fn expression(
+        code: &str,
+        upto: usize,
+        arg: &str,
+        out: &mut Vec<String>,
+        unread: &mut Vec<String>,
+    ) {
+        let mut names: Vec<String> = Vec::new();
+        let lits = literals(arg);
+        for l in &lits {
+            names.extend(holes(l));
+        }
+        let bare = arg.trim().trim_start_matches('&');
+        if lits.is_empty() && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            names.push(bare.to_string());
+        }
+        out.extend(lits);
+        for name in names {
+            let before = &code[..upto];
+            let found = [
+                format!("let {name} "),
+                format!("let mut {name} "),
+                format!("let {name}:"),
+            ]
+            .iter()
+            .filter_map(|n| before.rfind(n.as_str()))
+            .max();
+            match found {
+                Some(at) => {
+                    let end = before[at..].find(";\n").map_or(before.len(), |e| at + e);
+                    out.extend(literals(&before[at..end]));
+                }
+                None => unread.push(format!("the expression part `{name}`")),
+            }
+        }
+    }
+
+    fn written(code: &str, start: usize, end: usize) -> Written {
+        let text = &code[start..end];
+        let mut w = Written::default();
+        let each = |needle: &str| -> Vec<usize> {
+            text.match_indices(needle)
+                .map(|(i, _)| i + needle.len() - 1)
+                .collect()
+        };
+        // (The two needles are split: the reserved-word guard reads the
+        // literal after every such call in every source, this one too.)
+        for open in each(concat!(".update_", "expression(")) {
+            expression(
+                code,
+                start + open,
+                call_args(text, open),
+                &mut w.update,
+                &mut w.unread,
+            );
+        }
+        for open in each(concat!(".condition_", "expression(")) {
+            let arg = call_args(text, open);
+            expression(code, start + open, arg, &mut w.condition, &mut w.unread);
+            if arg.contains("not_ended(") {
+                w.condition.push(":ended_cancelled :ended_closed".into());
+            }
+        }
+        for (needle, sigil, into) in [
+            (".expression_attribute_names(", '#', 0),
+            (".expression_attribute_values(", ':', 1),
+            (".run_status(", ':', 1),
+        ] {
+            for open in each(needle) {
+                let arg = call_args(text, open);
+                let first = arg.split(',').next().unwrap_or("").trim();
+                match literals(first).first() {
+                    Some(k) if k.starts_with(sigil) => {
+                        if into == 0 {
+                            w.names.push(k.clone())
+                        } else {
+                            w.values.push(k.clone())
+                        }
+                    }
+                    _ => w.unread.push(format!("a key of `{needle}`: `{first}`")),
+                }
+            }
+        }
+        let gives = |on: bool, keys: &[&str], values: &mut Vec<String>| {
+            if on {
+                values.extend(keys.iter().map(|k| k.to_string()));
+            }
+        };
+        gives(
+            text.contains("ended_values("),
+            &[":ended_cancelled", ":ended_closed"],
+            &mut w.values,
+        );
+        gives(
+            text.contains("usage_values("),
+            &[":ti", ":to", ":crt", ":cwt", ":c", ":uzero"],
+            &mut w.values,
+        );
+        gives(
+            text.contains(".needs_input("),
+            &[":s", ":sri", ":wo"],
+            &mut w.values,
+        );
+        gives(text.contains(".run_status("), &[":sri"], &mut w.values);
+        w
+    }
+
+    /// The walk below reads what a status update gives and uses: a name
+    /// nothing uses and a value never given are both found in a source.
+    #[test]
+    fn the_walk_reads_a_status_update_from_its_source() {
+        let good = [
+            "fn f() {",
+            "    let r = state",
+            "        .dynamo",
+            "        .update_item()",
+            "        .update_expression(\"SET #s = :s, status_run_id = :sri, updated_at = :t\")",
+            "        .condition_expression(common::run_status::not_ended(\"#s\"))",
+            "        .expression_attribute_names(\"#s\", \"status\")",
+            "        .ended_values()",
+            "        .run_status(\":s\", &w)",
+            "        .expression_attribute_values(\":t\", attr_s(&now))",
+            "        .send()",
+            "        .await;",
+            "}",
+        ]
+        .join("\n");
+        let good = good.as_str();
+        let check = |code: &str| {
+            let start = code.find(".update_item()").unwrap();
+            let end = code.find(".send()").unwrap();
+            let w = written(code, start, end);
+            assert!(w.unread.is_empty(), "{:?}", w.unread);
+            let mut b = offline_update()
+                .update_expression(w.update.join(" "))
+                .condition_expression(w.condition.join(" "));
+            for n in &w.names {
+                b = b.expression_attribute_names(n, "x");
+            }
+            for v in &w.values {
+                b = b.expression_attribute_values(v, s("x"));
+            }
+            placeholders(&b)
+        };
+        assert_eq!(check(good), Ok(()));
+        let unused = good.replace(
+            ".ended_values()",
+            ".expression_attribute_names(\"#gone\", \"x\")\n        .ended_values()",
+        );
+        assert!(check(&unused).unwrap_err().contains("{#gone}"));
+        let missing = good.replace(".expression_attribute_values(\":t\", attr_s(&now))\n", "");
+        let why = check(&missing).unwrap_err();
+        assert!(why.contains("not defined") && why.contains(":t"), "{why}");
+        // A key built at run time is said, never passed over.
+        let dynamic = good.replace("(\":t\", attr_s(&now))", "(key, attr_s(&now))");
+        let start = dynamic.find(".update_item()").unwrap();
+        let w = written(&dynamic, start, dynamic.find(".send()").unwrap());
+        assert_eq!(w.unread.len(), 1, "{:?}", w.unread);
+    }
+
+    /// DynamoDB's own rule over every caller of `run_status` and
+    /// `needs_input`, in every service: each status update is read from
+    /// its source (its expressions, the names and values it gives, what
+    /// the helpers give) and checked with [`placeholders`]. What the
+    /// status write itself adds (the ending, the plan gate) is checked on
+    /// the real request above and in each service's own request tests.
+    #[test]
+    fn every_status_update_gives_what_its_expressions_use_and_nothing_else() {
+        let mut bad = Vec::new();
+        let mut seen = 0;
+        for (path, text) in sources() {
+            let code = non_test(&text);
+            let mut starts = std::collections::BTreeSet::new();
+            for (h, _) in code
+                .match_indices(".run_status(")
+                .chain(code.match_indices(".needs_input("))
+            {
+                // The request the call belongs to: from where it is built
+                // to where it is sent (or its function ends).
+                let Some(start) = code[..h].rfind(".update_item()") else {
+                    continue;
+                };
+                if code[start..h].contains("\n}\n") || !starts.insert(start) {
+                    continue;
+                }
+                let end = [".send()", "\n}\n"]
+                    .iter()
+                    .filter_map(|m| code[h..].find(m))
+                    .min()
+                    .map_or(code.len(), |e| h + e);
+                seen += 1;
+                let w = written(&code, start, end);
+                let line = code[..h].lines().count();
+                let at = format!("{}:{line}", path.display());
+                if !w.unread.is_empty() {
+                    bad.push(format!("{at}: can't read {}", w.unread.join(", ")));
+                    continue;
+                }
+                let mut b = offline_update()
+                    .update_expression(w.update.join(" "))
+                    .condition_expression(w.condition.join(" "));
+                for n in &w.names {
+                    b = b.expression_attribute_names(n, "x");
+                }
+                for v in &w.values {
+                    b = b.expression_attribute_values(v, s("x"));
+                }
+                if let Err(why) = placeholders(&b) {
+                    bad.push(format!("{at}: {why}"));
+                }
+            }
+        }
+        assert!(seen >= 40, "only {seen} status updates found");
+        assert!(
+            bad.is_empty(),
+            "DynamoDB refuses these status updates:\n{}",
+            bad.join("\n")
+        );
     }
 
     /// The only ending writes that don't take `run_status` (and so the plan

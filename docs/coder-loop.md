@@ -364,8 +364,25 @@ The causes were in the loop, not only in prompt wording:
   (`ci_watch::parked`), such as one handed off before a release changed how
   waits end, is picked back up by the self-heal sweep with one resume, at most
   three times (`resume::redrive_parked_waits`).
+- **An outage of CoderHelm's own servers never ends a run.** When the token
+  broker of a hybrid install doesn't answer (any answer without CoderHelm's
+  own reason is an outage, whatever its status), recovery tries the same pass
+  again no sooner than the broker is asked again, and the run guard doesn't
+  count those tries (`run_guard::NextStep::Retry`). Out of tries, or when a
+  stopped run's pull request can't be opened for it, the run waits: on its
+  pull request when it has one (with a resume that reads its checks), else
+  parked at its step, looking again every few minutes by itself
+  (`run_guard::wait_out_unreachable`). Only "no branch" and "no work" end a
+  stopped run (`stop_pr::OpenError`).
+- **A status write keeps its plan gate.** `run_status` and `needs_input`
+  come last of a request's expressions and return a `StatusUpdate` that only
+  takes values and is sent: a caller's condition is set before them, joined
+  with the plan gate, and none can be set after. Every caller is checked
+  against DynamoDB's rule that each name and value given is used
+  (`run_ending::placeholders`).
 
-(`incidents::vq_two_repo_ticket_runs_end`, `incidents::vr_parked_ci_wait_picked_up`)
+(`incidents::vq_two_repo_ticket_runs_end`, `incidents::vr_parked_ci_wait_picked_up`,
+`incidents::ze_outage_never_ends_a_run`, `incidents::zf_ending_write_keeps_its_gate`)
 
 ## Two attempts at a risky ticket
 

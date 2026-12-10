@@ -213,6 +213,69 @@ pub fn created(answer: Result<serde_json::Value, BoxError>) -> Result<(u64, Stri
     }
 }
 
+/// Why a stopped run's pull request wasn't opened ([`open`], [`open_with`]).
+///
+/// Every error from here was once read as "no branch held the work": a run
+/// whose pull request was open with its tasks done ended failed, saying no
+/// pull request was opened, because the token for GitHub couldn't be had
+/// for a few minutes. Only [`OpenError::NoBranch`] and
+/// [`OpenError::NoWork`] say there was nothing to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The run has no branch to open one from.
+    NoBranch,
+    /// The branch holds no work beyond its base (and the plan files
+    /// CoderHelm commits beside it).
+    NoWork,
+    /// GitHub couldn't be reached to read the branch or open it (no token
+    /// from CoderHelm's broker, GitHub's rate limit, a 5xx, no answer, a
+    /// write of the run's own record that didn't land): it passes by
+    /// itself, and says nothing about the work. In plain words.
+    Unreachable(String),
+    /// GitHub answered and the pull request still wasn't opened: its words.
+    Refused(String),
+}
+
+impl OpenError {
+    /// Whether there was nothing to open a pull request from.
+    pub fn nothing_to_open(&self) -> bool {
+        matches!(self, OpenError::NoBranch | OpenError::NoWork)
+    }
+
+    /// Reads an error the stop path raised. One that passes by itself (the
+    /// broker's own error, GitHub refusing for a while, anything the
+    /// recovery path reads as transient) is [`OpenError::Unreachable`];
+    /// every other answer is a refusal, in plain words.
+    pub(crate) fn of(e: BoxError, installation_id: u64) -> OpenError {
+        let e = match e.downcast::<OpenError>() {
+            Ok(own) => return *own,
+            Err(e) => e,
+        };
+        let read = common::run_recovery::classify(&common::run_fail::error_text(&*e));
+        let passes = super::recover::broker_error(&*e).is_some()
+            || crate::clients::github::outside_wait(&*e).is_some()
+            || crate::clients::github::outside_for(installation_id).is_some()
+            || read.kind == common::run_recovery::Kind::Transient;
+        if passes {
+            OpenError::Unreachable(read.plain)
+        } else {
+            OpenError::Refused(read.plain)
+        }
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NoBranch => f.write_str("the run has no branch that holds work"),
+            OpenError::NoWork => f.write_str("its branch holds no work"),
+            OpenError::Unreachable(why) | OpenError::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
 /// The log line for a stopped run's pull request: it names a pull request
 /// only when there is one.
 pub fn stop_line(s: &Stopped) -> String {
@@ -225,14 +288,15 @@ pub fn stop_line(s: &Stopped) -> String {
 }
 
 /// Opens (or finds) the draft pull request for a stopped run's branch and
-/// records it on the run. Errors when the branch holds no work.
+/// records it on the run. The error says whether the branch held no work,
+/// GitHub couldn't be reached, or GitHub refused ([`OpenError`]).
 pub async fn open(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
     branch: &str,
     reason: &str,
-) -> Result<Stopped, BoxError> {
+) -> Result<Stopped, OpenError> {
     // Handing the work to a person is the stop judge's call: it either
     // names what blocks, or the draft carries its assumption as an open item.
     let mut usage = crate::models::TokenUsage::default();
@@ -317,6 +381,23 @@ pub async fn open_with(
     items: &[super::proof::Finding],
     notify: bool,
     judged: &super::stop_judge::Judged,
+) -> Result<Stopped, OpenError> {
+    opened(state, msg, run_id, branch, reason, items, notify, judged)
+        .await
+        .map_err(|e| OpenError::of(e, msg.installation_id))
+}
+
+/// [`open_with`], with its errors as they were raised.
+#[allow(clippy::too_many_arguments)]
+async fn opened(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    branch: &str,
+    reason: &str,
+    items: &[super::proof::Finding],
+    notify: bool,
+    judged: &super::stop_judge::Judged,
 ) -> Result<Stopped, BoxError> {
     let mut with_assumption = items.to_vec();
     if let Some(a) = judged.assumption() {
@@ -355,7 +436,7 @@ pub async fn open_with(
         .collect();
     let work = super::run_end::work_files(&changed, &msg.ticket_id);
     if work.is_empty() {
-        return Err("no work on the branch".into());
+        return Err(Box::new(OpenError::NoWork));
     }
     let decided_text = if decided.is_empty() {
         String::new()
@@ -588,6 +669,34 @@ pub fn refused_wait(why: &str) -> WaitingOn {
         "",
     )
     .unwrap_or_default()
+}
+
+/// A stopped run whose pull request GitHub refused, whatever path refused
+/// it ([`OpenError::Refused`]): it waits on a person with GitHub's words
+/// ([`record_refused`]), for the supervisor's reason when it has one, else
+/// as an error CoderHelm couldn't repair. Never failed, and never a word
+/// about a pull request that isn't there. `notify`: this stop hasn't sent
+/// its one notification yet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wait_refused(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    branch: &str,
+    reason: &str,
+    why: &str,
+    notify: bool,
+    judged: &super::stop_judge::Judged,
+) {
+    let hand_back = super::supervisor::hand_back_for(judged, reason).unwrap_or_else(|| {
+        common::handback::HandBack::new(common::handback::HumanOnly::Unrepaired, why).unwrap_or(
+            common::handback::HandBack::of(common::handback::HumanOnly::Unrepaired),
+        )
+    });
+    record_refused(state, msg, run_id, branch, reason, why, judged, &hand_back).await;
+    if notify {
+        super::webhooks::emit_run(state, &msg.team_id, run_id, "needs_input").await;
+    }
 }
 
 /// Records a stopped run whose pull request GitHub refused: it waits on a
