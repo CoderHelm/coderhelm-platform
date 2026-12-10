@@ -2079,7 +2079,7 @@ mod tests {
         let tools = list["tools"].as_array().unwrap();
         // The run and review tools, the knowledge tools, and the lookups a
         // runs-only connection reaches (search, fetch, list_bases).
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -2103,6 +2103,7 @@ mod tests {
                     | "search"
                     | "fetch"
                     | "list_bases"
+                    | "coderhelm_docs"
                     | "navigator_overview"
                     | "navigator_item"
                     | "navigator_stuck"
@@ -2462,7 +2463,7 @@ mod tests {
         // The full list grows with the scopes: code adds its lookups and the
         // app map's, work its own.
         let all = tools_for(false, &scopes, false);
-        assert_eq!(all["tools"].as_array().unwrap().len(), 20 + 3 + 4 + 7 + 4);
+        assert_eq!(all["tools"].as_array().unwrap().len(), 21 + 3 + 4 + 7 + 4);
         assert!(all["tools"]
             .as_array()
             .unwrap()

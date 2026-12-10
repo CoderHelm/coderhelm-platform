@@ -144,6 +144,59 @@ pub fn valid_key(k: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// What a refused or failed lookup says, in the words of what is wrong with
+/// the lookup itself: never that Jira "isn't connected", which the lookup's
+/// own failure does not show.
+pub fn app_failure(status: u16) -> String {
+    match status {
+        401 | 403 => "the Jira app can't read these tickets (Jira refused the app's lookup, so the app may have lost access to the project)".into(),
+        404 | 410 => "the Jira app's ticket lookup address no longer answers (the app has to register it again)".into(),
+        429 => "Jira asked the app to slow down".into(),
+        s if s >= 500 => format!("the Jira app didn't answer (Jira answered {s})"),
+        s => format!("the Jira app's ticket lookup answered {s}"),
+    }
+}
+
+/// Whether a failed lookup means the app's link is stale, so registering
+/// the links again may put it right.
+pub fn is_stale_link(why: &str) -> bool {
+    why.contains("no longer answers") || why.contains("can't read these tickets")
+}
+
+/// The Jira app's links asked to register again and read again, for a
+/// lookup whose address no longer answered (`jira_heal`, once per team per
+/// quiet period). `None` when nothing was put right.
+pub async fn reload_after_stale(state: &crate::AppState, team_id: &str) -> Option<Jira> {
+    let item = read_config(state, team_id).await;
+    if !super::jira_heal::heal(state, team_id, item.as_ref()).await {
+        return None;
+    }
+    let again = read_config(state, team_id).await;
+    let hook = super::api::load_jira_secret(state, team_id).await.is_some();
+    Some(Jira::from_config(again.as_ref(), hook))
+}
+
+/// A sentence for ticket keys Jira returned nothing for: the ticket may not
+/// exist, or the app may not be able to read its project. Empty when all
+/// came back.
+pub fn missing_note(asked: &[String], found: &[Value]) -> String {
+    let missing: Vec<&String> = asked
+        .iter()
+        .filter(|k| !found.iter().any(|i| i["key"].as_str() == Some(k.as_str())))
+        .collect();
+    if missing.is_empty() {
+        return String::new();
+    }
+    let mut projects: Vec<&str> = missing.iter().filter_map(|k| k.split('-').next()).collect();
+    projects.sort_unstable();
+    projects.dedup();
+    format!(
+        "Jira returned nothing for {}: the ticket may not exist, or the Jira app can't read project {}.",
+        missing.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "),
+        projects.join(", ")
+    )
+}
+
 /// Asks the app for issues: by keys, or by a text search.
 pub async fn ask_jira(
     http: &dyn Http,
@@ -162,9 +215,9 @@ pub async fn ask_jira(
     let r = http
         .send(HttpRequest::json(&app.issues_url, &body, Limit::Metadata))
         .await
-        .map_err(|e| format!("Jira couldn't be reached: {e}"))?;
+        .map_err(|e| format!("the Jira app didn't answer ({e})"))?;
     if r.status != 200 {
-        return Err(format!("Jira's app answered {}", r.status));
+        return Err(app_failure(r.status));
     }
     Ok(r.json()
         .and_then(|v| v["issues"].as_array().cloned())
@@ -472,5 +525,35 @@ mod tests {
         );
         // A GitHub issue has no Jira link.
         assert!(t[1].url.is_none());
+    }
+
+    /// A lookup that fails says what is wrong with the lookup, never that
+    /// Jira "isn't connected" (the integrations page shows it connected),
+    /// and a key Jira returned nothing for names its project.
+    #[test]
+    fn a_failed_lookup_names_what_is_missing_not_that_jira_is_unconnected() {
+        for status in [401u16, 403, 404, 410, 429, 500, 502, 418] {
+            let words = app_failure(status);
+            assert!(
+                !words.contains("isn't connected") && !words.contains("not connected"),
+                "{status}: {words}"
+            );
+            assert!(words.contains("Jira"), "{status}: {words}");
+        }
+        assert!(app_failure(403).contains("the Jira app can't read these tickets"));
+        assert!(is_stale_link(&app_failure(404)) && is_stale_link(&app_failure(403)));
+        assert!(!is_stale_link(&app_failure(500)));
+        let asked = vec![
+            "ACME-1".to_string(),
+            "OPS-7".to_string(),
+            "OPS-9".to_string(),
+        ];
+        let found = vec![json!({"key": "ACME-1"})];
+        let note = missing_note(&asked, &found);
+        assert!(
+            note.contains("OPS-7, OPS-9") && note.contains("can't read project OPS"),
+            "{note}"
+        );
+        assert_eq!(missing_note(&asked[..1], &found), "");
     }
 }

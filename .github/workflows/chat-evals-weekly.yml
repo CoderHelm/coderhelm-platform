@@ -1,0 +1,65 @@
+name: Chat evals (weekly)
+
+# The weekly self-check of Chat. Every question shape people have really
+# asked (services/gateway/src/routes/chat_eval_cases.json, kept as invented
+# versions of the real ones, one or more per gap found in a review of
+# Chat's real use) is replayed through the real answer loop with a scripted
+# model, and the routing, tools, limits and logging that decide how each is
+# answered must still hold. A regression opens an issue (one at a time).
+# The same replays run on every pull request that touches Chat; this run
+# catches what drifted without a change to Chat itself (a dependency, the
+# docs' own format, a shared lookup).
+
+on:
+  schedule:
+    - cron: "43 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  replay:
+    name: Replay Chat's question shapes
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+      - name: Replay the question shapes
+        run: |
+          cargo test -p gateway --lib -- chat_eval chat_log chat_docs chat_web chat_work_pr_read chat_understand chat_hints 2>&1 | tee replay.log
+        shell: bash -o pipefail {0}
+      - name: Open an issue on a regression
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "Chat evals regressed in:title" --json number --jq 'length')
+          if [ "$open" != "0" ]; then
+            echo "A regression issue is already open."
+            exit 0
+          fi
+          {
+            echo "The weekly Chat evals failed on \`${GITHUB_SHA::7}\`."
+            echo
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo '```'
+            if [ -f replay.log ]; then
+              grep -E "^test .*FAILED|panicked|assertion" replay.log | head -40 || tail -40 replay.log
+            else
+              echo "The replays did not run (setup failed before them)."
+            fi
+            echo '```'
+          } > issue.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Chat evals regressed ($(date -u +%F))" --body-file issue.md

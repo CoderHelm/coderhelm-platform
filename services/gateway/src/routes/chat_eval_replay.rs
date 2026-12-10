@@ -358,6 +358,9 @@ impl<'a> ReplayBox<'a> {
             "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}}
         }));
         defs.extend(work.defs.iter().cloned());
+        // Built in for every question, as `brain::tool_defs` adds them.
+        defs.push(super::chat_docs::def());
+        defs.push(super::chat_web::def());
         defs.extend(side_tools());
         ReplayBox {
             code,
@@ -402,6 +405,41 @@ impl Toolbox for ReplayBox<'_> {
         match name {
             n if super::chat_code::is_code_tool(n) => self.code.call(reg, sink, name, input).await,
             n if work::is_work_tool(n) => self.work.call(reg, sink, name, input).await,
+            super::chat_docs::TOOL => {
+                let docs = super::chat_docs::parse(super::chat_docs::tests::SAMPLE);
+                let (text, summary, is_error) =
+                    super::chat_docs::lookup_in(&docs, reg, input["query"].as_str().unwrap_or(""));
+                Called::Done {
+                    text,
+                    label: super::chat_docs::label(input),
+                    summary,
+                    is_error,
+                    kind: "docs".into(),
+                }
+            }
+            super::chat_web::TOOL => {
+                let url = input["url"].as_str().unwrap_or("");
+                match super::chat_web::allowed(url, &[]) {
+                    Ok(_) => done(
+                        one(
+                            reg,
+                            "web",
+                            "CVE-2026-0001",
+                            "The server is affected before 16.16.",
+                        ),
+                        "Opened a page",
+                        "Read",
+                        "web",
+                    ),
+                    Err(e) => Called::Done {
+                        text: e,
+                        label: "Opened a web page".into(),
+                        summary: "Not allowed".into(),
+                        is_error: true,
+                        kind: "web".into(),
+                    },
+                }
+            }
             n if common::app_map::is_tool(n) => match self.map.as_mut() {
                 Some(m) => {
                     let (text, label, is_error) = m.cite(reg, name, input);
@@ -1134,6 +1172,235 @@ mod tests {
         let mini = mini.expect("a mini map");
         assert_eq!(mini["parts"], json!(["api", "okta", "web"]));
         assert_eq!(mini["graph"]["flows"][0]["id"], "mobile-sign-in");
+    }
+
+    /// The question that took three asks: the first answer said no journey
+    /// went through the payment calls after one search with every word of
+    /// the question (the map's search needs every word to match). Now such
+    /// an answer goes back before it is given, with why the search came up
+    /// empty, and Chat reads the overview and searches one word at a time.
+    #[tokio::test]
+    async fn offline_a_journey_is_never_said_to_not_exist_after_one_narrow_search() {
+        let c = case("asked: journeys through a vendor's payment calls");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            Box::new(|b| {
+                let first = b["messages"].to_string();
+                assert!(first.contains("one distinctive word at a time"), "{first}");
+                calls(
+                    "m1",
+                    "map_find",
+                    json!({"query": "stripe payment journey calls"}),
+                )
+            }),
+            Box::new(|_| say("The app map shows no such journey through the payment calls.")),
+            Box::new(|b| {
+                let last = b["messages"].to_string();
+                assert!(
+                    last.contains("needs every word of a query to match"),
+                    "{last}"
+                );
+                Turn {
+                    content: vec![
+                        json!({"type": "tool_use", "id": "m2", "name": "map_overview", "input": {}}),
+                        json!({"type": "tool_use", "id": "m3", "name": "map_find", "input": {"query": "stripe"}}),
+                        json!({"type": "tool_use", "id": "m4", "name": "map_find", "input": {"query": "payment"}}),
+                    ],
+                    stop: "tool_use".into(),
+                }
+            }),
+            Box::new(|_| say("Booking a slot reaches Stripe from the booking service [S1].")),
+        ];
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+        assert!(out.rechecked, "the narrow answer went back");
+        let looks = out
+            .calls
+            .iter()
+            .filter(|c| common::app_map::is_tool(c))
+            .count();
+        assert!(looks >= 4, "{:?}", out.calls);
+    }
+
+    /// The tools that answer "why did this change", "why is auto-merge
+    /// blocked" and "what are the open gaps" are offered to Chat for any
+    /// pull request and run, with CoderHelm's docs and the web page reader.
+    #[test]
+    fn offline_the_pull_request_run_docs_and_page_tools_are_offered() {
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let tb = ReplayBox::with_map(&host, &repos, &store, None);
+        let names: Vec<&str> = tb.defs.iter().filter_map(|t| t["name"].as_str()).collect();
+        for t in [
+            "work_pr_changes",
+            "work_pr_merge_state",
+            "work_run_gaps",
+            "coderhelm_docs",
+            "web_fetch",
+        ] {
+            assert!(names.contains(&t), "{t} in {names:?}");
+        }
+    }
+
+    /// "Why is auto-merge blocked?": Chat reads GitHub's side of the pull
+    /// request (checks, reviews, rules) and says each blocker.
+    #[tokio::test]
+    async fn offline_why_auto_merge_is_blocked_reads_the_merge_state() {
+        let c = case("asked: why auto-merge is blocked");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            Box::new(|b| {
+                assert!(b["tools"].to_string().contains("work_pr_merge_state"));
+                calls(
+                    "g1",
+                    "work_pr_merge_state",
+                    json!({"number": 88, "repo": "harbor-web"}),
+                )
+            }),
+            Box::new(|b| {
+                let r = super::super::chat_agent::testing::last_result(b);
+                assert!(r.contains("Failing checks: e2e"), "{r}");
+                assert!(r.contains("2 approving review(s) required, 1 given"), "{r}");
+                assert!(r.contains("Auto-merge: not enabled"), "{r}");
+                say("Two things hold it: the e2e check failed, and it has 1 of the 2 approvals the branch rules need [S1].")
+            }),
+        ];
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, None).await;
+        assert!(out.fin.grounded);
+        assert_eq!(out.calls, ["work_pr_merge_state"]);
+        assert_eq!(out.fin.citations[0].kind, "pull_request");
+    }
+
+    /// "Why did the agent move this?": the diff and commits come back with
+    /// the file's own patch when it is named.
+    #[tokio::test]
+    async fn offline_why_a_pull_request_changed_reads_its_diff() {
+        let c = case("asked: why were these files changed in a pull request");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            Box::new(|_| {
+                calls(
+                    "c1",
+                    "work_pr_changes",
+                    json!({"number": 88, "repo": "harbor-web", "file": "total.ts"}),
+                )
+            }),
+            Box::new(|b| {
+                let r = super::super::chat_agent::testing::last_result(b);
+                assert!(
+                    r.contains("Patch of src/cart/total.ts")
+                        && !r.contains("Patch of src/cart/gift.ts"),
+                    "{r}"
+                );
+                assert!(r.contains("- abc1234 Add gift cards"), "{r}");
+                say("It removed six lines of the old total and added two [S1].")
+            }),
+        ];
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, None).await;
+        assert!(out.fin.grounded, "{:?}", out.fin);
+        assert_eq!(out.calls, ["work_pr_changes"]);
+    }
+
+    /// Questions about CoderHelm itself go to its docs and cite the page.
+    #[tokio::test]
+    async fn offline_how_coderhelm_works_is_answered_from_its_docs() {
+        for (name, query, want) in [
+            (
+                "asked: how to start a run from scratch",
+                "restart a run from scratch",
+                "Retry from scratch",
+            ),
+            (
+                "asked: is an edited ticket picked up on restart",
+                "ticket description restart cached",
+                "read from Jira each time",
+            ),
+        ] {
+            let c = case(name);
+            let (host, repos) = replay_fixture();
+            let store = work_store();
+            let steps: Vec<Step> = vec![
+                Box::new(move |_| calls("d1", "coderhelm_docs", json!({"query": query}))),
+                Box::new(move |b| {
+                    let r = super::super::chat_agent::testing::last_result(b);
+                    assert!(r.contains(want) && r.contains("kind=\"docs\""), "{r}");
+                    say("Open the run and retry it from scratch [S1].")
+                }),
+            ];
+            let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+            let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, None).await;
+            assert_eq!(out.calls, ["coderhelm_docs"], "{name}");
+            let cited = &out.fin.citations[0];
+            assert_eq!(cited.kind, "docs");
+            assert!(
+                cited
+                    .url
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("https://docs.coderhelm.com/"),
+                "{cited:?}"
+            );
+        }
+    }
+
+    /// A link to an advisory is opened, not handed back; an address off the
+    /// list is refused.
+    #[tokio::test]
+    async fn offline_an_advisory_link_is_opened_and_other_hosts_are_refused() {
+        let c = case("asked: is the stack affected by an advisory, with a link");
+        let (host, repos) = replay_fixture();
+        let store = work_store();
+        let steps: Vec<Step> = vec![
+            Box::new(|_| {
+                calls(
+                    "w1",
+                    "web_fetch",
+                    json!({"url": "https://nvd.nist.gov/vuln/detail/CVE-2026-0001"}),
+                )
+            }),
+            Box::new(|b| {
+                let r = super::super::chat_agent::testing::last_result(b);
+                assert!(r.contains("affected before 16.16"), "{r}");
+                calls(
+                    "w2",
+                    "web_fetch",
+                    json!({"url": "https://example.com/blog"}),
+                )
+            }),
+            Box::new(|b| {
+                let r = super::super::chat_agent::testing::last_result(b);
+                assert!(r.contains("isn't on the list"), "{r}");
+                say("The advisory says versions before 16.16 are affected [S1].")
+            }),
+        ];
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, None).await;
+        assert_eq!(out.calls, ["web_fetch", "web_fetch"]);
+    }
+
+    /// A question about how CoderHelm works reads its docs before saying it
+    /// doesn't know, and a docs question is read as how-to, so it is
+    /// answered with citations.
+    #[test]
+    fn offline_the_docs_questions_are_read_as_how_to() {
+        use common::chat_intent::Intent;
+        for n in [
+            "how do I start the run for HAR-27 from scratch?",
+            "I changed the ticket description. will the agent pick up the new text on restart, or is it cached?",
+        ] {
+            let u = super::super::chat_understand::read(n, &[]);
+            assert!(
+                matches!(u.intent(), Intent::HowTo | Intent::Lookup | Intent::Capability),
+                "{n}: {:?}",
+                u.intent()
+            );
+            assert!(!u.uncited_ok(), "{n}");
+        }
     }
 
     /// "What breaks if I change the booking endpoint?": Chat calls

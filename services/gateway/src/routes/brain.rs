@@ -89,7 +89,7 @@ pub fn chat_answered(route: &str) {
         event = CHAT_ANSWER_EVENT,
         outcome = "answered",
         route,
-        "Chat answered"
+        "Chat answer sent"
     );
 }
 
@@ -287,6 +287,8 @@ pub fn kind_of_tool(name: &str) -> &'static str {
         common::plugins::brain::ASK_TOOL => common::plugins::brain::SOURCE_KEY,
         n if super::chat_work::is_work_tool(n) => super::chat_work::SOURCE_KEY,
         super::chat_setup::SETUP => super::chat_work::SOURCE_KEY,
+        super::chat_docs::TOOL => "docs",
+        super::chat_web::TOOL => "web",
         n if n.starts_with("github__") || n.starts_with("graph_") => "code",
         // The app map is drawn from the code: it reads as code.
         n if common::app_map::is_tool(n) => "code",
@@ -1688,6 +1690,10 @@ How to work:
 - The team's own work lives in the work tools (work_needs_me, work_tickets, work_pull_requests, work_runs, work_findings, work_records), not in the code or the docs. "What's the latest on X", "where are we on", "status of", a ticket key, a pull request number or link, a run, "what's running", a CVE id or a package, a quoted title: look it up there first (the ticket, then its pull requests and CoderHelm's runs on it), then read code or docs only for context. Give a dated status: say when each record last changed. Never say there's nothing on it before you searched the tickets, pull requests and runs. Once a record gives you a ticket key or a pull request number, look the rest up by that key or number, not by the title again.
 - Only when the question asks what is waiting on the person asking ("what needs my answer", "what needs me", "what's on my plate", "what should I work on", their reviews, their tickets, "am I blocking anyone"): call work_needs_me first, once, and answer in the shape its result gives: the count line, then the groups most urgent first, one line per item with its link and exactly what to do, a run's questions with their options, then a plain sentence for each source it couldn't read.
 - What CoderHelm is set up to do for the team (connections, repositories, knowledge bases, how much it did lately, what you can read and what you can't do) is in coderhelm_setup.
+- Why a pull request changed something, what it changed, or what its commits were: work_pr_changes (the diff, the files, the commits, and the run's plan, notes and the agent's own words), never an answer from the code on the default branch alone. Why a pull request can't merge or why auto-merge is blocked: work_pr_merge_state (checks, reviews, branch rules, auto-merge), then work_runs for CoderHelm's own merge decision. What a run's plan left open: work_run_gaps.
+- How CoderHelm itself works (restarting or retrying a run, what it reads from a ticket, skills, plans, settings, limits, self-hosting): coderhelm_docs, and cite the page. Search it before saying you don't know how CoderHelm behaves.
+- A link to an advisory or a documentation page, or a CVE or advisory id: open it with web_fetch (it opens only advisory and documentation sites) and cite it; don't ask the person to paste it.
+- Lookups that don't depend on each other go out together in one turn, not one after another.
 - When a lookup the answer needed couldn't be read and no other way found it, say so in one short sentence in the answer (which records, such as "CoderHelm's runs couldn't be read just now"), then answer from what you did read. Don't mention a failed lookup that another one made up for.
 - Don't guess a field, column, type or property name. Before you query a data source, a CMS or a database, read its schema (its describe, schema or mapping tool) and query with the names it lists.
 
@@ -1996,9 +2002,16 @@ impl Run {
     /// What the answer must say first about the bases in `kb_ids` that are
     /// failing, retrying or behind their schedule; empty when none is.
     fn health_warnings(&self, kb_ids: &[String]) -> String {
+        self.health_warnings_after(kb_ids, &[])
+    }
+
+    /// [`Run::health_warnings`], leaving out a base this chat's earlier
+    /// answers already said was not current: it is said once.
+    fn health_warnings_after(&self, kb_ids: &[String], history: &[Message]) -> String {
         self.kb_health
             .iter()
             .filter(|h| kb_ids.contains(&h.kb_id))
+            .filter(|h| !already_said_stale(history, &h.name))
             .filter_map(|h| h.warning())
             .map(|w| format!("\n{w}"))
             .collect()
@@ -2008,6 +2021,29 @@ impl Run {
     fn bases_named(&self, source: &str) -> Result<Vec<String>, String> {
         bases_named(&self.kb_ids, &self.kb_bases, source)
     }
+}
+
+/// Whether an earlier answer of this chat already told the person that the
+/// base `name` is not current (it names the base beside a word for it).
+pub fn already_said_stale(history: &[Message], name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "not current",
+        "out of date",
+        "out-of-date",
+        "stale",
+        "hasn't synced",
+        "has not synced",
+        "stopped syncing",
+        "sync has failed",
+        "sync is behind",
+        "behind its schedule",
+    ];
+    let name = name.trim().to_lowercase();
+    !name.is_empty()
+        && history.iter().filter(|m| m.role == "assistant").any(|m| {
+            let t = m.content.to_lowercase();
+            t.contains(&name) && WORDS.iter().any(|w| t.contains(w))
+        })
 }
 
 /// The bases `(id, name)` a knowledge search reads: every one in `all`, or
@@ -2105,6 +2141,10 @@ fn tool_defs(run: &Run) -> Vec<Value> {
     }
     // What CoderHelm is set up to do for the team: every question may ask.
     tools.push(super::chat_setup::def());
+    // CoderHelm's own docs and advisory and documentation pages: built in,
+    // read only, for every question.
+    tools.push(super::chat_docs::def());
+    tools.push(super::chat_web::def());
     tools.extend(
         run.worker
             .tools
@@ -2134,6 +2174,8 @@ fn tool_label(name: &str, input: &Value) -> String {
         common::plugins::brain::ASK_TOOL => format!("Asked the {} plugin", s("plugin")),
         n if super::chat_work::is_work_tool(n) => super::chat_work::label(n, input),
         super::chat_setup::SETUP => "Checked CoderHelm's setup for the team".into(),
+        super::chat_docs::TOOL => super::chat_docs::label(input),
+        super::chat_web::TOOL => super::chat_web::label(input),
         n if n.starts_with("graph_") => chat_code::graph_label(n, input),
         n if common::app_map::is_tool(n) => common::app_map::label(n, input),
         n if n.contains("__") => {
@@ -2286,6 +2328,15 @@ async fn run_tool(
     let kind = kind_of_tool(name);
     if name == super::chat_setup::SETUP {
         return setup(run, reg).await;
+    }
+    // Built in and read only: CoderHelm's docs, and advisory pages.
+    if name == super::chat_docs::TOOL {
+        return super::chat_docs::lookup(&common::mcp_remote::http::GuardedHttps, reg, input).await;
+    }
+    if name == super::chat_web::TOOL {
+        let extra = super::chat_web::team_hosts(&run.state, &run.team_id).await;
+        return super::chat_web::fetch(&common::mcp_remote::http::GuardedHttps, &extra, reg, input)
+            .await;
     }
     if !run.picks.allows(kind) {
         return (
@@ -2779,6 +2830,65 @@ impl Toolbox for BrainTools<'_> {
             summary,
             is_error,
             kind,
+        }
+    }
+
+    /// Reads that only look something up (the code, the team's work, the
+    /// docs, an advisory page) run beside each other in one turn.
+    fn runs_beside(&self, name: &str) -> bool {
+        (chat_code::is_code_tool(name) && self.reader.is_some())
+            || super::chat_work::is_work_tool(name)
+            || name == super::chat_docs::TOOL
+            || name == super::chat_web::TOOL
+    }
+
+    async fn call_beside(
+        &self,
+        reg: &mut Registry,
+        sink: &dyn Sink,
+        name: &str,
+        input: &Value,
+    ) -> Called {
+        let label = tool_label(name, input);
+        let kind = kind_of_tool(name).to_string();
+        let (text, summary, is_error) = match super::chat_policy::check(&self.gate, name, input)
+            .await
+        {
+            super::chat_policy::Checked::Run if chat_code::is_code_tool(name) => {
+                match (&self.reader, self.run.picks.allows("code")) {
+                    (Some(reader), true) => crate::lookups::code(reader, reg, name, input).await,
+                    _ => (
+                        "Error: CoderHelm can't read the code for this question.".into(),
+                        "Couldn't read".into(),
+                        true,
+                    ),
+                }
+            }
+            super::chat_policy::Checked::Run => {
+                run_tool(self.run, reg, &mut Used::default(), name, input).await
+            }
+            super::chat_policy::Checked::Answer { text, event } => {
+                if let Some((k, v)) = event {
+                    sink.send(&k, v).await;
+                }
+                (text, "Not run".to_string(), true)
+            }
+            super::chat_policy::Checked::Stop(note) => return Called::Stop(note),
+        };
+        Called::Done {
+            text,
+            label,
+            summary,
+            is_error,
+            kind,
+        }
+    }
+
+    fn record(&mut self, name: &str, kind: &str, text: &str, is_error: bool) {
+        self.called.push(name.to_string());
+        if is_error {
+            self.failed += 1;
+            super::chat_log::tool_failed(&self.run.team_id, name, kind, text);
         }
     }
 }
@@ -3573,6 +3683,8 @@ async fn answer(
         .await;
     // Nothing found and nothing to look up: say so without a model call.
     if reg.is_empty() && tools.is_empty() {
+        super::chat_log::Answered::without_model(started, understood.intent().key(), "no_lookup")
+            .log(&run.team_id);
         return Some((finalize("", &reg), Vec::new(), None));
     }
 
@@ -3580,7 +3692,7 @@ async fn answer(
     let offered: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     notes.push_str(&understood.notes(&offered));
     // A base the answer may read that is failing or behind: said first.
-    notes.push_str(&run.health_warnings(&run.kb_ids));
+    notes.push_str(&run.health_warnings_after(&run.kb_ids, history));
     // A status question's answer is in the tickets, pull requests and runs,
     // an orientation's in the team's setup, a correction's in a check made
     // now: an answer that didn't look there goes back once.
@@ -3640,9 +3752,21 @@ async fn answer(
         firm: understood.intent().evidence_first(),
     };
     info!(team_id = %run.team_id, intent = understood.intent().key(), "Chat: the question reads");
-    let out = chat_agent::run(&model, &mut toolbox, sink, &mut reg, ask)
-        .await
-        .ok()?;
+    let out = match chat_agent::run(&model, &mut toolbox, sink, &mut reg, ask).await {
+        Ok(out) => out,
+        Err(_) => {
+            // The model couldn't be reached: the line still says how far it got.
+            super::chat_log::Answered::of(
+                &model,
+                started,
+                understood.intent().key(),
+                toolbox.failed,
+            )
+            .ended("model_down")
+            .log(&run.team_id);
+            return None;
+        }
+    };
     super::chat_log::Answered::of(&model, started, understood.intent().key(), toolbox.failed)
         .with(&out)
         .log(&run.team_id);
@@ -4647,7 +4771,41 @@ mod tests {
         // The citation carries it too.
         let cited = serde_json::to_value(wiki).unwrap();
         assert!(cited["health"].as_str().unwrap().contains("failing since"));
-        assert!(health[0].warning().unwrap().contains("first line"));
+        assert!(health[0].warning().unwrap().contains("once, plainly"));
         assert!(health[1].warning().is_none());
+    }
+
+    /// A base said to be behind is said so once in a chat: an earlier
+    /// answer that names it beside a word for it keeps the warning out of
+    /// the next one's notes.
+    #[test]
+    fn a_stale_base_is_said_once_per_chat() {
+        let said = |text: &str| Message {
+            role: "assistant".into(),
+            content: text.into(),
+            ..Default::default()
+        };
+        assert!(!already_said_stale(&[], "Northwind wiki"));
+        assert!(!already_said_stale(
+            &[said("Northwind wiki says sixteen weeks.")],
+            "Northwind wiki"
+        ));
+        assert!(already_said_stale(
+            &[said(
+                "Note: the Northwind wiki is not current, last synced 11/30."
+            )],
+            "Northwind wiki"
+        ));
+        // A user's own words don't count, nor another base's warning.
+        let user = Message {
+            role: "user".into(),
+            content: "northwind wiki is stale?".into(),
+            ..Default::default()
+        };
+        assert!(!already_said_stale(&[user], "Northwind wiki"));
+        assert!(!already_said_stale(
+            &[said("Harbor docs is out of date.")],
+            "Northwind wiki"
+        ));
     }
 }

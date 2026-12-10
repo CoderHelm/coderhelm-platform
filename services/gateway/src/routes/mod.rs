@@ -14,6 +14,7 @@ pub mod banners;
 pub mod brain;
 pub mod chat_agent;
 pub mod chat_code;
+pub mod chat_docs;
 #[cfg(test)]
 pub mod chat_eval;
 #[cfg(test)]
@@ -23,8 +24,10 @@ pub mod chat_log;
 pub mod chat_policy;
 pub mod chat_setup;
 pub mod chat_understand;
+pub mod chat_web;
 pub mod chat_work;
 pub mod chat_work_needs;
+pub mod chat_work_pr_read;
 pub mod chat_work_prs;
 pub mod chat_work_records;
 pub mod chat_work_runs;

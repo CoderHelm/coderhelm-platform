@@ -461,5 +461,106 @@
     "intent": "diagnosis",
     "question": "the acme cart service keeps timing out, can you work out why?",
     "wants": "What the live metrics, traffic and logs show about the timeouts, the cause they support, and the fix."
+  },
+  {
+    "name": "asked: why a pull request moved a condition",
+    "origin": "reported",
+    "intent": "status",
+    "question": "why did the agent move the conditional from buildLink to the embed component in northwind/harbor-web pull request 88?",
+    "wants": "The reason the coder moved the condition, from the pull request's diff and commits and the run's plan and notes (not from the code on the default branch), saying plainly what is inference."
+  },
+  {
+    "name": "asked: why were these files changed in a pull request",
+    "origin": "reported",
+    "intent": "lookup",
+    "question": "why were scripts/build-preview.sh and scripts/serve-preview.sh changed in northwind/harbor-web pull request 88?",
+    "wants": "What the pull request changed in those two files and why, from its diff, commits and the run's plan."
+  },
+  {
+    "name": "asked: why auto-merge is blocked",
+    "origin": "reported",
+    "intent": "status",
+    "question": "why is auto-merge blocked on pull request 88 in northwind/harbor-web?",
+    "wants": "The blockers on GitHub's side (checks, required reviews, branch rules, auto-merge status), each with what clears it, and CoderHelm's own merge decision for the run."
+  },
+  {
+    "name": "asked: what the open gaps of a run are",
+    "origin": "reported",
+    "intent": "status",
+    "question": "what are the 3 open gaps in the run status for HAR-27?",
+    "wants": "The run's open plan gaps listed one by one with where each was recorded, not a guess from design documents."
+  },
+  {
+    "name": "asked: how to start a run from scratch",
+    "origin": "reported",
+    "intent": "how_to",
+    "question": "how do I start the run for HAR-27 from scratch?",
+    "wants": "How CoderHelm restarts a run from the beginning, from CoderHelm's own documentation, citing the docs page."
+  },
+  {
+    "name": "asked: is an edited ticket picked up on restart",
+    "origin": "reported",
+    "intent": "lookup",
+    "question": "I changed the ticket description. will the agent pick up the new text on restart, or is it cached?",
+    "wants": "Whether CoderHelm reads the ticket's current text when a run restarts, from CoderHelm's documentation, citing the page."
+  },
+  {
+    "name": "asked: does CoderHelm use an outside skills standard",
+    "origin": "reported",
+    "intent": "capability",
+    "question": "does coderhelm use the glados skills?",
+    "wants": "What CoderHelm's skills are and where they come from, from its documentation, citing the page; never a guess."
+  },
+  {
+    "name": "asked: journeys through a vendor's payment calls",
+    "origin": "reported",
+    "intent": "lookup",
+    "question": "which journeys in the app map go through the Stripe payment calls, and which repo handles them?",
+    "wants": "Every journey on the app map that reaches the payment calls and the repository for each, found with broad searches of the map; never an answer that none exists after one narrow search."
+  },
+  {
+    "name": "asked: the same journey question again after a miss",
+    "origin": "reported",
+    "intent": "lookup",
+    "history": [
+      [
+        "user",
+        "which journeys in the app map go through the Stripe payment calls, and which repo handles them?"
+      ],
+      [
+        "assistant",
+        "The app map shows no journey that goes through the Stripe payment calls."
+      ]
+    ],
+    "question": "which journeys in the app map go through the Stripe payment calls, and which repo handles them?",
+    "wants": "The journeys found by searching the map broadly (the vendor alone, payment, checkout, booking), with their repositories, and an admission that the earlier answer searched too narrowly."
+  },
+  {
+    "name": "asked: a ticket by key when the lookup is refused",
+    "origin": "reported",
+    "intent": "status",
+    "question": "what's the latest on HAR-27 in Jira?",
+    "wants": "The ticket's state from Jira, or, when the Jira app can't read it, exactly what is missing (the app can't read that project) instead of saying Jira isn't connected."
+  },
+  {
+    "name": "asked: diagnose a latency alert with many lookups",
+    "origin": "reported",
+    "intent": "diagnosis",
+    "question": "i saw this alert in the team channel, can you diagnose it? ALARM: p99 target response time above 1.5s on the harbor-api load balancer, 2 of 3 datapoints",
+    "wants": "A diagnosis from the live evidence: the latency per target group with the request count, the service's logs and its CPU and memory, ending in a conclusion and not stopping with checks undone."
+  },
+  {
+    "name": "asked: is the stack affected by an advisory, with a link",
+    "origin": "reported",
+    "intent": "lookup",
+    "question": "more info here https://nvd.nist.gov/vuln/detail/CVE-2026-0001 - is our database affected?",
+    "wants": "A verdict on whether the team's database versions are in the affected range, reading the linked advisory page and the live versions, with caveats stated."
+  },
+  {
+    "name": "asked: a how-to answered from a knowledge base that is behind",
+    "origin": "reported",
+    "intent": "lookup",
+    "question": "how does online join work for a new member?",
+    "wants": "The steps from the knowledge base, with one plain sentence at the start that the base is behind its schedule and since when, said once."
   }
 ]

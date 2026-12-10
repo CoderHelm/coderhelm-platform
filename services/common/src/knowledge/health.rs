@@ -191,8 +191,9 @@ impl Health {
     pub fn warning(&self) -> Option<String> {
         self.in_trouble().then(|| {
             format!(
-                "Knowledge base {} is not current ({}). Say so in the answer's first line, with \
-                 since when, before anything it holds.",
+                "Knowledge base {} is not current ({}). Say so once, plainly, in the answer's first \
+                 sentence: which base, since when, and that what it holds may be out of date. Say it \
+                 one time only; don't repeat it in a later answer of the same chat.",
                 self.name,
                 self.line()
             )
@@ -259,7 +260,7 @@ mod tests {
             "{l}"
         );
         assert!(l.contains("Reconnect to sign in again."), "{l}");
-        assert!(h.warning().unwrap().contains("first line"));
+        assert!(h.warning().unwrap().contains("once, plainly"));
     }
 
     #[test]

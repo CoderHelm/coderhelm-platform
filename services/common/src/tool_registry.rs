@@ -60,6 +60,9 @@ pub const BUILTIN: &[(&str, Risk)] = &[
     ("get_diff", Risk::Read),
     ("github_history", Risk::Read),
     ("search_org", Risk::Read),
+    // Chat: CoderHelm's own docs, and advisory and documentation pages.
+    ("coderhelm_docs", Risk::Read),
+    ("web_fetch", Risk::Read),
     ("github__read_file", Risk::Read),
     ("github__search_code", Risk::Read),
     ("github__list_directory", Risk::Read),
