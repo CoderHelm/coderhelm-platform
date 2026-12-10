@@ -1080,10 +1080,8 @@ pub fn has_failing_input(f: &Finding) -> bool {
     };
     !i.is_empty()
         && !NO_INPUT.contains(&i.as_str())
-        && !i.starts_with("no ")
         && !i.starts_with("none ")
         && !i.starts_with("nothing ")
-        && !i.starts_with("not ")
 }
 
 /// Why a finding may hold the merge by the owner's four reasons, if it

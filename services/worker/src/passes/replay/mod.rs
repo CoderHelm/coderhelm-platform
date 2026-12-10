@@ -987,6 +987,7 @@ fn run_review_threads(c: &Case, _: &Model) -> Result<(), String> {
                             f.title, f.category
                         ),
                         resolved: false,
+                        said: Vec::new(),
                     });
                 }
                 Route::Update { .. } => updated += 1,

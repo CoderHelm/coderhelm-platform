@@ -52,7 +52,8 @@ fn a_critical_path_blocks_only_with_a_failing_input() {
 }
 
 #[test]
-fn a_rule_in_capitals_blocks_only_with_one_of_the_four_reasons() {
+fn a_rule_or_a_missing_test_blocks_only_by_its_exception() {
+    // A rule written in capitals needs one of the four reasons.
     let policy = Policy::new(false, "- Handlers MUST validate input.");
     let mut fs = vec![
         finding(json!({
@@ -68,23 +69,16 @@ fn a_rule_in_capitals_blocks_only_with_one_of_the_four_reasons() {
     review_rules::apply(&mut fs, &policy, &["api/src/discount.py".to_string()]);
     assert!(!fs[0].holds_merge());
     assert!(fs[1].holds_merge());
-}
-
-#[test]
-fn a_missing_test_blocks_only_where_the_team_requires_tests() {
-    let missing = || {
-        finding(json!({
+    // A missing test blocks only where the team requires tests.
+    let changed = ["api/src/discount.py".to_string()];
+    for (on, blocks) in [(true, true), (false, false)] {
+        let mut missing = vec![finding(json!({
             "category": "tests", "title": "The discount has no test",
             "body": "There is no test for the discount this adds."
-        }))
-    };
-    let changed = ["api/src/discount.py".to_string()];
-    let mut on = vec![missing()];
-    review_rules::apply(&mut on, &Policy::new(true, ""), &changed);
-    assert!(on[0].holds_merge());
-    let mut off = vec![missing()];
-    review_rules::apply(&mut off, &Policy::new(false, ""), &changed);
-    assert!(!off[0].holds_merge());
+        }))];
+        review_rules::apply(&mut missing, &Policy::new(on, ""), &changed);
+        assert_eq!(missing[0].holds_merge(), blocks);
+    }
 }
 
 #[test]
@@ -111,6 +105,7 @@ fn one_issue_is_one_thread_across_runs() {
         path: "api/src/discount.py".into(),
         body: body.into(),
         resolved: false,
+        said: vec![],
     };
     assert!(matches!(
         route(&f, std::slice::from_ref(&open), ""),

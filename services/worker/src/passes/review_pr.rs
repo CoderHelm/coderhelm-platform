@@ -4600,6 +4600,12 @@ async fn run_once(
                 path: t.path.clone(),
                 body: t.body.clone(),
                 resolved: t.resolved,
+                said: t
+                    .replies
+                    .iter()
+                    .filter(|r| r.by_bot)
+                    .map(|r| r.body.clone())
+                    .collect(),
             })
             .collect();
         findings.retain(|f| match route(f, &views, pr_body) {

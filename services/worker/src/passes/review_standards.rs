@@ -29,7 +29,7 @@
 //! beside an approval that read as a block.
 
 use super::review_agent::Finding;
-use super::review_verdict::Holding;
+use super::review_verdict::{HoldKind, Holding};
 
 // ── The consistency gate ──
 
@@ -63,10 +63,11 @@ pub fn says_no_e2e_needed(text: &str) -> bool {
     NO_E2E_PHRASES.iter().any(|p| t.contains(p))
 }
 
-/// The line names a missing end-to-end spec.
+/// The line names a missing end-to-end spec (not a failing end-to-end
+/// check or a defect that happens to mention one).
 pub fn names_e2e(line: &str) -> bool {
     let t = line.to_lowercase();
-    t.contains("end-to-end") || t.contains("e2e")
+    t.contains("end-to-end spec") || t.contains("e2e spec")
 }
 
 /// What the gate did to a review.
@@ -85,7 +86,7 @@ pub fn gate(prose: &str, holding: Vec<Holding>) -> Gated {
     let denies = says_no_e2e_needed(prose);
     let mut out = Gated::default();
     for h in holding {
-        if denies && names_e2e(&h.name) {
+        if denies && h.kind == HoldKind::Required && names_e2e(&h.name) {
             out.dropped.push(h.name);
         } else {
             out.holding.push(h);
@@ -210,7 +211,11 @@ pub fn disagreements(event: &str, holding: &[Holding], summary: &str) -> Vec<Dis
     if event == "APPROVE" && !holding.is_empty() {
         out.push(Disagreement::ApprovalWithHold);
     }
-    if says_no_e2e_needed(summary) && holding.iter().any(|h| names_e2e(&h.name)) {
+    if says_no_e2e_needed(summary)
+        && holding
+            .iter()
+            .any(|h| h.kind == HoldKind::Required && names_e2e(&h.name))
+    {
         out.push(Disagreement::BlocksOnE2eAndSaysNone);
     }
     out
@@ -358,6 +363,8 @@ pub struct ThreadView {
     pub path: String,
     pub body: String,
     pub resolved: bool,
+    /// What CoderHelm already said under it (its own lines, oldest first).
+    pub said: Vec<String>,
 }
 
 /// What to do with a finding this run.
@@ -394,7 +401,7 @@ impl Skipped {
 /// finding's claim (and at least three of its words).
 pub fn description_answers(f: &Finding, description: &str) -> bool {
     let claim = claim_words(&f.title);
-    if claim.len() < 3 {
+    if claim.len() < 4 {
         return false;
     }
     description
@@ -403,7 +410,7 @@ pub fn description_answers(f: &Finding, description: &str) -> bool {
         .map(|s| claim_words(&s))
         .any(|words| {
             let shared = claim.iter().filter(|w| words.contains(w)).count();
-            shared >= 3 && shared * 4 >= claim.len() * 3
+            shared >= 4 && shared * 5 >= claim.len() * 4
         })
 }
 
@@ -431,12 +438,23 @@ pub fn route(f: &Finding, threads: &[ThreadView], description: &str) -> Route {
             )),
             _ => None,
         };
+        // A line already said under the thread is never said again.
+        let reply = reply.filter(|r| !t.said.iter().any(|s| s == r));
         return Route::Update { index, reply };
     }
-    if matching(true).is_some() {
+    // What shows real harm is never dropped on a name match.
+    let harm = matches!(
+        super::review_rules::block_reason(f),
+        Some(
+            super::review_rules::REASON_SECURITY
+                | super::review_rules::REASON_DATA
+                | super::review_rules::REASON_CHECK
+        )
+    );
+    if matching(true).is_some() && !harm {
         return Route::Skip(Skipped::Resolved);
     }
-    if description_answers(f, description) {
+    if !harm && description_answers(f, description) {
         return Route::Skip(Skipped::Described);
     }
     Route::Post
@@ -548,6 +566,7 @@ mod tests {
             path: "src/a.ts".into(),
             body: body.into(),
             resolved: false,
+            said: vec![],
         };
         assert!(matches!(
             route(&f, std::slice::from_ref(&open), ""),
