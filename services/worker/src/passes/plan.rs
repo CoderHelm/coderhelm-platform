@@ -1154,10 +1154,12 @@ Then the ```fix_location.json block described above."#,
             .iter()
             .map(|r| (format!("{}/{}", r.owner, r.name), r.tasks.clone()))
             .collect();
-        back.extend(m.plan_gaps(
+        let sent = m.plan_gaps(
             &super::run_map::planned(&default_repo, &draft.tasks, &groups),
             &draft.design,
-        ));
+        );
+        super::map_use::plan_sent_back(state, &graphs.work(), &sent);
+        back.extend(sent);
     }
     // A plan whose files carry contracts other repositories use changes
     // those repositories too, or says how it stays compatible (`xrepo`).
@@ -1903,6 +1905,7 @@ Then the ```fix_location.json block described above."#,
             info!(ticket_id = %msg.ticket_id, dropped, "Plan cited places the app map doesn't have; those lines were left out");
         }
         files.design = design;
+        super::map_use::affected_elsewhere(state, &graphs.work(), &files.design);
     }
 
     // Write openspec to S3
