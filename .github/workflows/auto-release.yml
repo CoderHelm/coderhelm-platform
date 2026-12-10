@@ -314,11 +314,13 @@ jobs:
         env:
           MODE: ${{ steps.guard.outputs.mode }}
           COMMIT: ${{ steps.guard.outputs.commit }}
-          CI_RED: ${{ steps.ci.outputs.red || steps.replay.outputs.red }}
+          CI_RED: ${{ steps.ci.outputs.red }}
+          REPLAY_RED: ${{ steps.replay.outputs.red }}
           VERSION: ${{ inputs.version }}
           REPORTS: ${{ needs.evidence.outputs.reports }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          [ "$REPLAY_RED" = true ] && CI_RED=true
           gap=0
           if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
             # A beta of main's head, once it is deployed and CI passed on
