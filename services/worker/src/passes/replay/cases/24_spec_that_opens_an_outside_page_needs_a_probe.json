@@ -1,6 +1,6 @@
 {
-  "name": "a spec that opens another company's page and clicks a test id there still needs a probe",
-  "about": "The mirror of the mocked data case: the spec navigates to a payment vendor's checkout and clicks a test id on it, and no probe of that page observed the id. The probe gate holds it by rule.",
+  "name": "a spec that opens another company's page and clicks a test id there needs a probe, as a note",
+  "about": "The mirror of the mocked data case: the spec navigates to a payment vendor's checkout and clicks a test id on it, and no probe of that page observed the id. The probe gate holds it by rule. Under the owner's standards a selector no probe observed is a test finding: a note.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -23,9 +23,9 @@
     ]
   },
   "expect": {
-    "blocking": [
+    "notes": [
       "Selectors on `checkout.pay-vendor.test` that no probe observed"
     ],
-    "holding": 1
+    "holding": 0
   }
 }

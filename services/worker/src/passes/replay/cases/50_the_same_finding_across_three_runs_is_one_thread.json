@@ -1,0 +1,87 @@
+{
+  "name": "the same finding across three runs is one thread: updated, then resolved, never reposted",
+  "about": "A division by zero was posted on every run with its wording and line changed a little. The first run opens a thread. The second run, with the line moved and the title reworded, updates that thread and opens nothing. The third run's review finds it fixed and resolves it. A fourth run that raises it again finds the thread resolved and raises nothing.",
+  "case": "review_threads",
+  "input": {
+    "description": "Applies the discount.",
+    "runs": [
+      {
+        "findings": [
+          {
+            "file": "api/src/discount.py",
+            "line": 11,
+            "severity": "blocking",
+            "category": "bug",
+            "title": "The total divides by zero when the order has no lines",
+            "body": "x",
+            "evidence": "verified-defect",
+            "caused_by_diff": true,
+            "failing_input": "an order with no lines"
+          }
+        ]
+      },
+      {
+        "findings": [
+          {
+            "file": "api/src/discount.py",
+            "line": 14,
+            "severity": "blocking",
+            "category": "bug",
+            "title": "Division by zero on an order with no lines in the total",
+            "body": "x",
+            "evidence": "verified-defect",
+            "caused_by_diff": true,
+            "failing_input": "an order with no lines"
+          }
+        ]
+      },
+      {
+        "findings": [],
+        "resolve": [
+          "divides by zero"
+        ]
+      },
+      {
+        "findings": [
+          {
+            "file": "api/src/discount.py",
+            "line": 15,
+            "severity": "blocking",
+            "category": "bug",
+            "title": "The total divides by zero when an order has no lines",
+            "body": "x",
+            "evidence": "verified-defect",
+            "caused_by_diff": true,
+            "failing_input": "an order with no lines"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "runs": [
+      {
+        "posted": 1,
+        "updated": 0,
+        "skipped": 0
+      },
+      {
+        "posted": 0,
+        "updated": 1,
+        "skipped": 0
+      },
+      {
+        "posted": 0,
+        "updated": 0,
+        "skipped": 0
+      },
+      {
+        "posted": 0,
+        "updated": 0,
+        "skipped": 1
+      }
+    ],
+    "threads": 1,
+    "open": 0
+  }
+}

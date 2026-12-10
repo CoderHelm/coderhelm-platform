@@ -29,6 +29,10 @@
 //!   `review_rules::diff_check_findings`, the probe gate,
 //!   `review_acceptance`) and
 //!   `review_discipline::judge`, graded on which findings hold the merge.
+//! - `review_gate`: a review's summary and what it holds on through the
+//!   consistency gate (`review_standards`), graded on the verdict it posts.
+//! - `review_threads`: a finding across several runs through the thread
+//!   identity (`review_standards::route`): one issue, one thread.
 //! - `reply_context`: the review a reply answers, through
 //!   `review_thread_reply::review_section`: its findings are in the prompt.
 //! - `review_verify`: a pull request's verification run through
@@ -768,7 +772,14 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     // as it made it with the thread's replies in front of it.
     let visible: Vec<crate::passes::review_visible::VisibleRead> =
         serde_json::from_value(i["visible"].clone()).unwrap_or_default();
-    findings.extend(review_rules::e2e_judged(&changed, &tree, &diff, &visible));
+    // The team's "Require tests" setting and written instructions
+    // (`require_tests`, `instructions`): without the setting a missing
+    // test, an end-to-end spec included, is a note.
+    let require_tests = i["require_tests"].as_bool().unwrap_or(false);
+    findings.extend(
+        review_rules::e2e_judged(&changed, &tree, &diff, &visible)
+            .map(|f| review_rules::e2e_under_policy(f, require_tests)),
+    );
     findings.extend(review_rules::diff_check_findings(&diff, &[], ticket, false));
     // End-to-end code against another company's page: each changed spec's
     // text at the head (`head`, else its added lines), the probes the case
@@ -832,6 +843,10 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     let said: Vec<crate::passes::review_agent::Finding> =
         serde_json::from_value(i["findings"].clone()).unwrap_or_default();
     findings.extend(said);
+    if i.get("require_tests").is_some() || i.get("instructions").is_some() {
+        let policy = review_rules::Policy::new(require_tests, s(i, "instructions"));
+        review_rules::apply(&mut findings, &policy, &changed);
+    }
     if let Some(want) = c.expect["narrowed_lines"].as_u64() {
         let got = crate::passes::review_directives::narrowed_lines(s(i, "description")).len();
         if got as u64 != want {
@@ -847,6 +862,8 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
     );
     crate::passes::review_directives::enforce(&mut findings, &said);
     review_discipline::judge(&mut findings, &review_discipline::Facts::default());
+    // Rule 3: what the change didn't cause is a note.
+    crate::passes::review_policy::apply_blocking_policy(&mut findings, &[]);
     let shown = || {
         findings
             .iter()
@@ -887,6 +904,127 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
                 "{holding} findings hold the merge, want {n}: {}",
                 shown()
             ));
+        }
+    }
+    Ok(())
+}
+
+/// The consistency gate (`review_standards::gate`,
+/// `review_standards::reconcile_summary`): the review's own words and what
+/// it holds on, through to the verdict it posts. `expect.verdict`,
+/// `expect.holding` (names left), `expect.dropped` (holds taken out) and
+/// `expect.summary_lacks` (sentences removed).
+fn run_review_gate(c: &Case, _: &Model) -> Result<(), String> {
+    use crate::passes::review_standards::{disagreements, gate, reconcile_summary};
+    use crate::passes::review_verdict::{HoldKind, Holding, Verdict};
+    let i = &c.input;
+    let holding: Vec<Holding> = strings(&i["holding"])
+        .into_iter()
+        .map(|n| Holding::new(HoldKind::Required, n))
+        .collect();
+    let gated = gate(s(i, "summary"), holding);
+    let verdict = Verdict::from_holding(gated.holding.clone());
+    let (said, _) = reconcile_summary(verdict.event(), s(i, "summary"));
+    let e = &c.expect;
+    if let Some(want) = e["verdict"].as_str() {
+        if verdict.event() != want {
+            return Err(format!("verdict {}, want {want}", verdict.event()));
+        }
+    }
+    if let Some(n) = e["holding"].as_u64() {
+        if gated.holding.len() as u64 != n {
+            return Err(format!("{} holds left, want {n}", gated.holding.len()));
+        }
+    }
+    if let Some(n) = e["dropped"].as_u64() {
+        if gated.dropped.len() as u64 != n {
+            return Err(format!("{} holds taken out, want {n}", gated.dropped.len()));
+        }
+    }
+    for bad in strings(&e["summary_lacks"]) {
+        if said.contains(&bad) {
+            return Err(format!("the summary still says `{bad}`: {said}"));
+        }
+    }
+    // What is posted agrees with itself.
+    let left = disagreements(verdict.event(), verdict.holding(), &said);
+    if !left.is_empty() {
+        return Err(format!("the review still disagrees with itself: {left:?}"));
+    }
+    Ok(())
+}
+
+/// One issue across runs (`review_standards::route`): each run's findings
+/// are routed against the threads the earlier runs left, a new finding opens
+/// one, a matching open thread is updated, a matching resolved thread or
+/// the description's answer raises nothing. `expect.runs` lists, per run,
+/// the `posted`, `updated` and `skipped` counts; `expect.threads` and
+/// `expect.open` the threads at the end.
+fn run_review_threads(c: &Case, _: &Model) -> Result<(), String> {
+    use crate::passes::review_agent::Finding;
+    use crate::passes::review_standards::{route, Route, ThreadView};
+    let mut threads: Vec<ThreadView> = Vec::new();
+    let description = s(&c.input, "description");
+    let runs = c.input["runs"].as_array().cloned().unwrap_or_default();
+    let want_runs = c.expect["runs"].as_array().cloned().unwrap_or_default();
+    for (n, run) in runs.iter().enumerate() {
+        let found: Vec<Finding> =
+            serde_json::from_value(run["findings"].clone()).map_err(|e| e.to_string())?;
+        let (mut posted, mut updated, mut skipped) = (0u64, 0u64, 0u64);
+        for f in &found {
+            match route(f, &threads, description) {
+                Route::Post => {
+                    posted += 1;
+                    let mark = if f.holds_merge() {
+                        ""
+                    } else {
+                        crate::passes::review_agent::NON_BLOCKING_MARK
+                    };
+                    threads.push(ThreadView {
+                        path: f.file.clone(),
+                        body: format!(
+                            "\u{1f6d1} **Blocking: {}** ({})\n\nx\n\n{mark}",
+                            f.title, f.category
+                        ),
+                        resolved: false,
+                    });
+                }
+                Route::Update { .. } => updated += 1,
+                Route::Skip(_) => skipped += 1,
+            }
+        }
+        // The threads this run's review found fixed are resolved.
+        for title in strings(&run["resolve"]) {
+            for t in threads
+                .iter_mut()
+                .filter(|t| !t.resolved && t.body.contains(&title))
+            {
+                t.resolved = true;
+            }
+        }
+        if let Some(w) = want_runs.get(n) {
+            for (k, got) in [
+                ("posted", posted),
+                ("updated", updated),
+                ("skipped", skipped),
+            ] {
+                if let Some(want) = w[k].as_u64() {
+                    if want != got {
+                        return Err(format!("run {}: {k} {got}, want {want}", n + 1));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(n) = c.expect["threads"].as_u64() {
+        if threads.len() as u64 != n {
+            return Err(format!("{} threads, want {n}", threads.len()));
+        }
+    }
+    if let Some(n) = c.expect["open"].as_u64() {
+        let open = threads.iter().filter(|t| !t.resolved).count() as u64;
+        if open != n {
+            return Err(format!("{open} threads open, want {n}"));
         }
     }
     Ok(())
@@ -1008,6 +1146,8 @@ fn run_one(c: &Case, model: &Model) -> Result<(), String> {
         "deploy_count" => run_deploy_count(c, model),
         "review_checks" => run_review_checks(c, model),
         "review_verify" => run_review_verify(c, model),
+        "review_gate" => run_review_gate(c, model),
+        "review_threads" => run_review_threads(c, model),
         "reply_context" => run_reply_context(c, model),
         other => Err(format!("unknown case kind `{other}`")),
     }

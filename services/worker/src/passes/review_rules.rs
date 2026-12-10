@@ -250,6 +250,28 @@ pub fn e2e_judged(
     Some(f)
 }
 
+/// The end-to-end finding under the team's policy. A visible change with no
+/// spec is a missing test for a behavior change in the diff: it blocks only
+/// where the team turned "Require tests" on, and is advice everywhere else.
+pub fn e2e_under_policy(mut f: Finding, require_tests: bool) -> Finding {
+    if f.required.as_deref() != Some(E2E_RULE) {
+        return f;
+    }
+    if require_tests {
+        // A missing spec is then a missing test for a behavior change.
+        f.required = Some(TESTS_RULE.to_string());
+    } else {
+        f.required = None;
+        f.premise = None;
+        f.optional = Some(true);
+        super::review_policy::demote(
+            &mut f,
+            "Advice, not a block: a browser spec is a test, and this team hasn't turned \"Require tests\" on.",
+        );
+    }
+    f
+}
+
 /// The rule that end-to-end code against another company's page uses only
 /// what a probe of that page observed.
 pub const PROBE_RULE: &str = "end-to-end selectors and JSON fields on another company's page come from a probe of that page (`probe_page`)";
@@ -321,10 +343,9 @@ pub fn wider_findings(found: &[super::minimal_change::Widening]) -> Vec<Finding>
 /// The review's findings, with no model, for a change wider than its
 /// ticket (`minimal_change::check`) and for app code that fails when CMS
 /// content is missing, each anchored to the line it is about. A test-size
-/// finding blocks only with evidence against the test: a test the change's
-/// own code is exercised by (`minimal_change::exercises_change`) is advice
-/// for its size alone, while cases that repeat each other
-/// (`minimal_change::repeated_cases`) still name what to fold.
+/// finding is raised only for cases that repeat each other
+/// (`minimal_change::repeated_cases`), as a note naming what to fold; a
+/// test is never cut for its size alone.
 pub fn diff_check_findings(
     diff: &super::minimal_change::Diff,
     base: &[(String, String)],
@@ -335,21 +356,26 @@ pub fn diff_check_findings(
     let found = mc::check(diff, base, ticket, has_probe);
     let repeated = mc::repeated_cases(diff);
     let mut out = wider_findings(&found);
-    for (f, w) in out.iter_mut().zip(found.iter()) {
-        if w.kind != Kind::TestSize || repeated.contains(w) {
-            continue;
-        }
-        let Some(what) = mc::exercises_change(&w.path, diff) else {
-            continue;
-        };
-        f.body = format!("The tests are {} for this change.", w.what);
+    // A test is never asked to be cut for its size: only cases that repeat
+    // each other are raised, and as a note naming what to fold. A test that
+    // exercises the change is not raised at all.
+    let mut keep = found
+        .iter()
+        .map(|w| w.kind != Kind::TestSize || repeated.contains(w));
+    out.retain(|_| keep.next().unwrap_or(true));
+    let sizes = found
+        .iter()
+        .filter(|w| w.kind == Kind::TestSize && repeated.contains(w));
+    for (f, _) in out
+        .iter_mut()
+        .filter(|f| f.title == "A test out of proportion to the change")
+        .zip(sizes)
+    {
         f.required = None;
+        f.premise = None;
         super::review_policy::demote(
             f,
-            &format!(
-                "Advice, not a block: `{}` exercises {what}, which this change edits. A test of the changed behaviour is never cut for its size alone.",
-                w.path
-            ),
+            "Advice, not a block: these cases repeat each other, and repeated tests are never a reason to hold the merge.",
         );
     }
     out.extend(content_throw_findings(diff));
@@ -1038,10 +1064,74 @@ pub fn settling_check(f: &Finding) -> String {
     }
 }
 
+/// Words a "failing input" gives when it names nothing.
+const NO_INPUT: &[&str] = &["none", "no", "n/a", "na", "nothing", "unknown", "-"];
+
+/// The finding names the concrete input that makes the code fail and what
+/// goes wrong. A critical path, a main path or a written rule is a block
+/// only with one ([`block_reason`]).
+pub fn has_failing_input(f: &Finding) -> bool {
+    let Some(i) = f
+        .failing_input
+        .as_deref()
+        .map(|i| i.trim().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    !i.is_empty()
+        && !NO_INPUT.contains(&i.as_str())
+        && !i.starts_with("no ")
+        && !i.starts_with("none ")
+        && !i.starts_with("nothing ")
+        && !i.starts_with("not ")
+}
+
+/// Why a finding may hold the merge by the owner's four reasons, if it
+/// may: a correctness bug with a concrete failing input, a security issue,
+/// a failing check, or a risk of data loss. Everything else is a note,
+/// whatever rule it cites (a "Require tests" setting is the one exception,
+/// [`TESTS_RULE`]).
+pub fn block_reason(f: &Finding) -> Option<&'static str> {
+    if cites_failing_check(f) {
+        return Some(REASON_CHECK);
+    }
+    match super::review_severity::harm_kind(&f.category) {
+        Some(true) => return Some(REASON_SECURITY),
+        Some(false) => return Some(REASON_DATA),
+        None => {}
+    }
+    has_failing_input(f).then_some(REASON_INPUT)
+}
+
+/// The four reasons, in the words a review gives.
+pub const REASON_INPUT: &str = "a correctness bug with a concrete failing input";
+pub const REASON_SECURITY: &str = "a security issue";
+pub const REASON_CHECK: &str = "a failing check";
+pub const REASON_DATA: &str = "a risk of data loss";
+
+/// The finding would block by one of the broad automatic rules (a required
+/// rule other than "Require tests", an unproven critical path, an unchecked
+/// main path) and has none of the four reasons.
+pub fn rule_without_reason(f: &Finding) -> bool {
+    if f.caused_by_diff == Some(false) || f.exempt.is_some() {
+        return false;
+    }
+    let by_rule = f.required.as_deref().is_some_and(|r| r != TESTS_RULE)
+        || critical_unproven(f)
+        || main_path_unchecked(f);
+    by_rule && block_reason(f).is_none()
+}
+
 /// Why the finding blocks by rule, if it does. No model-side step
 /// downstream (a critic, calibration, the stop judge) can make such a
 /// finding a note; the PR's change can (a fix), and so can a person's
 /// reasoned reply, judged on the diff and the tests (`settles`).
+///
+/// Only the owner's standards block: a missing test under the team's
+/// "Require tests" setting, a failing check, or a rule, a critical path or
+/// a main path that comes with a concrete failing input, a security issue
+/// or a risk of data loss ([`block_reason`]). The same finding without one
+/// is a note.
 pub fn mandatory(f: &Finding) -> Option<&'static str> {
     if f.caused_by_diff == Some(false) || f.exempt.is_some() {
         return None;
@@ -1049,7 +1139,10 @@ pub fn mandatory(f: &Finding) -> Option<&'static str> {
     // A required rule blocks only on the premise its check read in the
     // repository (`require`); without one it is a note (`unchecked_premise`).
     if f.required.is_some() && f.premise.is_some() {
-        return Some(REQUIRED_WHY);
+        if f.required.as_deref() == Some(TESTS_RULE) || block_reason(f).is_some() {
+            return Some(REQUIRED_WHY);
+        }
+        return None;
     }
     if f.tracked == Some(true) {
         return None;
@@ -1057,10 +1150,10 @@ pub fn mandatory(f: &Finding) -> Option<&'static str> {
     if cites_failing_check(f) {
         return Some(FAILING_CHECK_WHY);
     }
-    if critical_unproven(f) {
+    if critical_unproven(f) && has_failing_input(f) {
         return Some(CRITICAL_WHY);
     }
-    if main_path_unchecked(f) {
+    if main_path_unchecked(f) && has_failing_input(f) {
         return Some(MAIN_PATH_WHY);
     }
     None
@@ -1088,8 +1181,8 @@ pub fn mandatory_label(f: &Finding) -> Option<String> {
         MAIN_PATH_WHY if f.evidence() == super::review_agent::Evidence::VerifiedDefect => {
             "Blocking (main path)".to_string()
         }
-        MAIN_PATH_WHY => "Blocking (needs a check)".to_string(),
-        _ => "Blocking (critical path, no proof)".to_string(),
+        MAIN_PATH_WHY => "Blocking (main path, failing input)".to_string(),
+        _ => "Blocking (critical path, failing input)".to_string(),
     })
 }
 
@@ -1145,7 +1238,10 @@ mod e2e_rule_tests {
             added: "expect(x).toBe(true)".into(),
             criterion: "The reviews widget never overflows its box".into(),
         }]);
-        assert_eq!(mandatory(&v[0]), Some(REQUIRED_WHY));
+        // Scope and a bent test are notes unless one of the four reasons
+        // comes with them (the owner's standards).
+        assert_eq!(mandatory(&v[0]), None);
+        assert!(!v[0].holds_merge());
         assert!(v[0].body.contains("never overflows its box"));
     }
 
@@ -1160,7 +1256,9 @@ mod e2e_rule_tests {
         );
         let f = probe_findings(&gaps);
         assert_eq!(f.len(), 1);
-        assert_eq!(mandatory(&f[0]), Some(REQUIRED_WHY));
+        // A selector no probe observed is a test finding: a note.
+        assert_eq!(mandatory(&f[0]), None);
+        assert!(!f[0].holds_merge());
         assert!(f[0].body.contains("`pay-now`"));
     }
 
@@ -1184,10 +1282,16 @@ mod e2e_rule_tests {
         ]);
         let f = e2e_finding(&changed, &tree).expect("a finding");
         assert_eq!(f.severity, "blocking");
+        // A missing spec is a missing test: it blocks only where the team
+        // requires tests, and is advice everywhere else.
+        assert_eq!(mandatory(&f), None);
+        let off = e2e_under_policy(f.clone(), false);
+        assert!(!off.holds_merge());
+        let f = e2e_under_policy(f, true);
         assert_eq!(mandatory(&f), Some(REQUIRED_WHY));
         assert_eq!(
             mandatory_label(&f).as_deref(),
-            Some("Blocking (required: end-to-end test)")
+            Some("Blocking (required: tests)")
         );
         assert!(f.body.contains("`e2e/`"));
         // With a spec, or with no suite, nothing is asked.
@@ -1332,8 +1436,16 @@ mod tests {
             finding(json!({"category": "convention", "team_rule": "Prefer small PRs."})),
         ];
         assert_eq!(apply(&mut fs, &policy, &[]).required, 1);
-        assert!(fs[0].holds_merge());
+        // The line is a required rule, but it blocks only with one of the
+        // four reasons.
+        assert!(!fs[0].holds_merge());
         assert!(!fs[1].holds_merge());
+        let mut with_input = vec![finding(
+            json!({"category": "convention", "team_rule": "Any dependency change MUST include a matching pnpm-lock.yaml update.",
+            "failing_input": "a fresh install from the lockfile misses the new package and the build fails"}),
+        )];
+        apply(&mut with_input, &policy, &[]);
+        assert!(with_input[0].holds_merge());
     }
 
     #[test]
@@ -1342,8 +1454,14 @@ mod tests {
             json!({"category": "correctness", "evidence": "unverified-concern",
             "optional": true, "critical_path": "the x-amz-content-sha256 header CloudFront validates"}),
         );
-        assert_eq!(mandatory(&unproven), Some(CRITICAL_WHY));
-        assert!(unproven.holds_merge());
+        // Nothing proves it and no input is named: a note.
+        assert_eq!(mandatory(&unproven), None);
+        assert!(!unproven.holds_merge());
+        let mut with_input = unproven.clone();
+        with_input.failing_input =
+            Some("an empty body hashes to a value CloudFront rejects".into());
+        assert_eq!(mandatory(&with_input), Some(CRITICAL_WHY));
+        assert!(with_input.holds_merge());
         let proven = finding(
             json!({"category": "correctness", "critical_path": "the signed header",
             "proof": "apps/studio/test/hash.test.ts compares it with createHash"}),

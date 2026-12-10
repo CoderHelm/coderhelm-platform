@@ -65,6 +65,9 @@ fn a_crawler_file_is_not_a_change_a_person_sees() {
     };
     let f = review_rules::e2e_judged(&page, &tree(), &diff, &[yes]).expect("a finding");
     assert_eq!(f.title, E2E_TITLE);
+    // It blocks only where the team requires tests.
+    assert!(!review_rules::e2e_under_policy(f.clone(), false).holds_merge());
+    let f = review_rules::e2e_under_policy(f, true);
     assert!(review_rules::mandatory(&f).is_some());
     assert!(f.body.contains("Welcome"));
 }

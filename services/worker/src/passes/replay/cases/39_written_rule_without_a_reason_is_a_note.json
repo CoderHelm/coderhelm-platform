@@ -1,0 +1,58 @@
+{
+  "name": "a rule written MUST is a note unless one of the four reasons comes with it",
+  "about": "The team's instructions say handlers MUST validate their input. A finding quoting the line, with no failing input, no security issue and no data loss, used to hold the merge by rule. It is a note now. The same line with a failing input holds.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 10,
+        "severity": "blocking",
+        "category": "convention",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The helper doesn't validate its input first",
+        "body": "The handler rule says to validate.",
+        "team_rule": "Handlers MUST validate their input"
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "correctness",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "A negative quantity is accepted",
+        "body": "`price` takes a negative quantity.",
+        "team_rule": "Handlers MUST validate their input",
+        "failing_input": "a quantity of -3 returns a negative total"
+      }
+    ],
+    "require_tests": false,
+    "instructions": "- Handlers MUST validate their input.\n- Prefer small functions."
+  },
+  "expect": {
+    "notes": [
+      "The helper doesn't validate its input first"
+    ],
+    "blocking": [
+      "A negative quantity is accepted"
+    ],
+    "holding": 1
+  }
+}

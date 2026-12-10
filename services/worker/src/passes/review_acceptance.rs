@@ -437,9 +437,16 @@ mod tests {
         let f = findings(&reads, &criteria, &diff);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].line, 11);
-        assert!(f[0].holds_merge());
+        // The unmet line is a scope finding: a note unless one of the four
+        // reasons comes with it (the owner's standards).
+        assert!(!f[0].holds_merge());
+        assert_eq!(super::super::review_rules::mandatory_label(&f[0]), None);
+        let mut with_input = f[0].clone();
+        with_input.failing_input =
+            Some("a campaign without the flag is skipped and mails twice".into());
+        assert!(with_input.holds_merge());
         assert_eq!(
-            super::super::review_rules::mandatory_label(&f[0]).as_deref(),
+            super::super::review_rules::mandatory_label(&with_input).as_deref(),
             Some("Blocking (required: the ticket's acceptance)")
         );
         assert!(f[0].body.contains("every campaign going forward"));

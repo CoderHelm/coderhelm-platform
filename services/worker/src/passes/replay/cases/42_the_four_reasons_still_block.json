@@ -1,0 +1,87 @@
+{
+  "name": "a failing input, a security issue, a failing check and a risk of data loss each still block",
+  "about": "Four findings, one for each reason the owner blocks on, hold the merge. A fifth, a naming preference, never does.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The total divides by zero",
+        "body": "`total / len(order.lines)` raises for an order with no lines.",
+        "failing_input": "an order with no lines raises ZeroDivisionError"
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 12,
+        "severity": "blocking",
+        "category": "security",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The discount code is read from the query string unescaped",
+        "body": "The code reaches a SQL string by concatenation, so a quote in it changes the query."
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 10,
+        "severity": "blocking",
+        "category": "correctness",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The unit test job fails on this head",
+        "body": "The check is red on this head: `test_discount` fails."
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 12,
+        "severity": "blocking",
+        "category": "data",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The write replaces the stored discount",
+        "body": "The old discount rows are deleted before the new ones are written, and a failure between them loses the rows."
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 10,
+        "severity": "nit",
+        "category": "naming",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The helper name reads oddly",
+        "body": "Rename it."
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "The total divides by zero",
+      "The discount code is read from the query string unescaped",
+      "The unit test job fails on this head",
+      "The write replaces the stored discount"
+    ],
+    "notes": [
+      "The helper name reads oddly"
+    ],
+    "holding": 4
+  }
+}

@@ -15,9 +15,9 @@
 //! that applies to this change. The end-to-end spec check blocks only for
 //! files the suite can load (`common::preview::e2e_reach`: the package it
 //! drives, or one that serves pages) and says what shows it; elsewhere it
-//! is advice. The test-size check never holds a test that exercises what
-//! the change edits (`minimal_change::exercises_change`); a test of
-//! untouched code, or cases that repeat each other, still block. The
+//! is advice. The test-size check no longer asks to cut a test for its
+//! size (the owner's standards, `zv`): only cases that repeat each other
+//! are raised, as a note. The
 //! reviewer reads each acceptance line of the ticket against the diff, and
 //! a line it shows unmet, quoting the diff line that narrows or misses it,
 //! blocks by rule (`review_acceptance::findings`); a read without that
@@ -82,11 +82,15 @@ fn an_admin_change_the_suite_cant_load_is_advice_and_a_storefront_change_still_b
     assert!(admin.body.contains("serves no page"), "{}", admin.body);
     assert!(admin.required.is_none());
 
+    // A storefront change the suite can load is a missing test for a
+    // behavior change: it blocks only where the team requires tests.
     let web = e2e_finding_for(&["apps/storefront/src/components/OrderTabs.tsx"]);
+    assert!(!review_rules::e2e_under_policy(web.clone(), false).holds_merge());
+    let web = review_rules::e2e_under_policy(web, true);
     assert!(web.holds_merge());
     assert_eq!(
         review_rules::mandatory_label(&web).as_deref(),
-        Some("Blocking (required: end-to-end test)")
+        Some("Blocking (required: tests)")
     );
     assert!(web.body.contains("apps/storefront/src/app/orders/page.tsx"));
 }
@@ -110,15 +114,14 @@ fn a_spec_of_the_changed_behaviour_is_never_cut_for_its_size() {
         ),
     ];
     let f = review_rules::diff_check_findings(&covering, &[], "Open the tab a link names", false);
-    let size = f
-        .iter()
-        .find(|f| f.title == "A test out of proportion to the change")
-        .expect("the size is still said");
-    assert!(!size.holds_merge(), "{size:?}");
-    assert!(size.body.contains("`OrderTabs`"), "{}", size.body);
-    assert!(!size.body.contains("Cut them"));
+    // A test is never asked to be cut for its size (the owner's standards).
+    assert!(
+        f.iter()
+            .all(|f| f.title != "A test out of proportion to the change"),
+        "{f:?}"
+    );
 
-    // A test of code the change never edits: the size is evidence.
+    // Not even a test of code the change never edits.
     let untouched = [
         d(
             "apps/storefront/src/components/OrderTabs.tsx",
@@ -133,7 +136,8 @@ fn a_spec_of_the_changed_behaviour_is_never_cut_for_its_size() {
     ];
     let f = review_rules::diff_check_findings(&untouched, &[], "Open the tab a link names", false);
     assert!(
-        holding(&f).contains(&"A test out of proportion to the change"),
+        f.iter()
+            .all(|f| f.title != "A test out of proportion to the change"),
         "{f:?}"
     );
 }
@@ -156,8 +160,14 @@ fn a_flag_that_narrows_an_acceptance_line_blocks_with_the_line_that_shows_it() {
         ..Default::default()
     };
     let f = review_acceptance::findings(std::slice::from_ref(&read), &criteria, &diff);
-    assert_eq!(holding(&f), vec![review_acceptance::UNMET_TITLE]);
+    // An unmet line is a scope finding: a note unless it comes with one of
+    // the four reasons, here an input that fails.
+    assert!(holding(&f).is_empty(), "{f:?}");
     assert_eq!(f[0].line, 21);
+    let mut f = f;
+    f[0].failing_input =
+        Some("a list without the flag still dedupes per customer and mails twice".into());
+    assert_eq!(holding(&f), vec![review_acceptance::UNMET_TITLE]);
     assert_eq!(
         review_rules::mandatory_label(&f[0]).as_deref(),
         Some("Blocking (required: the ticket's acceptance)")

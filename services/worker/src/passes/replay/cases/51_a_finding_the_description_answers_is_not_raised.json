@@ -1,0 +1,47 @@
+{
+  "name": "a finding the description already answers is not raised",
+  "about": "The description says the total never divides by zero for an order with no lines, by design. A finding that restates the question is not posted, and a different finding in another file still is.",
+  "case": "review_threads",
+  "input": {
+    "description": "Applies the discount.\n\nHandled by design: the total never divides by zero for an order with no lines.",
+    "runs": [
+      {
+        "findings": [
+          {
+            "file": "api/src/discount.py",
+            "line": 11,
+            "severity": "blocking",
+            "category": "bug",
+            "title": "The total divides by zero for an order with no lines",
+            "body": "x",
+            "evidence": "verified-defect",
+            "caused_by_diff": true,
+            "failing_input": "an order with no lines"
+          },
+          {
+            "file": "api/src/round.py",
+            "line": 11,
+            "severity": "blocking",
+            "category": "bug",
+            "title": "The discount rounds half up",
+            "body": "x",
+            "evidence": "verified-defect",
+            "caused_by_diff": true,
+            "failing_input": "0.5 rounds to 1 where the ledger rounds to even"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "runs": [
+      {
+        "posted": 1,
+        "updated": 0,
+        "skipped": 1
+      }
+    ],
+    "threads": 1,
+    "open": 1
+  }
+}

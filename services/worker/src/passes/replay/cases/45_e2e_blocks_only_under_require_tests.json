@@ -1,0 +1,40 @@
+{
+  "name": "a visible change with no end-to-end spec blocks under Require tests and is a note without",
+  "about": "A page change with no browser spec. With Require tests on, the missing spec is a missing test for a behavior change and holds the merge; without it, the spec is advice on an approval.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "playwright.config.ts",
+      "e2e/home.spec.ts",
+      "app/layout.tsx",
+      "app/page.tsx"
+    ],
+    "ticket": "Show the discount banner on the home page.",
+    "description": "Adds the banner.",
+    "files": [
+      {
+        "path": "app/page.tsx",
+        "status": "modified",
+        "patch": "@@ -3,3 +3,4 @@ export default function Page() {\n   return (\n+    <p>Loyalty discount applied</p>\n   )\n"
+      }
+    ],
+    "require_tests": true,
+    "visible": [
+      {
+        "file": "app/page.tsx",
+        "visible": "yes",
+        "shows": "<p>Loyalty discount applied</p>",
+        "at": 4,
+        "why": "a paragraph a person reads"
+      }
+    ],
+    "instructions": ""
+  },
+  "expect": {
+    "blocking": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 1
+  }
+}

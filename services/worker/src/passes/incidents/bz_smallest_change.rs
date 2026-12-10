@@ -266,10 +266,10 @@ fn a_test_bent_to_the_widget_against_a_criterion_is_a_required_finding() {
     assert_eq!(flips.len(), 1);
     assert_eq!(flips[0].criterion, "No sideways page scrolling on phones");
     let f = review_rules::vendor_flip_findings(&flips);
-    assert_eq!(
-        review_rules::mandatory(&f[0]),
-        Some(review_rules::REQUIRED_WHY)
-    );
+    // The owner's standards: a test bent to the page is advice for the
+    // product side first, a note unless one of the four reasons comes with it.
+    assert_eq!(review_rules::mandatory(&f[0]), None);
+    assert!(!f[0].holds_merge());
     assert!(f[0].body.contains("Change the product side first"));
 }
 

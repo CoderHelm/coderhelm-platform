@@ -180,9 +180,11 @@ fn the_review_settles_before_it_writes_and_checks_before_it_posts() {
     let src = include_str!("../review_pr.rs");
     let settle = src.find("review_one_verdict::settle(").expect("settle");
     let verdict = src
-        .find("let mut final_verdict = super::review_verdict::Verdict::from_holding(one.holding)")
-        .expect("the verdict comes from the settled holds");
+        .find("let mut final_verdict = super::review_verdict::Verdict::from_holding(gated.holding)")
+        .expect("the verdict comes from the settled and gated holds");
     assert!(settle < verdict);
+    let gate = src.find("super::review_standards::gate(").expect("gate");
+    assert!(settle < gate && gate < verdict);
     let enforce = src
         .find("review_one_verdict::enforce(&full_body)")
         .expect("enforce");
