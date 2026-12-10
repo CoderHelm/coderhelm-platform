@@ -34,6 +34,7 @@ pub mod connectors;
 pub mod conversation;
 pub mod course;
 pub mod course_hooks;
+pub mod course_map_kept;
 pub mod data_sources;
 pub mod decisions;
 pub mod deliveries;

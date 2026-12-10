@@ -433,11 +433,20 @@ pub fn build_with(
         sprint: Some(&sprint_keys),
     };
 
-    let items: Vec<Value> = facts
+    let mut items: Vec<Value> = facts
         .items
         .iter()
         .map(|it| item_json(input, it, &ctx, &stuck))
         .collect();
+    // What each ticket touches on the app map ("Checkout journey, Orders API").
+    if let Some(i) = insight {
+        for item in items.iter_mut() {
+            let key = item["key"].as_str().unwrap_or("").to_string();
+            if let Some(t) = i.inference.touches.get(&key) {
+                item["touches"] = json!(t);
+            }
+        }
+    }
     let rules: Vec<Value> = input.rules.iter().map(|r| rule_json(r, &ctx)).collect();
     let (waves, wave_note) = waves(input, &facts);
     let mut forecast = forecast(input, &facts, &cycle, now);
@@ -505,6 +514,10 @@ pub fn build_with(
                 "No order was set between {} and {}: {}",
                 r.subject, r.object, r.why
             ));
+        }
+        if let Some(n) = &i.inference.map_note {
+            // Said once: the page's one line about the app map.
+            unknowns.push(n.clone());
         }
         unplanned = i.inference.unplanned.clone();
         if !unplanned.is_empty() {

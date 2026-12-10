@@ -416,6 +416,55 @@ fn order_drafts(facts: &Board, inf: &Inference, out: &mut Vec<Draft>) {
     }
 }
 
+/// Two items on one journey of the app map, with the order to work them in.
+fn sequence_drafts(facts: &Board, inf: &Inference, out: &mut Vec<Draft>) {
+    for q in &inf.sequences {
+        let second = if q.first == q.a { &q.b } else { &q.a };
+        if facts.rules.iter().any(|r| {
+            (r.subject == q.a && r.object.as_deref() == Some(q.b.as_str()))
+                || (r.subject == q.b && r.object.as_deref() == Some(q.a.as_str()))
+        }) {
+            continue;
+        }
+        let rule = ProposedRule {
+            subject: second.clone(),
+            kind: RuleKind::StartAfter,
+            object: Some(q.first.clone()),
+            condition: Some(Condition::Merged),
+            evidence: q.evidence.clone(),
+        };
+        let fp = fingerprint(&[
+            "sequence",
+            &q.a,
+            &q.b,
+            &q.journey,
+            &q.first,
+            &q.evidence
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>()
+                .join("|"),
+        ]);
+        out.push(Draft {
+            kind: "order",
+            text: format!(
+                "{} and {} both touch the {} journey: work in sequence, {} first",
+                q.a, q.b, q.journey, q.first
+            ),
+            why: why_of(&q.evidence),
+            evidence: q.evidence.clone(),
+            keys: vec![q.a.clone(), q.b.clone()],
+            action: SuggestedAction {
+                kind: "add_rule".into(),
+                label: format!("Do {} first", q.first),
+                payload: rule_payload(facts, &rule),
+            },
+            fingerprint: fp,
+            score: 7_200,
+        });
+    }
+}
+
 fn parallel_drafts(facts: &Board, inf: &Inference, out: &mut Vec<Draft>) {
     // Pairs shown independent, among items that can start now and are the
     // viewer's to start.
@@ -675,6 +724,7 @@ pub fn suggest(facts: &Board, now: i64) -> Vec<Suggestion> {
         }
     }
     order_drafts(facts, &inf, &mut drafts);
+    sequence_drafts(facts, &inf, &mut drafts);
     parallel_drafts(facts, &inf, &mut drafts);
     ticket_drafts(facts, &inf, &stuck_keys, &mut drafts);
 

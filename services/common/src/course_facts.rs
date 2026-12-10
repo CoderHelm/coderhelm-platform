@@ -397,6 +397,9 @@ pub struct Board {
     pub reviewers: Vec<ReviewerCandidate>,
     /// Suggestions people hid: (id, fingerprint).
     pub dismissed: Vec<(String, String)>,
+    /// What the app map says each ticket touches (`course_map`), read once
+    /// per answer; `None` when the map was not read.
+    pub map: Option<std::sync::Arc<crate::course_map::MapReach>>,
 }
 
 /// The ticket's person, as Jira names them.
@@ -479,6 +482,8 @@ pub struct Extras {
     pub changes: BTreeMap<String, ChangeFacts>,
     pub history: TeamHistory,
     pub reviewers: Vec<ReviewerCandidate>,
+    /// The app map read for this board (`course_map::read`).
+    pub map: Option<std::sync::Arc<crate::course_map::MapReach>>,
 }
 
 fn stage_of(s: crate::course_model::Stage) -> Stage {
@@ -684,6 +689,7 @@ impl Board {
                 .collect(),
             reviewers: x.reviewers.clone(),
             dismissed: f.dismissed.clone(),
+            map: x.map.clone(),
         }
     }
 }
