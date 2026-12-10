@@ -219,6 +219,7 @@ fn the_outside_wait_ends_follows_the_head_and_says_what_it_waits_on() {
         pending: vec!["e2e (in_progress)".into()],
         since: 1,
         reran: false,
+        flagged: false,
     };
     let now = common::ci_watch::for_head(Some(&old), "b2b2b2b", 100);
     assert!(now.pending.is_empty() && now.head == "b2b2b2b");

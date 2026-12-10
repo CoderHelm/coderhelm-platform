@@ -738,6 +738,15 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 prs = ?drafts.settled,
                 "Draft sweep done"
             );
+            // Waits a run no longer has (checks named as running on a run
+            // that ended, a hold left on a run or pull request that is
+            // gone): released here, every sweep, no GitHub reads.
+            let settled = passes::wait_settle::sweep(&state).await;
+            info!(
+                ci_waits = settled.ci_waits,
+                holds = settled.holds,
+                "Stale waits released"
+            );
             // Finished runs' pull requests: a conflict with a moved base,
             // checks that went red later, a reviewer verdict missing on the
             // head, a merge whose deploy nobody watches. Each is picked

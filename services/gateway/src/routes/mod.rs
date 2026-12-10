@@ -118,6 +118,7 @@ pub mod roles;
 pub mod run_activity;
 pub mod run_answer;
 pub mod run_checks;
+pub mod run_ci_wait;
 pub mod run_close;
 pub mod run_facts;
 pub mod run_outputs;
