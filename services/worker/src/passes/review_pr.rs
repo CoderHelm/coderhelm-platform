@@ -2649,8 +2649,9 @@ async fn run_once(
             None => question.clone(),
         };
         let question = &asked;
+        let review_section = super::review_thread_reply::review_section(&records, &head_sha);
         let prompt = format!(
-            "PR #{}: {title}\n\n{pr_body}{earlier_section}\n\n## Question from a reviewer\n{question}\n\n## Diff (base...head)\n{diff}",
+            "PR #{}: {title}\n\n{pr_body}{earlier_section}{review_section}\n\n## Question from a reviewer\n{question}\n\n## Diff (base...head)\n{diff}",
             msg.pr_number,
         );
         // The same read-only tools a review has, so an answer rests on the code
@@ -2871,11 +2872,16 @@ async fn run_once(
             .unwrap_or_default();
         // The one verdict function decides whether the formal review must
         // follow this reply; if so it runs first, in this job.
-        // A reading of a comment can't clear or add a block: only something
-        // the verdict rests on, more than people's words, starts a formal
-        // review from a reply.
+        // A reading of a comment never adds or clears a block by itself:
+        // the formal review does, after a reply that clears a block or
+        // something other than people's words changed.
         let more_than_words = match conclusion.as_ref().map(|c| c.verdict_change) {
-            Some(review_agent::VerdictChange::Clear | review_agent::VerdictChange::Block) => {
+            // A reply that clears a block always runs the formal review: it
+            // re-judges every finding the reply answers with the reply in
+            // front of it, so a required rule is never immune to a person's
+            // reasoned answer, and the reviewer, not the reply, drops it.
+            Some(review_agent::VerdictChange::Clear) => true,
+            Some(review_agent::VerdictChange::Block) => {
                 let now = read_fingerprint(state, &github, &msg, &head_sha, pr_body, base).await;
                 let stored = super::review_policy::review_of_head(&records, &head_sha)
                     .and_then(|r| r.fingerprint.as_ref());
@@ -2906,6 +2912,34 @@ async fn run_once(
             let settled = conclusion.as_ref().is_some_and(|c| c.settles_finding);
             let mut resolved = f.thread.as_ref().is_some_and(|t| t.resolved);
             if settled {
+                // A finding a person's reasoned answer settled is a
+                // dismissal the judge agreed with: person-acted credit,
+                // counted against the strategy that raised it, required
+                // rule or not.
+                let title = f
+                    .finding
+                    .lines()
+                    .map(|l| l.trim().trim_matches('*').trim())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("A finding");
+                super::rewards::record_dismissed(
+                    state,
+                    &msg.team_id,
+                    &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                    msg.pr_number,
+                    if f.finding.contains(super::review_rules::REQUIRED_MARK) {
+                        "tests"
+                    } else {
+                        ""
+                    },
+                    title,
+                    common::truncate_str(msg.question.as_deref().unwrap_or(""), 400),
+                    &f.thread
+                        .as_ref()
+                        .map(|t| format!("thread#{}", t.root_id))
+                        .unwrap_or_else(|| format!("quote#{}", msg.dedup_key)),
+                )
+                .await;
                 match super::review_thread_reply::settle(&github, &msg, f).await {
                     Some(note) => answer = format!("{}\n\n{note}", answer.trim_end()),
                     None => resolved = f.thread.is_some(),
@@ -3941,6 +3975,7 @@ async fn run_once(
         }
     };
     let acceptance_reads = std::mem::take(&mut output.acceptance);
+    let visible_reads = std::mem::take(&mut output.visible);
     // A finding whose quoted code isn't at the line it cites at this head is
     // never posted, and an earlier thread it restates is gone.
     {
@@ -4206,7 +4241,12 @@ async fn run_once(
                 findings.push(f);
             }
         }
-        if let Some(f) = super::review_rules::e2e_finding(&changed_list, &tree) {
+        if let Some(f) = super::review_rules::e2e_judged(
+            &changed_list,
+            &tree,
+            &diff_files(&compare),
+            &visible_reads,
+        ) {
             info!(
                 pr = msg.pr_number,
                 blocks = f.required.is_some(),
@@ -4251,15 +4291,39 @@ async fn run_once(
         }
         // Each acceptance line the reviewer calls unmet: a block by rule
         // with the diff line that shows it, a note without.
-        let acceptance = super::review_acceptance::findings(
+        let acceptance = super::review_acceptance::findings_for(
             &acceptance_reads,
             &ticket_criteria,
             &diff_files(&compare),
+            &super::review_directives::narrowed_lines(pr_body),
         );
         for f in acceptance {
             info!(pr = msg.pr_number, file = %f.file, blocks = f.required.is_some(), "An acceptance line the change doesn't deliver");
             findings.push(f);
         }
+    }
+    // What a person told CoderHelm on this pull request outranks every
+    // model-side step: a finding under a directive is a note.
+    let said_by_people = {
+        let mut s = pr_body.to_string();
+        for (_, body) in &discussion {
+            s.push('\n');
+            s.push_str(body);
+        }
+        for t in &bot_threads {
+            for r in t.replies.iter().filter(|r| !r.by_bot) {
+                s.push('\n');
+                s.push_str(&r.body);
+            }
+        }
+        s
+    };
+    let directed = super::review_directives::enforce(&mut findings, &said_by_people);
+    if directed > 0 {
+        info!(
+            pr = msg.pr_number,
+            directed, "Findings under a person's directive made notes"
+        );
     }
     review_agent::enforce_source_data_override(&mut findings);
     // A request to test something by hand is a note, never a block.
@@ -7870,9 +7934,16 @@ pub(crate) fn reply_system_prompt(
              new non-blocking items (description wording or counts, files the description \
              doesn't mention, style); raise something new only if it is a real defect in the \
              code. A request to test something by hand is a note for the people shipping it, \
-             not a reason to hold the merge. {}{}{}{}{}{}",
+             not a reason to hold the merge. When a person answers one of your findings, judge \
+             their reason on its merits against the diff, the tests the change has and what it \
+             affects, whoever wrote the finding or the rule behind it: your latest review is in \
+             the prompt, so never say you don't have the finding and never send a person to check \
+             what you can check. If their reason holds, say the finding is dropped and why, \
+             starting with \"Settled\"; if it doesn't, give the specific evidence in one short \
+             paragraph. {}{}{}{}{}{}{}",
         owner,
         repo,
+        super::review_directives::DIRECTIVES_RULE,
         review_agent::CAPABILITIES_RULE,
         review_agent::COPY_RULE,
         review_agent::TONE_RULE,

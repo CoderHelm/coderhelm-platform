@@ -1,0 +1,55 @@
+{
+  "name": "an author's reasoned rebuttal on a crawler file drops the finding and the thread settles",
+  "about": "The author replied that a robots file has no e2e need. The reviewer judged the reason on the diff and the unit test: it holds. The read says not visible, so no finding is raised on this same head, the required thread is settled as answered, and nothing holds the merge (approve).",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/shop/src/app/robots.ts",
+      "apps/shop/src/app/sitemap.ts",
+      "apps/shop/src/app/api/orders/route.ts",
+      "apps/shop/src/test/app/robots.test.ts"
+    ],
+    "ticket": "Keep crawlers out of the metrics folder.",
+    "files": [
+      {
+        "path": "apps/shop/src/app/robots.ts",
+        "status": "modified",
+        "patch": "@@ -4,6 +4,6 @@ export default function robots(): MetadataRoute.Robots {\n   return {\n-    rules: {userAgent: '*', disallow: ['/cart/']},\n+    rules: {userAgent: '*', disallow: ['/cart/', '/metrics/']},\n   }\n }\n"
+      },
+      {
+        "path": "apps/shop/src/test/app/robots.test.ts",
+        "status": "added",
+        "patch": "@@ -0,0 +1,6 @@\n+import robots from '../../app/robots'\n+\n+it('disallows the metrics folder', () => {\n+  expect(robots().rules.disallow).toContain('/metrics/')\n+})\n"
+      }
+    ],
+    "visible": [
+      {
+        "file": "apps/shop/src/app/robots.ts",
+        "visible": "no",
+        "why": "The author's reason holds: crawlers read it, and the unit test asserts the exact new line",
+        "proven_by": "apps/shop/src/test/app/robots.test.ts"
+      }
+    ],
+    "thread": {
+      "body": "No end-to-end spec for a change a person sees\n\n<!-- coderhelm:required -->",
+      "status": "answered"
+    },
+    "replies": [
+      "there is no e2e need for robots.ts"
+    ]
+  },
+  "expect": {
+    "absent": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "thread_settled": true,
+    "holding": 0
+  }
+}

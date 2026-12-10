@@ -1,0 +1,29 @@
+{
+  "name": "a reply to a finding is written with the review's own findings in front of it",
+  "about": "A reply to a finding said it had no access to the review's finding and sent the person to check. The reply's prompt now carries the newest review of the head, what held the merge and the finding as posted.",
+  "case": "reply_context",
+  "input": {
+    "head": "c63a02f0000",
+    "records": [
+      {
+        "verdict": "REQUEST_CHANGES",
+        "head": "c63a02f0000",
+        "at": "2026-12-01T10:00:00Z",
+        "body": "**No end-to-end spec for a change a person sees** on `apps/shop/src/app/robots.ts`: the suite reaches it.",
+        "holding": [
+          "No end-to-end spec for a change a person sees"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "contains": [
+      "No end-to-end spec for a change a person sees",
+      "never say you don't have them",
+      "c63a02f"
+    ],
+    "excludes": [
+      "I don't have the review"
+    ]
+  }
+}

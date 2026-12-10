@@ -750,6 +750,34 @@ pub fn stabilize(
         if !explicit {
             return unchanged;
         }
+        // A person's words since the last review were read, never reused:
+        // the findings were judged again with them in front of the
+        // reviewer, so the note names what still holds and why.
+        if changed
+            .iter()
+            .any(|c| matches!(c, Changed::People | Changed::Threads))
+        {
+            let holds: Vec<String> = findings
+                .iter()
+                .filter(|f| f.holds_merge())
+                .map(|f| format!("`{}`", f.title.trim()))
+                .collect();
+            let what = if verdict == "REQUEST_CHANGES" && !holds.is_empty() {
+                format!(
+                    "I read what people wrote since then and judged each reply against the diff and the tests; still holding: {}. Each finding says what shows it.",
+                    holds.join(", ")
+                )
+            } else {
+                "I read what people wrote since then and judged each reply against the diff and the tests; nothing holds the merge.".to_string()
+            };
+            return Stable {
+                note: Some(format!(
+                    "**Re-read since my last review of `{short}`: {}.** {what}",
+                    human(verdict)
+                )),
+                ..unchanged
+            };
+        }
         let what = if changed.is_empty() {
             "The code and description are the same.".to_string()
         } else {
@@ -948,7 +976,7 @@ mod tests {
         );
         assert_eq!(
             s.note.unwrap(),
-            "**Unchanged since my last review of `h1aaaaa`: approve.** Since then what people wrote changed; the verdict didn't."
+            "**Re-read since my last review of `h1aaaaa`: approve.** I read what people wrote since then and judged each reply against the diff and the tests; nothing holds the merge."
         );
     }
 

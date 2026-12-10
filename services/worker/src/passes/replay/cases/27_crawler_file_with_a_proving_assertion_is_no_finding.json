@@ -1,0 +1,47 @@
+{
+  "name": "a crawler file with a unit test that asserts the change raises no end-to-end finding",
+  "about": "A robots file under app/ was held for a browser spec: the path looked like a page a person sees. The reviewer's read of the diff says crawlers read it, not people, and the unit test asserts the exact new line. Nothing is raised, not even a note.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/shop/src/app/robots.ts",
+      "apps/shop/src/app/sitemap.ts",
+      "apps/shop/src/app/api/orders/route.ts",
+      "apps/shop/src/test/app/robots.test.ts"
+    ],
+    "ticket": "Keep crawlers out of the metrics folder.",
+    "files": [
+      {
+        "path": "apps/shop/src/app/robots.ts",
+        "status": "modified",
+        "patch": "@@ -4,6 +4,6 @@ export default function robots(): MetadataRoute.Robots {\n   return {\n-    rules: {userAgent: '*', disallow: ['/cart/']},\n+    rules: {userAgent: '*', disallow: ['/cart/', '/metrics/']},\n   }\n }\n"
+      },
+      {
+        "path": "apps/shop/src/test/app/robots.test.ts",
+        "status": "added",
+        "patch": "@@ -0,0 +1,6 @@\n+import robots from '../../app/robots'\n+\n+it('disallows the metrics folder', () => {\n+  expect(robots().rules.disallow).toContain('/metrics/')\n+})\n"
+      }
+    ],
+    "visible": [
+      {
+        "file": "apps/shop/src/app/robots.ts",
+        "visible": "no",
+        "why": "A crawler reads the rules; nothing renders in a browser",
+        "proven_by": "apps/shop/src/test/app/robots.test.ts"
+      }
+    ]
+  },
+  "expect": {
+    "absent": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

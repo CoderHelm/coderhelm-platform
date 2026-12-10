@@ -1,5 +1,5 @@
 {
-  "description": "A repository with Require tests on. The PR adds sha256Hex, which builds the checksum header the storage proxy checks on cover uploads, in a package with no test runner. The reviewer checked it by hand and posted the missing test as 'a suggestion only', and the review approved. A required rule broken blocks whatever the model called it; no runner is not an exemption, so the finding asks for the runner and the test. A re-review of the same commit keeps the block, an answer explaining the missing runner doesn't settle it, and only the push that adds the runner and the test approves.",
+  "description": "A repository with Require tests on. The PR adds sha256Hex, which builds the checksum header the storage proxy checks on cover uploads, in a package with no test runner. The reviewer checked it by hand and posted the missing test as 'a suggestion only', and the review approved. A required rule broken blocks whatever the model called it; no runner is not an exemption, so the finding asks for the runner and the test. A re-review of the same commit keeps the block, an answer explaining the missing runner doesn't hold against the rule (the review reads it against the diff and keeps the thread open), and only the push that adds the runner and the test approves.",
   "steps": [
     {
       "require_tests": true
@@ -64,7 +64,7 @@
           "prior": [
             {
               "index": 0,
-              "status": "answered"
+              "status": "open"
             }
           ],
           "findings": []

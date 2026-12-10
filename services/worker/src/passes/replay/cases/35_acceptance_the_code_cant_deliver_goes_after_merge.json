@@ -1,0 +1,65 @@
+{
+  "name": "acceptance lines the repository's code can't deliver go after merge and a narrowed description is honored",
+  "about": "A pull request was held for acceptance lines about rows another pipeline wrote, a search index resync, a check that only runs after release, and a partner system's records, round after round, after its description narrowed the ticket. The lines the code here can't deliver are listed once under After merge and never block; the line the description puts out of scope is not raised; nothing holds the merge.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/units.py",
+      "api/tests/test_units.py"
+    ],
+    "ticket": "Acceptance:\n- Each reading stores its unit code.\n- Old rows in the production table carry the unit code.\n- The search index is resynced with the unit code.\n- The reading page shows the unit after release and a cache purge.\n- Readings from the partner system keep their unit code.",
+    "description": "Stores the unit code.\n\n## Not in this ticket\n- Readings from the partner system keep their unit code.\n",
+    "files": [
+      {
+        "path": "api/src/units.py",
+        "status": "modified",
+        "patch": "@@ -20,3 +20,4 @@ def reading(row):\n     unit = row.unit\n+    unit_code = row.unit\n"
+      }
+    ],
+    "acceptance": [
+      {
+        "criterion": "Old rows in the production table carry the unit code.",
+        "met": "no",
+        "where": "api/src/units.py:21",
+        "shows": "unit_code = row.unit",
+        "why": "rows another pipeline wrote have none",
+        "outside": "production-data"
+      },
+      {
+        "criterion": "The search index is resynced with the unit code.",
+        "met": "no",
+        "where": "api/src/units.py:21",
+        "shows": "unit_code = row.unit",
+        "why": "the index is resynced by an admin task",
+        "outside": "index-resync"
+      },
+      {
+        "criterion": "The reading page shows the unit after release and a cache purge.",
+        "met": "no",
+        "where": "api/src/units.py:21",
+        "shows": "unit_code = row.unit",
+        "why": "only checkable after release",
+        "outside": "after-release"
+      },
+      {
+        "criterion": "Readings from the partner system keep their unit code.",
+        "met": "no",
+        "where": "api/src/units.py:21",
+        "shows": "unit_code = row.unit",
+        "why": "the partner's records are theirs"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "After merge"
+    ],
+    "absent": [
+      "An acceptance line the change doesn't deliver"
+    ],
+    "holding": 0,
+    "narrowed_lines": 1
+  }
+}
