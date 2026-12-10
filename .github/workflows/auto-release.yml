@@ -281,16 +281,46 @@ jobs:
             exit 0
           fi
           exit 1
+      # A new release, beta included, is never cut while a wait would still
+      # hang: the replay of the waits that once outlived their runs
+      # (services/common/src/wait_replay.rs) must pass on the commit. This
+      # is the check itself, not a release-blocker issue, which holds a
+      # promotion only: a beta is cut from this run, so a hanging wait
+      # stops it here. Tonight's beta is skipped; a release by hand or
+      # from deploy.yml fails.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
+        with:
+          workspaces: services
+          cache-on-failure: true
+      - id: replay
+        name: No wait would hang
+        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
+        working-directory: services
+        env:
+          MODE: ${{ steps.guard.outputs.mode }}
+        run: |
+          if cargo test -p common wait_replay; then exit 0; fi
+          if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
+            echo "::warning::A wait would hang on this commit: no beta now"
+            echo "red=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit 1
       - id: plan
         name: Versions, notes, or skip
         env:
           MODE: ${{ steps.guard.outputs.mode }}
           COMMIT: ${{ steps.guard.outputs.commit }}
           CI_RED: ${{ steps.ci.outputs.red }}
+          REPLAY_RED: ${{ steps.replay.outputs.red }}
           VERSION: ${{ inputs.version }}
           REPORTS: ${{ needs.evidence.outputs.reports }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          [ "$REPLAY_RED" = true ] && CI_RED=true
           gap=0
           if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
             # A beta of main's head, once it is deployed and CI passed on

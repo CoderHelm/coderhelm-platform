@@ -26,7 +26,13 @@ const READ_LIMIT: usize = 5000;
 #[derive(Serialize)]
 pub struct OpenWaits {
     pub waits: Vec<OpenWait>,
+    /// The last nightly replay of this install's own overdue runs through
+    /// the current wait rules (kept in the install); `None` before the first.
+    pub replay: Option<common::wait_replay::ReplayResult>,
 }
+
+/// The settings record the worker keeps the replay result in.
+const REPLAY_SK: &str = "WAIT_REPLAY";
 
 fn s(
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
@@ -104,7 +110,19 @@ pub async fn list_open_waits(
             break;
         }
     }
+    let replay = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&claims.team_id))
+        .key("sk", attr_s(REPLAY_SK))
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item().map(|i| s(i, "result")))
+        .and_then(|j| common::wait_replay::ReplayResult::from_json(&j));
     Ok(Json(OpenWaits {
         waits: wd::oldest_first(waits),
+        replay,
     }))
 }
