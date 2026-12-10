@@ -10,6 +10,8 @@ const Module = require("node:module");
 const {
   projectKeys,
   teamSprintJql,
+  paceJql,
+  paceOf,
   blockLinksOf,
   statusSinceOf,
   teamIssueOf,
@@ -314,4 +316,58 @@ test("a removed rule takes its Blocks link away, by the link's own id", async ()
   const res = parsed(await call(loadRelease(api), { unlink: { blocker: "ACME-1", blocked: "ACME-2" } }));
   assert.deepEqual(res.unlink, { ok: true, existed: true });
   assert.equal(calls.find((c) => c.method === "DELETE").path, "/rest/api/3/issueLink/10031");
+});
+
+// ── The team's pace ──────────────────────────────────────────────────────────
+
+const DAY = 86_400_000;
+const sprintOf = (id, startDay, endDay) => ({
+  id,
+  name: `ACME Sprint ${id}`,
+  state: "closed",
+  startDate: new Date(Date.UTC(2026, 9, startDay)).toISOString(),
+  endDate: new Date(Date.UTC(2026, 9, endDay)).toISOString(),
+  completeDate: new Date(Date.UTC(2026, 9, endDay)).toISOString(),
+});
+const finished = (day, sprints) => ({ fields: { resolutiondate: new Date(Date.UTC(2026, 9, day, 12)).toISOString(), customfield_10020: sprints } });
+
+test("the pace JQL reads closed sprints only, inside a look-back", () => {
+  assert.match(paceJql(["ACME"]), /sprint in closedSprints\(\) AND resolutiondate >= -120d/);
+  assert.equal(paceJql(["x y"]), null);
+});
+
+test("finished counts are per closed sprint, by when the issue was resolved", () => {
+  const a = sprintOf(1, 1, 14);
+  const b = sprintOf(2, 15, 28);
+  const rows = paceOf(
+    [
+      finished(3, [a]),
+      finished(10, [a]),
+      // Carried over: resolved in sprint 2, though it was in both.
+      finished(20, [a, b]),
+      finished(21, [b]),
+      // Resolved long after the sprint closed: not that sprint's finish.
+      finished(29, [a]),
+    ],
+    "customfield_10020",
+  );
+  assert.deepEqual(rows.map((r) => [r.id, r.done]), [[2, 2], [1, 2]]);
+  assert.equal(rows[0].end - rows[0].start, 13 * DAY / 1000);
+});
+
+test("only the newest three sprints are kept, and a sprint with no dates is skipped", () => {
+  const sprints = [1, 2, 3, 4].map((n) => sprintOf(n, n * 3, n * 3 + 2));
+  const rows = paceOf([finished(5, sprints), finished(6, [{ id: 9, state: "closed" }])], "customfield_10020");
+  assert.deepEqual(rows.map((r) => r.id), [4, 3, 2]);
+});
+
+test("the pace read answers the finished counts and says when it was cut short", async () => {
+  const a = sprintOf(1, 1, 14);
+  const { api, calls } = fakeJira((path) => (path === "/rest/api/3/field" ? { json: FIELDS } : { json: { issues: [finished(3, [a])], isLast: true } }));
+  const release = loadRelease(api);
+  const res = parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true } }));
+  assert.equal(res.team_sprint.found, true);
+  assert.equal(res.team_sprint.pace.truncated, false);
+  assert.equal(res.team_sprint.pace.sprints[0].done, 1);
+  assert.deepEqual(calls.filter((c) => c.path.endsWith("search/jql"))[0].body.fields, ["resolutiondate", "customfield_10020"]);
 });

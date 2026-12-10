@@ -407,6 +407,51 @@ async fn read_board(
     }
 }
 
+/// How long the team's pace is kept (seconds): past sprints do not change
+/// within a working day, and the read pages through Jira.
+const PACE_KEPT_SECS: i64 = 6 * 3_600;
+
+type PaceKept = HashMap<String, (i64, Vec<common::course_pace::PastSprint>)>;
+
+fn pace_kept() -> &'static std::sync::Mutex<PaceKept> {
+    static C: std::sync::OnceLock<std::sync::Mutex<PaceKept>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// What the team finished in its last closed sprints, from Jira's own record
+/// (the app's `pace` read). `None` when it could not be read, or the Jira app
+/// is from before the read: the forecast then says it has too little history.
+async fn read_pace(
+    team: &str,
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+    refresh: bool,
+) -> Option<Vec<common::course_pace::PastSprint>> {
+    let key = format!("{team}|pace|{}", projects.join(","));
+    if !refresh {
+        let kept = pace_kept().lock().ok().and_then(|c| c.get(&key).cloned());
+        if let Some((at, rows)) = kept.filter(|(at, _)| now() - at < PACE_KEPT_SECS) {
+            let _ = at;
+            return Some(rows);
+        }
+    }
+    let v = ask(
+        app,
+        json!({ "forge_secret": app.secret, "team_sprint": { "projects": projects, "pace": true } }),
+    )
+    .await
+    .ok()?;
+    let ts = &v["team_sprint"];
+    if ts["found"] != true || !ts["pace"].is_object() {
+        return None;
+    }
+    let rows = common::course_pace::past_sprints_of(&ts["pace"]["sprints"]);
+    if let Ok(mut c) = pace_kept().lock() {
+        c.insert(key, (now(), rows.clone()));
+    }
+    Some(rows)
+}
+
 const NO_SPRINT_FIELD: &str = "Jira didn't say which sprint each ticket is in, so Navigator can't tell your sprint from the rest. In Jira, check that the CoderHelm app can read the Sprint field (Apps, CoderHelm), then reload.";
 
 const APP_OLD: &str = "Update the CoderHelm Jira app: your Jira site runs an older version that can't read the whole sprint. An admin updates it in Atlassian Administration.";
@@ -779,12 +824,31 @@ pub async fn gather(
             // A chosen sprint reads only that sprint's tickets, so the list of
             // sprints (and which one is the team's) always comes from the
             // team's own read, kept apart by sprint.
-            let (read, team_read) = if sprint_id.is_some() {
-                tokio::join!(go(sprint_id.as_deref()), go(None))
-            } else {
-                (go(None).await, None)
+            let boards = async {
+                if sprint_id.is_some() {
+                    tokio::join!(go(sprint_id.as_deref()), go(None))
+                } else {
+                    (go(None).await, None)
+                }
             };
-            (jira, projects, (read, team_read), lap.elapsed().as_millis())
+            // The team's pace is read beside the board, so the forecast does
+            // not add a wait of its own.
+            let pace = async {
+                match jira.app.as_ref() {
+                    Some(app) if readable.contains(&"tickets") && !wanted.is_empty() => {
+                        read_pace(team, app, &wanted, p.refresh == Some(true)).await
+                    }
+                    _ => None,
+                }
+            };
+            let ((read, team_read), pace) = tokio::join!(boards, pace);
+            (
+                jira,
+                projects,
+                (read, team_read),
+                lap.elapsed().as_millis(),
+                pace,
+            )
         },
         async {
             super::api::get_team_installation_id(state, team)
@@ -818,7 +882,8 @@ pub async fn gather(
                 .0
         },
     );
-    let (jira, projects, (board_read_early, team_read), jira_ms) = jira_projects_board;
+    let (jira, projects, (board_read_early, team_read), jira_ms, pace) = jira_projects_board;
+    input.pace = pace;
     tracing::info!(
         team,
         read_ms = lap.elapsed().as_millis() as u64,
@@ -1448,6 +1513,8 @@ async fn read_answer(
         .collect();
     let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
     let everyone = read.input.raw.len();
+    // The pace is the whole team's: a person's own view gets its part of it.
+    read.input.sprint_tickets = everyone;
     let mine_n = mine.keys.len();
     if ask_for_facts {
         // The facts of the whole sprint are read, whichever view is shown.
@@ -1476,7 +1543,6 @@ async fn read_answer(
             "team": g.scope.team.as_deref() == Some(o.id.as_str()),
         }))
         .collect::<Vec<_>>());
-    answer.value["left_out"] = json!(g.scope.left_out);
     Ok(answer)
 }
 

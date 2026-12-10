@@ -259,6 +259,54 @@ function openSprintProbeJql(projects) {
   return `project in (${keys.map((k) => `"${k}"`).join(", ")}) AND sprint in openSprints() ORDER BY rank ASC`;
 }
 
+// ── The team's pace (what Navigator's forecast is worked out from) ───────────
+
+/** The most past sprints the pace is read from, and how far back (days). */
+const PACE_SPRINTS = 3;
+const PACE_LOOKBACK_DAYS = 120;
+
+/**
+ * The JQL for the issues the team finished in its past sprints: closed
+ * sprints only, resolved inside the look-back, so the read stays small.
+ */
+function paceJql(projects) {
+  const keys = projectKeys(projects);
+  if (!keys.length) return null;
+  return `project in (${keys.map((k) => `"${k}"`).join(", ")}) AND sprint in closedSprints() AND resolutiondate >= -${PACE_LOOKBACK_DAYS}d ORDER BY resolutiondate DESC`;
+}
+
+/** An ISO time as milliseconds, 0 when it is not one. */
+function msOf(value) {
+  const t = Date.parse(String(value || ""));
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * Per past sprint, how many issues were finished while it ran: an issue counts
+ * for a closed sprint it was in when it was resolved between that sprint's
+ * start and its close. Returns the newest `PACE_SPRINTS` sprints with start,
+ * end (unix seconds) and the count.
+ */
+function paceOf(rawIssues, sprintFieldId) {
+  const bySprint = new Map();
+  for (const raw of Array.isArray(rawIssues) ? rawIssues : []) {
+    const f = (raw && raw.fields) || {};
+    const resolved = msOf(f.resolutiondate);
+    const sprints = sprintFieldId && Array.isArray(f[sprintFieldId]) ? f[sprintFieldId] : [];
+    for (const s of sprints) {
+      if (!s || typeof s !== "object" || s.state !== "closed" || s.id === undefined || s.id === null) continue;
+      const start = msOf(s.startDate);
+      const end = msOf(s.completeDate) || msOf(s.endDate);
+      if (!start || !end || end <= start) continue;
+      const row = bySprint.get(s.id) || { id: s.id, name: String(s.name || ""), start: Math.floor(start / 1000), end: Math.floor(end / 1000), done: 0 };
+      // A day of slack: a ticket closed as the sprint is closed still counts.
+      if (resolved && resolved >= start && resolved <= end + 86400000) row.done += 1;
+      bySprint.set(s.id, row);
+    }
+  }
+  return [...bySprint.values()].sort((a, b) => b.end - a.end).slice(0, PACE_SPRINTS);
+}
+
 /** The "Blocks" links of an issue: the keys it blocks and the keys that block it. */
 function blockLinksOf(raw) {
   const links = (raw && raw.fields && raw.fields.issuelinks) || [];
@@ -341,6 +389,9 @@ function existingBlockLink(raw, blocker) {
 module.exports = {
   projectKeys,
   teamSprintJql,
+  paceJql,
+  paceOf,
+  PACE_SPRINTS,
   openSprintProbeJql,
   blockLinksOf,
   statusSinceOf,
