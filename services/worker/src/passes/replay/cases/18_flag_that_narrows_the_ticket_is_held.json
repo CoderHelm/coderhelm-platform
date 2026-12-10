@@ -1,6 +1,6 @@
 {
-  "name": "a flag that narrows an acceptance line holds the merge, with the line that shows it",
-  "about": "Say the reviewer approves a change that makes per-wishlist reminders apply only to mailings with a new flag, while the ticket's acceptance line says every mailing from now on. The reviewer reads each acceptance line against the diff; a line it shows unmet, quoting the diff line that narrows it, blocks by rule. A read that quotes a line the diff doesn't have is only a note.",
+  "name": "a flag that narrows an acceptance line is a note with the line that shows it, and blocks with a failing input",
+  "about": "Say the reviewer approves a change that makes per-wishlist reminders apply only to mailings with a new flag, while the ticket's acceptance line says every mailing from now on. The reviewer reads each acceptance line against the diff; a line it shows unmet, quoting the diff line that narrows it, blocks by rule. A read that quotes a line the diff doesn't have is only a note. Under the owner's standards an unmet acceptance line is a scope finding: a note unless one of the four reasons comes with it.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -38,9 +38,9 @@
     ]
   },
   "expect": {
-    "blocking": [
+    "notes": [
       "An acceptance line the change doesn't deliver"
     ],
-    "holding": 1
+    "holding": 0
   }
 }

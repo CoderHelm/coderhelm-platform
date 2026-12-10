@@ -1,6 +1,6 @@
 {
   "name": "a rebuttal that is only a complaint keeps a real page finding, with the evidence",
-  "about": "The author answered the end-to-end finding on a page change with \"tests are annoying\". The reply gives no reason about the change; the reviewer keeps the read as visible and quotes the diff line, and the thread stays open.",
+  "about": "The author answered the end-to-end finding on a page change with \"tests are annoying\". The reply gives no reason about the change; the reviewer keeps the read as visible and quotes the diff line, and the thread stays open. Under the owner's standards an end-to-end spec blocks only where the team turned Require tests on; this case turns it on.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -38,7 +38,8 @@
     },
     "replies": [
       "tests are annoying"
-    ]
+    ],
+    "require_tests": true
   },
   "expect": {
     "blocking": [

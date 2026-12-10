@@ -1,0 +1,16 @@
+{
+  "name": "a review that says no e2e is needed while a rule holds on e2e is corrected and approves",
+  "about": "The model's text said no end-to-end spec was needed for a crawler file, while the review's rule still held the merge on a missing spec. A review never blocks on e2e and says none is needed: the consistency gate takes the hold out, and with nothing else left the review approves.",
+  "case": "review_gate",
+  "input": {
+    "summary": "The change adds a crawler file. No e2e needed. Nothing else to flag.",
+    "holding": [
+      "No end-to-end spec for a change a person sees (`app/robots.ts`)"
+    ]
+  },
+  "expect": {
+    "verdict": "APPROVE",
+    "holding": 0,
+    "dropped": 1
+  }
+}

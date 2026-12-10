@@ -1,0 +1,41 @@
+{
+  "name": "a problem in code the diff didn't touch is a note and the review approves",
+  "about": "A finding about a helper the pull request did not change, with a real failing input, was held on. Nothing outside the diff holds an approval.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/legacy.py",
+        "line": 4,
+        "severity": "blocking",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "caused_by_diff": false,
+        "title": "The legacy rounding drops a cent",
+        "body": "`round_down` loses a cent for 0.005.",
+        "failing_input": "0.005 rounds to 0"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "The legacy rounding drops a cent"
+    ],
+    "holding": 0
+  }
+}

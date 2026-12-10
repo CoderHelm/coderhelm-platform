@@ -1,0 +1,40 @@
+{
+  "name": "the same page change without Require tests is advice",
+  "about": "The same banner on a team that did not turn Require tests on: the review approves and the spec is a note.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "playwright.config.ts",
+      "e2e/home.spec.ts",
+      "app/layout.tsx",
+      "app/page.tsx"
+    ],
+    "ticket": "Show the discount banner on the home page.",
+    "description": "Adds the banner.",
+    "files": [
+      {
+        "path": "app/page.tsx",
+        "status": "modified",
+        "patch": "@@ -3,3 +3,4 @@ export default function Page() {\n   return (\n+    <p>Loyalty discount applied</p>\n   )\n"
+      }
+    ],
+    "require_tests": false,
+    "visible": [
+      {
+        "file": "app/page.tsx",
+        "visible": "yes",
+        "shows": "<p>Loyalty discount applied</p>",
+        "at": 4,
+        "why": "a paragraph a person reads"
+      }
+    ],
+    "instructions": ""
+  },
+  "expect": {
+    "notes": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

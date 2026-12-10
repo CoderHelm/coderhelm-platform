@@ -1,0 +1,42 @@
+{
+  "name": "an unproven critical path with no failing input is a note",
+  "about": "A change to how an order's discount is written was held round after round because it sits on a payments path and no test proved it, though the reviewer could name no input that fails. A critical path nothing proves is a note until the review can name an input that fails; the pull request is approved with the note.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The discount write has no proof",
+        "body": "This is on the payments path and no test covers it.",
+        "critical_path": "the order total another system charges",
+        "proof": ""
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "The discount write has no proof"
+    ],
+    "holding": 0
+  }
+}

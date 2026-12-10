@@ -1,0 +1,43 @@
+{
+  "name": "an unproven critical path with a concrete failing input blocks",
+  "about": "The same payments path, but the reviewer names the input: an order with no lines divides by zero. That is a correctness bug with a failing input on a critical path, so it holds the merge.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The discount divides by the number of lines",
+        "body": "`total / len(order.lines)` raises for an order with no lines.",
+        "critical_path": "the order total another system charges",
+        "proof": "",
+        "failing_input": "an order with no lines: the division raises ZeroDivisionError and the order cannot be priced"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "The discount divides by the number of lines"
+    ],
+    "holding": 1
+  }
+}

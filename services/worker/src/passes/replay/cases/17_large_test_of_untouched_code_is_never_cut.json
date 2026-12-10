@@ -1,6 +1,6 @@
 {
-  "name": "a large test of code the change never edits still blocks",
-  "about": "The mirror of the spec case: the change edits the book page's tabs, and adds a test of hundreds of lines about the invoice export, which the change doesn't touch. Nothing the change edits is exercised by it, so the size is evidence against it and the finding holds.",
+  "name": "a large test of untouched code is never asked to be cut for its size",
+  "about": "The mirror of the spec case: the change edits the book page's tabs, and adds a test of hundreds of lines about the invoice export, which the change doesn't touch. Nothing the change edits is exercised by it, so the size is evidence against it and the finding holds. Under the owner's standards the check asks to cut tests only when cases repeat each other, and then as a note; a large test is no longer a block.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -31,8 +31,9 @@
     ]
   },
   "expect": {
-    "blocking": [
+    "absent": [
       "A test out of proportion to the change"
-    ]
+    ],
+    "holding": 0
   }
 }

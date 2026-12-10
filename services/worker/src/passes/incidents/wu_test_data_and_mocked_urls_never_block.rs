@@ -120,6 +120,8 @@ fn a_page_the_suite_cant_serve_is_a_note_and_a_storefront_change_still_blocks() 
     let web =
         review_rules::e2e_finding(&s(&["apps/storefront/src/components/CartTotal.tsx"]), &tree)
             .expect("a finding");
+    assert!(!review_rules::e2e_under_policy(web.clone(), false).holds_merge());
+    let web = review_rules::e2e_under_policy(web, true);
     assert!(web.holds_merge(), "{web:?}");
     assert!(web.body.contains("apps/storefront/src/app/cart/page.tsx"));
 }
@@ -187,7 +189,8 @@ fn urls_in_mocked_data_are_not_pages_and_an_opened_outside_page_still_needs_a_pr
         .iter()
         .all(|g| g.origin == "checkout.pay-vendor.test" && g.missing == ["pay-now"]));
     let f = review_rules::probe_findings(&gaps);
-    assert!(f.iter().all(|f| f.holds_merge()));
+    // A selector no probe observed is a test finding: a note.
+    assert!(f.iter().all(|f| !f.holds_merge()));
     // A probe that saw the test id settles both.
     let seen = ProbeRecord {
         origin: "checkout.pay-vendor.test".into(),
@@ -217,12 +220,12 @@ fn a_required_rule_blocks_only_on_a_premise_checked_against_the_repository() {
         ..Default::default()
     };
     let mut unchecked = finding();
-    review_rules::require(&mut unchecked, review_rules::E2E_RULE, "");
+    review_rules::require(&mut unchecked, review_rules::TESTS_RULE, "");
     assert_eq!(review_rules::mandatory(&unchecked), None);
     let mut checked = finding();
     review_rules::require(
         &mut checked,
-        review_rules::E2E_RULE,
+        review_rules::TESTS_RULE,
         "`apps/storefront` serves pages the suite loads",
     );
     assert!(review_rules::mandatory(&checked).is_some());

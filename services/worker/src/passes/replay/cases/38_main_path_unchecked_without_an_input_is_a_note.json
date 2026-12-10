@@ -1,0 +1,58 @@
+{
+  "name": "an unchecked main path with no failing input is a note and with one is a block",
+  "about": "A possible break of the change's main path that nobody checked used to hold the merge as needing a check. It holds only when the review can name the input that fails; otherwise it is a note naming the check.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 10,
+        "severity": "high",
+        "category": "correctness",
+        "evidence": "unverified-concern",
+        "caused_by_diff": true,
+        "title": "Every order may price differently",
+        "body": "Every order goes through the discount and nothing ran it.",
+        "main_path": "every order priced",
+        "proof": ""
+      },
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "Every order with a zero total prices at zero",
+        "body": "`total - share` is wrong for a zero total.",
+        "main_path": "every order priced",
+        "proof": "",
+        "failing_input": "an order whose total is 0 prices at a negative amount"
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "Every order may price differently"
+    ],
+    "blocking": [
+      "Every order with a zero total prices at zero"
+    ],
+    "holding": 1
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "a component of a single app at the root, which serves the pages the suite opens, still needs its spec",
-  "about": "The mirror of the golden and error page cases: the repository is one web app at its root with an end-to-end suite, and the change alters a component the app's pages render with no spec in the suite. The root package serves a page, so the suite reaches it and the finding blocks by rule.",
+  "about": "The mirror of the golden and error page cases: the repository is one web app at its root with an end-to-end suite, and the change alters a component the app's pages render with no spec in the suite. The root package serves a page, so the suite reaches it and the finding blocks by rule. Under the owner's standards an end-to-end spec blocks only where the team turned Require tests on; this case turns it on.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -18,7 +18,8 @@
         "status": "modified",
         "patch": "@@ -8,6 +8,7 @@ export function CartTotal({cart}: Props) {\n   const subtotal = sum(cart.lines)\n+  const total = subtotal + tax(subtotal)\n   return (\n"
       }
-    ]
+    ],
+    "require_tests": true
   },
   "expect": {
     "blocking": [

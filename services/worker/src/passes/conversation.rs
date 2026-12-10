@@ -669,6 +669,22 @@ pub fn review_thread(
     (view, to, code)
 }
 
+/// A line CoderHelm adds to a thread of its own when the finding it is
+/// about changed weight (`review_standards::route`): there is no person to
+/// answer, so no composer. One thread per issue across runs.
+pub async fn update_own_thread(
+    gh: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    comment_id: u64,
+    body: &str,
+) -> Result<(), Error> {
+    gh.reply_to_review_comment(owner, repo, pr, comment_id, body)
+        .await
+        .map(|_| ())
+}
+
 /// A reply in a pull request's review thread, to a person's comment
 /// `comment_id`: `body` is the path's draft; the composer writes the reply
 /// from the thread, the diff under the comment and `facts`. The same reply

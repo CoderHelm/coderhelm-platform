@@ -1,0 +1,20 @@
+{
+  "name": "the gate drops only the e2e hold and keeps a real block",
+  "about": "Two holds, one on a missing end-to-end spec in a review that says none is needed, one a real failing input. Only the spec hold goes; the verdict stays a request for changes, and a sentence that says nothing blocks is removed.",
+  "case": "review_gate",
+  "input": {
+    "summary": "No e2e needed here. Nothing blocks the merge.",
+    "holding": [
+      "No end-to-end spec for a change a person sees (`app/page.tsx`)",
+      "`api/src/discount.py:11` The total divides by zero"
+    ]
+  },
+  "expect": {
+    "verdict": "REQUEST_CHANGES",
+    "holding": 1,
+    "dropped": 1,
+    "summary_lacks": [
+      "Nothing blocks the merge"
+    ]
+  }
+}

@@ -4246,7 +4246,9 @@ async fn run_once(
             &tree,
             &diff_files(&compare),
             &visible_reads,
-        ) {
+        )
+        .map(|f| super::review_rules::e2e_under_policy(f, cfg.require_tests))
+        {
             info!(
                 pr = msg.pr_number,
                 blocks = f.required.is_some(),
@@ -4584,6 +4586,46 @@ async fn run_once(
         live_job.verification(state, &msg, &off).await;
     }
 
+    // One thread per issue across runs (`review_standards`): a finding an
+    // earlier resolved thread or the description already answers is not
+    // raised again, and one an open thread is about updates that thread
+    // (a reply when its weight changed) instead of starting another.
+    let mut thread_updates: Vec<(u64, String)> = Vec::new();
+    let mut threaded: Vec<super::review_one_verdict::Key> = Vec::new();
+    {
+        use super::review_standards::{route, Route, ThreadView};
+        let views: Vec<ThreadView> = bot_threads
+            .iter()
+            .map(|t| ThreadView {
+                path: t.path.clone(),
+                body: t.body.clone(),
+                resolved: t.resolved,
+                said: t
+                    .replies
+                    .iter()
+                    .filter(|r| r.by_bot)
+                    .map(|r| r.body.clone())
+                    .collect(),
+            })
+            .collect();
+        findings.retain(|f| match route(f, &views, pr_body) {
+            Route::Post => true,
+            Route::Skip(why) => {
+                info!(pr = msg.pr_number, file = %f.file, title = %f.title, why = why.words(), "A finding already raised or answered is not raised again");
+                false
+            }
+            Route::Update { index, reply } => {
+                threaded.push(super::review_one_verdict::Key::of_finding(f));
+                if let (Some(r), Some(t)) = (reply, bot_threads.get(index)) {
+                    if t.root_id > 0 {
+                        thread_updates.push((t.root_id, r));
+                    }
+                }
+                true
+            }
+        });
+    }
+
     // Verdict: always APPROVE or REQUEST_CHANGES. Changes are requested for
     // what holds the merge: a verified defect (or a policy like required
     // tests), a question or an unconfirmed fact the change's correctness
@@ -4741,7 +4783,26 @@ async fn run_once(
         info!(pr = msg.pr_number, finding = %e.name, state = e.state.words(), why = %e.why, "Named as holding the merge, but not blocking at the head: left out");
     }
     output.summary = one.prose;
-    let mut final_verdict = super::review_verdict::Verdict::from_holding(one.holding);
+    // The consistency gate: a hold the review's own words deny (an
+    // end-to-end spec held on while it says none is needed) doesn't stand,
+    // and with nothing else holding the review approves
+    // (`review_standards`).
+    let gated = super::review_standards::gate(&output.summary, one.holding);
+    for name in &gated.dropped {
+        info!(pr = msg.pr_number, finding = %name, "A hold the review's own words deny was taken out before posting");
+        let key = super::review_one_verdict::Key::of_line(name);
+        for f in findings
+            .iter_mut()
+            .filter(|f| super::review_one_verdict::Key::of_finding(f).same(&key))
+        {
+            f.required = None;
+            super::review_policy::demote(
+                f,
+                "Advice, not a block: this review says no end-to-end spec is needed.",
+            );
+        }
+    }
+    let mut final_verdict = super::review_verdict::Verdict::from_holding(gated.holding);
     // A request for changes on someone's PR is a costly decision: the stop
     // judge sees the whole picture and either holds on a named correctness,
     // security or data-loss problem, or the review approves with the
@@ -4822,6 +4883,18 @@ async fn run_once(
         review_judged = Some(judged);
     }
     let verdict = final_verdict.event();
+    // What the review says never contradicts what it decided.
+    let (said, contradicted) = super::review_standards::reconcile_summary(verdict, &output.summary);
+    for s in &contradicted {
+        warn!(pr = msg.pr_number, sentence = %s, verdict, "A sentence of the review's summary said the opposite of its verdict; it was removed");
+    }
+    output.summary = said;
+    // The final check: what is posted agrees with itself.
+    let left =
+        super::review_standards::disagreements(verdict, final_verdict.holding(), &output.summary);
+    if !left.is_empty() {
+        warn!(pr = msg.pr_number, disagreements = ?left, "The review disagrees with itself after the gate");
+    }
     // The description this review leaves: CoderHelm's own PR gets its open
     // findings written into it.
     // Late notes ride along with a round that has work that holds; on their
@@ -4877,7 +4950,16 @@ async fn run_once(
     let hunks = review_agent::right_line_hunks(&compare);
     // Blockers first, everywhere the findings are listed.
     findings.sort_by_key(|f| super::review_severity::tier(f) as u8);
-    let postable = review_agent::to_postable(&findings, &changed, &hunks);
+    // A finding an open thread is already about is not posted again.
+    let new_findings: Vec<review_agent::Finding> = findings
+        .iter()
+        .filter(|f| {
+            let k = super::review_one_verdict::Key::of_finding(f);
+            !threaded.iter().any(|t| t.same(&k))
+        })
+        .cloned()
+        .collect();
+    let postable = review_agent::to_postable(&new_findings, &changed, &hunks);
     // The comments the review keeps close its activity.
     for f in &findings {
         activity.recorder().comment(&f.file, f.line, &f.title);
@@ -5201,6 +5283,22 @@ async fn run_once(
     for t in &fixed_threads {
         if let Err(e) = github.resolve_review_thread(&t.id).await {
             warn!(pr = msg.pr_number, thread = %t.id, error = %e, "Failed to resolve fixed thread");
+        }
+    }
+
+    // The open threads whose weight changed say so in the thread itself.
+    for (comment_id, reply) in &thread_updates {
+        if let Err(e) = super::conversation::update_own_thread(
+            &github,
+            &msg.repo_owner,
+            &msg.repo_name,
+            msg.pr_number,
+            *comment_id,
+            reply,
+        )
+        .await
+        {
+            warn!(pr = msg.pr_number, comment = comment_id, error = %e, "Could not update an open thread");
         }
     }
 
@@ -7742,6 +7840,7 @@ fn findings_record(findings: &[review_agent::Finding]) -> String {
                 "category": f.category,
                 "required": f.required.as_deref().unwrap_or(""),
                 "critical_path": f.critical_path.as_deref().unwrap_or(""),
+                "failing_input": f.failing_input.as_deref().unwrap_or(""),
                 "main_path": f.main_path.as_deref().unwrap_or(""),
                 "class_reason": super::review_severity::classify(f).reason(),
                 "severity_checked": check.is_some(),

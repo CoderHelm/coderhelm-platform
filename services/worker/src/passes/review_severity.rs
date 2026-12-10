@@ -323,6 +323,18 @@ pub fn blocking_kind(f: &Finding) -> Option<common::stop_judge::BlockCategory> {
     Some(K::Correctness)
 }
 
+/// What a category names of the owner's harm reasons: `Some(true)` security,
+/// `Some(false)` data loss, `None` neither.
+pub fn harm_kind(category: &str) -> Option<bool> {
+    if category_in(category, &["security"]) {
+        Some(true)
+    } else if category_in(category, DATA_CATEGORIES) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Whether the finding shows a security or data-loss defect: the model's
 /// `optional` can't make one of those a suggestion.
 fn shown_harm(f: &Finding) -> bool {
@@ -342,6 +354,12 @@ pub fn classify(f: &Finding) -> Class {
     // `optional` flag lifts it.
     if let Some(why) = super::review_rules::mandatory(f) {
         return Class::Blocks(why);
+    }
+    // The owner's standards: a rule, an unproven critical path or an
+    // unchecked main path holds the merge only with a failing input, a
+    // security issue, a failing check or a risk of data loss.
+    if super::review_rules::rule_without_reason(f) {
+        return Class::Note(NO_REASON);
     }
     if f.note_only.is_some() {
         return Class::Note("a policy made it a note");
@@ -407,6 +425,10 @@ pub fn classify(f: &Finding) -> Class {
         },
     )
 }
+
+/// Why a rule, a critical path or a main path without one of the four
+/// reasons is a note.
+const NO_REASON: &str = "it names none of the four reasons that block";
 
 /// Blocks only with a location in the change.
 fn located_and_shown(f: &Finding, why: &'static str) -> Class {
@@ -890,23 +912,18 @@ pub fn finalize(findings: &mut [Finding]) {
 pub const JUDGE_SYSTEM: &str = "You check the severity of code review findings that were posted \
      as non-blocking notes. You see each finding's text, the diff hunk it is on, the pull \
      request's stated goal and the team's written rules; you don't see the reviewer's reasoning. \
-     A finding BLOCKS the merge only when it is a correctness, security or data-loss problem \
-     that the finding shows with evidence (the code path, a test or CI result, a data query, or \
-     the documentation of the tool, API or platform involved: exit codes, status codes, vendor \
-     docs) at a location in the change. A finding also BLOCKS when it breaks a rule the team's \
-     written rules mark required (MUST, MUST NOT, NEVER, REQUIRED or ALWAYS in capitals), or \
-     when it is on a critical path (a header, hash or signature another system validates, \
-     auth, payments, data writes, a public contract, a deploy step) and nothing in the PR \
-     proves the change holds there (no test, no check). A finding also BLOCKS when it is a \
-     possible break of the change's main path (code that every request, search, write or run \
-     the change exists for goes through) that the finding couldn't settle and that neither the \
-     PR's tests nor its described verification exercise: unchecked state on the main path is a \
-     check to run before merge, not a note. Correctness includes a PR that doesn't achieve its \
+     A finding BLOCKS the merge only for one of four reasons: a correctness bug with a \
+     concrete failing input (a specific input and what goes wrong), a security issue, a failing \
+     check, or a risk of data loss, each shown with evidence (the code path, a test or CI \
+     result, a data query, or the documentation of the tool, API or platform involved: exit \
+     codes, status codes, vendor docs) at a location in the change. A broken team rule (even \
+     one written MUST, NEVER or ALWAYS), a critical path or main path nothing proves, scope and \
+     tests are notes unless one of the four reasons comes with them. Correctness includes a PR that doesn't achieve its \
      stated goal; data loss includes lost or stale writes, cursors or watermarks that skip \
      rows, duplicates and ordering that flips between runs. Likelihood and estimated impact \
      never make a shown defect non-blocking. Everything else is a note: style and naming, \
      optional improvements, a written team rule not followed with no defect shown, questions, \
-     a missing test where the team doesn't require tests, and concerns about an edge case or \
+     a missing test (a team's \"Require tests\" setting is decided elsewhere), tests that are large, and concerns about an edge case or \
      rare input resting on state nobody could check. Output ONLY a fenced ```json block: \
      {\"checks\":[{\"index\":<int>,\"blocking\":<bool>,\"reason\":\"one short sentence\"}]} \
      with one entry per finding.";
@@ -1358,7 +1375,7 @@ mod tests {
     #[test]
     fn the_judge_is_told_the_rubric() {
         for part in [
-            "BLOCKS the merge only when it is a correctness, security or data-loss",
+            "BLOCKS the merge only for one of four reasons",
             "at a location in the change",
             "style and naming",
             "optional improvements",
@@ -1443,8 +1460,13 @@ mod tests {
                 &changed,
             );
             finalize(&mut fs);
-            // Case 1: blocks whatever "optional" and "hardening" said, and
-            // names the check that settles it.
+            // Case 1: with no input named it is a note, whatever it says
+            // about "main path"; with one it blocks, and names the check.
+            assert!(!fs[0].holds_merge(), "require_tests={require_tests}");
+            assert_eq!(super::super::review_rules::mandatory(&fs[0]), None);
+            fs[0].failing_input =
+                Some("a search with a body sends it chunked and the server refuses it".into());
+            finalize(&mut fs);
             assert!(fs[0].holds_merge(), "require_tests={require_tests}");
             assert_eq!(
                 super::super::review_rules::mandatory(&fs[0]),
@@ -1452,7 +1474,7 @@ mod tests {
             );
             assert_eq!(
                 super::super::review_rules::mandatory_label(&fs[0]).as_deref(),
-                Some("Blocking (needs a check)")
+                Some("Blocking (main path, failing input)")
             );
             assert!(fs[0].body.contains(NEEDS_CHECK_LEAD), "{}", fs[0].body);
             assert!(fs[0].body.contains("every search with a body"));
@@ -1465,6 +1487,7 @@ mod tests {
         // The reviewer's own words for the check, when it gives them.
         let mut named = tunnel_review();
         named[0].main_path = Some("every search through the tunnel".into());
+        named[0].failing_input = Some("a search with a body through the tunnel".into());
         named[0].check =
             Some("run `cli search query` once through the tunnel and paste the result".into());
         finalize(&mut named);
@@ -1478,6 +1501,8 @@ mod tests {
         shown[0].evidence = Some("verified-defect".into());
         shown[0].basis = Some("documented".into());
         shown[0].source = Some("the server's docs: Content-Length is required".into());
+        shown[0].failing_input =
+            Some("a search with a body is refused for want of a length".into());
         assert_eq!(
             super::super::review_rules::mandatory_label(&shown[0]).as_deref(),
             Some("Blocking (main path)")

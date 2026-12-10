@@ -1,6 +1,6 @@
 {
   "name": "a large spec of the changed behaviour is never pushed back on for its size",
-  "about": "The test-size check held a pull request on an end-to-end spec many times the size of the change and asked to cut it. That spec, kept, was the one that caught a regression after merge. A test that exercises what the change edits (it names the changed component and opens its page) is the proof of the change: its size alone is advice. The mirror below is a large test of code the change never touched, which still blocks.",
+  "about": "The test-size check held a pull request on an end-to-end spec many times the size of the change and asked to cut it. That spec, kept, was the one that caught a regression after merge. A test that exercises what the change edits (it names the changed component and opens its page) is the proof of the change: its size alone is advice. The mirror below is a large test of code the change never touched, which still blocks. Under the owner's standards a test is never asked to be cut for its size, so the size finding is no longer raised at all.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -30,10 +30,8 @@
     ]
   },
   "expect": {
-    "notes": [
-      "A test out of proportion to the change"
-    ],
     "absent": [
+      "A test out of proportion to the change",
       "No end-to-end spec for a change a person sees"
     ],
     "holding": 0

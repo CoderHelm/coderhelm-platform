@@ -115,7 +115,12 @@ fn mocked_links_and_kept_lines_never_hold_and_the_change_still_does() {
     let gaps = review_probe::of_the_change(probe::unprobed(&files, &[], &own), &files);
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].missing, ["reviews-count"]);
-    let f = review_rules::probe_findings(&gaps);
+    let mut f = review_rules::probe_findings(&gaps);
+    // A selector no probe observed is a note; with an input that fails it
+    // holds (the owner's standards), and holds only for the change's line.
+    assert!(!f[0].holds_merge());
+    f[0].failing_input =
+        Some("the spec clicks a test id the page doesn't have and times out".into());
     assert!(f[0].holds_merge());
 
     // The change opens the outside page itself: every selector it uses there.
@@ -148,6 +153,8 @@ fn required_at(file: &str, line: u64) -> Finding {
     };
     let mut f = review_rules::probe_findings(&[gap]).remove(0);
     f.line = line;
+    f.failing_input =
+        Some("the spec waits on a test id the page doesn't have and times out".into());
     f
 }
 

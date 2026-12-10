@@ -1,0 +1,17 @@
+{
+  "name": "the summary never says changes are requested on an approval",
+  "about": "A review approved with notes, while its summary said it was requesting changes. The words that say the opposite of the verdict are removed before posting.",
+  "case": "review_gate",
+  "input": {
+    "summary": "The discount is correct. I am requesting changes on the helper name. The test covers the new path.",
+    "holding": []
+  },
+  "expect": {
+    "verdict": "APPROVE",
+    "holding": 0,
+    "dropped": 0,
+    "summary_lacks": [
+      "requesting changes"
+    ]
+  }
+}

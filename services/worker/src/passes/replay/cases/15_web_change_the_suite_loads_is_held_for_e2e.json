@@ -1,6 +1,6 @@
 {
   "name": "a web component the end-to-end suite loads still needs its spec",
-  "about": "The mirror of the admin app case: a change to a component of the web app, whose package serves the pages the suite opens, with no spec in the suite. The finding blocks by rule and names what shows the suite reaches it.",
+  "about": "The mirror of the admin app case: a change to a component of the web app, whose package serves the pages the suite opens, with no spec in the suite. The finding blocks by rule and names what shows the suite reaches it. Under the owner's standards an end-to-end spec blocks only where the team turned Require tests on; this case turns it on.",
   "case": "review_checks",
   "input": {
     "tree": [
@@ -22,7 +22,8 @@
         "status": "modified",
         "patch": "@@ -12,6 +12,12 @@ export function BookTabs({tabs}: Props) {\n   const [active, setActive] = useState(tabs[0]?.slug)\n+  useEffect(() => {\n+    const slug = new URLSearchParams(window.location.search).get('tab')\n+    if (slug && tabs.some((t) => t.slug === slug)) {\n+      setActive(slug)\n+    }\n+  }, [tabs])\n   return (\n"
       }
-    ]
+    ],
+    "require_tests": true
   },
   "expect": {
     "blocking": [

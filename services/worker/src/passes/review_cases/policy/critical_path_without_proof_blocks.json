@@ -1,5 +1,5 @@
 {
-  "description": "A change to the hash that signs uploads (a header the storage proxy checks). The reviewer traced it but nothing proves the encoding matches what the storage proxy computes, and it called the point optional. A critical path with no test or proof blocks; the same finding with a test as proof is a note.",
+  "description": "A change to the hash that signs uploads (a header the storage proxy checks). The reviewer traced it, nothing proves the encoding matches what the storage proxy computes, and it named the input that fails. A critical path with no test or proof blocks only with a concrete failing input (the owner's standards); the same finding with a test as proof is a note.",
   "steps": [
     {
       "push": {
@@ -33,7 +33,8 @@
               "critical_path": "the checksum header the storage proxy checks",
               "proof": "",
               "title": "Nothing shows the hash matches the bytes fetch sends",
-              "body": "sha256Hex hashes the JSON string with TextEncoder; fetch sends the same string as UTF-8. Nothing in the PR checks a non-ASCII body. Just a heads-up."
+              "body": "sha256Hex hashes the JSON string with TextEncoder; fetch sends the same string as UTF-8. Nothing in the PR checks a non-ASCII body. Just a heads-up.",
+              "failing_input": "a non-ASCII body: the header hash differs from the one the storage proxy computes and every such upload is refused"
             }
           ]
         }
@@ -96,7 +97,7 @@
     "body_contains": [
       [
         0,
-        "(Blocking (critical path, no proof))"
+        "(Blocking (critical path, failing input))"
       ]
     ],
     "body_lacks": [

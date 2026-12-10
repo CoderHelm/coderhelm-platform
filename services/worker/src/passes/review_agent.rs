@@ -105,6 +105,12 @@ pub struct Finding {
     /// finding blocks ([`super::review_rules::mandatory`]).
     #[serde(default)]
     pub critical_path: Option<String>,
+    /// The concrete input that makes the code fail, and what goes wrong
+    /// ("an order with zero lines divides by zero"). A critical-path or
+    /// main-path finding, or one that breaks a written rule, blocks only
+    /// with one ([`super::review_rules::block_reason`]).
+    #[serde(default)]
+    pub failing_input: Option<String>,
     /// The test, check or lookup that proves the critical path holds (or
     /// that settled a main-path risk either way).
     #[serde(default)]
@@ -609,7 +615,8 @@ pub const CRITICAL_PATH_RULE: &str = "CRITICAL PATHS: analyse critically and nev
      it, in a few words (\"the x-amz-content-sha256 header CloudFront validates\"), and `proof` \
      to the test, check or lookup that proves the change holds there (a test in the diff or the \
      repository, a CI check, a documented contract you read). Leave `proof` empty when nothing \
-     does: a critical path with no proof blocks the merge. Never set `critical_path` on style, \
+     does. A critical path nothing proves blocks the merge only when you also name a concrete \
+     failing input in `failing_input`; without one it is a note. Never set `critical_path` on style, \
      naming or wording. Write what you found as a fact with its consequence (\"every upload fails \
      once signing is enforced\"); never \"a suggestion only\", \"just a heads-up\" or \
      \"optional\" about something that can break production. ";
@@ -631,8 +638,8 @@ pub const MAIN_PATH_RULE: &str = "MAIN PATH: when you find something that could 
      result\"). Set `proof` when the PR's own tests or the description's verification already \
      exercise that exact path (a live check of an endpoint with no body doesn't cover requests \
      with one); leave it empty otherwise. A main-path risk with no proof holds the merge until \
-     the check is done: never post it as \"hardening\", \"a suggestion\" or `optional`, and \
-     never leave \"not verified\" as its last word. Speculation about an edge case, a rare \
+     the check is done only when you can name a concrete failing input in `failing_input`; \
+     without one it is a note that names the check, and never \"not verified\" as its last word. Speculation about an edge case, a rare \
      input or an unlikely environment is not a main path; leave `main_path` unset there. A \
      missing test is a \"tests\" finding, never a main-path risk. ";
 
@@ -1834,7 +1841,7 @@ pub fn review_system_prompt(
          \"one_shot\": <bool, true when the code runs once in production with no automatic retry or rollback>,\n    \
          \"defeats_goal\": <bool, true when the change doesn't achieve what its title or description says it does>, \"team_rule\": \"the written team or repository rule it breaks, quoted exactly\",\n    \
          \"optional\": <bool, true when the current code is correct and this is an optional improvement, false when the code as written is wrong>,\n    \
-         \"critical_path\": \"per CRITICAL PATHS: what depends on this code, in a few words; omit when it isn't on one\", \"proof\": \"the test, check or lookup that proves it holds there (or that settled a main-path risk); empty when nothing does\",\n    \
+         \"failing_input\": \"per BLOCKING: the concrete input that makes this code fail and what goes wrong; omit when you have none\", \"critical_path\": \"per CRITICAL PATHS: what depends on this code, in a few words; omit when it isn't on one\", \"proof\": \"the test, check or lookup that proves it holds there (or that settled a main-path risk); empty when nothing does\",\n    \
          \"main_path\": \"per MAIN PATH: the part of the change's main behaviour this possible break hits, in a few words; omit otherwise\", \"check\": \"per MAIN PATH: the one check that would settle it, when you couldn't\",\n    \
          \"exemption\": \"tests findings in a repo that requires tests only: docs | config | generated | tests | refactor, when one applies\",\n    \
          \"directive\": \"per PEOPLE'S DIRECTIVES: kind: the person's words, when the finding falls under one; omit otherwise\",\n    \
@@ -1854,9 +1861,9 @@ pub fn review_system_prompt(
          that in-place replacement: the full new text of every anchored line, nothing outside them. A fix that \
          moves code, or changes more than one place, gets NO suggestion; describe it in the body instead.\n\
          The verdict is always APPROVE or REQUEST_CHANGES, never a bare comment: the PR is \
-         approved unless a finding that blocks under WHAT BLOCKS, a required test, a failed \
-         check, a critical path with no proof, or a question or unconfirmed fact the change \
-         rests on is left; the verdict is computed from your findings, so give each one its true \
+         approved unless a finding that blocks under WHAT BLOCKS (one of its four reasons, or a \
+         missing test under \"Require tests\") is left; the verdict always matches your findings, \
+         and never says \"No e2e needed\" while holding on one; the verdict is computed from your findings, so give each one its true \
          severity and fields; preferences, \
          optional suggestions, external concerns and questions it doesn't rest on are posted \
          with the approval. So every reason to hold the merge MUST be a finding: a concern \
@@ -3027,19 +3034,23 @@ pub const CAPABILITIES_RULE: &str = "WHAT YOU CAN DO: you post the formal review
 /// store release) can't be met in CI and belong to the people shipping it.
 /// What may hold the merge (`review_policy` enforces it on the output).
 pub const BLOCKING_RULE: &str =
-    "WHAT BLOCKS: blocking is the default. A finding is a non-blocking note only when it is \
-     one of: (a) a style or naming preference you inferred yourself, not a written team or \
-     repository rule (category \"style\", \"naming\", \"logging\", \"convention\"); (b) an \
-     optional suggestion or improvement where the current code is correct (set `optional`: \
-     true); (c) a concern that truly depends on unknown external state you couldn't check \
-     (`basis`: \"external\"), on code that doesn't run once in production. Everything else \
-     requests changes, whatever severity you would give it: a defect verified by the code, \
-     tests or CI, a data query or documentation; a correctness or data issue; the PR missing \
-     its own goal; a broken team rule; a security issue. Set `optional`: false when the code \
-     as written is wrong. Also notes: follow-up work the PR description already tracks, or \
-     work outside this repository (set `tracked`: true); and anything the PR didn't cause, \
-     such as a check that fails on the base branch too or a problem in code the diff didn't \
-     touch (set `caused_by_diff`: false). Every note is checked again by an independent judge \
+    "WHAT BLOCKS: a finding holds the merge for exactly four reasons: (1) a correctness bug \
+     with a concrete failing input (set `failing_input` to the input and what goes wrong with \
+     it), (2) a security issue, (3) a failing check, (4) a risk of data loss. Everything else \
+     is a non-blocking note: style and naming, a preference, hardening, scope, wording, a \
+     written team rule broken (even one written MUST, NEVER or ALWAYS) when none of the four \
+     reasons comes with it, a critical path or a main path nothing proves when you have no \
+     failing input for it, and anything outside the diff. If the code is correct, approve; \
+     never hold an approval for something outside the diff. The team's \"Require tests\" \
+     setting is the one exception: when it is on, a missing test for a behavior change in \
+     the diff may block, and only that. A concern that truly depends on unknown external \
+     state you couldn't check (`basis`: \"external\") is a note, and so is an optional \
+     improvement where the current code is correct (set `optional`: true). Set `optional`: \
+     false when the code as written is wrong. Also notes: follow-up work the PR description \
+     already tracks, or work outside this repository (set `tracked`: true); and anything the \
+     PR didn't cause, such as a check that fails on the base branch too or a problem in code \
+     the diff didn't touch (set `caused_by_diff`: false). Never repeat a finding an earlier \
+     thread already raised or one the PR description already answers. Every note is checked again by an independent judge \
      with this rubric. RAISE EVERYTHING NOW: the first review of a commit must raise every \
      blocking finding it can; read the whole change before deciding. A later review blocks \
      only on lines changed since the previous review, or on something a person's reply made \
@@ -3052,8 +3063,7 @@ pub const BLOCKING_RULE: &str =
      ONE-SHOT PATHS: code that runs in production and that nothing retries or rolls back \
      automatically (instance startup and user data scripts, provisioning, migrations, deploy \
      and release steps, cron that runs once, writes to stored data) sets `one_shot`: true and \
-     is judged strictly: a failure there leaves the work half done in production with nothing to redo it, so even \
-     an unchecked concern there blocks, and a documented failure is never \"hardening\". \
+     is judged strictly: a failure there leaves the work half done in production with nothing to redo it, so a documented failure there is a risk of data loss and never \"hardening\". \
      THE PR'S OWN GOAL: read the title and description for what the PR says it fixes or \
      achieves, and compare. A finding that the change doesn't achieve it (the very problem it \
      sets out to remove still happens) sets `defeats_goal`: true and quotes the stated goal. \

@@ -1,0 +1,42 @@
+{
+  "name": "a missing test for a behavior change blocks where Require tests is on",
+  "about": "The team turned Require tests on and the change adds a discount behavior with no test. That is the one exception to the four reasons: the missing test holds the merge, and only that.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/discount.py",
+      "api/tests/test_discount.py"
+    ],
+    "ticket": "Apply a loyalty discount to an order.",
+    "description": "Applies the discount.",
+    "files": [
+      {
+        "path": "api/src/discount.py",
+        "status": "modified",
+        "patch": "@@ -10,3 +10,5 @@ def price(order):\n     total = order.total\n+    share = total / len(order.lines)\n+    return total - share\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/discount.py",
+        "line": 11,
+        "severity": "blocking",
+        "category": "tests",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "title": "The new discount has no test",
+        "body": "There is no test for the discount behavior this adds."
+      }
+    ],
+    "require_tests": true,
+    "instructions": ""
+  },
+  "expect": {
+    "blocking": [
+      "The new discount has no test"
+    ],
+    "holding": 1
+  }
+}
