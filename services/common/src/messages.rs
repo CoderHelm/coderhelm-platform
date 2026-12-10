@@ -519,7 +519,8 @@ impl WorkerMessage {
     }
 
     /// The usage feature every model call made while handling this message
-    /// is counted under (`crate::usage::feature`).
+    /// is counted under (`crate::usage::feature`). Every message names one:
+    /// none is [`crate::usage::feature::OTHER`], which a test holds.
     pub fn usage_feature(&self) -> &'static str {
         use crate::usage::feature as f;
         match self {
@@ -555,12 +556,27 @@ impl WorkerMessage {
             WorkerMessage::ToolProposals(_) => f::LIVE_SOURCES,
             WorkerMessage::AppMap(_) => f::APP_MAP,
             WorkerMessage::KnowledgeSync(_) => f::EMBEDDING,
-            WorkerMessage::BedrockSync(_) => f::OTHER,
+            WorkerMessage::BedrockSync(_) | WorkerMessage::KnowledgeSyncSweep => f::EMBEDDING,
             WorkerMessage::HiddenSuggest(_) => f::DATA_SOURCE,
-            WorkerMessage::HealthCheck(_)
-            | WorkerMessage::AwaitMerge(_)
+            WorkerMessage::CourseFacts(_) => f::NAVIGATOR,
+            WorkerMessage::AlertEpisodeCheck(_) => f::ALERT,
+            WorkerMessage::LogAutofix => f::LOG_ANALYSIS,
+            // Runs that go on by themselves.
+            WorkerMessage::RunWaiting(_)
+            | WorkerMessage::RoleReadsWait(_)
+            | WorkerMessage::AgentResumeSweep
+            | WorkerMessage::SelfHealSweep => f::RUN,
+            // A pull request after it opened: bringing its base in, writing
+            // its description again, its merge, its release and the check
+            // after it.
+            WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
-            | WorkerMessage::RelayRetry(_)
+            | WorkerMessage::HealthCheck(_)
+            | WorkerMessage::StackMerged(_)
+            | WorkerMessage::ChangeWaitCheck(_) => f::FEEDBACK,
+            // Records, deliveries and sweeps. They call no model today; one
+            // that starts to is counted here by name, never as unnamed.
+            WorkerMessage::RelayRetry(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::GraphIndex(_)
@@ -571,20 +587,10 @@ impl WorkerMessage {
             | WorkerMessage::UsageReconcile(_)
             | WorkerMessage::UsageRecord(_)
             | WorkerMessage::DlqCleanup
-            | WorkerMessage::KnowledgeSyncSweep
-            | WorkerMessage::AgentResumeSweep
-            | WorkerMessage::SelfHealSweep
-            | WorkerMessage::RunWaiting(_)
-            | WorkerMessage::RoleReadsWait(_)
-            | WorkerMessage::ChangeWaitCheck(_)
             | WorkerMessage::PrRecordsSync(_)
-            | WorkerMessage::StackMerged(_)
-            | WorkerMessage::LogAutofix
             | WorkerMessage::AwsPermissionsSweep
             | WorkerMessage::HybridNameCheck
-            | WorkerMessage::SupportSync
-            | WorkerMessage::CourseFacts(_)
-            | WorkerMessage::AlertEpisodeCheck(_) => f::OTHER,
+            | WorkerMessage::SupportSync => f::UPKEEP,
             WorkerMessage::PluginRun(_)
             | WorkerMessage::PluginPublish(_)
             | WorkerMessage::PluginSync(_)
@@ -605,6 +611,7 @@ impl WorkerMessage {
             WorkerMessage::MarkReady(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::RunWaiting(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::RoleReadsWait(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::ReleaseSteps(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             other => other.run_ref(),
         }
         .filter(|(_, r)| !r.is_empty())

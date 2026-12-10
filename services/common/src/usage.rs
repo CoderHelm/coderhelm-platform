@@ -17,7 +17,8 @@
 //! on the analytics table; runs keep their own per-run totals on the run item.
 //!
 //! Prices live in `model_prices.json` (USD per million tokens, from Anthropic's
-//! pricing page). They are internal: cost is stored and logged, never shown.
+//! pricing page). Cost is worked out per call when it is recorded; admins and
+//! owners see it under "Where tokens went", next to the prices it came from.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -79,8 +80,61 @@ pub mod feature {
     pub const REWARD_JUDGE: &str = "reward_judge";
     /// The app map's part descriptions (only new or changed parts).
     pub const APP_MAP: &str = "app_map";
+    /// Navigator: reading what a ticket's plan and pull request change.
+    pub const NAVIGATOR: &str = "navigator";
+    /// CoderHelm's own housekeeping: release checks of the model, records
+    /// and sweeps. Named so that a model call made there is never unnamed.
+    pub const UPKEEP: &str = "upkeep";
     /// A call made outside any known scope (still counted in every total).
+    /// Always CoderHelm's own bug: `model_call_sites` fails the build for one.
     pub const OTHER: &str = "other";
+
+    /// Every feature and the name people see for it. A test fails when a
+    /// constant above is missing here.
+    pub const LABELS: &[(&str, &str)] = &[
+        (RUN, "Ticket runs"),
+        (FEEDBACK, "PR follow-ups"),
+        (REVIEW, "PR reviews"),
+        (AGENT_ASK, "Team agent questions"),
+        (SKILL_SYNC, "Team agent sync"),
+        (ALERT, "Alerts"),
+        (SECURITY, "Security checks"),
+        (SECURITY_FIX, "Security fix runs"),
+        (ONBOARD, "Onboarding"),
+        (INFRA, "Infrastructure analysis"),
+        (CHAT, "Plan chat"),
+        (BRAIN, "Chat"),
+        (PLAN, "Plan tasks"),
+        (LOG_ANALYSIS, "Log analysis"),
+        (RELEASE_NOTES, "Release notes"),
+        (TESTS, "Test results"),
+        (LIVE_SOURCES, "Live sources"),
+        (DATA_SOURCE, "Data sources"),
+        (MEMORY, "Memory"),
+        (EMBEDDING, "Search embeddings"),
+        (PLUGIN, "Plugins"),
+        (SKILL_RUN, "Scheduled skills"),
+        (REWARD_JUDGE, "Reward judge"),
+        (APP_MAP, "App map"),
+        (NAVIGATOR, "Navigator"),
+        (UPKEEP, "Upkeep"),
+        (OTHER, "Other"),
+    ];
+
+    /// The name people see for a feature, or its key in words for one this
+    /// build doesn't know (a newer build's row).
+    pub fn label(feature: &str) -> String {
+        match LABELS.iter().find(|(k, _)| *k == feature) {
+            Some((_, l)) => (*l).to_string(),
+            None => {
+                let words = feature.replace('_', " ");
+                let mut c = words.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            }
+        }
+    }
 }
 
 tokio::task_local! {
@@ -563,7 +617,7 @@ pub fn tag_plugin(tag: &str) -> Option<&str> {
 // ── Prices ──────────────────────────────────────────────────────────────────
 
 /// USD per million tokens for one model.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct Rates {
     pub input: f64,
     pub output: f64,
@@ -572,11 +626,11 @@ pub struct Rates {
     pub cache_write_1h: f64,
     /// Higher prices for a request whose prompt (all input, cache included)
     /// is over `over_tokens` (Haiku 5.5).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_prompt: Option<LongPrompt>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct LongPrompt {
     pub over_tokens: u64,
     pub input: f64,
@@ -602,6 +656,28 @@ fn prices() -> &'static HashMap<String, Rates> {
             .map(|f| f.models)
             .unwrap_or_default()
     })
+}
+
+/// Where the prices come from and when they were last read there: the price
+/// file's own `source` and `checked`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct PriceList {
+    pub source: String,
+    pub checked: String,
+}
+
+/// The price list the dollars are worked out from.
+pub fn price_list() -> PriceList {
+    serde_json::from_str(PRICE_TABLE_JSON).unwrap_or(PriceList {
+        source: String::new(),
+        checked: String::new(),
+    })
+}
+
+/// A model's list prices, `None` when the table doesn't have it (its calls
+/// are then costed at [`most_expensive_rates`]).
+pub fn known_rates(model_id: &str) -> Option<Rates> {
+    prices().get(&normalize_model(model_id)).copied()
 }
 
 /// The canonical id of a model: lowercase, without a provider or region
@@ -1091,12 +1167,20 @@ pub const UNATTRIBUTED_CALLS: &str = "unattributed#calls";
 /// The attribute name of what one subject spent under one feature in an
 /// hour: `by#<feature>#<subject>#<field>`.
 pub fn subject_attr(feature: &str, subject: &str, field: &str) -> String {
-    let subject = subject.replace(['/', '#', ' '], "_");
-    format!("by#{}#{}#{field}", key_part(feature), key_part(&subject))
+    format!("by#{}#{}#{field}", key_part(feature), subject_key(subject))
 }
 
-/// The hourly row's update: the call's counters, the spend by subject, and
-/// the row's expiry.
+/// The attribute that keeps a subject's name as it was given (`by#` keys
+/// hold a reduced form): `who#<reduced>` = `pr_acme/web#7`.
+pub const SUBJECT_NAME_PREFIX: &str = "who#";
+
+/// A subject's reduced form: what [`subject_attr`] puts in its key.
+pub fn subject_key(subject: &str) -> String {
+    key_part(&subject.replace(['/', '#', ' '], "_"))
+}
+
+/// The hourly row's update: the call's counters, the spend by subject (and
+/// the subject's own name), and the row's expiry.
 pub fn hour_expression(
     rec: &CallRecord,
     recovered: bool,
@@ -1121,6 +1205,14 @@ pub fn hour_expression(
     }
     let expires = rec.at().timestamp() + HOUR_ROW_DAYS * 86_400;
     expr.push_str(" SET #hx = :hx");
+    if rec.billed_to == BilledTo::Team && !subject.is_empty() {
+        expr.push_str(", #hw = :hw");
+        names.insert(
+            "#hw".into(),
+            format!("{SUBJECT_NAME_PREFIX}{}", subject_key(&subject)),
+        );
+        values.insert(":hw".into(), AttributeValue::S(subject.clone()));
+    }
     names.insert("#hx".into(), "expires_at".into());
     values.insert(":hx".into(), AttributeValue::N(expires.to_string()));
     (expr, names, values)
@@ -1166,7 +1258,7 @@ pub fn record_expression(
         }
     }
     // A call made outside any feature scope is still counted everywhere,
-    // and counted here too, so the usage view can show it first.
+    // and counted here too, so it can be found and named.
     if rec.billed_to == BilledTo::Team && rec.feature == feature::OTHER {
         let cost = rec.usage.cost_usd(&rec.model);
         for (i, (attr, n)) in [
