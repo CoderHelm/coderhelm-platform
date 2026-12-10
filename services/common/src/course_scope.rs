@@ -39,6 +39,8 @@ pub struct Scope {
     pub left_out: usize,
     /// The read carried no sprint on any ticket, so none can be told apart.
     pub sprint_unreadable: bool,
+    /// The team's own sprint: what the page opens on with no sprint named.
+    pub team: Option<String>,
 }
 
 fn sprint_of(issue: &Value) -> Option<(String, String, String)> {
@@ -133,11 +135,40 @@ pub fn choose(
         .collect();
     Scope {
         left_out: issues.len() - keep.len(),
+        team: chosen.clone(),
         chosen,
         keep,
         options: ranked.into_iter().map(|r| r.0).collect(),
         sprint_unreadable: false,
     }
+}
+
+/// A sprint named by id reads only its own tickets, so the list of sprints is
+/// the team's own read's (`team`, from `choose` with no sprint named), the same
+/// whichever sprint is chosen. A chosen sprint the team's list lacks (a future
+/// one) is added from its own tickets (`chosen_issues`), and the team's own
+/// sprint stays marked.
+pub fn with_team_list(mut chosen: Scope, team: &Scope, chosen_issues: &[Value]) -> Scope {
+    let mut options = team.options.clone();
+    if let Some(id) = &chosen.chosen {
+        if !options.iter().any(|o| &o.id == id) {
+            let found = chosen_issues.iter().find_map(sprint_of);
+            options.push(SprintOption {
+                id: id.clone(),
+                name: found.as_ref().map(|f| f.1.clone()).unwrap_or_default(),
+                state: found.map(|f| f.2).unwrap_or_default(),
+                tickets: chosen_issues.len(),
+                worked: 0,
+            });
+        }
+        // The count of the chosen sprint is the read of it, never the list's.
+        if let Some(o) = options.iter_mut().find(|o| &o.id == id) {
+            o.tickets = chosen_issues.len();
+        }
+    }
+    chosen.options = options;
+    chosen.team = team.team.clone();
+    chosen
 }
 
 /// A kanban board is its in-progress columns: the tickets Jira puts in the
@@ -235,6 +266,36 @@ mod tests {
         ];
         let s = choose(&issues, &set(&[]), &set(&[]), Some("3"));
         assert_eq!(s.keep.len(), 2);
+    }
+
+    #[test]
+    fn the_list_of_sprints_is_the_same_whichever_sprint_is_chosen() {
+        let team_read = vec![
+            t("ACME-1", Some((3, "active"))),
+            t("ACME-2", Some((3, "active"))),
+            t("ACME-3", Some((4, "active"))),
+        ];
+        let team = choose(&team_read, &set(&["ACME-1"]), &set(&[]), None);
+        assert_eq!(team.team.as_deref(), Some("3"));
+        // Choosing sprint 4 reads only its tickets.
+        let four = vec![t("ACME-3", Some((4, "active")))];
+        let a = with_team_list(choose(&four, &set(&[]), &set(&[]), Some("4")), &team, &four);
+        let b = with_team_list(choose(&[], &set(&[]), &set(&[]), None), &team, &[]);
+        let ids = |s: &Scope| s.options.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&a), ids(&team));
+        assert_eq!(a.chosen.as_deref(), Some("4"));
+        assert_eq!(a.team.as_deref(), Some("3"));
+        assert_eq!(b.team.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn a_future_sprint_chosen_is_added_to_the_list() {
+        let team_read = vec![t("ACME-1", Some((3, "active")))];
+        let team = choose(&team_read, &set(&[]), &set(&[]), None);
+        let five = vec![t("ACME-9", Some((5, "future")))];
+        let s = with_team_list(choose(&five, &set(&[]), &set(&[]), Some("5")), &team, &five);
+        assert_eq!(s.options.len(), 2);
+        assert_eq!(s.team.as_deref(), Some("3"));
     }
 
     #[test]
