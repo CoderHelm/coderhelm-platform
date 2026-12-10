@@ -844,6 +844,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/app-map/file", get(routes::app_map::file))
         .route("/app-map/screen", get(routes::app_map::screen))
         .route("/app-map/search", get(routes::app_map::search))
+        .route("/app-map/usage", get(routes::app_map::usage))
         .route("/app-map/rebuild", post(routes::app_map::rebuild))
         // GitHub App installation
         .route(
@@ -929,6 +930,9 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         // Banners
         .route("/banners", get(routes::banners::list_banners))
+        // The dashboard's render crashes and unhandled rejections, logged
+        // as "Dashboard error" (no personal data, rate limited)
+        .route("/client-errors", post(routes::client_errors::report))
         // Account management
         .route("/account/reset", post(routes::api::reset_account))
         // User management

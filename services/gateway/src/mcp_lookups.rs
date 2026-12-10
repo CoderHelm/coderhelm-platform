@@ -1242,7 +1242,24 @@ async fn run_read(
                 &env.claims.team_id,
             )
             .await;
-            map_read(graph, reg, read)
+            let answer = map_read(graph, reg, read);
+            if let Ok((text, _)) = &answer {
+                // The use of the map is kept (`common::app_map_use`).
+                common::app_map_use::record_in_background(
+                    &env.state.dynamo,
+                    &env.state.config.settings_table_name,
+                    &env.claims.team_id,
+                    common::app_map_use::MapUse::lookup(
+                        common::app_map_use::agent::MCP,
+                        &read.lookup,
+                        &read.input,
+                        text,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .by(&env.claims.email, ""),
+                );
+            }
+            answer
         }
         _ => Err("That isn't a lookup apps may make.".into()),
     }

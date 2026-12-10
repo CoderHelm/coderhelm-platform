@@ -192,6 +192,31 @@ pub struct Mine {
     pub suggested: Option<SuggestedAccount>,
 }
 
+/// How many of the tickets the viewer's own pull requests, branches and
+/// titles name are assigned to each Jira account (account id, count).
+pub fn ticket_accounts(r: &TeamRead) -> Vec<(String, usize)> {
+    let login = r.viewer.login.to_ascii_lowercase();
+    if login.is_empty() {
+        return Vec::new();
+    }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for p in &r.records {
+        if p.author.eq_ignore_ascii_case(&login) {
+            keys.extend(crate::course_state::keys_of_pr(&p.title, &p.head_ref));
+        }
+    }
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    for i in r
+        .input
+        .raw
+        .iter()
+        .filter(|i| keys.contains(&i.key) && !i.assignee_id.is_empty())
+    {
+        *tally.entry(i.assignee_id.clone()).or_default() += 1;
+    }
+    tally.into_iter().collect()
+}
+
 /// The Jira account that holds most of the tickets the viewer's own pull
 /// requests are on: at least two, and more than half of those with an
 /// assignee. `None` when no account stands out.

@@ -920,6 +920,7 @@ Rules:
         &msg.run_id,
         format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
     )
+    .with_agent(common::app_map_use::agent::FOLLOW_UP)
     // The installation's maps: the app map and the contract index, so a
     // round a person asked for knows the other repositories it reaches.
     .load_map(state)

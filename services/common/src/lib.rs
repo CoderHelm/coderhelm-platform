@@ -16,6 +16,9 @@ pub mod agent_log;
 /// The app map: CoderHelm's adapter around the vendored Floorplan map
 /// (`vendor/floorplan`): storage, CoderHelm's overlays and lookups.
 pub mod app_map;
+/// How the app map has been used: the kept record of every lookup and the
+/// outcomes it caused, and the App map page's Usage tab.
+pub mod app_map_use;
 /// How Chat reads a diagnosis's live evidence first, cuts a long result with
 /// a note on reading the rest, and sends back an answer that stops short.
 pub mod chat_evidence;
@@ -252,6 +255,8 @@ pub mod red_reach;
 pub mod course_facts;
 /// Navigator's order rules, derived from facts with fixed rules and evidence.
 pub mod course_infer;
+/// Navigator's sprint forecast from the team's real pace of finished tickets.
+pub mod course_pace;
 /// Which tickets the Navigator page is about: the active sprint that holds the team's work, or a kanban board's in-progress columns.
 pub mod course_scope;
 /// Navigator's stuck detection, on the same signals as For you.

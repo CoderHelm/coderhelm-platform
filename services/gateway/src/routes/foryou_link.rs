@@ -264,6 +264,7 @@ pub async fn unlink(
     if let Some(a) = &account {
         release_account(&state, &claims.team_id, a, &user).await;
     }
+    super::foryou::forget(&state, &claims).await;
     info!(team_id = %claims.team_id, "For you: a person unlinked their Jira account");
     Ok(Json(json!({ "unlinked": account.is_some() })))
 }
@@ -327,54 +328,118 @@ pub async fn not_me(
                     StatusCode::INTERNAL_SERVER_ERROR
                 })?;
             release_account(&state, &claims.team_id, &account, &user).await;
-            super::foryou::forget(&state, &claims).await;
             info!(team_id = %claims.team_id, "For you: a person said Not me to an automatic Jira match");
             removed = true;
         }
     }
+    // The card they answered is in the kept answers: the next read is fresh.
+    super::foryou::forget(&state, &claims).await;
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
-/// GET /api/foryou/link/jira/search?q= : "Change". The site's Jira users
-/// CoderHelm has seen whose name contains the words or whose email is exactly
-/// the words (no partial probing of addresses), at most
-/// [`SEARCH_MAX`], each with the email shown only as its domain's first
-/// letters, never another person's full address. Takes the person's words
-/// and nothing about who is asking: the session decides that.
+/// GET /api/foryou/link/jira/search?q= : the picker. With no words (or one
+/// letter) it answers the best five guesses for this person, scored and each
+/// with its reason, so nobody types to find themselves. With words it
+/// narrows: the site's Jira users CoderHelm has seen whose name contains the
+/// words or whose email is exactly the words (no partial probing of
+/// addresses), at most [`SEARCH_MAX`], the best guesses first. Each shows its
+/// email only as its first letter and domain, never another person's full
+/// address. An account linked to another person is never listed; neither is
+/// one this person said "Not me" to. Takes the person's words and nothing
+/// about who is asking: the session decides that.
 pub async fn search(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Query(q): axum::extract::Query<SearchQuery>,
 ) -> Result<Json<Value>, StatusCode> {
     let words = q.q.trim().to_lowercase();
-    if words.chars().count() < 2 || words.len() > 80 {
+    if words.len() > 80 {
         return Ok(Json(json!({ "users": [] })));
     }
-    let me = linked_jira(&state, &claims.team_id, &user_of(&claims)).await;
-    let seen = seen_jira_users(&state, &claims.team_id).await;
-    let users: Vec<Value> = seen
+    let narrowed = words.chars().count() >= 2;
+    let ranked = ranked_for(&state, &claims, &[], 500).await;
+    let users: Vec<Value> = ranked
+        .candidates
         .iter()
-        .filter(|u| u.name.to_lowercase().contains(&words) || u.email.to_lowercase() == words)
-        // Taken by another person's own link: not offered. A match CoderHelm
-        // made is offered: a pick takes it.
-        .filter(|u| {
-            u.linked_method.is_empty()
-                || foryou::LinkMethod::parse(&u.linked_method).is_auto()
-                || me.as_deref() == Some(u.account_id.as_str())
+        .filter(|c| {
+            !narrowed
+                || c.name.to_lowercase().contains(&words)
+                || ranked
+                    .seen
+                    .iter()
+                    .any(|u| u.account_id == c.account_id && u.email.to_lowercase() == words)
         })
-        .take(SEARCH_MAX)
-        .map(|u| {
+        .take(if narrowed { SEARCH_MAX } else { SEARCH_TOP })
+        .map(|c| {
+            let email = ranked
+                .seen
+                .iter()
+                .find(|u| u.account_id == c.account_id)
+                .map(|u| u.email.as_str())
+                .unwrap_or("");
             json!({
-                "account_id": u.account_id,
-                "name": u.name,
-                "email_hint": email_hint(&u.email),
-                "current": me.as_deref() == Some(u.account_id.as_str()),
+                "account_id": c.account_id,
+                "name": c.name,
+                "email_hint": email_hint(email),
+                "current": ranked.own.as_deref() == Some(c.account_id.as_str()),
+                "reason": foryou::sentence(&c.reason),
+                "score": c.score,
+                "confident": c.score >= foryou::CONFIDENT,
             })
         })
         .collect();
-    Ok(Json(json!({ "users": users })))
+    // Said plainly when it is why an email never matched: Jira's events carry
+    // no email addresses unless the site shares them.
+    let emails_seen = ranked.seen.iter().any(|u| !u.email.trim().is_empty());
+    Ok(Json(json!({ "users": users, "emails_seen": emails_seen })))
 }
 
+/// The ranked guesses for a person: every signal CoderHelm has, scored.
+pub struct Ranked {
+    pub candidates: Vec<foryou::Candidate>,
+    pub seen: Vec<foryou::SeenJiraUser>,
+    pub own: Option<String>,
+}
+
+/// Ranks the site's Jira users for this person. `tickets` is how many of the
+/// tickets their pull requests name are assigned to each account (Navigator
+/// knows it; the picker alone does not).
+pub async fn ranked_for(
+    state: &AppState,
+    claims: &Claims,
+    tickets: &[(String, usize)],
+    limit: usize,
+) -> Ranked {
+    let user = user_of(claims);
+    let own = linked_jira(state, &claims.team_id, &user).await;
+    let seen = seen_jira_users(state, &claims.team_id).await;
+    let (prefs, _) = super::foryou::read_prefs(state, &claims.team_id, &user).await;
+    let name = super::run_close::profile_name(state, claims)
+        .await
+        .unwrap_or_default();
+    let signals = foryou::Signals {
+        email: &claims.email,
+        name: &name,
+        github_login: claims.github_login.as_deref().unwrap_or(""),
+        github_name: "",
+    };
+    let candidates = foryou::rank_candidates(
+        &seen,
+        &signals,
+        &prefs.identity_no,
+        tickets,
+        own.as_deref(),
+        limit,
+    );
+    Ranked {
+        candidates,
+        seen,
+        own,
+    }
+}
+
+/// How many are listed with nothing typed.
+pub const SEARCH_TOP: usize = 5;
 pub const SEARCH_MAX: usize = 20;
 
 #[derive(Deserialize)]
@@ -429,7 +494,17 @@ pub async fn pick(
     {
         Ok(()) => {
             super::foryou::forget(&state, &claims).await;
-            (StatusCode::OK, Json(json!({"linked": true})))
+            let name = seen
+                .iter()
+                .find(|u| u.account_id == account)
+                .map(|u| u.name.clone())
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(
+                    json!({"linked": true, "account_id": account, "name": name, "method": "manual"}),
+                ),
+            )
         }
         Err(LinkError::Taken) => (
             StatusCode::CONFLICT,
@@ -667,6 +742,7 @@ pub(crate) async fn link_with_code(
     match link(state, &team, &user, &account, foryou::LinkMethod::Code).await {
         Ok(()) => {
             info!(team_id = %team, "For you: a person linked their Jira account");
+            super::foryou::forget_user(state, &team, &user).await;
             let name = user_name(state, &team, &user).await;
             answer(
                 StatusCode::OK,

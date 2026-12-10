@@ -2690,6 +2690,21 @@ impl BrainTools<'_> {
         match self.map.as_mut() {
             Some(m) => {
                 let (text, _, failed) = m.cite(reg, name, input);
+                // The use of the map is kept (`common::app_map_use`).
+                let s = &self.run.state;
+                common::app_map_use::record_in_background(
+                    &s.dynamo,
+                    &s.config.settings_table_name,
+                    &self.run.team_id,
+                    common::app_map_use::MapUse::lookup(
+                        common::app_map_use::agent::CHAT,
+                        name,
+                        input,
+                        &text,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .by(&self.run.user_email, &self.run.scope.chat_id),
+                );
                 (
                     text,
                     if failed {
