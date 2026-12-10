@@ -22,6 +22,7 @@ const {
   labelSteps,
   projectKeys,
   teamSprintJql,
+  PACE_LOOKBACK_DAYS,
   paceJql,
   paceOf,
   openSprintProbeJql,
@@ -246,6 +247,7 @@ async function teamSprintHandler(req) {
   let kind = wanted;
   let jql = teamSprintJql(projects, kind, req.sprint_id);
   if (!jql) return json(200, { issues: [], team_sprint: { found: false, why: "the sprint id was not a number" } });
+  const bySprint = req.sprint_id !== undefined && req.sprint_id !== null && req.sprint_id !== "" && req.sprint_id !== "active";
   let read = await searchBounded(jql, ids);
   if (!read.ok) {
     return json(200, { issues: [], team_sprint: { found: false, why: `Jira answered ${read.status} to the sprint search` } });
@@ -253,7 +255,6 @@ async function teamSprintHandler(req) {
   // The board is read only when the projects have no open sprint. An open
   // sprint with nothing left to do (all Done, or not filled yet), or a sprint
   // asked for by id, is an empty sprint, never the whole backlog.
-  const bySprint = req.sprint_id !== undefined && req.sprint_id !== null && req.sprint_id !== "" && req.sprint_id !== "active";
   if (auto && !bySprint && read.issues.length === 0 && !(await hasOpenSprint(projects, ids))) {
     kind = "kanban";
     jql = teamSprintJql(projects, kind, null);
@@ -308,7 +309,11 @@ async function paceHandler(req) {
       break;
     }
   }
-  return json(200, { issues: [], team_sprint: { found: true, pace: { sprints: paceOf(raws, ids.sprint), truncated } } });
+  // How far back the read went: the look-back, or less when pages ran out
+  // (newest first, so the last issue is the oldest).
+  const last = raws.length ? Date.parse((raws[raws.length - 1].fields || {}).resolutiondate || "") || 0 : 0;
+  const from = Math.max(Date.now() - PACE_LOOKBACK_DAYS * 86400000, truncated ? last : 0);
+  return json(200, { issues: [], team_sprint: { found: true, pace: { sprints: paceOf(raws, ids.sprint, from), truncated } } });
 }
 
 /**

@@ -9,5 +9,7 @@
   { "since": "7.1.0", "feature": "Link my CoderHelm account", "commit": "29dc1560" },
   { "since": "7.1.0", "feature": "Give to CoderHelm from For you", "commit": "29dc1560" },
   { "since": "7.2.0", "feature": "team sprint and board for Navigator", "commit": "0e5ef856" },
-  { "since": "7.2.0", "feature": "Blocks links for Navigator", "commit": "0e5ef856" }
+  { "since": "7.2.0", "feature": "Blocks links for Navigator", "commit": "0e5ef856" },
+  { "since": "7.21.0", "feature": "tickets added to a sprint for Navigator" },
+  { "since": "7.21.0", "feature": "each team's own pace for Navigator" }
 ]

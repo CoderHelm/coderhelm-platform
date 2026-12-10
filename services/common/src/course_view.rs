@@ -34,6 +34,8 @@ pub struct RawItem {
     pub points: Option<f64>,
     pub blocks: Vec<String>,
     pub blocked_by: Vec<String>,
+    /// When it was put in its sprint, 0 when Jira's changelog didn't say.
+    pub joined_at: i64,
 }
 
 /// One of the team's runs, as far as Navigator reads it.
@@ -99,9 +101,12 @@ pub struct Input {
     /// What the team finished in its last closed sprints, from Jira's own
     /// record (`None`: not read, the forecast then says so).
     pub pace: Option<Vec<crate::course_pace::PastSprint>>,
-    /// How many tickets the whole sprint holds, when `raw` is only a part of
-    /// it (a person's own view); 0 when `raw` is all of it.
-    pub sprint_tickets: usize,
+    /// How many unfinished tickets the whole sprint holds, when `raw` is only
+    /// a part of it (a person's own view); 0 when `raw` is all of it.
+    pub sprint_open: usize,
+    /// The sprint's finished tickets aren't here yet: what is done isn't
+    /// known then, so neither a count of it nor a forecast is given.
+    pub done_missing: bool,
 }
 
 // ── Stage ───────────────────────────────────────────────────────────────────
@@ -466,19 +471,29 @@ pub fn build_with(
                     .map(|s| s.reason.clone()),
             })
             .collect();
-        let whole = if input.sprint_tickets > 0 {
-            input.sprint_tickets
+        let open = pace_items.iter().filter(|i| !finished(i.stage)).count();
+        let share = if input.sprint_open > open {
+            open as f64 / input.sprint_open as f64
         } else {
-            pace_items.len()
-        };
-        let share = if whole == 0 {
             1.0
-        } else {
-            pace_items.len() as f64 / whole as f64
         };
-        let end = input.sprint.as_ref().map(|s| s.end).unwrap_or(0);
-        let pace =
-            crate::course_pace::forecast(&pace_items, input.pace.as_deref(), share, now, end);
+        let dates = input.sprint.as_ref().map_or((0, 0), |s| (s.start, s.end));
+        let past = input.pace.as_deref().map(|p| {
+            let name = input.sprint.as_ref().map_or("", |s| s.name.as_str());
+            crate::course_pace::same_team(p, name)
+        });
+        let mut pace =
+            crate::course_pace::forecast(&pace_items, past.as_deref(), share, now, dates);
+        pace["done_read"] = json!(!input.done_missing);
+        if input.done_missing {
+            for k in ["done", "likely_done", "range"] {
+                pace[k] = Value::Null;
+            }
+            pace["at_risk"] = json!([]);
+            pace["pace"] = json!({"state": "thin"});
+            pace["basis"] = json!("Done tickets aren't counted yet, so there is no forecast.");
+        }
+        pace["added"] = added(input);
         if let (Some(f), Some(p)) = (forecast.as_object_mut(), pace.as_object()) {
             for (k, v) in p {
                 f.insert(k.clone(), v.clone());
@@ -569,6 +584,22 @@ fn stage_counts(items: &[ItemFact]) -> BTreeMap<&'static str, u32> {
         *m.entry(it.stage.as_str()).or_default() += 1;
     }
     m
+}
+
+/// What was put in the sprint after it started (the scope that grew), or null
+/// when Jira's changelog said when for no ticket.
+fn added(input: &Input) -> Value {
+    let start = input.sprint.as_ref().map_or(0, |s| s.start);
+    if start == 0 || input.raw.iter().all(|r| r.joined_at == 0) {
+        return Value::Null;
+    }
+    let late: Vec<&RawItem> = input.raw.iter().filter(|r| r.joined_at > start).collect();
+    let points: f64 = late.iter().filter_map(|r| r.points).sum();
+    json!({
+        "tickets": late.len(),
+        "points": if points > 0.0 { json!(points) } else { Value::Null },
+        "keys": late.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+    })
 }
 
 fn finished(s: Stage) -> bool {
@@ -1447,6 +1478,7 @@ mod tests {
         let mon = 1_791_158_400;
         (0..n as i64)
             .map(|k| crate::course_pace::PastSprint {
+                name: format!("Sprint {k}"),
                 start: mon + k * 14 * 86_400,
                 end: mon + (k * 14 + 13) * 86_400,
                 done: 26,
@@ -1488,7 +1520,37 @@ mod tests {
         assert!(f["basis"]
             .as_str()
             .unwrap()
-            .starts_with("From the last 3 sprints"));
+            .contains("the team's pace over its last 3 sprints"));
+    }
+
+    #[test]
+    fn with_the_finished_tickets_unread_nothing_says_how_many_are_done() {
+        let raws: Vec<RawItem> = (1..=20).map(|n| raw(&format!("ACME-{n}"), "new")).collect();
+        let mut i = input(raws);
+        i.pace = Some(past(3));
+        i.done_missing = true;
+        let f = build(&i, &NoBrain, NOW)["forecast"].clone();
+        for k in ["done", "likely_done", "range"] {
+            assert!(f[k].is_null(), "{k}: {f}");
+        }
+        assert_eq!(f["total"], 20);
+        assert_eq!(f["at_risk"], json!([]));
+        assert_eq!(f["done_read"], false);
+        assert!(f["basis"].as_str().unwrap().contains("aren't counted yet"));
+    }
+
+    #[test]
+    fn what_joined_after_the_sprint_started_is_named_and_unknown_is_not_zero() {
+        let mut i = input(vec![raw("ACME-1", "new"), raw("ACME-2", "new")]);
+        let start = i.sprint.as_ref().unwrap().start;
+        assert!(build(&i, &NoBrain, NOW)["forecast"]["added"].is_null());
+        i.raw[0].joined_at = start - 60;
+        i.raw[1].joined_at = start + 86_400;
+        i.raw[1].points = Some(3.0);
+        assert_eq!(
+            build(&i, &NoBrain, NOW)["forecast"]["added"],
+            json!({"tickets": 1, "points": 3.0, "keys": ["ACME-2"]})
+        );
     }
 
     #[test]

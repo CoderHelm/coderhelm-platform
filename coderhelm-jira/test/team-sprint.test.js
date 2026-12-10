@@ -12,6 +12,7 @@ const {
   teamSprintJql,
   paceJql,
   paceOf,
+  sprintSinceOf,
   blockLinksOf,
   statusSinceOf,
   teamIssueOf,
@@ -355,19 +356,84 @@ test("finished counts are per closed sprint, by when the issue was resolved", ()
   assert.equal(rows[0].end - rows[0].start, 13 * DAY / 1000);
 });
 
-test("only the newest three sprints are kept, and a sprint with no dates is skipped", () => {
+test("the newest sprints come first, named, and one with no dates is skipped", () => {
   const sprints = [1, 2, 3, 4].map((n) => sprintOf(n, n * 3, n * 3 + 2));
   const rows = paceOf([finished(5, sprints), finished(6, [{ id: 9, state: "closed" }])], "customfield_10020");
-  assert.deepEqual(rows.map((r) => r.id), [4, 3, 2]);
+  assert.deepEqual(rows.map((r) => r.id), [4, 3, 2, 1]);
+  // The name tells one team's sprints from another's in the same project.
+  assert.equal(rows[0].name, "ACME Sprint 4");
+});
+
+test("a sprint only part of which was read is left out, not counted low", () => {
+  const rows = paceOf([finished(20, [sprintOf(1, 1, 14), sprintOf(2, 15, 28)])], "customfield_10020", Date.UTC(2026, 9, 5));
+  assert.deepEqual(rows.map((r) => r.id), [2]);
+});
+
+test("when an issue joined the sprint is read from its changelog", () => {
+  const moved = (created, from, to) => ({ created, items: [{ field: "Sprint", from, to }] });
+  const raw = (histories, extra = {}) => ({ fields: { created: "2026-11-20T10:00:00.000+0000" }, changelog: { histories, ...extra } });
+  // Carried from sprint 40 into 41, then 42 added beside it.
+  const joined = raw([moved("2026-12-03T09:00:00.000+0000", "40", "40, 41"), moved("2026-12-05T09:00:00.000+0000", "40, 41", "40, 41, 42")]);
+  assert.equal(sprintSinceOf(joined, 41), "2026-12-03T09:00:00.000+0000");
+  // 41 is not 4, and 4 is in nothing.
+  assert.equal(sprintSinceOf(joined, 4), "");
+  // Created in the sprint: no change was ever written.
+  assert.equal(sprintSinceOf(raw([]), 41), "2026-11-20T10:00:00.000+0000");
+  // A changelog that was cut short, or none at all, says nothing.
+  assert.equal(sprintSinceOf(raw([], { total: 120 }), 41), "");
+  assert.equal(sprintSinceOf({ fields: { created: "2026-11-20T10:00:00.000+0000" } }, 41), "");
 });
 
 test("the pace read answers the finished counts and says when it was cut short", async () => {
-  const a = sprintOf(1, 1, 14);
-  const { api, calls } = fakeJira((path) => (path === "/rest/api/3/field" ? { json: FIELDS } : { json: { issues: [finished(3, [a])], isLast: true } }));
+  // Dated from today: a sprint from before the look-back is left out.
+  const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
+  const a = { id: 1, name: "ACME Sprint 1", state: "closed", startDate: ago(30), endDate: ago(16), completeDate: ago(16) };
+  const done = { fields: { resolutiondate: ago(20), customfield_10020: [a] } };
+  const { api, calls } = fakeJira((path) => (path === "/rest/api/3/field" ? { json: FIELDS } : { json: { issues: [done], isLast: true } }));
   const release = loadRelease(api);
   const res = parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true } }));
   assert.equal(res.team_sprint.found, true);
   assert.equal(res.team_sprint.pace.truncated, false);
   assert.equal(res.team_sprint.pace.sprints[0].done, 1);
   assert.deepEqual(calls.filter((c) => c.path.endsWith("search/jql"))[0].body.fields, ["resolutiondate", "customfield_10020"]);
+});
+
+// A site gets this app before its CoderHelm server is updated, so everything an
+// older server reads stays where it was; new fields only come beside it.
+test("a server from before this version still finds every field it reads", async () => {
+  const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
+  const open = { id: 41, name: "Sprint 41", state: "active", startDate: ago(5), endDate: ago(-9) };
+  const raw = {
+    key: "ACME-12",
+    fields: {
+      summary: "Show delivery windows",
+      status: { name: "In Progress", statusCategory: { key: "indeterminate" } },
+      assignee: { accountId: "557058:a1", displayName: "Dana Ortiz" },
+      customfield_10020: [open],
+      issuelinks: [],
+      created: ago(20),
+    },
+    changelog: { histories: [] },
+  };
+  const closed = Array.from({ length: 14 }, (_, n) => ({ id: n + 1, name: `ACME Sprint ${n + 1}`, state: "closed", startDate: ago(110 - n * 7), endDate: ago(104 - n * 7), completeDate: ago(104 - n * 7) }));
+  const pastIssues = closed.map((s, n) => ({ fields: { resolutiondate: ago(107 - n * 7), customfield_10020: [s] } }));
+  const { api } = fakeJira((path, _method, body) => {
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    const pace = String((body && body.jql) || "").includes("closedSprints");
+    return { json: { issues: pace ? pastIssues : [raw], isLast: true } };
+  });
+  const release = loadRelease(api);
+  const board = parsed(await call(release, { team_sprint: { projects: ["ACME"] } }));
+  assert.equal(board.team_sprint.found, true);
+  assert.equal(board.issues.length, 1);
+  for (const k of ["key", "summary", "status", "status_category", "assignee", "assignee_id", "description", "points", "status_since", "sprint", "blocks", "blocked_by"]) {
+    assert.ok(k in board.issues[0], `the ticket's ${k}`);
+  }
+  const { pace } = parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true } })).team_sprint;
+  assert.equal(typeof pace.truncated, "boolean");
+  assert.equal(pace.sprints.length, 12);
+  for (const s of pace.sprints) {
+    for (const k of ["start", "end", "done"]) assert.equal(typeof s[k], "number", `a past sprint's ${k}`);
+    assert.ok(s.end > s.start);
+  }
 });

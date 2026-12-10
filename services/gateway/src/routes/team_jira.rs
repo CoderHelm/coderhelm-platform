@@ -19,6 +19,10 @@
 //! changing it or saying "Not me" shows the right tickets on the very next
 //! read.
 //!
+//! The open sprint's read holds only unfinished tickets. One sprint read by
+//! its id holds the finished ones too, so Navigator's "done" comes from that
+//! second kept board ([`peek`]), which no request ever waits for.
+//!
 //! When a read lands and what it holds differs from what was kept, what is
 //! built from it (Navigator's answers, For you's pages and stuck work) is
 //! marked, so the next look builds them again from the new board.
@@ -42,8 +46,12 @@ pub const FRESH_SECS: i64 = 30;
 pub const COLD_WAIT: Duration = Duration::from_secs(6);
 /// The longest one call to the Jira app may take (it runs in the background).
 const CALL_BUDGET: Duration = Duration::from_secs(12);
-/// A kept board older than this is not shown (the table drops it too).
-const SHOWN_SECS: i64 = 6 * 3600 - 120;
+/// A kept board older than this is not shown (the table drops it too). Long
+/// enough for a weekend: the first person on Monday gets Friday's board at
+/// once, with its age, and the new one a moment later, instead of a wait.
+const SHOWN_SECS: i64 = store::LONG_EXPIRE_SECS - 120;
+/// After a read failed, how long until a page stops saying it is being read.
+const FAILED_QUIET_SECS: i64 = 300;
 
 /// The team's sprint as the Jira app sent it.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +121,8 @@ fn now() -> i64 {
 }
 
 static MEM: LazyLock<Mutex<HashMap<String, Arc<Board>>>> = LazyLock::new(Default::default);
+/// When a background read last failed, by its key.
+static FAILED: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 /// Refreshes asked for while one was running: the running one goes again.
 static AGAIN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
@@ -285,9 +295,14 @@ pub fn refresh_in_background(
     let again_key = key.clone();
     let started = store::spawn_once(format!("team-board#{key}"), async move {
         loop {
-            if let Err(Missing::Failed(why)) =
-                refresh_now(&state, &team, &app, &projects, sprint.as_deref()).await
-            {
+            let read = refresh_now(&state, &team, &app, &projects, sprint.as_deref()).await;
+            if let Ok(mut f) = FAILED.lock() {
+                match &read {
+                    Ok(_) => f.remove(&again_key),
+                    Err(_) => f.insert(again_key.clone(), now()),
+                };
+            }
+            if let Err(Missing::Failed(why)) = read {
                 warn!(
                     team = team.as_str(),
                     why = why.as_str(),
@@ -362,6 +377,38 @@ pub async fn read(
             "Jira didn't answer in time. The rest of CoderHelm is fine; reload in a moment.".into(),
         )),
     }
+}
+
+/// The kept board of one sprint by its id, and whether a first read of it is
+/// on its way. Never waits: with nothing kept it starts the read and says so,
+/// and the page looks again. A read that keeps failing is not "on its way".
+pub async fn peek(
+    state: &Arc<AppState>,
+    team: &str,
+    app: &JiraApp,
+    projects: &[String],
+    sprint: &str,
+    force: bool,
+) -> (Option<Arc<Board>>, bool) {
+    let key = read_key(projects, Some(sprint));
+    let t = now();
+    let board = newest(state, team, &key)
+        .await
+        .filter(|b| t - b.at < SHOWN_SECS);
+    if force
+        || board
+            .as_ref()
+            .is_none_or(|b| b.dirty || t - b.at >= FRESH_SECS)
+    {
+        refresh_in_background(state, team, app, projects, Some(sprint));
+    }
+    let failed = FAILED
+        .lock()
+        .ok()
+        .and_then(|f| f.get(&mem_key(team, &key)).copied())
+        .is_some_and(|at| t - at < FAILED_QUIET_SECS);
+    let reading = board.is_none() && !failed;
+    (board, reading)
 }
 
 /// A Jira event: the team's sprint is read again now, in the background, for

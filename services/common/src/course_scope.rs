@@ -43,6 +43,35 @@ pub struct Scope {
     pub team: Option<String>,
 }
 
+impl Scope {
+    /// Counts `n` more tickets in the sprint `id` of the list (the finished
+    /// ones its own read adds).
+    pub fn count_more(&mut self, id: &str, n: usize) {
+        if let Some(o) = self.options.iter_mut().find(|o| o.id == id) {
+            o.tickets += n;
+        }
+    }
+}
+
+/// Adds the finished tickets of `whole` (the same sprint, read by its id) that
+/// `open` (its unfinished ones) lacks, and says how many. A ticket both hold
+/// stays as `open` has it.
+pub fn add_finished(open: &mut Vec<Value>, whole: &[Value]) -> usize {
+    let have: BTreeSet<String> = open
+        .iter()
+        .filter_map(|i| i["key"].as_str().map(str::to_string))
+        .collect();
+    let before = open.len();
+    open.extend(
+        whole
+            .iter()
+            .filter(|i| i["status_category"].as_str() == Some("done"))
+            .filter(|i| i["key"].as_str().is_some_and(|k| !have.contains(k)))
+            .cloned(),
+    );
+    open.len() - before
+}
+
 fn sprint_of(issue: &Value) -> Option<(String, String, String)> {
     let s = issue.get("sprint").filter(|s| s.is_object())?;
     let id = match &s["id"] {
@@ -187,6 +216,26 @@ mod tests {
     }
     fn set(k: &[&str]) -> BTreeSet<String> {
         k.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_finished_tickets_join_the_open_ones_and_the_sprints_count() {
+        let done = |k: &str| serde_json::json!({"key": k, "status_category": "done"});
+        let mut open = vec![
+            t("A-1", Some((41, "active"))),
+            t("A-2", Some((41, "active"))),
+        ];
+        // A-2 was reopened after the sprint's own read: the open read stands.
+        let n = add_finished(
+            &mut open,
+            &[t("A-1", Some((41, "active"))), done("A-2"), done("A-3")],
+        );
+        assert_eq!(n, 1);
+        let keys: Vec<&str> = open.iter().filter_map(|i| i["key"].as_str()).collect();
+        assert_eq!(keys, ["A-1", "A-2", "A-3"]);
+        let mut scope = choose(&open[..2], &set(&[]), &set(&[]), None);
+        scope.count_more("41", n);
+        assert_eq!(scope.options[0].tickets, 3);
     }
 
     #[test]
