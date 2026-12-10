@@ -751,6 +751,16 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 holds = settled.holds,
                 "Stale waits released"
             );
+            // Waits past their deadline move to their next step (a conflict
+            // tried again, a review asked for again, a person reminded,
+            // the team told); before the watch, which does what the
+            // cleared marks ask.
+            let moved = passes::wait_deadline::sweep(&state).await;
+            info!(
+                retried = moved.retried,
+                messages = moved.messages,
+                "Waits past their deadline moved on"
+            );
             // Finished runs' pull requests: a conflict with a moved base,
             // checks that went red later, a reviewer verdict missing on the
             // head, a merge whose deploy nobody watches. Each is picked

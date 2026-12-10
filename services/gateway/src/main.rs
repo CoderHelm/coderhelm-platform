@@ -451,6 +451,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/search", get(routes::search::search))
         .route("/runs", get(routes::api::list_runs))
+        .route("/runs/waits", get(routes::run_waits::list_open_waits))
         // A person starts a run on a ticket from outside its tracker (a
         // connected app's start_run).
         .route("/runs/start", post(routes::run_start::start_run))

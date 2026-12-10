@@ -110,6 +110,7 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "viewer",
         handlers: &[
             "api::list_runs",
+            "run_waits::list_open_waits",
             "search::search",
             "api::get_run",
             "api::get_run_traces",
