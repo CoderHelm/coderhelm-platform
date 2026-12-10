@@ -145,7 +145,7 @@ fn clean_sprint(s: &Option<String>) -> Result<Option<String>, Refusal> {
 // ── The team's Jira projects and the Jira app ───────────────────────────────
 
 /// The projects the team enabled: key and name.
-async fn team_projects(state: &AppState, team: &str) -> Vec<(String, String)> {
+pub(super) async fn team_projects(state: &AppState, team: &str) -> Vec<(String, String)> {
     let Ok(out) = state
         .dynamo
         .query()
@@ -185,7 +185,6 @@ enum Read {
     Ok {
         issues: Vec<Value>,
         kind: String,
-        sprint: Option<Value>,
         truncated: bool,
     },
     Old,
@@ -212,31 +211,20 @@ async fn ask(app: &super::chat_work_tickets::JiraApp, body: Value) -> Result<Val
         .ok_or_else(|| Read::Failed("Jira's app sent something unreadable".into()))
 }
 
-/// How long Jira's board is served as it is, and how long it is served while a
-/// fresh read runs behind it (seconds), and the longest the page waits for
-/// Jira when nothing is kept to show.
-const BOARD_FRESH_SECS: i64 = 20;
-const BOARD_STALE_SECS: i64 = 300;
-const BOARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
-/// The same for a finished answer. A kept answer is shown, with its age,
-/// for as long as the table keeps it usable (`foryou_cache::USABLE_SECS`)
-/// while a new one is made behind it: a cold open never waits for the board.
+/// How long a finished answer is served as it is, and how long it is served
+/// while a new one is made behind it (seconds). A kept answer is shown, with
+/// its age, for as long as the table keeps it usable
+/// (`foryou_cache::USABLE_SECS`) while a new one is made behind it: a cold
+/// open never waits for the board.
 const ANSWER_FRESH_SECS: i64 = 10;
 const ANSWER_STALE_SECS: i64 = super::foryou_cache::USABLE_SECS;
 
-#[derive(Clone)]
-struct KeptRead {
-    issues: Vec<Value>,
-    kind: String,
-    sprint: Option<Value>,
-    truncated: bool,
-}
-
-/// What is kept between requests, one store, every key starting with the team
-/// id (a rule or suggestion changing on a team drops its entries at once).
+/// What is kept between requests on this instance: finished answers, one
+/// store, every key starting with the team id (a rule or suggestion changing
+/// on a team drops its entries at once). The team's sprint is kept apart, for
+/// every instance (`team_jira`).
 #[derive(Clone)]
 enum Kept {
-    Board(i64, KeptRead),
     Answer(i64, Value),
     /// A fresh read of the entry is running.
     Busy,
@@ -257,7 +245,7 @@ fn kept_put(key: String, v: Kept) {
     if let Ok(mut c) = kept().lock() {
         let t = now();
         c.retain(|_, k| match k {
-            Kept::Board(at, _) | Kept::Answer(at, _) => t - *at < BOARD_STALE_SECS * 4,
+            Kept::Answer(at, _) => t - *at < ANSWER_STALE_SECS,
             Kept::Busy => true,
         });
         c.insert(key, v);
@@ -278,151 +266,36 @@ fn kept_release(key: &str) {
     }
 }
 
-/// Drops one person's finished answers kept on this instance (the table's
-/// are dropped by `foryou::forget_user`).
-pub fn forget_person(team: &str, user: &str) {
-    let user = user.strip_prefix("USER#").unwrap_or(user);
-    let head = format!("{team}|answer|");
-    if let Ok(mut c) = kept().lock() {
-        c.retain(|k, v| {
-            if matches!(v, Kept::Busy) {
-                return true;
-            }
-            let who = k
-                .strip_prefix(&head)
-                .and_then(|r| r.split('|').next())
-                .map(|w| w.strip_prefix("USER#").unwrap_or(w));
-            who != Some(user)
-        });
-    }
-}
-
 fn forget_answers(team: &str) {
     if let Ok(mut c) = kept().lock() {
         c.retain(|k, v| matches!(v, Kept::Busy) || !k.starts_with(&format!("{team}|")));
     }
 }
 
-/// What the Jira app said about the team's board, and its age in seconds. A
-/// read younger than `BOARD_FRESH_SECS` is served as it is; an older one (up to
-/// `BOARD_STALE_SECS`) is served at once while a fresh read runs behind it; with
-/// nothing kept, Jira is asked and the page waits `BOARD_BUDGET`. The read runs
-/// as its own task, so a page that stops waiting does not cancel it: it still
-/// fills the kept read for the next load.
+/// What the team's kept board says, and its age in seconds. The board is
+/// kept for everyone (`team_jira`): a request gets it at once and a new read
+/// runs behind it when it is old or `refresh` asks; only a team's very first
+/// read waits.
 async fn read_board(
+    state: &Arc<AppState>,
     team: &str,
     app: &super::chat_work_tickets::JiraApp,
     projects: &[String],
     sprint: Option<&str>,
     refresh: bool,
 ) -> (Read, i64) {
-    async fn fetch(
-        app: super::chat_work_tickets::JiraApp,
-        projects: Vec<String>,
-        sprint: Option<String>,
-        key: String,
-    ) -> Read {
-        let mut ts = json!({ "projects": projects });
-        if let Some(id) = &sprint {
-            ts["sprint_id"] = json!(id);
-            ts["kind"] = json!("scrum");
-        }
-        let read = match ask(
-            &app,
-            json!({ "forge_secret": app.secret, "team_sprint": ts }),
-        )
-        .await
-        {
-            Err(r) => r,
-            Ok(v) if !v["team_sprint"].is_object() => {
-                // An app from before the team sprint read: the page says to update it.
-                Read::Old
-            }
-            Ok(v) if v["team_sprint"]["found"] != true => Read::Failed(
-                v["team_sprint"]["why"]
-                    .as_str()
-                    .unwrap_or("the sprint couldn't be read")
-                    .to_string(),
-            ),
-            Ok(v) => Read::Ok {
-                issues: v["issues"].as_array().cloned().unwrap_or_default(),
-                kind: v["team_sprint"]["kind"]
-                    .as_str()
-                    .unwrap_or("scrum")
-                    .to_string(),
-                sprint: v["team_sprint"]["sprint"]
-                    .is_object()
-                    .then(|| v["team_sprint"]["sprint"].clone()),
-                truncated: v["team_sprint"]["truncated"] == true,
+    use super::team_jira::{self, Missing};
+    match team_jira::read(state, team, app, projects, sprint, refresh).await {
+        Ok(s) => (
+            Read::Ok {
+                issues: s.board.issues.clone(),
+                kind: s.board.kind.clone(),
+                truncated: s.board.truncated,
             },
-        };
-        if let Read::Ok {
-            issues,
-            kind,
-            sprint,
-            truncated,
-        } = &read
-        {
-            let k = KeptRead {
-                issues: issues.clone(),
-                kind: kind.clone(),
-                sprint: sprint.clone(),
-                truncated: *truncated,
-            };
-            kept_put(key.clone(), Kept::Board(now(), k));
-        }
-        kept_release(&key);
-        read
-    }
-    let as_read = |k: &KeptRead| Read::Ok {
-        issues: k.issues.clone(),
-        kind: k.kind.clone(),
-        sprint: k.sprint.clone(),
-        truncated: k.truncated,
-    };
-    let key = format!(
-        "{team}|board|{}|{}",
-        projects.join(","),
-        sprint.unwrap_or("active")
-    );
-    let have = match kept_get(&key) {
-        Some(Kept::Board(at, r)) => Some((at, r)),
-        _ => None,
-    };
-    let start = || {
-        tokio::spawn(fetch(
-            app.clone(),
-            projects.to_vec(),
-            sprint.map(str::to_string),
-            key.clone(),
-        ))
-    };
-    if let Some((at, r)) = have.as_ref().filter(|_| !refresh) {
-        let age = (now() - at).max(0);
-        if age < BOARD_FRESH_SECS {
-            return (as_read(r), age);
-        }
-        if age < BOARD_STALE_SECS {
-            if kept_claim(&key) {
-                drop(start());
-            }
-            return (as_read(r), age);
-        }
-    }
-    kept_claim(&key);
-    match tokio::time::timeout(BOARD_BUDGET, start()).await {
-        Ok(Ok(read)) => (read, 0),
-        // A kept read of any age beats an empty page.
-        _ => match have {
-            Some((at, r)) => (as_read(&r), (now() - at).max(0)),
-            None => (
-                Read::Failed(
-                    "Jira didn't answer in time. The rest of CoderHelm is fine; reload in a moment."
-                        .into(),
-                ),
-                0,
-            ),
-        },
+            s.age,
+        ),
+        Err(Missing::Old) => (Read::Old, 0),
+        Err(Missing::Failed(e)) => (Read::Failed(e), 0),
     }
 }
 
@@ -438,22 +311,40 @@ fn pace_kept() -> &'static std::sync::Mutex<PaceKept> {
 }
 
 /// What the team finished in its last closed sprints, from Jira's own record
-/// (the app's `pace` read). `None` when it could not be read, or the Jira app
-/// is from before the read: the forecast then says it has too little history.
-async fn read_pace(
+/// (the app's `pace` read), kept for `PACE_KEPT_SECS`. A request never waits
+/// on it: what is kept is returned at once (old or not) and a new read runs
+/// behind the request when it is old or `refresh` asks. `None` before the
+/// first read finishes, or when the Jira app is from before the read: the
+/// forecast then says it has too little history.
+fn read_pace(
     team: &str,
     app: &super::chat_work_tickets::JiraApp,
     projects: &[String],
     refresh: bool,
 ) -> Option<Vec<common::course_pace::PastSprint>> {
     let key = format!("{team}|pace|{}", projects.join(","));
-    if !refresh {
-        let kept = pace_kept().lock().ok().and_then(|c| c.get(&key).cloned());
-        if let Some((at, rows)) = kept.filter(|(at, _)| now() - at < PACE_KEPT_SECS) {
-            let _ = at;
-            return Some(rows);
-        }
+    let kept = pace_kept().lock().ok().and_then(|c| c.get(&key).cloned());
+    let fresh = kept
+        .as_ref()
+        .is_some_and(|(at, _)| now() - at < PACE_KEPT_SECS);
+    if refresh || !fresh {
+        let (app, projects, key) = (app.clone(), projects.to_vec(), key.clone());
+        super::foryou_cache::spawn_once(format!("pace#{key}"), async move {
+            if let Some(rows) = fetch_pace(&app, &projects).await {
+                if let Ok(mut c) = pace_kept().lock() {
+                    c.insert(key, (now(), rows));
+                }
+            }
+        });
     }
+    kept.map(|(_, rows)| rows)
+}
+
+/// The background read behind [`read_pace`].
+async fn fetch_pace(
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+) -> Option<Vec<common::course_pace::PastSprint>> {
     let v = ask(
         app,
         json!({ "forge_secret": app.secret, "team_sprint": { "projects": projects, "pace": true } }),
@@ -464,11 +355,7 @@ async fn read_pace(
     if ts["found"] != true || !ts["pace"].is_object() {
         return None;
     }
-    let rows = common::course_pace::past_sprints_of(&ts["pace"]["sprints"]);
-    if let Ok(mut c) = pace_kept().lock() {
-        c.insert(key, (now(), rows.clone()));
-    }
-    Some(rows)
+    Some(common::course_pace::past_sprints_of(&ts["pace"]["sprints"]))
 }
 
 const NO_SPRINT_FIELD: &str = "Jira didn't say which sprint each ticket is in, so Navigator can't tell your sprint from the rest. In Jira, check that the CoderHelm app can read the Sprint field (Apps, CoderHelm), then reload.";
@@ -833,9 +720,9 @@ pub async fn gather(
                 let can = readable.contains(&"tickets") && !wanted.is_empty();
                 async move {
                     match app.as_ref() {
-                        Some(app) if can => {
-                            Some(read_board(team, app, &wanted, sprint.as_deref(), refresh).await)
-                        }
+                        Some(app) if can => Some(
+                            read_board(state, team, app, &wanted, sprint.as_deref(), refresh).await,
+                        ),
                         _ => None,
                     }
                 }
@@ -855,7 +742,7 @@ pub async fn gather(
             let pace = async {
                 match jira.app.as_ref() {
                     Some(app) if readable.contains(&"tickets") && !wanted.is_empty() => {
-                        read_pace(team, app, &wanted, p.refresh == Some(true)).await
+                        read_pace(team, app, &wanted, p.refresh == Some(true))
                     }
                     _ => None,
                 }
@@ -1021,7 +908,6 @@ pub async fn gather(
         Read::Ok {
             issues,
             kind,
-            sprint: _,
             truncated,
         } => {
             // The page is about one sprint (the active one that holds the
@@ -1691,6 +1577,14 @@ async fn build_answer(
 }
 
 /// The whole answer for one board.
+///
+/// A kept answer (this instance's memory, then the table every instance
+/// reads) is served at once with its age. One that is old, touched by a
+/// webhook or asked to be read again (`refresh`) is made again behind the
+/// request, from the kept team sprint, and the answer says it is `updating`:
+/// the page looks again in a moment. Only a person with no kept answer at all
+/// waits for one to be made, and that build leans on the kept sprint too (no
+/// Jira call).
 pub async fn overview_value(
     state: &Arc<AppState>,
     claims: &Claims,
@@ -1706,11 +1600,11 @@ pub async fn overview_value(
         _ => None,
     };
     // A local read that is not fresh may be older than the table's: the newer
-    // of the two stands.
+    // of the two stands. A person's own change drops theirs from the table
+    // (`foryou::forget`), so a read that finds none there builds it.
     if hit
         .as_ref()
         .is_none_or(|(at, _, _)| t - at >= ANSWER_FRESH_SECS)
-        && p.refresh != Some(true)
     {
         let shared = super::foryou_cache::get(state, team, super::foryou_cache::KIND_NAV, &name)
             .await
@@ -1718,16 +1612,21 @@ pub async fn overview_value(
             .map(|k| (k.at, k.doc, k.dirty));
         hit = match (hit, shared) {
             (Some(l), Some(r)) => Some(if r.0 > l.0 { r } else { l }),
-            (l, r) => l.or(r),
+            (None, Some(r)) => Some(r),
+            // Dropped from the table: this instance's copy is old news.
+            (Some(_), None) => None,
+            (None, None) => None,
         };
     }
-    if let Some((at, v, dirty)) = hit.filter(|_| p.refresh != Some(true)) {
+    if let Some((at, v, dirty)) = hit {
         let age = (t - at).max(0);
-        // A read a webhook touched is shown with its age and read again.
-        if age < ANSWER_FRESH_SECS && !dirty {
+        let asked = p.refresh == Some(true);
+        if age < ANSWER_FRESH_SECS && !dirty && !asked {
             return Ok(with_age(v, age));
         }
         if age < ANSWER_STALE_SECS {
+            // A read a webhook touched, or one the person asked to renew, is
+            // shown with its age and made again behind the request.
             if kept_claim(&key) {
                 let (state, claims, p, key, name) = (
                     state.clone(),
@@ -1743,7 +1642,9 @@ pub async fn overview_value(
                     kept_release(&key);
                 });
             }
-            return Ok(with_age(v, age));
+            let mut v = with_age(v, age);
+            v["updating"] = json!(true);
+            return Ok(v);
         }
     }
     let v = build_answer(state, claims, p).await?;
@@ -1766,15 +1667,32 @@ async fn keep_answer(state: &AppState, team: &str, key: String, name: String, v:
     super::foryou_cache::put(state, team, super::foryou_cache::KIND_NAV, &name, v).await;
 }
 
-/// The name a kept answer has in the table: a short hash of its key.
-///
-/// It starts with the person (`<user>#<hash>`), so what that person does
-/// drops their answers and nobody else's (`foryou_cache::touch`).
+/// Drops one person's finished answers kept on this instance (the table's
+/// are dropped by `foryou::forget_user`).
+pub fn forget_person(team: &str, user: &str) {
+    let user = user.strip_prefix("USER#").unwrap_or(user);
+    let head = format!("{team}|answer|");
+    if let Ok(mut c) = kept().lock() {
+        c.retain(|k, v| {
+            if matches!(v, Kept::Busy) {
+                return true;
+            }
+            let who = k
+                .strip_prefix(&head)
+                .and_then(|r| r.split('|').next())
+                .map(|w| w.strip_prefix("USER#").unwrap_or(w));
+            who != Some(user)
+        });
+    }
+}
+
+/// The name a kept answer has in the table: the person, then a short hash of
+/// its key (so what one person does drops theirs and no one else's).
 fn nav_name(user: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     let h = Sha256::digest(key.as_bytes());
-    let hash: String = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
-    format!("{user}#{hash}")
+    let short: String = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("{user}#{short}")
 }
 
 /// Drops what is kept for a team, here and in the table, after a change.
@@ -2537,7 +2455,7 @@ mod tests {
     }
     use super::{
         answer_key, forget_answers, kept_claim, kept_get, kept_put, kept_release, with_age, Kept,
-        KeptRead, Params,
+        Params,
     };
     use crate::models::Claims;
 
@@ -2555,15 +2473,7 @@ mod tests {
         }
         kept_put(
             board.clone(),
-            Kept::Board(
-                super::now(),
-                KeptRead {
-                    issues: Vec::new(),
-                    kind: "scrum".into(),
-                    sprint: None,
-                    truncated: false,
-                },
-            ),
+            Kept::Answer(super::now(), serde_json::json!({})),
         );
         super::forget_person("team-q", "u-one");
         assert!(kept_get(&mine).is_none());
@@ -2598,15 +2508,7 @@ mod tests {
         let key = "team-a|board|ACME|active".to_string();
         kept_put(
             key.clone(),
-            Kept::Board(
-                super::now(),
-                KeptRead {
-                    issues: Vec::new(),
-                    kind: "scrum".into(),
-                    sprint: None,
-                    truncated: false,
-                },
-            ),
+            Kept::Answer(super::now(), serde_json::json!({})),
         );
         assert!(kept_get(&key).is_some());
         forget_answers("team-b");

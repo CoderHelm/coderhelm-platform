@@ -10,19 +10,21 @@
 //! until it is made again; one nobody could make again stays shown with its
 //! age, never passed off as new.
 //!
-//! [`KeptHttp`] puts this under the Jira app's answers (the person's sprint
-//! and the tickets that mention them): the reads that decide how long the
-//! page takes. A call that doesn't answer within [`LIVE_BUDGET`] gives way to
-//! the kept answer, or to an error the page words ("Jira didn't answer in
-//! time").
+//! [`KeptHttp`] puts this under the Jira app's per-person answers (the
+//! tickets that mention a person). A request never waits on Jira for them: a
+//! kept answer of any age is shown with its age while a new one is read in
+//! the background, and a person nothing was kept for yet sees the page
+//! without that part, marked as being read. The team's sprint is not here: it
+//! is one read for everyone (`team_jira`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::mcp_remote::http::{Http, HttpError, HttpRequest, HttpResponse};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::{Read as _, Write as _};
 use tracing::warn;
 
 use crate::AppState;
@@ -33,10 +35,12 @@ pub const PREFIX: &str = "FYCACHE#";
 pub const FRESH_SECS: i64 = 45;
 /// A kept read this young may still be shown (with its age).
 pub const USABLE_SECS: i64 = 1800;
-/// How long one outside call may take before the page goes on without it.
-pub const LIVE_BUDGET: Duration = Duration::from_millis(2500);
-/// The most a kept answer may weigh (a row is 400 KB at most).
+/// How long a background call to an outside system may take.
+pub const LIVE_BUDGET: Duration = Duration::from_secs(12);
+/// A kept answer weighing more than this is packed (a row is 400 KB at most).
 const MAX_DOC_BYTES: usize = 250_000;
+/// The most a packed answer may weigh, as text.
+const MAX_PACKED_BYTES: usize = 380_000;
 /// A kept row is deleted by the table this long after it was made.
 const EXPIRE_SECS: i64 = 6 * 3600;
 /// The longest a store call may take: a slow table never holds the page.
@@ -54,6 +58,10 @@ pub const KIND_SIG: &str = "sig";
 pub const KIND_PAGE: &str = "page";
 /// The team's Jira boards (Navigator's board list).
 pub const KIND_BOARDS: &str = "boards";
+/// The team's sprint, read once for everyone (`team_jira`).
+pub const KIND_TEAM: &str = "team";
+/// What a repository holds for tests (`foryou_tests`).
+pub const KIND_TESTS: &str = "tests";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -101,10 +109,10 @@ pub async fn get(state: &AppState, team: &str, kind: &str, name: &str) -> Option
     .ok()?
     .ok()?;
     let item = r.item?;
-    let doc = item
-        .get("doc")
-        .and_then(|d| d.as_s().ok())
-        .and_then(|d| serde_json::from_str(d).ok())?;
+    let doc = match item.get("doc").and_then(|d| d.as_s().ok()) {
+        Some(d) => serde_json::from_str(d).ok()?,
+        None => unpack(item.get("gz").and_then(|d| d.as_s().ok())?)?,
+    };
     let at = item
         .get("at")
         .and_then(|n| n.as_n().ok())
@@ -122,9 +130,14 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
     let Ok(text) = serde_json::to_string(doc) else {
         return;
     };
-    if text.len() > MAX_DOC_BYTES {
-        return;
-    }
+    let (field, body) = if text.len() > MAX_DOC_BYTES {
+        match pack(&text) {
+            Some(p) if p.len() <= MAX_PACKED_BYTES => ("gz", p),
+            _ => return,
+        }
+    } else {
+        ("doc", text)
+    };
     let t = now();
     let sent = tokio::time::timeout(
         STORE_BUDGET,
@@ -134,7 +147,7 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
             .table_name(&state.config.settings_table_name)
             .item("pk", AttributeValue::S(team.into()))
             .item("sk", AttributeValue::S(sk(kind, name)))
-            .item("doc", AttributeValue::S(text))
+            .item(field, AttributeValue::S(body))
             .item("at", AttributeValue::N(t.to_string()))
             .item("ttl", AttributeValue::N((t + EXPIRE_SECS).to_string()))
             .send(),
@@ -143,6 +156,27 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
     if !matches!(sent, Ok(Ok(_))) {
         warn!(kind, "For you: a read wasn't kept");
     }
+}
+
+/// A big answer as gzip in base64 text.
+fn pack(text: &str) -> Option<String> {
+    use base64::Engine as _;
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(text.as_bytes()).ok()?;
+    let bytes = z.finish().ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn unpack(text: &str) -> Option<Value> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .read_to_string(&mut out)
+        .ok()?;
+    serde_json::from_str(&out).ok()
 }
 
 /// Marks the kept reads of `kinds` as touched, or drops them (`purge`): the
@@ -249,6 +283,11 @@ pub async fn on_github_event(state: &AppState, team: &str, event_type: &str) {
         )
         .await;
     }
+    // A push or a CI run can change what a repository holds for tests: its
+    // kept read is read again behind the next page.
+    if matches!(event_type, "push" | "workflow_run") {
+        touch(state, team, &[KIND_TESTS], None, false).await;
+    }
 }
 
 /// Runs `work` in the background unless the same `key` is already running
@@ -275,12 +314,21 @@ where
     started
 }
 
-/// A Jira event: the sprint and the tickets moved.
+/// A Jira event: the sprint and the tickets moved. What was kept is marked;
+/// the team's sprint is read again at once, in the background, by whoever
+/// has the app (`team_jira::refresh_after_event`).
 pub async fn on_jira_event(state: &AppState, team: &str) {
     touch(
         state,
         team,
-        &[KIND_HTTP, KIND_STUCK, KIND_NAV, KIND_PAGE, KIND_BOARDS],
+        &[
+            KIND_HTTP,
+            KIND_STUCK,
+            KIND_NAV,
+            KIND_PAGE,
+            KIND_BOARDS,
+            KIND_TEAM,
+        ],
         None,
         false,
     )
@@ -294,36 +342,49 @@ pub struct Served {
     pub oldest: Option<i64>,
     /// An answer older than fresh was used: the page asks again.
     pub stale: bool,
+    /// A read is running in the background for something this answer lacks or
+    /// shows old: the page looks again in a moment.
+    pub updating: bool,
+    /// Something was never read for this person yet (nothing to show of it).
+    pub pending: bool,
 }
 
-/// The Jira app's transport with kept answers under it (see the module).
-pub struct KeptHttp<'a> {
-    pub state: &'a AppState,
-    pub team: &'a str,
+impl Served {
+    /// What two sets of kept reads say together.
+    pub fn join(self, other: Served) -> Served {
+        Served {
+            oldest: match (self.oldest, other.oldest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            stale: self.stale || other.stale,
+            updating: self.updating || other.updating,
+            pending: self.pending || other.pending,
+        }
+    }
+}
+
+/// The Jira app's per-person answers with kept ones under them (see the
+/// module). It never calls Jira on the request's path.
+pub struct KeptHttp {
+    state: Arc<AppState>,
+    team: String,
     /// Whose answers these are: kept under their name, so what they do
     /// drops theirs and no one else's.
-    pub owner: &'a str,
-    /// Always make the call (the page asked for a fresh read); the kept
-    /// answer still stands in when the call fails.
-    pub fresh: bool,
-    pub inner: &'a dyn Http,
+    owner: String,
+    /// The page asked for a fresh read: the kept answer is shown and a new
+    /// one is read behind it.
+    fresh: bool,
     served: Mutex<Served>,
 }
 
-impl<'a> KeptHttp<'a> {
-    pub fn new(
-        state: &'a AppState,
-        team: &'a str,
-        owner: &'a str,
-        fresh: bool,
-        inner: &'a dyn Http,
-    ) -> Self {
+impl KeptHttp {
+    pub fn new(state: &Arc<AppState>, team: &str, owner: &str, fresh: bool) -> Self {
         Self {
-            state,
-            team,
-            owner,
+            state: state.clone(),
+            team: team.to_string(),
+            owner: owner.to_string(),
             fresh,
-            inner,
             served: Mutex::new(Served::default()),
         }
     }
@@ -333,15 +394,47 @@ impl<'a> KeptHttp<'a> {
         self.served.lock().map(|s| *s).unwrap_or_default()
     }
 
-    fn note(&self, k: &Kept, t: i64, stale: bool) {
+    fn note(&self, f: impl FnOnce(&mut Served)) {
         if let Ok(mut s) = self.served.lock() {
-            s.oldest = Some(s.oldest.map_or(k.at, |o| o.min(k.at)));
-            s.stale |= stale || !k.fresh(t);
+            f(&mut s);
         }
+    }
+
+    /// Reads `req` again in the background and keeps it; the person's page is
+    /// marked so the next look makes it again from what landed.
+    fn refresh(&self, name: &str, req: HttpRequest, before: Option<String>) {
+        let (state, team, owner, name) = (
+            self.state.clone(),
+            self.team.clone(),
+            self.owner.clone(),
+            name.to_string(),
+        );
+        spawn_once(format!("http#{team}#{name}"), async move {
+            let inner = super::team_jira::http_for(&team);
+            let live = tokio::time::timeout(LIVE_BUDGET, inner.send(req)).await;
+            let Ok(Ok(r)) = live else {
+                return;
+            };
+            if r.status != 200 {
+                return;
+            }
+            let body = r.text();
+            put(
+                &state,
+                &team,
+                KIND_HTTP,
+                &name,
+                &json!({"status": r.status, "body": body}),
+            )
+            .await;
+            if before.as_deref() != Some(body.as_str()) {
+                touch(&state, &team, &[KIND_PAGE], Some(&owner), false).await;
+            }
+        });
     }
 }
 
-fn request_name(owner: &str, req: &HttpRequest) -> String {
+pub(super) fn request_name(owner: &str, req: &HttpRequest) -> String {
     let mut h = Sha256::new();
     h.update(req.url.as_bytes());
     h.update([0]);
@@ -358,45 +451,35 @@ fn response_of(k: &Kept) -> Option<HttpResponse> {
 }
 
 #[async_trait::async_trait]
-impl Http for KeptHttp<'_> {
+impl Http for KeptHttp {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let name = request_name(self.owner, &req);
-        let kept = get(self.state, self.team, KIND_HTTP, &name).await;
+        let name = request_name(&self.owner, &req);
+        let kept = get(&self.state, &self.team, KIND_HTTP, &name).await;
         let t = now();
-        let usable = kept.as_ref().filter(|k| k.usable(t));
-        if !self.fresh {
-            if let Some(k) = usable {
-                if let Some(r) = response_of(k) {
-                    self.note(k, t, false);
-                    return Ok(r);
-                }
+        // A kept answer of any age is shown (the table drops one after hours)
+        // and a newer one is read behind it.
+        if let Some((k, r)) = kept.as_ref().and_then(|k| response_of(k).map(|r| (k, r))) {
+            let stale = self.fresh || !k.fresh(t);
+            if stale {
+                self.refresh(&name, req, k.doc["body"].as_str().map(str::to_string));
             }
+            self.note(|s| {
+                s.oldest = Some(s.oldest.map_or(k.at, |o| o.min(k.at)));
+                s.stale |= stale;
+                s.updating |= stale;
+            });
+            return Ok(r);
         }
-        let live = tokio::time::timeout(LIVE_BUDGET, self.inner.send(req)).await;
-        match live {
-            Ok(Ok(r)) if r.status == 200 => {
-                put(
-                    self.state,
-                    self.team,
-                    KIND_HTTP,
-                    &name,
-                    &json!({"status": r.status, "body": r.text()}),
-                )
-                .await;
-                Ok(r)
-            }
-            other => {
-                // The call failed or took too long: a kept answer stands in,
-                // with its age; without one the caller says why.
-                if let Some(r) = usable.and_then(|k| response_of(k).map(|r| (k, r))) {
-                    self.note(r.0, t, true);
-                    return Ok(r.1);
-                }
-                match other {
-                    Ok(r) => r,
-                    Err(_) => Err(HttpError::Unreachable("it didn't answer in time".into())),
-                }
-            }
-        }
+        // Never read for this person: it is read behind the page, which shows
+        // without it and says so.
+        self.refresh(&name, req, None);
+        self.note(|s| {
+            s.stale = true;
+            s.updating = true;
+            s.pending = true;
+        });
+        Err(HttpError::Unreachable(
+            "it is being read for you now".into(),
+        ))
     }
 }

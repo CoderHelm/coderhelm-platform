@@ -363,6 +363,9 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/routes/foryou_signals.rs::OWNERS", "installation id plus the repository (read_key(installation_id, \"foryou-owners#<repo>\")): who owns the repository and its CODEOWNERS file, read with that installation's own token"),
     ("gateway/src/routes/foryou_signals.rs::CHANGED", "installation id plus the repository and the two commits (read_key(installation_id, \"foryou-changed#<repo>#<from>#<to>\")): what changed between them, read with that installation's own token"),
     ("gateway/src/routes/foryou_signals.rs::TEAM", "installation id plus the team id (read_key(installation_id, \"foryou-sig#<team>\")): the team's own default branches, deploys and alerts; who sees which is decided afterwards for the signed-in user"),
+    ("gateway/src/routes/team_jira.rs::MEM", "team id first in every key (mem_key): the team's own sprint, read with that team's own Jira app"),
+    ("gateway/src/routes/team_jira.rs::AGAIN", "team id first in every key: which team's sprint must be read again after an event; holds no data"),
+    ("gateway/src/routes/team_jira.rs::H", "team id: a test's own transport for that team; empty outside tests"),
     ("gateway/src/routes/foryou_cache.rs::RUNNING", "kind, team id and user (\"page#<team>#<user>\"): which background refresh is running now; holds no data"),
     ("gateway/src/routes/foryou.rs::READS", "installation id plus the team and the session user (read_key(installation_id, \"foryou#<team>#<user>\")): one person's own reads, never another's"),
     (
