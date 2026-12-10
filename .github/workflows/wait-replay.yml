@@ -1,0 +1,69 @@
+name: Wait replay
+
+# Every night, the waits that once outlived their runs (a check wait on a
+# finished run, a hold for a proof nothing required, a conflict, a review
+# asking for changes, an approval or a question nobody answered) are
+# replayed through the code as it is on main (services/common/src/
+# wait_replay.rs). If any would still hang, the run fails and an issue
+# labelled "release-blocker" is opened: an open one holds promotion of any
+# release until it is closed (.github/scripts/auto_release.py). The same
+# replay runs with every pull request's incident regressions, so a change
+# that makes a wait hang is stopped before it merges.
+on:
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wait-replay
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    name: Replay waits
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      issues: write # the release-blocker issue
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          cache-on-failure: true
+      - name: Replay
+        run: cargo test -p common wait_replay 2>&1 | tee "$RUNNER_TEMP/replay.log"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      - name: Hold releases while a wait would hang
+        if: ${{ failure() }}
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create release-blocker --color B60205 --description "Holds promotion of releases" 2>/dev/null || true
+          # Only the invented shapes in services/common/src/wait_replay.rs
+          # are replayed here: the issue names the ones that failed (their
+          # names are written in that file), and nothing else. An open one
+          # is reused: no second issue is filed while it is open.
+          shapes=$(sed -n 's/^ *"\(.*\)",$/- \1/p' "$RUNNER_TEMP/replay.log" | head -20)
+          open=$(gh issue list --label release-blocker --state open --search "A wait would hang in:title" --json number --jq '.[0].number // empty')
+          if [ -z "$open" ]; then
+            gh issue create --label release-blocker \
+              --title "A wait would hang: the nightly wait replay failed" \
+              --body "The nightly replay of invented wait shapes found one that would still hang on main:
+
+          $shapes
+
+          See $RUN_URL. Close this issue when the replay passes."
+          fi

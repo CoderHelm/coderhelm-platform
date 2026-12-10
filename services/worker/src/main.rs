@@ -761,6 +761,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 messages = moved.messages,
                 "Waits past their deadline moved on"
             );
+            // Once a night, this install's own runs that waited past their
+            // deadline are replayed through the wait rules as they are
+            // now; the result stays in the install for admins.
+            passes::wait_replay::nightly(&state).await;
             // Finished runs' pull requests: a conflict with a moved base,
             // checks that went red later, a reviewer verdict missing on the
             // head, a merge whose deploy nobody watches. Each is picked
