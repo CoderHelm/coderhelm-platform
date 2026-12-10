@@ -24,7 +24,7 @@
 //! calls in `model_call`), the [`Toolbox`] (Chat's tools behind the agent
 //! permission gate) and the [`Sink`] (the answer stream).
 
-use common::knowledge::answer::{finalize, finalize_reply, Final, Registry};
+use common::knowledge::answer::{finalize, finalize_reply, Final, Registry, SourceRef};
 use common::model_stream::SseParser;
 use common::usage::UsageMeter;
 use futures::StreamExt;
@@ -82,7 +82,7 @@ pub enum Called {
 }
 
 #[async_trait::async_trait]
-pub trait Toolbox: Send {
+pub trait Toolbox: Send + Sync {
     fn defs(&self) -> &[Value];
     async fn call(
         &mut self,
@@ -91,6 +91,34 @@ pub trait Toolbox: Send {
         name: &str,
         input: &Value,
     ) -> Called;
+
+    /// Whether this call may run beside the turn's other independent
+    /// lookups: it only reads, and needs nothing the calls before it set.
+    fn runs_beside(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// A call that [`Toolbox::runs_beside`] allowed, with a registry of its
+    /// own (merged afterwards in the turn's order).
+    async fn call_beside(
+        &self,
+        _reg: &mut Registry,
+        _sink: &dyn Sink,
+        name: &str,
+        _input: &Value,
+    ) -> Called {
+        Called::Done {
+            text: format!("Error: {name} can't run beside other lookups."),
+            label: name.replace('_', " "),
+            summary: "Not run".into(),
+            is_error: true,
+            kind: String::new(),
+        }
+    }
+
+    /// Notes the result of a call that ran beside others (what `call` notes
+    /// for itself), in the turn's order.
+    fn record(&mut self, _name: &str, _kind: &str, _text: &str, _is_error: bool) {}
 }
 
 /// How far one answer may go. No count decides when an answer stops: it
@@ -101,8 +129,19 @@ pub trait Toolbox: Send {
 pub struct Limits {
     /// Model turns, at most.
     pub turns: usize,
-    /// Tool calls, all turns together, at most.
+    /// Tool calls, all turns together, at most: the hard cap.
     pub tool_calls: usize,
+    /// Tool calls an answer starts with. A turn whose lookups found
+    /// something new earns [`Limits::earn`] more, up to `tool_calls`, the
+    /// way a run earns more room while it makes progress; an answer going
+    /// round without finding anything stops at what it started with.
+    pub base_calls: usize,
+    /// Calls earned by one productive turn.
+    pub earn: usize,
+    /// How hard the model thinks on each turn (`low`, `medium`). Choosing
+    /// a lookup or reading a record needs little; a judgement or a
+    /// diagnosis needs more. Thinking time is most of a turn's time.
+    pub effort: &'static str,
     /// Times an answer that handed work back (or left a result cut off) is
     /// sent back to the tools.
     pub retries: usize,
@@ -126,11 +165,22 @@ pub const FUNCTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(3
 pub const LIMITS: Limits = Limits {
     turns: 60,
     tool_calls: 120,
+    base_calls: 120,
+    earn: 0,
+    effort: "low",
     retries: 1,
     foreground: std::time::Duration::from_secs(90),
     ceiling: std::time::Duration::from_secs(230),
     hard_stop: std::time::Duration::from_secs(265),
 };
+
+/// The tool calls an answer may have made by now: what it started with and
+/// what its productive turns earned, never past the hard cap.
+pub fn calls_cap(limits: &Limits, earned: usize) -> usize {
+    limits
+        .tool_calls
+        .min(limits.base_calls.saturating_add(earned))
+}
 
 /// Times one answer is sent back to run checks it listed as not done.
 pub const FINISH_TRIES: usize = 2;
@@ -145,14 +195,23 @@ pub const LOOKUP_OUT_OF_TIME: &str =
 
 /// A diagnosis: one more send-back covers a result left cut off.
 pub const DIAGNOSIS_LIMITS: Limits = Limits {
+    base_calls: 36,
+    earn: 24,
+    effort: "medium",
     retries: 2,
     ..LIMITS
 };
 
 /// The budget for a kind of question.
 pub fn limits_for(intent: common::chat_intent::Intent) -> Limits {
+    use common::chat_intent::Intent;
     match intent {
         common::chat_intent::Intent::Diagnosis => DIAGNOSIS_LIMITS,
+        // Reasoning about code, a verdict or a disputed point: more thought.
+        Intent::HowTo | Intent::Judgement | Intent::Correction => Limits {
+            effort: "medium",
+            ..LIMITS
+        },
         _ => LIMITS,
     }
 }
@@ -206,6 +265,9 @@ pub struct MustLook {
     /// Send back any answer that called one of these and didn't look there:
     /// the look is owed once the answer reaches for these tools.
     pub if_called: Vec<String>,
+    /// An answer that says it found nothing must first have made at least
+    /// this many calls among `tools` (a broad search, not one narrow try).
+    pub min_looks: usize,
 }
 
 impl MustLook {
@@ -222,6 +284,22 @@ pub fn look_there(what: &str, tools: &[String]) -> String {
         "<check>Your answer says nothing was found, but you didn't look where the answer would \
          be: {what}. Look there now with {}, then answer with citations. If those don't have it \
          either, say which places you searched.</check>",
+        tools.join(", ")
+    )
+}
+
+/// The note sent back when an answer says nothing exists after a search too
+/// narrow to show it.
+pub fn look_broader(what: &str, tools: &[String], looks: usize, min: usize) -> String {
+    format!(
+        "<check>Your answer says nothing exists, after {looks} of the {min} or more lookups that settle it ({what}). \
+         A lookup that comes back empty only says those exact words matched nothing: the app map's \
+         search needs every word of a query to match, so a long query finds nothing even when the \
+         thing is there under other words. Search again with {}: one distinctive word at a time \
+         (the service or vendor's name alone, then each of its everyday names, such as payment, \
+         checkout, billing, membership), read the overview's list of journeys and parts, and open \
+         the closest with the detail lookups. Say nothing exists only when those broad searches \
+         came back empty, and name the words you searched.</check>",
         tools.join(", ")
     )
 }
@@ -263,7 +341,7 @@ pub fn checked_in_code(
     calls: &[String],
     defs: &[Value],
 ) -> Option<String> {
-    use super::chat_hints::{says_it_guessed, says_nothing_found};
+    use super::chat_hints::{says_it_guessed, says_none_exists, says_nothing_found};
     if let Some(m) = must_look {
         let offered: Vec<String> = m
             .tools
@@ -277,6 +355,10 @@ pub fn checked_in_code(
         }
         if !offered.is_empty() && !looked && says_nothing_found(answer) {
             return Some(look_there(&m.what, &offered));
+        }
+        let looks = calls.iter().filter(|c| m.tools.contains(c)).count();
+        if !offered.is_empty() && looks < m.min_looks && says_none_exists(answer) {
+            return Some(look_broader(&m.what, &offered, looks, m.min_looks));
         }
     }
     says_it_guessed(answer).then(|| READ_THE_SCHEMA.to_string())
@@ -383,6 +465,9 @@ pub async fn run(
     } = ask;
     let mut firmed = 0;
     let mut finished_tries = 0;
+    // Calls earned by turns that found something new (see `Limits::earn`).
+    let mut earned = 0usize;
+    let mut seen_results: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let started = tokio::time::Instant::now();
     // Lookups stop at the ceiling; model calls at the hard stop.
     let lookups_until = started + limits.ceiling;
@@ -425,9 +510,9 @@ pub async fn run(
         // Only at the ceiling on cost and time must the turn answer. The
         // tools stay defined (the history holds tool calls), and the model
         // is told to answer now; a tool call on this turn is not run.
-        let must_answer = turn + 1 == limits.turns
-            || calls.len() >= limits.tool_calls
-            || elapsed >= limits.ceiling;
+        let cap = calls_cap(&limits, earned);
+        let must_answer =
+            turn + 1 == limits.turns || calls.len() >= cap || elapsed >= limits.ceiling;
         if must_answer && turn > 0 {
             if let Some(content) = messages
                 .last_mut()
@@ -445,7 +530,7 @@ pub async fn run(
             "messages": messages,
         });
         if common::is_always_thinking_model(model.id()) {
-            body["output_config"] = json!({"effort": "medium"});
+            body["output_config"] = json!({"effort": limits.effort});
         }
         if has_tools {
             body["tools"] = json!(tools.defs());
@@ -563,69 +648,181 @@ pub async fn run(
             }
             break;
         }
-        let mut results = Vec::new();
+        let mut progress = false;
+        // What one call came to: its text, step label, summary, whether it
+        // failed and the kind of source.
+        type Outcome = (String, String, String, bool, String);
+        enum Plan {
+            /// Decided without running: over the ceiling, or evidence first.
+            Ready(Outcome),
+            /// Runs beside the turn's other independent lookups.
+            Beside,
+            /// Runs in its turn's order.
+            InOrder,
+        }
+        let out_of_time = |name: &str| -> Outcome {
+            (
+                LOOKUP_OUT_OF_TIME.to_string(),
+                name.replace('_', " "),
+                "Out of time".to_string(),
+                true,
+                String::new(),
+            )
+        };
+        let mut plans: Vec<Plan> = Vec::new();
         for tu in &tool_uses {
             let name = tu["name"].as_str().unwrap_or("");
-            let input = &tu["input"];
             let held = evidence.as_ref().is_some_and(|e| e.holds(name, &calls));
             calls.push(name.to_string());
             // Another call of the same tool follows a cut-off result up.
             cut.retain(|(t, _)| t != name);
-            let before = reg.len();
-            let (text, label, summary, is_error, kind) = if calls.len() > limits.tool_calls {
-                (
+            plans.push(if calls.len() > cap {
+                Plan::Ready((
                     "Not run: this answer is at its ceiling on cost and time. Answer from what you read."
                         .to_string(),
                     name.replace('_', " "),
                     "Skipped".to_string(),
                     true,
                     String::new(),
-                )
+                ))
             } else if let Some(e) = evidence.as_ref().filter(|_| held) {
-                (
+                Plan::Ready((
                     evidence_first_note(&e.live),
                     name.replace('_', " "),
                     "Live evidence first".to_string(),
                     true,
                     String::new(),
-                )
+                ))
+            } else if tools.runs_beside(name) {
+                Plan::Beside
             } else {
-                // A lookup gets only what is left of the time for lookups,
-                // so the answering turn always has its own.
-                let out_of_time = || {
-                    (
-                        LOOKUP_OUT_OF_TIME.to_string(),
-                        name.replace('_', " "),
-                        "Out of time".to_string(),
-                        true,
-                        String::new(),
-                    )
-                };
-                let called = if tokio::time::Instant::now() >= lookups_until {
-                    None
-                } else {
-                    tokio::time::timeout_at(lookups_until, tools.call(reg, sink, name, input))
-                        .await
-                        .ok()
-                };
-                match called {
-                    None => out_of_time(),
-                    Some(Called::Done {
-                        text,
-                        label,
-                        summary,
-                        is_error,
-                        kind,
-                    }) => (text, label, summary, is_error, kind),
-                    Some(Called::Stop(note)) => {
-                        sink.send("text_delta", json!({ "text": note })).await;
-                        return Ok(Answered {
-                            fin: finalize_reply(&note, reg, true),
-                            used,
-                            rechecked: retries > 0,
-                            calls,
-                        });
+                Plan::InOrder
+            });
+        }
+        let n = tool_uses.len();
+        let mut outcomes: Vec<Option<(Outcome, Vec<SourceRef>)>> = (0..n).map(|_| None).collect();
+        let mut beside: Vec<usize> = Vec::new();
+        for (i, p) in plans.into_iter().enumerate() {
+            match p {
+                Plan::Ready(o) => outcomes[i] = Some((o, Vec::new())),
+                Plan::Beside => beside.push(i),
+                Plan::InOrder => {}
+            }
+        }
+        // Independent lookups of one turn run together, each with a
+        // registry of its own that is merged in the turn's order.
+        if beside.len() > 1 {
+            if tokio::time::Instant::now() >= lookups_until {
+                for &i in &beside {
+                    outcomes[i] = Some((
+                        out_of_time(tool_uses[i]["name"].as_str().unwrap_or("")),
+                        Vec::new(),
+                    ));
+                }
+            } else {
+                let shared: &dyn Toolbox = &*tools;
+                let uses = &tool_uses;
+                let futs = beside.iter().map(|&i| async move {
+                    let name = uses[i]["name"].as_str().unwrap_or("");
+                    let mut fork = Registry::forked(&format!("ZQ{turn}x{i}x"));
+                    let called = shared
+                        .call_beside(&mut fork, sink, name, &uses[i]["input"])
+                        .await;
+                    (i, fork, called)
+                });
+                let done = tokio::time::timeout_at(lookups_until, futures::future::join_all(futs))
+                    .await
+                    .ok();
+                match done {
+                    None => {
+                        for &i in &beside {
+                            outcomes[i] = Some((
+                                out_of_time(tool_uses[i]["name"].as_str().unwrap_or("")),
+                                Vec::new(),
+                            ));
+                        }
                     }
+                    Some(done) => {
+                        for (i, fork, called) in done {
+                            let name = tool_uses[i]["name"].as_str().unwrap_or("");
+                            match called {
+                                Called::Done {
+                                    mut text,
+                                    label,
+                                    summary,
+                                    is_error,
+                                    kind,
+                                } => {
+                                    let before = reg.len();
+                                    reg.absorb(fork, &mut text);
+                                    let found = (before + 1..=reg.len())
+                                        .filter_map(|k| reg.get(&format!("S{k}")).cloned())
+                                        .collect();
+                                    tools.record(name, &kind, &text, is_error);
+                                    outcomes[i] =
+                                        Some(((text, label, summary, is_error, kind), found));
+                                }
+                                Called::Stop(note) => {
+                                    sink.send("text_delta", json!({ "text": note })).await;
+                                    return Ok(Answered {
+                                        fin: finalize_reply(&note, reg, true),
+                                        used,
+                                        rechecked: retries > 0,
+                                        calls,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Those that ran beside each other report first, then the rest in order.
+        let mut order: Vec<usize> = (0..n).filter(|i| outcomes[*i].is_some()).collect();
+        order.extend((0..n).filter(|i| outcomes[*i].is_none()));
+        let mut slots: Vec<Option<Value>> = (0..n).map(|_| None).collect();
+        for i in order {
+            let tu = &tool_uses[i];
+            let name = tu["name"].as_str().unwrap_or("");
+            let input = &tu["input"];
+            let ((text, label, summary, is_error, kind), found) = match outcomes[i].take() {
+                Some(done) => done,
+                None => {
+                    let before = reg.len();
+                    // A lookup gets only what is left of the time for
+                    // lookups, so the answering turn always has its own.
+                    let called = if tokio::time::Instant::now() >= lookups_until {
+                        None
+                    } else {
+                        tokio::time::timeout_at(lookups_until, tools.call(reg, sink, name, input))
+                            .await
+                            .ok()
+                    };
+                    let outcome = match called {
+                        None => out_of_time(name),
+                        Some(Called::Done {
+                            text,
+                            label,
+                            summary,
+                            is_error,
+                            kind,
+                        }) => (text, label, summary, is_error, kind),
+                        Some(Called::Stop(note)) => {
+                            sink.send("text_delta", json!({ "text": note })).await;
+                            return Ok(Answered {
+                                fin: finalize_reply(&note, reg, true),
+                                used,
+                                rechecked: retries > 0,
+                                calls,
+                            });
+                        }
+                    };
+                    // What this call registered, so the answer's citations
+                    // show as it streams.
+                    let found = (before + 1..=reg.len())
+                        .filter_map(|k| reg.get(&format!("S{k}")).cloned())
+                        .collect();
+                    (outcome, found)
                 }
             };
             if !is_error && was_cut(&text) {
@@ -634,11 +831,7 @@ pub async fn run(
             if is_error {
                 refusals.extend(common::repo_reach::refusal_in(name, input, &text));
             }
-            // What this call registered, so the answer's citations show as
-            // it streams.
-            let found: Vec<_> = (before + 1..=reg.len())
-                .filter_map(|n| reg.get(&format!("S{n}")).cloned())
-                .collect();
+            let found: Vec<SourceRef> = found;
             let repo = input["repo"]
                 .as_str()
                 .map(|r| r.rsplit('/').next().unwrap_or(r).trim())
@@ -658,11 +851,23 @@ pub async fn run(
                 step["status"] = json!("error");
             }
             used.push(step);
+            // A result that read something not read before is progress.
+            if !is_error && text.len() > 40 {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut h);
+                progress |= seen_results.insert(h.finish());
+            }
             let mut r = json!({ "type": "tool_result", "tool_use_id": tu["id"], "content": text });
             if is_error {
                 r["is_error"] = json!(true);
             }
-            results.push(r);
+            slots[i] = Some(r);
+        }
+        let results: Vec<Value> = slots.into_iter().flatten().collect();
+        // A turn whose lookups read something new earns more of them.
+        if limits.earn > 0 && progress {
+            earned += limits.earn;
         }
         messages.push(json!({ "role": "user", "content": results }));
         // The next turn's text replaces what was said before the tools.
@@ -974,6 +1179,198 @@ mod tests {
             background: None,
             firm: false,
         }
+    }
+
+    /// A tool that runs beside others, with sources of its own.
+    struct Beside {
+        defs: Vec<Value>,
+        recorded: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Toolbox for Beside {
+        fn defs(&self) -> &[Value] {
+            &self.defs
+        }
+        async fn call(
+            &mut self,
+            _r: &mut Registry,
+            _s: &dyn Sink,
+            name: &str,
+            _i: &Value,
+        ) -> Called {
+            Called::Done {
+                text: format!("in order: {name}"),
+                label: name.into(),
+                summary: "ok".into(),
+                is_error: false,
+                kind: "work".into(),
+            }
+        }
+        fn runs_beside(&self, name: &str) -> bool {
+            name.starts_with("look_")
+        }
+        async fn call_beside(
+            &self,
+            reg: &mut Registry,
+            _s: &dyn Sink,
+            name: &str,
+            input: &Value,
+        ) -> Called {
+            // The slower lookup is the first one asked: it finishes last.
+            if name == "look_a" {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let id = reg.add(SourceRef {
+                kind: "doc".into(),
+                title: input["t"].as_str().unwrap_or("").into(),
+                passage: format!("passage of {name}"),
+                ..Default::default()
+            });
+            Called::Done {
+                text: reg.render(&[id]),
+                label: name.into(),
+                summary: "ok".into(),
+                is_error: false,
+                kind: "work".into(),
+            }
+        }
+        fn record(&mut self, name: &str, _k: &str, _t: &str, _e: bool) {
+            self.recorded.push(name.to_string());
+        }
+    }
+
+    /// Two independent lookups in one turn run together; their sources are
+    /// numbered in the turn's order whichever finishes first, the results
+    /// go back in that order, and each is noted once.
+    #[tokio::test]
+    async fn independent_lookups_of_one_turn_run_together_and_number_in_order() {
+        let mut tb = Beside {
+            defs: vec![
+                json!({"name": "look_a"}),
+                json!({"name": "look_b"}),
+                json!({"name": "later"}),
+            ],
+            recorded: Vec::new(),
+        };
+        let model = Scripted::new(
+            vec![
+                Box::new(|_| Turn {
+                    content: vec![
+                        json!({"type": "tool_use", "id": "u1", "name": "look_a", "input": {"t": "Alpha"}}),
+                        json!({"type": "tool_use", "id": "u2", "name": "look_b", "input": {"t": "Beta"}}),
+                        json!({"type": "tool_use", "id": "u3", "name": "later", "input": {}}),
+                    ],
+                    stop: "tool_use".into(),
+                }),
+                Box::new(|b| {
+                    let blocks =
+                        b["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+                    let blocks = blocks.as_array().unwrap();
+                    let text = |i: usize| blocks[i]["content"].as_str().unwrap().to_string();
+                    assert_eq!(blocks[0]["tool_use_id"], "u1");
+                    assert!(
+                        text(0).contains("id=\"S1\"") && text(0).contains("title=\"Alpha\""),
+                        "{}",
+                        text(0)
+                    );
+                    assert!(
+                        text(1).contains("id=\"S2\"") && text(1).contains("title=\"Beta\""),
+                        "{}",
+                        text(1)
+                    );
+                    assert_eq!(text(2), "in order: later");
+                    say("Alpha and beta [S1][S2].")
+                }),
+            ],
+            vec![r#"{"hands_back": false}"#],
+        );
+        let sink = Recorder::default();
+        let mut reg = Registry::default();
+        let out = run(&model, &mut tb, &sink, &mut reg, ask("two lookups"))
+            .await
+            .unwrap();
+        assert_eq!(out.calls, ["look_a", "look_b", "later"]);
+        assert_eq!(out.fin.citations.len(), 2);
+        assert_eq!(reg.len(), 2);
+        let mut noted = tb.recorded.clone();
+        noted.sort();
+        assert_eq!(noted, ["look_a", "look_b"]);
+    }
+
+    /// A diagnosis starts with a few lookups and earns more only while its
+    /// lookups read something new, under the hard cap; other questions keep
+    /// their flat allowance.
+    #[test]
+    fn a_diagnosis_earns_lookups_under_a_hard_cap() {
+        assert_eq!(calls_cap(&DIAGNOSIS_LIMITS, 0), 36);
+        assert_eq!(calls_cap(&DIAGNOSIS_LIMITS, DIAGNOSIS_LIMITS.earn), 60);
+        assert_eq!(
+            calls_cap(&DIAGNOSIS_LIMITS, 1_000),
+            DIAGNOSIS_LIMITS.tool_calls
+        );
+        assert_eq!(calls_cap(&LIMITS, 0), LIMITS.tool_calls);
+        const { assert!(DIAGNOSIS_LIMITS.base_calls < DIAGNOSIS_LIMITS.tool_calls) };
+        assert_eq!(
+            limits_for(common::chat_intent::Intent::Status).effort,
+            "low"
+        );
+        assert_eq!(
+            limits_for(common::chat_intent::Intent::Diagnosis).effort,
+            "medium"
+        );
+    }
+
+    /// A diagnosis whose lookups keep reading new things goes past its
+    /// starting allowance; one that only repeats itself stops at it.
+    #[tokio::test]
+    async fn a_diagnosis_going_nowhere_stops_at_its_starting_allowance() {
+        struct Echo(Vec<Value>, usize);
+        #[async_trait::async_trait]
+        impl Toolbox for Echo {
+            fn defs(&self) -> &[Value] {
+                &self.0
+            }
+            async fn call(
+                &mut self,
+                _r: &mut Registry,
+                _s: &dyn Sink,
+                name: &str,
+                _i: &Value,
+            ) -> Called {
+                self.1 += 1;
+                Called::Done {
+                    text: "the same reading, nothing new in it at all, every time".into(),
+                    label: name.into(),
+                    summary: "ok".into(),
+                    is_error: false,
+                    kind: "data_sources".into(),
+                }
+            }
+        }
+        let mut tb = Echo(vec![json!({"name": "metrics"})], 0);
+        let limits = Limits {
+            base_calls: 3,
+            earn: 3,
+            tool_calls: 12,
+            ..DIAGNOSIS_LIMITS
+        };
+        let mut steps: Vec<Step> = Vec::new();
+        for i in 0..10 {
+            steps.push(Box::new(move |_| {
+                calls(&format!("t{i}"), "metrics", json!({}))
+            }));
+        }
+        steps.push(Box::new(|_| say("It's a quiet alarm [S1].")));
+        let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
+        let sink = Recorder::default();
+        let mut reg = Registry::default();
+        let mut a = ask("diagnose");
+        a.limits = limits;
+        let out = run(&model, &mut tb, &sink, &mut reg, a).await.unwrap();
+        // One new reading earned 3 more; the repeats earned nothing.
+        assert!(tb.1 <= 3 + 3 + 1, "ran {} lookups", tb.1);
+        assert!(out.calls.len() >= 3);
     }
 
     #[tokio::test]

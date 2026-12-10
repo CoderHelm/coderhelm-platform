@@ -66,6 +66,8 @@ pub const MAP_SCREEN: &str = "map_screen";
 pub const MAP_FILE: &str = "map_file";
 pub const MAP_FLOW: &str = "map_flow";
 pub const MAP_IMPACT: &str = "map_impact";
+/// CoderHelm's own documentation (read only, open to every connection).
+pub const CODERHELM_DOCS: &str = "coderhelm_docs";
 /// The dashboard route whose check decides a map read: the App map page.
 pub const MAP_ROUTE: &str = "app_map::get_map";
 
@@ -163,6 +165,14 @@ fn fetch_output() -> Value {
 }
 
 pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: CODERHELM_DOCS,
+        title: "Search CoderHelm's docs",
+        description: "Searches CoderHelm's own documentation (docs.coderhelm.com) for how CoderHelm works: runs and how they restart, what it reads from a ticket, plans, the reviewer, skills, agents, memories, the app map, Chat, knowledge bases, roles, limits, settings, self-hosting and the API. Returns the best matching sections, each with its page address to cite. Use it for any question about CoderHelm itself. Read only; it reads the public docs, never the team's data.",
+        scopes: &[],
+        schema: || obj(json!({ "query": { "type": "string", "description": "What to look up, in the docs' words: a feature, a setting, a concept." } }), &["query"]),
+        output: None,
+    },
     Tool {
         name: SEARCH,
         title: "Search the team's knowledge",
@@ -1432,6 +1442,41 @@ pub fn search_reads(
 pub async fn run(env: &Env, tool: &str, args: &Value) -> Result<Answer, Fail> {
     let app_url = common::public_urls::app_url_from_env();
     match tool {
+        CODERHELM_DOCS => {
+            let query = args["query"].as_str().map(str::trim).unwrap_or("");
+            if query.is_empty() {
+                return Err(Fail::Message("Give query: what to look up.".into()));
+            }
+            if query.chars().count() > MAX_QUERY_CHARS {
+                return Err(Fail::Message(format!(
+                    "Keep query under {MAX_QUERY_CHARS} characters."
+                )));
+            }
+            let found =
+                crate::routes::chat_docs::find(&common::mcp_remote::http::GuardedHttps, query)
+                    .await
+                    .map_err(|e| Fail::Message(format!("{e}.")))?;
+            let sections: Vec<Value> = found
+                .iter()
+                .map(|s| {
+                    json!({
+                        "page": s.page_title,
+                        "heading": s.heading,
+                        "url": s.url(),
+                        "text": common::truncate_str(&s.text, MAX_FETCH_CHARS),
+                    })
+                })
+                .collect();
+            Ok(Answer {
+                value: json!({
+                    "query": query,
+                    "sections": sections,
+                    "note": "From CoderHelm's published docs; cite each section's url.",
+                }),
+                items: Vec::new(),
+                withheld: 0,
+            })
+        }
         LIST_BASES => Box::pin(list_bases(env)).await,
         SEARCH => {
             let only = match args["base"]
@@ -1819,6 +1864,22 @@ mod tests {
         v
     }
 
+    /// CoderHelm's own docs are open to every connection (they hold no team
+    /// data), read only, and take one query.
+    #[test]
+    fn the_docs_tool_is_listed_for_every_connection_and_takes_a_query() {
+        let t = find(CODERHELM_DOCS).expect("coderhelm_docs");
+        assert!(t.scopes.is_empty());
+        assert!(t.listed_for(&BTreeSet::new()));
+        let l = t.listing();
+        assert_eq!(l["inputSchema"]["required"], json!(["query"]));
+        assert_eq!(l["annotations"]["readOnlyHint"], true);
+        assert!(t.description.contains("docs.coderhelm.com"));
+        // Not a team lookup: no read, no scope, never the search toolset.
+        assert!(read_of(CODERHELM_DOCS, &json!({ "query": "restart a run" })).is_err());
+        assert!(!SEARCH_TOOLSET.contains(&CODERHELM_DOCS));
+    }
+
     #[test]
     fn schemas_are_objects_and_every_tool_only_reads() {
         let tools = listing(&all_scopes(), false);
@@ -1827,6 +1888,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                CODERHELM_DOCS,
                 SEARCH,
                 FETCH,
                 LIST_BASES,
@@ -1860,13 +1922,14 @@ mod tests {
             assert!(!crate::mcp_knowledge::is_tool(n), "{n}");
         }
         // search and fetch: exactly what ChatGPT asks for.
-        let s = &tools[0];
+        let by = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
+        let s = by(SEARCH);
         assert_eq!(s["inputSchema"]["required"], json!(["query"]));
         assert_eq!(
             s["outputSchema"]["properties"]["results"]["items"]["required"],
             json!(["id", "title", "url"])
         );
-        let f = &tools[1];
+        let f = by(FETCH);
         assert_eq!(f["inputSchema"]["required"], json!(["id"]));
         assert_eq!(
             f["outputSchema"]["required"],
@@ -2044,11 +2107,12 @@ mod tests {
         };
         assert_eq!(
             names(BTreeSet::from([READ_SCOPE, WRITE_SCOPE])),
-            [SEARCH, FETCH, LIST_BASES]
+            [CODERHELM_DOCS, SEARCH, FETCH, LIST_BASES]
         );
         assert_eq!(
             names(BTreeSet::from([READ_SCOPE, CODE_SCOPE])),
             [
+                CODERHELM_DOCS,
                 SEARCH,
                 FETCH,
                 LIST_BASES,

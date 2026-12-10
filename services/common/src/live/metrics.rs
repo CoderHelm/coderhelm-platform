@@ -851,4 +851,35 @@ mod tests {
         assert!(format_list(&api.list(&l).await.unwrap()).contains("ServiceName=api"));
         assert_eq!(*api.calls.lock().unwrap(), 2);
     }
+
+    /// A latency diagnosis can read the load balancer's response time per
+    /// target group, and an ECS service's CPU and memory: any namespace is
+    /// read, and the hints name these dimensions.
+    #[test]
+    fn per_target_latency_and_ecs_metrics_are_reachable() {
+        let hint = |ns: &str| {
+            NAMESPACE_HINTS
+                .iter()
+                .find(|(n, _)| *n == ns)
+                .map(|(_, h)| *h)
+                .unwrap()
+        };
+        let alb = hint("AWS/ApplicationELB");
+        assert!(
+            alb.contains("TargetResponseTime")
+                && alb.contains("TargetGroup")
+                && alb.contains("RequestCount")
+        );
+        let ecs = hint("AWS/ECS");
+        assert!(
+            ecs.contains("CPUUtilization")
+                && ecs.contains("MemoryUtilization")
+                && ecs.contains("ServiceName")
+        );
+        assert_eq!(
+            check_namespace("AWS/ApplicationELB").unwrap(),
+            "AWS/ApplicationELB"
+        );
+        assert_eq!(check_namespace("aws/ecs").unwrap(), "AWS/ECS");
+    }
 }

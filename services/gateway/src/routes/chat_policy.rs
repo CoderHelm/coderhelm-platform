@@ -296,11 +296,13 @@ mod tests {
         let chat = &chat[..chat.find("#[cfg(test)]").unwrap_or(chat.len())];
         // Code is read through the shared layer, once, behind the gate.
         assert_eq!(chat.matches("chat_code::run(").count(), 0);
-        assert_eq!(chat.matches("lookups::code(").count(), 1);
+        // The gated call, and the one that runs beside others in a turn
+        // (it asks the gate first too).
+        assert_eq!(chat.matches("lookups::code(").count(), 2);
         assert_eq!(
             chat.matches(" run_tool(").count(),
-            2,
-            "the definition and the gated call"
+            3,
+            "the definition, the gated call and the gated call beside others"
         );
         assert!(!chat.contains("execute_github_tool("));
     }

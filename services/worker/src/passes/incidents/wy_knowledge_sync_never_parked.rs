@@ -13,8 +13,10 @@
 //! showed none of it, saving a higher limit started nothing, and a passing
 //! stop waited the same fixed quarter interval every time.
 //!
-//! Guarantees: knowledge syncs keep a share of the monthly limit for their
-//! embeddings whatever model calls used (`limits::EMBEDDING_SHARE_PERCENT`);
+//! Guarantees: knowledge syncs have an embedding allowance of their own
+//! (`limits::EMBEDDING_TOKENS_PER_MONTH`) that model calls never use up: a
+//! share of the model limit (the first fix) still stopped a large base for
+//! the rest of the month once its embeddings passed the share;
 //! a budget stop says why and the day it resumes by itself, looks for room
 //! every `BUDGET_RECHECK_SECS` without asking the provider for anything
 //! while there is none, and goes on as soon as there is room; saving the
@@ -172,21 +174,22 @@ fn month(calls: u64, embedded: u64) -> HashMap<String, AttributeValue> {
 }
 
 #[test]
-fn model_calls_that_fill_the_limit_leave_the_knowledge_base_its_share() {
-    let item: HashMap<String, AttributeValue> = HashMap::from([(
-        common::token_limits::MAX_NEW_TOKENS.to_string(),
-        AttributeValue::N("2000000".into()),
-    )]);
-    let team = common::token_limits::TokenLimits::from_item(Some(&item));
-    // Model calls used nearly all of it; embeddings a little.
-    let r = limits::room_of(&team, Some(&month(1_980_000, 60_000))).unwrap();
+fn model_calls_that_fill_the_limit_never_touch_the_embedding_allowance() {
+    let budget = limits::Settings::default().embedding_budget();
+    // Model calls used the whole month's limit; embeddings a little.
+    let r = limits::room_of(budget, Some(&month(2_000_000_000, 60_000)));
     assert_eq!(
-        (r.limit, r.used, r.share, r.embedded, r.left),
-        (2_000_000, 2_040_000, 200_000, 60_000, 140_000)
+        (r.limit, r.used, r.embedded, r.left),
+        (budget, 60_000, 60_000, budget - 60_000)
     );
-    // Embeddings past their share as well: a real stop.
-    let r = limits::room_of(&team, Some(&month(1_980_000, 200_000))).unwrap();
-    assert_eq!(r.left, 0);
+    // Only the month's embeddings use the allowance up: a real stop.
+    assert_eq!(limits::room_of(budget, Some(&month(0, budget))).left, 0);
+    // A team's own number stands.
+    let own = limits::Settings {
+        embedding_tokens_per_month: 5_000_000,
+        ..Default::default()
+    };
+    assert_eq!(limits::room_of(own.embedding_budget(), None).left, 5_000_000);
 }
 
 #[tokio::test]
@@ -201,7 +204,7 @@ async fn a_budget_stop_resumes_by_itself_and_never_waits_for_a_person() {
     assert_eq!(e.action, "budget");
     assert_eq!(
         e.fix,
-        "Stopped because the monthly token limit is reached. Resumes by itself on April 1, or as soon as the limit is raised."
+        "Stopped because this month's embedding allowance is used up (it doesn't depend on the model token limit). Resumes by itself on April 1, or as soon as the allowance is raised in the Knowledge settings."
     );
     assert!(!e.fix.contains("wait for next month"));
     // The sweep finds it due again soon: never parked.

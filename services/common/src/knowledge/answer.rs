@@ -84,11 +84,42 @@ pub struct CodeRef {
 #[derive(Debug, Default, Clone)]
 pub struct Registry {
     refs: Vec<SourceRef>,
+    /// What this registry's ids start with: empty for the answer's own
+    /// (`S1`, `S2`), a provisional one for a lookup that runs beside others.
+    prefix: String,
 }
 
 impl Registry {
     pub fn is_empty(&self) -> bool {
         self.refs.is_empty()
+    }
+
+    /// An empty registry for one lookup that runs beside others in the same
+    /// turn: its ids start with `prefix` (which must not occur in any
+    /// text), and [`Registry::absorb`] later moves what it read into the
+    /// answer's registry under the next free ids.
+    pub fn forked(prefix: &str) -> Registry {
+        Registry {
+            refs: Vec::new(),
+            prefix: prefix.to_string(),
+        }
+    }
+
+    /// Moves a forked registry's sources into this one (the same passage
+    /// read twice keeps its first id) and rewrites their provisional ids in
+    /// `text`, the lookup's result.
+    pub fn absorb(&mut self, other: Registry, text: &mut String) {
+        let mut moved: Vec<(String, String)> = Vec::new();
+        for r in other.refs {
+            let old = r.id.clone();
+            let new = self.add(r);
+            moved.push((old, new));
+        }
+        // Longest first, so `P1x1` never rewrites inside `P1x10`.
+        moved.sort_by_key(|(old, _)| std::cmp::Reverse(old.len()));
+        for (old, new) in moved {
+            *text = text.replace(&old, &new);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -107,7 +138,12 @@ impl Registry {
         }) {
             return same.id.clone();
         }
-        r.id = format!("S{}", self.refs.len() + 1);
+        let lead = if self.prefix.is_empty() {
+            "S"
+        } else {
+            self.prefix.as_str()
+        };
+        r.id = format!("{lead}{}", self.refs.len() + 1);
         r.passage = crate::truncate_str(&r.passage, PASSAGE_CHARS).to_string();
         let id = r.id.clone();
         self.refs.push(r);
@@ -409,5 +445,42 @@ mod tests {
         assert_eq!(s.source_kind, "notion");
         assert_eq!(s.href.as_deref(), Some("/knowledge/base/?id=kb1"));
         assert!(s.passage.len() <= 1_600);
+    }
+
+    /// A lookup that ran beside others reads into a registry of its own;
+    /// absorbing it renumbers its sources after the answer's own, rewrites
+    /// the result's ids (never inside a longer id) and keeps a passage read
+    /// twice under its first id.
+    #[test]
+    fn a_forked_registry_is_absorbed_in_order() {
+        let src = |t: &str, p: &str| SourceRef {
+            kind: "doc".into(),
+            title: t.into(),
+            passage: p.into(),
+            ..Default::default()
+        };
+        let mut own = Registry::default();
+        let first = own.add(src("Already read", "same passage"));
+        assert_eq!(first, "S1");
+        let mut a = Registry::forked("ZQ0x1x");
+        let ids: Vec<String> = (0..10)
+            .map(|i| a.add(src(&format!("A{i}"), &format!("p{i}"))))
+            .collect();
+        assert_eq!((ids[0].as_str(), ids[9].as_str()), ("ZQ0x1x1", "ZQ0x1x10"));
+        let dup = a.add(src("Already read", "same passage"));
+        let mut text = format!(
+            "<source id=\"{}\"> and <source id=\"{}\"> and {dup}",
+            ids[0], ids[9]
+        );
+        own.absorb(a, &mut text);
+        // The duplicate maps to S1; the ten new ones follow it.
+        assert_eq!(own.len(), 11);
+        assert!(
+            text.contains("id=\"S2\"") && text.contains("id=\"S11\""),
+            "{text}"
+        );
+        assert!(text.ends_with("and S1"), "{text}");
+        assert!(!text.contains("ZQ"), "{text}");
+        assert_eq!(own.get("S2").unwrap().title, "A0");
     }
 }

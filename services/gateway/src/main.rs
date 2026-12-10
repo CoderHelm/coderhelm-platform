@@ -1224,6 +1224,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::knowledge_sources::get_settings)
                 .put(routes::knowledge_sources::put_settings),
         )
+        .route(
+            "/chat/web-hosts",
+            get(routes::chat_web::get_hosts).put(routes::chat_web::put_hosts),
+        )
         // The company brain chat (asking streams from /api/brain/stream)
         .route("/brain/threads", get(routes::brain::list_threads))
         .route("/brain/threads/delete", post(routes::brain::delete_threads))
