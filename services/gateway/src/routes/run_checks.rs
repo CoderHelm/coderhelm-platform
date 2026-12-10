@@ -50,8 +50,9 @@ pub struct RunCheck {
     /// The check's name (a check run's name or a commit status's context).
     #[schema(example = "build")]
     pub name: String,
-    /// `passed`, `failed`, `running`, `queued` or `skipped`. A required check
-    /// that hasn't reported yet is `queued`.
+    /// `passed`, `failed`, `running`, `waiting` (held for an approval in
+    /// GitHub), `queued` or `skipped`. A required check that hasn't reported
+    /// yet is `queued`.
     #[schema(example = "passed")]
     pub state: String,
     /// GitHub's word for how it ended (`success`, `failure`, `neutral`,
@@ -71,6 +72,11 @@ pub struct RunCheck {
     /// Its page on GitHub or in the CI system.
     #[schema(example = "https://github.com/acme/web/actions/runs/1/job/2")]
     pub url: Option<String>,
+    /// For a check that is `waiting`: the environment (or environments)
+    /// whose required reviewers must approve it, when GitHub says. Null
+    /// otherwise.
+    #[schema(example = "staging")]
+    pub environment: Option<String>,
 }
 
 /// How many checks are in each state.
@@ -88,6 +94,9 @@ pub struct RunCheckCounts {
     /// Waiting to start, or required and not reported yet.
     #[schema(example = 0)]
     pub queued: u32,
+    /// Held for an approval in GitHub (an environment's required reviewers).
+    #[schema(example = 0)]
+    pub waiting: u32,
     /// Skipped or neutral.
     #[schema(example = 1)]
     pub skipped: u32,
@@ -104,6 +113,11 @@ pub struct RunChecks {
     pub items: Vec<RunCheck>,
     /// How many checks are in each state.
     pub counts: RunCheckCounts,
+    /// How long a check may run before it is past this repository's usual
+    /// (seconds); null until the repository has finished enough checks to
+    /// have a usual. The page flags a check running longer than this.
+    #[schema(example = 900)]
+    pub slow_after_secs: Option<i64>,
 }
 
 /// CoderHelm's latest review verdict on the run's pull request.
@@ -138,6 +152,8 @@ pub fn check_run_state(status: &str, conclusion: &str) -> &'static str {
             _ => "failed",
         },
         "in_progress" => "running",
+        // A job held for an environment's approval: a person acts in GitHub.
+        "waiting" => "waiting",
         _ => "queued",
     }
 }
@@ -155,9 +171,10 @@ fn rank(state: &str) -> u8 {
     match state {
         "failed" => 0,
         "running" => 1,
-        "queued" => 2,
-        "passed" => 3,
-        _ => 4,
+        "waiting" => 2,
+        "queued" => 3,
+        "passed" => 4,
+        _ => 5,
     }
 }
 
@@ -189,6 +206,7 @@ pub fn checks_of(check_runs: &[Value], statuses: &[Value]) -> Vec<RunCheck> {
             started_at: opt(&c["started_at"]),
             completed_at: opt(&c["completed_at"]),
             url: opt(&c["html_url"]).or_else(|| opt(&c["details_url"])),
+            environment: None,
         };
         match runs.iter_mut().find(|(_, _, x)| x.name == name) {
             Some((at, rid, x)) => {
@@ -222,6 +240,7 @@ pub fn checks_of(check_runs: &[Value], statuses: &[Value]) -> Vec<RunCheck> {
                 opt(&s["updated_at"])
             },
             url: opt(&s["target_url"]),
+            environment: None,
         });
     }
     out
@@ -243,6 +262,7 @@ pub fn with_required(sha: &str, mut items: Vec<RunCheck>, required: &[String]) -
                 started_at: None,
                 completed_at: None,
                 url: None,
+                environment: None,
             });
         }
     }
@@ -258,6 +278,7 @@ pub fn with_required(sha: &str, mut items: Vec<RunCheck>, required: &[String]) -
             "failed" => counts.failed += 1,
             "running" => counts.running += 1,
             "queued" => counts.queued += 1,
+            "waiting" => counts.waiting += 1,
             _ => counts.skipped += 1,
         }
     }
@@ -265,7 +286,31 @@ pub fn with_required(sha: &str, mut items: Vec<RunCheck>, required: &[String]) -
         sha: sha.to_string(),
         items,
         counts,
+        slow_after_secs: None,
     }
+}
+
+/// Pure: the workflow run a check's page belongs to
+/// (`.../actions/runs/<id>/job/<n>`).
+pub fn workflow_run_of(url: &str) -> Option<u64> {
+    let rest = url.split("/actions/runs/").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Pure: the environments a workflow run waits on, from GitHub's pending
+/// deployments, as "staging" or "staging, prod". `None` when it names none.
+pub fn environment_of(pending: &Value) -> Option<String> {
+    let mut names: Vec<String> = pending
+        .as_array()?
+        .iter()
+        .filter_map(|d| opt(&d["environment"]["name"]))
+        .collect();
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Pure: the cache key of the checks on one commit of one repository.
@@ -523,8 +568,36 @@ async fn commit_checks(
             .unwrap_or_default();
         checks_of(&runs, &statuses)
     });
+    // A check held for an approval names the environment that holds it.
+    let checks = match checks {
+        Some(mut items) => {
+            name_environments(state, token, repo, &mut items).await;
+            Some(items)
+        }
+        None => None,
+    };
     CHECKS.put(key, checks.clone(), CHECKS_TTL, Instant::now());
     checks
+}
+
+/// Set `environment` on each `waiting` check from its workflow run's
+/// pending deployments (one read per run, at most a few; a refusal leaves
+/// the check without one and the page says "an environment").
+async fn name_environments(state: &AppState, token: &str, repo: &str, items: &mut [RunCheck]) {
+    let mut seen: HashMap<u64, Option<String>> = HashMap::new();
+    for c in items.iter_mut().filter(|c| c.state == "waiting").take(5) {
+        let Some(id) = c.url.as_deref().and_then(workflow_run_of) else {
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(id) {
+            let path = format!("/repos/{repo}/actions/runs/{id}/pending_deployments");
+            let env = get_ok(state, token, &path)
+                .await
+                .and_then(|v| environment_of(&v));
+            slot.insert(env);
+        }
+        c.environment = seen.get(&id).cloned().flatten();
+    }
 }
 
 async fn read_checks(
@@ -570,12 +643,16 @@ pub async fn for_run(
             .await
             .ok()?
     };
-    tokio::time::timeout(READ_BUDGET, read_checks(state, installation_id, repo, pr))
-        .await
-        .unwrap_or_else(|_| {
-            warn!(repo, pr, "Run checks: GitHub took too long");
-            None
-        })
+    let mut checks =
+        tokio::time::timeout(READ_BUDGET, read_checks(state, installation_id, repo, pr))
+            .await
+            .unwrap_or_else(|_| {
+                warn!(repo, pr, "Run checks: GitHub took too long");
+                None
+            })?;
+    checks.slow_after_secs =
+        common::ci_watch::slow_after_secs(super::run_ci_wait::usual_of(state, team_id, repo).await);
+    Some(checks)
 }
 
 async fn read_asks(state: &AppState, installation_id: u64, repo: &str, pr: u64) -> Option<u32> {
@@ -728,6 +805,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gated_check_names_its_environment() {
+        assert_eq!(
+            workflow_run_of("https://github.com/o/r/actions/runs/48597/job/149"),
+            Some(48597)
+        );
+        assert_eq!(workflow_run_of("https://ci.example/x"), None);
+        let pending = json!([
+            {"environment": {"name": "staging"}, "current_user_can_approve": false},
+            {"environment": {"name": "prod"}},
+            {"environment": {"name": "staging"}}
+        ]);
+        assert_eq!(environment_of(&pending), Some("prod, staging".to_string()));
+        assert_eq!(environment_of(&json!([])), None);
+        let runs = vec![
+            json!({"id": 1, "name": "Deploy", "status": "waiting",
+                   "started_at": "2026-11-10T10:00:00Z",
+                   "html_url": "https://github.com/o/r/actions/runs/77/job/1"}),
+            json!({"id": 2, "name": "Plan", "status": "in_progress",
+                   "started_at": "2026-11-10T10:00:00Z"}),
+        ];
+        let c = with_required("abc", checks_of(&runs, &[]), &[]);
+        assert_eq!(c.counts.waiting, 1);
+        assert_eq!(c.counts.running, 1);
+        assert_eq!(c.items[0].name, "Plan");
+        assert_eq!(c.items[1].state, "waiting");
+    }
+
+    #[test]
     fn check_runs_map_to_five_states() {
         assert_eq!(check_run_state("completed", "success"), "passed");
         for c in [
@@ -744,9 +849,11 @@ mod tests {
             assert_eq!(check_run_state("completed", c), "skipped", "{c}");
         }
         assert_eq!(check_run_state("in_progress", ""), "running");
-        for s in ["queued", "waiting", "requested", "pending", ""] {
+        for s in ["queued", "requested", "pending", ""] {
             assert_eq!(check_run_state(s, ""), "queued", "{s}");
         }
+        // A job held for an environment's approval is its own state.
+        assert_eq!(check_run_state("waiting", ""), "waiting");
         assert_eq!(status_state("success"), "passed");
         assert_eq!(status_state("pending"), "running");
         assert_eq!(status_state("failure"), "failed");
@@ -811,6 +918,7 @@ mod tests {
                 failed: 1,
                 running: 2,
                 queued: 2,
+                waiting: 0,
                 skipped: 1,
             }
         );

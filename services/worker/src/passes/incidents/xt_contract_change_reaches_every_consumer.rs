@@ -475,9 +475,14 @@ impl repo_reach::LedgerStore for Kept {
 /// The coder read a private consumer in one invocation; the pull request
 /// is written in another, a fresh process with nothing in memory. The
 /// write is still held to the read.
+/// The reach store is one per process: the two cases that set it take turns,
+/// or one swaps the store out from under the other mid-run.
+static STORE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn a_write_in_a_later_invocation_is_held_to_an_earlier_read() {
     const TARGET: &str = "acme/open-orders";
+    let _turn = STORE_TURN.lock().await;
     repo_reach::set_store(Arc::new(Kept::default()));
     repo_reach::note_private(
         INSTALLATION,
@@ -515,6 +520,7 @@ async fn a_write_in_a_later_invocation_is_held_to_an_earlier_read() {
 #[tokio::test]
 async fn a_listing_failure_fails_closed_on_every_surface() {
     const TARGET: &str = "acme/orders-unlisted";
+    let _turn = STORE_TURN.lock().await;
     let unknown = crate::agent::reach::Visibility::of(&Err("GitHub refused the listing".into()));
     repo_reach::set_store(Arc::new(Kept::default()));
     // The index view: the planner still sees the consumers (reading goes

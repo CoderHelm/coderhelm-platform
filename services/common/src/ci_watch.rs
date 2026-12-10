@@ -52,6 +52,10 @@ pub struct Wait {
     /// The stuck checks were re-run once already.
     #[serde(default)]
     pub reran: bool,
+    /// The wait went past the repository's usual check time and was said
+    /// so once ([`overdue`]).
+    #[serde(default)]
+    pub flagged: bool,
 }
 
 /// What the wait does now.
@@ -65,6 +69,163 @@ pub enum Step {
     Stop,
 }
 
+/// A check status that has not finished: queued, running, or held for an
+/// approval (`waiting`, an environment's required reviewers) or not yet
+/// picked up (`requested`, `pending`). A held check once didn't count as
+/// pending at all, so a wait on it was invisible.
+pub fn is_pending_status(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "in_progress" | "waiting" | "requested" | "pending"
+    )
+}
+
+/// The status in a pending entry ("name (status)"): "" when it has none.
+pub fn entry_status(entry: &str) -> &str {
+    entry
+        .strip_suffix(')')
+        .and_then(|e| e.rsplit_once(" ("))
+        .map(|(_, s)| s)
+        .unwrap_or("")
+}
+
+/// The name in a pending entry ("name (status)").
+pub fn entry_name(entry: &str) -> &str {
+    match (entry.strip_suffix(')'), entry_status(entry)) {
+        (Some(e), s) if !s.is_empty() => e.strip_suffix(&format!(" ({s}")).unwrap_or(entry),
+        _ => entry,
+    }
+}
+
+/// Whether the entry is a check held for a person's approval.
+pub fn is_gated(entry: &str) -> bool {
+    entry_status(entry) == "waiting"
+}
+
+/// The wait after one check's webhook (`check_run`, `workflow_job`) on
+/// `head`: that check's `status` ("completed" removes it, a pending status
+/// sets it). `None` when nothing is pending any more: the wait is over and
+/// its record goes ([`FIELD`] is removed), so a run never keeps naming
+/// checks that finished. An event for another head than the kept wait's
+/// starts a wait for that head, unless it only reports a finished check.
+pub fn apply_check(
+    prev: Option<&Wait>,
+    head: &str,
+    name: &str,
+    status: &str,
+    now: i64,
+) -> Option<Wait> {
+    let name = name.trim();
+    if name.is_empty() {
+        return prev.cloned();
+    }
+    let same = prev.filter(|p| p.head == head);
+    if same.is_none() && !is_pending_status(status) {
+        // A finished check on a head the wait isn't kept for: nothing to
+        // keep; a wait kept for an older head stays until its own look.
+        return prev.cloned();
+    }
+    let base = same.cloned().unwrap_or_else(|| Wait {
+        head: head.to_string(),
+        since: now,
+        ..Wait::default()
+    });
+    let mut pending: Vec<String> = base
+        .pending
+        .iter()
+        .filter(|e| entry_name(e) != name)
+        .cloned()
+        .collect();
+    if is_pending_status(status) {
+        pending.push(format!("{name} ({status})"));
+    }
+    pending.sort();
+    pending.dedup();
+    if pending.is_empty() {
+        return None;
+    }
+    if pending == base.pending {
+        return Some(base);
+    }
+    Some(Wait {
+        head: base.head,
+        pending,
+        since: now,
+        reran: false,
+        flagged: false,
+    })
+}
+
+/// A repository's usual check time, from the checks that finished there:
+/// a running mean ([`fold_duration`]) over `n` checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usual {
+    pub avg_secs: f64,
+    pub n: u32,
+}
+
+/// Fewer checks than this and the repository has no usual time yet.
+pub const USUAL_MIN_N: u32 = 5;
+/// The most a finished check's time counts for the usual (a check that ran
+/// a day was stuck, not usual).
+const USUAL_CAP_SECS: f64 = 2.0 * 3600.0;
+
+/// The usual time after one more finished check of `secs`: the mean of the
+/// last ~20 checks (older ones fade), so a repository whose checks got
+/// slower is learned.
+pub fn fold_duration(u: Usual, secs: i64) -> Usual {
+    if secs <= 0 {
+        return u;
+    }
+    let secs = (secs as f64).min(USUAL_CAP_SECS);
+    let n = (u.n + 1).min(20);
+    let avg = if u.n == 0 {
+        secs
+    } else {
+        u.avg_secs + (secs - u.avg_secs) / f64::from(n)
+    };
+    Usual { avg_secs: avg, n }
+}
+
+/// How long a check may run before it is past the usual: half as long
+/// again as the repository's usual, and never under ten minutes. `None`
+/// until the repository has a usual ([`USUAL_MIN_N`] finished checks).
+pub fn slow_after_secs(u: Usual) -> Option<i64> {
+    (u.n >= USUAL_MIN_N).then(|| ((u.avg_secs * 1.5) as i64).max(600))
+}
+
+/// The one flag for a wait that went past the usual: the wait marked
+/// flagged, and what to do, said once. `None` when it is not over, was
+/// flagged already, or nothing is pending.
+pub fn overdue(w: &Wait, usual: Usual, now: i64) -> Option<(Wait, String)> {
+    let limit = slow_after_secs(usual)?;
+    if w.flagged || w.pending.is_empty() || now - w.since < limit {
+        return None;
+    }
+    let mins = (now - w.since) / 60;
+    let gated: Vec<&str> = w
+        .pending
+        .iter()
+        .filter(|e| is_gated(e))
+        .map(|e| entry_name(e))
+        .collect();
+    let todo = if gated.is_empty() {
+        "Open the check on GitHub to see where it is; if it is stuck, re-run it."
+    } else {
+        "A check is waiting for an approval in GitHub: a reviewer of its environment approves it on the workflow run."
+    };
+    let mut flagged = w.clone();
+    flagged.flagged = true;
+    Some((
+        flagged,
+        format!(
+            "{} has waited {mins} minutes; the checks in this repository usually take about {} minutes. {todo}",
+            w.pending.join(", "),
+            (usual.avg_secs / 60.0).round().max(1.0) as i64
+        ),
+    ))
+}
+
 /// The checks still queued or running in a merged check-runs body (as
 /// `list_ci_for_ref` returns it), as "name (status)", sorted.
 pub fn pending_of(checks: &Value) -> Vec<String> {
@@ -74,7 +235,7 @@ pub fn pending_of(checks: &Value) -> Vec<String> {
             rs.iter()
                 .filter_map(|r| {
                     let s = r["status"].as_str().unwrap_or("");
-                    (s == "queued" || s == "in_progress").then(|| {
+                    is_pending_status(s).then(|| {
                         format!("{} ({s})", r["name"].as_str().unwrap_or("a check").trim())
                     })
                 })
@@ -94,7 +255,7 @@ pub fn pending_run_ids(checks: &Value) -> Vec<u64> {
         .as_array()
         .map(|rs| {
             rs.iter()
-                .filter(|r| matches!(r["status"].as_str(), Some("queued") | Some("in_progress")))
+                .filter(|r| is_pending_status(r["status"].as_str().unwrap_or("")))
                 .filter_map(|r| {
                     let url = r["details_url"].as_str()?;
                     let rest = url.split("/actions/runs/").nth(1)?;
@@ -119,6 +280,7 @@ pub fn step(prev: Option<&Wait>, head: &str, pending: &[String], now: i64) -> (W
         pending: pending.to_vec(),
         since: now,
         reran: false,
+        flagged: false,
     };
     let Some(p) = prev.filter(|p| p.head == head && p.pending == pending) else {
         return (fresh(), Step::Wait);
@@ -148,6 +310,7 @@ pub fn for_head(prev: Option<&Wait>, head: &str, now: i64) -> Wait {
             pending: Vec::new(),
             since: now,
             reran: false,
+            flagged: false,
         },
     }
 }
@@ -302,6 +465,7 @@ mod tests {
             pending: vec!["E2E on preview (in_progress)".into()],
             since: 10,
             reran: false,
+            flagged: false,
         };
         let now = for_head(Some(&old), "new5678", 500);
         assert_eq!(now.head, "new5678");
@@ -383,6 +547,84 @@ mod tests {
             },
             now
         ));
+    }
+
+    #[test]
+    fn a_check_held_for_approval_is_pending_and_named_gated() {
+        let c = json!({"check_runs": [
+            {"name": "Deploy Staging", "status": "waiting",
+             "details_url": "https://github.com/o/r/actions/runs/77/job/1"},
+            {"name": "Plan", "status": "in_progress"},
+            {"name": "Lint", "status": "completed", "conclusion": "success"}
+        ]});
+        let p = pending_of(&c);
+        assert_eq!(
+            p,
+            vec![
+                "Deploy Staging (waiting)".to_string(),
+                "Plan (in_progress)".to_string()
+            ]
+        );
+        assert!(is_gated(&p[0]) && !is_gated(&p[1]));
+        assert_eq!(entry_name(&p[0]), "Deploy Staging");
+        assert_eq!(entry_status(&p[1]), "in_progress");
+        assert_eq!(pending_run_ids(&c), vec![77]);
+    }
+
+    /// Webhooks keep the wait: a check starting adds it, one finishing
+    /// removes it, and the last one finishing clears the record.
+    #[test]
+    fn check_events_keep_the_wait_and_the_last_one_clears_it() {
+        let w = apply_check(None, "abc", "Plan prod", "in_progress", 100).unwrap();
+        assert_eq!(w.pending, vec!["Plan prod (in_progress)".to_string()]);
+        let w = apply_check(Some(&w), "abc", "Deploy", "waiting", 200).unwrap();
+        assert_eq!(w.since, 200);
+        assert_eq!(w.pending.len(), 2);
+        // The same status again is no progress: the clock stays.
+        let same = apply_check(Some(&w), "abc", "Deploy", "waiting", 300).unwrap();
+        assert_eq!(same.since, 200);
+        // One finishes, one is left.
+        let w = apply_check(Some(&w), "abc", "Plan prod", "completed", 400).unwrap();
+        assert_eq!(w.pending, vec!["Deploy (waiting)".to_string()]);
+        // The last one finishing ends the wait.
+        assert_eq!(
+            apply_check(Some(&w), "abc", "Deploy", "completed", 500),
+            None
+        );
+        // A finished check on a head nothing is kept for adds nothing.
+        assert_eq!(apply_check(None, "abc", "Lint", "completed", 600), None);
+        // A new head starts its own wait.
+        let w = apply_check(Some(&w), "def", "Plan prod", "queued", 700).unwrap();
+        assert_eq!(w.head, "def");
+        assert_eq!(w.pending, vec!["Plan prod (queued)".to_string()]);
+    }
+
+    #[test]
+    fn the_usual_time_is_learned_and_a_long_wait_is_flagged_once() {
+        let mut u = Usual::default();
+        assert_eq!(slow_after_secs(u), None);
+        for _ in 0..USUAL_MIN_N {
+            u = fold_duration(u, 240);
+        }
+        assert_eq!(u.n, USUAL_MIN_N);
+        assert_eq!(slow_after_secs(u), Some(600));
+        // A wrongly huge duration is capped, a zero one is ignored.
+        assert_eq!(fold_duration(u, 0), u);
+        assert!(fold_duration(u, 10 * 86_400).avg_secs < 2.0 * 3600.0);
+        let w = apply_check(None, "abc", "Deploy", "waiting", 1000).unwrap();
+        assert!(overdue(&w, u, 1000 + 599).is_none());
+        let (flagged, note) = overdue(&w, u, 1000 + 12 * 60).unwrap();
+        assert!(flagged.flagged);
+        assert!(
+            note.contains("Deploy (waiting) has waited 12 minutes"),
+            "{note}"
+        );
+        assert!(note.contains("usually take about 4 minutes"), "{note}");
+        assert!(note.contains("waiting for an approval in GitHub"), "{note}");
+        // Said once.
+        assert!(overdue(&flagged, u, 1000 + 40 * 60).is_none());
+        // A repository with no usual yet is never flagged.
+        assert!(overdue(&w, Usual::default(), 1_000_000).is_none());
     }
 
     #[test]
