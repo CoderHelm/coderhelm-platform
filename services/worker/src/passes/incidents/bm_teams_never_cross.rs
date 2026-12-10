@@ -393,6 +393,10 @@ const CACHES: &[(&str, &str)] = &[
         "gateway/src/routes/course.rs::KEPT",
         "team id first in every key (board, answer and refresh entries); dropped with the team's answers",
     ),
+    (
+        "gateway/src/routes/course_map_kept.rs::S",
+        "team id from the signed-in claims: one slot per team holds only that team's own map",
+    ),
     ("worker/src/passes/run_guard.rs::REENTRY", "run id (a ULID)"),
     ("worker/src/passes/stop_gate.rs::DIAGNOSES", "run id (a ULID)"),
 ];

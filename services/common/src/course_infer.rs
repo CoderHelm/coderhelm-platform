@@ -50,6 +50,17 @@ pub struct Refused {
     pub evidence: Vec<Evidence>,
 }
 
+/// Two items on the same journey of the app map: work them in sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sequence {
+    pub a: String,
+    pub b: String,
+    pub journey: String,
+    /// The one to go first: the one further along, else the lower key.
+    pub first: String,
+    pub evidence: Vec<Evidence>,
+}
+
 /// Everything the inference found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inference {
@@ -59,6 +70,13 @@ pub struct Inference {
     /// Active items with no plan or pull request read: their order is not
     /// known, and nothing is claimed for them.
     pub unplanned: Vec<String>,
+    /// Pairs on one journey of the app map that nothing else orders.
+    pub sequences: Vec<Sequence>,
+    /// What each ticket touches on the app map, for its card.
+    pub touches: BTreeMap<String, Vec<String>>,
+    /// Said once when the app map could not be used (none, stale, or a
+    /// repository it does not cover).
+    pub map_note: Option<String>,
 }
 
 fn key_order(a: &str, b: &str) -> std::cmp::Ordering {
@@ -419,6 +437,90 @@ pub fn analyze(facts: &Board) -> Inference {
     }
     out.rules.extend(rules);
 
+    // What the app map shows: an endpoint before the screens and clients that
+    // call it, shared code before the screens that use it, a cloud resource
+    // before the service it starts. Each is a suggestion with its lines.
+    if let Some(map) = &facts.map {
+        out.map_note = map.note.clone();
+        for i in &active {
+            let t = map.touches(&i.key);
+            if !t.is_empty() {
+                out.touches.insert(i.key.clone(), t);
+            }
+        }
+        let mut found: Vec<crate::course_map::MapEdge> = Vec::new();
+        for a in active.iter().filter(|i| !i.stage.is_out()) {
+            for b in active.iter().filter(|i| !i.stage.is_out()) {
+                if a.key != b.key {
+                    found.extend(map.edges_between(&a.key, &b.key));
+                }
+            }
+        }
+        let both: BTreeSet<(String, String)> = found
+            .iter()
+            .filter(|e| {
+                found
+                    .iter()
+                    .any(|o| o.first == e.second && o.second == e.first)
+            })
+            .map(|e| (e.first.clone(), e.second.clone()))
+            .collect();
+        let mut said: BTreeSet<(String, String)> = BTreeSet::new();
+        for e in &found {
+            let (subject, object) = (e.second.clone(), e.first.clone());
+            if both.contains(&(e.first.clone(), e.second.clone())) {
+                if key_order(&e.first, &e.second).is_lt() {
+                    out.refused.push(Refused {
+                        subject: e.first.clone(),
+                        object: e.second.clone(),
+                        why: format!(
+                            "{} and {} each touch what the other changes on the app map, so neither can go first.",
+                            e.first, e.second
+                        ),
+                        evidence: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let kind = if e.kind == crate::course_map::EdgeKind::Infra
+                && active
+                    .iter()
+                    .all(|i| (i.key != subject && i.key != object) || needs_deploy(i.stage))
+            {
+                RuleKind::DeployAfter
+            } else {
+                RuleKind::StartAfter
+            };
+            if ordered_pairs.contains(&(subject.clone(), object.clone()))
+                || ordered_pairs.contains(&(object.clone(), subject.clone()))
+                || reaches(&waits, &object, &subject)
+                || !said.insert((subject.clone(), object.clone()))
+            {
+                continue;
+            }
+            let mut evidence = e.evidence.clone();
+            let condition = if kind == RuleKind::DeployAfter {
+                let (c, unknown) = deploy_condition(facts, &e.repo);
+                evidence.extend(unknown);
+                c
+            } else {
+                Condition::Merged
+            };
+            waits
+                .entry(subject.clone())
+                .or_default()
+                .insert(object.clone());
+            ordered_pairs.insert((subject.clone(), object.clone()));
+            out.rules.push(ProposedRule {
+                subject,
+                kind,
+                object: Some(object),
+                condition: Some(condition),
+                evidence,
+            });
+        }
+    }
+
     // Files in common: a conflict, with an order to suggest.
     let mut parallel: Vec<ProposedRule> = Vec::new();
     for (i, a) in active.iter().enumerate() {
@@ -457,6 +559,24 @@ pub fn analyze(facts: &Board) -> Inference {
                     evidence,
                 });
                 continue;
+            }
+            // Two items on one journey of the app map go in sequence, never
+            // in parallel.
+            if let Some(map) = &facts.map {
+                if let Some(j) = map.shared_journeys(&a.key, &b.key).into_iter().next() {
+                    let first = match progress(a.stage).cmp(&progress(b.stage)) {
+                        std::cmp::Ordering::Less => b.key.clone(),
+                        _ => a.key.clone(),
+                    };
+                    out.sequences.push(Sequence {
+                        a: a.key.clone(),
+                        b: b.key.clone(),
+                        journey: j.title,
+                        first,
+                        evidence: j.evidence,
+                    });
+                    continue;
+                }
             }
             // Independent only when it can be shown: files, tables and one
             // import hop are all read and none is shared.
@@ -1068,5 +1188,152 @@ mod tests {
             ],
         );
         assert_eq!(analyze(&f), analyze(&f));
+    }
+
+    // ── The app map ────────────────────────────────────────────────────────
+
+    use crate::course_map::{fixture::acme, read as read_map, AppMapState};
+
+    /// A board of tickets whose files are (repo, path), with the app map read.
+    fn mapped(tickets: &[(&str, &str, Stage, &str, &str)], map: AppMapState) -> Board {
+        let items: Vec<ItemFacts> = tickets.iter().map(|t| item(t.0, t.2)).collect();
+        let changes: Vec<(String, ChangeFacts)> = tickets
+            .iter()
+            .map(|t| change(t.0, vec![], vec![], &[(t.3, t.4)]))
+            .collect();
+        let mut f = world(items, changes);
+        let open: Vec<(String, String)> = tickets
+            .iter()
+            .map(|t| (t.0.to_string(), t.0.to_string()))
+            .collect();
+        f.map = Some(std::sync::Arc::new(read_map(
+            &map,
+            &open,
+            &f.changes,
+            &Default::default(),
+        )));
+        f
+    }
+
+    fn fresh() -> AppMapState {
+        AppMapState::Fresh(std::sync::Arc::new(acme()))
+    }
+
+    #[test]
+    fn the_map_puts_an_endpoint_change_before_the_screen_that_calls_it() {
+        let f = mapped(
+            &[
+                ("SHOP-1", "", Stage::Ready, "acme/api", "routes/orders.rs"),
+                ("SHOP-2", "", Stage::Ready, "acme/web", "src/checkout.tsx"),
+            ],
+            fresh(),
+        );
+        let inf = analyze(&f);
+        let r = inf
+            .rules
+            .iter()
+            .find(|r| r.kind == RuleKind::StartAfter)
+            .expect("a start_after from the map");
+        assert_eq!(
+            (r.subject.as_str(), r.object.as_deref()),
+            ("SHOP-2", Some("SHOP-1"))
+        );
+        assert_eq!(r.condition, Some(Condition::Merged));
+        assert_eq!(
+            r.evidence[0].text,
+            "SHOP-2's screen calls the endpoint SHOP-1 changes (api/routes/orders.rs:42 called from web/src/checkout.tsx:88)"
+        );
+        // Both touch the checkout journey, but they are already ordered: no
+        // second suggestion for the pair.
+        assert!(inf.sequences.is_empty());
+        assert_eq!(inf.touches["SHOP-2"][0], "Checkout journey");
+    }
+
+    #[test]
+    fn the_map_puts_shared_code_before_the_screen_that_uses_it() {
+        let f = mapped(
+            &[
+                (
+                    "SHOP-3",
+                    "",
+                    Stage::Building,
+                    "acme/web",
+                    "src/ui/Button.tsx",
+                ),
+                ("SHOP-2", "", Stage::Ready, "acme/web", "src/checkout.tsx"),
+            ],
+            fresh(),
+        );
+        let r = &analyze(&f).rules[0];
+        assert_eq!(
+            (r.subject.as_str(), r.object.as_deref()),
+            ("SHOP-2", Some("SHOP-3"))
+        );
+        assert!(r.evidence[0].text.contains("shared code SHOP-3 changes"));
+    }
+
+    #[test]
+    fn two_tickets_on_one_journey_go_in_sequence_and_are_never_called_parallel() {
+        let f = mapped(
+            &[
+                ("SHOP-5", "", Stage::Ready, "acme/web", "src/cart.tsx"),
+                (
+                    "SHOP-2",
+                    "",
+                    Stage::Building,
+                    "acme/web",
+                    "src/checkout.tsx",
+                ),
+            ],
+            fresh(),
+        );
+        let inf = analyze(&f);
+        assert_eq!(inf.sequences.len(), 1);
+        // The one further along goes first.
+        assert_eq!(inf.sequences[0].first, "SHOP-2");
+        assert_eq!(inf.sequences[0].journey, "Checkout");
+        assert!(inf.rules.iter().all(|r| r.kind != RuleKind::ParallelWith));
+    }
+
+    #[test]
+    fn a_person_who_ordered_the_pair_the_other_way_is_not_overruled() {
+        let mut f = mapped(
+            &[
+                ("SHOP-1", "", Stage::Ready, "acme/api", "routes/orders.rs"),
+                ("SHOP-2", "", Stage::Ready, "acme/web", "src/checkout.tsx"),
+            ],
+            fresh(),
+        );
+        f.rules.push(ExistingRule {
+            id: "r".into(),
+            subject: "SHOP-1".into(),
+            kind: RuleKind::StartAfter,
+            object: Some("SHOP-2".into()),
+            condition: Some(Condition::Merged),
+            binding: true,
+            met: false,
+        });
+        let inf = analyze(&f);
+        assert!(inf.rules.is_empty(), "{:?}", inf.rules);
+        assert!(inf.sequences.is_empty());
+    }
+
+    #[test]
+    fn with_no_map_the_old_reading_stands_and_one_note_says_why() {
+        let f = mapped(
+            &[
+                ("SHOP-1", "", Stage::Ready, "acme/api", "routes/orders.rs"),
+                ("SHOP-2", "", Stage::Ready, "acme/web", "src/checkout.tsx"),
+            ],
+            AppMapState::Missing,
+        );
+        let inf = analyze(&f);
+        assert!(inf.rules.iter().all(|r| r.kind == RuleKind::ParallelWith));
+        assert!(inf.sequences.is_empty() && inf.touches.is_empty());
+        assert!(inf.map_note.unwrap().contains("No app map"));
+        // A board that never asked the map has no note at all.
+        let mut g = f.clone();
+        g.map = None;
+        assert!(analyze(&g).map_note.is_none());
     }
 }

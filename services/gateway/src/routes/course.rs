@@ -1291,7 +1291,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
     let team = claims.team_id.as_str();
     let t = now();
     let table = &state.config.settings_table_name;
-    let (viewer, tickets, history, rows) = tokio::join!(
+    let (viewer, tickets, history, rows, app_map) = tokio::join!(
         viewer_of(state, claims),
         ticket_infos(state, team, g),
         async {
@@ -1314,6 +1314,8 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
                 Vec::new()
             })
         },
+        // Kept per team: the bucket is read once in a while, never per request.
+        super::course_map_kept::of(state, team),
     );
     let run_notes: BTreeMap<String, RunNote> = g
         .runs
@@ -1339,6 +1341,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
         records: g.records.clone(),
         history,
         fact_rows: rows,
+        app_map,
     }
 }
 
