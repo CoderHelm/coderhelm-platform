@@ -282,6 +282,9 @@ pub async fn handle(
         return Ok(code);
     }
 
+    // The team's sprint is read again behind this event, for Navigator and
+    // For you (they never read Jira on a person's request).
+    read_team_sprint_again(&state, &team_id);
     process_jira_payload(&state, &team_id, installation_id, &payload).await
 }
 
@@ -506,6 +509,12 @@ async fn hold_followup(
             .send()
             .await;
     }
+}
+
+/// Starts the team's sprint read in the background.
+fn read_team_sprint_again(state: &Arc<AppState>, team_id: &str) {
+    let (state, team) = (state.clone(), team_id.to_string());
+    tokio::spawn(async move { super::team_jira::refresh_after_event(&state, &team).await });
 }
 
 /// Shared payload processing for both token-based and Forge webhook paths.
@@ -1165,6 +1174,9 @@ pub async fn handle_forge(
 
     info!(team_id, installation_id, "Forge Jira webhook received");
 
+    // The team's sprint is read again behind this event, for Navigator and
+    // For you (they never read Jira on a person's request).
+    read_team_sprint_again(&state, &team_id);
     process_jira_payload(&state, &team_id, installation_id, &payload).await
 }
 

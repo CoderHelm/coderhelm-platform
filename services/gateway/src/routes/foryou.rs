@@ -222,39 +222,43 @@ impl needs::Store for Prefetched<'_> {
     }
 }
 
-/// Asks the team's Jira app for the person's open sprint.
-pub async fn ask_sprint(
-    http: &dyn common::mcp_remote::http::Http,
+/// The person's open sprint, from the team's kept sprint (`team_jira`): a
+/// filter over what is kept, with no Jira call on the request's path. Says
+/// how old the board is and whether a new read runs behind it.
+pub async fn sprint_of(
+    state: &Arc<AppState>,
+    team: &str,
     app: &super::chat_work_tickets::JiraApp,
     account: &str,
-) -> Sprint {
-    use common::mcp_remote::http::{HttpRequest, Limit};
-    let body = json!({ "forge_secret": app.secret, "sprint": { "account_id": account } });
-    let r = match http
-        .send(HttpRequest::json(&app.issues_url, &body, Limit::Metadata))
+    fresh: bool,
+) -> (Sprint, foryou_cache::Served) {
+    use super::team_jira::{self, Missing};
+    let projects: Vec<String> = super::course::team_projects(state, team)
         .await
-    {
-        Ok(r) => r,
-        Err(e) => return Sprint::Failed(format!("Jira couldn't be reached: {e}")),
-    };
-    if r.status != 200 {
-        return Sprint::Failed(format!("Jira's app answered {}", r.status));
-    }
-    let Some(v) = r.json() else {
-        return Sprint::Failed("Jira's app sent something unreadable".into());
-    };
-    if !v["sprint"].is_object() {
-        return Sprint::Old;
-    }
-    if v["sprint"]["found"] != true {
-        return Sprint::Failed(
-            v["sprint"]["why"]
-                .as_str()
-                .unwrap_or("the sprint couldn't be read")
-                .to_string(),
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    if projects.is_empty() {
+        return (
+            Sprint::NotConnected(
+                "no Jira project is enabled for CoderHelm yet (Settings, Integrations)".into(),
+            ),
+            foryou_cache::Served::default(),
         );
     }
-    Sprint::Ok(v["issues"].as_array().cloned().unwrap_or_default())
+    match team_jira::read(state, team, app, &projects, None, fresh).await {
+        Ok(s) => (
+            Sprint::Ok(team_jira::tickets_of(&s.board, account)),
+            foryou_cache::Served {
+                oldest: Some(s.board.at),
+                stale: s.updating,
+                updating: s.updating,
+                pending: false,
+            },
+        ),
+        Err(Missing::Old) => (Sprint::Old, foryou_cache::Served::default()),
+        Err(Missing::Failed(e)) => (Sprint::Failed(e), foryou_cache::Served::default()),
+    }
 }
 
 async fn given_rows(state: &AppState, team: &str) -> BTreeMap<String, foryou::Given> {
@@ -327,10 +331,9 @@ pub async fn reads(
         runs: runs.clone(),
         inner: needs::Dynamo { state },
     };
-    // The Jira app's answers come through the kept ones: a call that is slow
-    // or down never holds the page (see `foryou_cache`).
-    let live = common::mcp_remote::http::GuardedHttps;
-    let http = foryou_cache::KeptHttp::new(state, team, &user, fresh, &live);
+    // The Jira app's per-person answers come through the kept ones: Jira is
+    // never called on the page's path (see `foryou_cache`).
+    let http = foryou_cache::KeptHttp::new(state, team, &user, fresh);
     let src = needs::Sources {
         team,
         store: &store,
@@ -352,21 +355,22 @@ pub async fn reads(
     };
     let t = now();
     let sprint_fut = async {
+        let none = foryou_cache::Served::default();
         if !readable.contains(&"tickets") {
-            return Sprint::NotConnected("your role can't see tickets".into());
+            return (
+                Sprint::NotConnected("your role can't see tickets".into()),
+                none,
+            );
         }
         let Some(app) = jira.app.as_ref() else {
-            return Sprint::NotConnected(jira.off_words().to_string());
+            return (Sprint::NotConnected(jira.off_words().to_string()), none);
         };
         let Some(account) = jira_account else {
-            return Sprint::NotLinked;
+            return (Sprint::NotLinked, none);
         };
-        match tokio::time::timeout(FOR_YOU_BUDGET, ask_sprint(&http, app, account)).await {
-            Ok(s) => s,
-            Err(_) => Sprint::Failed("Jira didn't answer in time".into()),
-        }
+        sprint_of(state, team, app, account, fresh).await
     };
-    let (report, sprint, (history, history_failed), given, seen_users) = tokio::join!(
+    let (report, (sprint, board), (history, history_failed), given, seen_users) = tokio::join!(
         Box::pin(needs::gather(&src, me, chrono::Utc::now())),
         sprint_fut,
         async {
@@ -417,6 +421,12 @@ pub async fn reads(
         Sprint::Old => json!({"name": "Sprint", "read": "old", "detail": "the team's Jira app is an older version that can't read a sprint; an admin updates it in Atlassian Administration"}),
         Sprint::Failed(e) => json!({"name": "Sprint", "read": "failed", "detail": e}),
     });
+    let kept = http.served().join(board);
+    // What is still being read for this person for the first time is not a
+    // failure: the page shows without it and looks again.
+    if http.served().pending {
+        sources.retain(|s| s["name"] != "Jira" || s["read"] == "ok");
+    }
     let v = Arc::new(Reads {
         report,
         runs: runs.unwrap_or_default(),
@@ -431,7 +441,7 @@ pub async fn reads(
             .map(|a| a.site.clone())
             .unwrap_or_default(),
         read_at: t,
-        kept: http.served(),
+        kept,
     });
     // A read that leaned on an old kept answer isn't kept here: the page's
     // next ask makes it again.
@@ -441,12 +451,11 @@ pub async fn reads(
     v
 }
 
-/// Forgets one person's reads (after they give a ticket, or make, change or
-/// remove their Jira link), so the next read shows it: the page and its
-/// signals, the kept Jira answers, the stuck slice and Navigator's finished
-/// answers, here and in the table. They are dropped, never only marked: a
-/// marked read is still shown while a new one is made, and the person has
-/// just done the thing that read must show.
+/// Forgets one person's reads (after they give a ticket, link or change their
+/// Jira account), so the next read shows it. Nothing here waits on Jira: the
+/// person's answers are dropped, and their next read is built again from the
+/// team's kept sprint, which holds their tickets already. Their kept per-person
+/// Jira answers stay, marked old, and are read again behind it.
 pub async fn forget(state: &AppState, claims: &Claims) {
     forget_user(state, &claims.team_id, &user_of(claims)).await;
 }
@@ -460,20 +469,40 @@ pub async fn forget_user(state: &AppState, team: &str, user: &str) {
     let key = read_key(installation, &format!("foryou#{team}#{user}"));
     READS.put(key, Arc::new(empty_reads()), Duration::ZERO, Instant::now());
     super::course::forget_person(team, user);
-    foryou_cache::touch(
-        state,
-        team,
-        &[
-            foryou_cache::KIND_HTTP,
-            foryou_cache::KIND_STUCK,
-            foryou_cache::KIND_PAGE,
-            foryou_cache::KIND_SIG,
-            foryou_cache::KIND_NAV,
-        ],
-        Some(user),
-        true,
-    )
-    .await;
+    tokio::join!(
+        foryou_cache::touch(state, team, &[foryou_cache::KIND_HTTP], Some(user), false),
+        foryou_cache::touch(
+            state,
+            team,
+            &[
+                foryou_cache::KIND_STUCK,
+                foryou_cache::KIND_PAGE,
+                foryou_cache::KIND_NAV,
+            ],
+            Some(user),
+            true,
+        ),
+    );
+}
+
+/// What a person's own change (a link, a pick, Change, Not me, a give) means
+/// for what they see: their answers are dropped ([`forget`]) and their page
+/// and Navigator's Mine are built again at once, right behind the request,
+/// from the kept team sprint. The next read already has their tickets. Call it
+/// after the change is written; it never waits on Jira.
+pub async fn person_changed(state: &Arc<AppState>, claims: &Claims) {
+    forget(state, claims).await;
+    let (state, claims) = (state.clone(), claims.clone());
+    let key = format!("changed#{}#{}", claims.team_id, user_of(&claims));
+    foryou_cache::spawn_once(key, async move {
+        let params = super::course::Params {
+            view: Some("mine".into()),
+            ..Default::default()
+        };
+        let page = Box::pin(compute_page(&state, &claims, false));
+        let mine = super::course::overview_value(&state, &claims, &params);
+        let _ = tokio::join!(page, mine);
+    });
 }
 
 fn empty_reads() -> Reads {
@@ -1764,6 +1793,8 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         "kept": {
             "as_of": reads.kept.oldest.and_then(iso),
             "stale": reads.kept.stale,
+            // A read runs behind this page; the page looks again soon.
+            "updating": reads.kept.updating,
         },
         "sources": reads.sources,
     })
@@ -1899,7 +1930,7 @@ fn refresh_page_in_background(state: &Arc<AppState>, claims: &Claims) {
     let (state, claims) = (state.clone(), claims.clone());
     let key = format!("page#{}#{}", claims.team_id, user_of(&claims));
     foryou_cache::spawn_once(key, async move {
-        let _ = Box::pin(compute_page(&state, &claims, true)).await;
+        let _ = Box::pin(compute_page(&state, &claims, false)).await;
     });
 }
 
@@ -2010,25 +2041,15 @@ async fn compute_page(
         }
         _ => Vec::new(),
     };
-    // Which repositories have tests depends on the sprint, so it follows it;
-    // GitHub is held to the budget, and a repository it didn't answer for
-    // simply has no "tests" fact.
-    let repo_tests = match steps
+    // Which repositories have tests depends on the sprint. They are read from
+    // what is kept per repository: GitHub is never asked on this path, and a
+    // repository not read yet is read behind the page.
+    let (repo_tests, tests_updating) = steps
         .time(
             "tests",
-            tokio::time::timeout(
-                FOR_YOU_BUDGET,
-                super::foryou_tests::for_repos(&state, &claims.team_id, &single),
-            ),
+            super::foryou_tests::kept_for_repos(&state, &claims.team_id, &single),
         )
-        .await
-    {
-        Ok(t) => t,
-        Err(_) => {
-            sources.push(json!({"name": "Repository tests", "read": "failed", "detail": "GitHub didn't answer in time"}));
-            Default::default()
-        }
-    };
+        .await;
     if let Some(g) = &gathered {
         for what in &g.late {
             sources.push(
@@ -2077,6 +2098,9 @@ async fn compute_page(
             Some(v.unwrap_or(0) + 1)
         };
         out["kept"]["signals_pending"] = json!(signals_pending);
+        if tests_updating {
+            out["kept"]["updating"] = json!(true);
+        }
         out["kept"]["signals_as_of"] = json!(signals_as_of.and_then(iso));
         let version = version_of(&out);
         out["version"] = json!(version);
@@ -2095,6 +2119,8 @@ async fn compute_page(
 
 /// How long Navigator's slice may take before the page goes on without it.
 const STUCK_BUDGET: Duration = Duration::from_secs(8);
+/// How long a person with nothing kept waits for Navigator's slice.
+const STUCK_COLD_WAIT: Duration = Duration::from_millis(900);
 
 /// Reads Navigator's stuck work for the person and keeps it.
 async fn make_stuck(state: &Arc<AppState>, claims: &Claims, fresh: bool) -> Vec<Value> {
@@ -2147,17 +2173,15 @@ pub async fn get_stuck(
             }
             (from_kept(k), k.at, !k.fresh(t), "ok", "")
         }
-        // Nothing was ever kept for this person: the first read waits.
+        // Nothing was ever kept for this person: the read is made behind the
+        // request. It is waited for only briefly (the kept sprint makes it
+        // quick); past that the page gets nothing yet and looks again.
         None => {
-            match tokio::time::timeout(STUCK_BUDGET, make_stuck(&state, &claims, fresh)).await {
-                Ok(rows) => (rows, t, false, "ok", ""),
-                Err(_) => (
-                    Vec::new(),
-                    t,
-                    false,
-                    "failed",
-                    "Navigator didn't answer in time",
-                ),
+            let (st, cl) = (state.clone(), claims.clone());
+            let job = tokio::spawn(async move { make_stuck(&st, &cl, fresh).await });
+            match tokio::time::timeout(STUCK_COLD_WAIT, job).await {
+                Ok(Ok(rows)) => (rows, t, false, "ok", ""),
+                _ => (Vec::new(), t, true, "ok", ""),
             }
         }
     };
