@@ -189,7 +189,10 @@ fn model_calls_that_fill_the_limit_never_touch_the_embedding_allowance() {
         embedding_tokens_per_month: 5_000_000,
         ..Default::default()
     };
-    assert_eq!(limits::room_of(own.embedding_budget(), None).left, 5_000_000);
+    assert_eq!(
+        limits::room_of(own.embedding_budget(), None).left,
+        5_000_000
+    );
 }
 
 #[tokio::test]
