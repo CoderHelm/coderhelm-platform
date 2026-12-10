@@ -363,6 +363,7 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/routes/foryou_signals.rs::OWNERS", "installation id plus the repository (read_key(installation_id, \"foryou-owners#<repo>\")): who owns the repository and its CODEOWNERS file, read with that installation's own token"),
     ("gateway/src/routes/foryou_signals.rs::CHANGED", "installation id plus the repository and the two commits (read_key(installation_id, \"foryou-changed#<repo>#<from>#<to>\")): what changed between them, read with that installation's own token"),
     ("gateway/src/routes/foryou_signals.rs::TEAM", "installation id plus the team id (read_key(installation_id, \"foryou-sig#<team>\")): the team's own default branches, deploys and alerts; who sees which is decided afterwards for the signed-in user"),
+    ("gateway/src/routes/foryou_cache.rs::RUNNING", "kind, team id and user (\"page#<team>#<user>\"): which background refresh is running now; holds no data"),
     ("gateway/src/routes/foryou.rs::READS", "installation id plus the team and the session user (read_key(installation_id, \"foryou#<team>#<user>\")): one person's own reads, never another's"),
     (
         "gateway/src/routes/prs_overview.rs::OVERVIEW",
