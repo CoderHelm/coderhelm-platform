@@ -335,7 +335,7 @@ pub fn is_ticket_key(k: &str) -> bool {
 
 /// The one Jira user that may be offered as "Is this you?": seen with this
 /// exact email, linked to nobody, and not already answered "No". Only a
-/// suggestion: saying yes starts the code flow, it links nothing.
+/// suggestion: yes links the person's own account.
 pub fn identity_suggestion<'a>(
     seen: &'a [SeenJiraUser],
     email: &str,

@@ -759,20 +759,30 @@ pub async fn gather(
                 .filter(|(k, _)| board.as_ref().is_none_or(|b| b == k))
                 .map(|(k, _)| k.clone())
                 .collect();
-            let read = match jira.app.as_ref() {
-                Some(app) if readable.contains(&"tickets") && !wanted.is_empty() => Some(
-                    read_board(
-                        team,
-                        app,
-                        &wanted,
-                        sprint_id.as_deref(),
-                        p.refresh == Some(true),
-                    )
-                    .await,
-                ),
-                _ => None,
+            let go = |sprint: Option<&str>| {
+                let wanted = wanted.clone();
+                let app = jira.app.clone();
+                let refresh = p.refresh == Some(true);
+                let sprint = sprint.map(str::to_string);
+                let can = readable.contains(&"tickets") && !wanted.is_empty();
+                async move {
+                    match app.as_ref() {
+                        Some(app) if can => {
+                            Some(read_board(team, app, &wanted, sprint.as_deref(), refresh).await)
+                        }
+                        _ => None,
+                    }
+                }
             };
-            (jira, projects, read, lap.elapsed().as_millis())
+            // A chosen sprint reads only that sprint's tickets, so the list of
+            // sprints (and which one is the team's) always comes from the
+            // team's own read, kept apart by sprint.
+            let (read, team_read) = if sprint_id.is_some() {
+                tokio::join!(go(sprint_id.as_deref()), go(None))
+            } else {
+                (go(None).await, None)
+            };
+            (jira, projects, (read, team_read), lap.elapsed().as_millis())
         },
         async {
             super::api::get_team_installation_id(state, team)
@@ -806,7 +816,7 @@ pub async fn gather(
                 .0
         },
     );
-    let (jira, projects, board_read_early, jira_ms) = jira_projects_board;
+    let (jira, projects, (board_read_early, team_read), jira_ms) = jira_projects_board;
     tracing::info!(
         team,
         read_ms = lap.elapsed().as_millis() as u64,
@@ -965,6 +975,19 @@ pub async fn gather(
             } else {
                 scope =
                     common::course_scope::choose(&issues, &worked, &theirs, sprint_id.as_deref());
+                if sprint_id.is_some() {
+                    // The team's own read gives the list; the chosen read gives
+                    // the chosen sprint when the team's list lacks it.
+                    let team_issues: Vec<Value> = match &team_read {
+                        Some((Read::Ok { issues, .. }, _)) => issues.clone(),
+                        _ => Vec::new(),
+                    };
+                    let team_scope =
+                        common::course_scope::choose(&team_issues, &worked, &theirs, None);
+                    scope = common::course_scope::with_team_list(scope, &team_scope, &issues);
+                } else {
+                    scope.team = scope.chosen.clone();
+                }
                 if scope.sprint_unreadable {
                     input.rules = merge_rules(
                         stored_rules.clone(),
@@ -1448,6 +1471,7 @@ async fn read_answer(
         .map(|o| json!({
             "id": o.id, "name": o.name, "tickets": o.tickets,
             "chosen": g.scope.chosen.as_deref() == Some(o.id.as_str()),
+            "team": g.scope.team.as_deref() == Some(o.id.as_str()),
         }))
         .collect::<Vec<_>>());
     answer.value["left_out"] = json!(g.scope.left_out);
