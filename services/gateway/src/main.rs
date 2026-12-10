@@ -812,6 +812,15 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/settings/guide-prs",
             get(routes::learning::get_guide_setting).put(routes::learning::put_guide_setting),
         )
+        // The independent judge's setting and the two attempts switch
+        .route(
+            "/settings/judge",
+            get(routes::learning::get_judge_setting).put(routes::learning::put_judge_setting),
+        )
+        .route(
+            "/settings/two-attempts",
+            get(routes::learning::get_attempts_setting).put(routes::learning::put_attempts_setting),
+        )
         .route("/releases", get(routes::reviewer::list_releases))
         .route("/releases/send", post(routes::reviewer::send_release))
         .route("/releases/pending", get(routes::reviewer::pending_releases))
@@ -1233,6 +1242,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/brain/token", post(routes::brain::stream_token))
         .route("/brain/attachments", post(routes::brain::create_attachment))
         .route("/plans/chat", post(routes::plans::plan_chat))
+        .route("/plans/chat/rating", post(routes::plans::rate_chat_answer))
         .route("/plans/chat/token", post(routes::plans::stream_token))
         // Template endpoints (must be before /plans/:plan_id to avoid wildcard capture)
         .route(

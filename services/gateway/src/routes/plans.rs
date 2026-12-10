@@ -1265,9 +1265,11 @@ pub async fn approve_task(
     Ok(Json(json!({ "dispatched": true, "task_id": task_id })))
 }
 
-/// Marks a plan running; keeps when and by whom it first ran.
+/// Marks a plan running; keeps when and by whom it first ran. A plan the
+/// plan chat made, now accepted (a task approved or the plan run), is the
+/// chat's answer acted on.
 async fn mark_plan_running(state: &AppState, claims: &Claims, plan_id: &str, now: &str) {
-    let _ = state
+    let out = state
         .dynamo
         .update_item()
         .table_name(&state.config.plans_table_name)
@@ -1282,8 +1284,95 @@ async fn mark_plan_running(state: &AppState, claims: &Claims, plan_id: &str, now
         .expression_attribute_values(":s", attr_s("executing"))
         .expression_attribute_values(":now", attr_s(now))
         .expression_attribute_values(":by", attr_s(&claims.display_name()))
+        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
         .send()
         .await;
+    let chat_id = out
+        .ok()
+        .and_then(|o| o.attributes)
+        .and_then(|a| a.get("chat_id").and_then(|v| v.as_s().ok()).cloned())
+        .unwrap_or_default();
+    if !chat_id.is_empty() {
+        note_chat_plan_accepted(state, &claims.team_id, &chat_id, plan_id, now).await;
+    }
+}
+
+/// The plan a chat made was accepted: recorded for the chat's strategy, once
+/// per plan (`common::rewards::chat`). A chat with no strategy noted (it was
+/// never set up by the worker) records nothing.
+async fn note_chat_plan_accepted(
+    state: &AppState,
+    team_id: &str,
+    chat_id: &str,
+    plan_id: &str,
+    at: &str,
+) {
+    let table = &state.config.settings_table_name;
+    let Some(strategy) =
+        common::rewards::chat::strategy_of(&state.dynamo, table, team_id, chat_id).await
+    else {
+        return;
+    };
+    let Some(ev) = common::rewards::chat::acted_on_event(team_id, chat_id, plan_id, &strategy, at)
+    else {
+        return;
+    };
+    if let Err(e) = common::rewards::store::Store::new(&state.dynamo, table)
+        .record(&ev)
+        .await
+    {
+        tracing::warn!(error = %e, "Could not record that a plan chat answer was acted on");
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct RateChatBody {
+    pub chat_id: String,
+    pub message_id: String,
+    /// `up` or `down`.
+    pub rating: String,
+}
+
+/// POST /api/plans/chat/rating: a thumbs up or down on one plan chat answer,
+/// credited to the strategy the chat was answered under. The first rating of
+/// an answer is the one that counts.
+pub async fn rate_chat_answer(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<RateChatBody>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(1)?; // member+ (viewers are read-only)
+    let up = match body.rating.as_str() {
+        "up" => true,
+        "down" => false,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let chat_id = body.chat_id.trim();
+    let table = &state.config.settings_table_name;
+    let Some(strategy) =
+        common::rewards::chat::strategy_of(&state.dynamo, table, &claims.team_id, chat_id).await
+    else {
+        // Nothing was noted for this chat: it is not rated, and says so.
+        return Ok(Json(json!({ "recorded": false })));
+    };
+    let at = chrono::Utc::now().to_rfc3339();
+    let ev = common::rewards::chat::rating_event(
+        &claims.team_id,
+        chat_id,
+        body.message_id.trim(),
+        &strategy,
+        up,
+        &at,
+    )
+    .ok_or(StatusCode::BAD_REQUEST)?;
+    let fresh = common::rewards::store::Store::new(&state.dynamo, table)
+        .record(&ev)
+        .await
+        .map_err(|e| {
+            error!("Could not record a plan chat rating: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(json!({ "recorded": true, "counted": fresh })))
 }
 
 /// Sends a plan message to the worker's queue.

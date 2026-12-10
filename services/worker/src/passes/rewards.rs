@@ -440,12 +440,18 @@ pub async fn score_outcome(
             .unwrap_or(0.0);
         let tokens = gu(&run, "tokens_in") + gu(&run, "tokens_out");
         let work = gs(&run, "earned_work");
+        let chosen_model = gs(&run, "earned_model");
         let handed_back = common::run_wait::WaitingOn::of_item(&run)
             .map(|w| w.handback)
             .unwrap_or_default();
         for e in events.iter_mut().filter(|e| e.agent == rev::AGENT_CODER) {
             e.agent = earned_agent.clone();
             e.work = work.clone();
+            // The model the strategy chose, so a result is credited to the
+            // strategy and the model it ran on.
+            if !chosen_model.is_empty() {
+                e.model = chosen_model.clone();
+            }
             e.cost_usd = cost;
             e.tokens = tokens;
         }
@@ -1063,6 +1069,9 @@ pub struct ReviewLearning {
     pub arm: String,
     /// Its addition to the system prompt and the budget brief.
     pub addendum: String,
+    /// The model the strategy chose for writing the review (within what the
+    /// team allows), when it is a model strategy.
+    pub model: Option<String>,
     pub calibration: Vec<CategoryState>,
     /// Calibration, examples and lessons, for the prompt.
     pub context: String,
@@ -1086,7 +1095,14 @@ pub async fn review_learning(
     let picked = super::earned::pick(state, team_id, rev::AGENT_REVIEWER, repo, "").await;
     st.count_pull(team_id, rev::AGENT_REVIEWER, &picked.strategy)
         .await;
-    let addendum = picked.block(None, false);
+    // The review's calls are held to its own budget and the line is shown
+    // before each step.
+    // The review message holds the budget for its whole length: the guard
+    // is kept by the message, never dropped here.
+    let bound = super::earned::bind_unit_budget(rev::AGENT_REVIEWER, picked.budget_tokens)
+        .map(|g| g.keep())
+        .is_some();
+    let addendum = picked.block(bound);
     let choice = common::rewards::earned::Choice {
         key: picked.strategy.clone(),
         why: common::rewards::earned::Why::Sampled,
@@ -1117,6 +1133,7 @@ pub async fn review_learning(
     info!(team_id, repo, arm = %choice.key, why = %picked.why, factor = picked.factor, "Reviewer learning loaded");
     ReviewLearning {
         arm: choice.key,
+        model: picked.model_chosen.then(|| picked.model.clone()),
         addendum,
         calibration: calibration_states,
         context,
@@ -1211,7 +1228,7 @@ pub async fn coder_learning_as(
         // own start doesn't count twice.
         if note_coder_arm(state, team_id, run_id, &agent, work, &picked).await {
             st.count_pull(team_id, &agent, &picked.strategy).await;
-            info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, why = %picked.why, factor = picked.factor, "Strategy chosen");
+            info!(team_id, repo, run_id, agent = %agent, arm = %picked.strategy, model = %picked.model, why = %picked.why, factor = picked.factor, "Strategy chosen");
         } else {
             // Another start of the same run wrote its choice first: this
             // run uses that one, so what it is told and what it is credited
@@ -1226,7 +1243,18 @@ pub async fn coder_learning_as(
         }
     }
     let arm = picked.strategy.clone();
-    let addendum = picked.block(None, false);
+    // The budget the run was given when it started is the one it keeps: a
+    // continuation reads it back, so what the brief states, what the run
+    // record holds and what stops the run are the same number.
+    let stored = gu(&run, "earned_tokens");
+    if !known.is_empty() && stored > 0 {
+        picked.budget_tokens = stored;
+    }
+    let used = gu(&run, "ceil_tokens").max(gu(&run, "tokens_in") + gu(&run, "tokens_out"));
+    // The used and left line is promised only where the budget is bound to
+    // this message's model calls.
+    let bound = super::earned::bind_run_budget(picked.budget_tokens, used);
+    let addendum = picked.block(bound);
     let by = exemplars::Use {
         at: chrono::Utc::now().to_rfc3339(),
         agent: rev::AGENT_CODER.into(),
@@ -1291,6 +1319,13 @@ pub async fn reviewer_asks(
         .await
 }
 
+/// The model the run's strategy chose (`earned_model` on the run), if any.
+/// The provider checks it against what the team allows before it runs.
+pub async fn chosen_model(state: &WorkerState, team_id: &str, run_id: &str) -> Option<String> {
+    let run = load_run(state, team_id, run_id).await?;
+    Some(gs(&run, "earned_model")).filter(|m| !m.is_empty())
+}
+
 /// Notes the coder arm on the run, only when none is noted yet. True when
 /// this call wrote it.
 async fn note_coder_arm(
@@ -1313,7 +1348,15 @@ async fn note_coder_arm(
         .condition_expression("attribute_exists(run_id) AND attribute_not_exists(prompt_variant)")
         .update_expression(
             "SET prompt_variant = :v, prompt_version = :p, earned_agent = :a, earned_work = :w, \
-             earned_factor = :f, earned_tokens = :t",
+             earned_factor = :f, earned_tokens = :t, earned_model = :m",
+        )
+        .expression_attribute_values(
+            ":m",
+            crate::passes::attr_s(if picked.model_chosen {
+                &picked.model
+            } else {
+                ""
+            }),
         )
         .expression_attribute_values(":v", crate::passes::attr_s(&picked.strategy))
         .expression_attribute_values(":p", crate::passes::attr_s(bandit::CODER_PROMPT_VERSION))

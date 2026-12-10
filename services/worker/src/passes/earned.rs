@@ -13,7 +13,7 @@
 //!   merges that stayed, re-scores history once, rebuilds each strategy's
 //!   record from the clean events, retires strategies that are worse than
 //!   the best with 95% confidence, runs the independent check (a random
-//!   tenth judged by a model of a different family, never shown the agent's
+//!   tenth judged by a separate Claude model in a clean context, never shown the agent's
 //!   reasoning), freezes every budget factor at 1 when credit and outcomes
 //!   drift apart, and emails admins the weekly sample.
 //!
@@ -23,7 +23,9 @@ use crate::models::TokenUsage;
 use crate::WorkerState;
 use common::rewards::event::{self as rev, RewardEvent, RewardKind};
 use common::rewards::store::Store;
-use common::rewards::{audit, brief, changes, earned, earned_store, ledger, strategies};
+use common::rewards::{
+    audit, audit_mail, brief, changes, earned, earned_store, ledger, models, strategies,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
@@ -56,6 +58,32 @@ pub struct Pick {
     pub similar_range: Option<(u64, u64)>,
     pub hard_limit_tokens: Option<u64>,
     pub why: String,
+    /// Dollars per counted token for this work: what it really cost when
+    /// similar work has settled, else the model's list prices.
+    pub usd_per_token: Option<f64>,
+    /// The model the team's settings give this work; the brief's dollars
+    /// are priced on it.
+    pub model: String,
+    /// The strategy chose `model` (a model strategy); otherwise it is the
+    /// step's own route and nothing is recorded as a choice.
+    pub model_chosen: bool,
+}
+
+/// The agent a ticket's run is kept under: a security fix (the advisory and
+/// infrastructure fix runs CoderHelm starts as "security"), an alert or log
+/// fix, or the coder. A security fix competes for budget and is credited as
+/// its own agent, never as an alert fix.
+pub fn agent_for_ticket(msg: &crate::models::TicketMessage) -> &'static str {
+    let security = msg.sender.eq_ignore_ascii_case(common::requester::SECURITY)
+        || msg
+            .requester
+            .as_ref()
+            .is_some_and(|r| r.key == format!("coderhelm:{}", common::requester::SECURITY));
+    match msg.source {
+        common::messages::TicketSource::Alert if security => rev::AGENT_SECURITY_FIX,
+        common::messages::TicketSource::Alert => rev::AGENT_ALERT_FIX,
+        _ => rev::AGENT_CODER,
+    }
 }
 
 /// The kind of work a ticket is, for comparing strategies within it.
@@ -87,6 +115,20 @@ pub async fn pick_with(
     let st = store(state);
     let mut all = strategies::builtin(agent);
     all.extend(st.trial_strategies(team, agent).await);
+    // Where a cheaper and a stronger model are both allowed for the step,
+    // the choice of model is a strategy too (`rewards::models`).
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .ok();
+    let allowed = provider
+        .as_ref()
+        .map(|p| models::allowed_models(agent, &p.team_models()))
+        .unwrap_or_default();
+    all.extend(models::model_variants(agent, &allowed));
     let default = strategies::default_key(agent);
     let weights = st.weights(team).await;
     let rows = st.stat_rows(team, agent).await.unwrap_or_default();
@@ -127,10 +169,24 @@ pub async fn pick_with(
     let observed = range.map(|(lo, hi)| (lo + hi) / 2);
     let base = strategies::base_tokens(agent, observed);
     let limits = super::run_ceiling::load_limits(state, team).await;
+    // The model the chosen strategy runs on, only ever one the team allows;
+    // a strategy that does not choose one runs on the step's own route.
+    let chosen_model =
+        models::resolve(&chosen.key, &allowed).filter(|m| models::guard(m, &allowed));
+    let model = match (&chosen_model, &provider) {
+        (Some(m), _) => m.clone(),
+        (None, Some(p)) => model_for(p, agent, work),
+        (None, None) => String::new(),
+    };
+    let usd_per_token = earned_store::usd_per_token_observed(&rows, agent, repo, work)
+        .or_else(|| (!model.is_empty()).then(|| common::usage::list_usd_per_token(&model)));
+    // The real ceiling of the agent's feature: what token-watch leaves of
+    // today's daily spend, in tokens at this work's price.
+    let feature_ceiling = feature_ceiling_tokens(team, agent, usd_per_token).await;
     let caps = earned::Caps {
         lifetime_left: Some(limits.run_tokens),
         daily_left: Some(limits.day_tokens),
-        feature_ceiling: None,
+        feature_ceiling,
     };
     let budget = earned::earned_tokens(base, factor, &caps);
     Pick {
@@ -142,7 +198,108 @@ pub async fn pick_with(
         similar_range: range,
         hard_limit_tokens: Some(limits.run_tokens),
         why: format!("{:?}", choice.why),
+        usd_per_token,
+        model,
+        model_chosen: chosen_model.is_some(),
     }
+}
+
+/// The usage feature an agent's calls are metered under.
+pub fn feature_of(agent: &str) -> &'static str {
+    use common::usage::feature as f;
+    match agent {
+        rev::AGENT_REVIEWER => f::REVIEW,
+        rev::AGENT_FEEDBACK => f::FEEDBACK,
+        rev::AGENT_ALERT_FIX => f::ALERT,
+        rev::AGENT_SECURITY_FIX => f::SECURITY_FIX,
+        rev::AGENT_PLANNER => f::RUN,
+        rev::AGENT_CHAT => f::CHAT,
+        _ => f::RUN,
+    }
+}
+
+/// Tokens token-watch's daily ceiling for the agent's feature still leaves
+/// today, at `usd_per_token`; `None` when no ceiling holds the feature (plan
+/// chat is a person's own ask and never paused) or the price is unknown.
+pub async fn feature_ceiling_tokens(
+    team: &str,
+    agent: &str,
+    usd_per_token: Option<f64>,
+) -> Option<u64> {
+    let price = usd_per_token.filter(|p| *p > 0.0)?;
+    let room = common::usage::feature_room_usd(team, feature_of(agent)).await?;
+    Some((room / price).floor() as u64)
+}
+
+/// The model the step's own route gives `agent`'s work.
+fn model_for(p: &crate::agent::provider::ModelProvider, agent: &str, work: &str) -> String {
+    match agent {
+        rev::AGENT_REVIEWER => p.review_model_id().to_string(),
+        rev::AGENT_CODER | rev::AGENT_FEEDBACK | rev::AGENT_ALERT_FIX | rev::AGENT_SECURITY_FIX => {
+            p.implement_model_id(match work {
+                "small" => "simple",
+                "complex" => "complex",
+                _ => "medium",
+            })
+            .to_string()
+        }
+        _ => p.primary_model_id().to_string(),
+    }
+}
+
+/// Holds the current message's model calls to a run's earned budget of
+/// `limit` tokens (`used` already spent). The first call refused at the
+/// limit tells the message's watcher (`run_ceiling::worked`), which records
+/// the stop on the run (`hand_back_at_budget`) before the error travels up:
+/// the handlers that end a run then find it handed back at its budget, a
+/// handback and never a failure of the strategy. Returns whether a budget
+/// was bound (it is not outside a message's allowance).
+pub fn bind_run_budget(limit: u64, used: u64) -> bool {
+    limit > 0 && common::usage::bind_earned("run", limit, used, limit)
+}
+
+/// Holds a unit of work that is not the run's own (a review, a plan, a
+/// follow-up round) to its earned budget for the length of the guard. No
+/// run is stopped: the agent is shown its line each step and told to wrap up
+/// at nine tenths, and its calls close at one and a half times the budget.
+/// `None` outside a message's allowance, where nothing would count or stop,
+/// so the brief promises the line only when this returned a guard.
+pub fn bind_unit_budget(agent: &str, limit: u64) -> Option<common::usage::EarnedGuard> {
+    if limit == 0 {
+        return None;
+    }
+    common::usage::bind_earned_scoped(
+        agent,
+        limit,
+        (limit as f64 * common::usage::UNIT_STOP_FACTOR) as u64,
+    )
+}
+
+/// Records on the run that it stopped at its earned budget: the run guard
+/// opens (so the run ends with what is done on its pull request) and the
+/// sweep counts it as handed back.
+pub async fn hand_back_at_budget(state: &WorkerState, team: &str, run_id: &str) {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let over = super::run_ceiling::Over::EarnedBudget;
+    super::run_guard::record_stop(
+        state,
+        team,
+        run_id,
+        over.code(),
+        &over.reason_with(&common::run_limits::RunLimits::default()),
+    )
+    .await;
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", Av::S(team.to_string()))
+        .key("run_id", Av::S(run_id.to_string()))
+        .update_expression("SET earned_stop_at = if_not_exists(earned_stop_at, :t)")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_values(":t", Av::S(chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
 }
 
 /// [`pick`] for a unit that belongs to a run and is not the coder's own
@@ -207,8 +364,10 @@ pub async fn pick_for_run(
 
 impl Pick {
     /// The brief the agent is shown. `steps_line` is true only where the
-    /// agent's loop prints the used and left line after each step.
-    pub fn brief(&self, usd_per_token: Option<f64>, steps_line: bool) -> String {
+    /// agent's loop prints the used and left line after each step (a budget
+    /// is bound to the message: [`bind_run_budget`], [`bind_unit_budget`]).
+    pub fn brief(&self, steps_line: bool) -> String {
+        let usd_per_token = self.usd_per_token;
         let b = brief::Brief {
             agent: self.agent.clone(),
             budget_tokens: self.budget_tokens,
@@ -228,8 +387,8 @@ impl Pick {
     }
 
     /// The prompt addition and the brief together.
-    pub fn block(&self, usd_per_token: Option<f64>, steps_line: bool) -> String {
-        format!("{}{}", self.addendum, self.brief(usd_per_token, steps_line))
+    pub fn block(&self, steps_line: bool) -> String {
+        format!("{}{}", self.addendum, self.brief(steps_line))
     }
 }
 
@@ -339,7 +498,10 @@ async fn record_hand_backs(
             .query()
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :t")
-            .filter_expression("attribute_exists(earned_agent) AND attribute_exists(waiting_on)")
+            .filter_expression(
+                "attribute_exists(earned_agent) AND (attribute_exists(waiting_on) OR \
+                 attribute_exists(earned_stop_at))",
+            )
             .expression_attribute_values(":t", Av::S(team.to_string()))
             .set_exclusive_start_key(start.take())
             .send()
@@ -348,9 +510,14 @@ async fn record_hand_backs(
             break;
         };
         for i in page.items() {
-            let handed = common::run_wait::WaitingOn::of_item(i)
-                .map(|w| !w.handback.is_empty())
-                .unwrap_or(false);
+            // A run that stopped to ask a person, or that stopped at the
+            // budget it earned, handed its work back: neither is a result of
+            // the strategy, for or against it.
+            let at_budget = i.contains_key("earned_stop_at");
+            let handed = at_budget
+                || common::run_wait::WaitingOn::of_item(i)
+                    .map(|w| !w.handback.is_empty())
+                    .unwrap_or(false);
             if !handed {
                 continue;
             }
@@ -382,7 +549,11 @@ async fn record_hand_backs(
                 &format!("handed_back#{run}"),
             )
             .with_repo(&format!("{}/{}", s("repo_owner"), s("repo_name")), 0)
-            .with_detail("Stopped and asked a person")
+            .with_detail(if at_budget {
+                "Stopped at its earned budget and handed back what is done and what is left"
+            } else {
+                "Stopped and asked a person"
+            })
             .with_source("worker:hand_back")
             .with_cost(n("cost_usd"))
             .with_tokens((n("tokens_in") + n("tokens_out")) as u64);
@@ -561,14 +732,11 @@ async fn retire_losers(
 
 // ── The independent check ───────────────────────────────────────────────
 
-/// The judge's model: a model of a family other than the worker's, from
-/// the deploy's `CODERHELM_JUDGE_MODEL`. Unset (or the same family as the
-/// worker's), there is no judge: nothing is judged and the drift is read
-/// from outcomes alone.
+/// The judge's model: a Claude model other than the one that did the work
+/// (`audit::judge_model_for`: Opus work by Sonnet, the rest by Opus).
 fn judge_model(worker_model: &str) -> Option<String> {
-    let m = std::env::var("CODERHELM_JUDGE_MODEL").ok()?;
-    let m = m.trim().to_string();
-    (!m.is_empty() && audit::independent(worker_model, &m)).then_some(m)
+    let m = audit::judge_model_for(worker_model);
+    audit::independent(worker_model, m).then(|| m.to_string())
 }
 
 /// Asks the judge one question through the metered model helper, so the
@@ -588,9 +756,52 @@ async fn ask_judge(
     .await
     .ok()?;
     let mut usage = TokenUsage::default();
-    crate::agent::provider::converse_simple(state, &provider, model, system, user, &mut usage)
-        .await
-        .ok()
+    // Its own feature: counted and capped apart from every agent's work.
+    common::usage::with_feature(
+        common::usage::feature::REWARD_JUDGE,
+        crate::agent::provider::converse_simple(state, &provider, model, system, user, &mut usage),
+    )
+    .await
+    .ok()
+}
+
+/// What contradicted a credit, from the unit's own events: `reverted`,
+/// `incident` or `closed`.
+fn found_of(events: &[RewardEvent], unit: &str) -> &'static str {
+    let has = |k: RewardKind| {
+        events
+            .iter()
+            .any(|e| ledger::unit_of(e) == unit && e.counts() && e.kind == Some(k))
+    };
+    if has(RewardKind::PrReverted) {
+        "reverted"
+    } else if has(RewardKind::IncidentLinked) {
+        "incident"
+    } else {
+        "closed"
+    }
+}
+
+/// Dollars the judge's feature spent today, from the usage rows.
+async fn judge_spent_today(
+    state: &WorkerState,
+    team: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> f64 {
+    let analytics = std::env::var("ANALYTICS_TABLE_NAME").unwrap_or_default();
+    if analytics.is_empty() {
+        return 0.0;
+    }
+    common::token_watch::load_day(
+        &state.dynamo,
+        &analytics,
+        team,
+        &now.format("%Y-%m-%d").to_string(),
+    )
+    .await
+    .get(common::usage::feature::REWARD_JUDGE)
+    .map(|s| s.usd)
+    .unwrap_or(0.0)
 }
 
 async fn check_independently(
@@ -633,6 +844,13 @@ async fn check_independently(
             judge_agrees: None,
             outcome_contradicts: false,
             outcome_checked: r.settlement.state == ledger::State::Settled,
+            outcome_stood: false,
+            pr: events
+                .iter()
+                .find(|e| ledger::unit_of(e) == r.unit && e.pr > 0)
+                .map(|e| e.pr)
+                .unwrap_or(0),
+            found: String::new(),
             judge_model: String::new(),
             worker_model,
             reason: String::new(),
@@ -645,20 +863,33 @@ async fn check_independently(
     let by_unit: BTreeMap<&str, &ledger::UnitResult> =
         results.iter().map(|r| (r.unit.as_str(), r)).collect();
     let mut judged_now = 0;
+    // The judge's team setting and what it spent today: off, or out of its
+    // small daily budget, the check reads from outcomes alone.
+    let judge_settings =
+        common::rewards::judge::load(&state.dynamo, &state.config.settings_table_name, team).await;
+    let mut judge_spent = judge_spent_today(state, team, now).await;
     for rec in records.iter_mut() {
         let before = rec.clone();
         if let Some(r) = by_unit.get(rec.unit.as_str()) {
             if r.settlement.state == ledger::State::Settled {
                 rec.outcome_checked = true;
                 rec.outcome_contradicts = rec.credited > 0.0 && r.settlement.value <= 0.0;
-                if rec.outcome_contradicts && rec.reason.is_empty() {
-                    rec.reason = "credited at merge, then reverted or tied to an incident".into();
+                rec.outcome_stood = r.settlement.value > 0.0;
+                if rec.outcome_contradicts {
+                    rec.found = found_of(events, &rec.unit).into();
+                    if rec.reason.is_empty() {
+                        rec.reason =
+                            "credited at merge, then reverted or tied to an incident".into();
+                    }
                 }
             }
         }
-        // A judge of another family reads it, once, from what the ledger
+        // A judge of another Claude model reads it, once, from what the ledger
         // holds: the finding or the change's notes and what people did.
-        if rec.judge_agrees.is_none() && judged_now < JUDGE_PER_TICK {
+        if rec.judge_agrees.is_none()
+            && judged_now < JUDGE_PER_TICK
+            && judge_settings.may_spend(judge_spent)
+        {
             if let Some(model) = judge_model(&rec.worker_model) {
                 let facts: Vec<String> = events
                     .iter()
@@ -682,7 +913,13 @@ async fn check_independently(
                     &format!("credited {:.2}", rec.credited),
                 );
                 if let Some(reply) = ask_judge(state, team, &model, &system, &user).await {
-                    rec.judge_agrees = audit::parse_verdict(&reply);
+                    // A verdict counts only with evidence quoted from what
+                    // the judge was shown.
+                    rec.judge_agrees = audit::parse_judgment(&reply, &user);
+                    // A rough charge so one tick cannot pass the day's budget
+                    // before the hourly rows catch up.
+                    judge_spent += common::usage::list_usd_per_token(&model)
+                        * ((system.len() + user.len() + reply.len()) as f64 / 3.0);
                     rec.judge_model = model;
                     rec.reason = common::truncate_str(reply.trim(), 300).to_string();
                     judged_now += 1;
@@ -726,8 +963,7 @@ async fn check_independently(
                 .first_sight(team, &format!("frozen#{}", decided.since))
                 .await
         {
-            let sample = audit::weekly_sample(&recent);
-            email_admins(state, team, &decided, &d, &sample, true).await;
+            email_admins(state, team, &decided, &d, &recent, true).await;
         }
     }
     // The weekly sample, once a week, and only when something was checked and
@@ -736,8 +972,7 @@ async fn check_independently(
         && !recent.is_empty()
         && st.first_sight(team, &format!("digest#{week}")).await
     {
-        let sample = audit::weekly_sample(&recent);
-        email_admins(state, team, &decided, &d, &sample, false).await;
+        email_admins(state, team, &decided, &d, &recent, false).await;
     }
 }
 
@@ -786,57 +1021,135 @@ async fn admin_emails(state: &WorkerState, team: &str) -> Vec<String> {
     out
 }
 
+/// What a checked result is called and where it lives: the pull request's
+/// title and number, its CoderHelm page and its GitHub address.
+async fn item_of(
+    state: &WorkerState,
+    team: &str,
+    app: &str,
+    r: &audit::Record,
+) -> audit_mail::Item {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let pr = r.pull_number();
+    let (mut title, mut page) = (String::new(), String::new());
+    if let Some(run) = r.unit.strip_prefix("run:") {
+        let run = run.split(':').next().unwrap_or("");
+        page = format!("{app}/runs/detail?id={run}");
+        if let Some(item) = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", Av::S(team.to_string()))
+            .key("run_id", Av::S(run.to_string()))
+            .send()
+            .await
+            .ok()
+            .and_then(|o| o.item)
+        {
+            title = item
+                .get("title")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+        }
+    } else if let Some(sk) = r.unit.strip_prefix("review:") {
+        if pr > 0 {
+            page = format!("{app}/reviewer/pr?repo={}&pr={pr}", r.repo);
+        }
+        if let Some(item) = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", Av::S(team.to_string()))
+            .key("sk", Av::S(sk.to_string()))
+            .send()
+            .await
+            .ok()
+            .and_then(|o| o.item)
+        {
+            title = item
+                .get("pr_title")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+    audit_mail::Item {
+        agent: r.agent.clone(),
+        repo: r.repo.clone(),
+        pr,
+        title,
+        page,
+        pull: if pr > 0 && !r.repo.is_empty() {
+            format!("https://github.com/{}/pull/{pr}", r.repo)
+        } else {
+            String::new()
+        },
+        finding: audit_mail::finding_of(r),
+    }
+}
+
+/// Mails the admins the check of credited results as the standard
+/// CoderHelm email (`reward_check`, or `reward_frozen` when drift holds
+/// budgets). Nothing is built when nothing was checked.
 async fn email_admins(
     state: &WorkerState,
     team: &str,
     freeze: &earned::Freeze,
     d: &audit::Drift,
-    sample: &[audit::Record],
-    frozen_now: bool,
+    recent: &[audit::Record],
+    hold_starts: bool,
 ) {
-    use common::mail::templates::fit;
     let app = common::public_urls::app_url(&state.config.stage);
-    let (subject, body) = audit::digest("your team", sample, d, freeze);
-    let sample_text: String = body
-        .split("A sample to read:\n")
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
-    let summary = body
-        .split("A sample to read:")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let (template, params) = if frozen_now && freeze.frozen {
-        (
-            "reward_frozen",
-            serde_json::json!({
-                "reason": fit(&freeze.reason, 1500),
-                "sample": fit(&sample_text, 3000),
-                "link": format!("{app}/learning/"),
-            }),
-        )
-    } else {
-        (
-            "reward_check",
-            serde_json::json!({
-                "summary": fit(&summary, 1500),
-                "sample": fit(&sample_text, 3000),
-                "link": format!("{app}/learning/"),
-            }),
-        )
+    // Only results that were really checked are named, the ones that did
+    // not hold first.
+    let checked: Vec<audit::Record> = recent
+        .iter()
+        .filter(|r| r.judge_agrees.is_some() || r.outcome_checked || r.outcome_contradicts)
+        .cloned()
+        .collect();
+    let mut items = Vec::new();
+    for r in audit::weekly_sample(&checked)
+        .iter()
+        .take(common::mail::templates::CHECK_MAX)
+    {
+        items.push(item_of(state, team, app, r).await);
+    }
+    let team_name = match super::weekly_summary::team_name(state, team).await {
+        n if n.trim().is_empty() => "Your team".to_string(),
+        n => n,
     };
+    let Some((template, params)) = audit_mail::weekly(
+        &team_name,
+        d,
+        freeze,
+        hold_starts,
+        &items,
+        &format!("{app}/learning/"),
+    ) else {
+        return;
+    };
+    let host = common::public_urls::host_of(app).to_string();
+    let Ok((t, v)) =
+        common::mail::templates::check(template, &params, std::slice::from_ref(&host), false)
+    else {
+        warn!(
+            team_id = team,
+            "The reward check email did not pass its own template check"
+        );
+        return;
+    };
+    let email = common::mail::templates::render(t, &v, &host, None, None);
     for to in admin_emails(state, team).await {
         let mail = common::mail::Mail {
             kind: template.into(),
             to: to.clone(),
             template,
-            params: params.as_object().cloned().unwrap_or_default(),
+            params: params.clone(),
             ses: common::mail::SesBody::Simple {
-                subject: subject.clone(),
-                text: body.clone(),
-                html: None,
+                subject: email.subject.clone(),
+                text: email.text.clone(),
+                html: Some(email.html.clone()),
                 headers: vec![],
             },
         };
@@ -970,6 +1283,7 @@ mod tests {
         let d = |checked, contradicted| audit::Drift {
             judged: checked,
             disagreed: 0,
+            outranked: 0,
             contradicted,
             checked,
             rate: 0.0,
@@ -992,6 +1306,31 @@ mod tests {
     }
 
     #[test]
+    fn a_security_fix_run_is_its_own_agent() {
+        use crate::models::TicketMessage;
+        use common::messages::TicketSource;
+        let sec = TicketMessage {
+            source: TicketSource::Alert,
+            sender: "security".into(),
+            requester: Some(common::requester::Requester::coderhelm(
+                common::requester::SECURITY,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(agent_for_ticket(&sec), rev::AGENT_SECURITY_FIX);
+        let alert = TicketMessage {
+            source: TicketSource::Alert,
+            sender: "alert".into(),
+            ..Default::default()
+        };
+        assert_eq!(agent_for_ticket(&alert), rev::AGENT_ALERT_FIX);
+        assert_eq!(
+            agent_for_ticket(&TicketMessage::default()),
+            rev::AGENT_CODER
+        );
+    }
+
+    #[test]
     fn kinds_of_work_are_few_and_stable() {
         assert_eq!(work_kind("simple"), "small");
         assert_eq!(work_kind("complex"), "complex");
@@ -1010,8 +1349,11 @@ mod tests {
             similar_range: Some((400_000, 900_000)),
             hard_limit_tokens: Some(4_000_000),
             why: "Sampled".into(),
+            usd_per_token: Some(6.0 / 900_000.0),
+            model: String::new(),
+            model_chosen: false,
         };
-        let b = p.brief(Some(6.0 / 900_000.0), true);
+        let b = p.brief(true);
         assert!(b.contains("1.3M tokens (about $8.40)"), "{b}");
         assert!(b.contains("400k to 900k"));
         // The factor itself is never shown to the agent.
@@ -1041,9 +1383,20 @@ mod tests {
     }
 
     #[test]
-    fn a_judge_of_the_workers_own_family_is_not_used() {
-        std::env::remove_var("CODERHELM_JUDGE_MODEL");
-        assert_eq!(judge_model("claude-sonnet-5-5"), None);
+    fn the_judge_is_another_claude_model_by_default() {
+        assert_eq!(
+            judge_model("claude-opus-5-5").as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            judge_model("claude-sonnet-5-5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            judge_model("claude-haiku-4-5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(judge_model("").as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]

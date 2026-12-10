@@ -31,6 +31,10 @@ pub enum Kind {
     OneOf(&'static [&'static str]),
     /// An `https://` link to the install's own verified address.
     Link,
+    /// A link to one GitHub pull request, `https://github.com/<owner>/<repo>/pull/<n>`
+    /// and nothing else: the one address a relayed email may name besides
+    /// the install's own.
+    PullLink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +155,9 @@ pub struct Items {
     pub legacy: &'static str,
     /// What each of those lines starts with that the heading already says.
     pub legacy_lead: &'static str,
+    /// Each item may also carry `{prefix}N_note` (one plain sentence under
+    /// it) and `{prefix}N_pull` (its pull request on GitHub).
+    pub extras: bool,
 }
 
 impl Items {
@@ -163,6 +170,10 @@ impl Items {
             }
             if !self.why.is_empty() {
                 out.push(format!("{}{i}_why", self.prefix));
+            }
+            if self.extras {
+                out.push(format!("{}{i}_note", self.prefix));
+                out.push(format!("{}{i}_pull", self.prefix));
             }
         }
         out
@@ -224,6 +235,7 @@ const WEEKLY_NEEDS: Items = Items {
         "{waiting|item is|items are} waiting on someone. The Runs page lists them, oldest first.",
     legacy: "",
     legacy_lead: "",
+    extras: false,
 };
 
 const WEEKLY_MERGED: Items = Items {
@@ -238,7 +250,65 @@ const WEEKLY_MERGED: Items = Items {
     count_only: "",
     legacy: "highlights",
     legacy_lead: "Merged: ",
+    extras: false,
 };
+
+/// What the weekly check of credited results lists: each result, named by
+/// its pull request, with what was credited and what the check found.
+pub const CHECK_WHY: &[&str] = &[
+    "held",
+    "reverted",
+    "incident",
+    "closed",
+    "disagreed",
+    "outranked",
+];
+
+const CHECK_ITEMS: Items = Items {
+    heading: "What was checked",
+    prefix: "chk",
+    max: CHECK_MAX,
+    by_repo: false,
+    why: &[
+        ("held", "Held up"),
+        ("reverted", "Did not hold up: reverted"),
+        ("incident", "Did not hold up: tied to an incident"),
+        ("closed", "Did not hold up: closed as wrong"),
+        ("disagreed", "A second reading disagreed"),
+        ("outranked", "A second reading disagreed; the merge stands"),
+    ],
+    total: "checked",
+    more: "link",
+    none: "",
+    count_only: "",
+    legacy: "",
+    legacy_lead: "",
+    extras: true,
+};
+
+/// How many results the weekly check lists by name.
+pub const CHECK_MAX: usize = 8;
+
+macro_rules! check_params {
+    ($($n:literal),*) => {
+        &[
+            p("team", Kind::Line(80)),
+            p("checked", Kind::Number),
+            p("held", Kind::Number),
+            p("summary", Kind::Text(600)),
+            optional("reason", Kind::Text(600)),
+            p("link", Kind::Link),
+            $(
+                optional(concat!("chk", $n, "_title"), Kind::Line(200)),
+                optional(concat!("chk", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("chk", $n, "_link"), Kind::Link),
+                optional(concat!("chk", $n, "_why"), Kind::OneOf(CHECK_WHY)),
+                optional(concat!("chk", $n, "_note"), Kind::Line(300)),
+                optional(concat!("chk", $n, "_pull"), Kind::PullLink),
+            )*
+        ]
+    };
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Template {
@@ -416,19 +486,17 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "reward_check",
-        subject: "the weekly check of credited results",
+        subject: "weekly check: {held} of {checked} credited results held up",
         subject_by: "",
         subjects: &[],
-        params: &[
-            p("summary", Kind::Text(1500)),
-            p("sample", Kind::Text(3000)),
-            p("link", Kind::Link),
-        ],
+        params: check_params!("1", "2", "3", "4", "5", "6", "7", "8"),
         body: &[
-            Part::Para("CoderHelm reads a random tenth of the results it credited again, with a model of a different family that sees only the change and what people did about it."),
-            Part::Quote("This week", "summary"),
-            Part::Quote("A sample to read", "sample"),
+            Part::Preview("{summary}"),
+            Part::Title("Weekly check of credited results", "{team}"),
+            Part::Para("{summary}"),
+            Part::Items(&CHECK_ITEMS),
             Part::Button("Open the strategy board", "link"),
+            Part::Para("Each result is read again by a separate Claude model in a clean context that sees only the change and what people and CI did about it. CI and people's actions outrank it."),
         ],
         install_may_send: true,
     },
@@ -437,17 +505,15 @@ pub const TEMPLATES: &[Template] = &[
         subject: "agent budgets are held at 1x",
         subject_by: "",
         subjects: &[],
-        params: &[
-            p("reason", Kind::Text(1500)),
-            p("sample", Kind::Text(3000)),
-            p("link", Kind::Link),
-        ],
+        params: check_params!("1", "2", "3", "4", "5", "6", "7", "8"),
         body: &[
-            Part::Para("The independent check found that credited results and what people and CI did have drifted apart. Until it is back within tolerance every agent runs on its base budget, with no earned increase or cut."),
-            Part::Quote("Why", "reason"),
-            Part::Quote("A sample to read", "sample"),
+            Part::Preview("{reason}"),
+            Part::Title("Agent budgets are held at 1x", "{team}"),
+            Part::Para("{reason}"),
+            Part::Para("Until the checks agree with the credit again, every agent runs on its base budget, with no earned increase or cut."),
+            Part::Items(&CHECK_ITEMS),
+            Part::Button("Review the results and lift the hold", "link"),
             Part::Para("An admin can lift the hold from the strategy board."),
-            Part::Button("Open the strategy board", "link"),
         ],
         install_may_send: true,
     },
@@ -1240,10 +1306,38 @@ pub fn check(
                 }
                 link_value(s, own_hosts).ok_or_else(|| Refusal::LinkNotOwnHost(spec.name.into()))?
             }
+            Kind::PullLink => {
+                let s = raw.as_str().ok_or_else(bad)?;
+                if !is_pull_link(s) {
+                    return Err(bad());
+                }
+                s.to_string()
+            }
         };
         out.insert(spec.name.to_string(), value);
     }
     Ok((t, Values(out)))
+}
+
+/// Whether `s` is exactly the address of a GitHub pull request.
+pub fn is_pull_link(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let name = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    };
+    parts.len() == 4
+        && name(parts[0])
+        && name(parts[1])
+        && parts[2] == "pull"
+        && !parts[3].is_empty()
+        && parts[3].len() <= 9
+        && parts[3].chars().all(|c| c.is_ascii_digit())
 }
 
 /// Cuts text to at most `max` characters (the install side, before it asks).
@@ -1501,6 +1595,8 @@ struct Item {
     repo: String,
     link: String,
     why: String,
+    note: String,
+    pull: String,
 }
 
 fn items_of(list: &Items, v: &Values) -> Vec<Item> {
@@ -1522,6 +1618,16 @@ fn items_of(list: &Items, v: &Values) -> Vec<Item> {
                 repo: get("repo"),
                 link: get("link"),
                 why,
+                note: if list.extras {
+                    get("note")
+                } else {
+                    String::new()
+                },
+                pull: if list.extras {
+                    get("pull")
+                } else {
+                    String::new()
+                },
             })
         })
         .collect();
@@ -1536,6 +1642,8 @@ fn items_of(list: &Items, v: &Values) -> Vec<Item> {
                 repo: String::new(),
                 link: String::new(),
                 why: String::new(),
+                note: String::new(),
+                pull: String::new(),
             })
             .collect();
     }
@@ -1564,7 +1672,10 @@ fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
     };
     let mut meta = Vec::new();
     if !it.why.is_empty() {
-        let (bg, fg, class) = if it.why.contains("answer") {
+        let (bg, fg, class) = if it.why.contains("answer")
+            || it.why.starts_with("Held up")
+            || it.why.contains("merge stands")
+        {
             (c::CHIP_A.0, c::CHIP_A.1, "chip-a")
         } else {
             (c::CHIP_R.0, c::CHIP_R.1, "chip-r")
@@ -1589,8 +1700,25 @@ fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
             t3 = c::T3
         )
     };
+    let note = if it.note.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="t2" style="margin-top:4px;font-size:15px;line-height:22px;color:{t2}">{}</div>"#,
+            escape(&it.note),
+            t2 = c::T2
+        )
+    };
+    let pull = if it.pull.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div style="margin-top:4px;font-size:14px;line-height:20px">{}</div>"#,
+            link_html("The pull request on GitHub", &it.pull)
+        )
+    };
     format!(
-        r#"<tr><td class="ln item" style="padding:10px 0;{border}word-break:break-word">{title}{meta}</td></tr>"#
+        r#"<tr><td class="ln item" style="padding:10px 0;{border}word-break:break-word">{title}{meta}{note}{pull}</td></tr>"#
     )
 }
 
@@ -1666,8 +1794,14 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
             if !meta.is_empty() {
                 t.push_str(&format!("\n  {}", meta.join(" · ")));
             }
+            if !it.note.is_empty() {
+                t.push_str(&format!("\n  {}", it.note));
+            }
             if !it.link.is_empty() {
                 t.push_str(&format!("\n  {}", it.link));
+            }
+            if !it.pull.is_empty() {
+                t.push_str(&format!("\n  On GitHub: {}", it.pull));
             }
             text.push(t);
         }
@@ -2539,6 +2673,7 @@ mod tests {
                     Kind::Version => Value::from("v1.2.3"),
                     Kind::OneOf(words) => Value::from(words[0]),
                     Kind::Link => Value::from(format!("{app}/settings/")),
+                    Kind::PullLink => Value::from("https://github.com/acme/web/pull/12"),
                 };
                 params.insert(p.name.to_string(), v);
             }

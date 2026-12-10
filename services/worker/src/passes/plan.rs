@@ -353,7 +353,12 @@ pub async fn run(
         super::earned::work_kind(&triage.complexity),
     )
     .await;
-    let system = format!("{system}{}", planner_pick.block(None, false));
+    // The plan's calls are held to its budget while it is written.
+    let _planner_budget = super::earned::bind_unit_budget(
+        common::rewards::event::AGENT_PLANNER,
+        planner_pick.budget_tokens,
+    );
+    let system = format!("{system}{}", planner_pick.block(_planner_budget.is_some()));
 
     let complexity_guidance = match triage.complexity.as_str() {
         "simple" => {

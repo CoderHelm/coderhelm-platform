@@ -30,7 +30,7 @@ pub const JUDGED_PREFIX: &str = "REWARDJUDGED#";
 pub const AUDIT_PREFIX: &str = "REWARDAUDIT#";
 pub const PROPOSAL_PREFIX: &str = "REWARDPROPOSAL#";
 type RowKey = (String, String, String, String);
-type RowAcc = (Stats, u64, u64, u64);
+type RowAcc = (Stats, u64, u64, u64, f64, u64);
 type ArmCounters = BTreeMap<(String, String), BTreeMap<String, (u64, f64)>>;
 
 pub const RESCORE_SK: &str = "REWARDRESCORE#v1";
@@ -82,6 +82,11 @@ pub struct StatRow {
     pub good: u64,
     pub tok_min: u64,
     pub tok_max: u64,
+    /// What those good units cost in dollars and in tokens, so a budget in
+    /// tokens can be stated in dollars from what the work really cost
+    /// (cached reads included), not from a list price alone.
+    pub good_usd: f64,
+    pub good_tokens: u64,
 }
 
 impl StatRow {
@@ -112,6 +117,8 @@ impl StatRow {
             ("good".into(), n(self.good as f64)),
             ("tok_min".into(), n(self.tok_min as f64)),
             ("tok_max".into(), n(self.tok_max as f64)),
+            ("good_usd".into(), n(self.good_usd)),
+            ("good_tokens".into(), n(self.good_tokens as f64)),
             ("updated_at".into(), s(at)),
         ])
     }
@@ -134,6 +141,8 @@ impl StatRow {
             good: gf(i, "good") as u64,
             tok_min: gf(i, "tok_min") as u64,
             tok_max: gf(i, "tok_max") as u64,
+            good_usd: gf(i, "good_usd"),
+            good_tokens: gf(i, "good_tokens") as u64,
         }
     }
 }
@@ -157,7 +166,7 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
                 r.strategy.clone(),
                 r.repo.clone(),
             ))
-            .or_insert((Stats::default(), 0, u64::MAX, 0));
+            .or_insert((Stats::default(), 0, u64::MAX, 0, 0.0, 0));
         slot.0
             .add(r.settlement.value, r.settlement.cost_usd, provisional);
         // Only settled units with value say what a good result used.
@@ -165,11 +174,13 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
             slot.1 += 1;
             slot.2 = slot.2.min(r.settlement.tokens);
             slot.3 = slot.3.max(r.settlement.tokens);
+            slot.4 += r.settlement.cost_usd;
+            slot.5 += r.settlement.tokens;
         }
     }
     m.into_iter()
         .map(
-            |((agent, work, strategy, repo), (stats, good, lo, hi))| StatRow {
+            |((agent, work, strategy, repo), (stats, good, lo, hi, usd, toks))| StatRow {
                 agent,
                 work,
                 strategy,
@@ -178,6 +189,8 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
                 good,
                 tok_min: if good > 0 { lo } else { 0 },
                 tok_max: hi,
+                good_usd: usd,
+                good_tokens: toks,
             },
         )
         .collect()
@@ -238,6 +251,31 @@ pub fn similar_range(rows: &[StatRow], agent: &str, repo: &str, work: &str) -> O
         let (n, lo, hi) = pick(own);
         if n >= 3 && lo <= hi {
             return Some((lo, hi));
+        }
+    }
+    None
+}
+
+/// What a token of this work really cost in dollars, from the good units
+/// that settled in the repository (the team's when it has too few): cost
+/// over tokens, cached reads included. `None` under three good units.
+pub fn usd_per_token_observed(
+    rows: &[StatRow],
+    agent: &str,
+    repo: &str,
+    work: &str,
+) -> Option<f64> {
+    for own in [true, false] {
+        let (n, usd, toks) = rows
+            .iter()
+            .filter(|r| r.agent == agent && r.good > 0 && r.good_tokens > 0)
+            .filter(|r| work.is_empty() || r.work == work)
+            .filter(|r| !own || r.repo == repo)
+            .fold((0u64, 0.0f64, 0u64), |(n, u, t), r| {
+                (n + r.good, u + r.good_usd, t + r.good_tokens)
+            });
+        if n >= 3 && toks > 0 && usd > 0.0 {
+            return Some(usd / toks as f64);
         }
     }
     None

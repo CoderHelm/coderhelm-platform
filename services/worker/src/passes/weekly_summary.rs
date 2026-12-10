@@ -1999,7 +1999,7 @@ async fn reviews_between(
     Ok(reviews)
 }
 
-async fn team_name(state: &WorkerState, team_id: &str) -> String {
+pub(crate) async fn team_name(state: &WorkerState, team_id: &str) -> String {
     state
         .dynamo
         .get_item()

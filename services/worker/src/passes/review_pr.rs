@@ -3350,6 +3350,13 @@ async fn run_once(
         &format!("{title}\n{}", reward_paths.join("\n")),
     )
     .await;
+    // The model the review's strategy chose, when it chose one: the writing
+    // runs on it (a model the team allows, checked again by the provider).
+    let provider = {
+        let mut p = provider;
+        p.review_override = reward.model.clone();
+        p
+    };
     // CoderHelm's review of its own pull request also holds the change to
     // what the likely reviewers of these files repeatedly ask for.
     if self_authored {

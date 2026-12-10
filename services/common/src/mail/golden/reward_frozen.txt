@@ -2,18 +2,33 @@ From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
 Subject: Acme CoderHelm: agent budgets are held at 1x
 
 Agent budgets are held at 1x
+Acme Books
 
-The independent check found that credited results and what people and CI did have drifted apart. Until it is back within tolerance every agent runs on its base budget, with no earned increase or cut.
+9 of 24 independently checked results disagreed with the credit.
 
-Why:
-> 9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)
+Until the checks agree with the credit again, every agent runs on its base budget, with no earned increase or cut.
 
-A sample to read:
-> - run:r2 (coder, acme/api): the checker disagreed.
+WHAT WAS CHECKED · 24
+- #223 Cache the price lookup for a minute
+  Did not hold up: reverted · acme/web
+  Credited for a change that merged and stayed. It was reverted after it merged, so the credit did not hold.
+  https://helm.example.org/runs/detail?id=r223
+  On GitHub: https://github.com/acme/web/pull/223
+- #214 Show the gift wrap option at checkout
+  Held up · acme/web
+  Credited for a change that merged and stayed. The check found nothing against the credit.
+  https://helm.example.org/runs/detail?id=r214
+  On GitHub: https://github.com/acme/web/pull/214
+- #219 Retry the webhook send on a timeout
+  Held up · acme/web
+  Credited for a review finding that a person acted on. The check found nothing against the credit.
+  https://helm.example.org/reviewer/pr?repo=acme/web&pr=219
+  On GitHub: https://github.com/acme/web/pull/219
+  and 21 more: https://helm.example.org/learning/
+
+Review the results and lift the hold: https://helm.example.org/learning/
 
 An admin can lift the hold from the strategy board.
-
-Open the strategy board: https://helm.example.org/learning/
 
 --
 Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

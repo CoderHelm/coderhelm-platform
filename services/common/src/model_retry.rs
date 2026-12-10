@@ -94,6 +94,9 @@ pub enum ModelErrorKind {
     BadOutput,
     /// The team reached a monthly token limit: the call was not sent.
     LimitReached,
+    /// The work used the budget it earned: the call was not sent. The run
+    /// hands back what is done and what is left; it is not a failure.
+    EarnedBudget,
 }
 
 impl ModelCallError {
@@ -112,7 +115,8 @@ impl ModelCallError {
             ModelErrorKind::Refusal
             | ModelErrorKind::Truncated
             | ModelErrorKind::BadOutput
-            | ModelErrorKind::LimitReached => false,
+            | ModelErrorKind::LimitReached
+            | ModelErrorKind::EarnedBudget => false,
         }
     }
 
@@ -133,7 +137,9 @@ impl std::fmt::Display for ModelCallError {
             ModelErrorKind::Refusal => write!(f, "The model declined: {}", self.message),
             ModelErrorKind::Truncated => write!(f, "The answer was cut off: {}", self.message),
             ModelErrorKind::BadOutput => write!(f, "The answer wasn't usable: {}", self.message),
-            ModelErrorKind::LimitReached => write!(f, "{}", self.message),
+            ModelErrorKind::LimitReached | ModelErrorKind::EarnedBudget => {
+                write!(f, "{}", self.message)
+            }
         }
     }
 }

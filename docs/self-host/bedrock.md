@@ -89,3 +89,7 @@ To copy into a knowledge base in another AWS account, use **A custom data source
 ## What it costs
 
 S3 storage and requests for the copies, plus Bedrock's own charges: embedding while documents are indexed, the vector store, and retrieval. AgentCore Gateway charges per call. The [guide](https://docs.coderhelm.com/bedrock/#costs) lists them with AWS's pricing pages.
+
+## Model access for the independent check
+
+The independent check of credited results needs Bedrock model access to both Claude Opus and Claude Sonnet: it judges Opus work with Sonnet and the rest with Opus. See [Bedrock model access](model-providers.md#bedrock-model-access).

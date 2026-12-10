@@ -104,6 +104,10 @@ pub fn judged_by(agent: &str) -> &'static str {
     }
 }
 
+/// The note given once, at nine tenths of the budget.
+pub const WRAP_UP_NOTE: &str = "Most of the budget is used: finish the step in hand, leave the \
+     branch in a state a person can pick up, and say in your last message what is done and what is left.";
+
 /// The line printed after each step: the run's real counts.
 pub fn used_left_line(used: u64, budget: u64) -> String {
     let left = budget.saturating_sub(used);

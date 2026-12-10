@@ -268,16 +268,50 @@ pub async fn handle(state: &WorkerState, req: Request) -> Value {
                 &super::plan::PLANNER_READERS,
                 &super::skill_run::standard_caps(),
             ));
-            // The chat's strategy and budget brief.
-            let picked = super::earned::pick(
+            // The chat's strategy and budget brief. A chat keeps the
+            // strategy it was first answered under (noted on the chat), so a
+            // thumbs up or an accepted plan is credited to the way that
+            // produced it; the first setup of a chat counts the pull.
+            let table = &state.config.settings_table_name;
+            let known = common::rewards::chat::strategy_of(
+                &state.dynamo,
+                table,
+                &req.team_id,
+                &req.chat_id,
+            )
+            .await;
+            let picked = super::earned::pick_with(
                 state,
                 &req.team_id,
                 common::rewards::event::AGENT_CHAT,
                 &req.repo,
                 "",
+                known.as_deref(),
             )
             .await;
-            prompt.push_str(&picked.block(None, false));
+            if known.is_none()
+                && common::rewards::chat::plain_id(&req.chat_id)
+                && common::rewards::chat::note_strategy(
+                    &state.dynamo,
+                    table,
+                    &req.team_id,
+                    &req.chat_id,
+                    &picked.strategy,
+                )
+                .await
+            {
+                common::rewards::store::Store::new(&state.dynamo, table)
+                    .count_pull(
+                        &req.team_id,
+                        common::rewards::event::AGENT_CHAT,
+                        &picked.strategy,
+                    )
+                    .await;
+            }
+            // The chat's model loop runs in the gateway, not in a worker
+            // message, so no earned budget is bound to its calls and no used
+            // and left line is printed: the brief does not promise one.
+            prompt.push_str(&picked.block(false));
             info!(team_id = %req.team_id, tools = tools.len(), "Plan chat tools ready");
             json!({
                 "tools": tools.iter().map(|t| json!({
