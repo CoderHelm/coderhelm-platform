@@ -323,13 +323,13 @@ mod tests {
     /// 7 in review, 11 building, 36 not started (the owner's sprint).
     fn big_sprint() -> Vec<Item> {
         let mut v = Vec::new();
-        for n in 0..7 {
+        for n in 0..5 {
             v.push(item(&format!("A-{n}"), Stage::InReview, None));
         }
-        for n in 7..18 {
+        for n in 5..14 {
             v.push(item(&format!("A-{n}"), Stage::Building, None));
         }
-        for n in 18..54 {
+        for n in 14..48 {
             v.push(item(&format!("A-{n}"), Stage::Ready, None));
         }
         v
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(v["workdays_left"], 7);
         assert_eq!(v["days_left"], 11);
         let likely = v["likely_done"].as_u64().unwrap();
-        // 2.6 a day over 7 days is about 18 tickets, far less than all 54.
+        // 2.6 a day over 7 days is about 18 tickets, far less than all 48.
         assert_eq!(likely, 18);
         assert!(v["basis"]
             .as_str()
@@ -420,7 +420,7 @@ mod tests {
             v["total"].as_u64().unwrap()
         );
         // The not-started tickets lowest in the order, the last one first.
-        assert_eq!(at_risk[0]["key"], "A-53");
+        assert_eq!(at_risk[0]["key"], "A-47");
         assert!(at_risk
             .iter()
             .all(|r| r["reason"].as_str().unwrap().contains("Not started")));
@@ -472,21 +472,21 @@ mod tests {
             (now - 3 * DAY, now + 11 * DAY),
         );
         assert!(!big["at_risk"].as_array().unwrap().is_empty());
-        assert!(big["likely_done"].as_u64().unwrap() < 54);
+        assert!(big["likely_done"].as_u64().unwrap() < 48);
     }
 
     #[test]
     fn a_persons_own_view_gets_its_part_of_the_pace() {
         let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
         let now = 1_796_904_000;
-        let mine: Vec<Item> = (0..9)
+        let mine: Vec<Item> = (0..8)
             .map(|n| item(&format!("C-{n}"), Stage::Ready, None))
             .collect();
-        // Nine of 54 is a sixth of the sprint: about 3.5 of the 21.
+        // Eight of 48 is a sixth of the sprint: about 3.5 of the 21.
         let v = forecast(
             &mine,
             Some(&past),
-            9.0 / 54.0,
+            8.0 / 48.0,
             now,
             (now - 3 * DAY, now + 11 * DAY),
         );
@@ -534,10 +534,10 @@ mod tests {
     #[test]
     fn the_shown_count_is_always_reached_from_the_shown_pace_and_days() {
         let now = 1_796_904_000;
-        for done in [0, 1, 12, 40, 54] {
+        for done in [0, 1, 12, 40, 48] {
             for closed in [[4, 5, 3], [26, 26, 26], [31, 44, 49], [90, 80, 100]] {
                 for days in [0, 1, 4, 11] {
-                    for share in [1.0, 0.5, 7.0 / 54.0] {
+                    for share in [1.0, 0.5, 0.15] {
                         let mut items = big_sprint();
                         for i in items.iter_mut().take(done) {
                             i.stage = Stage::DoneNoCode;

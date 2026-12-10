@@ -1045,14 +1045,14 @@ pub async fn gather(
                 // sprint read by its id has it: that board is kept too and
                 // never waited for, and until it is here "done" isn't said.
                 input.done_missing = sprint_id.is_none();
-                if let (None, Some(id)) = (&sprint_id, &scope.chosen) {
+                if let (None, Some(id)) = (&sprint_id, scope.chosen.clone()) {
                     let again = p.refresh == Some(true);
                     let (whole, first) =
-                        super::team_jira::peek(state, team, app, &wanted, id, again).await;
+                        super::team_jira::peek(state, team, app, &wanted, &id, again).await;
                     reading |= first;
                     if let Some(whole) = whole {
                         let n = common::course_scope::add_finished(&mut kept, &whole.issues);
-                        scope.count_more(id, n);
+                        scope.count_more(&id, n);
                         input.done_missing = false;
                     }
                 }
