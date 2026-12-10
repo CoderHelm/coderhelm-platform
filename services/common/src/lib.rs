@@ -252,6 +252,8 @@ pub mod red_reach;
 pub mod course_facts;
 /// Navigator's order rules, derived from facts with fixed rules and evidence.
 pub mod course_infer;
+/// Navigator reads the team's app map to order tickets: endpoint before caller, shared component before screen, cloud before service, one journey in sequence.
+pub mod course_map;
 /// Which tickets the Navigator page is about: the active sprint that holds the team's work, or a kanban board's in-progress columns.
 pub mod course_scope;
 /// Navigator's stuck detection, on the same signals as For you.

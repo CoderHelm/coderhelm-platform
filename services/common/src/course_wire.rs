@@ -52,6 +52,9 @@ pub struct TeamRead {
     pub history: Vec<History>,
     /// The team's rows of stored change facts, as the table returned them.
     pub fact_rows: Vec<HashMap<String, AttributeValue>>,
+    /// The team's app map as the gateway found it (kept per team), read for
+    /// order by `course_map`.
+    pub app_map: crate::course_map::AppMapState,
 }
 
 /// The change facts among `rows` that belong to `team` and were read with the
@@ -138,6 +141,15 @@ pub fn extras_of(r: &TeamRead) -> Extras {
         .cloned()
         .collect();
     let reviewers: Vec<ReviewerCandidate> = cf::reviewers_from(&r.history, &open);
+    let changes = changes_of(&stored, &keys);
+    let open_items: Vec<(String, String)> = r
+        .input
+        .raw
+        .iter()
+        .filter(|i| i.category != "done")
+        .map(|i| (i.key.clone(), i.title.clone()))
+        .collect();
+    let map = crate::course_map::read(&r.app_map, &open_items, &changes, &r.tickets);
     Extras {
         viewer: (!r.viewer.login.is_empty() || r.viewer.jira_account.is_some())
             .then(|| r.viewer.clone()),
@@ -149,9 +161,10 @@ pub fn extras_of(r: &TeamRead) -> Extras {
             .map(|p| (format!("{}#{}", p.repo, p.number), PrExtra::from_record(p)))
             .collect(),
         runs: r.run_notes.clone(),
-        changes: changes_of(&stored, &keys),
+        changes,
         history: TeamHistory::from_histories(&r.history),
         reviewers,
+        map: Some(std::sync::Arc::new(map)),
     }
 }
 
