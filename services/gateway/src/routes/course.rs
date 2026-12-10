@@ -278,6 +278,25 @@ fn kept_release(key: &str) {
     }
 }
 
+/// Drops one person's finished answers kept on this instance (the table's
+/// are dropped by `foryou::forget_user`).
+pub fn forget_person(team: &str, user: &str) {
+    let user = user.strip_prefix("USER#").unwrap_or(user);
+    let head = format!("{team}|answer|");
+    if let Ok(mut c) = kept().lock() {
+        c.retain(|k, v| {
+            if matches!(v, Kept::Busy) {
+                return true;
+            }
+            let who = k
+                .strip_prefix(&head)
+                .and_then(|r| r.split('|').next())
+                .map(|w| w.strip_prefix("USER#").unwrap_or(w));
+            who != Some(user)
+        });
+    }
+}
+
 fn forget_answers(team: &str) {
     if let Ok(mut c) = kept().lock() {
         c.retain(|k, v| matches!(v, Kept::Busy) || !k.starts_with(&format!("{team}|")));
@@ -1512,6 +1531,7 @@ async fn read_answer(
         .map(|(k, _)| k.clone())
         .collect();
     let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
+    let tickets = course_wire::ticket_accounts(&read);
     let everyone = read.input.raw.len();
     // The pace is the whole team's: a person's own view gets its part of it.
     read.input.sprint_tickets = everyone;
@@ -1528,9 +1548,55 @@ async fn read_answer(
     answer.value["counts"] = json!({"mine": mine_n, "everyone": everyone});
     // What Mine rests on: the page says it when it is thin.
     answer.value["mine_basis"] = json!(mine.basis.as_str());
-    answer.value["mine_suggested"] = match &mine.suggested {
-        Some(x) => json!({"account_id": x.account_id, "name": x.name}),
-        None => Value::Null,
+    // Nobody linked: the ranked guesses from every signal (email against the
+    // Jira names, the sign-in and GitHub names, the tickets the person's pull
+    // requests name, and who is not linked yet), the best one offered as
+    // "Are you ...?" and the best five listed in the picker. Never picked for
+    // them.
+    let mut suggested = Value::Null;
+    let mut candidates: Vec<Value> = Vec::new();
+    if mine.basis == course_wire::MineBasis::None {
+        let ranked =
+            super::foryou_link::ranked_for(state, claims, &tickets, super::foryou_link::SEARCH_TOP)
+                .await;
+        candidates = ranked
+            .candidates
+            .iter()
+            .map(|c| {
+                json!({
+                    "account_id": c.account_id, "name": c.name, "score": c.score,
+                    "reason": common::foryou::sentence(&c.reason),
+                    "confident": c.score >= common::foryou::CONFIDENT,
+                })
+            })
+            .collect();
+        suggested = match common::foryou::confident(&ranked.candidates) {
+            Some(c) => json!({
+                "account_id": c.account_id, "name": c.name,
+                "reason": common::foryou::sentence(&c.reason),
+            }),
+            None => match &mine.suggested {
+                Some(x) => {
+                    json!({"account_id": x.account_id, "name": x.name, "reason": "Most of the tickets your pull requests point at are assigned to this account."})
+                }
+                None => Value::Null,
+            },
+        };
+    }
+    answer.value["mine_suggested"] = suggested;
+    answer.value["mine_candidates"] = json!(candidates);
+    // Who the viewer is linked as, so the page can say it when Mine is empty.
+    answer.value["mine_linked_as"] = match (&g.matched_account, mine.basis) {
+        (Some(a), course_wire::MineBasis::Linked) => {
+            let seen = super::foryou_link::seen_jira_users(state, &claims.team_id).await;
+            let name = seen
+                .iter()
+                .find(|u| &u.account_id == a)
+                .map(|u| u.name.clone())
+                .unwrap_or_default();
+            json!({"account_id": a, "name": name})
+        }
+        _ => Value::Null,
     };
     answer.value["age_seconds"] = json!(g.board_age);
     answer.value["sprints"] = json!(g
@@ -1633,7 +1699,7 @@ pub async fn overview_value(
     let key = answer_key(claims, p);
     let t = now();
     let team = claims.team_id.as_str();
-    let name = nav_name(&key);
+    let name = nav_name(&user_of(claims), &key);
     // This instance's memory first, then the table every instance reads.
     let mut hit = match kept_get(&key) {
         Some(Kept::Answer(at, v)) => Some((at, v, false)),
@@ -1701,10 +1767,14 @@ async fn keep_answer(state: &AppState, team: &str, key: String, name: String, v:
 }
 
 /// The name a kept answer has in the table: a short hash of its key.
-fn nav_name(key: &str) -> String {
+///
+/// It starts with the person (`<user>#<hash>`), so what that person does
+/// drops their answers and nobody else's (`foryou_cache::touch`).
+fn nav_name(user: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     let h = Sha256::digest(key.as_bytes());
-    h.iter().take(12).map(|b| format!("{b:02x}")).collect()
+    let hash: String = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("{user}#{hash}")
 }
 
 /// Drops what is kept for a team, here and in the table, after a change.
@@ -2472,6 +2542,44 @@ mod tests {
     use crate::models::Claims;
 
     #[test]
+    fn a_link_change_drops_that_persons_kept_answers_and_nobody_elses() {
+        let mine = "team-q|answer|USER#u-one||active|mine".to_string();
+        let everyone = "team-q|answer|USER#u-one||active|everyone".to_string();
+        let other = "team-q|answer|USER#u-two||active|mine".to_string();
+        let board = "team-q|board|ACME|active".to_string();
+        for k in [&mine, &everyone, &other] {
+            kept_put(
+                k.clone(),
+                Kept::Answer(super::now(), serde_json::json!({"mine_basis": "none"})),
+            );
+        }
+        kept_put(
+            board.clone(),
+            Kept::Board(
+                super::now(),
+                KeptRead {
+                    issues: Vec::new(),
+                    kind: "scrum".into(),
+                    sprint: None,
+                    truncated: false,
+                },
+            ),
+        );
+        super::forget_person("team-q", "u-one");
+        assert!(kept_get(&mine).is_none());
+        assert!(kept_get(&everyone).is_none());
+        assert!(kept_get(&other).is_some());
+        assert!(kept_get(&board).is_some());
+        forget_answers("team-q");
+    }
+
+    #[test]
+    fn a_kept_answer_is_named_for_its_person_so_their_link_change_reaches_it() {
+        let name = super::nav_name("u-one", "team-q|answer|USER#u-one||active|mine");
+        assert!(name.starts_with("u-one#"));
+    }
+
+    #[test]
     fn the_page_always_asks_for_a_view_and_other_callers_get_everyone() {
         let mine = Params {
             view: Some("mine".into()),
@@ -2533,10 +2641,13 @@ mod tests {
 
     #[test]
     fn a_kept_answers_name_in_the_table_is_stable_and_per_key() {
-        let a = super::nav_name("team-a|answer|u1||active|mine");
-        assert_eq!(a, super::nav_name("team-a|answer|u1||active|mine"));
-        assert_ne!(a, super::nav_name("team-a|answer|u1||active|everyone"));
-        assert_ne!(a, super::nav_name("team-a|answer|u2||active|mine"));
-        assert_eq!(a.len(), 24);
+        let a = super::nav_name("u1", "team-a|answer|u1||active|mine");
+        assert_eq!(a, super::nav_name("u1", "team-a|answer|u1||active|mine"));
+        assert_ne!(
+            a,
+            super::nav_name("u1", "team-a|answer|u1||active|everyone")
+        );
+        assert_ne!(a, super::nav_name("u2", "team-a|answer|u2||active|mine"));
+        assert_eq!(a.len(), "u1#".len() + 24);
     }
 }
