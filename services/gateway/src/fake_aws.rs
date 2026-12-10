@@ -524,6 +524,22 @@ fn num(v: &Value) -> f64 {
     v["N"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0.0)
 }
 
+/// The terms of an expression joined by AND. `x BETWEEN :a AND :b` holds its
+/// own AND: its two halves stay one term.
+fn split_terms(e: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in split_top(e, " AND ") {
+        match out.last_mut() {
+            Some(last) if last.contains(" BETWEEN ") && !last.contains(" AND ") => {
+                last.push_str(" AND ");
+                last.push_str(part.trim());
+            }
+            _ => out.push(part.trim().to_string()),
+        }
+    }
+    out
+}
+
 /// A condition expression against an item (absent: an empty one).
 fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     let e = expr.trim();
@@ -534,17 +550,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     if ors.len() > 1 {
         return ors.iter().any(|p| holds(p, item, c));
     }
-    let mut ands: Vec<String> = Vec::new();
-    for part in split_top(e, " AND ") {
-        // `x BETWEEN :a AND :b` holds its own AND: the two halves stay one term.
-        match ands.last_mut() {
-            Some(last) if last.contains(" BETWEEN ") && !last.contains(" AND ") => {
-                last.push_str(" AND ");
-                last.push_str(part.trim());
-            }
-            _ => ands.push(part.trim().to_string()),
-        }
-    }
+    let ands = split_terms(e);
     if ands.len() > 1 {
         return ands.iter().all(|p| holds(p, item, c));
     }
@@ -897,7 +903,7 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 values: &req["ExpressionAttributeValues"],
             };
             let cond = req["KeyConditionExpression"].as_str().unwrap_or("");
-            let parts = split_top(cond, " AND ");
+            let parts = split_terms(cond);
             let first_value = parts
                 .first()
                 .and_then(|p| p.split_once('='))
