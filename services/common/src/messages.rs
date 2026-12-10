@@ -1497,6 +1497,11 @@ pub struct TicketMessage {
     /// (`merged_ticket::with_note`).
     #[serde(default, skip_serializing_if = "is_blank")]
     pub merged_note: Option<String>,
+    /// This run is one of two attempts at the ticket
+    /// (`two_attempts::Link`): the sibling is never a duplicate, and its
+    /// branch, budget and strategy are its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<crate::two_attempts::Link>,
 }
 
 fn is_blank(s: &Option<String>) -> bool {
@@ -1608,6 +1613,7 @@ impl Default for TicketMessage {
             followup_of: None,
             after_merge: false,
             merged_note: None,
+            attempt: None,
         }
     }
 }

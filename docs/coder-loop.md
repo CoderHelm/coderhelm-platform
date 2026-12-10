@@ -367,6 +367,43 @@ The causes were in the loop, not only in prompt wording:
 
 (`incidents::vq_two_repo_ticket_runs_end`, `incidents::vr_parked_ci_wait_picked_up`)
 
+## Two attempts at a risky ticket
+
+For a kind of work where the allocator's own record shows two lighter-model
+attempts paying per dollar (`rewards::attempts::decide`), a risky ticket is
+tried twice. Right after triage the run makes the pair's record (one per
+ticket, `common::two_attempts::PairRecord`) and sends the second attempt as
+its own run, linked to the first (`attempt_of`, `attempt_no`), on its own
+branch (`-a2`), with half of the earned budget and a prompt strategy other
+than the first's. If the second cannot be sent, the record is taken back and
+the ticket has one attempt with its whole budget.
+
+- **One ticket's work.** The one-run guards admit the second attempt exactly
+  once, because the pair names it; a third attempt is never started and a
+  ticket never has two open pairs. Neither attempt takes the other's pull
+  request or branch as its own earlier work.
+- **Drafts until chosen.** Both pull requests are drafts labelled
+  `coderhelm-attempt`. The ready decision (`ready::decide`) waits while the
+  pair is open, and sends neither to review, so only the one that is kept is
+  ever marked ready.
+- **One voice.** While the pair is open neither run comments on the ticket;
+  the pair's one comment comes from the selection, and afterwards the kept
+  attempt speaks.
+- **The selection** (`passes::two_attempts::sweep`, on the maintenance tick)
+  runs when both attempts have settled their checks or hit their limits, or
+  after eight hours. A person's choice first, then CI, then the separate
+  Claude judge only on a tie CI cannot break, then the cheaper attempt. The
+  kept attempt goes through the normal ready, review and merge path. The
+  other's pull request gets one short line and is closed, its branch is
+  deleted, and its run ends as a sibling-lost handback that counts for no
+  strategy. If one attempt stops the other goes on alone; if both stop the
+  ticket hears one outcome.
+- **Bounded.** The halves never pass the earned budget, the daily and
+  lifetime limits or the feature's ceiling. An admin's off switch stops new
+  pairs only; a pair in flight finishes.
+
+(`incidents::zn_two_attempts_are_one_tickets_work`)
+
 ## What is deterministic
 
 Everything above except the model's own writing: the searches, section checks,

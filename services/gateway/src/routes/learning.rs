@@ -456,11 +456,26 @@ async fn attempts_view(state: &AppState, st: &Store, team: &str) -> Value {
         )
     };
     let (light, strong) = (rec(models::LIGHTER), rec(models::STRONGER));
+    let supported = attempts::pays(&light, &strong);
+    // The board line: on or off, then the last pairs' results.
+    let last =
+        common::two_attempts::last_pairs(&state.dynamo, &state.config.teams_table_name, team).await;
     json!({
         "off": settings.off,
-        "supported": attempts::pays(&light, &strong),
+        "supported": supported,
         "lighter": {"settled": light.n, "per_dollar": light.per_dollar()},
         "stronger": {"settled": strong.n, "per_dollar": strong.per_dollar()},
+        "line": common::two_attempts::board_line(settings.off, supported, &last),
+        "last": last
+            .iter()
+            .filter(|p| p.state == common::two_attempts::PairState::Settled)
+            .map(|p| json!({
+                "ticket": p.ticket,
+                "outcome": p.outcome.map(|o| o.code()).unwrap_or(""),
+                "settled_at": p.settled_at,
+                "text": common::two_attempts::result_text(p),
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 

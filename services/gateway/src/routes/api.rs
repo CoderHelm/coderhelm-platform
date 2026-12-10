@@ -3088,6 +3088,7 @@ pub(crate) async fn retry_message_as(
         // What already merged for the ticket, when the retried run built
         // only the rest and didn't merge: the new run keeps building only that.
         merged_note: super::trigger_gate::retry_note(item),
+        attempt: None,
         ..Default::default()
     })
 }

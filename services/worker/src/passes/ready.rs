@@ -199,6 +199,12 @@ pub struct Facts {
     /// the pull requests are offered for review together, once each part
     /// is built and linked.
     pub plan_owed: Vec<String>,
+    /// The pull request is one of two attempts at the ticket and the pair has
+    /// not chosen it (`two_attempts`): only the attempt that is kept is
+    /// marked ready.
+    pub pair_hold: Option<String>,
+    /// The pull request carries the attempt label.
+    pub attempt_labelled: bool,
 }
 
 /// Why the pull request can't be offered for review yet, whatever else is
@@ -207,6 +213,9 @@ pub struct Facts {
 /// [`decide`] never marks ready over it, and [`make_ready`] refuses it
 /// before GitHub is asked.
 pub fn offer_blocked(f: &Facts) -> Option<String> {
+    if let Some(why) = &f.pair_hold {
+        return Some(why.clone());
+    }
     if !f.plan_owed.is_empty() {
         return Some(format!(
             "the rest of the plan is still being built in {}; the pull requests are offered for review together, linked",
@@ -273,6 +282,7 @@ pub const REVIEWING_WHY: &str = "CoderHelm is reviewing this head; once the revi
 /// every sweep.
 pub fn wants_review(f: &Facts) -> bool {
     !f.closed
+        && f.pair_hold.is_none()
         && f.draft
         && f.put_back_by.is_none()
         && f.feature.is_some()
@@ -1153,6 +1163,19 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
         Ok(f) => f,
         Err(r) => return retry_or_give_up(ctx, &run_id, &pr_url, r).await,
     };
+    // One of two attempts at a ticket: only the one that is kept is offered,
+    // and none is reviewed or marked ready before the pair is chosen.
+    if !facts.closed {
+        facts.pair_hold = super::two_attempts::ready_hold(ctx.state, ctx.team_id, &run_id).await;
+        // A pull request whose run could not be found still carries its
+        // label until the pair chooses it.
+        if facts.pair_hold.is_none() && run_id.is_empty() && facts.attempt_labelled {
+            facts.pair_hold = Some(
+                "this is one of two attempts at the ticket, and only the one that is kept is marked ready"
+                    .to_string(),
+            );
+        }
+    }
     ask_for_review(ctx, &mut facts).await;
     offer_checks(ctx, &run_id, &mut facts).await;
     fix_own_findings(ctx, &run_id, &mut facts).await;
@@ -1409,6 +1432,10 @@ async fn gather(ctx: &Ctx<'_>) -> Result<Facts, Refused> {
         ..Default::default()
     };
     f.head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
+    f.attempt_labelled = pr["labels"].as_array().is_some_and(|l| {
+        l.iter()
+            .any(|x| x["name"].as_str() == Some(common::two_attempts::LABEL))
+    });
     // A ready pull request is decided from the pull request alone, unless
     // CoderHelm marked it ready while it is still being proven.
     let proving = !f.draft && is_proving(pr["body"].as_str().unwrap_or(""));
@@ -1929,7 +1956,7 @@ fn without_statuses(ci: &Ci) -> String {
     )
 }
 
-async fn ci_on(
+pub(crate) async fn ci_on(
     gh: &GitHubClient,
     owner: &str,
     repo: &str,
@@ -2804,6 +2831,27 @@ mod tests {
             approved: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_of_two_attempts_is_never_marked_ready_before_the_pair_chooses() {
+        let mut f = green_approved();
+        // Green and approved: ready.
+        assert!(matches!(decide(&f), Decision::Ready { .. }));
+        // The same pull request as one of two attempts waits for the choice,
+        // a wait of CoderHelm's own (never a person's hold), and is not sent
+        // to review.
+        f.pair_hold = Some("one of two attempts".into());
+        match decide(&f) {
+            Decision::Wait { why, .. } => assert!(why.contains("two attempts")),
+            other => panic!("{other:?}"),
+        }
+        f.review_missing = true;
+        f.approved = false;
+        f.feature = Some(FeatureHold::default());
+        assert!(!wants_review(&f));
+        f.pair_hold = None;
+        assert!(wants_review(&f));
     }
 
     fn preview(stage: common::preview::Stage) -> common::preview::State {

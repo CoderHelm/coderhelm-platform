@@ -204,6 +204,52 @@ pub async fn pick_with(
     }
 }
 
+/// The caps a unit of `agent`'s `work` in `repo` can never be budgeted past:
+/// the team's lifetime and daily token limits and what token-watch's daily
+/// ceiling for the feature leaves today. The same caps [`pick`] applies.
+pub async fn caps_for(
+    state: &WorkerState,
+    team: &str,
+    agent: &str,
+    repo: &str,
+    work: &str,
+    rows: &[earned_store::StatRow],
+) -> earned::Caps {
+    let limits = super::run_ceiling::load_limits(state, team).await;
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .ok();
+    let model = provider
+        .as_ref()
+        .map(|p| model_for(p, agent, work))
+        .unwrap_or_default();
+    let usd_per_token = earned_store::usd_per_token_observed(rows, agent, repo, work)
+        .or_else(|| (!model.is_empty()).then(|| common::usage::list_usd_per_token(&model)));
+    earned::Caps {
+        lifetime_left: Some(limits.run_tokens),
+        daily_left: Some(limits.day_tokens),
+        feature_ceiling: feature_ceiling_tokens(team, agent, usd_per_token).await,
+    }
+}
+
+/// The lighter model the team allows for `agent`'s work, only ever one the
+/// team's own set holds; `None` when the team has only one allowed model.
+pub async fn lighter_model(state: &WorkerState, team: &str, agent: &str) -> Option<String> {
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .ok()?;
+    let allowed = models::allowed_models(agent, &provider.team_models());
+    models::resolve(models::LIGHTER, &allowed).filter(|m| models::guard(m, &allowed))
+}
+
 /// The usage feature an agent's calls are metered under.
 pub fn feature_of(agent: &str) -> &'static str {
     use common::usage::feature as f;
@@ -244,6 +290,39 @@ fn model_for(p: &crate::agent::provider::ModelProvider, agent: &str, work: &str)
             .to_string()
         }
         _ => p.primary_model_id().to_string(),
+    }
+}
+
+/// Notes the kind of work a run turned out to be (triage's complexity) on the
+/// run, once, where its strategy was picked before triage and so with no kind.
+/// The run's outcomes then carry it, and the allocator's records of a
+/// strategy can be read for one kind of work (`rewards::attempts` reads
+/// them for risky work). A kind already noted is never changed.
+pub async fn note_work(state: &WorkerState, team: &str, run_id: &str, complexity: &str) {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let work = work_kind(complexity);
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", Av::S(team.to_string()))
+        .key("run_id", Av::S(run_id.to_string()))
+        .update_expression("SET earned_work = :w")
+        .condition_expression(
+            "attribute_exists(earned_agent) AND \
+             (attribute_not_exists(earned_work) OR earned_work = :none)",
+        )
+        .expression_attribute_values(":w", Av::S(work.to_string()))
+        .expression_attribute_values(":none", Av::S(String::new()))
+        .send()
+        .await;
+    if let Err(e) = r {
+        if !e
+            .as_service_error()
+            .is_some_and(|s| s.is_conditional_check_failed_exception())
+        {
+            warn!(run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Could not note the run's kind of work");
+        }
     }
 }
 
@@ -500,7 +579,7 @@ async fn record_hand_backs(
             .key_condition_expression("team_id = :t")
             .filter_expression(
                 "attribute_exists(earned_agent) AND (attribute_exists(waiting_on) OR \
-                 attribute_exists(earned_stop_at))",
+                 attribute_exists(earned_stop_at) OR attribute_exists(sibling_lost_at))",
             )
             .expression_attribute_values(":t", Av::S(team.to_string()))
             .set_exclusive_start_key(start.take())
@@ -514,7 +593,11 @@ async fn record_hand_backs(
             // budget it earned, handed its work back: neither is a result of
             // the strategy, for or against it.
             let at_budget = i.contains_key("earned_stop_at");
+            // The attempt that was not kept of a pair of two: handed back,
+            // never a failure of the strategy it ran.
+            let lost = i.contains_key("sibling_lost_at");
             let handed = at_budget
+                || lost
                 || common::run_wait::WaitingOn::of_item(i)
                     .map(|w| !w.handback.is_empty())
                     .unwrap_or(false);
@@ -549,7 +632,9 @@ async fn record_hand_backs(
                 &format!("handed_back#{run}"),
             )
             .with_repo(&format!("{}/{}", s("repo_owner"), s("repo_name")), 0)
-            .with_detail(if at_budget {
+            .with_detail(if lost {
+                "The other attempt at the ticket was kept; this attempt is handed back"
+            } else if at_budget {
                 "Stopped at its earned budget and handed back what is done and what is left"
             } else {
                 "Stopped and asked a person"
@@ -734,14 +819,14 @@ async fn retire_losers(
 
 /// The judge's model: a Claude model other than the one that did the work
 /// (`audit::judge_model_for`: Opus work by Sonnet, the rest by Opus).
-fn judge_model(worker_model: &str) -> Option<String> {
+pub(crate) fn judge_model(worker_model: &str) -> Option<String> {
     let m = audit::judge_model_for(worker_model);
     audit::independent(worker_model, m).then(|| m.to_string())
 }
 
 /// Asks the judge one question through the metered model helper, so the
 /// call is counted like every other model call.
-async fn ask_judge(
+pub(crate) async fn ask_judge(
     state: &WorkerState,
     team: &str,
     model: &str,
@@ -783,7 +868,7 @@ fn found_of(events: &[RewardEvent], unit: &str) -> &'static str {
 }
 
 /// Dollars the judge's feature spent today, from the usage rows.
-async fn judge_spent_today(
+pub(crate) async fn judge_spent_today(
     state: &WorkerState,
     team: &str,
     now: chrono::DateTime<chrono::Utc>,

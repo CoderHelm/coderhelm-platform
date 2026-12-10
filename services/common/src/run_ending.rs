@@ -225,6 +225,10 @@ pub enum Stop {
     ClosedBy { who: String, why: String },
     /// Another run takes over (`retried`).
     Superseded { by: String },
+    /// The other attempt of a pair was kept: this run's pull request was
+    /// closed and its branch deleted (`retried`). A handback, never a
+    /// failure of the strategy it ran.
+    SiblingLost { winner_pr: u64, winner_run: String },
     /// An ending was asked for without its evidence: what was missing
     /// (`failed`). Only [`gate`] writes it.
     Unproven { wanted: String, missing: String },
@@ -240,6 +244,7 @@ impl Stop {
             Stop::CancelledBy { .. } => "cancelled".into(),
             Stop::ClosedBy { .. } => "closed".into(),
             Stop::Superseded { .. } => "superseded".into(),
+            Stop::SiblingLost { .. } => "sibling_lost".into(),
             Stop::Unproven { .. } => "ending_unproven".into(),
         }
     }
@@ -248,7 +253,10 @@ impl Stop {
     fn by_person(&self) -> bool {
         matches!(
             self,
-            Stop::CancelledBy { .. } | Stop::ClosedBy { .. } | Stop::Superseded { .. }
+            Stop::CancelledBy { .. }
+                | Stop::ClosedBy { .. }
+                | Stop::Superseded { .. }
+                | Stop::SiblingLost { .. }
         )
     }
 }
@@ -466,6 +474,9 @@ fn missing(end: &RunEnd) -> Option<(&'static str, &'static str)> {
                 Some(("stopped", "who stopped it"))
             }
             Stop::Superseded { by } if blank(by) => Some(("stopped", "the run that takes over")),
+            Stop::SiblingLost { winner_run, .. } if blank(winner_run) => {
+                Some(("stopped", "the attempt that was kept"))
+            }
             _ => None,
         },
     }
@@ -485,7 +496,7 @@ fn status_of(end: &RunEnd) -> &'static str {
         RunEnd::Stopped(x) => match x.reason {
             Stop::CancelledBy { .. } => st::CANCELLED,
             Stop::ClosedBy { .. } => st::CLOSED,
-            Stop::Superseded { .. } => st::RETRIED,
+            Stop::Superseded { .. } | Stop::SiblingLost { .. } => st::RETRIED,
             Stop::RedCi(_)
             | Stop::Error { .. }
             | Stop::ReviewOpen { .. }
@@ -529,6 +540,12 @@ fn described(end: &RunEnd) -> (&'static str, String, String) {
                 Stop::CancelledBy { who } => format!("cancelled by {who}"),
                 Stop::ClosedBy { who, why } => format!("closed by {who}: {why}"),
                 Stop::Superseded { by } => format!("run {by} takes over"),
+                Stop::SiblingLost {
+                    winner_pr,
+                    winner_run,
+                } => format!(
+                    "the other attempt (run {winner_run}, pull request #{winner_pr}) was kept"
+                ),
                 Stop::Unproven { wanted, missing } => {
                     format!("ended {wanted} without {missing}")
                 }
@@ -656,6 +673,17 @@ pub fn pr_url(owner: &str, repo: &str, number: u64) -> String {
 pub fn superseded(by: &str) -> RunEnd {
     RunEnd::Stopped(Stopped {
         reason: Stop::Superseded { by: by.to_string() },
+        tried: Tried::default(),
+    })
+}
+
+/// The other attempt of a pair was kept: this run is handed back.
+pub fn sibling_lost(winner_run: &str, winner_pr: u64) -> RunEnd {
+    RunEnd::Stopped(Stopped {
+        reason: Stop::SiblingLost {
+            winner_pr,
+            winner_run: winner_run.to_string(),
+        },
         tried: Tried::default(),
     })
 }

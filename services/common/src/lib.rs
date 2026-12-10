@@ -174,6 +174,9 @@ pub mod security_release;
 pub mod settings_index;
 /// Setup: the settings registry, the repo analysis, runs, apply and undo.
 pub mod setup;
+/// Two attempts at one ticket: the link between the runs, the guards, the
+/// selection and what is said.
+pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
 // Which repo a log group's or alarm's code lives in, from evidence.

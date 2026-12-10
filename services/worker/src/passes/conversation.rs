@@ -912,6 +912,24 @@ async fn jira_with(
     judge: Option<&dyn Judge>,
     compose: Option<Compose<'_>>,
 ) -> Result<(Spoke, Option<String>), Error> {
+    // One of two attempts at the ticket says nothing here: the ticket hears
+    // from one voice (`two_attempts::muted`). The pair's own comment is not
+    // sent from a run, so it passes.
+    let run = common::usage::current_run();
+    if !run.is_empty()
+        && super::two_attempts::muted(
+            state,
+            team_id,
+            &format!("ticket:{}", ticket.trim().to_ascii_uppercase()),
+            &run,
+        )
+        .await
+    {
+        return Ok((
+            Spoke::Quiet("one of two attempts: the pair speaks for the ticket".into()),
+            None,
+        ));
+    }
     let (url, site) = jira_config(state, team_id).await?;
     let ch = common::conversation_io::JiraChannel {
         http: &state.http,

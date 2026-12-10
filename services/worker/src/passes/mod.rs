@@ -1535,6 +1535,7 @@ pub mod token_room;
 pub mod token_watch;
 pub mod tool_proposals;
 mod triage;
+pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
 pub mod usage_reconcile;
@@ -1610,7 +1611,12 @@ pub async fn orchestrate_ticket(
 
     // Dedup only FRESH runs — a continuation legitimately reuses its own run_id
     // and would otherwise see itself as "already running" and drop.
-    if !is_continuation && is_ticket_already_running(state, &msg).await {
+    // The second attempt of a pair is the ticket's own work beside its
+    // first (`common::two_attempts`): the one-run guards never take it for a
+    // duplicate, and a run that is not the pair's named second attempt never
+    // passes as one.
+    let second_attempt = !is_continuation && msg.attempt.as_ref().is_some_and(|l| l.is_second());
+    if !is_continuation && !second_attempt && is_ticket_already_running(state, &msg).await {
         warn!(
             run_id,
             ticket_id = %msg.ticket_id,
@@ -1622,7 +1628,12 @@ pub async fn orchestrate_ticket(
     // canonical key (`common::one_run`). A second trigger for a ticket a live
     // run holds (its tracker and an issue CoderHelm opened for it) starts
     // nothing; the live run's page says it arrived.
-    if !is_continuation {
+    if second_attempt {
+        if let Err(why) = two_attempts::admit(state, &msg, &run_id).await {
+            warn!(run_id, ticket_id = %msg.ticket_id, why = %why, "Not started: not the second attempt of an open pair");
+            return Ok(());
+        }
+    } else if !is_continuation {
         if let Err(live) = one_run::claim(state, &msg, &run_id).await {
             info!(
                 run_id,
@@ -2476,6 +2487,15 @@ async fn run_passes(
             .then_some((own_repo.as_str(), msg.issue_number));
         ticket_history::add_earlier_prs(&mut history, &github, &repos, &msg.ticket_id, issue).await;
     }
+    // The other attempt's pull request is the pair's, never this run's own
+    // earlier work to continue on or close.
+    if let Some(link) = msg.attempt.as_ref() {
+        let conv = load_git_conventions(state, &msg.team_id, &msg.ticket_id).await;
+        let toks = ticket_tokens(msg);
+        history.prs.retain(|p| {
+            !common::two_attempts::is_pair_branch(&p.branch, &conv, &toks, "", Some(link))
+        });
+    }
 
     // --- Resolve repo for Jira tickets ---
     // For Jira: explicit pin on the message > the repo the ticket names as
@@ -3128,6 +3148,40 @@ async fn run_passes(
             (triage_result, None)
         }
     };
+    // The kind of work the run is, once triage has read it: the strategy
+    // was picked before, and its outcomes are kept per kind from here.
+    if !msg.same_run() {
+        earned::note_work(state, &msg.team_id, run_id, &triage_result.complexity).await;
+    }
+    // A risky ticket the allocator's record says two lighter attempts pay
+    // for is tried twice: the second attempt starts as its own run, and this
+    // one keeps its half of the budget (`passes::two_attempts`).
+    if two_attempts::maybe_pair(
+        state,
+        msg,
+        run_id,
+        &triage_result.complexity,
+        history
+            .own_open_pr(&format!("{}/{}", msg.repo_owner, msg.repo_name))
+            .is_some(),
+    )
+    .await
+    {
+        msg.coder_learning = format!(
+            "{}{coder_memory}",
+            rewards::coder_learning_as(
+                state,
+                &msg.team_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                run_id,
+                &format!("{} {}", msg.title, common::truncate_str(&msg.body, 1500)),
+                earned_agent,
+                "",
+            )
+            .await
+            .implement
+        );
+    }
     // May be upgraded by the plan-size valve below — triage classifies blind.
     let mut effective_complexity = triage_result.complexity.clone();
     update_progress_comment(
@@ -4605,6 +4659,7 @@ async fn run_passes(
                         &tokens,
                         "",
                         &msg.base_branch,
+                        msg.attempt.as_ref(),
                     )
                     .await;
                     if let Some(l) = left.filter(|l| l.first) {
@@ -4614,12 +4669,17 @@ async fn run_passes(
                 }
             },
         };
+        let pair_heads = match msg.attempt.as_ref() {
+            Some(_) => two_attempts_heads(&conventions, &tokens, ""),
+            None => Vec::new(),
+        };
         match open_pr_for_ticket(
             &github,
             &msg.repo_owner,
             &msg.repo_name,
             &msg.ticket_id,
             &own_branch,
+            &pair_heads,
         )
         .await
         {
@@ -5826,6 +5886,7 @@ false,
                     &tokens,
                     &repo_task.name.to_lowercase(),
                     "",
+                    msg.attempt.as_ref(),
                 )
                 .await;
                 if let Some(l) = left.filter(|l| l.first) {
@@ -5839,12 +5900,21 @@ false,
             // a person said to open CoderHelm's own.
             if msg.person_direction.is_none() {
                 for (repo_task, own) in plan_result.repo_tasks.iter().zip(&repo_branches) {
+                    let pair_heads = match msg.attempt.as_ref() {
+                        Some(_) => two_attempts_heads(
+                            &conventions,
+                            &tokens,
+                            &repo_task.name.to_lowercase(),
+                        ),
+                        None => Vec::new(),
+                    };
                     if let Some(other) = open_pr_for_ticket(
                         &github,
                         &repo_task.owner,
                         &repo_task.name,
                         &msg.ticket_id,
                         own,
+                        &pair_heads,
                     )
                     .await
                     {
@@ -7719,6 +7789,7 @@ false,
         )
         .await;
         record_open_pr(state, msg, run_id, &branch_name, &pr_result).await;
+        two_attempts::label_pr(state, &github, msg, run_id, pr_result.pr_number).await;
         run_guard::progress(state, &msg.team_id, run_id, run_guard::Progress::PrOpen).await;
         // The outside steps CoderHelm does itself (a deploy, the end-to-end
         // run, the confirm query) run now; the ticket and the PR report results.
@@ -9827,6 +9898,13 @@ async fn create_run_record(
         )
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
+    // One of two attempts at the ticket: the link, the half of the budget
+    // and the branch the run works on are its own.
+    if let Some(link) = &msg.attempt {
+        for (k, v) in link.run_fields() {
+            put = put.item(k, v);
+        }
+    }
     // The same person, however each source names them (see common::requester).
     if let Some(r) = &msg.requester {
         put = put.item("requester_key", attr_s(&r.key));
@@ -10692,6 +10770,17 @@ async fn post_ticket_notice(
     let jira_ticket = matches!(msg.source, TicketSource::Jira) && !msg.ticket_id.is_empty();
     if !github_ticket && !jira_ticket {
         return None;
+    }
+    // One of two attempts: the ticket hears from one voice, and the pair
+    // speaks for it (`common::two_attempts::PairRecord::muted`).
+    if let Some(link) = msg.attempt.as_ref() {
+        if two_attempts::muted(state, &msg.team_id, &link.pair, run_id).await {
+            info!(
+                run_id,
+                key, "One of two attempts: the notice is left to the pair"
+            );
+            return None;
+        }
     }
     let text_hash = notice_hash(key, github_body);
     let rec = open_pr_choice::load_record(state, &msg.team_id, &msg.ticket_id).await;
@@ -12144,16 +12233,22 @@ async fn resolve_run_branch(
     tokens: &common::git_conventions::Tokens,
     suffix: &str,
     base: &str,
+    attempt: Option<&common::two_attempts::Link>,
 ) -> (String, Option<crate::clients::github::LeftBranch>) {
-    let candidates = conventions.branch_candidates(tokens, suffix);
+    // One of two attempts has its own branch (`-a2` for the second) and
+    // never takes over the other's open pull request.
+    let suffix = common::two_attempts::suffix_for(attempt, suffix);
+    let candidates = conventions.branch_candidates(tokens, &suffix);
     for c in &candidates {
         if let Ok(Some(_)) = github.find_open_pr_for_branch(owner, name, c).await {
             return (c.clone(), None);
         }
     }
-    if let Ok(prs) = github.list_open_pulls(owner, name).await {
-        if let Some(b) = own_pr_branch_for_ticket(&prs, ticket_id) {
-            return (b, None);
+    if attempt.is_none() {
+        if let Ok(prs) = github.list_open_pulls(owner, name).await {
+            if let Some(b) = own_pr_branch_for_ticket(&prs, ticket_id) {
+                return (b, None);
+            }
         }
     }
     let branch = candidates[0].clone();
@@ -12357,6 +12452,7 @@ async fn open_pr_for_ticket(
     name: &str,
     ticket: &str,
     own_branch: &str,
+    siblings: &[String],
 ) -> Option<open_pr_choice::OtherPr> {
     let prs = github.list_open_pulls(owner, name).await.ok()?;
     let repo = format!("{owner}/{name}");
@@ -12365,6 +12461,7 @@ async fn open_pr_for_ticket(
         let title = p["title"].as_str().unwrap_or("");
         let body = p["body"].as_str().unwrap_or("");
         (head != own_branch
+            && !siblings.iter().any(|s| s == head)
             && (mentions_ticket(title, ticket)
                 || mentions_ticket(head, ticket)
                 || mentions_ticket(body, ticket)))
@@ -12379,6 +12476,16 @@ async fn open_pr_for_ticket(
                 .is_some_and(|f| f.eq_ignore_ascii_case(&repo)),
         })
     })
+}
+
+/// Both attempts' branch names for a ticket: neither is another run's
+/// duplicate pull request.
+fn two_attempts_heads(
+    conventions: &common::git_conventions::GitConventions,
+    tokens: &common::git_conventions::Tokens,
+    suffix: &str,
+) -> Vec<String> {
+    common::two_attempts::pair_branches(conventions, tokens, suffix).to_vec()
 }
 
 /// What the existing-work check looks for from a failing-test run's
@@ -12507,7 +12614,7 @@ async fn repo_of_ticket_pr(
         let Some((owner, name)) = r.split_once('/') else {
             continue;
         };
-        if let Some(pr) = open_pr_for_ticket(github, owner, name, ticket_id, "").await {
+        if let Some(pr) = open_pr_for_ticket(github, owner, name, ticket_id, "", &[]).await {
             found.push((r.clone(), pr.number));
         }
     }
@@ -16097,6 +16204,7 @@ mod merged_check_tests {
         let answered = TicketMessage {
             person_direction: Some("pat: use the v2 endpoint".into()),
             merged_note: Some("## Already merged for this ticket\n- the CSV export".into()),
+            attempt: None,
             ..Default::default()
         };
         assert!(!skips_merged_check(&answered));

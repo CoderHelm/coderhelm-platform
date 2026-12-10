@@ -504,6 +504,7 @@ async fn start_fix(
         followup_of: None,
         after_merge: false,
         merged_note: None,
+        attempt: None,
     };
     let Ok(body) = serde_json::to_string(&crate::models::WorkerMessage::Ticket(ticket)) else {
         return false;
