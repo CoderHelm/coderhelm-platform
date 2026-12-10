@@ -22,6 +22,8 @@ const {
   labelSteps,
   projectKeys,
   teamSprintJql,
+  paceJql,
+  paceOf,
   openSprintProbeJql,
   teamIssueOf,
   teamFields,
@@ -185,6 +187,9 @@ async function giveHandler(give) {
 
 // ── The team's sprint or board (CoderHelm's Navigator page) ────────────────────
 
+/** Pages one pace read goes through (100 issues each). */
+const MAX_PACE_PAGES = 6;
+
 /** One page of a JQL search, with each issue's changelog (when it entered its status). */
 async function searchPage(jql, ids, pageToken) {
   const body = { jql, maxResults: TEAM_PAGE_SIZE, fields: teamFields(ids), expand: "changelog" };
@@ -274,6 +279,39 @@ async function teamSprintHandler(req) {
 }
 
 /**
+ * The team's pace for Navigator's forecast: how many issues it finished in
+ * each of its last closed sprints. Read-only, the scopes the app already has.
+ */
+async function paceHandler(req) {
+  const projects = projectKeys(req && req.projects);
+  const jql = paceJql(projects);
+  if (!jql) return json(200, { issues: [], team_sprint: { found: false, why: "no Jira projects were sent" } });
+  const ids = await siteFields();
+  if (!ids.sprint) return json(200, { issues: [], team_sprint: { found: true, pace: { sprints: [], truncated: false } } });
+  const raws = [];
+  let token = "";
+  let truncated = true;
+  for (let page = 0; page < MAX_PACE_PAGES; page++) {
+    const body = { jql, maxResults: 100, fields: ["resolutiondate", ids.sprint] };
+    if (token) body.nextPageToken = token;
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return json(200, { issues: [], team_sprint: { found: false, why: `Jira answered ${res.status} to the pace search` } });
+    const found = await res.json();
+    raws.push(...((found && found.issues) || []));
+    token = (found && !found.isLast && found.nextPageToken) || "";
+    if (!token) {
+      truncated = false;
+      break;
+    }
+  }
+  return json(200, { issues: [], team_sprint: { found: true, pace: { sprints: paceOf(raws, ids.sprint), truncated } } });
+}
+
+/**
  * The boards a team's projects make: one per project, scrum when the project
  * has an open sprint, else kanban. Without Jira Software's scope the app can't
  * list boards, so a board here is a project.
@@ -354,6 +392,7 @@ async function unlinkHandler(unlink) {
  * or { forge_secret, give: { key, label, account_id } }
  * or { forge_secret, team_sprint: { projects, kind?, sprint_id? } } (Navigator's board)
  * or { forge_secret, team_sprint: { projects, boards: true } }
+ * or { forge_secret, team_sprint: { projects, pace: true } } (the last closed sprints' finished counts)
  * or { forge_secret, link: { blocker, blocked } } or { forge_secret, unlink: { blocker, blocked } }
  * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, links}] }
  *
@@ -370,6 +409,7 @@ exports.getIssuesHandler = async (request) => {
     if (body.sprint && typeof body.sprint === "object") return await sprintHandler(body.sprint);
     if (body.give && typeof body.give === "object") return await giveHandler(body.give);
     if (body.team_sprint && typeof body.team_sprint === "object") {
+      if (body.team_sprint.pace) return await paceHandler(body.team_sprint);
       return body.team_sprint.boards ? await boardsHandler(body.team_sprint) : await teamSprintHandler(body.team_sprint);
     }
     if (body.link && typeof body.link === "object") return await linkHandler(body.link);
