@@ -99,7 +99,10 @@ fn a_review_never_blocks_on_e2e_and_says_none_is_needed() {
 
 #[test]
 fn one_issue_is_one_thread_across_runs() {
-    let f = finding(json!({"title": "Division by zero when the order has no lines"}));
+    let f = finding(json!({
+        "title": "Division by zero when the order has no lines",
+        "failing_input": "an order with no lines raises ZeroDivisionError"
+    }));
     let body = "🛑 **Blocking: Division by zero when the order has no lines** (bug)\n\nb";
     let open = ThreadView {
         path: "api/src/discount.py".into(),
@@ -115,7 +118,17 @@ fn one_issue_is_one_thread_across_runs() {
         resolved: true,
         ..open
     };
-    assert_eq!(route(&f, &[resolved], ""), Route::Skip(Skipped::Resolved));
+    // A defect with a failing input is raised again; the same issue as a
+    // note is not.
+    assert_eq!(route(&f, std::slice::from_ref(&resolved), ""), Route::Post);
+    let note = finding(json!({
+        "title": "Division by zero when the order has no lines", "severity": "low",
+        "evidence": "unverified-concern", "optional": true
+    }));
+    assert_eq!(
+        route(&note, &[resolved], ""),
+        Route::Skip(Skipped::Resolved)
+    );
 }
 
 #[test]

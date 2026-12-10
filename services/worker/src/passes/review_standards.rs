@@ -442,15 +442,9 @@ pub fn route(f: &Finding, threads: &[ThreadView], description: &str) -> Route {
         let reply = reply.filter(|r| !t.said.iter().any(|s| s == r));
         return Route::Update { index, reply };
     }
-    // What shows real harm is never dropped on a name match.
-    let harm = matches!(
-        super::review_rules::block_reason(f),
-        Some(
-            super::review_rules::REASON_SECURITY
-                | super::review_rules::REASON_DATA
-                | super::review_rules::REASON_CHECK
-        )
-    );
+    // What holds the merge for one of the four reasons is never dropped on
+    // a name match: the code at this head shows it.
+    let harm = super::review_rules::block_reason(f).is_some();
     if matching(true).is_some() && !harm {
         return Route::Skip(Skipped::Resolved);
     }
@@ -579,15 +573,20 @@ mod tests {
             resolved: true,
             ..open
         };
-        assert_eq!(route(&f, &[resolved], ""), Route::Skip(Skipped::Resolved));
-        assert_eq!(route(&f, &[], ""), Route::Post);
+        // A defect with a failing input is raised again: the head shows it.
+        assert_eq!(route(&f, std::slice::from_ref(&resolved), ""), Route::Post);
+        // The same issue as a note is not.
+        let mut note = f.clone();
+        note.failing_input = None;
+        note.severity = "low".into();
+        note.evidence = Some("unverified-concern".into());
         assert_eq!(
-            route(
-                &f,
-                &[],
-                "Handled: division by zero when the list is empty returns 0."
-            ),
-            Route::Skip(Skipped::Described)
+            route(&note, &[resolved], ""),
+            Route::Skip(Skipped::Resolved)
         );
+        assert_eq!(route(&f, &[], ""), Route::Post);
+        let said = "Handled: division by zero when the list is empty returns 0.";
+        assert_eq!(route(&f, &[], said), Route::Post);
+        assert_eq!(route(&note, &[], said), Route::Skip(Skipped::Described));
     }
 }

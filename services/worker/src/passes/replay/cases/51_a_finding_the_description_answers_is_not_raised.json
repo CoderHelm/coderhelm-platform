@@ -10,13 +10,14 @@
           {
             "file": "api/src/discount.py",
             "line": 11,
-            "severity": "blocking",
+            "severity": "low",
             "category": "bug",
             "title": "The total divides by zero for an order with no lines",
             "body": "x",
-            "evidence": "verified-defect",
+            "evidence": "unverified-concern",
             "caused_by_diff": true,
-            "failing_input": "an order with no lines"
+            "failing_input": null,
+            "optional": true
           },
           {
             "file": "api/src/round.py",

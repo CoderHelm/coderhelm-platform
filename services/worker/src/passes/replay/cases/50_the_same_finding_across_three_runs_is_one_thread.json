@@ -1,6 +1,6 @@
 {
   "name": "the same finding across three runs is one thread: updated, then resolved, never reposted",
-  "about": "A division by zero was posted on every run with its wording and line changed a little. The first run opens a thread. The second run, with the line moved and the title reworded, updates that thread and opens nothing. The third run's review finds it fixed and resolves it. A fourth run that raises it again finds the thread resolved and raises nothing.",
+  "about": "A division by zero was posted on every run with its wording and line changed a little. The first run opens a thread. The second run, with the line moved and the title reworded, updates that thread and opens nothing. The third run's review finds it fixed and resolves it. A fourth run that raises it again finds the thread resolved and raises nothing. A finding that holds the merge for one of the four reasons is never dropped on a name match, so the fourth run raises it as a note.",
   "case": "review_threads",
   "input": {
     "description": "Applies the discount.",
@@ -46,13 +46,14 @@
           {
             "file": "api/src/discount.py",
             "line": 15,
-            "severity": "blocking",
+            "severity": "low",
             "category": "bug",
             "title": "The total divides by zero when an order has no lines",
             "body": "x",
-            "evidence": "verified-defect",
+            "evidence": "unverified-concern",
             "caused_by_diff": true,
-            "failing_input": "an order with no lines"
+            "failing_input": null,
+            "optional": true
           }
         ]
       }
