@@ -1455,6 +1455,7 @@ pub mod review_agent;
 pub mod review_build;
 pub mod review_ci;
 pub mod review_configs;
+pub mod review_directives;
 pub mod review_discipline;
 #[cfg(test)]
 mod review_eval;
@@ -1475,6 +1476,7 @@ pub mod review_rules;
 pub mod review_scope;
 pub(crate) mod review_session;
 pub mod review_severity;
+pub mod review_visible;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 #[cfg(test)]
 mod review_stamp;

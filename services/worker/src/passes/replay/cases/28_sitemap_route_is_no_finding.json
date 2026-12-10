@@ -1,0 +1,41 @@
+{
+  "name": "a sitemap file raises no end-to-end finding",
+  "about": "A sitemap lists addresses for crawlers; adding one is not a change a person sees in a browser.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "e2e/playwright.config.ts",
+      "e2e/tests/home.spec.ts",
+      "apps/shop/package.json",
+      "apps/shop/src/app/page.tsx",
+      "apps/shop/src/app/books/page.tsx",
+      "apps/shop/src/components/BookTabs.tsx",
+      "apps/shop/src/app/robots.ts",
+      "apps/shop/src/app/sitemap.ts",
+      "apps/shop/src/app/api/orders/route.ts",
+      "apps/shop/src/test/app/robots.test.ts"
+    ],
+    "ticket": "Add the books page to the sitemap.",
+    "files": [
+      {
+        "path": "apps/shop/src/app/sitemap.ts",
+        "status": "modified",
+        "patch": "@@ -3,5 +3,6 @@ export default function sitemap(): MetadataRoute.Sitemap {\n   return [\n     {url: 'https://shop.example.test/'},\n+    {url: 'https://shop.example.test/books'},\n   ]\n }\n"
+      }
+    ],
+    "visible": [
+      {
+        "file": "apps/shop/src/app/sitemap.ts",
+        "visible": "no",
+        "why": "A list of addresses for crawlers"
+      }
+    ]
+  },
+  "expect": {
+    "absent": [
+      "No end-to-end spec for a change a person sees"
+    ],
+    "holding": 0
+  }
+}

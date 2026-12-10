@@ -1,0 +1,11 @@
+{
+  "name": "a visible change that a test already asserts needs no spec",
+  "about": "The read says the heading is visible but names the existing test that asserts the exact heading; nothing is raised.",
+  "case": "review_checks",
+  "input": {
+    "tree": ["package.json", "e2e/playwright.config.ts", "apps/shop/package.json", "apps/shop/src/app/books/page.tsx", "apps/shop/src/test/app/books.test.tsx"],
+    "files": [{"path": "apps/shop/src/app/books/page.tsx", "status": "modified", "patch": "@@ -9,4 +9,5 @@ export default function Books() {\n   return (\n     <main>\n+      <h1>All our books</h1>\n     </main>\n"}],
+    "visible": [{"file": "apps/shop/src/app/books/page.tsx", "visible": "yes", "shows": "<h1>All our books</h1>", "why": "A heading", "proven_by": "apps/shop/src/test/app/books.test.tsx"}]
+  },
+  "expect": {"absent": ["No end-to-end spec for a change a person sees"], "holding": 0}
+}

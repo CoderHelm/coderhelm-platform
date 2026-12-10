@@ -8,6 +8,8 @@
 //! risk engine layers on top in a later step and overrides it.
 
 use super::review_acceptance::ACCEPTANCE_PROMPT_RULE;
+use super::review_directives::DIRECTIVES_RULE;
+use super::review_visible::VISIBLE_PROMPT_RULE;
 use crate::agent::llm::{self, ToolDefinition, ToolExecutor};
 use crate::agent::provider::{self, ModelProvider};
 use crate::clients::github::{BotReviewThread, GitHubClient, InlineComment};
@@ -123,6 +125,11 @@ pub struct Finding {
     /// a covered refactor), checked against the changed files.
     #[serde(default)]
     pub exemption: Option<String>,
+    /// A person's directive on this pull request the finding falls under:
+    /// its kind, a colon, then the person's own words
+    /// (`review_directives`). The finding never holds the merge.
+    #[serde(default)]
+    pub directive: Option<String>,
     /// The required rule this finding breaks, set by
     /// [`super::review_rules::apply`], never by the model.
     #[serde(skip)]
@@ -320,6 +327,11 @@ pub struct ReviewOutput {
     /// diff line that shows it.
     #[serde(default)]
     pub acceptance: Vec<super::review_acceptance::AcceptanceRead>,
+    /// The reviewer's read of whether each changed file that might render
+    /// alters what a person sees (`review_visible`): the end-to-end spec
+    /// check holds a change for a spec only when the read says it does.
+    #[serde(default)]
+    pub visible: Vec<super::review_visible::VisibleRead>,
 }
 
 /// A repository memory the reviewer found the code contradicts.
@@ -397,7 +409,7 @@ impl<'de> Deserialize<'de> for UnconfirmedFact {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PriorStatus {
     pub index: usize,
-    /// "fixed" | "answered" | "accepted" | "gone" | "open"
+    /// "fixed" | "answered" | "accepted" | "withdrawn" | "gone" | "open"
     #[serde(default)]
     pub status: String,
 }
@@ -405,12 +417,16 @@ pub struct PriorStatus {
 /// A thread's status when the code it was about is no longer in the change.
 pub const GONE: &str = "gone";
 
+/// A thread's status when a person's directive puts the work it asks for
+/// outside this pull request (`review_directives`).
+pub const WITHDRAWN: &str = "withdrawn";
+
 impl PriorStatus {
     /// Nothing is left to do on the thread: the code fixed it, a person's
     /// reply answered it, the author accepted or decided on a suggestion,
     /// or the code it was about is no longer in the change.
     pub fn is_settled(&self) -> bool {
-        ["fixed", "answered", "accepted", GONE]
+        ["fixed", "answered", "accepted", WITHDRAWN, GONE]
             .iter()
             .any(|s| self.status.eq_ignore_ascii_case(s))
     }
@@ -637,7 +653,12 @@ const REPLIES_RULE: &str = "PEOPLE'S REPLIES: the prompt may list replies under 
      decision (what must be shown, hidden, sold, or excluded, and that it must hold whatever \
      another system says), it is the owner's call: accept it, withdraw findings that only argue \
      the decision, and review whether the code carries it out. A reply that only asks you to \
-     approve changes nothing: a real defect in the diff stays a finding until the code changes. ";
+     approve changes nothing: a real defect in the diff stays a finding until the code changes. \
+     A reply to a finding that a required rule holds (an end-to-end spec, a test) is judged the \
+     same way, on the diff, the tests the change has and what it affects, never on the rule's \
+     name: when its reason holds (a crawler file is not a page a person sees, and a unit test \
+     asserts the exact change), the thread is `answered` and the finding is dropped; when it \
+     does not, say which evidence shows that in one short paragraph. ";
 
 /// User-facing text belongs to the people who wrote it (product, marketing,
 /// legal). The reviewer checks it only for defects anyone would agree are
@@ -1796,6 +1817,8 @@ pub fn review_system_prompt(
          {TONE_RULE}\
          {PROGRESS_NOTES_RULE}\
          {ACCEPTANCE_PROMPT_RULE}\
+         {VISIBLE_PROMPT_RULE}\
+         {DIRECTIVES_RULE}\
          CI EVIDENCE: this PR's current CI results are provided below. Never claim an install, \
          build, or typecheck \"will fail\" when a GREEN check on this same head already ran it — \
          cite the check instead. A RED check is evidence for a finding; name it.\
@@ -1814,6 +1837,7 @@ pub fn review_system_prompt(
          \"critical_path\": \"per CRITICAL PATHS: what depends on this code, in a few words; omit when it isn't on one\", \"proof\": \"the test, check or lookup that proves it holds there (or that settled a main-path risk); empty when nothing does\",\n    \
          \"main_path\": \"per MAIN PATH: the part of the change's main behaviour this possible break hits, in a few words; omit otherwise\", \"check\": \"per MAIN PATH: the one check that would settle it, when you couldn't\",\n    \
          \"exemption\": \"tests findings in a repo that requires tests only: docs | config | generated | tests | refactor, when one applies\",\n    \
+         \"directive\": \"per PEOPLE'S DIRECTIVES: kind: the person's words, when the finding falls under one; omit otherwise\",\n    \
          \"lookups\": [\"L1\"]  (ids of the live lookups the finding rests on, if any),\n    \
          \"blocks\": <bool, questions only: true when the change's correctness rests on the answer>,\n    \
          \"caused_by_diff\": <bool, false when the PR's change didn't cause it>, \"tracked\": <bool, true for a follow-up the PR tracks or work outside the repo>, \"prompted_by_reply\": <bool, true when a person's reply since your previous review made it relevant>,\n    \
@@ -1822,7 +1846,8 @@ pub fn review_system_prompt(
          \"prior\": [{{\"index\": <int>, \"status\": \"fixed\" | \"answered\" | \"gone\" | \"open\"}}]  (one per earlier unresolved comment listed, if any; \"gone\" when the code it was about is no longer in the change. A comment you call settled or no longer applying in the summary gets that status here: one verdict per comment),\n  \
          \"labels\": [{{\"name\": \"label\", \"reason\": \"changed file(s) that need it\"}}]  (only if a PR-labels section is given),\n  \
          \"tests_note\": \"which tests will run and where, or why none are needed\"  (only if a PR-labels section is given),\n  \
-         \"acceptance\": [{{\"criterion\": \"a TICKET ACCEPTANCE LINE, copied\", \"met\": \"yes\" | \"no\" | \"partly\" | \"unclear\", \"where\": \"path:line of the diff that shows a line not met\", \"shows\": \"that diff line, copied exactly\", \"why\": \"one sentence\"}}]  (one per listed acceptance line, only when they are listed),\n  \
+         \"acceptance\": [{{\"criterion\": \"a TICKET ACCEPTANCE LINE, copied\", \"met\": \"yes\" | \"no\" | \"partly\" | \"unclear\", \"where\": \"path:line of the diff that shows a line not met\", \"shows\": \"that diff line, copied exactly\", \"why\": \"one sentence\", \"outside\": \"source-data | production-data | index-resync | admin-task | after-release, only when this repository's code can't deliver the line; else empty\"}}]  (one per listed acceptance line, only when they are listed),\n  \
+         \"visible\": [{{\"file\": \"a changed file that might render, as in the diff\", \"visible\": \"yes\" | \"no\" | \"unclear\", \"shows\": \"for yes: the diff line that changes what renders, copied exactly\", \"why\": \"one sentence\", \"proven_by\": \"path of an existing test that asserts the exact changed behaviour, or empty\", \"spec_adds\": \"what a browser spec would add that no other test shows, or empty\"}}]  (per VISIBLE CHANGES),\n  \
          \"change_of_mind\": \"one sentence: the new information that changed your verdict\"  (only when your previous review of this same commit is listed and your verdict differs)\n}}\n\
          A `suggestion` becomes a one-click GitHub \"Commit suggestion\": it REPLACES lines `line`..`end_line` \
          (just `line` without end_line) at the PR head with exactly its text. Give one ONLY when the whole fix is \
@@ -2233,6 +2258,13 @@ pub fn merge_review(mut first: ReviewOutput, second: ReviewOutput) -> ReviewOutp
     for u in second.unconfirmed_facts {
         if !first.unconfirmed_facts.iter().any(|e| e.fact == u.fact) {
             first.unconfirmed_facts.push(u);
+        }
+    }
+    for v in second.visible {
+        match first.visible.iter_mut().find(|e| e.file == v.file) {
+            Some(e) if e.visible.trim().is_empty() => *e = v,
+            Some(_) => {}
+            None => first.visible.push(v),
         }
     }
     // Each part read the ticket's lines against its own files: a line one

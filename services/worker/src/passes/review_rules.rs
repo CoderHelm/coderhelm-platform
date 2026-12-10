@@ -3,8 +3,13 @@
 //!
 //! The verdict is a function of the findings and the team's policy, never the
 //! model's free choice. Four kinds of finding block by rule ([`mandatory`]),
-//! and no later step can make them a note (a critic, the team's calibration,
-//! the late-blocker rule, a second look at the same commit, the stop judge):
+//! and no later model-side step can make them a note (a critic, the team's
+//! calibration, the late-blocker rule, a second look at the same commit, the
+//! stop judge). That immunity covers those steps only: a person's reasoned
+//! reply to the finding is judged on its merits against the diff, the tests
+//! and what the change affects, and when the reason holds the finding is
+//! dropped, the verdict follows on the same head, and the reply says why
+//! (`settles`, `review_pr`):
 //!
 //! - **A rule the repository requires, broken.** "Require tests" makes a
 //!   missing test for a behavior change blocking; a line of the team's or the
@@ -70,20 +75,40 @@ pub const E2E_RULE: &str = "an end-to-end spec with every change a person sees i
 pub const E2E_TITLE: &str = "No end-to-end spec for a change a person sees";
 
 /// The review's finding for a change a person sees that adds no
-/// end-to-end spec to the repository's suite, from the changed paths and
-/// the repository's tree alone. It blocks by rule (`mandatory`) only with
-/// the evidence that the suite can load what the change alters
-/// (`common::preview::e2e_reach`: the package it drives, or a package that
-/// serves pages), and the finding says which: the fix round writes the
-/// spec. A visible change the suite can't load (a CMS studio's schema, a
-/// package with no page) gets the same words as advice, made a note: a
-/// spec there would prove nothing about the change. None when no spec is
-/// needed or one is there.
-///
-/// The miss behind it: CMS studio schema changes were held for a missing
-/// spec the suite had no way to open, round after round, against people's
-/// rebuttals.
+/// end-to-end spec to the repository's suite, with no read of the diff
+/// (`e2e_judged`): a page or a component is a visible change by its kind,
+/// any other file is not held on its path alone.
+#[cfg(test)]
 pub fn e2e_finding(changed: &[String], tree: &[String]) -> Option<Finding> {
+    e2e_judged(changed, tree, &[], &[])
+}
+
+/// The review's finding for a change a person sees that adds no
+/// end-to-end spec to the repository's suite. The paths and the tree are a
+/// hint: they name the files that might render and whether the suite can
+/// load them (`common::preview::e2e_reach`). Whether the change alters what
+/// a person sees is the reviewer's read of the diff
+/// (`review_visible::judge`): crawler output, metadata routes, API
+/// handlers, configuration and server-only code are not visible, and a
+/// visible change a test already proves (a unit test that asserts the exact
+/// behaviour) needs no spec. It blocks by rule (`mandatory`) only for a
+/// change the read shows is visible, quoting the diff line, in a file the
+/// suite can load; the finding says which, and the fix round writes the
+/// spec. Where nothing shows either way, or a spec would add something, it
+/// is advice and never a block. None when no spec is needed or one is
+/// there.
+///
+/// The misses behind it: CMS studio schema changes were held for a missing
+/// spec the suite had no way to open, and a crawler's `robots.ts` was held
+/// for one because it sits under `app/`, round after round, against people's
+/// rebuttals.
+pub fn e2e_judged(
+    changed: &[String],
+    tree: &[String],
+    diff: &super::minimal_change::Diff,
+    reads: &[super::review_visible::VisibleRead],
+) -> Option<Finding> {
+    use super::review_visible::{judge, Judged};
     let suite = common::preview::e2e_suite(tree);
     let need = common::preview::e2e_need(changed, suite.as_ref());
     let common::preview::E2eNeed::Required {
@@ -95,32 +120,106 @@ pub fn e2e_finding(changed: &[String], tree: &[String]) -> Option<Finding> {
         return None;
     };
     let reach = common::preview::e2e_reach(visible, suite, tree);
-    if let Some((first, _)) = reach.reached.first() {
-        let reached: Vec<String> = reach.reached.iter().map(|(f, _)| f.clone()).collect();
+    let mut seen: Vec<(String, String, u64, String, String)> = Vec::new();
+    let mut unsure: Vec<(String, String)> = Vec::new();
+    let mut advice: Vec<(String, String)> = Vec::new();
+    for (file, why) in &reach.reached {
+        match judge(file, diff, reads, changed, tree) {
+            Judged::Visible {
+                shows,
+                at,
+                why: read,
+            } => seen.push((file.clone(), why.clone(), at, shows, read)),
+            Judged::Settled { suggestion } => {
+                if let Some(s) = suggestion {
+                    advice.push((file.clone(), s));
+                }
+            }
+            Judged::Unsure(why) => unsure.push((file.clone(), why)),
+        }
+    }
+    if let Some((first, _, at, shows, read)) = seen.first() {
+        let reached: Vec<String> = seen.iter().map(|(f, ..)| f.clone()).collect();
         let body = common::preview::E2eNeed::Required {
             suite: suite.clone(),
             visible: reached,
             covered: false,
         }
         .instruction()?;
-        let shown: Vec<String> = reach
-            .reached
+        let shown: Vec<String> = seen
             .iter()
             .take(2)
-            .map(|(_, why)| why.clone())
+            .map(|(_, why, ..)| why.clone())
             .collect();
+        let read_line = if shows.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nThe diff shows it at `{first}:{at}`: `{}`{}.",
+                shows.split_whitespace().collect::<Vec<_>>().join(" "),
+                if read.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({read})")
+                }
+            )
+        };
         let mut f = Finding {
             file: first.clone(),
+            line: *at,
             severity: "blocking".into(),
             category: "tests".into(),
             title: E2E_TITLE.into(),
-            body: format!("{body}\n\nThe suite reaches it: {}.", shown.join("; ")),
+            body: format!(
+                "{body}\n\nThe suite reaches it: {}.{read_line}",
+                shown.join("; ")
+            ),
             evidence: Some("verified-defect".into()),
             caused_by_diff: Some(true),
             ..Default::default()
         };
-        require(&mut f, E2E_RULE, &shown.join("; "));
+        let premise = if shows.is_empty() {
+            shown.join("; ")
+        } else {
+            format!("{}; `{first}:{at}` reads `{shows}`", shown.join("; "))
+        };
+        require(&mut f, E2E_RULE, &premise);
         return Some(f);
+    }
+    let advice_finding = |file: &str, body: String| {
+        let mut f = Finding {
+            file: file.to_string(),
+            severity: "low".into(),
+            category: "follow-up".into(),
+            title: E2E_TITLE.into(),
+            body,
+            evidence: Some("unverified-concern".into()),
+            caused_by_diff: Some(true),
+            optional: Some(true),
+            ..Default::default()
+        };
+        super::review_policy::demote(
+            &mut f,
+            "Advice, not a block: nothing shows a browser spec would prove anything the change's own tests don't.",
+        );
+        f
+    };
+    if let Some((file, said)) = advice.first() {
+        return Some(advice_finding(
+            file,
+            format!(
+                "A browser spec could add something here: {}.",
+                said.trim_end_matches('.')
+            ),
+        ));
+    }
+    if let Some((file, why)) = unsure.first() {
+        return Some(advice_finding(
+            file,
+            format!(
+                "The change may alter what a person sees (`{file}`), but {why}, so a spec isn't required."
+            ),
+        ));
     }
     let (first, why) = reach.unreached.first()?;
     let mut f = Finding {
@@ -939,9 +1038,10 @@ pub fn settling_check(f: &Finding) -> String {
     }
 }
 
-/// Why the finding blocks by rule, if it does. Nothing downstream can make
-/// such a finding a note; only the PR's change can (a fix, or the thread a
-/// person resolves).
+/// Why the finding blocks by rule, if it does. No model-side step
+/// downstream (a critic, calibration, the stop judge) can make such a
+/// finding a note; the PR's change can (a fix), and so can a person's
+/// reasoned reply, judged on the diff and the tests (`settles`).
 pub fn mandatory(f: &Finding) -> Option<&'static str> {
     if f.caused_by_diff == Some(false) || f.exempt.is_some() {
         return None;
@@ -994,15 +1094,20 @@ pub fn mandatory_label(f: &Finding) -> Option<String> {
 }
 
 /// Whether a review's reading settles an earlier thread of CoderHelm's. A
-/// thread for a required rule is settled only by a fix: an answer that
-/// explains why the test is missing leaves the rule broken.
+/// thread for a required rule is settled by a fix, by code no longer in the
+/// change, or by a person's answer the review judged on the diff and the
+/// tests and found holds (`answered`): a rule's name never outweighs the
+/// evidence, and an answer the review found does not hold leaves the
+/// thread open. An `accepted` suggestion is no answer to a rule.
 pub fn settles(thread_body: &str, status: &str) -> bool {
     let gone = super::review_agent::GONE;
+    let withdrawn = super::review_agent::WITHDRAWN;
     if thread_body.contains(REQUIRED_MARK) {
-        // Code no longer in the change breaks no rule either.
-        status.eq_ignore_ascii_case("fixed") || status.eq_ignore_ascii_case(gone)
+        ["fixed", "answered", withdrawn, gone]
+            .iter()
+            .any(|s| status.eq_ignore_ascii_case(s))
     } else {
-        ["fixed", "answered", "accepted", gone]
+        ["fixed", "answered", "accepted", withdrawn, gone]
             .iter()
             .any(|s| status.eq_ignore_ascii_case(s))
     }
@@ -1264,7 +1369,9 @@ mod tests {
     #[test]
     fn a_required_thread_is_settled_only_by_a_fix() {
         let body = format!("🔴 **Blocking (required: tests): x**\n\n{REQUIRED_MARK}");
-        assert!(!settles(&body, "answered"));
+        assert!(settles(&body, "answered"));
+        assert!(!settles(&body, "accepted"));
+        assert!(!settles(&body, "open"));
         assert!(!settles(&body, "accepted"));
         assert!(settles(&body, "fixed"));
         assert!(settles("💬 **Nit: x**", "answered"));

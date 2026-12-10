@@ -1,0 +1,101 @@
+{
+  "name": "a person's directives on a pull request are honored by every later review",
+  "about": "A person told CoderHelm on a pull request to leave a field's units as they are, that the ticket was narrowed (data fixes belong to another team), that a website check after release and a cache purge is no reason to hold the review, and to add no more test cases. Later reviews raised the same items again as blocks. Each finding the reviewer tags with the directive it falls under is a note, the one real defect still holds, a thread asking for the narrowed work settles as withdrawn, and the description's Narrowed line is read.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "package.json",
+      "api/pyproject.toml",
+      "api/src/units.py",
+      "api/tests/test_units.py"
+    ],
+    "ticket": "Store the unit with each reading.",
+    "description": "Stores the unit.\n\nNarrowed: data fixes outside the code belong to another team.",
+    "files": [
+      {
+        "path": "api/src/units.py",
+        "status": "modified",
+        "patch": "@@ -20,3 +20,4 @@ def reading(row):\n     unit = row.unit\n+    total = total / count\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "api/src/units.py",
+        "line": 12,
+        "severity": "blocking",
+        "category": "correctness",
+        "title": "A data fix outside the code is missing",
+        "body": "The stored rows still hold the old units.",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "directive": "narrowed: data fixes outside the code belong to another team"
+      },
+      {
+        "file": "api/src/units.py",
+        "line": 30,
+        "severity": "blocking",
+        "category": "correctness",
+        "title": "The site check after the cache purge isn't done",
+        "body": "Nothing shows the page reads right.",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "directive": "post-release: the website check happens after the release and a cache purge"
+      },
+      {
+        "file": "api/tests/test_units.py",
+        "line": 4,
+        "severity": "blocking",
+        "category": "tests",
+        "title": "Another test case for the empty unit",
+        "body": "Add a fifth case.",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "directive": "dont-add: do not add more test cases, the four in the spec cover it"
+      },
+      {
+        "file": "api/src/units.py",
+        "line": 22,
+        "severity": "blocking",
+        "category": "correctness",
+        "title": "The field reads its unit from the wrong place",
+        "body": "Change it back.",
+        "evidence": "verified-defect",
+        "caused_by_diff": true,
+        "directive": "keep: do not change this back, a field's units come only from specific fields"
+      },
+      {
+        "file": "api/src/units.py",
+        "line": 40,
+        "severity": "blocking",
+        "category": "bug",
+        "title": "A division by zero when the unit is empty",
+        "body": "`total / count` with count 0 raises.",
+        "evidence": "verified-defect",
+        "caused_by_diff": true
+      }
+    ],
+    "thread": {
+      "body": "A data fix outside the code is missing\n\n<!-- coderhelm:required -->",
+      "status": "withdrawn"
+    },
+    "replies": [
+      "the website check happens after the release and a cache purge",
+      "do not add more test cases, the four in the spec cover it",
+      "do not change this back, a field's units come only from specific fields"
+    ]
+  },
+  "expect": {
+    "notes": [
+      "A data fix outside the code is missing",
+      "The site check after the cache purge isn't done",
+      "Another test case for the empty unit",
+      "The field reads its unit from the wrong place"
+    ],
+    "blocking": [
+      "A division by zero when the unit is empty"
+    ],
+    "holding": 1,
+    "thread_settled": true,
+    "narrowed_lines": 1
+  }
+}
