@@ -374,3 +374,246 @@ async fn what_one_person_does_drops_only_their_kept_reads() {
     );
     assert!(left.iter().any(|k| k.contains("dana2")) && left.iter().any(|k| k.contains("mara")));
 }
+
+// ── Kept signals, the version poll, kept boards ─────────────────────────────
+
+fn kept_signals_doc() -> Value {
+    json!({
+        "mains": [], "repos": [], "deploys": [], "alerts": [], "claims": [],
+        "changed": {}, "held": null, "owners_late": false, "changes_late": false
+    })
+}
+
+async fn body_of(r: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn a_page_load_never_computes_signals_inline() {
+    let page = page_source();
+    assert!(
+        !page.contains("foryou_signals::gather("),
+        "the page must read the kept signals, never gather them"
+    );
+    assert!(page.contains("foryou_signals::kept("));
+    // The kept read itself reads one row and starts a background refresh; the
+    // reads of GitHub and of the team's tables are in `make_kept` only.
+    let all = include_str!("foryou_signals.rs");
+    let from = all.find("pub async fn kept(").unwrap();
+    let to = all[from..]
+        .find("/// Makes this person's signals again")
+        .unwrap();
+    let body = &all[from..from + to];
+    for banned in [
+        "gather(",
+        "repo_facts(",
+        "changes_since(",
+        "claims_of(",
+        "team_data(",
+        "held_update(",
+        "get_json(",
+    ] {
+        assert!(!body.contains(banned), "`kept` must not call {banned}");
+    }
+    assert!(body.contains("refresh_in_background"));
+}
+
+#[tokio::test]
+async fn a_load_without_kept_signals_goes_on_and_says_they_are_coming() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let r = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery::default()),
+    )
+    .await
+    .unwrap();
+    let v = body_of(r).await;
+    assert_eq!(v["kept"]["signals_pending"], true);
+    assert!(v["version"].is_string());
+}
+
+#[tokio::test]
+async fn a_load_with_kept_signals_shows_them_with_no_pending_flag() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    foryou_cache::put(
+        &state,
+        "TEAM#fast",
+        foryou_cache::KIND_SIG,
+        "dana",
+        &kept_signals_doc(),
+    )
+    .await;
+    let r = foryou::get_for_you(
+        State(state),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery::default()),
+    )
+    .await
+    .unwrap();
+    let v = body_of(r).await;
+    assert_eq!(v["kept"]["signals_pending"], false);
+    assert!(v["kept"]["signals_as_of"].is_string());
+}
+
+#[tokio::test]
+async fn a_poll_that_shows_the_current_version_gets_nothing_back_and_fast() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let first = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery::default()),
+    )
+    .await
+    .unwrap();
+    let version = body_of(first).await["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The poll: the kept page and the person's settings, then 304. A budget
+    // of three table reads (the page, the settings, a spare) on a slow table.
+    f.store.hold_calls(HOLD_MS);
+    let at = Instant::now();
+    let r = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery {
+            since: Some(version.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), axum::http::StatusCode::NOT_MODIFIED);
+    assert!(
+        at.elapsed() < Duration::from_millis(HOLD_MS * 3),
+        "the poll took {:?}",
+        at.elapsed()
+    );
+    // A caller that shows another version gets the page.
+    let r = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery {
+            since: Some("old".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), axum::http::StatusCode::OK);
+    assert_eq!(body_of(r).await["version"], version.as_str());
+    f.store.hold_calls(0);
+    // What the person changes in their own settings makes the next poll a
+    // full read again.
+    foryou::update_prefs(&state, &claims("TEAM#fast"), |p| {
+        p.muted_kinds.insert("review".into());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let r = foryou::get_for_you(
+        State(state),
+        Extension(claims("TEAM#fast")),
+        Query(ForYouQuery {
+            since: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_old_stuck_read_is_shown_at_once_and_renewed_behind() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let slow = Duration::from_millis(HOLD_MS);
+    foryou_cache::put(
+        &state,
+        "TEAM#fast",
+        foryou_cache::KIND_STUCK,
+        "dana",
+        &json!({"rows": []}),
+    )
+    .await;
+    let rows = f.store.items("settings", "TEAM#fast");
+    let row = rows
+        .iter()
+        .find(|r| r["sk"].as_str().is_some_and(|s| s.contains("#stuck#")))
+        .unwrap();
+    f.store.put(
+        "settings",
+        &[
+            ("pk", json!("TEAM#fast")),
+            ("sk", row["sk"].clone()),
+            ("doc", row["doc"].clone()),
+            ("at", json!(chrono::Utc::now().timestamp() - 600)),
+        ],
+    );
+    f.store.hold_calls(HOLD_MS);
+    for fresh in [None, Some("1".to_string())] {
+        let at = Instant::now();
+        let out = foryou::get_stuck(
+            State(state.clone()),
+            Extension(claims("TEAM#fast")),
+            Query(ForYouQuery {
+                fresh,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            at.elapsed() < slow * 6,
+            "the stuck read waited ({:?})",
+            at.elapsed()
+        );
+        assert_eq!(out.0["stale"], true);
+        assert!(out.0["as_of"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn kept_boards_answer_with_their_age_and_never_ask_jira() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    foryou_cache::put(
+        &state,
+        "TEAM#fast",
+        foryou_cache::KIND_BOARDS,
+        "all",
+        &json!({"boards": [{"id": 7, "name": "Booking"}]}),
+    )
+    .await;
+    f.store.hold_calls(HOLD_MS);
+    let at = Instant::now();
+    let out = super::course::boards(State(state), Extension(claims("TEAM#fast")))
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+    assert!(at.elapsed() < Duration::from_millis(HOLD_MS * 3));
+    assert_eq!(out.0["boards"][0]["name"], "Booking");
+    assert!(out.0["age_seconds"].is_number());
+}
+
+#[tokio::test]
+async fn a_webhook_marks_the_kept_signals_and_page_old() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    for kind in [foryou_cache::KIND_SIG, foryou_cache::KIND_PAGE] {
+        foryou_cache::put(&state, "TEAM#fast", kind, "dana", &json!({})).await;
+    }
+    foryou_cache::on_github_event(&state, "TEAM#fast", "check_run").await;
+    let t = chrono::Utc::now().timestamp();
+    for kind in [foryou_cache::KIND_SIG, foryou_cache::KIND_PAGE] {
+        let k = foryou_cache::get(&state, "TEAM#fast", kind, "dana")
+            .await
+            .unwrap();
+        assert!(k.dirty && !k.fresh(t) && k.usable(t), "{kind}");
+    }
+}

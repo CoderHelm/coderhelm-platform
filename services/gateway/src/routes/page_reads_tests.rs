@@ -91,7 +91,9 @@ async fn the_pull_request_list_reads_records_live_work_and_gates_together() {
     let f = fake_aws::start().await;
     let state = fake_aws::state(&f.url);
     f.store.hold_calls(HOLD_MS);
-    let _ = super::prs::read_all(&state, "TEAM#1").await;
+    // Its own team: the list is kept in memory per team, and another test's
+    // page read (or the background read it starts) must not answer for it.
+    let _ = super::prs::read_all(&state, "TEAM#reads").await;
     assert!(
         f.store.most_calls_at_once() >= 3,
         "only {} reads were made at once",

@@ -79,6 +79,145 @@ pub struct Gathered {
     pub is_admin: bool,
     /// Reads that didn't answer within the budget, by name (the page says so).
     pub late: Vec<&'static str>,
+    /// Nothing was kept for this person yet: the page goes on without
+    /// signals and a background read makes them (it asks again soon).
+    pub pending: bool,
+    /// When the kept signals were made (unix seconds), when there are some.
+    pub as_of: Option<i64>,
+}
+
+/// The kept form of a person's signals (what [`gather`] reads; the blocked
+/// merges are worked out from the page's own records on every load).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct KeptSignals {
+    mains: Vec<MainCi>,
+    repos: Vec<RepoFacts>,
+    deploys: Vec<Deploy>,
+    alerts: Vec<Alert>,
+    claims: Vec<ActClaim>,
+    changed: BTreeMap<String, Changed>,
+    held: Option<HeldUpdate>,
+    owners_late: bool,
+    changes_late: bool,
+}
+
+impl KeptSignals {
+    fn of(g: &Gathered) -> Self {
+        Self {
+            mains: g.mains.clone(),
+            repos: g.repos.clone(),
+            deploys: g.deploys.clone(),
+            alerts: g.alerts.clone(),
+            claims: g.claims.clone(),
+            changed: g.changed.clone(),
+            held: g.held.clone(),
+            owners_late: g.late.contains(&"Repository owners"),
+            changes_late: g.late.contains(&"Changes since your review"),
+        }
+    }
+}
+
+/// The kept signals of one person, in the settings table.
+pub fn sig_name(claims: &Claims) -> String {
+    user_of(claims)
+}
+
+/// A page load's signals: ONLY the kept read of this person, never a read
+/// of GitHub or of the team's tables. A kept read that a webhook touched, or
+/// that is old, is shown as it is (with its age) and made again in the
+/// background; with none yet, the page goes on without and one is started.
+pub async fn kept(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    recs: &[PrRecord],
+    joins: &common::pr_view::Joins,
+) -> Gathered {
+    let team = claims.team_id.as_str();
+    let name = sig_name(claims);
+    let t = now();
+    let is_admin = matches!(claims.role.as_str(), "admin" | "owner");
+    let blocked = if is_admin {
+        sig::blocked_merges(recs, &joins.runs)
+    } else {
+        Vec::new()
+    };
+    let hit = super::foryou_cache::get(state, team, super::foryou_cache::KIND_SIG, &name)
+        .await
+        .filter(|k| k.usable(t));
+    let parsed = hit.as_ref().and_then(|k| {
+        serde_json::from_value::<KeptSignals>(k.doc.clone())
+            .ok()
+            .map(|d| (k, d))
+    });
+    if parsed.as_ref().is_none_or(|(k, _)| !k.fresh(t)) {
+        refresh_in_background(state, claims);
+    }
+    let Some((k, d)) = parsed else {
+        return Gathered {
+            blocked,
+            is_admin,
+            pending: true,
+            ..Default::default()
+        };
+    };
+    let mut late = Vec::new();
+    if d.owners_late {
+        late.push("Repository owners");
+    }
+    if d.changes_late {
+        late.push("Changes since your review");
+    }
+    Gathered {
+        mains: d.mains,
+        repos: d.repos,
+        deploys: d.deploys,
+        alerts: d.alerts,
+        claims: d.claims,
+        changed: d.changed,
+        held: d.held,
+        blocked,
+        is_admin,
+        late,
+        pending: false,
+        as_of: Some(k.at),
+    }
+}
+
+/// Makes this person's signals again, off the page's path.
+pub fn refresh_in_background(state: &Arc<AppState>, claims: &Claims) {
+    let (state, claims) = (state.clone(), claims.clone());
+    let key = format!("sig#{}#{}", claims.team_id, sig_name(&claims));
+    super::foryou_cache::spawn_once(key, async move {
+        make_kept(&state, &claims).await;
+    });
+}
+
+/// Reads everything the signals rest on and keeps it for the person.
+pub async fn make_kept(state: &Arc<AppState>, claims: &Claims) {
+    let Ok((data, _)) = super::prs::read_all(state, &claims.team_id).await else {
+        return;
+    };
+    let records = common::pr_view::records_of(&claims.team_id, &data.0);
+    let g = gather(state, claims, &records, &data.1, true).await;
+    let doc = serde_json::to_value(KeptSignals::of(&g)).unwrap_or_default();
+    super::foryou_cache::put(
+        state,
+        &claims.team_id,
+        super::foryou_cache::KIND_SIG,
+        &sig_name(claims),
+        &doc,
+    )
+    .await;
+    // The person's kept page was made without these signals (or with older
+    // ones): it is made again by their next look.
+    super::foryou_cache::touch(
+        state,
+        &claims.team_id,
+        &[super::foryou_cache::KIND_PAGE],
+        Some(&sig_name(claims)),
+        false,
+    )
+    .await;
 }
 
 fn now() -> i64 {
@@ -495,6 +634,8 @@ pub async fn gather(
         held,
         is_admin,
         late,
+        pending: false,
+        as_of: None,
     }
 }
 
@@ -533,7 +674,10 @@ async fn claim(
         .send()
         .await;
     match r {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            asks_moved(state, team).await;
+            Ok(())
+        }
         Err(e)
             if e.as_service_error()
                 .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
@@ -559,6 +703,7 @@ async fn finish_claim(state: &AppState, team: &str, key: &str, op: &str, what: &
         .expression_attribute_values(":h", s(href))
         .send()
         .await;
+    asks_moved(state, team).await;
 }
 
 async fn release_claim(state: &AppState, team: &str, key: &str, op: &str) {
@@ -570,6 +715,23 @@ async fn release_claim(state: &AppState, team: &str, key: &str, op: &str) {
         .key("sk", s(&sig::claim_sk(key, op)))
         .send()
         .await;
+    asks_moved(state, team).await;
+}
+
+/// What people asked CoderHelm to do is part of everyone's kept signals and
+/// pages: they are made again (shown meanwhile, with their age).
+async fn asks_moved(state: &AppState, team: &str) {
+    super::foryou_cache::touch(
+        state,
+        team,
+        &[
+            super::foryou_cache::KIND_SIG,
+            super::foryou_cache::KIND_PAGE,
+        ],
+        None,
+        false,
+    )
+    .await;
 }
 
 // ── POST /api/foryou/act ────────────────────────────────────────────────────
