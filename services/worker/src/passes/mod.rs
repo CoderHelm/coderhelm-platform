@@ -1654,6 +1654,7 @@ pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
 pub mod usage_reconcile;
+pub mod wait_deadline;
 pub mod wait_settle;
 pub mod web_check;
 pub mod webhooks;

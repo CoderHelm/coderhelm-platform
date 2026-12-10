@@ -183,6 +183,7 @@ pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
 /// One model for every wait: what, why required, wake, deadline.
+pub mod wait_deadline;
 pub mod wait_model;
 // Which repo a log group's or alarm's code lives in, from evidence.
 /// Sealed credentials for a team's MCP servers (KMS, bound to team and server).
@@ -472,6 +473,8 @@ pub mod skill_compat;
 /// Scheduled skill runs: a team's synced skill run on a schedule or on "Run now".
 pub mod skill_runs;
 pub mod skills;
+/// One period of "Where tokens went": its features, models, prices and who spent.
+pub mod spend_view;
 /// Stale pull request cleanup: settings, activity and the decision.
 pub mod stale_prs;
 /// Who may ask CoderHelm for work from a GitHub comment or review.

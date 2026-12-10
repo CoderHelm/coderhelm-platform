@@ -110,6 +110,7 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "viewer",
         handlers: &[
             "api::list_runs",
+            "run_waits::list_open_waits",
             "search::search",
             "api::get_run",
             "api::get_run_traces",
@@ -878,7 +879,7 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "Set the token limit",
         min_role: "admin",
-        handlers: &["api::update_budget", "usage_where::put_watch"],
+        handlers: &["api::update_budget", "usage_where::get_spend", "usage_where::put_watch"],
     },
     Capability {
         key: "support",

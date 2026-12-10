@@ -6360,9 +6360,12 @@ pub fn usage_json(
 /// One feature's share of the month's tokens.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct UsageFeature {
-    /// The feature, such as `coder`, `reviewer`, `plan_chat` or `log_analyzer`.
-    #[schema(example = "reviewer")]
+    /// The feature, such as `run`, `review`, `feedback` or `log_analysis`.
+    #[schema(example = "review")]
     pub feature: String,
+    /// The feature's name as people see it.
+    #[schema(example = "PR reviews")]
+    pub label: String,
     /// All four parts together.
     #[schema(example = 2410022)]
     pub total_tokens: u64,
@@ -6493,6 +6496,7 @@ pub fn usage_body(
     let features: Vec<UsageFeature> = common::usage::feature_totals(analytics)
         .into_iter()
         .map(|(f, ft)| UsageFeature {
+            label: common::usage::feature::label(&f),
             feature: f,
             total_tokens: ft.total(),
             tokens_in: ft.tokens_in_uncached,

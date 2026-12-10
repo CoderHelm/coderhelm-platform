@@ -451,6 +451,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/search", get(routes::search::search))
         .route("/runs", get(routes::api::list_runs))
+        .route("/runs/waits", get(routes::run_waits::list_open_waits))
         // A person starts a run on a ticket from outside its tracker (a
         // connected app's start_run).
         .route("/runs/start", post(routes::run_start::start_run))
@@ -922,8 +923,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         // Usage
         .route("/usage", get(routes::api::get_usage))
-        // Where tokens went, and the daily ceilings
-        .route("/usage/where", get(routes::usage_where::get_where))
+        // Where tokens went, and each feature's daily limit
+        .route("/usage/spend", get(routes::usage_where::get_spend))
         .route(
             "/usage/watch",
             axum::routing::put(routes::usage_where::put_watch),

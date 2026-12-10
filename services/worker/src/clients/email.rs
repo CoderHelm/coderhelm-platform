@@ -23,7 +23,7 @@ pub enum EmailEvent {
         used_tokens: String,
         limit_tokens: String,
     },
-    /// A feature spent far more than usual, or reached its daily ceiling and
+    /// A feature spent far more than usual, or reached its daily limit and
     /// was paused (`passes::token_watch`). Goes to the team's admins and
     /// owners only, and is not one an admin can switch off: it says money is
     /// going out.

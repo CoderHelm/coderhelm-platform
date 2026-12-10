@@ -390,6 +390,17 @@ impl InFlight {
         if let Some(id) = request_id.filter(|s| !s.is_empty()) {
             template.call_id = id;
         }
+        // Never a person's problem: the build's checks (`model_call_sites`)
+        // missed a path, and this names it.
+        if template.feature == crate::usage::feature::OTHER {
+            warn!(
+                event = "model_call_unnamed",
+                team_id = %template.team_id,
+                call_id = %template.call_id,
+                model = %template.model,
+                "A model call was made outside any feature"
+            );
+        }
         Self {
             meter: meter.clone(),
             template,
