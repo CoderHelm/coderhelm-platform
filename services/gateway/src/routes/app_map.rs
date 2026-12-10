@@ -16,6 +16,10 @@
 //!   lookups;
 //! - questions about the map are Chat's: Chat offers the map lookups
 //!   (`common::app_map::tool_defs`), and the page's Ask box asks Chat;
+//! - `GET /api/app-map/usage`: how the map has been used (the Usage tab),
+//!   worked out from the kept `MAPUSE#` rows only
+//!   (`common::app_map_use::summarize`). Any member reads their team's
+//!   uses; Chat and MCP uses name the person only to them and to admins;
 //! - `POST /api/app-map/rebuild`: an admin builds it again.
 
 use std::sync::Arc;
@@ -30,6 +34,36 @@ use tracing::{error, info};
 
 use crate::models::Claims;
 use crate::AppState;
+
+/// Whether this person is told who made each Chat and MCP lookup: admins
+/// and owners. Everyone else sees only their own.
+pub fn sees_people(claims: &Claims) -> bool {
+    claims.role_level() >= 3
+}
+
+/// GET /api/app-map/usage: how the map has been used in the last 90 days.
+/// Reads the kept rows only, never the map, so it stays fast.
+pub async fn usage(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    let evs = common::app_map_use::read(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await
+    .map_err(|e| {
+        error!("app map usage unreadable: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(common::app_map_use::summarize(
+        &evs,
+        chrono::Utc::now().timestamp(),
+        &claims.email,
+        sees_people(&claims),
+    )))
+}
 
 /// Asks for a build, one at a time per team: `Ok(new)` when it is queued and
 /// its message sent, `Err(running)` when a build is already queued or
@@ -1121,6 +1155,121 @@ mod tests {
             okta_sub: None,
             entra: None,
         }
+    }
+
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Architecture: every place in the gateway that answers a map lookup
+    /// (Chat, MCP) records the use through `common::app_map_use`, and none
+    /// writes a `MAPUSE#` row itself. The chat eval replay answers invented
+    /// questions and is the one exemption.
+    #[test]
+    fn every_map_lookup_goes_through_the_one_recorder() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rs_files(&root, &mut files);
+        let mut readers = Vec::new();
+        for f in &files {
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            let src = std::fs::read_to_string(f).unwrap();
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(!prod.contains("\"MAPUSE#"), "{name} writes MAPUSE# itself");
+            if prod.contains("Lookups::new") && name != "chat_eval_replay.rs" {
+                readers.push(name.clone());
+                assert!(
+                    prod.contains("app_map_use::record_in_background(")
+                        && prod.contains("app_map_use::MapUse::lookup("),
+                    "{name} answers a map lookup without recording the use"
+                );
+            }
+        }
+        readers.sort();
+        assert_eq!(
+            readers,
+            vec!["brain.rs", "mcp_lookups.rs"],
+            "a new map reader: record its uses"
+        );
+    }
+
+    fn member(team: &str, email: &str) -> Claims {
+        let mut c = admin(team);
+        c.role = "member".into();
+        c.email = email.into();
+        c
+    }
+
+    #[tokio::test]
+    async fn usage_shows_a_team_its_own_uses_and_names_people_only_to_themselves_and_admins() {
+        use common::app_map_use::{agent, record, MapUse};
+        let f = crate::fake_aws::start().await;
+        let state = crate::fake_aws::state(&f.url);
+        let now = chrono::Utc::now().to_rfc3339();
+        let put = |team: &'static str, ev: MapUse| {
+            let d = state.dynamo.clone();
+            async move { record(&d, "settings", team, ev).await }
+        };
+        put(
+            "TEAM#harbor",
+            MapUse::lookup(agent::CHAT, "map_overview", &json!({}), "{}", &now)
+                .by("ada@harbor.example", "th1"),
+        )
+        .await;
+        put(
+            "TEAM#harbor",
+            MapUse::lookup(
+                agent::PLANNER,
+                "map_impact",
+                &json!({"target": "api/orders"}),
+                "{}",
+                &now,
+            )
+            .at_work("run1", "harbor/api", 0, "CPM-1"),
+        )
+        .await;
+        put(
+            "TEAM#other",
+            MapUse::lookup(agent::CODER, "map_overview", &json!({}), "{}", &now),
+        )
+        .await;
+        let read = |claims: Claims| {
+            let state = state.clone();
+            async move { usage(State(state), Extension(claims)).await.unwrap().0 }
+        };
+        let ben = read(member("TEAM#harbor", "ben@harbor.example")).await;
+        assert_eq!(ben["week_total"], 2, "the team's uses, not another team's");
+        let text = ben.to_string();
+        assert!(
+            !text.contains("ada@harbor.example"),
+            "a member never sees who: {text}"
+        );
+        let ada = read(member("TEAM#harbor", "ada@harbor.example")).await;
+        assert!(ada.to_string().contains("ada@harbor.example"));
+        let boss = read(admin("TEAM#harbor")).await;
+        assert!(boss.to_string().contains("ada@harbor.example"));
+        let empty = read(admin("TEAM#nobody")).await;
+        assert_eq!(empty["empty"], true);
+        assert!(sees_people(&admin("t")) && !sees_people(&member("t", "x")));
+    }
+
+    #[test]
+    fn the_usage_route_is_open_to_every_member_and_registered() {
+        let main = include_str!("../main.rs");
+        assert!(main.contains(".route(\"/app-map/usage\", get(routes::app_map::usage))"));
+        // Viewer level: no role check in the handler, none in the table.
+        let src = include_str!("app_map.rs");
+        let body = &src[src.find("pub async fn usage(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("require_role"));
+        assert!(!include_str!("../permissions.rs").contains("app_map::usage"));
     }
 
     async fn press(state: &Arc<AppState>, team: &str) -> (StatusCode, Value) {

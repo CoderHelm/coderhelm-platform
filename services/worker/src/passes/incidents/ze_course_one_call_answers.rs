@@ -377,7 +377,7 @@ fn one_call_gives_the_inferred_order_with_its_evidence_the_stuck_work_and_the_su
     assert_eq!(v["unplanned_count"], 2);
     assert!(list(v, "unknowns").iter().any(|u| {
         let u = u.as_str().unwrap_or("");
-        u.contains("2 tickets have no plan yet") && !u.contains("ACME-251")
+        u.contains("2 of 4 have no plan yet, so their order is a guess") && !u.contains("ACME-251")
     }));
     // The forecast comes from the team's own history, and says when it has none.
     assert_eq!(v["forecast"]["total"], 4);

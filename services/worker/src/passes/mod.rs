@@ -1592,6 +1592,7 @@ pub mod review_severity;
 pub mod review_standards;
 pub mod review_visible;
 // Compiled by `build.rs` for the stamp; here only for its tests.
+pub mod map_use;
 #[cfg(test)]
 mod review_stamp;
 pub mod review_sweep;

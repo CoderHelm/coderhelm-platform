@@ -29,6 +29,7 @@ pub mod chat_work_prs;
 pub mod chat_work_records;
 pub mod chat_work_runs;
 pub mod chat_work_tickets;
+pub mod client_errors;
 pub mod connectors;
 pub mod conversation;
 pub mod course;

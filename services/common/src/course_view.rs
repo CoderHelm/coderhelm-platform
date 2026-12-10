@@ -96,6 +96,12 @@ pub struct Input {
     /// Tickets whose run's plan has been read for what it adds and uses
     /// (`course_facts`), with the number of questions it still asks.
     pub plans_read: BTreeMap<String, u32>,
+    /// What the team finished in its last closed sprints, from Jira's own
+    /// record (`None`: not read, the forecast then says so).
+    pub pace: Option<Vec<crate::course_pace::PastSprint>>,
+    /// How many tickets the whole sprint holds, when `raw` is only a part of
+    /// it (a person's own view); 0 when `raw` is all of it.
+    pub sprint_tickets: usize,
 }
 
 // ── Stage ───────────────────────────────────────────────────────────────────
@@ -444,25 +450,40 @@ pub fn build_with(
     let rules: Vec<Value> = input.rules.iter().map(|r| rule_json(r, &ctx)).collect();
     let (waves, wave_note) = waves(input, &facts);
     let mut forecast = forecast(input, &facts, &cycle, now);
-    if let (Some(brain_forecast), "scrum") = (
-        insight.and_then(|i| i.forecast.as_ref()),
-        forecast["kind"].as_str().unwrap_or(""),
-    ) {
-        // The brain follows each item's waits and the team's own history of
-        // each stage; its list of what is at risk, and why, replaces the
-        // engine's plain count.
-        forecast["likely_done"] = json!(brain_forecast.likely_done);
-        forecast["at_risk"] = json!(brain_forecast
-            .at_risk
+    if forecast["kind"].as_str() == Some("scrum") {
+        // The forecast is the team's real pace of finished tickets, applied
+        // to what is open here by where it is; what is at risk is exactly
+        // what that leaves out (`course_pace`).
+        let pace_items: Vec<crate::course_pace::Item> = facts
+            .items
             .iter()
-            .map(|a| json!({"key": a.key, "reason": a.reason}))
-            .collect::<Vec<_>>());
-        forecast["unknown"] = json!(brain_forecast.unknown.len());
-        forecast["unknown_items"] = json!(brain_forecast
-            .unknown
-            .iter()
-            .map(|a| json!({"key": a.key, "reason": a.reason}))
-            .collect::<Vec<_>>());
+            .map(|it| crate::course_pace::Item {
+                key: it.key.clone(),
+                stage: it.stage,
+                stuck: stuck
+                    .iter()
+                    .find(|s| s.key == it.key)
+                    .map(|s| s.reason.clone()),
+            })
+            .collect();
+        let whole = if input.sprint_tickets > 0 {
+            input.sprint_tickets
+        } else {
+            pace_items.len()
+        };
+        let share = if whole == 0 {
+            1.0
+        } else {
+            pace_items.len() as f64 / whole as f64
+        };
+        let end = input.sprint.as_ref().map(|s| s.end).unwrap_or(0);
+        let pace =
+            crate::course_pace::forecast(&pace_items, input.pace.as_deref(), share, now, end);
+        if let (Some(f), Some(p)) = (forecast.as_object_mut(), pace.as_object()) {
+            for (k, v) in p {
+                f.insert(k.clone(), v.clone());
+            }
+        }
     }
     let mut unknowns = input.unknowns.clone();
     for it in &facts.items {
@@ -504,8 +525,9 @@ pub fn build_with(
             // Show control, never a wall of text.
             let n = unplanned.len();
             unknowns.push(format!(
-                "{n} {} no plan yet, so {} order is unknown.",
-                if n == 1 { "ticket has" } else { "tickets have" },
+                "{n} of {} {} no plan yet, so {} order is a guess.",
+                facts.items.len().max(n),
+                if n == 1 { "has" } else { "have" },
                 if n == 1 { "its" } else { "their" },
             ));
         }
@@ -1419,47 +1441,54 @@ mod tests {
         assert_eq!(v["items"][1]["waits_on"], json!([]));
     }
 
-    #[test]
-    fn the_forecast_says_when_history_is_too_thin_and_counts_only_finished_work() {
-        let mut i = input(vec![raw("ACME-1", "new"), raw("ACME-2", "done")]);
-        i.prs = vec![pr("acme/web", 2, "merged", &["ACME-2"])];
-        let v = build(&i, &NoBrain, NOW);
-        assert_eq!(v["forecast"]["total"], 2);
-        assert_eq!(v["forecast"]["likely_done"], 1);
-        assert_eq!(v["forecast"]["unknown"], 1);
-        assert!(v["forecast"]["basis"]
-            .as_str()
-            .unwrap()
-            .contains("too few finished"));
+    /// Four sprints' worth of finished tickets: two weeks each, 26 done.
+    fn past(n: usize) -> Vec<crate::course_pace::PastSprint> {
+        // 2026-10-05 is a Monday.
+        let mon = 1_791_158_400;
+        (0..n as i64)
+            .map(|k| crate::course_pace::PastSprint {
+                start: mon + k * 14 * 86_400,
+                end: mon + (k * 14 + 13) * 86_400,
+                done: 26,
+            })
+            .collect()
     }
 
     #[test]
-    fn the_forecast_uses_the_teams_own_cycle_times_and_puts_late_chains_at_risk() {
-        let mut i = input(vec![raw("ACME-1", "new"), raw("ACME-2", "new")]);
-        // Four merged runs that took three days each.
-        for n in 0..4 {
-            i.runs.push(RunIn {
-                ticket: format!("ACME-{}", 100 + n),
-                fact: RunFact {
-                    id: format!("0{n}"),
-                    state: "merged".into(),
-                    ..RunFact::default()
-                },
-                pr_outcome: "merged".into(),
-                created_at: NOW - 30 * 86_400 - n * 86_400,
-                merged_at: NOW - 27 * 86_400 - n * 86_400,
-                ..RunIn::default()
-            });
-        }
-        // Sprint ends in 5 days: one ticket fits (3 days), a chain of two (6) does not.
-        i.rules = vec![rule("ACME-2", RuleKind::StartAfter, Some("ACME-1"))];
+    fn the_forecast_says_when_history_is_too_thin_and_never_shows_zero() {
+        let mut i = input(vec![raw("ACME-1", "new"), raw("ACME-2", "done")]);
+        i.prs = vec![pr("acme/web", 2, "merged", &["ACME-2"])];
+        i.pace = Some(past(1));
         let v = build(&i, &NoBrain, NOW);
-        assert_eq!(v["forecast"]["likely_done"], 1);
-        assert_eq!(v["forecast"]["at_risk"][0]["key"], "ACME-2");
+        assert_eq!(v["forecast"]["total"], 2);
+        assert!(v["forecast"]["likely_done"].is_null());
+        assert_eq!(v["forecast"]["at_risk"], json!([]));
         assert!(v["forecast"]["basis"]
             .as_str()
             .unwrap()
-            .contains("building takes about 3 days"));
+            .starts_with("Not enough history to forecast yet"));
+    }
+
+    #[test]
+    fn the_forecast_is_the_teams_pace_whoever_does_the_work() {
+        // Twenty tickets, none of them CoderHelm's: no run, no pull request.
+        let raws: Vec<RawItem> = (1..=20).map(|n| raw(&format!("ACME-{n}"), "new")).collect();
+        let mut i = input(raws);
+        i.pace = Some(past(3));
+        let v = build(&i, &NoBrain, NOW);
+        let f = &v["forecast"];
+        assert_eq!(f["pace"]["state"], "ok");
+        let likely = f["likely_done"].as_u64().unwrap();
+        assert!(
+            likely > 0,
+            "a sprint of the team's own tickets must not forecast zero"
+        );
+        // At risk and the forecast add up to the sprint: they cannot disagree.
+        assert_eq!(f["at_risk"].as_array().unwrap().len() as u64 + likely, 20);
+        assert!(f["basis"]
+            .as_str()
+            .unwrap()
+            .starts_with("From the last 3 sprints"));
     }
 
     #[test]

@@ -328,6 +328,39 @@ async fn search_finds_the_sites_jira_users_by_name_or_email_and_hides_full_addre
     assert_eq!(ask("mara@acme").await.unwrap().0["users"], json!([]));
     let r = ask("mara@acme.example").await.unwrap().0;
     assert_eq!(r["users"][0]["account_id"], OTHER);
-    // Too short a search lists nothing.
-    assert_eq!(ask("d").await.unwrap().0["users"], json!([]));
+    // Nothing (or one letter) typed lists the likeliest people first, with why.
+    let r = ask("d").await.unwrap().0;
+    assert_eq!(r["users"][0]["account_id"], DANA);
+    assert!(r["users"][0]["reason"].as_str().unwrap().len() > 3);
+    assert_eq!(r["users"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ask("").await.unwrap().0["users"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_account_another_person_linked_is_never_listed_and_a_pick_names_who_was_linked() {
+    let w = world().await;
+    w.jira_user(DANA, "Dana Ortiz", "dana-ortiz@acme.example");
+    w.jira_user(OTHER, "Mara Lin", "");
+    let (code, body) = w.pick("USER#mara", OTHER).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body.0["name"], "Mara Lin");
+    assert_eq!(body.0["account_id"], OTHER);
+    let r = super::foryou_link::search(
+        State(w.state.clone()),
+        Extension(w.claims("USER#dana")),
+        axum::extract::Query(super::foryou_link::SearchQuery { q: String::new() }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let ids: Vec<&str> = r["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["account_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![DANA]);
 }

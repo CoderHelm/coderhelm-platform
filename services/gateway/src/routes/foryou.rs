@@ -441,28 +441,36 @@ pub async fn reads(
     v
 }
 
-/// Forgets one person's reads (after they give a ticket, so the next read
-/// shows it).
+/// Forgets one person's reads (after they give a ticket, or make, change or
+/// remove their Jira link), so the next read shows it: the page and its
+/// signals, the kept Jira answers, the stuck slice and Navigator's finished
+/// answers, here and in the table. They are dropped, never only marked: a
+/// marked read is still shown while a new one is made, and the person has
+/// just done the thing that read must show.
 pub async fn forget(state: &AppState, claims: &Claims) {
-    let installation = super::api::get_team_installation_id(state, &claims.team_id)
+    forget_user(state, &claims.team_id, &user_of(claims)).await;
+}
+
+/// The same for a person known by team and user id (a link made from Jira).
+pub async fn forget_user(state: &AppState, team: &str, user: &str) {
+    let user = user.strip_prefix("USER#").unwrap_or(user);
+    let installation = super::api::get_team_installation_id(state, team)
         .await
         .unwrap_or(0);
-    let key = read_key(
-        installation,
-        &format!("foryou#{}#{}", claims.team_id, user_of(claims)),
-    );
+    let key = read_key(installation, &format!("foryou#{team}#{user}"));
     READS.put(key, Arc::new(empty_reads()), Duration::ZERO, Instant::now());
-    // What the person just did changes their tickets: the kept Jira answers
-    // and Navigator's slice are read again.
+    super::course::forget_person(team, user);
     foryou_cache::touch(
         state,
-        &claims.team_id,
+        team,
         &[
             foryou_cache::KIND_HTTP,
             foryou_cache::KIND_STUCK,
             foryou_cache::KIND_PAGE,
+            foryou_cache::KIND_SIG,
+            foryou_cache::KIND_NAV,
         ],
-        Some(&user_of(claims)),
+        Some(user),
         true,
     )
     .await;
@@ -1689,10 +1697,28 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
 
     // Accounts.
     let suggestion = match &v.jira_conflict {
-        Some((id, name)) if !prefs.identity_no.contains(id) => Some(json!({"account_id": id, "name": name, "seen_on": [], "why": "More than one person here fits this Jira user, so CoderHelm links nobody. Is this you?"})),
-        _ => foryou::identity_suggestion(&reads.seen_users, &v.email, &prefs.identity_no).map(|u| {
-            json!({"account_id": u.account_id, "name": u.name, "seen_on": foryou::seen_on_shown(&u.seen_on), "why": "Seen in Jira with your sign-in email. Not linked yet: yes links it to you."})
-        }),
+        Some((id, name)) if !prefs.identity_no.contains(id) => Some(
+            json!({"account_id": id, "name": name, "seen_on": [], "why": "More than one person here fits this Jira user, so CoderHelm links nobody. Is this you?"}),
+        ),
+        _ => {
+            let sig = foryou::Signals {
+                email: &v.email,
+                name: &v.name,
+                github_login: v.github.as_deref().unwrap_or(""),
+                github_name: "",
+            };
+            let ranked =
+                foryou::rank_candidates(&reads.seen_users, &sig, &prefs.identity_no, &[], None, 5);
+            foryou::confident(&ranked).map(|c| {
+                let seen_on = reads
+                    .seen_users
+                    .iter()
+                    .find(|u| u.account_id == c.account_id)
+                    .map(|u| foryou::seen_on_shown(&u.seen_on))
+                    .unwrap_or_default();
+                json!({"account_id": c.account_id, "name": c.name, "seen_on": seen_on, "reason": foryou::sentence(&c.reason), "why": format!("{}. Not linked yet: yes links it to you.", foryou::sentence(&c.reason))})
+            })
+        }
     };
     let jira_state = match (&v.jira, &reads.sprint) {
         (Some(_), _) => "linked",
@@ -1726,7 +1752,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         })).collect::<Vec<_>>(),
         "accounts": {
             "github": {"state": if v.github.is_some() { "linked" } else { "not_linked" }, "login": v.github},
-            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "account_id": v.jira, "method": if v.jira.is_some() { json!(v.jira_method) } else { Value::Null }, "suggestion": suggestion},
+            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "account_id": v.jira, "email_hint": v.jira.as_ref().and_then(|a| reads.seen_users.iter().find(|u| &u.account_id == a)).map(|u| u.email.clone()).filter(|e| !e.is_empty()).map_or(Value::Null, |e| json!(e)), "method": if v.jira.is_some() { json!(v.jira_method) } else { Value::Null }, "suggestion": suggestion},
         },
         "prefs": {
             "layout": input.layout,

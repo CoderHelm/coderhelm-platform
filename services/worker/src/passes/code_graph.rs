@@ -1640,6 +1640,8 @@ pub struct RepoGraphs {
     /// Other repositories the work may read (`owner/name`).
     allowed: Vec<String>,
     actor: String,
+    /// The agent the app map's usage record names (`common::app_map_use::agent`).
+    agent: String,
     pr: u64,
     run: common::live::store::RunRef,
     others: tokio::sync::Mutex<HashMap<String, Avail>>,
@@ -1688,12 +1690,31 @@ impl RepoGraphs {
                 .filter(|r| !r.eq_ignore_ascii_case(repo))
                 .collect(),
             actor: actor.to_string(),
+            agent: actor.to_string(),
             pr,
             run: common::live::store::RunRef::default(),
             others: tokio::sync::Mutex::new(HashMap::new()),
             map: None,
             contracts: None,
         }
+    }
+
+    /// Names the agent on the app map's usage record, when it isn't the one
+    /// `actor` names (a follow-up round runs as the coder).
+    pub fn with_agent(mut self, agent: &str) -> Self {
+        self.agent = agent.to_string();
+        self
+    }
+
+    /// The work this step is on, for the app map's usage record.
+    pub fn work(&self) -> super::map_use::Work {
+        super::map_use::Work::new(
+            &self.team_id,
+            &self.run.run_id,
+            &self.default_repo,
+            self.pr,
+            &super::map_use::ticket_of(&self.run.origin),
+        )
     }
 
     /// Adds the team's app map (read once for this step), when there is one.
@@ -1780,6 +1801,8 @@ impl RepoGraphs {
         input: &serde_json::Value,
     ) -> Option<String> {
         if let Some(out) = self.map.as_ref().and_then(|m| m.handle(name, input)) {
+            // The use of the map is kept (`map_use`), never waited on.
+            super::map_use::lookup(state, &self.work(), &self.agent, name, input, &out);
             return Some(out);
         }
         if !TOOLS.contains(&name) {
