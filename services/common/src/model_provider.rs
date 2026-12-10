@@ -242,6 +242,35 @@ fn stale() -> bool {
         .is_none_or(|at| at.elapsed() >= CACHE_FOR)
 }
 
+/// How long one read of the setting may take before it is made again.
+const READ_TRY_FOR: Duration = Duration::from_secs(3);
+/// How many times the setting is read before the last one is kept.
+const READ_TRIES: usize = 2;
+
+/// Runs `call` up to `tries` times, each within `per_try`. `call` builds the
+/// whole request on every try, so a retry is signed afresh instead of
+/// re-sending a request signed before a stall (AWS refuses those with
+/// "Signature expired").
+async fn read_with_fresh_tries<T, F, Fut>(
+    per_try: Duration,
+    tries: usize,
+    mut call: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = String::from("no try was made");
+    for _ in 0..tries.max(1) {
+        match tokio::time::timeout(per_try, call()).await {
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = format!("no answer within {} ms", per_try.as_millis()),
+        }
+    }
+    Err(last)
+}
+
 /// Reads the stored setting when the cached one is stale. A failed read
 /// keeps what the instance had (or the deploy config), and tries again
 /// after [`CACHE_FOR`].
@@ -250,13 +279,20 @@ pub async fn refresh(dynamo: &aws_sdk_dynamodb::Client, table: &str) {
         return;
     }
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    let read = dynamo
-        .get_item()
-        .table_name(table)
-        .key("pk", A::S(SETTINGS_PK.into()))
-        .key("sk", A::S(SETTINGS_SK.into()))
-        .send()
-        .await;
+    // Each try builds and signs its own request, and a try that stalls (a
+    // frozen instance, a dead pooled connection) is dropped and made again:
+    // a request signed minutes ago and sent late is refused as expired.
+    let read = read_with_fresh_tries(READ_TRY_FOR, READ_TRIES, || async {
+        dynamo
+            .get_item()
+            .table_name(table)
+            .key("pk", A::S(SETTINGS_PK.into()))
+            .key("sk", A::S(SETTINGS_SK.into()))
+            .send()
+            .await
+            .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+    })
+    .await;
     let mut guard = cell().write().unwrap_or_else(|e| e.into_inner());
     match read {
         Ok(out) => {
@@ -273,7 +309,7 @@ pub async fn refresh(dynamo: &aws_sdk_dynamodb::Client, table: &str) {
             });
         }
         Err(e) => {
-            tracing::warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "model provider setting not read; keeping the last one");
+            tracing::warn!(error = %e, "model provider setting not read; keeping the last one");
             let (settings, source) = match guard.as_ref() {
                 Some(c) => (c.settings.clone(), c.source),
                 None => (deploy_default().clone(), Source::Deploy),
@@ -372,6 +408,37 @@ pub fn sse_frame(event_json: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_stalled_try_is_dropped_and_the_next_builds_its_request_afresh() {
+        let built = AtomicUsize::new(0);
+        let out = read_with_fresh_tries(Duration::from_millis(40), 2, || {
+            // The request is built (and so signed) inside the try.
+            let n = built.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, String>(format!("signed try {n}"))
+            }
+        })
+        .await;
+        assert_eq!(out.as_deref(), Ok("signed try 1"));
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_try_is_made_again_then_the_last_error_is_kept() {
+        let built = AtomicUsize::new(0);
+        let out: Result<(), String> = read_with_fresh_tries(Duration::from_millis(40), 2, || {
+            let n = built.fetch_add(1, Ordering::SeqCst);
+            async move { Err(format!("Signature expired, try {n}")) }
+        })
+        .await;
+        assert_eq!(out, Err("Signature expired, try 1".to_string()));
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+    }
     use super::*;
 
     #[test]

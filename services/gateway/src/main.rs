@@ -930,6 +930,9 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         // Banners
         .route("/banners", get(routes::banners::list_banners))
+        // The dashboard's render crashes and unhandled rejections, logged
+        // as "Dashboard error" (no personal data, rate limited)
+        .route("/client-errors", post(routes::client_errors::report))
         // Account management
         .route("/account/reset", post(routes::api::reset_account))
         // User management
