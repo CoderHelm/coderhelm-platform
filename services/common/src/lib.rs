@@ -16,6 +16,9 @@ pub mod agent_log;
 /// The app map: CoderHelm's adapter around the vendored Floorplan map
 /// (`vendor/floorplan`): storage, CoderHelm's overlays and lookups.
 pub mod app_map;
+/// How the app map has been used: the kept record of every lookup and the
+/// outcomes it caused, and the App map page's Usage tab.
+pub mod app_map_use;
 /// How Chat reads a diagnosis's live evidence first, cuts a long result with
 /// a note on reading the rest, and sends back an answer that stops short.
 pub mod chat_evidence;

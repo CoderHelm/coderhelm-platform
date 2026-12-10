@@ -3481,6 +3481,7 @@ async fn run_once(
     // The cross-repository impact check (`run_map`): an endpoint this pull
     // request changes that other repositories call is put in front of the
     // reviewer with each caller's file:line.
+    let mut map_flagged: super::map_use::Flagged = Vec::new();
     let graph_context = match graphs.map() {
         Some(m) => {
             let changed: Vec<(String, String)> = compare["files"]
@@ -3496,6 +3497,11 @@ async fn run_once(
                         .collect()
                 })
                 .unwrap_or_default();
+            map_flagged = m
+                .endpoint_changes(&changed)
+                .into_iter()
+                .map(|e| (format!("{} {}", e.method, e.path), e.callers))
+                .collect();
             format!("{graph_context}{}", m.review_section(&changed))
         }
         None => graph_context,
@@ -5326,6 +5332,15 @@ async fn run_once(
         }
         b
     };
+    // What the app map caused in this review: a breaking change it showed
+    // and the review raised (`map_use`).
+    if graphs.map().is_some() {
+        let raised: Vec<(String, String, String)> = findings
+            .iter()
+            .map(|f| (f.file.clone(), f.title.clone(), f.body.clone()))
+            .collect();
+        super::map_use::review(state, &graphs.work(), &map_flagged, &raised);
+    }
     let record_sk = store_review_record(
         state,
         &msg,
