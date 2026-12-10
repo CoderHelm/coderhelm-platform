@@ -175,12 +175,14 @@ async fn handle_event(
         // The updater's check before it applies a release: one test call
         // per model, through the install's provider.
         let req: passes::model_check::Request = serde_json::from_value(req.clone())?;
-        Ok(passes::model_check::run(&state, req).await)
+        let call = passes::model_check::run(&state, req);
+        Ok(common::usage::with_feature(common::usage::feature::UPKEEP, call).await)
     } else if let Some(req) = payload.get("knowledge_ingest") {
         // A knowledge base file the browser finished uploading (called
         // asynchronously by the gateway).
         let req: passes::knowledge::IngestRequest = serde_json::from_value(req.clone())?;
-        Ok(passes::knowledge::ingest(&state, req).await)
+        let call = passes::knowledge::ingest(&state, req);
+        Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("knowledge_sync") {
         // One knowledge source to sync now ("Sync now", a new source, a
         // provider's webhook; called asynchronously by the gateway).
@@ -192,7 +194,8 @@ async fn handle_event(
         // settings, "Sync now"; called asynchronously by the gateway).
         let req: common::knowledge::bedrock_sync::SyncMessage =
             serde_json::from_value(req.clone())?;
-        Ok(passes::bedrock_sync::sync(&state, &req.team_id).await)
+        let call = passes::bedrock_sync::sync(&state, &req.team_id);
+        Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else {
         let sqs: SqsEvent = serde_json::from_value(payload)?;
         handle_sqs(Arc::clone(&state), LambdaEvent::new(sqs, context))
@@ -290,7 +293,8 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
             continue;
         }
         // Every model call made while handling this message is counted under
-        // the message's feature (spawned tasks fall back to "other").
+        // the message's feature. A spawned task is outside it: one that
+        // calls a model needs its own `with_feature` (`model_call_sites`).
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
         let subject = message.usage_subject();

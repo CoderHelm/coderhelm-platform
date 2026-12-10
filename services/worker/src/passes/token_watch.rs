@@ -11,6 +11,7 @@
 //! It runs on the review reminder's tick, which is every few minutes; each
 //! team is looked at once an hour.
 
+use chrono::Timelike;
 use common::token_watch::{self as tw, Flag, Why};
 use tracing::{info, warn};
 
@@ -68,6 +69,15 @@ pub trait Env: Send + Sync {
         detail: &str,
         link: &str,
     ) -> impl std::future::Future<Output = ()> + Send;
+    /// Keeps who spent on the days that finished, before their hour rows
+    /// expire (`common::spend_view::keep_subject_days`).
+    fn keep_days(
+        &self,
+        _team: &str,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// What one run of the watch did.
@@ -92,6 +102,15 @@ pub async fn run<E: Env>(env: &E, now: chrono::DateTime<chrono::Utc>, link: &str
             continue;
         }
         report.teams += 1;
+        // Once a day, from 01:00 UTC so that the last calls of the day
+        // before are in: who spent on it, for the months the usage page shows.
+        if now.hour() >= 1
+            && env
+                .claim(&team, &format!("TOKEN_WATCH_DAYS#{day}"), 2 * 86_400)
+                .await
+        {
+            env.keep_days(&team, now).await;
+        }
         // Rows that could not be read judge nothing this hour.
         let Some(inputs) = env.inputs(&team, now).await else {
             continue;
@@ -148,6 +167,26 @@ impl Env for Live<'_> {
             now,
         )
         .await
+    }
+    async fn keep_days(&self, team: &str, now: chrono::DateTime<chrono::Utc>) {
+        // A day missed here is tried again tomorrow: its hours are kept for
+        // weeks, and the page reads them while a day has no row of its own.
+        match common::spend_view::keep_subject_days(
+            &self.0.dynamo,
+            &self.0.config.analytics_table_name,
+            team,
+            now,
+        )
+        .await
+        {
+            Ok(days) if days.is_empty() => {}
+            Ok(days) => info!(
+                team,
+                days = days.len(),
+                "Token watch: kept who spent by day"
+            ),
+            Err(e) => warn!(team, error = %e, "Token watch: could not keep who spent by day"),
+        }
     }
     async fn claim(&self, team: &str, sk: &str, ttl_secs: u64) -> bool {
         super::review_pr::claim_once_ttl(self.0, team, sk, ttl_secs).await

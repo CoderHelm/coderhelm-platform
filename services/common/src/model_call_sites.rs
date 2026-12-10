@@ -287,8 +287,8 @@ fn every_model_call_is_in_a_metered_helper_that_records_it() {
 /// Files that may build a call record or write the usage counters: the one
 /// recorder (`usage.rs`), the stream that fills a record from a reply, and
 /// Titan's record. Everything else records through them, so every call is
-/// counted under a feature (`other`, and the unattributed counter, when no
-/// scope names one) and, when it has one, a run or subject.
+/// counted under a feature and, when it has one, a run or subject. That the
+/// feature is never `other` is held by the tests at the end of this file.
 const RECORDER_FILES: &[&str] = &[
     "services/common/src/usage.rs",
     "services/common/src/model_stream.rs",
@@ -440,4 +440,242 @@ fn any_messages_url_or_sdk_counts_as_a_call() {
     // A test module's fake server is not a call.
     let src = "fn real() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let u = format!(\"http://{a}/v1/messages\"); }\n}\n";
     assert!(check_source("services/common/src/model_retry.rs", src).is_empty());
+}
+
+// ── Every call has a feature ───────────────────────────────────────────────
+//
+// A call with no feature shows as "Other" on the usage page, which tells a
+// person nothing. The feature is set where work enters: a queued message
+// (`WorkerMessage::usage_feature`), a direct call of the worker
+// (`handle_event`), each gateway call (its `feature_tag`). A spawned task
+// leaves that scope, so one that calls a model must set its own.
+
+/// Files whose spawned tasks call no model, and what they do instead.
+const SPAWNS_WITHOUT_A_CALL: &[(&str, &str)] = &[
+    (
+        "services/common/src/model_stream.rs",
+        "writes a dropped call's record",
+    ),
+    (
+        "services/common/src/repo_reach.rs",
+        "writes what was read of a repository",
+    ),
+    (
+        "services/common/src/app_map_use.rs",
+        "writes one use of the app map",
+    ),
+    (
+        "services/worker/src/passes/implement.rs",
+        "writes a run's progress notes",
+    ),
+    (
+        "services/worker/src/passes/review_activity.rs",
+        "writes a review's live steps",
+    ),
+    (
+        "services/worker/src/passes/mod.rs",
+        "frees a run's writer slot",
+    ),
+];
+
+/// The source without its test module.
+fn shipped(src: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = src.lines().collect();
+    if let Some(t) = lines.iter().position(|l| l.trim() == "#[cfg(test)]") {
+        lines.truncate(t);
+    }
+    lines
+}
+
+/// Problems in one Rust file: work it names `other`, or a spawned task that
+/// leaves its feature behind and is not known to call no model.
+pub fn check_features(rel: &str, src: &str) -> Vec<String> {
+    // Where `other` is defined and read back, and this file.
+    const READERS: &[&str] = &[
+        "services/common/src/usage.rs",
+        "services/common/src/token_watch.rs",
+        "services/common/src/model_stream.rs",
+        "services/common/src/spend_view.rs",
+        "services/common/src/model_call_sites.rs",
+    ];
+    if rel.contains("/passes/incidents/") || rel.ends_with("/fake_aws.rs") {
+        return Vec::new();
+    }
+    let lines = shipped(src);
+    let mut problems = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        if !READERS.contains(&rel) && (line.contains("feature::OTHER") || line.contains("f::OTHER"))
+        {
+            // `work_kind::OTHER` is a group on a chart, not a feature.
+            problems.push(format!(
+                "{rel}:{}: names the feature `other`; give the work its own feature",
+                i + 1
+            ));
+        }
+        // The gateway passes the feature with every call (below).
+        if rel.starts_with("services/gateway/") {
+            continue;
+        }
+        let spawns = ["tokio::spawn(", "rt.spawn(", "JoinSet", "spawn_local("]
+            .iter()
+            .any(|p| line.contains(p));
+        if !spawns || SPAWNS_WITHOUT_A_CALL.iter().any(|(f, _)| *f == rel) {
+            continue;
+        }
+        let end = (i + 15).min(lines.len());
+        if !lines[i..end].iter().any(|l| l.contains("with_feature(")) {
+            problems.push(format!(
+                "{rel}:{}: a spawned task loses its feature; wrap its work in `usage::with_feature`, \
+                 or list the file in SPAWNS_WITHOUT_A_CALL if it calls no model",
+                i + 1
+            ));
+        }
+    }
+    problems
+}
+
+/// Problems in the worker's entry point: a kind of direct call whose work
+/// runs outside any feature.
+pub fn check_entry(src: &str) -> Vec<String> {
+    let Some(body) = src
+        .split("async fn handle_event(")
+        .nth(1)
+        .and_then(|s| s.split("\nasync fn ").next())
+    else {
+        return vec!["worker main.rs: no `handle_event`".into()];
+    };
+    body.split("payload.get(\"")
+        .skip(1)
+        .filter_map(|branch| {
+            let name = branch.split('"').next().unwrap_or("");
+            // `health` sends an empty batch: nothing runs.
+            (name != "health" && !branch.contains("with_feature(")).then(|| {
+                format!("worker main.rs: `{name}` runs outside any feature (`usage::with_feature`)")
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn no_model_call_is_made_without_a_feature() {
+    let root = root();
+    let mut files = Vec::new();
+    walk(&root.join("services"), "rs", &mut files);
+    let mut problems = Vec::new();
+    for f in &files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(f).unwrap();
+        problems.extend(check_features(&rel, &src));
+    }
+    let main = std::fs::read_to_string(root.join("services/worker/src/main.rs")).unwrap();
+    problems.extend(check_entry(&main));
+    assert!(
+        main.contains("let feature = message.usage_feature();"),
+        "a queued message is no longer handled under its feature"
+    );
+    // Every function of the gateway that sends a call sets its feature.
+    let gw = std::fs::read_to_string(root.join("services/gateway/src/model_call.rs")).unwrap();
+    for (i, chunk) in gw
+        .split("async fn ")
+        .enumerate()
+        .filter(|(_, c)| c.contains("_metered("))
+    {
+        if i > 0 && !chunk.contains("with_feature(") {
+            let name = chunk.split('(').next().unwrap_or("");
+            problems.push(format!("gateway model_call.rs: `{name}` sets no feature"));
+        }
+    }
+    for (f, _) in SPAWNS_WITHOUT_A_CALL {
+        assert!(root.join(f).exists(), "{f} is gone; update the list");
+    }
+    assert!(
+        problems.is_empty(),
+        "model calls with no feature:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// Every message the queues carry names a feature that has a label.
+#[test]
+fn every_queued_message_names_a_feature() {
+    use crate::usage::feature;
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../contract/worker_messages.json")).unwrap();
+    let mut seen = 0;
+    for (from, samples) in contract.as_object().unwrap() {
+        let Some(samples) = samples.as_object() else {
+            continue;
+        };
+        for (name, sample) in samples {
+            let Ok(m) = serde_json::from_value::<crate::messages::WorkerMessage>(sample.clone())
+            else {
+                continue;
+            };
+            seen += 1;
+            let f = m.usage_feature();
+            assert_ne!(f, feature::OTHER, "{from}.{name} names no feature");
+            assert!(
+                feature::LABELS.iter().any(|(k, _)| *k == f),
+                "{from}.{name}: feature `{f}` has no label"
+            );
+        }
+    }
+    assert!(seen > 40, "read the sample messages ({seen})");
+}
+
+/// A feature added to `usage::feature` without a name people can read fails.
+#[test]
+fn every_feature_has_a_label() {
+    use crate::usage::feature;
+    let usage = std::fs::read_to_string(root().join("services/common/src/usage.rs")).unwrap();
+    let module = usage
+        .split("pub mod feature {")
+        .nth(1)
+        .and_then(|m| m.split("\n}").next())
+        .unwrap();
+    let keys: Vec<&str> = module
+        .lines()
+        .filter(|l| l.trim_start().starts_with("pub const ") && l.contains(": &str = "))
+        .filter_map(|l| l.split('"').nth(1))
+        .collect();
+    assert!(keys.len() > 20, "found the features ({})", keys.len());
+    for k in &keys {
+        assert!(
+            feature::LABELS.iter().any(|(f, _)| f == k),
+            "feature `{k}` has no label in usage::feature::LABELS"
+        );
+    }
+    assert_eq!(feature::LABELS.len(), keys.len());
+    for (k, label) in feature::LABELS {
+        assert!(
+            label.starts_with(|c: char| c.is_uppercase()) && !label.contains('_'),
+            "{k}: `{label}`"
+        );
+    }
+    assert_eq!(feature::label("reward_judge"), "Reward judge");
+    // A newer build's feature still reads as words.
+    assert_eq!(feature::label("new_thing"), "New thing");
+}
+
+#[test]
+fn a_call_site_with_no_feature_fails_the_check() {
+    let rel = "services/worker/src/passes/x.rs";
+    let spawned = "fn f() {\n    tokio::spawn(async move { converse().await });\n}\n";
+    assert_eq!(check_features(rel, spawned).len(), 1);
+    let named = "fn f() {\n    tokio::spawn(with_feature(feature::RUN, converse()));\n}\n";
+    assert!(check_features(rel, named).is_empty());
+    let other = "fn f() {\n    with_feature(feature::OTHER, converse());\n}\n";
+    assert_eq!(check_features(rel, other).len(), 1);
+    let entry = "async fn handle_event() {\n    if payload.get(\"health\").is_some() {\n    } else if let Some(r) = payload.get(\"model_check\") {\n        run(r).await\n    }\n}\n\nasync fn health() {}\n";
+    let p = check_entry(entry);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("model_check"));
 }

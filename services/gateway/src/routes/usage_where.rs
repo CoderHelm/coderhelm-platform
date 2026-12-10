@@ -1,238 +1,556 @@
-//! "Where tokens went": today and the last 7 days by feature and by the
-//! runs and pull requests that spent, with what is repeated or unattributed
-//! first; and the admin's controls over the daily ceilings (set, clear,
-//! resume). Reads the day and hour rows every model call writes
-//! (`common::usage`, `common::token_watch`).
+//! "Where tokens went": one period (today, the last 7 days, a month) by
+//! feature, by model with its prices, and by the pull requests and tickets
+//! that spent most; and the admin's controls over each feature's daily limit
+//! (set, clear, resume). The rows are read and added up by
+//! `common::spend_view`; who spent is given its real name and link here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::{AttributeValue as V, KeysAndAttributes};
-use axum::{extract::State, http::StatusCode, Extension, Json};
+use axum::extract::{Query, State};
+use axum::{http::StatusCode, Extension, Json};
+use common::spend_view::{self as sv, ByWho, Period};
 use common::token_watch as tw;
+use common::usage::{self, feature};
 use serde_json::{json, Value};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::models::Claims;
 use crate::AppState;
 
-/// A subject that spent on this many separate days of the week is repeated
-/// work (the same run or pull request again and again).
-const REPEATED_DAYS: usize = 3;
-
 type Item = HashMap<String, V>;
 
-/// The per-feature rows of the response: spend, calls, usual day, ceiling,
-/// pause. `unattributed` is the spend with no feature.
-fn feature_rows(
-    spend: &BTreeMap<String, tw::Spend>,
-    days: f64,
-    past: &[BTreeMap<String, tw::Spend>],
-    settings: &tw::WatchSettings,
-    today: &str,
-    unattributed: f64,
-) -> Vec<Value> {
-    let mut rows: Vec<Value> = spend
-        .iter()
-        .map(|(f, s)| {
-            let usual = tw::feature_day_median(past, f);
-            let ceiling = tw::ceiling_usd(settings.ceilings.get(f).copied(), usual);
-            let paused = settings
-                .refusal(f, today, if days <= 1.0 { s.usd } else { 0.0 }, usual)
-                .is_some();
-            let flagged = days <= 1.0 && tw::day_flagged(s.usd, usual);
-            json!({
-                "feature": f,
-                "usd": round(s.usd),
-                "calls": s.calls,
-                "usual_day_usd": round(usual),
-                "ceiling_usd": round(ceiling),
-                "own_ceiling": settings.ceilings.contains_key(f),
-                "pausable": tw::pausable(f),
-                "paused": paused,
-                "flagged": flagged,
-                "unattributed": f == "other" && unattributed > 0.0,
-            })
-        })
-        .collect();
-    // Unattributed first, then paused, then flagged, then the biggest.
-    rows.sort_by(|a, b| {
-        let key = |v: &Value| {
-            (
-                !v["unattributed"].as_bool().unwrap_or(false),
-                !v["paused"].as_bool().unwrap_or(false),
-                !v["flagged"].as_bool().unwrap_or(false),
-            )
-        };
-        key(a).cmp(&key(b)).then(
-            b["usd"]
-                .as_f64()
-                .partial_cmp(&a["usd"].as_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
-    });
-    rows
+/// Most rows under "Top runs and pull requests".
+const TOP: usize = 10;
+/// Raw spenders looked up for them: a ticket's work is kept under the ticket
+/// and under each of its runs, which are one row here.
+const LOOK_UP: usize = 30;
+
+#[derive(serde::Deserialize)]
+pub struct WhereQuery {
+    /// `today`, `week` or a month, `2026-11`.
+    period: Option<String>,
+    /// For today and the week: when the viewer's first day began (RFC 3339).
+    since: Option<String>,
 }
 
-fn round(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
-/// GET /api/usage/where
-pub async fn get_where(
+/// GET /api/usage/spend
+pub async fn get_spend(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    Query(q): Query<WhereQuery>,
 ) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
     let team = &claims.team_id;
     let now = chrono::Utc::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    let analytics = &state.config.analytics_table_name;
-    let settings = tw::load_settings(&state.dynamo, &state.config.settings_table_name, team).await;
-
-    // Today and the six days before, plus the 14 before those as the usual.
-    let mut days: Vec<BTreeMap<String, tw::Spend>> = Vec::new();
-    let mut unattributed_by_day: Vec<f64> = Vec::new();
-    for back in 0..(7 + tw::BASELINE_DAYS as i64) {
-        let d = (now - chrono::Duration::days(back))
-            .format("%Y-%m-%d")
-            .to_string();
-        let item = state
-            .dynamo
-            .get_item()
-            .table_name(analytics)
-            .key("team_id", V::S(team.clone()))
-            .key("period", V::S(format!("DAY#{d}")))
-            .send()
-            .await
-            .map_err(|e| {
-                error!("Failed to read a usage day: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-            .item;
-        unattributed_by_day.push(
-            item.as_ref()
-                .and_then(|i| i.get(common::usage::UNATTRIBUTED_COST))
-                .and_then(|v| v.as_n().ok())
-                .and_then(|n| n.parse::<f64>().ok())
-                .unwrap_or(0.0),
-        );
-        days.push(tw::by_feature(item.as_ref()));
-    }
-    let past_for_today: Vec<_> = days[1..=tw::BASELINE_DAYS].to_vec();
-    let mut week: BTreeMap<String, tw::Spend> = BTreeMap::new();
-    for d in days.iter().take(7) {
-        for (f, s) in d {
-            let e = week.entry(f.clone()).or_default();
-            e.usd += s.usd;
-            e.calls += s.calls;
+    let period =
+        Period::parse(q.period.as_deref().unwrap_or("today")).ok_or(StatusCode::BAD_REQUEST)?;
+    if let Period::Month(first) = period {
+        if first > now.date_naive() {
+            return Err(StatusCode::BAD_REQUEST);
         }
     }
+    let since = q
+        .since
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    let table = &state.config.analytics_table_name;
+    let failed = |e: String| {
+        error!("Failed to read a period of usage: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let (view, months, settings) = tokio::join!(
+        sv::load(&state.dynamo, table, team, period, since, now),
+        sv::months(&state.dynamo, table, team),
+        tw::load_settings(&state.dynamo, &state.config.settings_table_name, team),
+    );
+    let (view, months) = (view.map_err(failed)?, months.map_err(failed)?);
+    let top = top_spenders(&state, team, &view.who).await;
+    Ok(Json(body(&Parts {
+        period,
+        view: &view,
+        months: &months,
+        settings: &settings,
+        top: &top,
+        now,
+        provider: common::model_provider::current().provider.as_str(),
+    })))
+}
 
-    // Who spent: the hour rows of the last 7 days, in batches of 100.
-    let mut keys: Vec<String> = Vec::new();
-    for h in 0..(7 * 24) {
-        keys.push(common::usage::hour_period(now - chrono::Duration::hours(h)));
+/// What the answer is made from.
+struct Parts<'a> {
+    period: Period,
+    view: &'a sv::View,
+    months: &'a [sv::MonthSpend],
+    settings: &'a tw::WatchSettings,
+    top: &'a [Spender],
+    now: chrono::DateTime<chrono::Utc>,
+    provider: &'a str,
+}
+
+/// Dollars to a millionth: rows add up to the total before anyone rounds.
+fn usd(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6
+}
+
+/// A feature's daily limit and where its spend today stands against it.
+/// `None` for work a limit never pauses.
+fn daily_limit(p: &Parts, f: &str, today: &str) -> Value {
+    if !tw::pausable(f) || p.view.past.is_empty() {
+        return Value::Null;
     }
-    let mut hour_items: Vec<(String, Item)> = Vec::new();
-    for chunk in keys.chunks(100) {
-        let ks: Vec<Item> = chunk
-            .iter()
-            .map(|p| {
-                HashMap::from([
-                    ("team_id".to_string(), V::S(team.clone())),
-                    ("period".to_string(), V::S(p.clone())),
-                ])
-            })
-            .collect();
-        let req = KeysAndAttributes::builder()
-            .set_keys(Some(ks))
-            .build()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Ok(out) = state
-            .dynamo
-            .batch_get_item()
-            .request_items(analytics, req)
-            .send()
-            .await
-        {
-            for it in out
-                .responses
-                .and_then(|mut r| r.remove(analytics.as_str()))
-                .unwrap_or_default()
-            {
-                let p = it
-                    .get("period")
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default();
-                hour_items.push((p, it));
+    let usual = tw::feature_day_median(&p.view.past, f);
+    let spent = p.view.today.get(f).map(|s| s.usd).unwrap_or(0.0);
+    json!({
+        "usd": usd(tw::ceiling_usd(p.settings.ceilings.get(f).copied(), usual)),
+        "set_by_team": p.settings.ceilings.contains_key(f),
+        "spent_usd": usd(spent),
+        "usual_day_usd": usd(usual),
+        "paused": p.settings.refusal(f, today, spent, usual).is_some(),
+        "resumed": p.settings.resumed.get(f).map(String::as_str) == Some(today),
+        "over_usual": tw::day_flagged(spent, usual),
+    })
+}
+
+/// The answer (pure).
+fn body(p: &Parts) -> Value {
+    let spend = &p.view.spend;
+    let today = p.now.format("%Y-%m-%d").to_string();
+    // Features that spent, and while the period is still going the ones with
+    // a limit the team set or a pause, so neither is hidden by a quiet day.
+    let mut names: BTreeSet<&str> = spend
+        .features
+        .iter()
+        .filter(|(_, s)| s.calls > 0 || s.usd > 0.0)
+        .map(|(f, _)| f.as_str())
+        .collect();
+    if !p.view.past.is_empty() {
+        names.extend(p.settings.ceilings.keys().map(String::as_str));
+        names.extend(
+            p.settings
+                .paused
+                .iter()
+                .filter(|(_, x)| x.day == today)
+                .map(|(f, _)| f.as_str()),
+        );
+    }
+    let mut features: Vec<(bool, f64, Value)> = names
+        .into_iter()
+        .map(|f| {
+            let s = spend.features.get(f).cloned().unwrap_or_default();
+            (
+                f == feature::OTHER,
+                s.usd,
+                json!({
+                    "feature": f,
+                    "label": feature::label(f),
+                    "usd": usd(s.usd),
+                    "calls": s.calls,
+                    "daily_limit": daily_limit(p, f, &today),
+                }),
+            )
+        })
+        .collect();
+    // The most dollars first; calls with no feature are always last.
+    features.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    let not_split = spend.not_split_usd();
+    let prices = usage::price_list();
+    let w = &p.view.window;
+    json!({
+        "period": match p.period {
+            Period::Today => "today".to_string(),
+            Period::Week => "week".to_string(),
+            Period::Month(m) => sv::month_key(m),
+        },
+        "from": w.start.to_rfc3339(),
+        // Null when the days are the viewer's own.
+        "utc_days": w.utc,
+        "month": p.view.month_days.map(|(gone, all)| json!({
+            "days_so_far": gone,
+            "days": all,
+            "over": gone == all && !p.view.window.days.contains(&p.now.date_naive()),
+        })),
+        "months": p.months,
+        "total": {
+            "usd": usd(spend.usd),
+            "calls": spend.calls,
+            "tokens": spend.tokens,
+        },
+        "compare": p.view.compare,
+        "features": features.into_iter().map(|f| f.2).collect::<Vec<_>>(),
+        "not_split_usd": usd(not_split),
+        "models": sv::model_lines(spend),
+        "prices": {
+            "source": prices.source,
+            "checked": prices.checked,
+            "provider": p.provider,
+        },
+        "embeddings_usd": usd(spend.embeddings_usd),
+        "top": p.top.iter().map(Spender::json).collect::<Vec<_>>(),
+        "top_since": p.view.who_since.map(|d| d.to_string()),
+        "limits_reset_at": (p.now.date_naive() + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .map(|t| t.and_utc().to_rfc3339()),
+    })
+}
+
+// ── Who spent, by name ─────────────────────────────────────────────────────
+
+/// What a spender is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Subject {
+    Pr {
+        repo: String,
+        number: u64,
+    },
+    Run(String),
+    Ticket(String),
+    /// Its record is gone, or it is in a repository no longer connected:
+    /// what kind of thing it was, and its reduced name to tell two apart.
+    Gone(&'static str, String),
+}
+
+/// One row: a pull request, or a ticket with all its runs.
+#[derive(Debug, Clone, PartialEq)]
+struct Spender {
+    subject: Subject,
+    /// The run to open: the ticket's newest one that spent.
+    run_id: Option<String>,
+    session_id: Option<String>,
+    title: String,
+    features: Vec<String>,
+    usd: f64,
+    calls: u64,
+    days: usize,
+}
+
+impl Spender {
+    fn json(&self) -> Value {
+        let (kind, repo, number, ticket) = match &self.subject {
+            Subject::Pr { repo, number } => ("pull_request", Some(repo), Some(number), None),
+            Subject::Ticket(t) => ("run", None, None, Some(t)),
+            Subject::Run(_) => ("run", None, None, None),
+            Subject::Gone(kind, _) => (*kind, None, None, None),
+        };
+        json!({
+            "kind": kind,
+            "repo": repo,
+            "number": number,
+            "ticket": ticket,
+            "title": self.title,
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "features": self.features,
+            "usd": usd(self.usd),
+            "calls": self.calls,
+            "days": self.days,
+        })
+    }
+}
+
+/// A pull request named in full, `owner/repo#12`.
+fn pr_of(name: &str) -> Option<(String, u64)> {
+    let (repo, n) = name.rsplit_once('#')?;
+    repo.contains('/')
+        .then(|| n.parse().ok().map(|n| (repo.to_string(), n)))?
+}
+
+/// What a spender's key stands for. Rows written before names were kept have
+/// only a reduced key (lower case, `_` for `/` and `#`): a pull request is
+/// then the connected repository whose own reduced name it is.
+fn subject_of(key: &str, name: Option<&str>, repos: &[String]) -> Subject {
+    if let Some(name) = name {
+        if let Some((repo, number)) = name.strip_prefix("pr_").and_then(pr_of) {
+            return Subject::Pr { repo, number };
+        }
+        if let Some(id) = name.strip_prefix("run_") {
+            return Subject::Run(id.to_string());
+        }
+        if let Some(id) = name.strip_prefix("ticket_") {
+            return Subject::Ticket(id.to_string());
+        }
+    }
+    if let Some((_, n)) = key.strip_prefix("pr_").and_then(|r| r.rsplit_once('_')) {
+        if let Ok(number) = n.parse::<u64>() {
+            let repo = repos
+                .iter()
+                .find(|r| usage::subject_key(&format!("pr_{r}#{number}")) == key);
+            if let Some(repo) = repo {
+                return Subject::Pr {
+                    repo: repo.clone(),
+                    number,
+                };
             }
         }
+        return Subject::Gone("pull_request", key.to_string());
     }
-    let mut top_today: BTreeMap<(String, String), (f64, u64)> = BTreeMap::new();
-    let mut top_week: BTreeMap<(String, String), (f64, u64)> = BTreeMap::new();
-    let mut days_seen: BTreeMap<(String, String), std::collections::BTreeSet<String>> =
-        BTreeMap::new();
-    for (period, item) in &hour_items {
-        let day = period
-            .trim_start_matches("HOUR#")
-            .split('T')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        for f in tw::by_feature(Some(item)).keys() {
-            for (subject, usd, calls) in tw::top_subjects(Some(item), f, usize::MAX) {
-                let k = (f.clone(), subject);
-                days_seen.entry(k.clone()).or_default().insert(day.clone());
-                let w = top_week.entry(k.clone()).or_default();
-                w.0 += usd;
-                w.1 += calls;
-                if day == today {
-                    let t = top_today.entry(k).or_default();
-                    t.0 += usd;
-                    t.1 += calls;
+    if let Some(id) = key.strip_prefix("run_") {
+        return Subject::Run(id.to_ascii_uppercase());
+    }
+    if let Some(id) = key.strip_prefix("ticket_") {
+        // A ticket key is upper case; CoderHelm's own end in lower case hex.
+        let own = [
+            common::security_fixes::TICKET_PREFIX,
+            common::log_findings::TICKET_PREFIX,
+        ]
+        .into_iter()
+        .find_map(|p| {
+            id.strip_prefix(&p.to_ascii_lowercase())
+                .map(|rest| format!("{p}{rest}"))
+        });
+        return Subject::Ticket(own.unwrap_or_else(|| id.to_ascii_uppercase()));
+    }
+    Subject::Gone("run", key.to_string())
+}
+
+/// A run as its record names it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RunName {
+    run_id: String,
+    ticket: String,
+    title: String,
+}
+
+/// The rows, the most dollars first: one per pull request and one per ticket
+/// whose runs spent (pure). `runs` are the records found, by run and ticket.
+fn gather(
+    who: &[(&(String, String), &sv::Who)],
+    subjects: &[Subject],
+    runs: &HashMap<String, RunName>,
+    tickets: &HashMap<String, RunName>,
+) -> Vec<Spender> {
+    let mut by: BTreeMap<Subject, (Spender, HashSet<chrono::NaiveDate>)> = BTreeMap::new();
+    for (((f, key), w), subject) in who.iter().zip(subjects) {
+        let (subject, run) = match subject {
+            Subject::Run(id) => match runs.get(id) {
+                Some(r) if !r.ticket.is_empty() => (Subject::Ticket(r.ticket.clone()), Some(r)),
+                Some(r) => (subject.clone(), Some(r)),
+                None => (Subject::Gone("run", key.clone()), None),
+            },
+            Subject::Ticket(t) => (subject.clone(), tickets.get(t)),
+            s => (s.clone(), None),
+        };
+        let (row, days) = by.entry(subject.clone()).or_insert_with(|| {
+            (
+                Spender {
+                    subject,
+                    run_id: None,
+                    session_id: None,
+                    title: String::new(),
+                    features: vec![],
+                    usd: 0.0,
+                    calls: 0,
+                    days: 0,
+                },
+                HashSet::new(),
+            )
+        });
+        row.usd += w.usd;
+        row.calls += w.calls;
+        days.extend(&w.days);
+        let label = feature::label(f);
+        if !row.features.contains(&label) {
+            row.features.push(label);
+        }
+        if let Some(r) = run {
+            // Run ids sort by when they were made.
+            if row.run_id.as_ref().is_none_or(|had| *had < r.run_id) {
+                row.run_id = Some(r.run_id.clone());
+                if !r.title.is_empty() {
+                    row.title = r.title.clone();
                 }
             }
         }
     }
-    let list = |m: &BTreeMap<(String, String), (f64, u64)>| -> Vec<Value> {
-        let mut v: Vec<_> = m.iter().collect();
-        v.sort_by(|a, b| {
-            b.1 .0
-                .partial_cmp(&a.1 .0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        v.into_iter()
-            .take(10)
-            .map(|((f, s), (usd, calls))| {
-                json!({
-                    "feature": f, "subject": tw::subject_label(s), "usd": round(*usd),
-                    "calls": calls,
-                    "repeated": days_seen.get(&(f.clone(), s.clone())).map(|d| d.len()).unwrap_or(0) >= REPEATED_DAYS,
-                })
-            })
-            .collect()
-    };
-    let repeated: Vec<Value> = list(&top_week)
-        .into_iter()
-        .filter(|v| v["repeated"].as_bool().unwrap_or(false))
+    let mut rows: Vec<Spender> = by
+        .into_values()
+        .map(|(mut s, days)| {
+            s.days = days.len();
+            s
+        })
         .collect();
+    rows.sort_by(|a, b| b.usd.total_cmp(&a.usd).then(a.subject.cmp(&b.subject)));
+    rows.truncate(TOP);
+    rows
+}
 
-    Ok(Json(json!({
-        "day": today,
-        "today": feature_rows(&days[0], 1.0, &past_for_today, &settings, &today, unattributed_by_day[0]),
-        "week": feature_rows(&week, 7.0, &past_for_today, &settings, &today, unattributed_by_day.iter().take(7).sum()),
-        "unattributed_today_usd": round(unattributed_by_day[0]),
-        "unattributed_week_usd": round(unattributed_by_day.iter().take(7).sum()),
-        "top_today": list(&top_today),
-        "top_week": list(&top_week),
-        "repeated": repeated,
-        "hourly_rows": hour_items.len(),
-    })))
+/// The biggest spenders with their names, titles and where to open them. A
+/// name that can't be read leaves its row without one; it never fails the
+/// page.
+async fn top_spenders(state: &AppState, team: &str, who: &ByWho) -> Vec<Spender> {
+    let mut big: Vec<_> = who.iter().collect();
+    big.sort_by(|a, b| b.1.usd.total_cmp(&a.1.usd));
+    big.truncate(LOOK_UP);
+    if big.is_empty() {
+        return vec![];
+    }
+    let nameless_pr = big
+        .iter()
+        .any(|((_, key), w)| w.name.is_none() && key.starts_with("pr_"));
+    let repos = if nameless_pr {
+        super::repo_setup::team_repos(state, team)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "Usage: the team's repositories could not be read");
+                vec![]
+            })
+    } else {
+        vec![]
+    };
+    let subjects: Vec<Subject> = big
+        .iter()
+        .map(|((_, key), w)| subject_of(key, w.name.as_deref(), &repos))
+        .collect();
+    let (mut run_ids, mut ticket_ids) = (BTreeSet::new(), BTreeSet::new());
+    for s in &subjects {
+        match s {
+            Subject::Run(id) => {
+                run_ids.insert(id.clone());
+            }
+            Subject::Ticket(t) => {
+                ticket_ids.insert(t.clone());
+            }
+            _ => {}
+        }
+    }
+    let (runs, tickets) = tokio::join!(
+        run_names(state, team, run_ids),
+        futures::future::join_all(
+            ticket_ids
+                .into_iter()
+                .map(|t| async move { ticket_run(state, team, &t).await.map(|r| (t, r)) })
+        )
+    );
+    let tickets: HashMap<String, RunName> = tickets.into_iter().flatten().collect();
+    let mut rows = gather(&big, &subjects, &runs, &tickets);
+    let titles = futures::future::join_all(rows.iter().map(|r| async move {
+        match &r.subject {
+            Subject::Pr { repo, number } => last_review(state, team, repo, *number).await,
+            _ => None,
+        }
+    }))
+    .await;
+    for (row, found) in rows.iter_mut().zip(titles) {
+        if let Some((title, session)) = found {
+            row.title = title;
+            row.session_id = session;
+        }
+    }
+    rows
+}
+
+fn str_of(i: &Item, k: &str) -> String {
+    i.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn run_name(i: &Item) -> RunName {
+    RunName {
+        run_id: str_of(i, "run_id"),
+        ticket: str_of(i, "ticket_id"),
+        title: str_of(i, "title"),
+    }
+}
+
+/// The records of these runs, by id.
+async fn run_names(
+    state: &AppState,
+    team: &str,
+    ids: BTreeSet<String>,
+) -> HashMap<String, RunName> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let table = &state.config.runs_table_name;
+    let keys: Vec<Item> = ids
+        .into_iter()
+        .map(|id| {
+            HashMap::from([
+                ("team_id".to_string(), V::S(team.to_string())),
+                ("run_id".to_string(), V::S(id)),
+            ])
+        })
+        .collect();
+    let Ok(ask) = KeysAndAttributes::builder()
+        .set_keys(Some(keys))
+        .projection_expression("run_id, ticket_id, title")
+        .build()
+    else {
+        return HashMap::new();
+    };
+    match state
+        .dynamo
+        .batch_get_item()
+        .request_items(table, ask)
+        .send()
+        .await
+    {
+        Ok(out) => out
+            .responses
+            .and_then(|mut r| r.remove(table))
+            .unwrap_or_default()
+            .iter()
+            .map(|i| (str_of(i, "run_id"), run_name(i)))
+            .collect(),
+        Err(e) => {
+            warn!(error = %e, "Usage: the runs that spent could not be read");
+            HashMap::new()
+        }
+    }
+}
+
+/// A ticket's newest run.
+async fn ticket_run(state: &AppState, team: &str, ticket: &str) -> Option<RunName> {
+    state
+        .dynamo
+        .query()
+        .table_name(&state.config.runs_table_name)
+        .index_name("ticket-index")
+        .key_condition_expression("team_id = :t AND ticket_id = :k")
+        .expression_attribute_values(":t", V::S(team.to_string()))
+        .expression_attribute_values(":k", V::S(ticket.to_string()))
+        .limit(50)
+        .send()
+        .await
+        .ok()?
+        .items()
+        .iter()
+        .map(run_name)
+        .max_by(|a, b| a.run_id.cmp(&b.run_id))
+}
+
+/// A pull request's last review: its title and the session to open.
+async fn last_review(
+    state: &AppState,
+    team: &str,
+    repo: &str,
+    number: u64,
+) -> Option<(String, Option<String>)> {
+    let out = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+        .expression_attribute_values(":pk", V::S(team.to_string()))
+        .expression_attribute_values(":p", V::S(format!("REVIEW#{repo}#{number:0>6}#")))
+        .scan_index_forward(false)
+        .limit(1)
+        .send()
+        .await
+        .ok()?;
+    let i = out.items().first()?;
+    Some((
+        str_of(i, "pr_title"),
+        common::review_session::session_id_of(i),
+    ))
 }
 
 /// PUT /api/usage/watch: `{feature, ceiling_usd: number | null}` sets or
-/// clears a ceiling; `{feature, resume: true}` resumes a paused feature for
+/// clears a daily limit; `{feature, resume: true}` resumes a paused feature for
 /// the rest of the UTC day. Admins and owners only.
 pub async fn put_watch(
     State(state): State<Arc<AppState>>,
@@ -266,8 +584,220 @@ pub async fn put_watch(
     tw::set_ceiling(&state.dynamo, table, &claims.team_id, feature, usd)
         .await
         .map_err(|e| {
-            error!("Failed to set a ceiling: {e}");
+            error!("Failed to set a daily limit: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{NaiveDate, TimeZone, Utc};
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    fn who(usd: f64, calls: u64, name: Option<&str>, days: &[u32]) -> sv::Who {
+        sv::Who {
+            name: name.map(str::to_string),
+            usd,
+            calls,
+            days: days.iter().map(|d| day(*d)).collect(),
+        }
+    }
+
+    fn spent(rows: &[(&str, f64, u64)]) -> BTreeMap<String, tw::Spend> {
+        rows.iter()
+            .map(|(f, usd, calls)| {
+                (
+                    f.to_string(),
+                    tw::Spend {
+                        usd: *usd,
+                        calls: *calls,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn view(features: &[(&str, f64, u64)], current: bool) -> sv::View {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 21, 0, 0).unwrap();
+        let f = spent(features);
+        sv::View {
+            spend: sv::Spend {
+                usd: f.values().map(|s| s.usd).sum(),
+                calls: f.values().map(|s| s.calls).sum(),
+                features: f.clone(),
+                ..Default::default()
+            },
+            window: sv::window(Period::Today, now, None),
+            compare: None,
+            month_days: None,
+            who: ByWho::new(),
+            who_since: None,
+            today: if current { f } else { Default::default() },
+            past: if current {
+                vec![spent(&[("review", 2.0, 4)]); 14]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    fn answer(view: &sv::View, settings: &tw::WatchSettings) -> Value {
+        body(&Parts {
+            period: Period::Today,
+            view,
+            months: &[],
+            settings,
+            top: &[],
+            now: Utc.with_ymd_and_hms(2026, 12, 10, 21, 0, 0).unwrap(),
+            provider: "anthropic",
+        })
+    }
+
+    #[test]
+    fn features_are_by_dollars_and_calls_with_no_feature_are_last() {
+        let v = view(
+            &[
+                ("other", 9.0, 2),
+                ("review", 3.0, 8),
+                ("reward_judge", 5.0, 1),
+            ],
+            true,
+        );
+        let a = answer(&v, &Default::default());
+        let names: Vec<&str> = a["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Reward judge", "PR reviews", "Other"]);
+        // Nothing in the answer makes unnamed spend something to act on.
+        let text = a.to_string();
+        assert!(!text.contains("unattributed") && !text.contains("no feature"));
+        let sum: f64 = a["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["usd"].as_f64().unwrap())
+            .sum();
+        assert_eq!(sum, a["total"]["usd"].as_f64().unwrap());
+        assert!(a["prices"]["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        assert_eq!(a["prices"]["checked"].as_str().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn a_daily_limit_says_where_today_stands() {
+        let v = view(&[("review", 26.0, 8), ("chat", 1.0, 1)], true);
+        let mut s = tw::WatchSettings::default();
+        s.ceilings.insert("app_map".into(), 12.0);
+        let a = answer(&v, &s);
+        let of = |f: &str| {
+            a["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["feature"] == f)
+                .unwrap()["daily_limit"]
+                .clone()
+        };
+        let review = of("review");
+        assert_eq!(review["usd"], 25.0);
+        assert_eq!(review["paused"], true);
+        assert_eq!(review["set_by_team"], false);
+        assert_eq!(review["over_usual"], true);
+        // Never paused: no limit to show.
+        assert_eq!(of("chat"), Value::Null);
+        // A limit the team set shows on a day the feature spent nothing.
+        assert_eq!(of("app_map")["set_by_team"], true);
+        // A month that is over has no daily limits.
+        let a = answer(&view(&[("review", 26.0, 8)], false), &s);
+        assert_eq!(a["features"].as_array().unwrap().len(), 1);
+        assert_eq!(a["features"][0]["daily_limit"], Value::Null);
+    }
+
+    #[test]
+    fn a_spender_is_named_from_its_key() {
+        let repos = vec!["Acme/web".to_string(), "Acme/web_app".to_string()];
+        let pr = |repo: &str, number| Subject::Pr {
+            repo: repo.into(),
+            number,
+        };
+        // The name as it was kept.
+        assert_eq!(
+            subject_of("pr_acme_web_app_7", Some("pr_Acme/web_app#7"), &[]),
+            pr("Acme/web_app", 7)
+        );
+        // Older rows: the connected repository with that reduced name.
+        assert_eq!(
+            subject_of("pr_acme_web_app_7", None, &repos),
+            pr("Acme/web_app", 7)
+        );
+        assert_eq!(subject_of("pr_acme_web_7", None, &repos), pr("Acme/web", 7));
+        assert_eq!(
+            subject_of("pr_acme_gone_7", None, &repos),
+            Subject::Gone("pull_request", "pr_acme_gone_7".into())
+        );
+        assert_eq!(
+            subject_of("run_01abc", None, &repos),
+            Subject::Run("01ABC".into())
+        );
+        assert_eq!(
+            subject_of("ticket_web-42", None, &repos),
+            Subject::Ticket("WEB-42".into())
+        );
+        assert_eq!(
+            subject_of("ticket_sec-0a1b", None, &repos),
+            Subject::Ticket("SEC-0a1b".into())
+        );
+    }
+
+    #[test]
+    fn a_tickets_runs_are_one_row_and_never_a_raw_id() {
+        let k = |f: &str, s: &str| (f.to_string(), s.to_string());
+        let rows = [
+            (k("run", "run_01b"), who(5.0, 50, None, &[9, 10])),
+            (k("run", "ticket_web-42"), who(2.0, 20, None, &[9])),
+            (k("memory", "run_01a"), who(0.5, 2, None, &[8])),
+            (k("review", "pr_acme_web_7"), who(6.0, 30, None, &[10])),
+            (k("feedback", "run_01gone"), who(1.0, 3, None, &[10])),
+        ];
+        let big: Vec<_> = rows.iter().map(|(k, w)| (k, w)).collect();
+        let repos = vec!["acme/web".to_string()];
+        let subjects: Vec<Subject> = big
+            .iter()
+            .map(|((_, key), w)| subject_of(key, w.name.as_deref(), &repos))
+            .collect();
+        let run = |id: &str, title: &str| RunName {
+            run_id: id.into(),
+            ticket: "WEB-42".into(),
+            title: title.into(),
+        };
+        let runs = HashMap::from([
+            ("01A".to_string(), run("01A", "Old title")),
+            ("01B".to_string(), run("01B", "Round cart totals")),
+        ]);
+        let tickets = HashMap::from([("WEB-42".to_string(), run("01B", "Round cart totals"))]);
+        let out = gather(&big, &subjects, &runs, &tickets);
+        assert_eq!(out.len(), 3);
+        let t = &out[0];
+        assert_eq!(t.subject, Subject::Ticket("WEB-42".into()));
+        assert_eq!((t.usd, t.calls, t.days), (7.5, 72, 3));
+        assert_eq!(t.run_id.as_deref(), Some("01B"));
+        assert_eq!(t.title, "Round cart totals");
+        assert_eq!(t.features, ["Ticket runs", "Memory"]);
+        assert!(matches!(out[1].subject, Subject::Pr { number: 7, .. }));
+        // A run whose record is gone says so; its id stays out of the answer.
+        let gone = out[2].json();
+        assert_eq!(gone["kind"], "run");
+        assert_eq!(gone["run_id"], Value::Null);
+        assert!(!gone.to_string().contains("01gone"));
+    }
 }

@@ -258,21 +258,26 @@ impl WatchSettings {
     /// its ceiling is held at once, before the watch has written anything.
     pub fn refusal(
         &self,
-        feature: &str,
+        feature_name: &str,
         today: &str,
         spent_today: f64,
         day_median: f64,
     ) -> Option<String> {
-        if !pausable(feature) || self.resumed.get(feature).map(String::as_str) == Some(today) {
+        if !pausable(feature_name)
+            || self.resumed.get(feature_name).map(String::as_str) == Some(today)
+        {
             return None;
         }
-        let ceiling = ceiling_usd(self.ceilings.get(feature).copied(), day_median);
-        let paused_today = self.paused.get(feature).is_some_and(|p| p.day == today);
+        let ceiling = ceiling_usd(self.ceilings.get(feature_name).copied(), day_median);
+        let paused_today = self
+            .paused
+            .get(feature_name)
+            .is_some_and(|p| p.day == today);
         (paused_today || spent_today >= ceiling).then(|| {
             format!(
-                "The {} feature reached its daily spend ceiling (${ceiling:.0}) and its automatic \
-                 work is paused until tomorrow (UTC). An admin can resume it from the usage page.",
-                feature.replace('_', " ")
+                "{} reached its daily limit (${ceiling:.0}) and its automatic work is paused until \
+                 tomorrow (UTC). An admin can resume it from the Token limit page.",
+                feature::label(feature_name)
             )
         })
     }
@@ -412,7 +417,7 @@ pub fn notice_sk(f: &Flag, hour: &str, day: &str) -> String {
 /// The words of a notice: the headline (the feature and the dollars) and the
 /// detail (the usual, and who spent).
 pub fn notice_text(f: &Flag) -> (String, String) {
-    let name = f.feature.replace('_', " ");
+    let name = feature::label(&f.feature);
     let (head, window) = match f.why {
         Why::Hour => (
             format!("{name} spent ${:.2} in the last hour", f.usd),
@@ -424,7 +429,7 @@ pub fn notice_text(f: &Flag) -> (String, String) {
         ),
         Why::Ceiling => (
             format!(
-                "{name} reached its daily ceiling of ${:.0} (spent ${:.2}) and is paused",
+                "{name} reached its daily limit of ${:.0} (spent ${:.2}) and is paused",
                 f.ceiling, f.usd
             ),
             "its automatic work waits until tomorrow (UTC) or until an admin resumes it".into(),
@@ -923,7 +928,7 @@ mod tests {
             .any(|f| f.why == Why::Hour && f.feature == "review"));
         let hour = flags.iter().find(|f| f.why == Why::Hour).unwrap();
         let (head, detail) = notice_text(hour);
-        assert!(head.contains("review spent $12.00"), "{head}");
+        assert!(head.contains("PR reviews spent $12.00"), "{head}");
         assert!(detail.contains("pull request acme_web_7 $9.00"), "{detail}");
     }
 

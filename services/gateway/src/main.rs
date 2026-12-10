@@ -922,8 +922,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         // Usage
         .route("/usage", get(routes::api::get_usage))
-        // Where tokens went, and the daily ceilings
-        .route("/usage/where", get(routes::usage_where::get_where))
+        // Where tokens went, and each feature's daily limit
+        .route("/usage/spend", get(routes::usage_where::get_spend))
         .route(
             "/usage/watch",
             axum::routing::put(routes::usage_where::put_watch),

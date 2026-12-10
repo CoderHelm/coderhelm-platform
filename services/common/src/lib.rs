@@ -470,6 +470,8 @@ pub mod skill_compat;
 /// Scheduled skill runs: a team's synced skill run on a schedule or on "Run now".
 pub mod skill_runs;
 pub mod skills;
+/// One period of "Where tokens went": its features, models, prices and who spent.
+pub mod spend_view;
 /// Stale pull request cleanup: settings, activity and the decision.
 pub mod stale_prs;
 /// Who may ask CoderHelm for work from a GitHub comment or review.

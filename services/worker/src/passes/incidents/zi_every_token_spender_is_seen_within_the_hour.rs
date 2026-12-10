@@ -225,7 +225,7 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
     // where the day reaches the ceiling and the feature is paused.
     assert_eq!(first_notice, Some(11), "told when it was paused");
     let notices = sim.notices.lock().unwrap().clone();
-    let first = &notices.iter().find(|n| n.1.starts_with("run ")).unwrap();
+    let first = &notices.iter().find(|n| n.1.starts_with("Ticket runs ")).unwrap();
     assert!(
         first.2.contains("run loop $36.00"),
         "names the run: {}",
