@@ -353,6 +353,193 @@ pub fn identity_suggestion<'a>(
     hits.next().is_none().then_some(first)
 }
 
+// ── Ranked guesses ──────────────────────────────────────────────────────────
+
+/// Everything known about the person that can point at a Jira account.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Signals<'a> {
+    /// The email they sign in with.
+    pub email: &'a str,
+    /// The name on their CoderHelm profile or their sign-in provider.
+    pub name: &'a str,
+    pub github_login: &'a str,
+    /// The public name on their GitHub profile, when known.
+    pub github_name: &'a str,
+}
+
+/// A Jira account the person may be, with a score and the reason in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    pub account_id: String,
+    pub name: String,
+    pub score: u32,
+    pub reason: String,
+}
+
+/// A score at or above this makes the account the one-click "Are you ...?"
+/// card. Below it, an account is only listed.
+pub const CONFIDENT: u32 = 60;
+
+/// Lowercase letters only: dots, dashes, spaces, digits and accents of
+/// punctuation are dropped, so `doe-smith`, `Doe Smith` and `doe.smith2` agree.
+pub fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The first name and the surname of a display name, squashed. One word gives
+/// no surname.
+fn first_and_surname(name: &str) -> (String, String) {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.as_slice() {
+        [] => (String::new(), String::new()),
+        [only] => (squash(only), String::new()),
+        [first, .., last] => (squash(first), squash(last)),
+    }
+}
+
+/// How well a handle (an email's local part, a GitHub login) fits a display
+/// name, and why. Only a handle that spells the whole name (`jordandoesmith`),
+/// or a first initial plus the surname (`jdoe-smith`), or the surname with
+/// the initial after it, counts as a fit; a first name alone, or a surname
+/// alone, is too common to decide anything.
+fn handle_fit(handle: &str, display: &str) -> Option<u32> {
+    let h = squash(handle);
+    let (first, surname) = first_and_surname(display);
+    if h.len() < 3 || first.is_empty() || surname.is_empty() {
+        return None;
+    }
+    let initial: String = first.chars().take(1).collect();
+    if h == format!("{first}{surname}") || h == format!("{surname}{first}") {
+        return Some(90);
+    }
+    if h == format!("{initial}{surname}") || h == format!("{surname}{initial}") {
+        return Some(80);
+    }
+    // Several words in the handle (`jordan.d.doe-smith`): the first word is
+    // the first name or its initial and the rest ends in the surname.
+    if h.ends_with(&surname)
+        && surname.len() >= 4
+        && h.starts_with(&initial)
+        && h.len() > surname.len()
+    {
+        return Some(65);
+    }
+    None
+}
+
+/// The ranked candidates for a person: every signal scored, the best first,
+/// at most `limit`. Accounts linked to anyone (the person's own link aside)
+/// and accounts the person said "Not me" to are never offered. `tickets` is
+/// how many of the tickets their pull requests, branches and commits name
+/// are assigned to each account.
+pub fn rank_candidates(
+    seen: &[SeenJiraUser],
+    me: &Signals<'_>,
+    declined: &BTreeSet<String>,
+    tickets: &[(String, usize)],
+    own_account: Option<&str>,
+    limit: usize,
+) -> Vec<Candidate> {
+    let local = me.email.trim().split('@').next().unwrap_or("");
+    let mut out: Vec<Candidate> = Vec::new();
+    for u in seen {
+        if declined.contains(&u.account_id) {
+            continue;
+        }
+        if (u.linked || !u.linked_method.is_empty()) && own_account != Some(u.account_id.as_str()) {
+            continue;
+        }
+        let mut best: (u32, String) = (0, "Not linked to anyone yet".to_string());
+        let mut offer = |score: u32, why: String| {
+            if score > best.0 {
+                best = (score, why);
+            }
+        };
+        if same(&u.email, me.email) {
+            offer(100, "your sign-in email is this account's email".into());
+        }
+        if let Some(s) = handle_fit(local, &u.name) {
+            offer(s, format!("your email {local} looks like {}", u.name));
+        }
+        if !me.github_name.trim().is_empty()
+            && squash(me.github_name) == squash(&u.name)
+            && !squash(&u.name).is_empty()
+        {
+            offer(85, format!("your GitHub name is {}", u.name));
+        }
+        if !me.name.trim().is_empty()
+            && squash(me.name) == squash(&u.name)
+            && !squash(&u.name).is_empty()
+        {
+            offer(88, format!("your sign-in name is {}", u.name));
+        }
+        if let Some(s) = handle_fit(me.github_login, &u.name) {
+            offer(
+                s.min(75),
+                format!(
+                    "your GitHub login {} looks like {}",
+                    me.github_login, u.name
+                ),
+            );
+        }
+        if let Some((_, n)) = tickets.iter().find(|(a, n)| a == &u.account_id && *n > 0) {
+            let s = (55 + 8 * (*n as u32)).min(85);
+            offer(
+                s,
+                format!(
+                    "{n} ticket{} your pull requests point at {} assigned to {}",
+                    if *n == 1 { "" } else { "s" },
+                    if *n == 1 { "is" } else { "are" },
+                    u.name
+                ),
+            );
+        }
+        if best.0 == 0 && own_account == Some(u.account_id.as_str()) {
+            best = (0, "Your current link".to_string());
+        }
+        out.push(Candidate {
+            account_id: u.account_id.clone(),
+            name: u.name.clone(),
+            score: best.0,
+            reason: best.1,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
+    out.truncate(limit);
+    out
+}
+
+/// A reason as a sentence: first letter capital.
+pub fn sentence(reason: &str) -> String {
+    let mut c = reason.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The one account to offer as "Are you ...?": the best candidate when it
+/// is confident and nobody else comes close (a first name two people share
+/// never wins).
+pub fn confident(c: &[Candidate]) -> Option<&Candidate> {
+    let top = c.first()?;
+    if top.score < CONFIDENT {
+        return None;
+    }
+    match c.get(1) {
+        Some(next) if next.score + 10 > top.score && next.score >= CONFIDENT => None,
+        _ => Some(top),
+    }
+}
+
 // ── Nudges ──────────────────────────────────────────────────────────────────
 
 /// One nudge per pull request per team at a time: `pk` = team, this + the
@@ -1609,6 +1796,191 @@ pub fn plan_approved(answers: &[crate::run_questions::Answer]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn jira(id: &str, name: &str, email: &str, linked: &str) -> SeenJiraUser {
+        SeenJiraUser {
+            account_id: id.into(),
+            name: name.into(),
+            email: email.into(),
+            linked: !linked.is_empty(),
+            seen_on: Vec::new(),
+            linked_method: linked.into(),
+        }
+    }
+
+    fn me(email: &str) -> Signals<'_> {
+        Signals {
+            email,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_email_local_part_that_is_initial_plus_surname_ranks_first_with_a_reason() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Jordan Smith", "", ""),
+            jira("acc-bbb-2222", "Jordan Doe-Smith", "", ""),
+            jira("acc-ccc-3333", "Pat Jones", "", ""),
+        ];
+        let got = rank_candidates(
+            &seen,
+            &me("jdoe-smith@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            None,
+            5,
+        );
+        assert_eq!(got[0].account_id, "acc-bbb-2222");
+        assert!(got[0]
+            .reason
+            .contains("your email jdoe-smith looks like Jordan Doe-Smith"));
+        assert!(got[0].score >= CONFIDENT);
+        assert_eq!(
+            confident(&got).map(|c| c.account_id.as_str()),
+            Some("acc-bbb-2222")
+        );
+        // The others are still listed, unlinked and unscored.
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn a_first_name_alone_never_wins() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Jordan Smith", "", ""),
+            jira("acc-bbb-2222", "Jordan Lee", "", ""),
+        ];
+        let got = rank_candidates(
+            &seen,
+            &me("jordan@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            None,
+            5,
+        );
+        assert!(got.iter().all(|c| c.score < CONFIDENT));
+        assert!(confident(&got).is_none());
+    }
+
+    #[test]
+    fn two_people_who_fit_equally_are_not_a_confident_guess() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Jamie Doe", "", ""),
+            jira("acc-bbb-2222", "Jordan Doe", "", ""),
+        ];
+        let got = rank_candidates(
+            &seen,
+            &me("jdoe@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            None,
+            5,
+        );
+        assert!(got[0].score >= CONFIDENT);
+        assert!(confident(&got).is_none());
+    }
+
+    #[test]
+    fn an_account_linked_to_someone_else_or_declined_is_never_offered() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Jordan Doe-Smith", "", "code"),
+            jira("acc-bbb-2222", "Jordan Doe-Smith", "", "name"),
+            jira("acc-ccc-3333", "Jordan Doe-Smith", "", ""),
+            jira("acc-ddd-4444", "Jordan Doe-Smith", "", ""),
+        ];
+        let declined: BTreeSet<String> = ["acc-ccc-3333".to_string()].into();
+        let got = rank_candidates(
+            &seen,
+            &me("jdoe-smith@acme.example"),
+            &declined,
+            &[],
+            None,
+            5,
+        );
+        let ids: Vec<&str> = got.iter().map(|c| c.account_id.as_str()).collect();
+        assert_eq!(ids, vec!["acc-ddd-4444"]);
+    }
+
+    #[test]
+    fn an_exact_email_beats_every_other_signal_whatever_the_case() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Jordan Doe-Smith", "", ""),
+            jira("acc-bbb-2222", "J. D.", " JDS@Acme.Example ", ""),
+        ];
+        let got = rank_candidates(
+            &seen,
+            &me("jds@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            None,
+            5,
+        );
+        assert_eq!(got[0].account_id, "acc-bbb-2222");
+        assert_eq!(got[0].score, 100);
+    }
+
+    #[test]
+    fn tickets_the_persons_pull_requests_name_point_at_the_assignee() {
+        let seen = vec![
+            jira("acc-aaa-1111", "Sam Roe", "", ""),
+            jira("acc-bbb-2222", "Kim Ito", "", ""),
+        ];
+        let got = rank_candidates(
+            &seen,
+            &me("x@acme.example"),
+            &BTreeSet::new(),
+            &[("acc-bbb-2222".into(), 3)],
+            None,
+            5,
+        );
+        assert_eq!(got[0].account_id, "acc-bbb-2222");
+        assert!(got[0]
+            .reason
+            .contains("3 tickets your pull requests point at are assigned to Kim Ito"));
+    }
+
+    #[test]
+    fn the_sign_in_name_and_github_name_match_whole_names() {
+        let seen = vec![jira("acc-aaa-1111", "Jordan Doe-Smith", "", "")];
+        let s = Signals {
+            name: "jordan doe smith",
+            ..Default::default()
+        };
+        let got = rank_candidates(&seen, &s, &BTreeSet::new(), &[], None, 5);
+        assert!(got[0].reason.contains("sign-in name"));
+        let g = Signals {
+            github_name: "Jordan Doe-Smith",
+            ..Default::default()
+        };
+        let got = rank_candidates(&seen, &g, &BTreeSet::new(), &[], None, 5);
+        assert!(got[0].reason.contains("GitHub name"));
+    }
+
+    #[test]
+    fn the_list_is_capped_and_a_persons_own_link_stays_in_it() {
+        let seen: Vec<SeenJiraUser> = (0..9)
+            .map(|i| jira(&format!("acc-{i:03}-0000"), &format!("Person {i}"), "", ""))
+            .chain([jira("acc-own-0000", "Own Person", "", "manual")])
+            .collect();
+        let got = rank_candidates(
+            &seen,
+            &me("x@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            Some("acc-own-0000"),
+            5,
+        );
+        assert_eq!(got.len(), 5);
+        let all = rank_candidates(
+            &seen,
+            &me("x@acme.example"),
+            &BTreeSet::new(),
+            &[],
+            Some("acc-own-0000"),
+            50,
+        );
+        assert!(all.iter().any(|c| c.account_id == "acc-own-0000"));
+    }
+
     use crate::pr_record::{RequestEvent, ReviewEvent};
 
     const SECRET: &[u8] = b"test-secret";
