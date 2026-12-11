@@ -193,13 +193,31 @@ The causes were in the loop, not only in prompt wording:
      from the first workflow that had one. On one pull request that line was
      another package's test command, which passed with no tests while the
      touched files' tests failed.
-   - **Checks before every push** (`push_checks::before_push`, in the CI fix
-     round before `round::land`). If the checks ran on the fix's last edit
+   - **A browser suite is CI's** (`common::browser_suite`). A package whose
+     suite drives a browser, by its test script, its folder (`e2e/`) or a
+     dependency on Playwright or Cypress, gets no test step in the sandbox.
+     Its type check and lint still run. Unit tests beside an end-to-end suite
+     still run: through the package's own unit script, or the unit half of a
+     script that chains both. A fix only browser tests cover is pushed with
+     `Unverified:` when its other checks pass, and CI judges it.
+   - **Checks before every push** (`push_checks::before_push`, in every step
+     of a CI fix round before `round::land`). If the checks ran on the fix's last edit
      and passed, the fix is pushed and the commit records what ran. If they
      failed, or never ran on the last edit, the fix is not pushed: the next
-     attempt continues on the same edits with the failing output. If the
+     attempt continues on the same edits with the failing output, in this step
+     or a fresh one (`held_fix`). The same failures holding a fix twice end
+     the round, and the run says a fix was made and what holds it. If the
      sandbox couldn't run them (the install failed, or there is no sandbox),
      the fix is pushed with an `Unverified:` line saying why and what ran.
+   - **Whose failure it is** (`common::whose_failure`). Each check step's
+     result is kept on the run with the tree it ran on (`sandbox_steps`). A
+     red step that failed the same way on the code before the fix doesn't
+     hold it: the fix is pushed with `Unverified:` and that reason. When the
+     run has no result for that code, the red steps run on it once. A new
+     failure always holds the fix, and so does one CI reported.
+   - **A failing step's output** (`checks::script`). Failing steps share the
+     kept output and passing ones take none. A test step prints its failing
+     tests, then their errors, then the end of its output.
    - **The message matches the diff** (`round::land`,
      `push_gate::true_message`). A message is rewritten from the diff when
      it says revert, remove or drop while the diff adds test lines or more

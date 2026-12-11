@@ -1238,21 +1238,37 @@ async fn record_ci_cause(state: &WorkerState, team_id: &str, run_id: &str, cause
         .await;
 }
 
+/// What another attempt at the same failure is told. `held`: the last one
+/// made a fix that wasn't pushed, and this attempt goes on from it.
 pub(crate) fn next_attempt_feedback(
     base: &str,
     attempt: usize,
     max: usize,
     tried: &[String],
     fresh: &str,
+    held: bool,
 ) -> String {
     let tried: Vec<String> = tried
         .iter()
         .enumerate()
         .map(|(i, t)| format!("- Attempt {}: {}", i + 1, t))
         .collect();
+    if held {
+        return format!(
+            "{base}\n\nThis is CI fix attempt {attempt} of {max}. The last attempt made a fix; it \
+             is on this branch and was not pushed:\n{}\n\n\
+             Go on from it, never start over:\n\
+             1. Deal with what held it, below. Keep the rest of the fix.\n\
+             2. Run run_checks once on your last edit. Never repeat a step whose failures you \
+             already have and haven't changed code for.\n\
+             3. Never take this pull request's work out to make a check pass.\n\n\
+             What held it:\n{fresh}",
+            tried.join("\n")
+        );
+    }
     format!(
-        "{base}\n\nThis is CI fix attempt {attempt} of {max}. The earlier attempt(s) changed \
-         nothing on the branch, and CI is still failing:\n{}\n\n\
+        "{base}\n\nThis is CI fix attempt {attempt} of {max}. No earlier attempt put a change \
+         on the branch, and CI is still failing:\n{}\n\n\
          Take a different approach this time:\n\
          1. Reproduce first: call run_checks, and run the failing check's own command (the test \
          file or job the evidence names) in the sandbox, before deciding anything.\n\
@@ -1329,11 +1345,13 @@ pub(crate) fn with_ci_failing(body: &str, section: &str) -> String {
 
 /// The CI fix rounds a run ran and the fixes it pushed, as its record has
 /// them (`ci_fix_attempts`, `ci_fix_commits`): what every red ending counts,
-/// never the attempts of the last round alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// never the attempts of the last round alone. `held`: what keeps a fix a
+/// round made from being pushed ("" when none is held).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
     pub rounds: u32,
     pub pushed: u32,
+    pub held: String,
 }
 
 /// [`Tally`] from the run record.
@@ -1341,6 +1359,7 @@ pub(crate) async fn ci_tally(state: &WorkerState, team_id: &str, run_id: &str) -
     Tally {
         rounds: run_number(state, team_id, run_id, "ci_fix_attempts").await,
         pushed: run_number(state, team_id, run_id, "ci_fix_commits").await,
+        held: super::held_fix::load(state, team_id, run_id).await.why,
     }
 }
 
@@ -1356,7 +1375,7 @@ pub(crate) fn ci_failing_reason(checks: &[String], excerpt: &str, tally: Tally) 
     if !excerpt.trim().is_empty() {
         r.push_str(&format!(": {}", common::truncate_str(excerpt.trim(), 240)));
     }
-    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed);
+    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held);
     if !rounds.is_empty() {
         r.push_str(&format!(". {rounds}"));
     }
@@ -1552,6 +1571,7 @@ mod ci_triage_tests {
             3,
             &["changed nothing: the log only showed the report upload".into()],
             "--- comment by e2e-reporter[bot] ---\n1 failed: libraries.spec.ts:131",
+            false,
         );
         assert!(fb.contains("CI fix attempt 2 of 3"));
         assert!(fb.contains("Reproduce first: call run_checks"));
@@ -1578,7 +1598,7 @@ mod ci_triage_tests {
             excerpt,
             Tally {
                 rounds: 3,
-                pushed: 0,
+                ..Default::default()
             },
         );
         assert!(reason.starts_with("CI is failing: Deploy Preview: Error: expect"));
@@ -2893,6 +2913,7 @@ pub async fn run(
                 &changed,
             )
             .await
+            .steps
             .into_iter()
             .map(|s| s.cmd)
             .collect();
@@ -3324,8 +3345,21 @@ pub async fn run(
         // the WIP branch: this round goes on from it instead of resetting
         // that branch to the head and doing the work again.
         let carried = super::round::carried(&github, &repo_owner, &repo_name, &branch).await;
+        // What CI reported and what held an earlier fix (`held_fix`): the
+        // push gate and the round's next steps read it.
+        let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
+            .await
+            .begin(
+                &format!("{repo_owner}/{repo_name}"),
+                evidence.as_ref().map_or(&[][..], |e| &e.tests[..]),
+                &logs,
+                &failing_keys,
+                !carried.is_empty(),
+            );
+        super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
         if !carried.is_empty() {
             feedback = format!("{feedback}\n\n{}", super::round::CONTINUING);
+            feedback = super::held_fix::held_first(&feedback, &held);
         }
         let mut ci_round = run_round::Round::start(
             run_round::Kind::CiFix,
@@ -3526,22 +3560,52 @@ pub async fn run(
                         // isn't pushed. One the sandbox couldn't check goes
                         // with an `Unverified:` line.
                         let mut unverified = None;
-                        if !result.files_modified.is_empty() {
+                        // A step that goes on from a held fix may write
+                        // nothing itself: what the round changes is what its
+                        // WIP branch holds, and the gate reads all of it.
+                        let files = super::round::round_files(
+                            &gh,
+                            &ci_round.wip_branch,
+                            &ci_round.base_sha,
+                            &result.files_modified,
+                        )
+                        .await;
+                        if !files.is_empty() {
                             match super::push_checks::before_push(
                                 &gh,
                                 &ci_round.wip_branch,
                                 &ci_round.base_sha,
                                 &result.evidence.sandbox,
                                 &result.evidence.checks,
-                                &result.files_modified,
+                                &files,
                             )
                             .await
                             {
                                 super::push_checks::Gate::Push(line) => unverified = line,
-                                super::push_checks::Gate::Hold(why) => {
-                                    let why = why.join(" ");
-                                    tried.push(format!("attempt {attempt} wasn't pushed: {why}"));
-                                    if attempt < max_attempts
+                                super::push_checks::Gate::Hold(hold) => {
+                                    let head = super::round::branch_head(
+                                        &github,
+                                        &repo_owner,
+                                        &repo_name,
+                                        &ci_round.wip_branch,
+                                    )
+                                    .await;
+                                    let held =
+                                        hold_fix(state, &msg, &hold, &result.evidence, &head).await;
+                                    tried.push(format!(
+                                        "attempt {attempt} wasn't pushed: {}",
+                                        hold.said
+                                    ));
+                                    save_fix_account(
+                                        state,
+                                        &msg.team_id,
+                                        &msg.run_id,
+                                        &result.evidence.notes,
+                                    )
+                                    .await;
+                                    if !held.stuck()
+                                        && !hold.compare_owed
+                                        && attempt < max_attempts
                                         && super::round::may_start(start, std::time::Instant::now())
                                     {
                                         attempt += 1;
@@ -3550,20 +3614,46 @@ pub async fn run(
                                             &msg.team_id,
                                             &msg.run_id,
                                             &format!(
-                                                "CI fix attempt {} wasn't pushed: {why} Attempt {attempt} continues on its edits.",
-                                                attempt - 1
+                                                "CI fix attempt {} wasn't pushed: {}. Attempt {attempt} continues on its edits.",
+                                                attempt - 1,
+                                                hold.said
                                             ),
                                         )
                                         .await;
-                                        feedback = next_attempt_feedback(
-                                            &base_feedback,
-                                            attempt,
-                                            max_attempts,
-                                            &tried,
-                                            &why,
+                                        feedback = super::held_fix::held_first(
+                                            &next_attempt_feedback(
+                                                &base_feedback,
+                                                attempt,
+                                                max_attempts,
+                                                &tried,
+                                                &hold.ask,
+                                                true,
+                                            ),
+                                            &held,
                                         ) + common::content_gap::CAUSE_ASK
                                             + common::red_reach::ASK;
                                         continue 'fix;
+                                    }
+                                    // Too little of this step left, not a
+                                    // dead end: the fix goes on in a fresh
+                                    // step, from its WIP branch.
+                                    ci_round = ci_round.stepped(&head);
+                                    if !held.stuck() && ci_round.may_continue() {
+                                        ci_round.feedback =
+                                            super::held_fix::held_first(&ci_round.feedback, &held);
+                                        mark_events_processed(state, &msg.run_id, &events).await;
+                                        park_round(
+                                            state,
+                                            &msg,
+                                            (&ticket_msg, &usage),
+                                            &pr_ref,
+                                            &ci_round,
+                                            true,
+                                            created_at,
+                                            &start,
+                                        )
+                                        .await?;
+                                        return Ok(());
                                     }
                                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
                                     super::webhooks::emit_ci_fix_completed(
@@ -3579,10 +3669,10 @@ pub async fn run(
                                         &usage,
                                         wall_clock_secs(created_at, &start),
                                         &events,
-                                        super::GaveUp::Stalled,
+                                        super::GaveUp::Held,
                                         &excerpt_line,
                                         &tried,
-                                        &format!("No fix was pushed: {why}"),
+                                        &super::held_fix::needed(&hold.said, &ci_round.wip_branch),
                                     )
                                     .await;
                                 }
@@ -3618,6 +3708,10 @@ pub async fn run(
                                     &failing_keys,
                                 )
                                 .await;
+                                super::held_fix::landed(state, &msg.team_id, &msg.run_id).await;
+                                // The round's own files, whichever step of
+                                // it wrote them: this fix was pushed.
+                                result.files_modified = files;
                             }
                             super::round::Landed::Nothing => result.files_modified.clear(),
                             super::round::Landed::Refused(why) => break 'attempt Some(why),
@@ -3956,6 +4050,7 @@ pub async fn run(
                             max_attempts,
                             &tried,
                             &fresh,
+                            false,
                         ) + common::content_gap::CAUSE_ASK
                             + common::red_reach::ASK;
                         continue;
@@ -4682,7 +4777,8 @@ pub async fn run(
                 // landed and its account are the head's to review now, and
                 // the ledger takes the next round in a fresh step. Never a
                 // run that finishes on a round cut short.
-                RoundEnd::Incomplete => {
+                // (Only a CI fix round is ever held.)
+                RoundEnd::Incomplete | RoundEnd::Held { .. } => {
                     if set_run_awaiting_ci(
                         state,
                         &ctx.ticket_msg,
@@ -4974,6 +5070,9 @@ enum RoundEnd {
     /// It can't finish: the run is completed with the round named as not
     /// finished, and Resume can run it again.
     Incomplete,
+    /// A CI fix was made and the push gate holds it, and its steps stopped
+    /// making progress on what holds it: `why`, with the fix kept on `wip`.
+    Held { why: String, wip: String },
     /// The team's usage limit refused its model calls: it never ran, and no
     /// round runs until the limit is raised or the month turns. The limit's
     /// words.
@@ -5026,6 +5125,29 @@ async fn park_round(
         send_delayed_resume(state, msg, 5).await;
     }
     Ok(RoundEnd::Parked)
+}
+
+/// Keeps a held CI fix for the round's next step (`held_fix`): what held it,
+/// and its result when a red step still waits to be compared with the code
+/// before it.
+async fn hold_fix(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    hold: &super::push_checks::Hold,
+    evidence: &super::proof::RunEvidence,
+    head: &str,
+) -> super::held_fix::HeldFix {
+    let waiting = hold.compare_owed.then(|| super::held_fix::Waiting {
+        head: head.to_string(),
+        sandbox: evidence.sandbox.clone(),
+        checks: evidence.checks.clone(),
+        notes: evidence.notes.clone(),
+    });
+    let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
+        .await
+        .held(&hold.said, &hold.failures, waiting);
+    super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+    held
 }
 
 /// Runs one fix round's implement inside its own budget. A round that would
@@ -5291,10 +5413,78 @@ async fn run_fix_round(
                 ))
                 .await;
             }
+            // A CI fix passes the same push gate whichever step of its round
+            // finished it (`push_checks::before_push`).
+            let mut checked = None;
+            let files = if round.kind == run_round::Kind::CiFix {
+                super::round::round_files(
+                    &gh,
+                    &round.wip_branch,
+                    &round.base_sha,
+                    &r.files_modified,
+                )
+                .await
+            } else {
+                Vec::new()
+            };
+            if !files.is_empty() {
+                match super::push_checks::before_push(
+                    &gh,
+                    &round.wip_branch,
+                    &round.base_sha,
+                    &r.evidence.sandbox,
+                    &r.evidence.checks,
+                    &files,
+                )
+                .await
+                {
+                    super::push_checks::Gate::Push(line) => checked = line,
+                    super::push_checks::Gate::Hold(hold) => {
+                        let head = super::round::branch_head(
+                            &ctx.github,
+                            pr.owner,
+                            pr.repo,
+                            &round.wip_branch,
+                        )
+                        .await;
+                        let held = hold_fix(state, msg, &hold, &r.evidence, &head).await;
+                        round = round.stepped(&head);
+                        if !held.stuck() && round.may_continue() {
+                            round.feedback = super::held_fix::held_first(&round.feedback, &held);
+                            super::add_progress_note(
+                                state,
+                                &msg.team_id,
+                                &msg.run_id,
+                                &format!("The CI fix isn't pushed yet: {}.", hold.said),
+                            )
+                            .await;
+                            return park_round(
+                                state,
+                                msg,
+                                (&ctx.ticket_msg, &ctx.usage),
+                                pr,
+                                &round,
+                                true,
+                                created_at,
+                                start,
+                            )
+                            .await;
+                        }
+                        super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                        return Ok(RoundEnd::Held {
+                            why: hold.said,
+                            wip: round.wip_branch.clone(),
+                        });
+                    }
+                }
+            }
             // Done: the round's changes land on the pull request as one
             // commit, one push.
-            let message =
+            let mut message =
                 super::round::round_message(state, &msg.team_id, &ctx.ticket_msg, &round).await;
+            if let Some(line) = &checked {
+                message = format!("{message}\n\n{line}");
+            }
             match super::round::land_agreeing(
                 &gh,
                 &round.wip_branch,
@@ -5307,6 +5497,15 @@ async fn run_fix_round(
             {
                 super::round::Landed::Pushed { files } => {
                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                    if round.kind == run_round::Kind::CiFix && files > 0 {
+                        // One more pushed fix for each failing test.
+                        let keys = super::held_fix::load(state, &msg.team_id, &msg.run_id)
+                            .await
+                            .keys;
+                        super::push_checks::record_push(state, &msg.team_id, &msg.run_id, &keys)
+                            .await;
+                        super::held_fix::landed(state, &msg.team_id, &msg.run_id).await;
+                    }
                     // The pull request changed: its description is rewritten
                     // from the whole diff now, never left on the earlier
                     // version.
@@ -5721,6 +5920,38 @@ async fn run_pending_round(
                 &why,
                 &ctx.usage,
                 wall_clock_secs(created_at, start),
+            )
+            .await?;
+        }
+        // The fix was made and can't pass what holds it: the red CI ending,
+        // with that said, never "completed" and never "changed no code".
+        RoundEnd::Held { why, wip } => {
+            let needed = super::held_fix::needed(&why, &wip);
+            let head = super::round::branch_head(&ctx.github, owner, repo, &branch).await;
+            let red = repo_red(
+                &ctx.github,
+                &common::repo_ci::PrCi {
+                    repo: repo_full.clone(),
+                    branch: branch.clone(),
+                    number: pr_number,
+                    url: pr_url.clone(),
+                    ..Default::default()
+                },
+                &head,
+            )
+            .await;
+            end_red_ci_rounds_as(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                &ctx.github,
+                (&branch, pr_number, &pr_url),
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+                (&red.checks, &red.excerpt),
+                &[format!("a fix that wasn't pushed: {why}")],
+                super::GaveUp::Held,
+                &needed,
             )
             .await?;
         }
@@ -6603,7 +6834,7 @@ async fn after_planned_round(
     // that ran to its end can (`finish_planned::next`).
     let ran = match end {
         RoundEnd::Done { files } => Ran::Finished { files },
-        RoundEnd::Parked | RoundEnd::Incomplete => Ran::Unfinished,
+        RoundEnd::Parked | RoundEnd::Incomplete | RoundEnd::Held { .. } => Ran::Unfinished,
         RoundEnd::Limited(why) => Ran::Limited(why),
     };
     let files = match ran {
@@ -9331,6 +9562,39 @@ pub(crate) async fn end_red_ci_rounds(
     excerpt: &str,
     tried: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    end_red_ci_rounds_as(
+        state,
+        ticket_msg,
+        run_id,
+        github,
+        (branch, number, url),
+        usage,
+        duration,
+        (checks, excerpt),
+        tried,
+        super::GaveUp::NoProgress,
+        "Nothing on this branch can come out to make these checks pass, so the run ended \
+         failed with this cause; the pull request stays a draft while they fail.",
+    )
+    .await
+}
+
+/// [`end_red_ci_rounds`], ended for `why`, with what is `needed` on the pull
+/// request.
+#[allow(clippy::too_many_arguments)]
+async fn end_red_ci_rounds_as(
+    state: &WorkerState,
+    ticket_msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    (branch, number, url): (&str, u64, &str),
+    usage: &TokenUsage,
+    duration: u64,
+    (checks, excerpt): (&[String], &str),
+    tried: &[String],
+    why: super::GaveUp,
+    needed: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let msg = ResumeMessage {
         team_id: ticket_msg.team_id.clone(),
         run_id: run_id.to_string(),
@@ -9357,7 +9621,7 @@ pub(crate) async fn end_red_ci_rounds(
         state,
         &msg.team_id,
         run_id,
-        super::CiOutcome::HandedOff(super::GaveUp::NoProgress),
+        super::CiOutcome::HandedOff(why),
     )
     .await;
     if red_ci_ending(&ticket_msg.ticket_id) == RedCiEnding::NoteAndReady {
@@ -9375,14 +9639,7 @@ pub(crate) async fn end_red_ci_rounds(
     let head = super::round::branch_head(github, pr.owner, pr.repo, branch).await;
     let records = super::ci_repro::load(state, &msg.team_id, run_id).await;
     let held = held_tried(tried, &records, &head, excerpt);
-    let section = ci_failing_section(
-        &head,
-        checks,
-        excerpt,
-        &held,
-        "Nothing on this branch can come out to make these checks pass, so the run ended \
-         failed with this cause; the pull request stays a draft while they fail.",
-    );
+    let section = ci_failing_section(&head, checks, excerpt, &held, needed);
     match github.get_pull_request(pr.owner, pr.repo, number).await {
         Ok(p) => {
             let body = with_ci_failing(p["body"].as_str().unwrap_or(""), &section);
@@ -9410,7 +9667,11 @@ pub(crate) async fn end_red_ci_rounds(
         github,
         &pr,
         (checks, excerpt, tried),
-        "Nothing on this branch can come out to make these checks pass",
+        if why == super::GaveUp::Held {
+            "The fix is kept for CoderHelm's next round on this pull request"
+        } else {
+            "Nothing on this branch can come out to make these checks pass"
+        },
         usage,
         duration,
     )
@@ -9582,17 +9843,21 @@ async fn stop_red(
             .await;
     }
     let tally = ci_tally(state, &ticket_msg.team_id, run_id).await;
-    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed);
+    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held);
     let context = context.trim().trim_end_matches('.');
     let reason = [red.reason(), rounds, context.to_string()]
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .collect::<Vec<_>>()
         .join(". ");
-    let reason = format!(
-        "{reason}. Every fix and revert CoderHelm tried is on pull request #{}.",
-        pr.number
-    );
+    let reason = if tally.held.is_empty() {
+        format!(
+            "{reason}. Every fix and revert CoderHelm tried is on pull request #{}.",
+            pr.number
+        )
+    } else {
+        format!("{reason}.")
+    };
     warn!(run_id, reason = %reason, "CI stays red at the ending: the run stops with the checks named");
     super::stop_run(
         state,
@@ -9605,6 +9870,7 @@ async fn stop_red(
                 retries: 0,
                 rounds: tally.rounds,
                 pushed: tally.pushed,
+                held: !tally.held.is_empty(),
                 steps: tried.to_vec(),
             },
         },
@@ -11556,8 +11822,15 @@ async fn resume_multi_repo(
                             // work on its WIP branch: this one goes on from it.
                             let carried =
                                 super::round::carried(&github, owner, repo, &p.branch).await;
+                            let checks =
+                                super::push_checks::failing_keys(&[], &red.logs, &red.checks);
+                            let held = super::held_fix::load(state, &msg.team_id, &msg.run_id)
+                                .await
+                                .begin(&p.repo, &[], &red.logs, &checks, !carried.is_empty());
+                            super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
                             if !carried.is_empty() {
                                 feedback = format!("{feedback}\n\n{}", super::round::CONTINUING);
+                                feedback = super::held_fix::held_first(&feedback, &held);
                             }
                             let mut round = run_round::Round::start(
                                 run_round::Kind::CiFix,
@@ -11747,6 +12020,13 @@ async fn resume_multi_repo(
         // A round at a dead end: CI on the head says whether anything moved,
         // and the bound decides the next one.
         RoundEnd::Incomplete => ledger.after_round(&p.url),
+        // The fix stays on its WIP branch: the next round, when the bound
+        // allows one, goes on from it, and the run says what held it.
+        RoundEnd::Held { why, wip } => {
+            let said = super::held_fix::needed(&why, &wip);
+            super::add_progress_note(state, &msg.team_id, &msg.run_id, &said).await;
+            ledger.after_round(&p.url);
+        }
     }
     save_repo_ci(state, msg, &ledger).await;
     let waiting = set_run_awaiting_ci(

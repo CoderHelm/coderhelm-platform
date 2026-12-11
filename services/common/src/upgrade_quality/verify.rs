@@ -746,6 +746,16 @@ pub fn discover(
             "no Dockerfile of the project pins a package manager version".to_string(),
         ));
     }
+    // A browser suite can't pass in the sandbox: CI runs it
+    // (`crate::browser_suite`).
+    let browser_suite = row.manifest == Some("package.json")
+        && manifest_text.is_some_and(|m| {
+            use crate::browser_suite::{suite_of, Suite};
+            matches!(suite_of(&dir, m), Suite::Browser | Suite::Parts(_))
+        });
+    let cis = |kind: Kind, body: &str| {
+        kind == Kind::Tests && (browser_suite || crate::browser_suite::runs_browser(body))
+    };
     for kind in [Kind::Typecheck, Kind::Build, Kind::Lint, Kind::Tests] {
         let mut found: Option<Check> = None;
         for f in row.checks.iter().filter(|f| f.kind == kind) {
@@ -754,9 +764,11 @@ pub fn discover(
                 .marks
                 .iter()
                 .find(|(file, needle)| text(file).is_some_and(|t| t.contains(needle)));
-            let script = manifest
-                .as_ref()
-                .and_then(|m| f.scripts.iter().find(|s| script_of(m, s).is_some()));
+            let script = manifest.as_ref().and_then(|m| {
+                f.scripts
+                    .iter()
+                    .find(|s| script_of(m, s).is_some_and(|body| !cis(kind, body)))
+            });
             // The project has the check when its configuration is there
             // (whatever CI or the scripts do with it), or a script runs it.
             let applies = f.always || by_file.is_some() || by_mark.is_some() || script.is_some();
@@ -804,6 +816,10 @@ pub fn discover(
                         (Kind::Typecheck, Some(_)) => {
                             "no `tsconfig.json`: the project is not typed".to_string()
                         }
+                        (Kind::Tests, Some(m)) if browser_suite => format!(
+                            "the test script of `{}` is a browser suite, which runs in CI",
+                            under(&dir, m)
+                        ),
                         (_, Some(m)) => format!(
                             "`{}` has no script for it and the project has no configuration file of a tool that runs it",
                             under(&dir, m)
@@ -1322,6 +1338,31 @@ mod tests {
         assert_eq!(p.checks[3].shown, "pnpm run build");
         assert_eq!(p.checks[5].shown, "pnpm run test");
         assert_eq!(p.checks[6].shown, "pnpm audit --prod --json");
+    }
+
+    #[test]
+    fn a_browser_suite_is_left_to_ci_and_a_unit_runner_beside_it_still_runs() {
+        let f = files(&[(
+            "e2e/package.json",
+            r#"{"scripts":{"test":"playwright test","lint":"eslint ."}}"#,
+        )]);
+        let only = tree(&["e2e/package.json", "e2e/package-lock.json"]);
+        let p = discover("e2e/package-lock.json", &only, &f, None);
+        assert_eq!(kinds(&p), vec![Kind::Install, Kind::Lint]);
+        assert!(p
+            .not_applicable
+            .iter()
+            .any(|(k, why)| *k == Kind::Tests && why.contains("browser suite")));
+        let with_unit = tree(&[
+            "e2e/package.json",
+            "e2e/package-lock.json",
+            "e2e/vitest.config.ts",
+        ]);
+        let p = discover("e2e/package-lock.json", &with_unit, &f, None);
+        assert!(p
+            .checks
+            .iter()
+            .any(|c| c.kind == Kind::Tests && c.cmd.contains("vitest run")));
     }
 
     #[test]

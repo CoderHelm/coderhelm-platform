@@ -159,7 +159,8 @@ pub struct RunEvidence {
 
 /// What the sandbox came to on the run's last check: the kinds of check it
 /// reported a result for and those that passed, or why it gave none.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SandboxRecord {
     pub ran: Vec<CheckKind>,
     pub passed: Vec<CheckKind>,
@@ -169,6 +170,38 @@ pub struct SandboxRecord {
     /// too little time left for a sandbox build. The check is owed: the
     /// settle stage runs it in a step with a full window (`settle`).
     pub refused_for_time: bool,
+    /// Each step that reported a result, with the failures it named.
+    pub steps: Vec<StepSeen>,
+    /// The changed files whose package's only suite is a browser one: CI runs
+    /// it, the sandbox never does (`common::browser_suite`).
+    pub browser: Vec<String>,
+    /// The red steps that were red with the same failures before the change
+    /// (`common::whose_failure`), by command. No longer counted against it.
+    pub before: Vec<String>,
+    /// A red step still waits to be compared with the code before the
+    /// change: the step had too little time left for that build.
+    pub compare_owed: bool,
+}
+
+/// One check step's result, with the kinds of check it is.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StepSeen {
+    pub kinds: Vec<CheckKind>,
+    pub run: common::whose_failure::StepRun,
+}
+
+impl StepSeen {
+    /// A red step that can hold a push: lint and format are reported, never
+    /// a reason to hold (CI gates on them).
+    pub fn holds(&self) -> bool {
+        use CheckKind::{Build, Tests, Typecheck};
+        self.run.red()
+            && self
+                .kinds
+                .iter()
+                .any(|k| matches!(k, Tests | Typecheck | Build))
+    }
 }
 
 impl SandboxRecord {
@@ -193,6 +226,37 @@ impl SandboxRecord {
             }
         }
         out
+    }
+
+    /// The red steps the push gate holds a fix on: not the ones that were red
+    /// the same way before it.
+    pub fn holding(&self) -> Vec<&StepSeen> {
+        self.steps
+            .iter()
+            .filter(|s| s.holds() && !self.before.contains(&s.run.cmd))
+            .collect()
+    }
+
+    /// The red step `cmd` was red with the same failures before the change:
+    /// its kinds count as passed when no other step of theirs is red.
+    pub fn excuse(&mut self, cmd: &str) {
+        if !self.before.iter().any(|b| b == cmd) {
+            self.before.push(cmd.to_string());
+        }
+        let red: Vec<CheckKind> = self
+            .holding()
+            .iter()
+            .flat_map(|s| s.kinds.clone())
+            .collect();
+        for k in &self.ran {
+            let excused = self
+                .steps
+                .iter()
+                .any(|s| s.kinds.contains(k) && self.before.contains(&s.run.cmd));
+            if excused && !red.contains(k) && !self.passed.contains(k) {
+                self.passed.push(*k);
+            }
+        }
     }
 
     /// Why the sandbox didn't run a check of `kind`, in a clause, when the
@@ -3133,6 +3197,7 @@ mod tests {
             passed: vec![CheckKind::Typecheck, CheckKind::Tests],
             failure: None,
             refused_for_time: false,
+            ..Default::default()
         };
         let kinds: Vec<String> = recorded_gaps(&passed)
             .into_iter()
