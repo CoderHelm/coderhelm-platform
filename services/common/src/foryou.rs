@@ -1116,6 +1116,19 @@ pub fn has_acceptance(desc: &str) -> bool {
         || (d.contains("given ") && d.contains("when ") && d.contains("then "))
 }
 
+/// Products whose names look like files.
+const NAMED_LIKE_FILES: [&str; 9] = [
+    "next.js",
+    "node.js",
+    "react.js",
+    "vue.js",
+    "nuxt.js",
+    "express.js",
+    "three.js",
+    "chart.js",
+    "d3.js",
+];
+
 /// Paths and code names the description names (`web/src/a.tsx`,
 /// `` `SavedCartsList` ``), each once, at most five.
 pub fn named_files(desc: &str) -> Vec<String> {
@@ -1127,8 +1140,12 @@ pub fn named_files(desc: &str) -> Vec<String> {
         }
     };
     for w in desc.split_whitespace() {
-        let w = w.trim_matches(|c: char| "`'\"(),;:".contains(c));
+        let w = w
+            .trim_matches(|c: char| "`'\"(),;:".contains(c))
+            // The end of a sentence is not part of a path.
+            .trim_end_matches('.');
         let looks_path = w.contains('/')
+            && w.chars().any(|c| c.is_ascii_alphanumeric())
             && !w.starts_with("http")
             && w.rsplit('/')
                 .next()
@@ -1137,6 +1154,7 @@ pub fn named_files(desc: &str) -> Vec<String> {
                 .all(|c| c.is_ascii_alphanumeric() || "/._-[]".contains(c));
         let looks_file = !w.contains('/')
             && w.contains('.')
+            && !NAMED_LIKE_FILES.contains(&w.to_ascii_lowercase().as_str())
             && [
                 ".ts", ".tsx", ".js", ".jsx", ".rs", ".py", ".go", ".rb", ".java", ".kt", ".css",
                 ".html", ".sql", ".md", ".json", ".yml", ".yaml",
@@ -1207,7 +1225,11 @@ pub fn kind_of(t: &TicketFacts) -> String {
     match t.issue_type.trim().to_ascii_lowercase().as_str() {
         "bug" => "bug fixes".into(),
         "" => "tickets like this".into(),
-        other => format!("{other}s"),
+        other if other.ends_with('s') => other.into(),
+        other => match other.strip_suffix('y') {
+            Some(stem) => format!("{stem}ies"),
+            None => format!("{other}s"),
+        },
     }
 }
 
@@ -1422,6 +1444,61 @@ pub fn review_turnaround(
     }
     let n = waits.len();
     crate::pr_history::percentile(&waits, 50).map(|m| (m, n))
+}
+
+/// The same wait for everyone a review was asked of, as one number with
+/// nobody named: the team's median beside your own. `None` under
+/// [`TEAM_REVIEWS_MIN`] reviews, which say nothing about a team.
+pub fn team_review_time(
+    logs: &[(
+        Vec<crate::pr_record::RequestEvent>,
+        Vec<crate::pr_record::ReviewEvent>,
+    )],
+    now: i64,
+) -> Option<(i64, usize)> {
+    let since = now - TURNAROUND_DAYS * 86_400;
+    let name = |w: &str| w.trim_start_matches('@').to_ascii_lowercase();
+    let mut waits: Vec<i64> = Vec::new();
+    for (requests, reviews) in logs {
+        for r in requests.iter().filter(|r| r.at >= since) {
+            let first = reviews
+                .iter()
+                .filter(|v| v.human && name(&v.who) == name(&r.who) && v.at >= r.at)
+                .map(|v| v.at)
+                .min();
+            if let Some(at) = first {
+                if r.removed_at == 0 || r.removed_at >= at {
+                    waits.push(at - r.at);
+                }
+            }
+        }
+    }
+    let n = waits.len();
+    (n >= TEAM_REVIEWS_MIN)
+        .then(|| crate::pr_history::percentile(&waits, 50).map(|m| (m, n)))
+        .flatten()
+}
+
+/// The fewest reviews the team's own time is said from.
+pub const TEAM_REVIEWS_MIN: usize = 5;
+
+/// How long a change of this many lines takes to read, about.
+pub fn review_minutes(lines: u32) -> u32 {
+    (lines / 10).clamp(5, 60)
+}
+
+/// [`review_minutes`] in words. The estimate stops at an hour, so a longer
+/// change is "over an hour", never "60 min" whatever its size.
+pub fn review_effort(lines: u32) -> String {
+    let time = match review_minutes(lines) {
+        m if m < 60 => format!("about {m} min"),
+        _ if lines > 600 => "over an hour".into(),
+        _ => "about an hour".into(),
+    };
+    format!(
+        "{lines} {}, {time}",
+        if lines == 1 { "line" } else { "lines" }
+    )
 }
 
 // ── Suggestions ─────────────────────────────────────────────────────────────
@@ -2538,6 +2615,41 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_a_route_at_a_sentences_end_or_a_product_name_is_not_a_file() {
+        assert!(named_files("Moves yes / no answers to Next.js and Node.js").is_empty());
+        assert!(named_files("Drop the old path through /queue/alerts-channel.").is_empty());
+        assert_eq!(
+            named_files("Edit web/src/cart.ts."),
+            vec!["web/src/cart.ts".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_long_review_is_over_an_hour_and_never_60_min() {
+        assert_eq!(review_effort(1), "1 line, about 5 min");
+        assert_eq!(review_effort(240), "240 lines, about 24 min");
+        assert_eq!(review_effort(600), "600 lines, about an hour");
+        assert_eq!(review_effort(1200), "1200 lines, over an hour");
+    }
+
+    #[test]
+    fn kinds_of_ticket_read_as_plurals() {
+        for (kind, words) in [
+            ("Story", "stories"),
+            ("Task", "tasks"),
+            ("Sales", "sales"),
+            ("Bug", "bug fixes"),
+        ] {
+            let t = TicketFacts {
+                title: "Do the thing".into(),
+                issue_type: kind.into(),
+                ..Default::default()
+            };
+            assert_eq!(kind_of(&t), words);
+        }
+    }
+
+    #[test]
     fn files_and_criteria_are_read_from_the_words() {
         assert_eq!(
             named_files("Change `SavedCartsList` in web/src/carts/SavedCartsList.tsx and README.md, see https://example.com/a/b.html"),
@@ -2691,6 +2803,20 @@ mod tests {
         ];
         assert_eq!(review_turnaround(&logs, "dana", NOW), Some((5 * 3600, 3)));
         assert_eq!(review_turnaround(&logs, "jun", NOW), None);
+        // The team: everyone asked, never a bot, and only over enough reviews.
+        assert_eq!(team_review_time(&logs, NOW), None);
+        let mut more = logs;
+        more.push((
+            vec![req("mara", NOW - day, 0), req("coderhelm", NOW - day, 0)],
+            vec![
+                rev("mara", NOW - day + 7200),
+                crate::pr_record::ReviewEvent {
+                    human: false,
+                    ..rev("coderhelm", NOW - day + 5)
+                },
+            ],
+        ));
+        assert_eq!(team_review_time(&more, NOW), Some((7200, 5)));
     }
 
     fn sug(key: &str, basis: &str) -> Suggestion {

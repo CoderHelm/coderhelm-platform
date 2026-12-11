@@ -489,6 +489,8 @@ pub mod ticket_comments;
 /// What a person answered on the ticket is a decision in every run on it; a
 /// description never lists an answered item as pending.
 pub mod ticket_decisions;
+/// Where one ticket stands, worked out one way for every page.
+pub mod ticket_stage;
 /// A ticket's comments as CoderHelm read them, and whether its work is done.
 pub mod ticket_state;
 /// A team's monthly token limits: new tokens, cache read, cache write.

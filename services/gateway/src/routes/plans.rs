@@ -155,6 +155,51 @@ pub async fn list_plans(
     }))
 }
 
+/// The team's newest plans as they are kept, deriving nothing again (For
+/// you's first answer).
+pub(crate) async fn newest(
+    state: &AppState,
+    team_id: &str,
+    limit: usize,
+) -> Result<Vec<Plan>, StatusCode> {
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut start = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.plans_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
+            .expression_attribute_values(":pk", attr_s(team_id))
+            .expression_attribute_values(":prefix", attr_s("PLAN#"))
+            .scan_index_forward(false)
+            .limit(100)
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| {
+                error!("Failed to query plans: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        for item in page.items() {
+            let sk = item
+                .get("sk")
+                .and_then(|v| v.as_s().ok())
+                .map_or("", String::as_str);
+            if is_plan_row(sk) {
+                plans.push(plan_of(item));
+            }
+            if plans.len() >= limit {
+                return Ok(plans);
+            }
+        }
+        start = page.last_evaluated_key().cloned();
+        if start.is_none() {
+            return Ok(plans);
+        }
+    }
+}
+
 /// Plans the list derives again per page, at most.
 const LIST_REFRESHES: usize = 8;
 /// An open plan last derived this long ago is derived again by the list.
@@ -916,6 +961,7 @@ pub async fn delete_plan(
             })?;
     }
 
+    super::foryou_decisions::decided(&state, &claims).await;
     Ok(StatusCode::OK)
 }
 
@@ -1261,6 +1307,7 @@ pub async fn approve_task(
 
     info!(plan_id, task_id, "Task approved and dispatched to worker");
     refresh_plan(&state, &claims.team_id, &plan_id).await;
+    super::foryou_decisions::decided(&state, &claims).await;
 
     Ok(Json(json!({ "dispatched": true, "task_id": task_id })))
 }
@@ -1609,6 +1656,7 @@ pub async fn approve_all_and_execute(
     )
     .await;
     refresh_plan(&state, &claims.team_id, &plan_id).await;
+    super::foryou_decisions::decided(&state, &claims).await;
 
     Ok(Json(PlanExecution {
         status: "executing".into(),
@@ -1782,6 +1830,7 @@ pub async fn execute_plan(
     mark_plan_running(&state, &claims, &plan_id, &now).await;
     start_tasks(&state, &claims, &plan_id, &ids).await?;
     refresh_plan(&state, &claims.team_id, &plan_id).await;
+    super::foryou_decisions::decided(&state, &claims).await;
 
     Ok(Json(json!({
         "status": "executing",
@@ -1851,7 +1900,7 @@ fn task_from_item(
 }
 
 /// A plan.
-#[derive(serde::Serialize, utoipa::ToSchema)]
+#[derive(Default, serde::Serialize, utoipa::ToSchema)]
 pub struct Plan {
     /// The plan's id.
     #[schema(example = "01JB8V0K3M5P7R9T1W3Y5A7C9E")]

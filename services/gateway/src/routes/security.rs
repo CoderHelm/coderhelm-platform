@@ -1234,6 +1234,7 @@ pub async fn dismiss(
     save_finding(&state, &claims.team_id, &f, &st)
         .await
         .map_err(code)?;
+    super::foryou_decisions::decided(&state, &claims).await;
     let synced = sync_alert(
         &state,
         &claims.team_id,
@@ -1285,6 +1286,7 @@ pub async fn reopen(
     f.dismissed = None;
     f.updated_at = chrono::Utc::now().to_rfc3339();
     save_finding(&state, &claims.team_id, &f, &st).await?;
+    super::foryou_decisions::decided(&state, &claims).await;
     let synced =
         was_dismissed && sync_alert(&state, &claims.team_id, &f, &json!({ "state": "open" })).await;
     add_event(
@@ -1629,6 +1631,7 @@ pub async fn fix(
             .collect::<Vec<()>>()
             .await;
     }
+    super::foryou_decisions::decided(&state, &claims).await;
     info!(team = %claims.team_id, by = %claims.email, started = started.len(), queued = queued.len(), skipped = skipped.len(), by_filter = selection.by_filter, findings = selection.ids.len(), raise = body.raise_limit, "Security fix PRs requested");
     let runs_today = get_item(&state, &claims.team_id, &format!("SECRUNS#{day}"))
         .await

@@ -106,7 +106,8 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
   "stats": {
     "waiting_on_you": {"count": 6, "oldest": {"where": "acme/web#482", "since": "..."}},
     "waiting_on_others": {"count": 3, "longest": {"where": "acme/api#477", "since": "..."}},
-    "review_turnaround": {"median_secs": 15000, "reviews": 9, "days": 28}
+    "review_turnaround": {"median_secs": 15000, "reviews": 9, "days": 28},
+    "team_review": {"median_secs": 21000, "reviews": 34, "days": 28}
   },
   "suggestions": [Suggestion],
   "suggestion_summary": {"count": 3, "kinds": [{"kind": "give", "count": 2, "text": "2 tickets CoderHelm can take"}], "top": [], "batch": {"kind": "give", "keys": ["WEB-42", "ENG-142"], "text": "Give both to CoderHelm"}},
@@ -114,17 +115,22 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
   "accounts": {"github": {"state": "linked", "login": "dana-ortiz"}, "jira": {"state": "linked|not_linked|not_connected", "name": "Dana Ortiz", "suggestion": null}},
   "prefs": {"layout": {"order": [], "rail": [], "hidden": [], "landing": ""}, "muted_kinds": []},
   "synced_at": "...",
+  "decisions_read": {"plans": true, "security": true},
   "sources": [{"name": "Jira", "read": "ok|failed|off|old", "detail": ""}]
 }
 ```
 
-`NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|wait|approval|not_requested`), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`.
+`NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|security|wait|approval|not_requested`), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`, `size {lines, minutes}` (a pull request you are asked to review: its changed lines and about how long they take to read).
+
+The team's plans that wait on a person and the security findings only a person can settle are rows of `needs.asks` (`foryou_decisions`: `plan:<id>`, `security:<id>`), counted and snoozed like the rest. Each list has 2.5 seconds; one that is slow or fails is false in `decisions_read`, and the dashboard then reads it from its own endpoint. Approving, starting or deleting a plan and fixing, dismissing or reopening a finding makes the person's page again.
+
+A run in `working` has `waiting_on_you` only when `needs.asks` holds its question. One that stopped for another reason, such as the team's token limit, reads "Paused" with why in `note`.
 
 `Ticket`: `key`, `title`, `url`, `status`, `status_category`, `points`, `type`, `repos`, `repo_source` (`label|ticket|history`), `fit {band, label, kind, why[], missing[], excluded}` (only on a ticket not started and not with CoderHelm), `delegated {run_id, status, stage, label, waiting_on_you, plan_first}` (`stage` `starting` or `not_started` before the run appears), `note`.
 
 `Suggestion`: `key`, `kind` (`give|review`), `target` (`ticket:ENG-142`, `pr:acme/billing#218`), `text`, `action`, `href`, `reason`, `evidence[] {text, href}`, `effect`, `effort`, `deadline`, `as_of`, `kind_words`, `dismiss_reasons[] {code, label, effect}`, `back_because`.
 
-The stats are the session's own; nothing else computes them, and no route reads another person's.
+The stats are the session's own; nothing else computes them, and no route reads another person's. `team_review` is the one number about others: the median wait of everyone asked for a review, naming nobody, and null under five reviews.
 
 ## Permissions
 
