@@ -20,13 +20,13 @@
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::pr_history::{Backfill, History};
-use common::pr_overview::{self, Input, Open, Sla};
 use common::pr_needs::Status;
+use common::pr_overview::{self, Input, Open, Sla};
 use common::pr_record::{self, Item, PrRecord, RequestEvent, ReviewEvent};
 use common::pr_view::{self, Joins};
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const NOW: i64 = 1_800_000_000;
 const H: i64 = 3_600;
@@ -278,7 +278,15 @@ fn nothing_a_person_reads_is_jargon() {
     strings(&o, "", &mut all);
     for (path, s) in all.iter().filter(|(p, _)| !p.ends_with("#key")) {
         let low = s.to_ascii_lowercase();
-        for w in ["p50", "p85", "p95", "cycle time", "stage", "scope", "percentile"] {
+        for w in [
+            "p50",
+            "p85",
+            "p95",
+            "cycle time",
+            "stage",
+            "scope",
+            "percentile",
+        ] {
             assert!(!low.contains(w), "{w} at {path}: {s}");
         }
     }

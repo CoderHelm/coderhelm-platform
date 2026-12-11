@@ -111,10 +111,7 @@ fn the_digest_and_nudges_are_off_until_turned_on_and_go_only_where_they_should()
         sent: 3,
         last_at: 0,
     };
-    assert_eq!(
-        nudge_due(&st, "review", 10, 3_600, 0, 10_000_000),
-        None
-    );
+    assert_eq!(nudge_due(&st, "review", 10, 3_600, 0, 10_000_000), None);
 }
 
 #[test]
