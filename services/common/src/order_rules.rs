@@ -528,6 +528,123 @@ pub async fn remove(store: &dyn RuleStore, team: &str, id: &str) -> Result<Rule,
     Err(RuleError::Conflict)
 }
 
+/// What [`change_start`] did, so it can be taken back ([`undo_start`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartChange {
+    pub added: Option<Rule>,
+    pub removed: Vec<Rule>,
+}
+
+/// Whether this rule can hold a ticket's first run back
+/// ([`blockers`] at [`Gate::Start`]).
+pub fn holds_start(r: &Rule) -> bool {
+    r.binding
+        && matches!(r.kind, RuleKind::StartAfter | RuleKind::AfterSprintOut)
+        && !matches!(r.source, Source::Plan | Source::ChangeWait)
+}
+
+/// Changes when `subject` may start, in one write: the rules in `drop` go and
+/// `after` is added. A refusal (a loop, a full store) changes nothing. Only
+/// rules that hold the ticket's start are dropped; an id that is another
+/// ticket's, or is gone already, is left alone. A rule that already says what
+/// `after` says stays and nothing is added beside it.
+pub async fn change_start(
+    store: &dyn RuleStore,
+    team: &str,
+    subject: &str,
+    after: Option<&Rule>,
+    drop: &[String],
+    sprint: &[String],
+) -> Result<StartChange, RuleError> {
+    for _ in 0..4 {
+        let snap = store.read(team).await.map_err(RuleError::Store)?;
+        let says_it = |r: &Rule| {
+            after.is_some_and(|a| {
+                holds_start(r)
+                    && r.subject_key == a.subject_key
+                    && r.kind == a.kind
+                    && r.object_key == a.object_key
+                    && r.condition == a.condition
+            })
+        };
+        let removed: Vec<Rule> = snap
+            .rules
+            .iter()
+            .filter(|r| {
+                r.subject_key == subject && holds_start(r) && drop.contains(&r.id) && !says_it(r)
+            })
+            .cloned()
+            .collect();
+        let added = after.filter(|_| !snap.rules.iter().any(says_it)).cloned();
+        if removed.is_empty() && added.is_none() {
+            return Ok(StartChange::default());
+        }
+        let mut all: Vec<Rule> = snap
+            .rules
+            .iter()
+            .filter(|r| !removed.iter().any(|g| g.id == r.id))
+            .cloned()
+            .collect();
+        if let Some(a) = &added {
+            all.retain(|r| r.id != a.id);
+            if all.len() >= MAX_RULES {
+                return Err(RuleError::TooMany);
+            }
+            all.push(a.clone());
+            if let Some(path) = find_cycle(&all, sprint) {
+                return Err(RuleError::Cycle(path));
+            }
+        }
+        let put: Vec<Rule> = added.iter().cloned().collect();
+        let ids: Vec<String> = removed.iter().map(|r| r.id.clone()).collect();
+        match store.write(team, snap.version, &put, &ids).await {
+            Ok(true) => return Ok(StartChange { added, removed }),
+            Ok(false) => continue,
+            Err(e) => return Err(RuleError::Store(e)),
+        }
+    }
+    Err(RuleError::Conflict)
+}
+
+/// Takes a [`change_start`] back: what it added goes, what it removed returns
+/// (except a rule someone's change since then would close a loop with).
+pub async fn undo_start(
+    store: &dyn RuleStore,
+    team: &str,
+    change: &StartChange,
+    sprint: &[String],
+) -> Result<(), RuleError> {
+    if *change == StartChange::default() {
+        return Ok(());
+    }
+    for _ in 0..4 {
+        let snap = store.read(team).await.map_err(RuleError::Store)?;
+        let gone: Vec<String> = change.added.iter().map(|r| r.id.clone()).collect();
+        let mut all: Vec<Rule> = snap
+            .rules
+            .iter()
+            .filter(|r| !gone.contains(&r.id))
+            .cloned()
+            .collect();
+        let mut put: Vec<Rule> = Vec::new();
+        for r in &change.removed {
+            let mut trial = all.clone();
+            trial.retain(|x| x.id != r.id);
+            trial.push(r.clone());
+            if find_cycle(&trial, sprint).is_none() {
+                all = trial;
+                put.push(r.clone());
+            }
+        }
+        match store.write(team, snap.version, &put, &gone).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => continue,
+            Err(e) => return Err(RuleError::Store(e)),
+        }
+    }
+    Err(RuleError::Conflict)
+}
+
 /// Replaces the rules of one source that a read of that source is the truth
 /// for (plan tasks of one plan, Jira links): `keep` are the rules it says
 /// exist now, and every stored rule of `source` for which `scope` is true and
@@ -777,6 +894,9 @@ pub struct Blocker {
     pub rule_id: String,
     pub text: String,
     pub object_key: Option<String>,
+    /// What it waits for, to follow "Waiting for" ([`waits_for`]).
+    #[serde(default)]
+    pub waits_for: String,
     pub met: Tri,
 }
 
@@ -792,7 +912,7 @@ pub fn blockers(rules: &[Rule], subject: &str, gate: Gate, ctx: &Ctx) -> Vec<Blo
         // work which is nothing yet.
         .filter(|r| !matches!(r.source, Source::Plan | Source::ChangeWait))
         .filter(|r| match gate {
-            Gate::Start => matches!(r.kind, RuleKind::StartAfter | RuleKind::AfterSprintOut),
+            Gate::Start => holds_start(r),
             Gate::Merge => r.kind == RuleKind::DeployAfter,
         })
         .filter_map(|r| {
@@ -801,16 +921,20 @@ pub fn blockers(rules: &[Rule], subject: &str, gate: Gate, ctx: &Ctx) -> Vec<Blo
                 rule_id: r.id.clone(),
                 text: blocker_text(r, &met),
                 object_key: r.object_key.clone(),
+                waits_for: waits_for(r),
                 met,
             })
         })
         .collect()
 }
 
-fn blocker_text(r: &Rule, met: &Tri) -> String {
-    let base = match r.kind {
-        RuleKind::StartAfter => format!(
-            "Waits on {} to {}",
+/// What a start rule waits for, to follow "Waiting for": "ACME-9 to merge",
+/// "ACME-9 to reach staging", "the rest of the sprint to be out".
+pub fn waits_for(r: &Rule) -> String {
+    match r.kind {
+        RuleKind::AfterSprintOut => "the rest of the sprint to be out".to_string(),
+        _ => format!(
+            "{} to {}",
             r.object_key.as_deref().unwrap_or(""),
             match r.condition.unwrap_or(Condition::Merged) {
                 Condition::Merged => "merge",
@@ -818,6 +942,12 @@ fn blocker_text(r: &Rule, met: &Tri) -> String {
                 Condition::InProduction => "reach production",
             }
         ),
+    }
+}
+
+fn blocker_text(r: &Rule, met: &Tri) -> String {
+    let base = match r.kind {
+        RuleKind::StartAfter => format!("Waits on {}", waits_for(r)),
         RuleKind::DeployAfter => format!(
             "Held until {} is {}",
             r.object_key.as_deref().unwrap_or(""),
@@ -1729,5 +1859,64 @@ mod tests {
             remove(&store, T, &r.id).await.unwrap_err(),
             RuleError::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn when_a_ticket_starts_is_changed_in_one_write_and_can_be_taken_back() {
+        let store = MemoryRules::default();
+        let old = person(&draft("ACME-12", RuleKind::StartAfter, Some("ACME-7")));
+        let other = person(&draft("ACME-20", RuleKind::StartAfter, Some("ACME-7")));
+        add(&store, T, old.clone(), &[]).await.unwrap();
+        add(&store, T, other.clone(), &[]).await.unwrap();
+        let new = person(&draft("ACME-12", RuleKind::StartAfter, Some("ACME-9")));
+        // Another ticket's rule is never dropped, even when it is asked.
+        let drop = [old.id.clone(), other.id.clone(), "gone".to_string()];
+        let change = change_start(&store, T, "ACME-12", Some(&new), &drop, &[])
+            .await
+            .unwrap();
+        assert_eq!(change.added.as_ref().map(|r| &r.id), Some(&new.id));
+        assert_eq!(change.removed, vec![old.clone()]);
+        let ids =
+            |s: &MemoryRules| -> BTreeSet<String> { s.all(T).into_iter().map(|r| r.id).collect() };
+        assert_eq!(ids(&store), [new.id.clone(), other.id.clone()].into());
+        // The same thing asked again adds nothing beside it, whoever wrote it.
+        let again = change_start(&store, T, "ACME-12", Some(&new), &[], &[])
+            .await
+            .unwrap();
+        assert_eq!(again, StartChange::default());
+        undo_start(&store, T, &change, &[]).await.unwrap();
+        assert_eq!(ids(&store), [old.id, other.id].into());
+    }
+
+    #[tokio::test]
+    async fn a_start_change_that_closes_a_loop_changes_nothing() {
+        let store = MemoryRules::default();
+        let old = person(&draft("ACME-12", RuleKind::StartAfter, Some("ACME-7")));
+        let back = person(&draft("ACME-9", RuleKind::StartAfter, Some("ACME-12")));
+        add(&store, T, old.clone(), &[]).await.unwrap();
+        add(&store, T, back, &[]).await.unwrap();
+        let new = person(&draft("ACME-12", RuleKind::StartAfter, Some("ACME-9")));
+        let before = store.all(T);
+        let e = change_start(&store, T, "ACME-12", Some(&new), &[old.id], &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(e, RuleError::Cycle(_)), "{e:?}");
+        assert_eq!(store.all(T), before, "the old rule still holds");
+    }
+
+    #[tokio::test]
+    async fn a_plans_order_is_not_dropped_by_a_start_change() {
+        let store = MemoryRules::default();
+        let tasks = vec![
+            ("t1".to_string(), "ACME-1".to_string(), String::new()),
+            ("t2".to_string(), "ACME-2".to_string(), "t1".to_string()),
+        ];
+        let plan = plan_rules("p1", "Plan", &tasks, 1).remove(0);
+        add(&store, T, plan.clone(), &[]).await.unwrap();
+        let change = change_start(&store, T, "ACME-2", None, &[plan.id], &[])
+            .await
+            .unwrap();
+        assert_eq!(change, StartChange::default());
+        assert_eq!(store.all(T).len(), 1);
     }
 }

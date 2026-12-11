@@ -463,14 +463,17 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "for_you_give",
         title: "For you: give a ticket",
-        description: "Gives one of the person's own sprint tickets to CoderHelm, as Give to CoderHelm does on For you. The ticket must be assigned to them, and their Jira account must be linked.",
+        description: "Gives one of the person's own sprint tickets to CoderHelm, as Give to CoderHelm does on For you. The ticket must be assigned to them, and their Jira account must be linked. With start_after, CoderHelm waits for that ticket and then starts by itself; with start_now, the order rules that hold the ticket are removed. With neither, the order already set stands.",
         write: true,
         handlers: &["foryou_give::give"],
         schema: || {
             obj(
                 json!({
                     "key": { "type": "string", "description": "The ticket key." },
-                    "plan_first": { "type": "boolean", "description": "Draft a plan and wait for a yes before any code." }
+                    "plan_first": { "type": "boolean", "description": "Draft a plan and wait for a yes before any code." },
+                    "start_after": { "type": "string", "description": "Start only after this ticket, such as ACME-9." },
+                    "condition": { "type": "string", "enum": ["merged", "on_staging", "in_production"], "description": "How far start_after must get first: merged (default), on_staging or in_production." },
+                    "start_now": { "type": "boolean", "description": "Start now, removing the order rules that hold it. Not with start_after." }
                 }),
                 &["key"],
             )
@@ -1149,15 +1152,17 @@ async fn course_suggestion(api: &McpApi, c: &McpCaller, args: &Value, verb: &str
 
 async fn for_you_give(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     let key = arg(args, "key").ok_or("Give key.")?;
-    call(
-        api,
-        c,
-        Method::POST,
-        "/api/foryou/give",
-        Some(json!({ "key": key, "plan_first": args["plan_first"].as_bool().unwrap_or(false) })),
-    )
-    .await
-    .map_err(from_call)
+    let mut body = json!({
+        "key": key,
+        "plan_first": args["plan_first"].as_bool().unwrap_or(false),
+        "start_now": args["start_now"].as_bool().unwrap_or(false),
+    });
+    if let Some(ticket) = arg(args, "start_after") {
+        body["start_after"] = json!({ "ticket": ticket, "condition": arg(args, "condition") });
+    }
+    call(api, c, Method::POST, "/api/foryou/give", Some(body))
+        .await
+        .map_err(from_call)
 }
 
 async fn for_you_nudge(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {

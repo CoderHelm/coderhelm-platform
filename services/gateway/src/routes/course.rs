@@ -492,9 +492,17 @@ fn raw_of(v: &Value) -> RawItem {
 
 // ── GitHub's compare, through the team's installation ───────────────────────
 
-struct GatewayCompare<'a> {
+pub(super) struct GatewayCompare<'a> {
     state: &'a AppState,
     token: Option<String>,
+}
+
+/// GitHub's compare as the team's connection.
+pub(super) async fn compare<'a>(state: &'a AppState, team: &str) -> GatewayCompare<'a> {
+    GatewayCompare {
+        state,
+        token: super::brain::github_token(state, team).await,
+    }
 }
 
 #[async_trait::async_trait]
@@ -525,7 +533,7 @@ fn facts(state: &AppState) -> DynamoFacts {
     super::course_hooks::facts(state)
 }
 
-fn rules_store(state: &AppState) -> DynamoRules {
+pub(super) fn rules_store(state: &AppState) -> DynamoRules {
     DynamoRules {
         dynamo: state.dynamo.clone(),
         settings_table: state.config.settings_table_name.clone(),
@@ -586,6 +594,60 @@ const DISMISS_PREFIX: &str = "COURSE#DISMISS#";
 /// A Jira link whose rule a person removed while the link stays in Jira.
 const IGNORE_LINK_PREFIX: &str = "COURSE#IGNORELINK#";
 
+/// How long the link CoderHelm itself wrote for a rule that went is left
+/// unread: until no kept read of the sprint still shows it.
+const WRITTEN_LINK_IGNORED_SECS: i64 = 900;
+
+/// Leaves the Jira link behind a removed rule unread: for good when a person
+/// made the link in Jira (it stays there), for a while when CoderHelm wrote it
+/// (it is taken away, and a sprint read kept from before still shows it).
+pub(super) async fn ignore_link(state: &AppState, team: &str, rule: &Rule) {
+    let Some((id, until)) = ignored_link_of(rule, now()) else {
+        return;
+    };
+    let mut put = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(team.to_string()))
+        .item("sk", AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{id}")))
+        .item("at", AttributeValue::N(now().to_string()));
+    if let Some(until) = until {
+        put = put.item("until", AttributeValue::N(until.to_string()));
+    }
+    if let Err(e) = put.send().await {
+        warn!(error = %e, "Navigator: a removed rule's Jira link isn't ignored");
+    }
+}
+
+/// The link of this rule counts again.
+pub(super) async fn unignore_link(state: &AppState, team: &str, rule: &Rule) {
+    let Some((id, _)) = ignored_link_of(rule, 0) else {
+        return;
+    };
+    let _ = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(team.to_string()))
+        .key("sk", AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{id}")))
+        .send()
+        .await;
+}
+
+/// The id a rule's Jira link is read back as, and until when to leave it
+/// unread (`None`: for good). `None` when no link stands behind the rule.
+fn ignored_link_of(rule: &Rule, now: i64) -> Option<(String, Option<i64>)> {
+    if rule.source == Source::JiraLink {
+        return Some((rule.id.clone(), None));
+    }
+    if rule.kind != RuleKind::StartAfter {
+        return None;
+    }
+    let link = order_rules::from_jira_link(rule.object_key.as_deref()?, &rule.subject_key, now)?;
+    Some((link.id, Some(now + WRITTEN_LINK_IGNORED_SECS)))
+}
+
 /// Rule ids of Jira links whose rule a person removed.
 async fn ignored_links(state: &AppState, team: &str) -> BTreeSet<String> {
     let Ok(out) = state
@@ -600,8 +662,13 @@ async fn ignored_links(state: &AppState, team: &str) -> BTreeSet<String> {
     else {
         return BTreeSet::new();
     };
+    let t = now();
     out.items()
         .iter()
+        .filter(|i| {
+            let until = num(i, "until") as i64;
+            until == 0 || t < until
+        })
         .filter_map(|i| {
             st(i, "sk")
                 .strip_prefix(IGNORE_LINK_PREFIX)
@@ -1831,7 +1898,7 @@ fn nav_name(user: &str, key: &str) -> String {
 }
 
 /// Drops what is kept for a team, here and in the table, after a change.
-async fn forget_all(state: &AppState, team: &str) {
+pub(super) async fn forget_all(state: &AppState, team: &str) {
     forget_answers(team);
     super::foryou_cache::touch(state, team, &[super::foryou_cache::KIND_NAV], None, true).await;
 }
@@ -1923,7 +1990,7 @@ pub struct RuleBody {
     pub fallback_merged: bool,
 }
 
-fn rule_refusal(e: RuleError) -> Refusal {
+pub(super) fn rule_refusal(e: RuleError) -> Refusal {
     let code = match &e {
         RuleError::NotFound => StatusCode::NOT_FOUND,
         RuleError::Conflict => StatusCode::CONFLICT,
@@ -1951,7 +2018,7 @@ async fn jira_app(state: &AppState, team: &str) -> Option<super::chat_work_ticke
 /// Writes (or takes away) the Jira "blocks" link of a start-after rule, as the
 /// person: it needs their proven Jira link. Returns what the rule's `jira`
 /// field and the person's message say.
-async fn jira_link(
+pub(super) async fn jira_link(
     state: &AppState,
     claims: &Claims,
     rule: &Rule,
@@ -2081,6 +2148,22 @@ async fn finish_rule(
         added.jira_sync = jira;
     }
     let mut message = format!("Added: {}.", added.text());
+    if order_rules::holds_start(&added) {
+        use super::give_start::Where;
+        match super::give_start::run_of(state, team, &added.subject_key).await {
+            // Said as it is: the order decides when a run starts, and this
+            // one has.
+            Ok(Where::Started { .. }) => message.push_str(&format!(
+                " CoderHelm has already started {}, so this won't pause it.",
+                added.subject_key
+            )),
+            // A run already waiting reads the new rule at once.
+            Ok(Where::Held { .. }) => {
+                super::give_start::check_waiting(state, team).await;
+            }
+            _ => {}
+        }
+    }
     if !said.is_empty() {
         message.push(' ');
         message.push_str(&said);
@@ -2100,6 +2183,14 @@ async fn finish_rule(
     out["rule"] = rule_json;
     out["message"] = json!(message);
     Ok(out)
+}
+
+/// Whether the ticket's run is held by the order rules now.
+async fn waits_to_start(state: &AppState, team: &str, key: &str) -> bool {
+    matches!(
+        super::give_start::run_of(state, team, key).await,
+        Ok(super::give_start::Where::Held { .. })
+    )
 }
 
 pub async fn remove_rule_value(
@@ -2142,18 +2233,7 @@ pub async fn remove_rule_value(
         if !said.contains("removed") {
             // The link stays in Jira. A rule read from it is not read again.
             if rule.source == Source::JiraLink {
-                let _ = state
-                    .dynamo
-                    .put_item()
-                    .table_name(&state.config.settings_table_name)
-                    .item("pk", AttributeValue::S(team.to_string()))
-                    .item(
-                        "sk",
-                        AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{}", rule.id)),
-                    )
-                    .item("at", AttributeValue::N(now().to_string()))
-                    .send()
-                    .await;
+                ignore_link(state, team, &rule).await;
             }
             if !said.is_empty() {
                 said.push_str(" The Jira link stays: remove it in Jira.");
@@ -2163,6 +2243,15 @@ pub async fn remove_rule_value(
     let gone = order_rules::remove(&store, team, id)
         .await
         .map_err(rule_refusal)?;
+    // The link was taken away, but a sprint read kept from before still shows
+    // it: it isn't read back as a rule meanwhile.
+    if said.contains("removed") {
+        ignore_link(state, team, &gone).await;
+    }
+    // A run this rule held goes on now, not at the next merge.
+    if order_rules::holds_start(&gone) && waits_to_start(state, team, &gone.subject_key).await {
+        super::give_start::check_waiting(state, team).await;
+    }
     let mut message = format!("Removed: {}.", gone.text());
     if !said.is_empty() {
         message.push(' ');
@@ -2312,9 +2401,11 @@ pub async fn accept_value(
         }
         Accept::Give { ticket } => {
             let v = give_ticket(state, claims, &ticket, false).await?;
-            Ok(
-                json!({"done": true, "result": v, "message": format!("Given {ticket} to CoderHelm.")}),
-            )
+            // The give's own words: it may wait on the order.
+            let said = v["result"]["message"]
+                .as_str()
+                .map_or_else(|| format!("Given {ticket} to CoderHelm."), str::to_string);
+            Ok(json!({"done": true, "result": v, "message": said}))
         }
         Accept::DraftPlan { tickets } => {
             // A "Draft a plan first" run: CoderHelm writes the plan and its

@@ -866,6 +866,15 @@ fn item_json(input: &Input, it: &ItemFact, ctx: &Ctx, stuck: &[Stuck]) -> Value 
                 "rule_id": r.id,
                 "text": waits_text(r),
                 "met": blocker_met(r, ctx),
+                // Whether CoderHelm waits for it before it starts the ticket,
+                // and what for, to follow "Waiting for". A plan's task and a
+                // run's own wait are held by their own records.
+                "holds_start": order_rules::holds_start(r),
+                "waits_for": order_rules::waits_for(r),
+                "unknown_reason": match order_rules::evaluate(r, ctx) {
+                    Tri::Unknown(why) => json!(why),
+                    _ => Value::Null,
+                },
             })
         })
         .collect();
@@ -932,11 +941,17 @@ fn status_line(it: &ItemFact, waits: &[Value], stuck: &[Stuck]) -> String {
         Stage::Ready => "Ready to build".into(),
         Stage::Building => match it.runs.first() {
             Some(r) if r.state == "needs_input" => "CoderHelm is waiting for an answer".into(),
-            Some(r) if r.steps_total > 0 => {
+            Some(r) if r.steps_total > 0 && crate::ticket_stage::run_is_active(&r.state) => {
                 format!("Building: step {} of {}", r.step, r.steps_total)
             }
-            Some(_) => "CoderHelm is building it".into(),
-            None => "In progress in Jira".into(),
+            Some(r) if crate::ticket_stage::run_is_active(&r.state) => {
+                "CoderHelm is building it".into()
+            }
+            // Nothing of CoderHelm's is at work on it: Jira alone says so.
+            _ if !it.prs.is_empty() && it.prs.iter().all(|p| p.state == "closed") => {
+                "In progress in Jira; its last pull request was closed without merging".into()
+            }
+            _ => "In progress in Jira".into(),
         },
         Stage::InReview => match it.prs.iter().find(|p| p.state == "open") {
             Some(p) => format!(
@@ -1419,6 +1434,42 @@ mod tests {
         assert_eq!(two["waits_on"][0]["met"], false);
         assert_eq!(two["status_line"], "Waits on ACME-1 to merge");
         assert_eq!(v["rules"][0]["met"], false);
+        // What the page says once CoderHelm has the ticket.
+        assert_eq!(two["waits_on"][0]["waits_for"], "ACME-1 to merge");
+        assert_eq!(two["waits_on"][0]["holds_start"], true);
+        assert_eq!(two["waits_on"][0]["unknown_reason"], Value::Null);
+    }
+
+    #[test]
+    fn a_ticket_in_progress_says_what_is_really_at_work_on_it() {
+        let mut i = input(vec![raw("ACME-1", "indeterminate")]);
+        let line = |i: &Input| build(i, &NoBrain, NOW)["items"][0]["status_line"].clone();
+        let run = |ticket: &str, state: &str| RunIn {
+            ticket: ticket.into(),
+            fact: RunFact {
+                id: "run-1".into(),
+                state: state.into(),
+                step: 0,
+                steps_total: 0,
+                last_event_at: NOW - 60,
+                started_at: NOW - 600,
+                asked_at: 0,
+            },
+            repo: "acme/api".into(),
+            pr_number: 0,
+            pr_outcome: String::new(),
+            created_at: NOW - 600,
+            merged_at: 0,
+        };
+        assert_eq!(line(&i), "In progress in Jira");
+        i.prs = vec![pr("acme/api", 41, "closed", &["ACME-1"])];
+        let closed = "In progress in Jira; its last pull request was closed without merging";
+        assert_eq!(line(&i), closed);
+        // A run that ended is not building it.
+        i.runs = vec![run("ACME-1", "cancelled")];
+        assert_eq!(line(&i), closed);
+        i.runs = vec![run("ACME-1", "running")];
+        assert_eq!(line(&i), "CoderHelm is building it");
     }
 
     #[test]

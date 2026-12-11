@@ -465,6 +465,54 @@ fn a_suggestion_is_withdrawn_when_its_ticket_goes_to_coderhelm() {
     assert!(out["sprint"]["tickets"][0]["fit"].is_null());
 }
 
+#[test]
+fn a_ticket_given_to_start_after_another_says_what_it_waits_for() {
+    let mut r = reads();
+    r.sprint = Sprint::Ok(vec![ticket(
+        "BOOK-118",
+        "Fix the broken help link in the refund email",
+        GOOD,
+        1.0,
+        "new",
+        &["coderhelm:acme/web"],
+    )]);
+    let given = |at: i64| foryou::Given {
+        ticket: "BOOK-118".into(),
+        owner: "USER#dana".into(),
+        given_at: at,
+        waits_for: "BOOK-112 to merge".into(),
+        ..Default::default()
+    };
+    // Before its run is there.
+    r.given.insert("BOOK-118".into(), given(NOW - 10));
+    let out = page(&dana(), &[], &[], &r, &mut Prefs::default());
+    let d = &out["sprint"]["tickets"][0]["delegated"];
+    assert_eq!(d["label"], "Waiting for BOOK-112 to merge");
+    assert_eq!(d["waiting_for"]["what"], "BOOK-112 to merge");
+    // Then the run says it, on the ticket and under what CoderHelm has.
+    let mut run = dana_run("run-1");
+    for (k, v) in [
+        ("status", "awaiting_change"),
+        ("ticket_id", "BOOK-118"),
+        ("created_at", &iso(NOW).unwrap()),
+        (
+            "waiting_change",
+            r#"{"ticket":"BOOK-112","rule_id":"r1","waits_for":"BOOK-112 to reach staging"}"#,
+        ),
+    ] {
+        run.insert(k.into(), AttributeValue::S(v.into()));
+    }
+    r.runs = vec![run];
+    let out = page(&dana(), &[], &[], &r, &mut Prefs::default());
+    let d = &out["sprint"]["tickets"][0]["delegated"];
+    assert_eq!(d["run_id"], "run-1");
+    assert_eq!(d["label"], "Waiting for BOOK-112 to reach staging");
+    let w = &out["working"][0];
+    assert_eq!(w["stage_label"], "Waiting for BOOK-112 to reach staging");
+    assert_eq!(w["waiting_for"]["by_order"], true);
+    assert_eq!(w["waiting_on_you"], false);
+}
+
 fn rec(repo: &str, number: u64, author: &str, files: &[&str]) -> PrRecord {
     PrRecord {
         repo: repo.into(),

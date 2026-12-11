@@ -723,6 +723,33 @@ pub fn repo_hints(
     }
 }
 
+/// What a run that hasn't started coding waits for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Waiting {
+    /// To follow "Waiting for": "ACME-9 to merge".
+    pub what: String,
+    /// Held by the team's order, which a person can change; `false` when the
+    /// plan found the change it builds on isn't there yet.
+    pub by_order: bool,
+}
+
+/// What `item` waits for, when it waits for another ticket.
+pub fn waiting_of(item: &Item) -> Option<Waiting> {
+    if st(item, "status") != common::run_status::AWAITING_CHANGE {
+        return None;
+    }
+    let dep = common::change_wait::Dependency::from_json(st(item, common::change_wait::FIELD))
+        .unwrap_or_default();
+    Some(Waiting {
+        what: dep.waiting_for(),
+        by_order: !dep.rule_id.is_empty(),
+    })
+}
+
+fn waiting_label(w: &Waiting) -> String {
+    format!("Waiting for {}", w.what)
+}
+
 /// A run's stage on the page's bar.
 pub fn stage_of(item: &Item) -> (&'static str, String) {
     let status = st(item, "status");
@@ -1138,8 +1165,10 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             }
         }
         let status = st(r, "status");
+        let waits = waiting_of(r);
         let active = common::pr_view::RUN_ACTIVE.contains(&status)
-            || status == common::run_status::NEEDS_INPUT;
+            || status == common::run_status::NEEDS_INPUT
+            || waits.is_some();
         let given_to_me = reads.given.get(tk).is_some_and(|g| g.owner == v.user);
         if !active || !(needs::run_is_mine(r, &me_needs, &mine) || given_to_me) {
             continue;
@@ -1159,6 +1188,10 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 "It has no question for you. Open the run to see why it stopped.".into()
             };
         }
+        if let Some(w) = &waits {
+            stage_label = waiting_label(w);
+            note = "It starts by itself then. There is nothing to do.".into();
+        }
         let pr = st(r, "pr_url");
         working.push(json!({
             "run_id": id,
@@ -1169,6 +1202,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             "stage": stage,
             "stage_label": stage_label,
             "note": note,
+            "waiting_for": waits,
             "waiting_on_you": on_you,
             "plan_first": reads.given.get(tk).is_some_and(|g| g.plan_first),
             "owner": "you",
@@ -1188,10 +1222,14 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         let delegated = run.map(|r| {
             let (stage, label) = stage_of(r);
             let status = st(r, "status");
+            let waits = waiting_of(r);
             let done = !common::pr_view::RUN_ACTIVE.contains(&status)
-                && status != common::run_status::NEEDS_INPUT;
+                && status != common::run_status::NEEDS_INPUT
+                && waits.is_none();
             let on_you = stage == "waiting" && asked.contains(st(r, "run_id"));
-            let label = if stage == "waiting" && !on_you {
+            let label = if let Some(w) = &waits {
+                waiting_label(w)
+            } else if stage == "waiting" && !on_you {
                 "Paused".to_string()
             } else {
                 label
@@ -1201,6 +1239,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 "status": status,
                 "stage": if done { "done" } else { stage },
                 "label": if done { status.replace('_', " ") } else { label },
+                "waiting_for": waits,
                 "waiting_on_you": on_you,
                 "plan_first": given.is_some_and(|g| g.plan_first),
             })
@@ -1210,18 +1249,31 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             .filter(|g| run.is_none_or(|r| parse_time(st(r, "created_at")) < g.given_at))
             .map(|g| {
                 let late = now - g.given_at > 180;
+                // Given to start after another ticket: said from the give on,
+                // before there is a run to say it.
+                let waits = (!late && !g.waits_for.is_empty()).then(|| Waiting {
+                    what: g.waits_for.clone(),
+                    by_order: true,
+                });
                 json!({
                     "run_id": Value::Null,
                     "status": if late { "not_started" } else { "starting" },
                     "stage": if late { "not_started" } else { "starting" },
-                    "label": if late { "Not started yet" } else { "Starting" },
+                    "label": match &waits {
+                        Some(w) => waiting_label(w),
+                        None if late => "Not started yet".to_string(),
+                        None => "Starting".to_string(),
+                    },
+                    "waiting_for": waits,
                     "waiting_on_you": false,
                     "plan_first": g.plan_first,
                 })
             });
         let active_run = run.is_some_and(|r| {
             let s = st(r, "status");
-            common::pr_view::RUN_ACTIVE.contains(&s) || s == common::run_status::NEEDS_INPUT
+            common::pr_view::RUN_ACTIVE.contains(&s)
+                || s == common::run_status::NEEDS_INPUT
+                || s == common::run_status::AWAITING_CHANGE
         });
         let delegated = if starting.is_some() && !active_run {
             starting
