@@ -36,6 +36,7 @@ pub mod ledger;
 pub mod lessons;
 pub mod mapping;
 pub mod models;
+pub mod progress;
 pub mod score;
 pub mod store;
 pub mod strategies;

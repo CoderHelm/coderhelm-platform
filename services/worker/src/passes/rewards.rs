@@ -174,6 +174,21 @@ pub fn coder_arm_of(run: &Item) -> String {
 
 /// The agent a run's strategy and outcomes are kept under: the coder, or
 /// the coder-family agent the run was started as.
+/// The strategy a run's planner or follow-up work is credited under. A run
+/// saves it (`earned_<agent>`) since strategies were picked per run; every
+/// ticket run is planned, so a run from before that planned with the
+/// standard way and its plan's outcome is the planner's too. Follow-up work
+/// may not have happened at all, so it is credited only when saved.
+pub fn planner_strategy_of(agent: &str, saved: &str) -> String {
+    if !saved.is_empty() {
+        return saved.to_string();
+    }
+    if agent == rev::AGENT_PLANNER {
+        return common::rewards::strategies::PLANNER_ARMS[0].key.to_string();
+    }
+    String::new()
+}
+
 pub fn earned_agent_of(run: &Item) -> String {
     match gs(run, "earned_agent") {
         a if !a.is_empty() => a,
@@ -458,7 +473,7 @@ pub async fn score_outcome(
         // The planner and follow-up work that shaped this run: their own
         // outcomes, from the same pull request, under their own strategies.
         for agent in [rev::AGENT_PLANNER, rev::AGENT_FEEDBACK] {
-            let strategy = gs(&run, &format!("earned_{agent}"));
+            let strategy = planner_strategy_of(agent, &gs(&run, &format!("earned_{agent}")));
             if strategy.is_empty() {
                 continue;
             }
@@ -1459,6 +1474,21 @@ mod tests {
     /// A coder run from pick to the health page: the bandit's arm is noted on
     /// the run, read back when its PR closes, carried by every outcome event,
     /// and counted by the health page as one credited PR of one expected.
+    #[test]
+    fn a_run_from_before_per_run_strategies_still_credits_its_planner() {
+        assert_eq!(
+            planner_strategy_of(rev::AGENT_PLANNER, "fewest_tasks"),
+            "fewest_tasks"
+        );
+        assert_eq!(planner_strategy_of(rev::AGENT_PLANNER, ""), "standard");
+        // Follow-up work may never have run: only a saved one is credited.
+        assert_eq!(planner_strategy_of(rev::AGENT_FEEDBACK, ""), "");
+        assert_eq!(
+            planner_strategy_of(rev::AGENT_FEEDBACK, "read_first"),
+            "read_first"
+        );
+    }
+
     #[test]
     fn a_coder_run_feeds_its_variant_from_pick_to_health() {
         use aws_sdk_dynamodb::types::AttributeValue as A;

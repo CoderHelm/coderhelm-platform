@@ -47,8 +47,11 @@ pub fn repo_filter(raw: Option<&str>) -> Result<String, StatusCode> {
     }
 }
 
+/// The period the page reads, in days: up to the events' whole life
+/// (`event::KEEP_DAYS`, a little over a year).
 pub fn days_of(raw: Option<u32>) -> u32 {
-    raw.unwrap_or(30).clamp(1, 180)
+    raw.unwrap_or(30)
+        .clamp(1, common::rewards::event::KEEP_DAYS as u32)
 }
 
 /// GET /api/learning — rewards, calibration, changes, examples and variants.
@@ -61,9 +64,19 @@ pub async fn get_learning(
     let days = days_of(q.days);
     let team = claims.team_id.as_str();
     let st = store(&state);
-    let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+    let now = chrono::Utc::now();
+    let since = (now - chrono::Duration::days(days as i64)).to_rfc3339();
+    // The period before, of the same length, for "better or worse than
+    // before" (`progress::outcomes`).
+    let before_since = (now - chrono::Duration::days(2 * days as i64)).to_rfc3339();
     let weights = st.weights(team).await;
-    let events = st.events_since(team, &since).await.map_err(internal)?;
+    let read = st
+        .events_since(team, &before_since)
+        .await
+        .map_err(internal)?;
+    let (events, earlier): (Vec<_>, Vec<_>) = read
+        .into_iter()
+        .partition(|e| e.at.as_str() >= since.as_str());
     let categories = st.all_categories(team).await.map_err(internal)?;
     let changes = st.changes(team).await.map_err(internal)?;
     let exemplars = st
@@ -83,7 +96,7 @@ pub async fn get_learning(
     }
     // Custom roles included: whoever holds the "learning" capability.
     let can_manage = claims.holder().holds("learning");
-    Ok(Json(summary::build(&summary::Inputs {
+    let mut page = summary::build(&summary::Inputs {
         team_id: team,
         days,
         repo: &repo,
@@ -94,7 +107,26 @@ pub async fn get_learning(
         changes: &changes,
         exemplars: &exemplars,
         arms: &arms,
-    })))
+    });
+    add_progress(&mut page, team, &repo, &events, &earlier, &weights);
+    Ok(Json(page))
+}
+
+/// The page's plain figures (`common::rewards::progress`), added beside the
+/// older fields so an older dashboard keeps working.
+pub fn add_progress(
+    page: &mut Value,
+    team: &str,
+    repo: &str,
+    events: &[common::rewards::RewardEvent],
+    earlier: &[common::rewards::RewardEvent],
+    w: &common::rewards::score::Weights,
+) {
+    use common::rewards::progress;
+    page["weekly"] = json!(progress::weekly(team, repo, events, w));
+    page["outcomes"] = json!(progress::outcomes(team, repo, events, earlier, w));
+    page["cost"] = json!(progress::cost(team, repo, events, w));
+    page["verdict_min"] = json!(progress::MIN_VERDICT);
 }
 
 /// Pages read per record kind for the health page (keys and a few fields
@@ -1076,6 +1108,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_page_gets_plain_figures_beside_the_old_ones() {
+        use common::rewards::{event::AGENT_REVIEWER, RewardEvent, RewardKind};
+        let w = common::rewards::score::Weights::defaults();
+        let now = vec![RewardEvent::new(
+            "TEAM#a",
+            RewardKind::FindingAccepted,
+            AGENT_REVIEWER,
+            "2026-12-08T00:00:00Z",
+            "1",
+        )
+        .with_repo("acme/web", 1)];
+        let mut page = json!({"totals": {"events": 1}});
+        add_progress(&mut page, "TEAM#a", "", &now, &[], &w);
+        assert_eq!(page["totals"]["events"], 1, "old fields stay");
+        assert_eq!(page["weekly"][0]["week"], "2026-12-07");
+        assert_eq!(page["outcomes"][0]["agent"], "all");
+        assert_eq!(page["outcomes"][1]["verdict"], "too_early");
+        assert_eq!(page["verdict_min"], 20);
+        assert!(page["cost"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn the_scorecard_window_is_bounded_and_zero_is_all_time() {
         assert_eq!(months_of(None), 3);
         assert_eq!(months_of(Some(0)), 0);
@@ -1224,7 +1278,8 @@ mod tests {
     fn days_are_bounded() {
         assert_eq!(days_of(None), 30);
         assert_eq!(days_of(Some(0)), 1);
-        assert_eq!(days_of(Some(9999)), 180);
+        assert_eq!(days_of(Some(9999)), 400);
+        assert_eq!(days_of(Some(365)), 365);
     }
 
     #[test]
