@@ -162,89 +162,194 @@ impl State {
     }
 }
 
-/// The six stages of the overview's strip, mutually exclusive, mapped from
-/// the state ([`stage_of`]).
+/// Where an open pull request is, in the words everyone reads: the overview,
+/// the list, the detail, For you, Chat, the API and the weekly summary. One
+/// per pull request, so the counts add up to the open total. Worked out from
+/// the [`State`] ([`status_of`]); [`Status::Forgotten`] also needs how long
+/// nobody has touched it ([`crate::pr_view::status_of_record`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Stage {
-    #[serde(rename = "draft")]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Nothing holds it: a person can merge it now.
+    Ready,
+    /// CoderHelm asked something and waits.
+    NeedsAnswer,
+    /// Someone has to review it.
+    Review,
+    /// A reviewer wants something changed, or a conversation settled.
+    Changes,
+    ChecksFailing,
+    Conflicts,
+    /// It merges after another pull request that is still open.
+    WaitingOnPr,
+    ChecksRunning,
+    /// CoderHelm is working on it now.
+    CoderHelm,
+    /// GitHub or CoderHelm merges it without anyone doing more.
+    Merging,
     Draft,
-    #[serde(rename = "first_review")]
-    FirstReview,
-    #[serde(rename = "in_review")]
-    InReview,
-    #[serde(rename = "blocked")]
-    Blocked,
-    #[serde(rename = "coderhelm_working")]
-    CoderHelmWorking,
-    #[serde(rename = "approved")]
-    Approved,
+    /// Nobody has touched it for a month and nothing is moving it.
+    Forgotten,
+    /// What GitHub says about it hasn't been read: said, never guessed.
+    Unknown,
 }
 
-/// Every stage, in the strip's order.
-pub const STAGES: &[Stage] = &[
-    Stage::Draft,
-    Stage::FirstReview,
-    Stage::InReview,
-    Stage::Blocked,
-    Stage::CoderHelmWorking,
-    Stage::Approved,
+/// Every status, the ones a person can act on first.
+pub const STATUSES: &[Status] = &[
+    Status::Ready,
+    Status::NeedsAnswer,
+    Status::Review,
+    Status::Changes,
+    Status::ChecksFailing,
+    Status::Conflicts,
+    Status::WaitingOnPr,
+    Status::ChecksRunning,
+    Status::CoderHelm,
+    Status::Merging,
+    Status::Draft,
+    Status::Forgotten,
+    Status::Unknown,
 ];
 
-impl Stage {
+impl Status {
     pub fn code(self) -> &'static str {
         match self {
-            Stage::Draft => "draft",
-            Stage::FirstReview => "first_review",
-            Stage::InReview => "in_review",
-            Stage::Blocked => "blocked",
-            Stage::CoderHelmWorking => "coderhelm_working",
-            Stage::Approved => "approved",
+            Status::Ready => "ready",
+            Status::NeedsAnswer => "needs_answer",
+            Status::Review => "review",
+            Status::Changes => "changes",
+            Status::ChecksFailing => "checks_failing",
+            Status::Conflicts => "conflicts",
+            Status::WaitingOnPr => "waiting_on_pr",
+            Status::ChecksRunning => "checks_running",
+            Status::CoderHelm => "coderhelm",
+            Status::Merging => "merging",
+            Status::Draft => "draft",
+            Status::Forgotten => "forgotten",
+            Status::Unknown => "unknown",
         }
     }
 
+    /// The one label of the state, wherever it is shown.
     pub fn label(self) -> &'static str {
         match self {
-            Stage::Draft => "Draft",
-            Stage::FirstReview => "Waiting for first review",
-            Stage::InReview => "In review",
-            Stage::Blocked => "Blocked",
-            Stage::CoderHelmWorking => "CoderHelm working",
-            Stage::Approved => "Approved, not merged",
+            Status::Ready => "Ready to merge",
+            Status::NeedsAnswer => "CoderHelm needs an answer",
+            Status::Review => "Waiting for a review",
+            Status::Changes => "Changes asked for",
+            Status::ChecksFailing => "Checks failing",
+            Status::Conflicts => "Has conflicts",
+            Status::WaitingOnPr => "Waiting on another pull request",
+            Status::ChecksRunning => "Checks running",
+            Status::CoderHelm => "CoderHelm is working on it",
+            Status::Merging => "Merging on its own",
+            Status::Draft => "Draft",
+            Status::Forgotten => "Forgotten",
+            Status::Unknown => "Not read yet",
         }
     }
 
-    pub fn from_code(code: &str) -> Option<Stage> {
-        STAGES.iter().copied().find(|s| s.code() == code)
+    pub fn from_code(code: &str) -> Option<Status> {
+        STATUSES.iter().copied().find(|s| s.code() == code)
+    }
+
+    /// Something has to be fixed or answered before it can go on.
+    pub fn is_stuck(self) -> bool {
+        matches!(
+            self,
+            Status::NeedsAnswer
+                | Status::Changes
+                | Status::ChecksFailing
+                | Status::Conflicts
+                | Status::WaitingOnPr
+        )
+    }
+
+    /// It moves without a person.
+    pub fn is_moving(self) -> bool {
+        matches!(
+            self,
+            Status::ChecksRunning | Status::CoderHelm | Status::Merging
+        )
+    }
+
+    /// The statuses an old `?stage=` link of the overview meant.
+    pub fn of_stage(stage: &str) -> Option<&'static [Status]> {
+        Some(match stage {
+            "draft" => &[Status::Draft],
+            "first_review" => &[Status::Review],
+            "in_review" => &[Status::Review, Status::Changes],
+            "blocked" => &[
+                Status::NeedsAnswer,
+                Status::ChecksFailing,
+                Status::Conflicts,
+                Status::WaitingOnPr,
+                Status::Unknown,
+            ],
+            "coderhelm_working" => &[Status::CoderHelm],
+            "approved" => &[Status::Ready, Status::Merging, Status::ChecksRunning],
+            _ => return None,
+        })
     }
 }
 
-/// The stage of an open pull request in `state`; `None` once it is merged
-/// or closed. `reviewed`: a person other than the author has reviewed it,
-/// which tells a first review from a later one. A pull request whose facts
-/// aren't known yet, and one that waits on a person's decision, are
-/// blocked.
-pub fn stage_of(state: State, reviewed: bool) -> Option<Stage> {
+/// A label inside a sentence: its first letter small, names kept.
+pub fn inline(label: &str) -> String {
+    let mut c = label.chars();
+    match c.next() {
+        Some(f) if !label.starts_with("CoderHelm") => {
+            f.to_lowercase().collect::<String>() + c.as_str()
+        }
+        _ => label.to_string(),
+    }
+}
+
+/// The status of an open pull request in `state` alone (a past state, from
+/// the change log); `None` once it is merged or closed. `merges_itself`:
+/// CoderHelm merges it when it is ready.
+pub fn status_of(state: State, merges_itself: bool) -> Option<Status> {
     Some(match state {
         State::Merged | State::Closed => return None,
-        State::Draft => Stage::Draft,
-        State::NeedsReviewer | State::NeedsReview if !reviewed => Stage::FirstReview,
-        State::NeedsReviewer
-        | State::NeedsReview
-        | State::ChangesRequested
-        | State::ReReview
-        | State::NeedsCodeOwner
-        | State::OpenThreads => Stage::InReview,
-        State::Conflicts
-        | State::ChecksFailing
-        | State::WaitingOnPr
-        | State::LeftQueue
-        | State::NeedsDecision
-        | State::Unknown => Stage::Blocked,
-        State::CoderHelmWorking => Stage::CoderHelmWorking,
-        State::InQueue | State::ChecksRunning | State::ReadyAutoMerge | State::ReadyToMerge => {
-            Stage::Approved
+        State::Draft => Status::Draft,
+        State::NeedsReviewer | State::NeedsReview | State::ReReview | State::NeedsCodeOwner => {
+            Status::Review
         }
+        State::ChangesRequested | State::OpenThreads => Status::Changes,
+        State::Conflicts => Status::Conflicts,
+        // Out of the merge queue: what it ran there failed.
+        State::ChecksFailing | State::LeftQueue => Status::ChecksFailing,
+        State::WaitingOnPr => Status::WaitingOnPr,
+        State::NeedsDecision => Status::NeedsAnswer,
+        State::CoderHelmWorking => Status::CoderHelm,
+        State::ChecksRunning => Status::ChecksRunning,
+        State::InQueue | State::ReadyAutoMerge => Status::Merging,
+        State::ReadyToMerge if merges_itself => Status::Merging,
+        State::ReadyToMerge => Status::Ready,
+        State::Unknown => Status::Unknown,
     })
+}
+
+impl Needs {
+    /// The plain status of this decision. A pull request out of the merge
+    /// queue is what put it out: its conflict, its failing checks, or
+    /// neither (someone took it out, and it can still be merged).
+    pub fn status(&self, f: &Facts) -> Option<Status> {
+        if self.state == State::LeftQueue {
+            let why = f.left_queue.as_deref().unwrap_or("").to_ascii_lowercase();
+            return Some(if f.conflict == Some(true) || why.contains("conflict") {
+                Status::Conflicts
+            } else if !f.checks.blocking().0.is_empty()
+                || ["fail", "check", "ci ", "timed out", "timeout"]
+                    .iter()
+                    .any(|w| why.contains(w))
+            {
+                Status::ChecksFailing
+            } else {
+                Status::Ready
+            });
+        }
+        status_of(self.state, self.turn == Turn::CoderHelm)
+    }
 }
 
 /// Who holds the next move.
@@ -306,7 +411,8 @@ impl Rule {
 }
 
 /// Who an actor in [`Next::from`] is: `coderhelm`, `ci`, `queue`,
-/// `nobody`, `person:<login>` or `team:<org>/<slug>`.
+/// `nobody`, `anyone` (a person has to, and the record names none),
+/// `person:<login>` or `team:<org>/<slug>`.
 pub fn person(login: &str) -> String {
     format!("person:{}", login.trim_start_matches('@'))
 }
@@ -314,6 +420,7 @@ pub const CODERHELM: &str = "coderhelm";
 pub const CI: &str = "ci";
 pub const QUEUE: &str = "queue";
 pub const NOBODY: &str = "nobody";
+pub const ANYONE: &str = "anyone";
 
 /// The next step: what, from whom, since when, and the rule's source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +646,7 @@ pub fn turn_of(from: &[String]) -> Turn {
         Turn::CoderHelm
     } else if from
         .iter()
-        .any(|f| f.starts_with("person:") || f.starts_with("team:"))
+        .any(|f| f == ANYONE || f.starts_with("person:") || f.starts_with("team:"))
     {
         Turn::Person
     } else {
@@ -570,26 +677,36 @@ fn need(state: State, text: String, from: Vec<String>, since: i64, rule: Option<
     }
 }
 
-/// The people a step is the author's: CoderHelm's when it wrote the pull
-/// request for someone, the author otherwise.
+/// Whether a login can act: a person, not CoderHelm and not another bot.
+fn can_act(login: &str) -> bool {
+    !login.is_empty() && !crate::pr_record::is_bot(login)
+}
+
+/// The person a step waits on when it is the author's: the author, or for
+/// CoderHelm's pull request the one who asked for it. A bot can't act, so a
+/// bot's pull request waits on anyone on the team; so does CoderHelm's once
+/// it isn't working on it (its work is [`State::CoderHelmWorking`]).
 fn author_from(f: &Facts) -> Vec<String> {
     if f.author_is_coderhelm {
-        return vec![CODERHELM.to_string()];
+        return match f.own.as_ref().map(|o| o.requester.as_str()) {
+            Some(r) if can_act(r) => vec![person(r)],
+            _ => vec![ANYONE.to_string()],
+        };
     }
     if f.author.is_empty() {
         vec![NOBODY.to_string()]
-    } else {
+    } else if can_act(&f.author) {
         vec![person(&f.author)]
+    } else {
+        vec![ANYONE.to_string()]
     }
 }
 
 fn author_words(f: &Facts) -> String {
-    if f.author_is_coderhelm {
-        "CoderHelm".to_string()
-    } else if f.author.is_empty() {
-        "the author".to_string()
-    } else {
-        format!("@{}", f.author)
+    match author_from(f).first().map(String::as_str) {
+        Some(ANYONE) => "someone on the team".to_string(),
+        Some(p) if p.starts_with("person:") => format!("@{}", p.trim_start_matches("person:")),
+        _ => "the author".to_string(),
     }
 }
 
@@ -721,9 +838,9 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
                 .into_iter()
                 .find(|p| !p.is_empty() && !p.contains("coderhelm"))
                 .map(|p| person(p))
-                .unwrap_or_else(|| NOBODY.to_string());
+                .unwrap_or_else(|| ANYONE.to_string());
             let rule = (stop.code == "approval").then_some(Rule::TeamRule);
-            let named = if who == NOBODY {
+            let named = if who == ANYONE {
                 String::new()
             } else {
                 format!(
@@ -788,14 +905,10 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
         } else {
             &f.base
         };
-        let tail = if f.author_is_coderhelm {
-            "CoderHelm merges the base in and resolves them".to_string()
-        } else {
-            format!(
-                "{} resolves them, or asks CoderHelm with `@coderhelm fix conflicts`",
-                author_words(f)
-            )
-        };
+        let tail = format!(
+            "{} resolves them, or asks CoderHelm with `@coderhelm fix conflicts`",
+            author_words(f)
+        );
         return need(
             State::Conflicts,
             format!("Conflicts with `{base}`: {tail}."),
@@ -806,14 +919,10 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
     }
     let (blocking, check_rule) = f.checks.blocking();
     if !blocking.is_empty() {
-        let tail = if f.author_is_coderhelm {
-            "CoderHelm fixes them".to_string()
-        } else {
-            format!(
-                "{} fixes them, or asks CoderHelm with `@coderhelm fix ci`",
-                author_words(f)
-            )
-        };
+        let tail = format!(
+            "{} fixes them, or asks CoderHelm with `@coderhelm fix ci`",
+            author_words(f)
+        );
         return need(
             State::ChecksFailing,
             format!(
@@ -1106,7 +1215,7 @@ fn from_standing(f: &Facts, own: &Own, s: Standing) -> Needs {
             requester
                 .clone()
                 .map(|p| vec![p])
-                .unwrap_or_else(|| vec![NOBODY.to_string()])
+                .unwrap_or_else(|| vec![ANYONE.to_string()])
         }
     };
     let ch = || vec![CODERHELM.to_string()];

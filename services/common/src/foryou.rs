@@ -1402,7 +1402,7 @@ pub const REVIEW_STATES: &[&str] = &[
 /// Where a row goes for `login`, from the row's own turn (decided by
 /// `pr_needs`, the same function the merge gates use).
 pub fn pr_group(row: &crate::pr_view::Row, login: &str) -> Option<PrGroup> {
-    if login.is_empty() || row.stage.is_none() {
+    if login.is_empty() || row.status.is_none() {
         return None;
     }
     let me = |l: &str| l.trim_start_matches('@').eq_ignore_ascii_case(login);
@@ -2697,7 +2697,7 @@ mod tests {
             updated_at: None,
             state: state.into(),
             state_label: String::new(),
-            stage: Some("in_review".into()),
+            status: Some("review".into()),
             ready_at: None,
             turn: turn.into(),
             next: crate::pr_view::NextOut {
@@ -2711,6 +2711,7 @@ mod tests {
             people: vec![],
             checks: Default::default(),
             reviews: Default::default(),
+            approval: Default::default(),
             conflict: None,
             open_threads: 0,
             labels: vec![],
@@ -2721,7 +2722,6 @@ mod tests {
             waiting_since: None,
             rank: (0, 0, 0),
             involves: vec![],
-            stale: false,
         }
     }
 

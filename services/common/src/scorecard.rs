@@ -574,7 +574,9 @@ pub fn row(c: &Counters) -> Value {
         "closed_unmerged": closed,
         "open": (opened - finished).max(0),
         "reverted": get("reverted"),
-        "merge_rate": ratio(merged, finished),
+        // No merge share here: these counters can't tell a dropped pull
+        // request from one replaced or cleaned up, and the merge rate is
+        // one definition (`crate::merge_rate`), on the pull requests page.
         "revert_rate": ratio(get("reverted"), merged),
         "human_edited": get("human_edited"),
         "human_edited_rate": ratio(get("human_edited"), merged),
@@ -1638,7 +1640,8 @@ mod tests {
         let v = view(&items, 0, "", now);
         assert_eq!(v["team"]["opened"], 12);
         assert_eq!(v["team"]["open"], 4);
-        assert_eq!(v["team"]["merge_rate"], 0.75);
+        assert!(v["team"].get("merge_rate").is_none());
+        assert_eq!(v["team"]["closed_unmerged"], 2);
         assert_eq!(v["team"]["human_edited_rate"], 0.5);
         assert_eq!(v["team"]["avg_review_rounds"], 1.5);
         assert_eq!(v["team"]["avg_hours_to_merge"], 2.0);
@@ -1649,7 +1652,6 @@ mod tests {
         // This month only: nothing finished, so no rate is made up.
         let v = view(&items, 1, "", now);
         assert_eq!(v["team"]["opened"], 2);
-        assert!(v["team"]["merge_rate"].is_null());
         assert!(v["team"]["avg_hours_to_merge"].is_null());
         assert!(v["team"]["median_hours_to_merge_at_most"].is_null());
         // Two months, one repository.

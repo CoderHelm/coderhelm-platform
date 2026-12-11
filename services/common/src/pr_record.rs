@@ -280,12 +280,19 @@ pub struct Span {
     pub who: String,
     pub state: String,
     pub from: i64,
-    /// The turn and the stage of the overview strip, for time in stage and
-    /// time waiting on a person.
+    /// Whose turn it was, for the time a person was waited on.
     #[serde(default)]
     pub turn: String,
-    #[serde(default)]
-    pub stage: String,
+}
+
+impl Span {
+    /// The plain status it was in (`pr_needs::Status`), from its state.
+    pub fn status(&self) -> Option<pr_needs::Status> {
+        pr_needs::status_of(
+            pr_needs::State::from_code(&self.state)?,
+            self.turn == "coderhelm",
+        )
+    }
 }
 
 /// The record's body.
@@ -1930,21 +1937,57 @@ impl PrRecord {
         } else {
             now
         };
-        let stage = pr_needs::stage_of(n.state, self.first_human_review_at().is_some())
-            .map(|s| s.code().to_string())
-            .unwrap_or_default();
         self.spans.push(Span {
             who,
             state,
             from,
             turn: n.turn.code().to_string(),
-            stage,
         });
         if self.spans.len() > MAX_SPANS {
             let cut = self.spans.len() - MAX_SPANS;
             self.spans.drain(..cut);
         }
         true
+    }
+
+    /// When someone last worked on it: a person's push, comment or review,
+    /// or CoderHelm's push or review. CoderHelm's comments and labels don't
+    /// count (its "this went stale" note is one of them), and neither do
+    /// other bots or checks. Its creation when there was nothing since.
+    pub fn last_touched_at(&self) -> i64 {
+        let coderhelm = self
+            .events
+            .iter()
+            .filter(|e| e.actor == "coderhelm" && matches!(e.kind.as_str(), "pushed" | "review"))
+            .map(|e| e.at)
+            .max()
+            .unwrap_or(0);
+        self.last_author_action_at
+            .max(self.last_reviewer_action_at)
+            .max(coderhelm)
+            .max(self.first_human_review_at().unwrap_or(0))
+            .max(self.ready_or_created())
+            .max(self.created_at)
+    }
+
+    /// Whether nobody has worked on it for `secs`. GitHub's own "updated"
+    /// time is newer than anything recorded when something happened that
+    /// CoderHelm didn't see: it is then not said to be quiet.
+    pub fn quiet_for(&self, secs: i64, now: i64) -> bool {
+        let touched = self.last_touched_at();
+        let seen = self
+            .events
+            .last()
+            .map(|e| e.at)
+            .unwrap_or(0)
+            .max(self.last_bot_event_at)
+            .max(touched);
+        let unseen = if self.updated_at > seen + 3_600 {
+            self.updated_at
+        } else {
+            0
+        };
+        touched > 0 && now - touched.max(unseen) >= secs
     }
 
     /// When the record expires: never while open.

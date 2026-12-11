@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 
 use crate::merge_standing::Standing;
-use crate::pr_needs::{self, Facts, Needs, Own, OwnStanding, State, Stop, Turn};
+use crate::pr_needs::{self, Facts, Needs, Own, OwnStanding, State, Status, Stop, Turn};
 use crate::pr_record::{self, Item, Link, PrRecord};
 
 /// CoderHelm's run on a pull request, as the runs table has it.
@@ -99,6 +99,17 @@ pub struct ReviewsOut {
     pub coderhelm_verdict: Option<String>,
 }
 
+/// Who stands behind it: said beside "Ready to merge", so that never reads
+/// as approved when nobody approved it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Approval {
+    /// `people`, `coderhelm`, `github` (GitHub counts it approved and the
+    /// record names nobody), `reviewed` (looked at, not approved),
+    /// `nobody`, or `unknown` (GitHub didn't give the reviews).
+    pub by: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SizeOut {
     pub additions: u32,
@@ -148,10 +159,12 @@ pub struct Row {
     pub head: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// The exact state the decision is in (`common::pr_needs::State`).
     pub state: String,
+    /// Where it is, in plain words (`common::pr_needs::Status`): the code,
+    /// null once merged or closed, and the one label shown everywhere.
+    pub status: Option<String>,
     pub state_label: String,
-    /// The overview's stage (`common::pr_needs::Stage`), null once closed.
-    pub stage: Option<String>,
     /// Ready for review (every age is measured from here).
     pub ready_at: Option<String>,
     pub turn: String,
@@ -160,6 +173,7 @@ pub struct Row {
     pub people: Vec<Person>,
     pub checks: ChecksOut,
     pub reviews: ReviewsOut,
+    pub approval: Approval,
     pub conflict: Option<bool>,
     pub open_threads: u32,
     pub labels: Vec<String>,
@@ -173,8 +187,6 @@ pub struct Row {
     pub rank: (u8, u8, i64),
     #[serde(skip)]
     pub involves: Vec<String>,
-    #[serde(skip)]
-    pub stale: bool,
 }
 
 pub fn rfc3339(secs: i64) -> Option<String> {
@@ -426,36 +438,17 @@ pub fn decided(
             )
         })
         .collect();
-    // The repository's usual wait in each state: a row waiting longer than
-    // three in four of its peers is stale (none below four peers).
-    let mut waits: HashMap<(String, State), Vec<i64>> = HashMap::new();
-    for (r, n, _) in &decided {
-        if r.is_open() {
-            let since = waiting_since(r);
-            waits
-                .entry((r.repo.clone(), n.state))
-                .or_default()
-                .push(now - since);
-        }
-    }
-    let p75: HashMap<(String, State), i64> = waits
-        .into_iter()
-        .filter(|(_, v)| v.len() >= 4)
-        .map(|(k, mut v)| {
-            v.sort();
-            let i = (v.len() * 3).div_ceil(4).saturating_sub(1);
-            (k, v[i])
-        })
-        .collect();
     decided
         .into_iter()
         .map(|(r, n, f)| {
             let since = waiting_since(&r);
-            let stale = r.is_open()
-                && p75
-                    .get(&(r.repo.clone(), n.state))
-                    .is_some_and(|p| now - since > *p && *p > 0);
-            let row = row(&r, &n, &f, joins, &states, viewer, since, stale);
+            let status = status_of_record(&r, &n, &f, now);
+            let since = if status == Some(Status::Forgotten) {
+                r.last_touched_at()
+            } else {
+                since
+            };
+            let row = row(&r, &n, &f, joins, &states, viewer, since, status);
             Decided {
                 record: r,
                 facts: f,
@@ -481,12 +474,111 @@ pub fn detail_of(
         .find(|d| d.record.repo.eq_ignore_ascii_case(repo) && d.record.number == number)
 }
 
+/// A flip to another state and back within this long is not a new wait.
+const FLIP_SECS: i64 = 3_600;
+/// Untouched this long, a pull request nothing is moving is forgotten. The
+/// one line between waiting and forgotten, wherever either is said.
+pub const FORGOTTEN_SECS: i64 = 30 * 86_400;
+
+/// When the current wait began: the change log's last step, seen through
+/// the short flips a new commit or a slow read makes (checks run for a few
+/// minutes, then it waits on the same person for the same thing again).
 fn waiting_since(r: &PrRecord) -> i64 {
-    r.spans
-        .last()
-        .map(|s| s.from)
-        .filter(|t| *t > 0)
-        .unwrap_or(r.created_at)
+    let Some(last) = r.spans.last() else {
+        return r.created_at;
+    };
+    let mut from = last.from;
+    let mut away = 0;
+    for (i, s) in r.spans.iter().enumerate().rev().skip(1) {
+        if s.who == last.who && s.state == last.state {
+            from = s.from;
+            away = 0;
+        } else {
+            away += r.spans[i + 1].from - s.from;
+            if away >= FLIP_SECS {
+                break;
+            }
+        }
+    }
+    if from > 0 {
+        from
+    } else {
+        r.created_at
+    }
+}
+
+/// The plain status of one open pull request: its decision's, or forgotten
+/// when nobody has touched it for [`FORGOTTEN_SECS`] and nothing is moving
+/// it. One that can be merged is never forgotten, however old, and one
+/// GitHub wasn't read for says that instead.
+pub fn status_of_record(r: &PrRecord, n: &Needs, f: &Facts, now: i64) -> Option<Status> {
+    let status = n.status(f)?;
+    let keeps = status == Status::Ready || status == Status::Unknown || status.is_moving();
+    Some(if !keeps && r.quiet_for(FORGOTTEN_SECS, now) {
+        Status::Forgotten
+    } else {
+        status
+    })
+}
+
+/// Who approved it, and what to say when nobody did.
+pub fn approval_of(r: &PrRecord, f: &Facts) -> Approval {
+    let verdict = f.coderhelm_verdict.as_ref();
+    // Each reviewer's latest review that took a side, from the review log:
+    // the record's own map of reviews can be empty when the sync didn't
+    // read them, and the log still holds who approved.
+    let mut latest: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for e in &r.review_log {
+        if matches!(
+            e.state.as_str(),
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+        ) {
+            latest.insert(e.who.as_str(), (e.state.as_str(), e.human));
+        }
+    }
+    let people = if f.approved_by.is_empty() {
+        latest
+            .values()
+            .filter(|(s, human)| *human && *s == "APPROVED")
+            .count()
+    } else {
+        f.approved_by.len()
+    };
+    let coderhelm_approved = latest
+        .iter()
+        .any(|(who, (s, _))| pr_record::is_coderhelm(who) && *s == "APPROVED");
+    let (by, text) = match people {
+        1 => ("people", "Approved by a person".to_string()),
+        n if n > 1 => ("people", format!("Approved by {n} people")),
+        _ => match verdict {
+            Some((v, sha))
+                if v == "APPROVE" && (sha == &f.head || (sha.is_empty() && coderhelm_approved)) =>
+            {
+                ("coderhelm", "Approved by CoderHelm's review".into())
+            }
+            _ if coderhelm_approved && f.review_decision.as_deref() == Some("APPROVED") => {
+                ("coderhelm", "Approved by CoderHelm's review".into())
+            }
+            _ if f.review_decision.as_deref() == Some("APPROVED") => {
+                ("github", "Approved on GitHub".into())
+            }
+            Some((v, _)) if v == "APPROVE" => (
+                "reviewed",
+                "CoderHelm approved an earlier commit".to_string(),
+            ),
+            _ if r.is_unread("reviews") => {
+                ("unknown", "GitHub didn't say who reviewed it".to_string())
+            }
+            _ if verdict.is_some() || r.first_human_review_at().is_some() => {
+                ("reviewed", "Reviewed, not approved".into())
+            }
+            _ => ("nobody", "Nobody has reviewed it".into()),
+        },
+    };
+    Approval {
+        by: by.into(),
+        text,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,7 +590,7 @@ fn row(
     states: &HashMap<String, String>,
     viewer: Option<&str>,
     since: i64,
-    stale: bool,
+    status: Option<Status>,
 ) -> Row {
     let key = format!("{}#{}", r.repo, r.number);
     let run = joins.runs.get(&r.coderhelm.run_id);
@@ -545,9 +637,6 @@ fn row(
     people.sort_by_key(|p| (!p.roles.iter().any(|r| r == "author"), p.login.clone()));
     let (blocking, _) = f.checks.blocking();
     let mut modifiers = Vec::new();
-    if stale {
-        modifiers.push("stale".to_string());
-    }
     if r.links
         .iter()
         .any(|l| matches!(l.kind.as_str(), "stack_base" | "stack_child"))
@@ -624,9 +713,11 @@ fn row(
         created_at: rfc3339(r.created_at),
         updated_at: rfc3339(r.updated_at.max(r.event_at)),
         state: n.state.code().into(),
-        state_label: n.state.label().into(),
-        stage: pr_needs::stage_of(n.state, r.first_human_review_at().is_some())
-            .map(|s| s.code().to_string()),
+        status: status.map(|s| s.code().to_string()),
+        state_label: status
+            .map(Status::label)
+            .unwrap_or_else(|| n.state.label())
+            .into(),
         ready_at: rfc3339(r.ready_or_created()),
         turn: turn.clone(),
         next: NextOut {
@@ -667,6 +758,7 @@ fn row(
                 .collect(),
             coderhelm_verdict: f.coderhelm_verdict.as_ref().map(|(v, _)| v.clone()),
         },
+        approval: approval_of(r, f),
         conflict: f.conflict,
         open_threads: f.open_threads,
         labels: r.labels.clone(),
@@ -690,7 +782,6 @@ fn row(
             since,
         ),
         involves,
-        stale,
     }
 }
 
@@ -701,6 +792,8 @@ pub struct Query {
     pub repo: Option<String>,
     pub turn: Option<String>,
     pub states: Vec<String>,
+    /// Plain statuses (`pr_needs::Status` codes), any of them.
+    pub statuses: Vec<String>,
     pub person: Option<String>,
     pub q: Option<String>,
     pub view: Option<String>,
@@ -718,10 +811,10 @@ pub const VIEWS: &[&str] = &[
 fn in_view(row: &Row, view: &str) -> bool {
     match view {
         "my_turn" => row.turn == "you",
-        "coderhelm_working" => row.state == "coderhelm_working",
-        "needs_decision" => row.state == "needs_decision",
-        "ready" => matches!(row.state.as_str(), "ready_to_merge" | "ready_auto_merge"),
-        "stale" => row.stale,
+        "coderhelm_working" => row.status.as_deref() == Some("coderhelm"),
+        "needs_decision" => row.status.as_deref() == Some("needs_answer"),
+        "ready" => row.status.as_deref() == Some("ready"),
+        "stale" => row.status.as_deref() == Some("forgotten"),
         _ => true,
     }
 }
@@ -742,6 +835,14 @@ fn matches(row: &Row, q: &Query) -> bool {
         }
     }
     if !q.states.is_empty() && !q.states.iter().any(|s| s == &row.state) {
+        return false;
+    }
+    if !q.statuses.is_empty()
+        && !row
+            .status
+            .as_ref()
+            .is_some_and(|s| q.statuses.iter().any(|x| x == s))
+    {
         return false;
     }
     if let Some(p) = q.person.as_deref() {
@@ -775,6 +876,8 @@ fn matches(row: &Row, q: &Query) -> bool {
 pub struct Counts {
     pub turn: BTreeMap<String, u32>,
     pub state: BTreeMap<String, u32>,
+    /// Every open pull request once, by plain status.
+    pub status: BTreeMap<String, u32>,
     pub repo: BTreeMap<String, u32>,
     pub org: BTreeMap<String, u32>,
     pub views: BTreeMap<String, u32>,
@@ -806,6 +909,9 @@ pub fn page(mut all: Vec<Row>, q: &Query, limit: usize, cursor: Option<&str>) ->
     for r in &all {
         *counts.turn.entry(r.turn.clone()).or_default() += 1;
         *counts.state.entry(r.state.clone()).or_default() += 1;
+        if let Some(s) = &r.status {
+            *counts.status.entry(s.clone()).or_default() += 1;
+        }
         for v in VIEWS {
             if in_view(r, v) {
                 *counts.views.entry(v.to_string()).or_default() += 1;

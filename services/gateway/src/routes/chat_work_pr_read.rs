@@ -826,8 +826,13 @@ pub async fn merge_state(
             rules.unread = Some("GitHub wouldn't show this branch's protection to CoderHelm's GitHub app (it needs the Administration permission, read only), so required reviews and checks from protection aren't listed.".into());
         }
     }
+    // The same plain status the pull requests page shows, first.
+    let status = super::prs::status_line(&ctx.state, &ctx.claims.team_id, &repo, n)
+        .await
+        .map(|l| format!("{l}\n"))
+        .unwrap_or_default();
     let text = format!(
-        "Pull request #{n} in {repo} ({}), base {base}\n{}",
+        "Pull request #{n} in {repo} ({}), base {base}\n{status}{}",
         clip(pr["title"].as_str().unwrap_or(""), 120),
         merge_report(&pr, checks.as_ref(), reviews.as_ref(), &rules)
     );

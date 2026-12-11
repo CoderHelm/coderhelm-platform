@@ -334,7 +334,9 @@ async fn every_pull_request_is_counted_once_from_its_webhooks() {
         .with_timezone(&chrono::Utc);
     let v = sc::view(&items, 1, "", now);
     assert_eq!(v["team"]["open"], 1);
-    assert_eq!(v["team"]["merge_rate"].as_f64().unwrap(), 0.667);
+    // Counts only: the merge rate is one definition (common::merge_rate).
+    assert!(v["team"].get("merge_rate").is_none());
+    assert_eq!(v["team"]["merged"], 2);
     assert_eq!(v["team"]["avg_review_rounds"], 0.5);
     assert_eq!(v["team"]["avg_hours_to_merge"], 3.5);
     assert_eq!(v["repos"][0]["repo"], full());

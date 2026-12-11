@@ -212,22 +212,17 @@ fn overview(w: &Week, closed: &[Value], open: &[Value]) -> Value {
         repos: BTreeMap::from([("acme/storefront".into(), 1), ("acme/platform".into(), 1)]),
         ..Default::default()
     }];
-    let repo_snaps = BTreeMap::new();
     pr_overview::build(&Input {
         open: &open,
         hist: &hist,
-        snaps: &[],
-        repo_snaps: &repo_snaps,
         backfill: &backfill,
         org: Some("acme"),
         repo: None,
-        window_days: 7,
         sla: Sla::default(),
         now: w.now,
         main_ci: &[],
-        findings: &[],
-        settings: &Default::default(),
-        alerts: &Default::default(),
+        alerts: &[],
+        cleaned: &Default::default(),
     })
 }
 
@@ -243,11 +238,11 @@ fn fill(w: &Week, n: &mut Value, orig: &Value) {
 }
 
 fn coverage(o: &Value) -> (u64, u64, u64, u64, u64) {
-    let c = &o["review"]["coverage"];
+    let c = &o["details"]["reviewed"];
     (
-        c["human"].as_u64().unwrap(),
-        c["ai_only"].as_u64().unwrap(),
-        c["none"].as_u64().unwrap(),
+        c["people"].as_u64().unwrap(),
+        c["coderhelm"].as_u64().unwrap(),
+        c["nobody"].as_u64().unwrap(),
         c["unknown"].as_u64().unwrap(),
         c["merged"].as_u64().unwrap(),
     )
@@ -284,16 +279,9 @@ fn a_refused_field_is_filled_from_rest_and_the_numbers_match() {
     let o = overview(&w, &closed, &open);
     assert_eq!(coverage(&o), (13, 6, 37, 0, 56));
     // The first review by a person, and every count beside it.
-    assert_eq!(
-        o["review"]["first_review_human"],
-        whole["review"]["first_review_human"]
-    );
-    assert_eq!(
-        o["review"]["first_review_any"],
-        whole["review"]["first_review_any"]
-    );
-    assert_eq!(o["open"], whole["open"]);
-    assert_eq!(o["strip"], whole["strip"]);
+    assert_eq!(o["details"]["usual"], whole["details"]["usual"]);
+    assert_eq!(o["total"], whole["total"]);
+    assert_eq!(o["groups"], whole["groups"]);
 }
 
 #[test]
@@ -307,24 +295,6 @@ fn refused_by_rest_too_it_is_not_available_never_zero() {
     let o = overview(&w, &closed, &open);
     // Not 0 human, 0 AI, 56 none: 56 unknown.
     assert_eq!(coverage(&o), (0, 0, 0, 56, 56));
-    assert!(o["review"]["depth"]["merged_without_review"].is_null());
-    assert!(
-        o["summary"]["tiles"][2]["value"].is_null(),
-        "the reviewed tile has no number"
-    );
-    let gap = o["missing"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["path"] == "review.coverage")
-        .expect("review.coverage is named");
-    assert_eq!(gap["reason"], "unavailable");
-    let text = gap["text"].as_str().unwrap();
-    assert!(
-        text.starts_with("Not available: GitHub didn't return reviews for"),
-        "{text}"
-    );
-    assert!(text.contains("Pull requests: read"), "{text}");
     let u = o["unavailable"]
         .as_array()
         .unwrap()
@@ -344,23 +314,13 @@ fn refused_by_rest_too_it_is_not_available_never_zero() {
             "{what}"
         );
     }
-    // Nothing unknown drives the verdict: no repository is slipping on it.
-    for r in o["repos"].as_array().unwrap() {
-        assert_ne!(r["health"], "slipping", "{r}");
-        assert_eq!(r["bypasses_unreviewed"], 0);
-    }
-    assert_ne!(o["rollup"]["health"], "slipping");
-    assert_eq!(o["security"]["no_human_approval"]["total"], 0);
-    assert_eq!(o["security"]["no_human_approval"]["unknown"], 56);
-    // CI first try can't be told from checks GitHub didn't give.
-    assert!(o["failures"]["ci_first_try"].is_null());
-    let ci = o["missing"]
+    // Nothing unknown raises an alert: a merge around the rules whose
+    // reviews GitHub didn't give is never said to have had none.
+    assert!(o["alerts"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["path"] == "failures.ci_first_try")
-        .expect("named");
-    assert_eq!(ci["reason"], "unavailable");
+        .all(|a| a["kind"] != "around_rules"));
 }
 
 #[test]
@@ -415,11 +375,7 @@ fn a_bot_is_a_bot_however_github_spells_it() {
 fn the_whole_week_matches_github() {
     let w = week();
     let o = overview(&w, &w.closed, &w.open);
-    println!("{}", serde_json::to_string(&o["review"]).unwrap());
-    println!("{}", serde_json::to_string(&o["strip"]).unwrap());
-    println!("{}", serde_json::to_string(&o["conditions"]).unwrap());
-    println!("{}", serde_json::to_string(&o["failures"]).unwrap());
-    println!("{}", serde_json::to_string(&o["missing"]).unwrap());
+    println!("{}", serde_json::to_string(&o["details"]).unwrap());
     // Merged: 111 by GitHub's merged_at in the 7 days; every one approved
     // by CoderHelm's reviewer alone, none by a person.
     assert_eq!(coverage(&o), (0, 111, 0, 0, 111));
@@ -427,33 +383,26 @@ fn the_whole_week_matches_github() {
     // No person reviewed any of them, so there is no first review by a
     // person: GitHub's code scanning bot commenting is not one (GraphQL
     // spells that bot without its [bot]).
-    assert!(o["review"]["first_review_human"].is_null());
-    // The first review by anyone but the author (CoderHelm's reviewer, here),
-    // from ready to its submission: GitHub's own times give a median of 141
-    // seconds and a p85 of 328 (the ready-for-review event, else the
-    // creation, to the first review of any state).
+    assert!(o["details"]["usual"][1]["usual"].is_null());
+    // Ready to merged over the same 111: half within, and most (85 in 100)
+    // within, from GitHub's times.
     assert_eq!(
-        o["review"]["first_review_any"],
-        json!({"p50": 141, "p85": 328})
+        o["details"]["usual"][0]["usual"],
+        json!({"half_secs": 3708, "most_secs": 33007, "of": 111})
     );
-    // Ready to merged over the same 111: p50, p85 and p95 from GitHub's times.
-    assert_eq!(
-        o["thresholds"]["cycle"],
-        json!({"p50": 3708, "p85": 33007, "p95": 131540})
-    );
-    assert_eq!(o["review"]["depth"]["median_size"], 730);
-    // Open: the fixture's eight open pull requests, none a draft counted
-    // as ready, as GitHub lists them.
+    // Open: the fixture's open pull requests, every one in one group.
+    assert_eq!(o["total"].as_u64().unwrap() as usize, w.open.len());
+    assert!(pr_overview::counts_agree(&o));
     let drafts = w.open.iter().filter(|n| n["isDraft"] == true).count();
-    assert_eq!(o["open"].as_u64().unwrap() as usize, w.open.len() - drafts);
-    assert_eq!(o["drafts"].as_u64().unwrap() as usize, drafts);
-    let staged: u64 = o["strip"]
+    let in_drafts: u64 = o["groups"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s["count"].as_u64().unwrap())
-        .sum();
-    assert_eq!(staged as usize, w.open.len());
+        .filter(|g| g["code"] == "draft")
+        .map(|g| g["count"].as_u64().unwrap())
+        .sum::<u64>()
+        + o["forgotten"]["drafts"].as_u64().unwrap_or(0);
+    assert_eq!(in_drafts as usize, drafts);
 }
 
 /// The old query named a bot without its type: "github-advanced-security"
@@ -473,13 +422,26 @@ fn the_old_spelling_counted_a_bot_as_a_person() {
         }
     }
     old.iter_mut().for_each(strip_types);
-    let o_old = overview(&w, &old, &w.open);
-    let o_new = overview(&w, &w.closed, &w.open);
+    // The first review by a person, read from each spelling: the old one
+    // took GitHub's code scanning bot for a person.
+    let firsts = |nodes: &[Value]| -> usize {
+        nodes
+            .iter()
+            .filter_map(|n| {
+                pr_history::history_of_node(
+                    n["repository"]["nameWithOwner"].as_str().unwrap(),
+                    n,
+                    w.now,
+                )
+            })
+            .filter(|h| h.first_human_review_at > 0)
+            .count()
+    };
     assert!(
-        o_old["review"]["first_review_human"].is_object(),
+        firsts(&old) > 0,
         "a code scanning comment was a person's first review"
     );
-    assert!(o_new["review"]["first_review_human"].is_null());
+    assert_eq!(firsts(&w.closed), 0);
 }
 
 /// The REST list of reviews, turned into the search's two nodes, is what the

@@ -97,7 +97,7 @@ pub async fn nightly(state: &WorkerState) -> usize {
         if recs.is_empty() && hist.is_empty() {
             continue;
         }
-        let snaps = pr_history::snapshots(&pr_history::open_with_stage(recs), &hist, now);
+        let snaps = pr_history::snapshots(&pr_history::open_with_status(recs, now), &hist, now);
         match pr_history::put_snapshots(&state.dynamo, table, &team, &snaps, now).await {
             Ok(n) => written += n,
             Err(e) => warn!(team_id = %team, error = %e, "Pull request snapshot not written"),
