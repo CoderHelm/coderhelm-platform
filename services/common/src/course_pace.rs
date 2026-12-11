@@ -233,6 +233,33 @@ fn utc(t: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(t, 0).single()
 }
 
+/// The working days of `[from, to)` counted by [`working_days`], each as the
+/// start (UTC midnight) of its day.
+pub fn working_day_starts(from: i64, to: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    if to <= from {
+        return out;
+    }
+    let (Some(a), Some(b)) = (utc(from), utc(to)) else {
+        return out;
+    };
+    let mut d = a.date_naive();
+    let last = b.date_naive();
+    while d <= last {
+        let counts = d < last || b.hour() >= 12 || a.date_naive() == last;
+        if counts && !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+            if let Some(t) = d.and_hms_opt(0, 0, 0) {
+                out.push(t.and_utc().timestamp());
+            }
+        }
+        d = match d.succ_opt() {
+            Some(x) => x,
+            None => break,
+        };
+    }
+    out
+}
+
 /// Whole working days (Monday to Friday) of `[from, to)`, by calendar day. The
 /// first day counts. The last counts only when the time runs to its noon: a
 /// sprint that ends at midnight in the team's own zone is written a few hours
@@ -428,7 +455,7 @@ fn more_after(
     merged: Option<&BTreeMap<String, Merged>>,
     at_start: bool,
 ) -> f64 {
-    let Some(finishes) = &s.finishes else {
+    let Some(_) = &s.finishes else {
         let all = working_days(s.start, s.end);
         return if at_start {
             s.done as f64
@@ -438,9 +465,23 @@ fn more_after(
             s.done as f64 * working_days(point, s.end).min(all) as f64 / all as f64
         };
     };
+    more_between(s, point, i64::MAX, merged)
+}
+
+/// How many of the tickets open at `point` of a past sprint were finished
+/// after it and by `until`; 0 when the sprint holds only a count.
+fn more_between(
+    s: &PastSprint,
+    point: i64,
+    until: i64,
+    merged: Option<&BTreeMap<String, Merged>>,
+) -> f64 {
+    let Some(finishes) = &s.finishes else {
+        return 0.0;
+    };
     finishes
         .iter()
-        .filter(|f| f.at > point)
+        .filter(|f| f.at > point && f.at <= until)
         // It joined later: it was not one of the tickets open at that point.
         .filter(|f| f.joined <= point)
         // Navigator counts a ticket done once its work is merged, so one that
@@ -460,6 +501,8 @@ pub struct Item {
     pub key: String,
     pub stage: Stage,
     pub stuck: Option<String>,
+    /// When it was finished (unix seconds); 0 when open or not known.
+    pub done_at: i64,
 }
 
 fn finished(s: Stage) -> bool {
@@ -530,6 +573,84 @@ fn late_words(used: &[&PastSprint], team: bool) -> Option<String> {
     })
 }
 
+/// Of `n` past sprints, how many of the fewest are set aside for "at least":
+/// one from three on, so "at least" is what all but one of them reached.
+fn set_aside(n: usize) -> usize {
+    usize::from(n >= 3)
+}
+
+/// The sprint day by day, for a chart of tickets done: the working days, which
+/// of them is today, how many of the sprint's tickets were done by the end of
+/// each day up to today, and (with `from_here`) what the past sprints went on
+/// to finish by the end of each day from today: their average, and the
+/// fewest and the most of them. The last day's are the forecast and its
+/// range.
+struct FromHere<'a> {
+    used: &'a [&'a PastSprint],
+    merged: Option<&'a BTreeMap<String, Merged>>,
+    part: f64,
+}
+
+fn curve(items: &[Item], now: i64, (start, end): (i64, i64), from_here: Option<FromHere>) -> Value {
+    let days = working_day_starts(start, end);
+    if days.is_empty() || now < start {
+        return Value::Null;
+    }
+    let last = days.len() - 1;
+    // Today, or the next working day on a weekend; the last once it is over.
+    let today = days.iter().filter(|d| **d + DAY <= now).count().min(last);
+    let done_now = items.iter().filter(|i| finished(i.stage)).count();
+    let done: Vec<usize> = (0..=today)
+        .map(|d| {
+            if d == today {
+                return done_now;
+            }
+            // A finished ticket with no date is counted from today.
+            items
+                .iter()
+                .filter(|i| finished(i.stage) && i.done_at > 0 && i.done_at < days[d] + DAY)
+                .count()
+        })
+        .collect();
+    let mut out = json!({"days": days, "today": today, "done": done, "likely": Value::Null, "low": Value::Null, "high": Value::Null});
+    let Some(h) = from_here else {
+        return out;
+    };
+    let open = (items.len() - done_now) as f64;
+    let n = h.used.len();
+    if n == 0 || now >= end || h.used.iter().any(|s| s.finishes.is_none()) {
+        return out;
+    }
+    let (mut likely, mut low, mut high) = (Vec::new(), Vec::new(), Vec::new());
+    for (d, day) in days.iter().enumerate().skip(today) {
+        let mut each: Vec<f64> = h
+            .used
+            .iter()
+            .map(|s| {
+                let Some(p) = same_point(s, now, (start, end)) else {
+                    return 0.0;
+                };
+                // The last day runs to wherever the sprint's own finishes do.
+                let until = if d == last {
+                    i64::MAX
+                } else {
+                    same_point(s, (*day + DAY).min(end), (start, end)).unwrap_or(s.end)
+                };
+                (more_between(s, p, until, h.merged) * h.part).min(open)
+            })
+            .collect();
+        let mean = (each.iter().sum::<f64>() / n as f64).round() as usize;
+        each.sort_by(|a, b| a.total_cmp(b));
+        likely.push(done_now + mean);
+        low.push(done_now + each[0].round() as usize);
+        high.push(done_now + each[n - 1].round() as usize);
+    }
+    out["likely"] = json!(likely);
+    out["low"] = json!(low);
+    out["high"] = json!(high);
+    out
+}
+
 /// The forecast, as the page's JSON fields (merged into `forecast`). `sprint`
 /// is when the sprint starts and ends.
 pub fn forecast(items: &[Item], record: &Record, now: i64, sprint: (i64, i64)) -> Value {
@@ -575,6 +696,9 @@ pub fn forecast(items: &[Item], record: &Record, now: i64, sprint: (i64, i64)) -
             (None, _) => "Not enough history to forecast yet: the past sprints haven't been read from Jira yet.",
             _ => "Not enough history to forecast yet: it needs at least two finished sprints about as long as this one.",
         });
+        if dated {
+            out["curve"] = curve(items, now, sprint, None);
+        }
         return out;
     }
     let (theirs, everyones) = record.share;
@@ -667,12 +791,47 @@ pub fn forecast(items: &[Item], record: &Record, now: i64, sprint: (i64, i64)) -
     out["likely_done"] = json!(likely);
     out["range"] = json!({"low": low, "high": high});
     out["at_risk"] = json!(left_out(&open, total - likely));
+    // What all but the fewest of those sprints reached from here, and how many
+    // of them would have finished everything open now.
+    let k = set_aside(n);
+    let mut sorted = capped.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let at_least = json!({"done": done + sorted[k].round() as usize, "sprints": n - k, "of": n});
+    let all_in = capped
+        .iter()
+        .filter(|c| !open.is_empty() && **c + 0.5 >= open.len() as f64)
+        .count();
+    // How many of those sprints' finishes came in their second half.
+    let halves = (!counts_only).then(|| {
+        let (mut late, mut all) = (0, 0);
+        for s in &used {
+            let half = s.start + (s.end - s.start) / 2;
+            let f = s.finishes.as_deref().unwrap_or_default();
+            late += f.iter().filter(|f| f.at >= half).count();
+            all += f.len();
+        }
+        json!({"second": late, "all": all, "mostly_second": all >= 10 && late * 10 >= all * 6})
+    });
+    out["curve"] = curve(
+        items,
+        now,
+        sprint,
+        Some(FromHere {
+            used: &used,
+            merged: record.merged,
+            part,
+        }),
+    );
     out["pace"] = json!({
         "state": "ok",
         "source": source.as_str(),
         "yours": record.person.is_some(),
         "sprints": n,
         "finished": finishes,
+        "at_least": if over || open.is_empty() { Value::Null } else { at_least },
+        "all_in": if over || open.is_empty() { Value::Null } else { json!(all_in) },
+        "open": open.len(),
+        "halves": halves,
         // How many more were finished from this point on, sprint by sprint,
         // newest first: what the likely number and the range come from.
         "past": if counts_only { Value::Null } else {
@@ -743,6 +902,7 @@ mod tests {
                     Stage::Ready
                 },
                 stuck: None,
+                done_at: 0,
             })
             .collect()
     }
@@ -777,6 +937,7 @@ mod tests {
 
     /// Every number of a forecast agrees with the others, whatever it is.
     fn checked(v: Value) -> Value {
+        let v = curve_checked(v);
         if v["likely_done"].is_null() {
             assert_eq!(v["at_risk"], json!([]), "{v}");
             assert!(v["range"].is_null(), "{v}");
@@ -812,6 +973,57 @@ mod tests {
                 assert_eq!(low, done + each.iter().min().unwrap(), "{v}");
                 assert_eq!(high, done + each.iter().max().unwrap(), "{v}");
             }
+        }
+        v
+    }
+
+    /// The day by day curve agrees with the forecast: as many days as the
+    /// sprint has working days, done so far never falling and ending at what
+    /// is done, and from today the average inside its band, never falling,
+    /// never past the sprint's tickets, ending at the headline and its range.
+    fn curve_checked(v: Value) -> Value {
+        let c = &v["curve"];
+        if c.is_null() {
+            return v;
+        }
+        let list = |k: &str| -> Option<Vec<i64>> {
+            c[k].as_array()
+                .map(|a| a.iter().map(|x| x.as_i64().unwrap()).collect())
+        };
+        let days = c["days"].as_array().unwrap().len();
+        assert_eq!(days as i64, v["workdays_total"].as_i64().unwrap(), "{v}");
+        let today = c["today"].as_u64().unwrap() as usize;
+        assert!(today < days, "{v}");
+        let done = list("done").unwrap();
+        assert_eq!(done.len(), today + 1, "{v}");
+        assert!(done.windows(2).all(|w| w[0] <= w[1]), "{v}");
+        assert_eq!(done[today], v["done"].as_i64().unwrap(), "{v}");
+        let Some(likely) = list("likely") else {
+            return v;
+        };
+        let (low, high) = (list("low").unwrap(), list("high").unwrap());
+        assert_eq!(likely.len(), days - today, "{v}");
+        let total = v["total"].as_i64().unwrap();
+        for d in 0..likely.len() {
+            assert!(
+                done[today] <= low[d]
+                    && low[d] <= likely[d]
+                    && likely[d] <= high[d]
+                    && high[d] <= total,
+                "{v}"
+            );
+        }
+        for l in [&likely, &low, &high] {
+            assert!(l.windows(2).all(|w| w[0] <= w[1]), "{v}");
+        }
+        assert_eq!(likely.last(), v["likely_done"].as_i64().as_ref(), "{v}");
+        assert_eq!(low.last(), v["range"]["low"].as_i64().as_ref(), "{v}");
+        assert_eq!(high.last(), v["range"]["high"].as_i64().as_ref(), "{v}");
+        if let Some(a) = v["pace"]["at_least"]["done"].as_i64() {
+            assert!(
+                *low.last().unwrap() <= a && a <= *high.last().unwrap(),
+                "{v}"
+            );
         }
         v
     }
@@ -1312,5 +1524,108 @@ mod tests {
         );
         assert_eq!((old[0].done, old[0].finishes.is_none()), (30, true));
         assert_eq!(past_sprints_of(&kept_form(&old)), old);
+    }
+
+    fn ints(v: &Value) -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn at_least_is_what_all_but_the_fewest_reached_and_all_in_counts_whole_finishes() {
+        // From day 7 on: 6, 3, 5, 1, 2 and 7 more.
+        let shapes: [&[i64]; 6] = [
+            &[1, 8, 8, 9, 9, 10, 11],
+            &[1, 2, 3, 8, 9, 10],
+            &[1, 8, 9, 9, 10, 11],
+            &[1, 2, 3, 4, 9],
+            &[1, 2, 3, 8, 11],
+            &[8, 8, 9, 9, 10, 10, 11],
+        ];
+        let past: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .map(|(k, d)| sprint(k as i64 + 1, d))
+            .collect();
+        let v = own_view(&items(2, 6), &past, day(7));
+        // Capped at 6 open: 6, 3, 5, 1, 2, 6; the fewest (1) is set aside.
+        assert_eq!(
+            v["pace"]["at_least"],
+            json!({"done": 4, "sprints": 5, "of": 6})
+        );
+        assert_eq!(v["pace"]["all_in"], 2);
+        assert_eq!(v["pace"]["open"], 6);
+        assert_eq!(v["likely_done"], 6);
+        // Two sprints have no fewest to set aside.
+        let v = own_view(&items(2, 6), &past[..2], day(7));
+        assert!(v["pace"]["at_least"].is_null() || v["pace"]["at_least"]["of"] == 2);
+        // Nothing is open: nothing to be sure of.
+        let v = own_view(&items(8, 0), &past, day(7));
+        assert!(v["pace"]["at_least"].is_null(), "{v}");
+        assert!(v["pace"]["all_in"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn the_curve_shows_a_late_finisher_flat_then_steep_and_an_early_one_the_other_way() {
+        let late: Vec<_> = (1..=5).map(|k| sprint(k, LATE)).collect();
+        let early: Vec<_> = (1..=5).map(|k| sprint(k, EARLY)).collect();
+        // The first morning, before anything was finished, nothing done yet.
+        let now = NOW_SPRINT + 3600;
+        let l = own_view(&items(0, 7), &late, now);
+        let e = own_view(&items(0, 7), &early, now);
+        let (ll, el) = (ints(&l["curve"]["likely"]), ints(&e["curve"]["likely"]));
+        assert_eq!(l["curve"]["today"], 0);
+        assert_eq!(ll.len(), 10);
+        // By the end of the first week the early one is mostly done, the late
+        // one barely started; both end at all seven.
+        assert_eq!(el[4], 6, "{e}");
+        assert_eq!(ll[4], 1, "{l}");
+        assert_eq!((ll[9], el[9]), (7, 7));
+        // On the second Monday the late one has most of it still to come.
+        assert!(ll[5] < 3 && el[5] >= 6, "{l} {e}");
+        // Most of the late one's finishes are in the second half.
+        assert_eq!(l["pace"]["halves"]["mostly_second"], true);
+        assert_eq!(e["pace"]["halves"]["mostly_second"], false);
+        assert_eq!(l["pace"]["halves"]["all"], 35);
+    }
+
+    #[test]
+    fn done_so_far_is_counted_by_the_day_each_ticket_finished() {
+        let past: Vec<_> = (1..=4).map(|k| sprint(k, LATE)).collect();
+        let mut t = items(3, 4);
+        // Monday morning, Wednesday, and one with no date.
+        t[0].done_at = day(0) - DAY / 4;
+        t[1].done_at = day(2);
+        t[2].done_at = 0;
+        let v = own_view(&t, &past, day(4));
+        // Through Thursday, then what is done now, the undated one included.
+        assert_eq!(ints(&v["curve"]["done"]), [1, 1, 2, 2, 3]);
+        assert_eq!(v["curve"]["days"][0], NOW_SPRINT);
+        // Too little history: the days and what is done, nothing forecast.
+        let v = own_view(&t, &past[..1], day(4));
+        assert!(v["likely_done"].is_null());
+        assert_eq!(ints(&v["curve"]["done"]), [1, 1, 2, 2, 3]);
+        assert!(v["curve"]["likely"].is_null());
+        // Over: nothing more is forecast to finish.
+        let v = own_view(&t, &past, day(20));
+        assert!(v["curve"]["likely"].is_null(), "{v}");
+        assert_eq!(v["curve"]["today"], 9);
+    }
+
+    #[test]
+    fn working_day_starts_are_the_days_working_days_counts() {
+        for from in [MON, MON + 3600, MON + 4 * DAY + 20 * 3600] {
+            for len in [0, 1, 5, 7, 14, 15] {
+                for tail in [0, 5 * 3600, 13 * 3600] {
+                    let to = from + len * DAY + tail;
+                    let s = working_day_starts(from, to);
+                    assert_eq!(s.len() as u32, working_days(from, to), "{from} {to}");
+                    assert!(s.iter().all(|d| d % DAY == 0));
+                }
+            }
+        }
     }
 }

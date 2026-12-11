@@ -449,6 +449,15 @@ pub fn build_with(
                     .iter()
                     .find(|s| s.key == it.key)
                     .map(|s| s.reason.clone()),
+                // When its work merged, else when Jira moved it to done.
+                done_at: input
+                    .merged
+                    .get(&it.key)
+                    .map(|m| m.at)
+                    .filter(|t| *t > 0)
+                    .or((it.jira_category == "done" && it.status_since > 0)
+                        .then_some(it.status_since))
+                    .unwrap_or(0),
             })
             .collect();
         let open = pace_items.iter().filter(|i| !finished(i.stage)).count();
