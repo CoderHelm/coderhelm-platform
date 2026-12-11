@@ -162,6 +162,12 @@ class Wiring(unittest.TestCase):
         plan = steps[ids.index("plan")]
         self.assertEqual(plan["env"]["CI_RED"], "${{ steps.ci.outputs.red }}")
         self.assertIn('[ "$CI_RED" = true ]; then echo "count=0"', plan["run"])
+        # A wait that would hang stops a release too: the replay runs before
+        # the plan and a failure there counts as a red commit.
+        self.assertLess(ids.index("replay"), ids.index("plan"))
+        self.assertIn("wait_replay", steps[ids.index("replay")]["run"])
+        self.assertEqual(plan["env"]["REPLAY_RED"], "${{ steps.replay.outputs.red }}")
+        self.assertIn('[ "$REPLAY_RED" = true ] && CI_RED=true', plan["run"])
 
 
 if __name__ == "__main__":
