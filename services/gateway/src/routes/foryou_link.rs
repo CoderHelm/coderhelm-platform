@@ -78,8 +78,9 @@ pub fn github_of_record(
 /// account since has sessions that disagree about who they are, and pages
 /// built from them disagree about which pull requests are theirs. Everything
 /// For you builds for a person goes by the record, the same one a connected
-/// app's request is made from. When the record can't be read, the session's
-/// login is used.
+/// app's request is made from, and so does a session's sliding refresh
+/// (`middleware::auth`), so the session itself catches up. When the record
+/// can't be read, the session's login is used.
 pub async fn with_current_github(state: &AppState, claims: &Claims) -> Claims {
     if claims.support_view.is_some() || claims.api_key.is_some() {
         return claims.clone();
@@ -95,7 +96,7 @@ pub async fn with_current_github(state: &AppState, claims: &Claims) -> Claims {
     let current = match tokio::time::timeout(RECORD_BUDGET, read).await {
         Ok(Ok(r)) => github_of_record(r.item()),
         Ok(Err(e)) => {
-            warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "For you: the person's record wasn't read; the session's GitHub login is used");
+            warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "The person's record wasn't read; the session's GitHub login is used");
             None
         }
         Err(_) => None,
