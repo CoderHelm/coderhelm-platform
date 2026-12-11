@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use common::browser_suite::{part_command, suite_of, Suite};
 use common::e2e::test_package;
 
 use super::checks::{self, CheckKind};
@@ -95,25 +96,29 @@ impl Repo {
             let Some(pkg) = test_package::package_of(&self.tree, &manifest, &read) else {
                 continue;
             };
-            let body = self
-                .read(&manifest)
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["scripts"]["test"].as_str().map(str::to_string));
-            let Some(body) = body else {
-                plan.left_out.push(format!(
-                    "`{}`: its manifest has no `test` script, so its unit suite isn't run \
-                     here and CI's result stands for it",
-                    rv::shown_dir(&dir)
-                ));
-                continue;
+            // The sandbox's own reading of the package's suite: a browser
+            // one is CI's (`common::browser_suite`).
+            let text = self.read(&manifest).unwrap_or_default();
+            let run = rv::run_word(pkg.manager);
+            let pm = run.split(' ').next().unwrap_or("npm");
+            let suite = match suite_of(&dir, &text) {
+                Suite::Unit { name, .. } if name == "test" => format!("{run} test"),
+                Suite::Unit { name, .. } => format!("{run} {name}"),
+                Suite::Parts(parts) => parts
+                    .iter()
+                    .map(|p| part_command(pm, p))
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+                Suite::Browser => continue,
+                Suite::None => {
+                    plan.left_out.push(format!(
+                        "`{}`: its manifest has no `test` script, so its unit suite isn't run \
+                         here and CI's result stands for it",
+                        rv::shown_dir(&dir)
+                    ));
+                    continue;
+                }
             };
-            let low = body.to_ascii_lowercase();
-            if ["playwright", "cypress", "e2e"]
-                .iter()
-                .any(|w| low.contains(w))
-            {
-                continue;
-            }
             let install = rv::in_dir(
                 &test_package::install_dir(&pkg),
                 &test_package::install_cmd(&pkg),
@@ -122,7 +127,7 @@ impl Repo {
                 .steps
                 .iter()
                 .position(|s| Some(&s.cmd) == install.as_ref());
-            let Some(cmd) = rv::in_dir(&dir, &format!("{} test", rv::run_word(pkg.manager))) else {
+            let Some(cmd) = rv::in_dir(&dir, &suite) else {
                 continue;
             };
             if !plan.steps.iter().any(|s| s.cmd == cmd) {
@@ -392,6 +397,29 @@ pub fn judge(plan: &Plan, steps: &[checks::Step], changed: &[String], output: &s
         failed,
         own_unchecked,
     }
+}
+
+/// Each step that reported a result, with the failures its output names:
+/// what `common::whose_failure` compares with the code before the change. A
+/// step that couldn't start, or whose install didn't pass, has none.
+pub fn step_runs(
+    steps: &[checks::Step],
+    judged: &Judged,
+    output: &str,
+) -> Vec<super::proof::StepSeen> {
+    let codes = checks::step_results(output, steps.len());
+    let texts = failing_texts(steps, &codes, output);
+    steps
+        .iter()
+        .zip(&judged.codes)
+        .zip(&texts)
+        .filter_map(|((s, c), text)| {
+            Some(super::proof::StepSeen {
+                kinds: s.kinds.clone(),
+                run: common::whose_failure::StepRun::of(&s.cmd, (*c)?, text),
+            })
+        })
+        .collect()
 }
 
 impl Judged {

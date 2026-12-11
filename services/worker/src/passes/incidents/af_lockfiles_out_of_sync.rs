@@ -536,7 +536,7 @@ fn an_attempt_that_changed_nothing_changes_approach_by_code() {
     assert!(!nothing[..hand_off].contains("feedback = next_attempt_feedback("));
     // Each further attempt differs from the one before it.
     let tried = vec!["attempt 1 changed nothing (no explanation)".to_string()];
-    let second = resume::next_attempt_feedback("base", 2, 3, &tried, "fresh evidence");
+    let second = resume::next_attempt_feedback("base", 2, 3, &tried, "fresh evidence", false);
     assert!(second.contains("Take a different approach") && second.contains("fresh evidence"));
 }
 

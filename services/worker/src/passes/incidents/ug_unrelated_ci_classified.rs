@@ -126,6 +126,7 @@ fn the_red_ending_counts_rounds_and_fixes_as_the_record_has_them() {
         resume::Tally {
             rounds: 2,
             pushed: 1,
+            ..Default::default()
         },
     );
     assert!(
@@ -139,6 +140,7 @@ fn the_red_ending_counts_rounds_and_fixes_as_the_record_has_them() {
         resume::Tally {
             rounds: 2,
             pushed: 0,
+            ..Default::default()
         },
     );
     assert!(none.contains("2 CI fix rounds changed no code"), "{none}");

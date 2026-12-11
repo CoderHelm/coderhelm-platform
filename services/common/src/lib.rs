@@ -128,6 +128,7 @@ pub mod alert_budget;
 /// Dockerfile base images: their package lists matched against OSV's
 /// distribution data, fixed by pinning the same tag to a newer digest.
 pub mod base_images;
+pub mod browser_suite;
 pub mod connected_access;
 /// The repository's deploy label as a verification gate: its workflow's
 /// runs on a head, the wait before ready, and putting the label back once
@@ -508,6 +509,7 @@ pub mod unsubscribe;
 /// Model usage accounting: every model call is counted here, once.
 pub mod usage;
 pub mod web_domains;
+pub mod whose_failure;
 pub mod work_usage;
 pub mod xml_text;
 

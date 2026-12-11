@@ -119,6 +119,10 @@ const RESERVED_ENV: [&str; 13] = [
 
 /// Cap on how much real output we hand back to the model (char-safe tail).
 const MAX_OUTPUT_CHARS: usize = 6000;
+/// The same for a check run, which prints its own share of each failing
+/// step (`checks::script`): a failing suite's failures and their errors, not
+/// only its last lines.
+const CHECK_OUTPUT_CHARS: usize = 12_000;
 
 /// Result of one sandbox check run.
 pub struct CheckOutcome {
@@ -1645,7 +1649,7 @@ fn extract_window(log: &str) -> String {
 fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> CheckOutcome {
     let exit = parse_exit(full);
     let window = extract_window(full);
-    let output = common::tail_str(&window, MAX_OUTPUT_CHARS).to_string();
+    let output = common::tail_str(&window, CHECK_OUTPUT_CHARS).to_string();
     match exit {
         // A kill signal is a SANDBOX RESOURCE problem, not the agent's code:
         // 137 = SIGKILL (OOM), 143 = SIGTERM, 124 = coreutils `timeout`.

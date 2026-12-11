@@ -1,0 +1,272 @@
+//! A CI fix the push gate held, kept for the round's next step.
+//!
+//! A fix was held on a suite the sandbox can't pass, dropped, and the run
+//! ended saying it had changed no code. Now the round's facts are on the run
+//! record ([`FIELD`]): what CI reported (a failure the fix is there for is
+//! never excused as an old one), what held the last attempt, and the result
+//! it was held on. The next step goes on from the fix's own branch and is
+//! told what held it; a step that was too short to compare a red check with
+//! the code before the fix does that first, without another model call; and
+//! the same failures holding a fix twice end the round, so nothing spends a
+//! third one on a check it can't pass. The run's words come from here too
+//! ([`HeldFix::why`]).
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use common::whose_failure::{self, Seen, StepRun};
+use serde::{Deserialize, Serialize};
+
+use super::proof::SandboxRecord;
+use crate::WorkerState;
+
+/// The run record's field.
+pub(crate) const FIELD: &str = "ci_held_fix";
+
+/// The same failures holding a fix this many times in a row end the round.
+pub(crate) const MAX_SAME: u32 = 2;
+
+/// A CI fix round's facts, and the fix it holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HeldFix {
+    /// The repository the round is on (`owner/name`).
+    pub repo: String,
+    /// The failures CI reported, normalised (`whose_failure::reported`).
+    pub asked: Vec<String>,
+    /// CI's report could be read.
+    pub asked_known: bool,
+    /// What a pushed fix is counted under (`push_gate::FixLedger`).
+    pub keys: Vec<String>,
+    /// What held the last fix, in a person's words. Empty when none was.
+    pub why: String,
+    /// The failures it was held on.
+    pub failures: Vec<String>,
+    /// How many times in a row the same failures held it.
+    pub same: u32,
+    /// A fix whose red steps still wait to be compared with the code before
+    /// it: its result, as the last step left it.
+    pub waiting: Option<Waiting>,
+}
+
+/// The last step's result on a held fix.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Waiting {
+    /// The WIP branch's head it was run on.
+    pub head: String,
+    pub sandbox: SandboxRecord,
+    pub checks: Vec<String>,
+    pub notes: String,
+}
+
+impl HeldFix {
+    /// The facts of a round starting now. `going_on`: it continues an
+    /// earlier one's unlanded work, so what held that stays known.
+    pub fn begin(
+        self,
+        repo: &str,
+        tests: &[String],
+        logs: &str,
+        keys: &[String],
+        going_on: bool,
+    ) -> Self {
+        let (asked, asked_known) = whose_failure::reported(tests, logs);
+        let kept = if self.repo == repo {
+            self
+        } else {
+            Self::default()
+        };
+        let kept = if going_on {
+            kept
+        } else {
+            // The words stay (a fix was made and held); the work is gone.
+            Self {
+                why: kept.why,
+                ..Self::default()
+            }
+        };
+        Self {
+            repo: repo.to_string(),
+            asked,
+            asked_known,
+            keys: keys.to_vec(),
+            ..kept
+        }
+    }
+
+    /// The fix held again, for `why` and on `failures`.
+    pub fn held(mut self, why: &str, failures: &[String], waiting: Option<Waiting>) -> Self {
+        let again = !failures.is_empty() && self.failures == failures;
+        // A step that only ran out of time to compare is no verdict on the fix.
+        if waiting.is_none() {
+            self.same = if again { self.same + 1 } else { 1 };
+            self.failures = failures.to_vec();
+        }
+        self.why = why.trim().to_string();
+        self.waiting = waiting;
+        self
+    }
+
+    /// The same failures held it as often as they may.
+    pub fn stuck(&self) -> bool {
+        !self.failures.is_empty() && self.same >= MAX_SAME
+    }
+
+    /// What a step that goes on from the fix is told first.
+    pub fn brief(&self) -> String {
+        if self.why.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{HELD_START}The fix on this branch was made but not pushed: {}. Go on from it, never \
+             start over: deal with what held it, then run the checks once on your last edit.",
+            self.why.trim_end_matches('.')
+        )
+    }
+}
+
+/// Starts [`HeldFix::brief`] inside a round's feedback.
+const HELD_START: &str = "\n\n## What held this fix\n";
+
+/// `feedback` with what holds the fix now, in place of an earlier such part.
+pub(crate) fn held_first(feedback: &str, held: &HeldFix) -> String {
+    let base = feedback
+        .find(HELD_START)
+        .map_or(feedback, |i| &feedback[..i]);
+    format!("{base}{}", held.brief())
+}
+
+/// What a person reads of a round that ends with its fix held.
+pub(crate) fn needed(why: &str, wip: &str) -> String {
+    format!(
+        "CoderHelm made a fix and did not push it: {}. The fix is kept on the branch `{wip}`, and \
+         CoderHelm's next round on this pull request goes on from it.",
+        why.trim().trim_end_matches('.')
+    )
+}
+
+async fn read(state: &WorkerState, team_id: &str, run_id: &str, field: &str) -> String {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", field)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| i.get(field).and_then(|v| v.as_s().ok()).cloned())
+        .unwrap_or_default()
+}
+
+async fn write(state: &WorkerState, team_id: &str, run_id: &str, field: &str, value: String) {
+    let res = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .update_expression("SET #f = :v")
+        .expression_attribute_names("#f", field)
+        .expression_attribute_values(":v", AttributeValue::S(value))
+        .send()
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(run_id, field, error = %e, "Could not keep the round's check results");
+    }
+}
+
+pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> HeldFix {
+    serde_json::from_str(&read(state, team_id, run_id, FIELD).await).unwrap_or_default()
+}
+
+pub(crate) async fn save(state: &WorkerState, team_id: &str, run_id: &str, held: &HeldFix) {
+    let text = serde_json::to_string(held).unwrap_or_default();
+    write(state, team_id, run_id, FIELD, text).await;
+}
+
+/// The fix landed: nothing is held any more.
+pub(crate) async fn landed(state: &WorkerState, team_id: &str, run_id: &str) {
+    save(state, team_id, run_id, &HeldFix::default()).await;
+}
+
+/// The run's check steps and the trees they ran on.
+pub(crate) async fn seen(state: &WorkerState, team_id: &str, run_id: &str) -> Seen {
+    Seen::from_json(&read(state, team_id, run_id, whose_failure::FIELD).await)
+}
+
+/// `runs` on `tree`, kept with them.
+pub(crate) async fn record_steps(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    tree: &str,
+    before: bool,
+    runs: &[StepRun],
+) -> Seen {
+    let mut all = seen(state, team_id, run_id).await;
+    all.record(tree, before, runs);
+    write(state, team_id, run_id, whose_failure::FIELD, all.to_json()).await;
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fails() -> Vec<String> {
+        vec!["src/cart.test.ts > totals a basket".to_string()]
+    }
+
+    #[test]
+    fn the_same_failures_twice_end_the_round_and_new_ones_start_the_count() {
+        let h = HeldFix::default().held("`pnpm run test` failed", &fails(), None);
+        assert!(!h.stuck(), "one hold gets another try");
+        let other = h.clone().held("x", &["another test".to_string()], None);
+        assert!(!other.stuck());
+        assert!(h.held("`pnpm run test` failed", &fails(), None).stuck());
+        // Too little time to compare says nothing about the fix.
+        let w = HeldFix::default().held("a", &fails(), None).held(
+            "b",
+            &fails(),
+            Some(Waiting::default()),
+        );
+        assert!(!w.stuck());
+        // Checks owed for time name no failure and are bounded by the round.
+        let o = HeldFix::default().held("o", &[], None).held("o", &[], None);
+        assert!(!o.stuck());
+    }
+
+    #[test]
+    fn the_next_round_goes_on_knowing_what_held_the_fix() {
+        let h = HeldFix::default()
+            .begin(
+                "acme/shop",
+                &[],
+                " FAIL  src/cart.test.ts > totals a basket",
+                &[],
+                false,
+            )
+            .held("the type check failed", &[], None);
+        assert!(h.asked_known && h.asked.len() == 1);
+        let on = h.clone().begin("acme/shop", &[], "", &[], true);
+        assert!(!on.asked_known);
+        assert!(on.brief().contains("the type check failed"));
+        let twice = held_first(&held_first("Fix CI.", &h), &on);
+        assert_eq!(twice.matches("What held this fix").count(), 1);
+        // Its work is gone (the head moved): the words stay, the count goes.
+        let fresh = h.clone().begin("acme/shop", &[], "", &[], false);
+        assert_eq!(
+            (fresh.same, fresh.why.as_str()),
+            (0, "the type check failed")
+        );
+        // Another repository's round starts with nothing.
+        assert!(h.begin("acme/api", &[], "", &[], true).why.is_empty());
+        let said = needed("the type check failed.", "coderhelm-wip/fix");
+        assert!(
+            said.contains("made a fix and did not push it: the type check failed. The fix is kept")
+        );
+    }
+}

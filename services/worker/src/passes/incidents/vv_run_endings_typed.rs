@@ -99,7 +99,7 @@ fn red_ci_is_read_again_at_the_ending_and_red_on_the_base_finishes() {
     // The red endings stop typed, never with prose for the classifier.
     for f in [
         "\nasync fn wait_on_person(",
-        "\npub(crate) async fn end_red_ci_rounds(",
+        "\nasync fn end_red_ci_rounds_as(",
     ] {
         let body = fn_src(src, f);
         assert!(
@@ -184,7 +184,9 @@ fn rounds_the_usage_limit_refused_are_not_stalls() {
 
     let src = include_str!("../resume.rs");
     let after = fn_src(src, "\nasync fn after_planned_round(");
-    assert!(after.contains("RoundEnd::Parked | RoundEnd::Incomplete => Ran::Unfinished"));
+    assert!(after.contains(
+        "RoundEnd::Parked | RoundEnd::Incomplete | RoundEnd::Held { .. } => Ran::Unfinished"
+    ));
     assert!(after.contains("RoundEnd::Limited(why) => Ran::Limited(why)"));
     assert!(after.contains("super::end_at_usage_limit("));
     // The limit is known from the refused call's kind, before the fault

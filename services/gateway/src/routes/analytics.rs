@@ -587,6 +587,7 @@ fn gave_up_label(ci_end: &str, r: &RunRow) -> String {
         "no_change" => "Fix found nothing to change".into(),
         "unrelated_test" => "Failing test isn't the change's".into(),
         "no_progress" => "Fixes stopped changing the code".into(),
+        "fix_held" => "Fix made but its own checks failed".into(),
         "fix_error" => "Fix attempt errored".into(),
         "" if r.ci_fix_attempts >= MAX_CI_FIX_ATTEMPTS => "Fix attempts used up".into(),
         "" => format!(

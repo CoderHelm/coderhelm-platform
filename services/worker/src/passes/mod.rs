@@ -1459,6 +1459,7 @@ pub mod guide_pr;
 pub mod habits;
 pub mod habits_check;
 pub mod health_check;
+pub(crate) mod held_fix;
 pub mod hidden_suggest;
 mod host_steps_readers;
 /// Hosted side of hybrid: forward a held event to a self-hosted install again.
@@ -10248,6 +10249,8 @@ pub(crate) enum GaveUp {
     NoChange,
     /// Fixes stopped changing the code.
     NoProgress,
+    /// A fix was made and the push gate held it: its own checks fail.
+    Held,
     /// The fix attempt itself errored.
     FixError,
     /// Every failing check fails on the base branch too.
@@ -10276,7 +10279,9 @@ impl GaveUp {
         use common::person_only::{OwnProblem, OwnSubject};
         let subject = match self {
             GaveUp::Budget => OwnSubject::Budget,
-            GaveUp::Stalled | GaveUp::NoChange | GaveUp::NoProgress => OwnSubject::Unnamed,
+            GaveUp::Stalled | GaveUp::NoChange | GaveUp::NoProgress | GaveUp::Held => {
+                OwnSubject::Unnamed
+            }
             GaveUp::FixError => OwnSubject::Tooling,
             GaveUp::RedOnBase
             | GaveUp::UnrelatedTest
@@ -10296,6 +10301,7 @@ impl GaveUp {
             GaveUp::Stalled => "stalled",
             GaveUp::NoChange => "no_change",
             GaveUp::NoProgress => "no_progress",
+            GaveUp::Held => "fix_held",
             GaveUp::FixError => "fix_error",
             GaveUp::RedOnBase => "red_on_base",
             GaveUp::UnrelatedTest => "unrelated_test",

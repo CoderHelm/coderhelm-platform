@@ -29,6 +29,7 @@
 //! The counts and results go in the pull request; an item that fails keeps it
 //! a draft.
 
+use common::browser_suite::{part_command, suite_of, Suite};
 use common::e2e::test_package::Step;
 use serde::{Deserialize, Serialize};
 
@@ -576,13 +577,19 @@ pub fn root_steps(package_json: &str, tree: &[String]) -> Vec<Step> {
         find(&["typecheck", "type-check", "check-types", "tsc"], &[]),
     );
     add("lint", find(&["lint"], &[]));
-    add(
-        "unit",
-        find(
-            &["test:unit", "unit", "test"],
-            &["playwright", "cypress", "e2e"],
-        ),
-    );
+    // The unit suite the sandbox can run, never a browser one
+    // (`common::browser_suite`).
+    match suite_of("", package_json) {
+        Suite::Unit { name, .. } => add("unit", Some(name)),
+        Suite::Parts(parts) => {
+            let cmd: Vec<String> = parts.iter().map(|p| part_command(r, p)).collect();
+            steps.push(Step {
+                kind: "unit",
+                cmd: cmd.join(" && "),
+            });
+        }
+        Suite::Browser | Suite::None => {}
+    }
     if steps.is_empty() {
         return steps;
     }
