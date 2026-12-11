@@ -157,6 +157,7 @@ pub mod telemetry;
 pub mod tests;
 pub mod tests_setup;
 pub mod ticket_comments;
+pub mod ticket_details;
 pub mod tools;
 pub mod trigger_gate;
 pub mod usage_where;

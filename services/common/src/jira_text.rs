@@ -121,6 +121,48 @@ fn adf_text_inner(value: &Value, parts: &mut Vec<String>) {
     }
 }
 
+/// Acceptance criteria a ticket body lists.
+pub fn acceptance(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut under = false;
+    for line in body.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        // A heading line: markdown, a short line ending in a colon, or a
+        // bare "Acceptance Criteria" line (Jira's plain text has no marks).
+        let bare = lower.trim_matches(|c: char| c == '*' || c == ':' || c.is_whitespace());
+        if t.starts_with('#')
+            || (t.ends_with(':') && t.len() < 60)
+            || matches!(
+                bare,
+                "acceptance criteria" | "acceptance criterion" | "done when"
+            )
+        {
+            under = lower.contains("acceptance") || lower.contains("done when");
+            continue;
+        }
+        let item = t
+            .strip_prefix("- [ ]")
+            .or_else(|| t.strip_prefix("- [x]"))
+            .or_else(|| t.strip_prefix("* [ ]"))
+            .map(str::trim)
+            .or_else(|| {
+                under
+                    .then(|| {
+                        t.strip_prefix("- ")
+                            .or_else(|| t.strip_prefix("* "))
+                            // Under the heading, a plain line is a criterion too.
+                            .or(Some(t))
+                    })
+                    .flatten()
+            });
+        if let Some(i) = item.filter(|i| !i.is_empty()) {
+            out.push(i.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

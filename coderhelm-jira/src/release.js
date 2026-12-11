@@ -56,7 +56,7 @@ async function authorized(body) {
 async function readIssue(key) {
   const res = await api
     .asApp()
-    .requestJira(route`/rest/api/3/issue/${key}?fields=summary,issuetype,status,assignee,reporter,priority,duedate,updated,created,comment`);
+    .requestJira(route`/rest/api/3/issue/${key}?fields=summary,issuetype,status,assignee,reporter,priority,duedate,updated,created,comment,description,issuelinks`);
   if (!res.ok) return null; // unknown key / no access → dropped
   const raw = await res.json();
   let links = [];
@@ -446,7 +446,7 @@ async function unlinkHandler(unlink) {
  * or { forge_secret, team_sprint: { projects, pace: true } } (the last closed sprints' finished counts)
  * or { forge_secret, team_sprint: { projects, pace: true, finishes: true, next? } } (each finished ticket, dated)
  * or { forge_secret, link: { blocker, blocked } } or { forge_secret, unlink: { blocker, blocked } }
- * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, links}] }
+ * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, description, linked, links}] }
  *
  * By keys: each issue the app can read (release notes, Chat). By query: the
  * issues whose text matches, newest change first (Chat's ticket lookup). By

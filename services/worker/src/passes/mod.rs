@@ -1592,6 +1592,7 @@ pub(crate) mod review_session;
 pub mod review_severity;
 pub mod review_standards;
 pub mod review_visible;
+pub mod ticket_approach;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod map_use;
 #[cfg(test)]
@@ -3668,11 +3669,13 @@ async fn run_passes(
     // changed: the ticket, what memory recalled (lessons), the history, and
     // the planner itself, and the team agents that review plans.
     let review_key = skills::plan_review_key(state, &msg.team_id).await;
+    // A starting approach the person saw changes the plan too.
+    let approach_key = plan::approach_digest(state, msg).await;
     let plan_key = plan::plan_cache_key(
         &context_hash,
         &memory_context,
         &format!(
-            "{}{}",
+            "{}{}{approach_key}",
             history.digest(),
             common::run_questions::digest(&msg.answers)
         ),
@@ -3975,7 +3978,7 @@ async fn run_passes(
                         &context_hash,
                         &format!("{memory_context}{ctx}"),
                         &format!(
-                            "{}{}",
+                            "{}{}{approach_key}",
                             history.digest(),
                             common::run_questions::digest(&msg.answers)
                         ),

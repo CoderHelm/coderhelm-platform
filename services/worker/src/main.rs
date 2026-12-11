@@ -1022,6 +1022,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, items = msg.items.len(), "Navigator facts");
             passes::course_facts::run(&state, msg).await;
         }
+        models::WorkerMessage::TicketApproach(msg) => {
+            info!(team_id = %msg.team_id, "Ticket approach asked for");
+            passes::ticket_approach::run(&state, msg).await;
+        }
         models::WorkerMessage::PluginSweep => {
             info!("Plugin source poll");
             if let Err(e) = passes::plugins::sweep(&state).await {

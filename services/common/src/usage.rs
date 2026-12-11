@@ -82,6 +82,9 @@ pub mod feature {
     pub const APP_MAP: &str = "app_map";
     /// Navigator: reading what a ticket's plan and pull request change.
     pub const NAVIGATOR: &str = "navigator";
+    /// How CoderHelm would do a ticket, made when a person asks for it
+    /// (`crate::ticket_approach`).
+    pub const APPROACH: &str = "approach";
     /// CoderHelm's own housekeeping: release checks of the model, records
     /// and sweeps. Named so that a model call made there is never unnamed.
     pub const UPKEEP: &str = "upkeep";
@@ -117,6 +120,7 @@ pub mod feature {
         (REWARD_JUDGE, "Reward judge"),
         (APP_MAP, "App map"),
         (NAVIGATOR, "Navigator"),
+        (APPROACH, "Ticket approaches"),
         (UPKEEP, "Upkeep"),
         (OTHER, "Other"),
     ];

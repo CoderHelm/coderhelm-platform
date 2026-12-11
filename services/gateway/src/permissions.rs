@@ -134,6 +134,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "course::overview",
             "course::item",
             "course::boards",
+            "ticket_details::details",
+            "ticket_details::approach",
             "prs_overview::get_overview",
             "prs_overview::get_settings",
             "review_lessons::list_lessons",
@@ -302,6 +304,7 @@ pub const CAPABILITIES: &[Capability] = &[
         handlers: &[
             "run_start::start_run",
             "foryou_give::give",
+            "ticket_details::make_approach",
             "give_start::change_start",
             "give_start::give_back",
             "foryou_signals::act",

@@ -9,6 +9,8 @@ const MAX_SEARCH = 8;
 /** The newest comments sent back per issue, and the characters kept of each. */
 const MAX_ISSUE_COMMENTS = 3;
 const MAX_COMMENT_CHARS = 600;
+/** The characters of a description sent back (the fit checklist reads it). */
+const MAX_DESCRIPTION_CHARS = 4000;
 
 /** The words of an Atlassian document (a comment body), in reading order. */
 function adfText(node) {
@@ -72,6 +74,34 @@ function mineJql(accountId) {
   };
 }
 
+/** The most linked tickets sent back per issue. */
+const MAX_LINKED = 12;
+
+/**
+ * Every issue link of an issue (blocks, relates to, duplicates...): the other
+ * ticket's key, summary and status, and the link's words from this ticket's
+ * side ("blocks", "is blocked by", "relates to").
+ */
+function linkedOf(raw) {
+  const links = (raw && raw.fields && raw.fields.issuelinks) || [];
+  const out = [];
+  for (const l of Array.isArray(links) ? links : []) {
+    if (!l || !l.type) continue;
+    const other = l.outwardIssue || l.inwardIssue;
+    if (!other || !other.key) continue;
+    const words = l.outwardIssue ? l.type.outward : l.type.inward;
+    const f = other.fields || {};
+    out.push({
+      key: String(other.key),
+      relation: String(words || l.type.name || "").toLowerCase(),
+      summary: String(f.summary || ""),
+      status: (f.status && f.status.name) || "",
+    });
+    if (out.length >= MAX_LINKED) break;
+  }
+  return out;
+}
+
 /** One issue as CoderHelm reads it, from the issue REST API's shape. */
 function issueOf(raw, links) {
   const f = (raw && raw.fields) || {};
@@ -101,6 +131,10 @@ function issueOf(raw, links) {
     updated: f.updated || "",
     created: f.created || "",
     comments,
+    // The description's words, as long as the sprint read keeps them.
+    description: adfText(f.description).trim().slice(0, MAX_DESCRIPTION_CHARS),
+    // Other tickets linked to this one, each with how.
+    linked: linkedOf(raw),
     // Links on the issue to pull requests and branches (remote links).
     links: (links || [])
       .map((l) => ({ title: (l.object && l.object.title) || "", url: (l.object && l.object.url) || "" }))
@@ -116,8 +150,6 @@ const MAX_MINE = 15;
 
 /** The most sprint issues one read returns. */
 const MAX_SPRINT = 50;
-/** The characters of a description sent back (the fit checklist reads it). */
-const MAX_DESCRIPTION_CHARS = 4000;
 
 /**
  * The JQL for "my open sprint": the person's unfinished issues in every open

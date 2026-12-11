@@ -731,6 +731,13 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/navigator", get(routes::course::overview))
         .route("/navigator/item", get(routes::course::item))
         .route("/navigator/boards", get(routes::course::boards))
+        // One ticket in full (read only, never a model), and how CoderHelm
+        // would do it: made only on a POST, saved and read back after.
+        .route("/tickets/:key", get(routes::ticket_details::details))
+        .route(
+            "/tickets/:key/approach",
+            get(routes::ticket_details::approach).post(routes::ticket_details::make_approach),
+        )
         .route(
             "/navigator/items/:key/give-back",
             post(routes::give_start::give_back),

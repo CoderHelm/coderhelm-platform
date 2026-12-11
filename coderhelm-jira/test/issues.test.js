@@ -37,6 +37,30 @@ test("an issue carries its status, people, dates, newest comments and https link
   assert.equal(adfText(doc("hi")).trim(), "hi");
 });
 
+test("an issue carries its description's words and every linked ticket with how it is linked", () => {
+  const i = issueOf({
+    key: "ABC-9",
+    fields: {
+      summary: "Show the gift card balance",
+      description: doc("Acceptance criteria: the balance shows on the account page"),
+      issuelinks: [
+        { type: { name: "Blocks", inward: "is blocked by", outward: "blocks" }, inwardIssue: { key: "ABC-3", fields: { summary: "Gift card API", status: { name: "Done" } } } },
+        { type: { name: "Relates", inward: "relates to", outward: "relates to" }, outwardIssue: { key: "ABC-12", fields: { summary: "Account page", status: { name: "To Do" } } } },
+        { type: { name: "Blocks" } },
+      ],
+    },
+  });
+  assert.match(i.description, /balance shows on the account page/);
+  assert.deepEqual(i.linked, [
+    { key: "ABC-3", relation: "is blocked by", summary: "Gift card API", status: "Done" },
+    { key: "ABC-12", relation: "relates to", summary: "Account page", status: "To Do" },
+  ]);
+  // No description and no links: empty, never missing.
+  const bare = issueOf({ key: "ABC-10", fields: { summary: "Bare" } });
+  assert.equal(bare.description, "");
+  assert.deepEqual(bare.linked, []);
+});
+
 test("mentions and account ids come with each comment, for questions a person hasn't answered", () => {
   const mention = (id, text) => ({ type: "mention", attrs: { id, text } });
   const body = {
