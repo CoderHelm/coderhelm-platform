@@ -364,6 +364,7 @@ const CACHES: &[(&str, &str)] = &[
     ("gateway/src/routes/foryou_signals.rs::CHANGED", "installation id plus the repository and the two commits (read_key(installation_id, \"foryou-changed#<repo>#<from>#<to>\")): what changed between them, read with that installation's own token"),
     ("gateway/src/routes/foryou_signals.rs::TEAM", "installation id plus the team id (read_key(installation_id, \"foryou-sig#<team>\")): the team's own default branches, deploys and alerts; who sees which is decided afterwards for the signed-in user"),
     ("gateway/src/routes/team_jira.rs::MEM", "team id first in every key (mem_key): the team's own sprint, read with that team's own Jira app"),
+    ("gateway/src/routes/team_jira.rs::FAILED", "team id first in every key (mem_key): when that team's own sprint last could not be read; holds no data"),
     ("gateway/src/routes/team_jira.rs::AGAIN", "team id first in every key: which team's sprint must be read again after an event; holds no data"),
     ("gateway/src/routes/team_jira.rs::H", "team id: a test's own transport for that team; empty outside tests"),
     ("gateway/src/routes/foryou_cache.rs::RUNNING", "kind, team id and user (\"page#<team>#<user>\"): which background refresh is running now; holds no data"),
@@ -392,6 +393,10 @@ const CACHES: &[(&str, &str)] = &[
     (
         "gateway/src/routes/course.rs::KEPT",
         "team id first in every key (board, answer and refresh entries); dropped with the team's answers",
+    ),
+    (
+        "gateway/src/routes/course.rs::C",
+        "team id first in every key (`<team>|pace|<projects>`): the team's own past sprints",
     ),
     (
         "gateway/src/routes/course_map_kept.rs::S",

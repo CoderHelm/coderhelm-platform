@@ -312,6 +312,17 @@ pub fn mine_keys(r: &TeamRead, account: Option<&str>, given_by: &BTreeSet<String
     }
 }
 
+/// How many of the board's tickets are not finished, by the same stage the
+/// page counts with.
+pub fn open_tickets(r: &TeamRead) -> usize {
+    use crate::course_model::Stage;
+    course_view::facts_of(&r.input, &[])
+        .items
+        .iter()
+        .filter(|i| !matches!(i.stage, Stage::Merged | Stage::Deployed | Stage::DoneNoCode))
+        .count()
+}
+
 /// Narrows the board to `mine` (the forecast, the stuck work, the unplanned
 /// list and every count are then the viewer's). Returns how many tickets the
 /// board had before.

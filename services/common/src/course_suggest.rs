@@ -242,6 +242,9 @@ impl Draft {
     }
 }
 
+/// The most files a conflict names; its reason has the whole count.
+const CONFLICT_FILES: usize = 20;
+
 fn why_of(ev: &[Evidence]) -> String {
     ev.iter()
         .take(2)
@@ -395,15 +398,23 @@ fn order_drafts(facts: &Board, inf: &Inference, out: &mut Vec<Draft>) {
         let fp = fingerprint(&["conflict", &c.a, &c.b, &files.join("|"), &c.first]);
         out.push(Draft {
             kind: "order",
-            text: format!(
-                "{} and {} both change {}: do {} first",
-                c.a,
-                c.b,
-                files.join(", "),
-                c.first
-            ),
-            why: why_of(&c.evidence),
-            evidence: c.evidence.clone(),
+            // The tickets and which goes first; the files are the evidence.
+            text: format!("Do {} before {second}", c.first),
+            why: match files.as_slice() {
+                [one] => format!("Both change {one}."),
+                _ => format!("Both change the same {} files.", files.len()),
+            },
+            evidence: c
+                .files
+                .iter()
+                .take(CONFLICT_FILES)
+                .map(|f| Evidence {
+                    text: f.path.clone(),
+                    repo: Some(f.repo.clone()).filter(|r| !r.is_empty()),
+                    path: Some(f.path.clone()),
+                    line: None,
+                })
+                .collect(),
             keys: vec![c.a.clone(), c.b.clone()],
             action: SuggestedAction {
                 kind: "add_rule".into(),
@@ -679,7 +690,6 @@ fn ticket_drafts(
         .filter(|k| {
             item(facts, k).is_some_and(|i| {
                 actionable(facts, i)
-                    && foryou::excluded(&i.ticket_facts()).is_none()
                     && matches!(i.stage, Stage::ToPlan | Stage::Ready)
                     && !stuck_keys.contains(&i.key)
             })
@@ -1167,14 +1177,48 @@ mod tests {
         let s = suggest(&f, NOW);
         assert!(s.iter().all(|s| s.kind != "parallel"));
         let o = s.iter().find(|s| s.kind == "order").unwrap();
-        assert!(o.text.contains("both change api/x.ts"), "{}", o.text);
+        assert_eq!(o.text, "Do ACME-246 before ACME-247");
+        assert_eq!(o.why, "Both change api/x.ts.");
         assert_eq!(o.keys, vec!["ACME-246", "ACME-247"]);
+    }
+
+    #[test]
+    fn a_conflict_over_many_files_names_them_in_its_evidence_and_each_once() {
+        let mut f = facts();
+        f.changes.clear();
+        let paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"];
+        let files = |repo: &'static str| paths.map(|p| (repo, p));
+        // One source wrote the repository's name in another case.
+        let twice: Vec<(&str, &str)> = files("acme/web")
+            .into_iter()
+            .chain(files("Acme/Web"))
+            .collect();
+        f.changes
+            .insert("ACME-246".into(), change(vec![], vec![], &twice));
+        f.changes.insert(
+            "ACME-247".into(),
+            change(vec![], vec![], &files("Acme/Web")),
+        );
+        let s = suggest(&f, NOW);
+        let o = s.iter().find(|s| s.kind == "order").unwrap();
+        assert_eq!(o.text, "Do ACME-246 before ACME-247");
+        assert_eq!(o.why, "Both change the same 5 files.");
+        let named: Vec<&str> = o.evidence.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(named, paths);
     }
 
     #[test]
     fn tickets_with_no_plan_are_told_to_plan_and_no_order_is_invented() {
         let mut f = facts();
         f.changes.clear();
+        for i in &mut f.items {
+            i.repos = vec!["acme/api".into()];
+        }
+        // Security work is for a person, so it is not among them.
+        let mut person = item("ACME-248", Stage::Ready);
+        person.title = "Rotate the signing key".into();
+        person.repos = vec!["acme/api".into()];
+        f.items.push(person);
         let s = suggest(&f, NOW);
         assert!(s.iter().all(|s| s.kind != "order" && s.kind != "parallel"));
         let p = s

@@ -1103,6 +1103,21 @@ pub fn excluded(t: &TicketFacts) -> Option<String> {
     None
 }
 
+/// Why a person should do the ticket, in a few words, or `None` when
+/// CoderHelm could take it. It is [`fit`]'s own verdict, so For you and
+/// Navigator never judge one ticket two ways.
+pub fn for_a_person(t: &TicketFacts) -> Option<String> {
+    if fit(t).band != Band::Not {
+        return None;
+    }
+    Some(match (excluded(t), t.points) {
+        (Some(ex), _) if ex.starts_with("it spans") => format!("{}.", capitalize(&ex)),
+        (Some(ex), _) => format!("{} work is a judgment call.", capitalize(&ex)),
+        (None, Some(p)) if p >= 8.0 => format!("{} is large. Split it first.", points_words(p)),
+        _ => "It names no repository and has no acceptance criteria.".into(),
+    })
+}
+
 /// Acceptance criteria written in the description: a heading, an `AC:`
 /// line, Given/When/Then, or a checklist.
 pub fn has_acceptance(desc: &str) -> bool {

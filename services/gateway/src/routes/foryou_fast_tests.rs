@@ -275,6 +275,53 @@ async fn a_webhook_reads_the_team_sprint_again_and_marks_what_was_built_from_it(
     assert!(marked, "the page built from the old board is marked");
 }
 
+/// Navigator's finished tickets come from a second kept board: the request
+/// that first needs it starts the read and goes on, and the next one has it.
+#[tokio::test]
+async fn the_sprint_by_its_id_is_never_waited_for_and_a_failing_read_is_not_on_its_way() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let team = "TEAM#ts5";
+    let jira = std::sync::Arc::new(TeamSprint {
+        calls: AtomicUsize::new(0),
+    });
+    team_jira::use_http(team, jira);
+    let (board, reading) = team_jira::peek(&state, team, &app(), &projects(), "41", false).await;
+    assert!(board.is_none() && reading);
+    let mut got = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        got = team_jira::peek(&state, team, &app(), &projects(), "41", false)
+            .await
+            .0;
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got.expect("kept").issues.len(), 3);
+    // A team whose read fails is told "not counted", never "on its way" for ever.
+    let team = "TEAM#ts6";
+    team_jira::use_http(team, std::sync::Arc::new(Refused));
+    let mut reading = true;
+    for _ in 0..50 {
+        (_, reading) = team_jira::peek(&state, team, &app(), &projects(), "41", false).await;
+        if !reading {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(!reading);
+}
+
+struct Refused;
+
+#[async_trait::async_trait]
+impl Http for Refused {
+    async fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Unreachable("refused".into()))
+    }
+}
+
 struct Changed;
 
 #[async_trait::async_trait]

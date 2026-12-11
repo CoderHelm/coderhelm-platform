@@ -34,6 +34,8 @@ pub struct RawItem {
     pub points: Option<f64>,
     pub blocks: Vec<String>,
     pub blocked_by: Vec<String>,
+    /// When it was put in its sprint, 0 when Jira's changelog didn't say.
+    pub joined_at: i64,
 }
 
 /// One of the team's runs, as far as Navigator reads it.
@@ -99,66 +101,39 @@ pub struct Input {
     /// What the team finished in its last closed sprints, from Jira's own
     /// record (`None`: not read, the forecast then says so).
     pub pace: Option<Vec<crate::course_pace::PastSprint>>,
-    /// How many tickets the whole sprint holds, when `raw` is only a part of
-    /// it (a person's own view); 0 when `raw` is all of it.
-    pub sprint_tickets: usize,
+    /// How many unfinished tickets the whole sprint holds, when `raw` is only
+    /// a part of it (a person's own view); 0 when `raw` is all of it.
+    pub sprint_open: usize,
+    /// The sprint's finished tickets aren't here yet: what is done isn't
+    /// known then, so neither a count of it nor a forecast is given.
+    pub done_missing: bool,
 }
 
 // ── Stage ───────────────────────────────────────────────────────────────────
 
-fn active_run(state: &str) -> bool {
-    matches!(
-        state,
-        "pending"
-            | "queued"
-            | "running"
-            | "awaiting_ci"
-            | "awaiting_setup"
-            | "needs_input"
-            | "needs_outside_change"
-    )
-}
-
 /// The stage of one ticket, from its pull requests, its runs, its state and
-/// Jira's own category.
-pub fn stage_of(category: &str, runs: &[&RunIn], prs: &[&PrIn], st: Option<&ItemState>) -> Stage {
-    let merged = prs.iter().any(|p| p.fact.state == "merged")
-        || runs.iter().any(|r| r.pr_outcome == "merged");
-    let open: Vec<&&PrIn> = prs
-        .iter()
-        .filter(|p| matches!(p.fact.state.as_str(), "open" | "draft"))
-        .collect();
-    if !open.is_empty() {
-        return if open.iter().all(|p| p.fact.state == "draft") {
-            Stage::Building
-        } else {
-            Stage::InReview
-        };
-    }
-    if merged {
-        return if st.is_some_and(|s| s.in_production.is_yes()) {
-            Stage::Deployed
-        } else {
-            Stage::Merged
-        };
-    }
-    if let Some(r) = runs.first() {
-        if r.fact.state == "awaiting_change" {
-            return Stage::Ready;
-        }
-        if active_run(&r.fact.state) {
-            return Stage::Building;
-        }
-    }
-    // Jira says done and nothing is open, merged or running: done without
-    // code, even when a pull request was closed unmerged or a run ended.
-    if category == "done" {
-        return Stage::DoneNoCode;
-    }
-    if category == "indeterminate" {
-        return Stage::Building;
-    }
-    Stage::ToPlan
+/// its status in Jira ([`crate::ticket_stage`], which For you reads too).
+pub fn stage_of(
+    category: &str,
+    status: &str,
+    runs: &[&RunIn],
+    prs: &[&PrIn],
+    st: Option<&ItemState>,
+) -> Stage {
+    let pr = |s: &str| prs.iter().any(|p| p.fact.state == s);
+    let newest = runs.first().map(|r| r.fact.state.as_str());
+    crate::ticket_stage::stage_of(
+        category,
+        status,
+        crate::ticket_stage::Work {
+            pr_open: pr("open"),
+            pr_draft: pr("draft"),
+            pr_merged: pr("merged") || runs.iter().any(|r| r.pr_outcome == "merged"),
+            in_production: st.is_some_and(|s| s.in_production.is_yes()),
+            run_ready: newest == Some("awaiting_change"),
+            run_active: newest.is_some_and(crate::ticket_stage::run_is_active),
+        },
+    )
 }
 
 // ── Facts for the brain ─────────────────────────────────────────────────────
@@ -197,7 +172,7 @@ pub fn facts_of(input: &Input, cycle: &[CycleTime]) -> CourseFacts {
             let runs = runs_of(input, &raw.key);
             let prs = prs_of(input, &raw.key);
             let st = input.states.get(&raw.key);
-            let stage = stage_of(&raw.category, &runs, &prs, st);
+            let stage = stage_of(&raw.category, &raw.status, &runs, &prs, st);
             ItemFact {
                 key: raw.key.clone(),
                 title: raw.title.clone(),
@@ -276,9 +251,9 @@ fn item_url(input: &Input, key: &str) -> String {
 }
 
 fn assignee_of(input: &Input, raw: &RawItem, runs: &[&RunIn]) -> AssigneeFact {
-    let live = runs
-        .first()
-        .is_some_and(|r| active_run(&r.fact.state) || r.fact.state == "awaiting_change");
+    let live = runs.first().is_some_and(|r| {
+        crate::ticket_stage::run_is_active(&r.fact.state) || r.fact.state == "awaiting_change"
+    });
     if live || input.given.contains_key(&raw.key) {
         return AssigneeFact {
             kind: AssigneeKind::Coderhelm,
@@ -445,6 +420,9 @@ pub fn build_with(
             if let Some(t) = i.inference.touches.get(&key) {
                 item["touches"] = json!(t);
             }
+            if let Some(why) = i.inference.for_people.get(&key) {
+                item["for_person"] = json!(why);
+            }
         }
     }
     let rules: Vec<Value> = input.rules.iter().map(|r| rule_json(r, &ctx)).collect();
@@ -466,19 +444,29 @@ pub fn build_with(
                     .map(|s| s.reason.clone()),
             })
             .collect();
-        let whole = if input.sprint_tickets > 0 {
-            input.sprint_tickets
+        let open = pace_items.iter().filter(|i| !finished(i.stage)).count();
+        let share = if input.sprint_open > open {
+            open as f64 / input.sprint_open as f64
         } else {
-            pace_items.len()
-        };
-        let share = if whole == 0 {
             1.0
-        } else {
-            pace_items.len() as f64 / whole as f64
         };
-        let end = input.sprint.as_ref().map(|s| s.end).unwrap_or(0);
-        let pace =
-            crate::course_pace::forecast(&pace_items, input.pace.as_deref(), share, now, end);
+        let dates = input.sprint.as_ref().map_or((0, 0), |s| (s.start, s.end));
+        let past = input.pace.as_deref().map(|p| {
+            let name = input.sprint.as_ref().map_or("", |s| s.name.as_str());
+            crate::course_pace::same_team(p, name)
+        });
+        let mut pace =
+            crate::course_pace::forecast(&pace_items, past.as_deref(), share, now, dates);
+        pace["done_read"] = json!(!input.done_missing);
+        if input.done_missing {
+            for k in ["done", "likely_done", "range"] {
+                pace[k] = Value::Null;
+            }
+            pace["at_risk"] = json!([]);
+            pace["pace"] = json!({"state": "thin"});
+            pace["basis"] = json!("Done tickets aren't counted yet, so there is no forecast.");
+        }
+        pace["added"] = added(input);
         if let (Some(f), Some(p)) = (forecast.as_object_mut(), pace.as_object()) {
             for (k, v) in p {
                 f.insert(k.clone(), v.clone());
@@ -569,6 +557,22 @@ fn stage_counts(items: &[ItemFact]) -> BTreeMap<&'static str, u32> {
         *m.entry(it.stage.as_str()).or_default() += 1;
     }
     m
+}
+
+/// What was put in the sprint after it started (the scope that grew), or null
+/// when Jira's changelog said when for no ticket.
+fn added(input: &Input) -> Value {
+    let start = input.sprint.as_ref().map_or(0, |s| s.start);
+    if start == 0 || input.raw.iter().all(|r| r.joined_at == 0) {
+        return Value::Null;
+    }
+    let late: Vec<&RawItem> = input.raw.iter().filter(|r| r.joined_at > start).collect();
+    let points: f64 = late.iter().filter_map(|r| r.points).sum();
+    json!({
+        "tickets": late.len(),
+        "points": if points > 0.0 { json!(points) } else { Value::Null },
+        "keys": late.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+    })
 }
 
 fn finished(s: Stage) -> bool {
@@ -925,11 +929,17 @@ fn status_line(it: &ItemFact, waits: &[Value], stuck: &[Stuck]) -> String {
         },
         Stage::InReview => match it.prs.iter().find(|p| p.state == "open") {
             Some(p) => format!(
-                "{}#{} is in review ({})",
+                "{}#{} is in review{}",
                 p.repo,
                 p.number,
-                p.review.replace('_', " ")
+                match p.review.as_str() {
+                    // Nobody has reviewed it: there is nothing to add.
+                    "" | "none" => String::new(),
+                    r => format!(" ({})", r.replace('_', " ")),
+                }
             ),
+            // Jira's own word for it, such as "QA in Jira".
+            None if !it.jira_status.is_empty() => format!("{} in Jira", it.jira_status),
             None => "In review".into(),
         },
         Stage::Merged => "Merged".into(),
@@ -1447,6 +1457,7 @@ mod tests {
         let mon = 1_791_158_400;
         (0..n as i64)
             .map(|k| crate::course_pace::PastSprint {
+                name: format!("Sprint {k}"),
                 start: mon + k * 14 * 86_400,
                 end: mon + (k * 14 + 13) * 86_400,
                 done: 26,
@@ -1488,7 +1499,37 @@ mod tests {
         assert!(f["basis"]
             .as_str()
             .unwrap()
-            .starts_with("From the last 3 sprints"));
+            .contains("the team's pace over its last 3 sprints"));
+    }
+
+    #[test]
+    fn with_the_finished_tickets_unread_nothing_says_how_many_are_done() {
+        let raws: Vec<RawItem> = (1..=20).map(|n| raw(&format!("ACME-{n}"), "new")).collect();
+        let mut i = input(raws);
+        i.pace = Some(past(3));
+        i.done_missing = true;
+        let f = build(&i, &NoBrain, NOW)["forecast"].clone();
+        for k in ["done", "likely_done", "range"] {
+            assert!(f[k].is_null(), "{k}: {f}");
+        }
+        assert_eq!(f["total"], 20);
+        assert_eq!(f["at_risk"], json!([]));
+        assert_eq!(f["done_read"], false);
+        assert!(f["basis"].as_str().unwrap().contains("aren't counted yet"));
+    }
+
+    #[test]
+    fn what_joined_after_the_sprint_started_is_named_and_unknown_is_not_zero() {
+        let mut i = input(vec![raw("ACME-1", "new"), raw("ACME-2", "new")]);
+        let start = i.sprint.as_ref().unwrap().start;
+        assert!(build(&i, &NoBrain, NOW)["forecast"]["added"].is_null());
+        i.raw[0].joined_at = start - 60;
+        i.raw[1].joined_at = start + 86_400;
+        i.raw[1].points = Some(3.0);
+        assert_eq!(
+            build(&i, &NoBrain, NOW)["forecast"]["added"],
+            json!({"tickets": 1, "points": 3.0, "keys": ["ACME-2"]})
+        );
     }
 
     #[test]
@@ -1661,18 +1702,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_in_qa_is_in_review_and_says_jiras_word() {
+        let mut r = raw("ACME-1", "indeterminate");
+        r.status = "QA".into();
+        let v = build(&input(vec![r]), &NoBrain, NOW);
+        assert_eq!(v["items"][0]["stage"], "in_review");
+        assert_eq!(v["items"][0]["status_line"], "QA in Jira");
+    }
+
+    #[test]
     fn a_done_ticket_with_a_closed_unmerged_pull_request_is_done_without_code() {
         let p = pr("acme/web", 7, "closed", &["ACME-1"]);
         assert_eq!(
-            stage_of("done", &[], &[&p], None),
+            stage_of("done", "Done", &[], &[&p], None),
             Stage::DoneNoCode,
             "Jira says done and nothing is open, merged or running"
         );
         // A ticket that is not done in Jira stays to plan.
-        assert_eq!(stage_of("new", &[], &[&p], None), Stage::ToPlan);
+        assert_eq!(stage_of("new", "To Do", &[], &[&p], None), Stage::ToPlan);
         // An open pull request still wins.
         let open = pr("acme/web", 8, "open", &["ACME-1"]);
-        assert_eq!(stage_of("done", &[], &[&open], None), Stage::InReview);
+        assert_eq!(
+            stage_of("done", "Done", &[], &[&open], None),
+            Stage::InReview
+        );
     }
 
     #[test]

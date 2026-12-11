@@ -303,48 +303,94 @@ async fn read_board(
 /// within a working day, and the read pages through Jira.
 const PACE_KEPT_SECS: i64 = 6 * 3_600;
 
-type PaceKept = HashMap<String, (i64, Vec<common::course_pace::PastSprint>)>;
+/// After a pace read failed, how long until it is tried again.
+const PACE_RETRY_SECS: i64 = 600;
 
-fn pace_kept() -> &'static std::sync::Mutex<PaceKept> {
-    static C: std::sync::OnceLock<std::sync::Mutex<PaceKept>> = std::sync::OnceLock::new();
+/// When it was read, and the past sprints (`None`: it couldn't be read).
+type PaceRow = (i64, Option<Vec<common::course_pace::PastSprint>>);
+
+fn pace_kept() -> &'static std::sync::Mutex<HashMap<String, PaceRow>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PaceRow>>> =
+        std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
 /// What the team finished in its last closed sprints, from Jira's own record
-/// (the app's `pace` read), kept for `PACE_KEPT_SECS`. A request never waits
-/// on it: what is kept is returned at once (old or not) and a new read runs
-/// behind the request when it is old or `refresh` asks. `None` before the
-/// first read finishes, or when the Jira app is from before the read: the
-/// forecast then says it has too little history.
-fn read_pace(
+/// (the app's `pace` read), and whether its first read is on its way. A
+/// request never waits on Jira for it: what is kept (here, or in the table,
+/// where every instance and a restarted one find it) is returned at once, old
+/// or not, and a new read runs behind the request when it is old or `refresh`
+/// asks. `None` before the first read finishes, or when the Jira app is from
+/// before the read: the forecast then says it has no pace to go by.
+async fn read_pace(
+    state: &Arc<AppState>,
     team: &str,
     app: &super::chat_work_tickets::JiraApp,
     projects: &[String],
     refresh: bool,
-) -> Option<Vec<common::course_pace::PastSprint>> {
-    let key = format!("{team}|pace|{}", projects.join(","));
-    let kept = pace_kept().lock().ok().and_then(|c| c.get(&key).cloned());
-    let fresh = kept
-        .as_ref()
-        .is_some_and(|(at, _)| now() - at < PACE_KEPT_SECS);
+) -> (Option<Vec<common::course_pace::PastSprint>>, bool) {
+    use super::foryou_cache as store;
+    let name = projects.join(",");
+    let key = format!("{team}|pace|{name}");
+    let mut kept = pace_kept().lock().ok().and_then(|c| c.get(&key).cloned());
+    if kept.is_none() {
+        if let Some(k) = store::get(state, team, store::KIND_PACE, &name).await {
+            let rows = common::course_pace::past_sprints_of(&k.doc["sprints"]);
+            let row: PaceRow = (k.at, Some(rows));
+            if let Ok(mut c) = pace_kept().lock() {
+                c.insert(key.clone(), row.clone());
+            }
+            kept = Some(row);
+        }
+    }
+    let good_for = match &kept {
+        Some((_, Some(_))) => PACE_KEPT_SECS,
+        _ => PACE_RETRY_SECS,
+    };
+    let fresh = kept.as_ref().is_some_and(|(at, _)| now() - at < good_for);
     if refresh || !fresh {
-        let (app, projects, key) = (app.clone(), projects.to_vec(), key.clone());
-        super::foryou_cache::spawn_once(format!("pace#{key}"), async move {
-            if let Some(rows) = fetch_pace(&app, &projects).await {
-                if let Ok(mut c) = pace_kept().lock() {
-                    c.insert(key, (now(), rows));
+        let (state, team, app, projects) = (
+            state.clone(),
+            team.to_string(),
+            app.clone(),
+            projects.to_vec(),
+        );
+        store::spawn_once(format!("pace#{key}"), async move {
+            let read = fetch_pace(&app, &projects).await;
+            let rows = read.as_ref().map(common::course_pace::past_sprints_of);
+            let first = pace_kept()
+                .lock()
+                .map(|mut c| {
+                    let had = matches!(c.get(&key), Some((_, Some(_))));
+                    // A failed read never takes a good one away.
+                    if rows.is_some() || !had {
+                        c.insert(key, (now(), rows));
+                    }
+                    !had
+                })
+                .unwrap_or(false);
+            if let Some(v) = read {
+                store::put(
+                    &state,
+                    &team,
+                    store::KIND_PACE,
+                    &name,
+                    &json!({"sprints": v}),
+                )
+                .await;
+                if first {
+                    // The answers made without a pace are made again.
+                    store::touch(&state, &team, &[store::KIND_NAV], None, false).await;
                 }
             }
         });
     }
-    kept.map(|(_, rows)| rows)
+    let reading = kept.is_none();
+    (kept.and_then(|(_, rows)| rows), reading)
 }
 
-/// The background read behind [`read_pace`].
-async fn fetch_pace(
-    app: &super::chat_work_tickets::JiraApp,
-    projects: &[String],
-) -> Option<Vec<common::course_pace::PastSprint>> {
+/// The background read behind [`read_pace`]: the past sprints as sent.
+async fn fetch_pace(app: &super::chat_work_tickets::JiraApp, projects: &[String]) -> Option<Value> {
     let v = ask(
         app,
         json!({ "forge_secret": app.secret, "team_sprint": { "projects": projects, "pace": true } }),
@@ -355,7 +401,7 @@ async fn fetch_pace(
     if ts["found"] != true || !ts["pace"].is_object() {
         return None;
     }
-    Some(common::course_pace::past_sprints_of(&ts["pace"]["sprints"]))
+    Some(ts["pace"]["sprints"].clone())
 }
 
 const NO_SPRINT_FIELD: &str = "Jira didn't say which sprint each ticket is in, so Navigator can't tell your sprint from the rest. In Jira, check that the CoderHelm app can read the Sprint field (Apps, CoderHelm), then reload.";
@@ -385,6 +431,7 @@ fn raw_of(v: &Value) -> RawItem {
         points: v["points"].as_f64(),
         blocks: list("blocks"),
         blocked_by: list("blocked_by"),
+        joined_at: time(v["sprint_since"].as_str().unwrap_or("")),
     }
 }
 
@@ -448,6 +495,9 @@ pub struct Gathered {
     pub matched_account: Option<String>,
     /// Seconds old the Jira read is (0: just read).
     pub board_age: i64,
+    /// Something this answer lacks is being read for the first time (the
+    /// sprint's finished tickets, the team's pace): the page looks again soon.
+    pub reading: bool,
     /// `ok`, `app_old`, `not_connected` or `failed`, and the words.
     pub state: &'static str,
     pub detail: String,
@@ -742,9 +792,9 @@ pub async fn gather(
             let pace = async {
                 match jira.app.as_ref() {
                     Some(app) if readable.contains(&"tickets") && !wanted.is_empty() => {
-                        read_pace(team, app, &wanted, p.refresh == Some(true))
+                        read_pace(state, team, app, &wanted, p.refresh == Some(true)).await
                     }
-                    _ => None,
+                    _ => (None, false),
                 }
             };
             let ((read, team_read), pace) = tokio::join!(boards, pace);
@@ -789,6 +839,7 @@ pub async fn gather(
         },
     );
     let (jira, projects, (board_read_early, team_read), jira_ms, pace) = jira_projects_board;
+    let (pace, pace_reading) = pace;
     input.pace = pace;
     tracing::info!(
         team,
@@ -888,6 +939,7 @@ pub async fn gather(
     let side_issues: Vec<Value>;
     let mut scope = common::course_scope::Scope::default();
     let mut board_age = 0;
+    let mut reading = pace_reading;
     let (board_read, age) = board_read_early.unwrap_or((Read::Old, 0));
     board_age = board_age.max(age);
     match board_read {
@@ -988,6 +1040,22 @@ pub async fn gather(
                 let meta = kept
                     .iter()
                     .find_map(|i| i["sprint"].is_object().then(|| i["sprint"].clone()));
+                let mut kept = kept;
+                // The open sprint's read leaves out what is finished. The same
+                // sprint read by its id has it: that board is kept too and
+                // never waited for, and until it is here "done" isn't said.
+                input.done_missing = sprint_id.is_none();
+                if let (None, Some(id)) = (&sprint_id, scope.chosen.clone()) {
+                    let again = p.refresh == Some(true);
+                    let (whole, first) =
+                        super::team_jira::peek(state, team, app, &wanted, &id, again).await;
+                    reading |= first;
+                    if let Some(whole) = whole {
+                        let n = common::course_scope::add_finished(&mut kept, &whole.issues);
+                        scope.count_more(&id, n);
+                        input.done_missing = false;
+                    }
+                }
                 (kept, meta)
             };
             side_issues = issues.clone();
@@ -1155,6 +1223,7 @@ pub async fn gather(
     g.scope = scope;
     g.matched_account = matched;
     g.board_age = board_age;
+    g.reading = reading;
     Ok(g)
 }
 
@@ -1422,8 +1491,9 @@ async fn read_answer(
     let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
     let tickets = course_wire::ticket_accounts(&read);
     let everyone = read.input.raw.len();
-    // The pace is the whole team's: a person's own view gets its part of it.
-    read.input.sprint_tickets = everyone;
+    // The pace is the whole team's: a person's own view gets its part of it,
+    // by how much of the sprint's unfinished work is theirs.
+    read.input.sprint_open = course_wire::open_tickets(&read);
     let mine_n = mine.keys.len();
     if ask_for_facts {
         // The facts of the whole sprint are read, whichever view is shown.
@@ -1488,6 +1558,9 @@ async fn read_answer(
         _ => Value::Null,
     };
     answer.value["age_seconds"] = json!(g.board_age);
+    if g.reading {
+        answer.value["updating"] = json!(true);
+    }
     answer.value["sprints"] = json!(g
         .scope
         .options
@@ -2420,6 +2493,28 @@ pub async fn dismiss(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ticket_is_read_from_the_older_jira_app_and_from_the_newer_one() {
+        // What an app from before `sprint_since` sends for one ticket.
+        let mut v = serde_json::json!({
+            "key": "ACME-12", "summary": "Show delivery windows", "status": "In Progress",
+            "status_category": "indeterminate", "assignee": "Dana Ortiz", "assignee_id": "acct-dana",
+            "description": "Pick a window.", "points": 3, "status_since": "2026-12-02T09:00:00.000+0000",
+            "blocks": ["ACME-14"], "blocked_by": ["ACME-9"],
+            "sprint": {"id": 41, "name": "Sprint 41", "state": "active"},
+        });
+        let old = super::raw_of(&v);
+        assert_eq!(old.key, "ACME-12");
+        assert_eq!(old.points, Some(3.0));
+        assert_eq!(old.blocked_by, ["ACME-9"]);
+        assert!(old.status_since > 0);
+        assert_eq!(old.joined_at, 0, "not known, so nothing is said about it");
+        v["sprint_since"] = serde_json::json!("2026-12-03T09:00:00.000+0000");
+        let new = super::raw_of(&v);
+        assert_eq!(new.joined_at - new.status_since, 86_400);
+        assert_eq!(new.key, old.key);
+    }
+
     #[test]
     fn a_kept_answer_is_shown_with_its_age_for_as_long_as_it_is_usable() {
         // A cold open serves the last kept answer and renews it behind: it

@@ -62,6 +62,8 @@ What each version lacks comes from `services/common/src/jira_app_features.json`:
 
 Navigator (7.2.0) reads the team's whole sprint or board and writes "Blocks" links through the app's existing issues trigger (`team_sprint`, `link` and `unlink` in the request). It adds no web trigger and no scope, so it is a minor version every site receives by itself. A site still on an older version answers the sprint read without a `team_sprint` object, and Navigator says "Update the CoderHelm Jira app" instead of showing an empty sprint.
 
+Navigator's forecast (7.21.0) adds two things to the same trigger's answer: when each ticket joined its sprint (`sprint_since`), and the last twelve finished sprints with their names instead of three, so each team's pace comes from its own sprints. It is a minor version too. Until a site has it, Navigator leaves out "added since the sprint started" and says when there is too little history for a forecast. How many tickets are done doesn't depend on it: every version with `team_sprint` answers one sprint by its id with the finished tickets in it, and CoderHelm reads that behind the page. Until that first read lands, Navigator says done tickets aren't counted yet and gives no forecast.
+
 These steps stay manual too:
 
 - installing the app on a new site

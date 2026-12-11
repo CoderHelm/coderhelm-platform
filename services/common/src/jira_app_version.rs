@@ -431,22 +431,27 @@ mod tests {
                 "Link my CoderHelm account",
                 "Give to CoderHelm from For you",
                 "team sprint and board for Navigator",
-                "Blocks links for Navigator"
+                "Blocks links for Navigator",
+                "tickets added to a sprint for Navigator",
+                "each team's own pace for Navigator"
             ]
         );
         assert_eq!(
             missing_since(Version::parse("7.1.0")),
             vec![
                 "team sprint and board for Navigator",
-                "Blocks links for Navigator"
+                "Blocks links for Navigator",
+                "tickets added to a sprint for Navigator",
+                "each team's own pace for Navigator"
             ]
         );
-        assert!(missing_since(Version::parse("7.2.0")).is_empty());
+        assert_eq!(missing_since(Version::parse("7.2.0")).len(), 2);
+        assert!(missing_since(Version::parse("7.21.0")).is_empty());
         assert_eq!(missing_on_major(5).len(), features().len());
         assert_eq!(
             missing_on_major(6).len(),
-            5,
-            "a site on 6 lacks what 7.1 and 7.2 added"
+            7,
+            "a site on 6 lacks everything 7 added"
         );
         assert!(missing_on_major(7).is_empty());
     }
@@ -520,7 +525,7 @@ mod tests {
             "a self-hosted copy"
         );
         // Behind the latest, but newer than every feature: no Missing sentence.
-        let b = assess(Some(&seen("7.2.0")), Some(&latest("7.3.0")), SITE).unwrap();
+        let b = assess(Some(&seen("7.21.0")), Some(&latest("7.22.0")), SITE).unwrap();
         assert!(b.missing.is_empty());
         assert!(!b.message.contains("Missing"));
     }

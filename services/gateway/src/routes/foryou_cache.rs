@@ -43,6 +43,9 @@ const MAX_DOC_BYTES: usize = 250_000;
 const MAX_PACKED_BYTES: usize = 380_000;
 /// A kept row is deleted by the table this long after it was made.
 const EXPIRE_SECS: i64 = 6 * 3600;
+/// The team's sprint and its pace live longer: they are the same for everyone,
+/// are shown with their age and are read again behind whoever looks first.
+pub const LONG_EXPIRE_SECS: i64 = 4 * 24 * 3600;
 /// The longest a store call may take: a slow table never holds the page.
 const STORE_BUDGET: Duration = Duration::from_millis(1500);
 
@@ -60,6 +63,8 @@ pub const KIND_PAGE: &str = "page";
 pub const KIND_BOARDS: &str = "boards";
 /// The team's sprint, read once for everyone (`team_jira`).
 pub const KIND_TEAM: &str = "team";
+/// What the team finished in its last sprints (Navigator's pace).
+pub const KIND_PACE: &str = "pace";
 /// What a repository holds for tests (`foryou_tests`).
 pub const KIND_TESTS: &str = "tests";
 
@@ -139,6 +144,10 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
         ("doc", text)
     };
     let t = now();
+    let expire = match kind {
+        KIND_TEAM | KIND_PACE => LONG_EXPIRE_SECS,
+        _ => EXPIRE_SECS,
+    };
     let sent = tokio::time::timeout(
         STORE_BUDGET,
         state
@@ -149,7 +158,7 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
             .item("sk", AttributeValue::S(sk(kind, name)))
             .item(field, AttributeValue::S(body))
             .item("at", AttributeValue::N(t.to_string()))
-            .item("ttl", AttributeValue::N((t + EXPIRE_SECS).to_string()))
+            .item("ttl", AttributeValue::N((t + expire).to_string()))
             .send(),
     )
     .await;

@@ -261,8 +261,12 @@ function openSprintProbeJql(projects) {
 
 // ── The team's pace (what Navigator's forecast is worked out from) ───────────
 
-/** The most past sprints the pace is read from, and how far back (days). */
-const PACE_SPRINTS = 3;
+/**
+ * The most past sprints one pace read returns, and how far back (days). More
+ * than CoderHelm uses: a project often runs several teams' sprints side by
+ * side, and it picks the ones of the team whose sprint is on the page.
+ */
+const PACE_SPRINTS = 12;
 const PACE_LOOKBACK_DAYS = 120;
 
 /**
@@ -285,9 +289,11 @@ function msOf(value) {
  * Per past sprint, how many issues were finished while it ran: an issue counts
  * for a closed sprint it was in when it was resolved between that sprint's
  * start and its close. Returns the newest `PACE_SPRINTS` sprints with start,
- * end (unix seconds) and the count.
+ * end (unix seconds) and the count. A sprint that began before `from` (ms, how
+ * far back the read went) is left out: only part of its issues were read, and
+ * its count would be too low.
  */
-function paceOf(rawIssues, sprintFieldId) {
+function paceOf(rawIssues, sprintFieldId, from = 0) {
   const bySprint = new Map();
   for (const raw of Array.isArray(rawIssues) ? rawIssues : []) {
     const f = (raw && raw.fields) || {};
@@ -297,7 +303,7 @@ function paceOf(rawIssues, sprintFieldId) {
       if (!s || typeof s !== "object" || s.state !== "closed" || s.id === undefined || s.id === null) continue;
       const start = msOf(s.startDate);
       const end = msOf(s.completeDate) || msOf(s.endDate);
-      if (!start || !end || end <= start) continue;
+      if (!start || !end || end <= start || start < from) continue;
       const row = bySprint.get(s.id) || { id: s.id, name: String(s.name || ""), start: Math.floor(start / 1000), end: Math.floor(end / 1000), done: 0 };
       // A day of slack: a ticket closed as the sprint is closed still counts.
       if (resolved && resolved >= start && resolved <= end + 86400000) row.done += 1;
@@ -331,6 +337,32 @@ function statusSinceOf(raw) {
   return at;
 }
 
+/**
+ * When the issue was put in the sprint `sprintId`, from its changelog; its
+ * creation when the changelog never moved it (created in the sprint, so no
+ * change was written); "" when it can't be told.
+ */
+function sprintSinceOf(raw, sprintId) {
+  if (sprintId === undefined || sprintId === null || sprintId === "") return "";
+  const id = String(sprintId);
+  const has = (v) => String(v || "").split(",").map((x) => x.trim()).includes(id);
+  const log = raw && raw.changelog;
+  if (!log || !Array.isArray(log.histories)) return "";
+  let at = "";
+  let moved = false;
+  for (const h of log.histories) {
+    for (const i of Array.isArray(h.items) ? h.items : []) {
+      if (!i || i.field !== "Sprint") continue;
+      moved = true;
+      if (has(i.to) && !has(i.from) && h.created && Date.parse(h.created) > (Date.parse(at) || 0)) at = String(h.created);
+    }
+  }
+  if (at) return at;
+  // A long changelog is cut short: then nobody can say.
+  const whole = typeof log.total !== "number" || log.histories.length >= log.total;
+  return moved || !whole ? "" : String((raw.fields && raw.fields.created) || "");
+}
+
 /** The whole sprint object of an issue (the active one, else a future one). */
 function sprintDetail(value) {
   const base = openSprintOf(value);
@@ -344,9 +376,11 @@ function sprintDetail(value) {
 function teamIssueOf(raw, ids) {
   const base = sprintIssueOf(raw, ids);
   const f = (raw && raw.fields) || {};
+  const sprint = ids && ids.sprint ? sprintDetail(f[ids.sprint]) : null;
   return {
     ...base,
-    sprint: ids && ids.sprint ? sprintDetail(f[ids.sprint]) : null,
+    sprint,
+    sprint_since: sprintSinceOf(raw, sprint && sprint.id),
     ...blockLinksOf(raw),
     created: f.created || "",
     reporter_id: accountIdOf(f.reporter),
@@ -389,6 +423,8 @@ function existingBlockLink(raw, blocker) {
 module.exports = {
   projectKeys,
   teamSprintJql,
+  PACE_LOOKBACK_DAYS,
+  sprintSinceOf,
   paceJql,
   paceOf,
   PACE_SPRINTS,

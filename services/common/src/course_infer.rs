@@ -12,7 +12,7 @@
 //! | A removes something B uses | A `start_after` B (B moves off it first); when most of the sprint uses it, A `after_sprint_out` |
 //! | Two items share no file, no import hop, no table | `parallel_with` |
 //! | Two items change the same file | a conflict, with the item to go first |
-//! | An item has no plan or pull request read | nothing, and it is listed in `unplanned` |
+//! | An item has no plan or pull request read | nothing, and it is listed in `unplanned`, or in `for_people` when a person should do it |
 //!
 //! Nothing is guessed: with no facts there is no edge, and no claim of
 //! independence either. A pair that would close a cycle with a binding rule,
@@ -21,7 +21,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::course_facts::{matches, Board, ChangeFacts, Fact, FactKind, FileRef, ItemFacts, Stage};
+use crate::course_facts::{
+    matches, AssigneeKind, Board, ChangeFacts, Fact, FactKind, FileRef, ItemFacts, Stage,
+};
 use crate::course_model::{Condition, Evidence, ProposedRule, RuleKind};
 
 /// Most parallel rules proposed at once: a big sprint would otherwise get a
@@ -70,6 +72,10 @@ pub struct Inference {
     /// Active items with no plan or pull request read: their order is not
     /// known, and nothing is claimed for them.
     pub unplanned: Vec<String>,
+    /// The ones with no plan that a person should do, each with why
+    /// (`foryou::for_a_person`). They are not in `unplanned`: CoderHelm
+    /// doesn't offer to plan them.
+    pub for_people: BTreeMap<String, String>,
     /// Pairs on one journey of the app map that nothing else orders.
     pub sequences: Vec<Sequence>,
     /// What each ticket touches on the app map, for its card.
@@ -162,8 +168,13 @@ fn tables(c: &ChangeFacts) -> BTreeSet<String> {
         .collect()
 }
 
-fn files_of(c: &ChangeFacts) -> BTreeSet<&FileRef> {
-    c.files.iter().collect()
+/// The files of a change, each once: GitHub takes a repository's name in any
+/// case, and the facts hold it as each source wrote it.
+fn files_of(c: &ChangeFacts) -> BTreeMap<(String, &str), &FileRef> {
+    c.files
+        .iter()
+        .map(|f| ((f.repo.to_ascii_lowercase(), f.path.as_str()), f))
+        .collect()
 }
 
 /// A pair has an order (a rule in the store, or one decided here).
@@ -220,7 +231,14 @@ pub fn analyze(facts: &Board) -> Inference {
     let known = |i: &ItemFacts| facts.changes.get(&i.key).filter(|c| !c.is_empty());
     for i in &active {
         if !i.stage.is_out() && known(i).is_none() {
-            out.unplanned.push(i.key.clone());
+            // Given to CoderHelm already: someone decided.
+            let given = i.run.is_some() || i.assignee.kind == AssigneeKind::Coderhelm;
+            match crate::foryou::for_a_person(&i.ticket_facts()).filter(|_| !given) {
+                Some(why) => {
+                    out.for_people.insert(i.key.clone(), why);
+                }
+                None => out.unplanned.push(i.key.clone()),
+            }
         }
     }
 
@@ -534,7 +552,11 @@ pub fn analyze(facts: &Board) -> Inference {
                 continue;
             }
             let (fa, fb) = (files_of(ca), files_of(cb));
-            let shared: Vec<FileRef> = fa.intersection(&fb).map(|f| (*f).clone()).collect();
+            let shared: Vec<FileRef> = fa
+                .iter()
+                .filter(|(k, _)| fb.contains_key(*k))
+                .map(|(_, f)| (*f).clone())
+                .collect();
             if !shared.is_empty() {
                 let first = match progress(a.stage).cmp(&progress(b.stage)) {
                     std::cmp::Ordering::Greater => a.key.clone(),
@@ -944,9 +966,46 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_for_a_person_is_not_one_to_plan_by_for_yous_own_rule() {
+        let ready = |key: &str, title: &str| {
+            let mut i = item(key, Stage::ToPlan);
+            i.title = title.into();
+            i.description = "Acceptance criteria: it says so.".into();
+            i.repos = vec!["acme/web".into()];
+            i
+        };
+        let plain = ready("ACME-1", "Show the empty state");
+        let secret = ready("ACME-2", "Encrypt the order notes");
+        let mut large = ready("ACME-3", "Show the order history");
+        large.points = Some(8.0);
+        // The same kind of work, but already given to CoderHelm.
+        let mut given = ready("ACME-4", "Encrypt the cart notes");
+        given.assignee.kind = AssigneeKind::Coderhelm;
+        let f = world(vec![plain, secret, large, given], vec![]);
+        let inf = analyze(&f);
+        assert_eq!(inf.unplanned, vec!["ACME-1", "ACME-4"]);
+        assert_eq!(
+            inf.for_people["ACME-2"],
+            "Security work is a judgment call."
+        );
+        assert_eq!(inf.for_people["ACME-3"], "8 pt is large. Split it first.");
+        for i in &f.items {
+            let not = crate::foryou::fit(&i.ticket_facts()).band == crate::foryou::Band::Not;
+            assert_eq!(
+                not && i.key != "ACME-4",
+                inf.for_people.contains_key(&i.key),
+                "{}",
+                i.key
+            );
+        }
+    }
+
+    #[test]
     fn no_plan_means_no_edge_and_no_claim() {
+        let mut unread = item("ACME-1", Stage::ToPlan);
+        unread.repos = vec!["acme/web".into()];
         let f = world(
-            vec![item("ACME-1", Stage::ToPlan), item("ACME-2", Stage::Ready)],
+            vec![unread, item("ACME-2", Stage::Ready)],
             vec![change(
                 "ACME-2",
                 vec![],
