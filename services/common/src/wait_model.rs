@@ -234,6 +234,10 @@ pub enum StaleWait {
     Hold(&'static str),
 }
 
+/// How long after a check wait was kept a red final result must have been
+/// seen on the run before the wait is called stale.
+pub const RED_WAIT_SECS: i64 = 3600;
+
 /// The waits of a run that no longer apply. Pure; the sweep removes them.
 pub fn stale_waits(r: &RunWaits) -> Vec<StaleWait> {
     let mut out = Vec::new();
@@ -244,11 +248,19 @@ pub fn stale_waits(r: &RunWaits) -> Vec<StaleWait> {
         } else if r.status != "awaiting_ci"
             && r.status != "running"
             && r.status != "queued"
-            && r.ci_last == "passed"
             && w.since <= r.updated
+            && (r.ci_last == "passed"
+                // A red result ends the wait too, once the run has been
+                // written an hour or more after the wait was kept (a fresh
+                // wait for a fix just pushed is not this one).
+                || (r.ci_last == "failed" && r.updated - w.since >= RED_WAIT_SECS))
         {
+            // A final result, green or red, is the end of the wait: the
+            // checks it names are no longer what the run waits on (a red
+            // one is the run's own failure to deal with, and a check that
+            // GitHub never closes would otherwise be named for ever).
             out.push(StaleWait::CiWait(
-                "the run's green result came after this wait was kept",
+                "the run's final check result came after this wait was kept",
             ));
         }
     }
@@ -329,9 +341,29 @@ mod tests {
         assert_eq!(
             stale_waits(&base),
             vec![StaleWait::CiWait(
-                "the run's green result came after this wait was kept"
+                "the run's final check result came after this wait was kept"
             )]
         );
+        // A red final result ends it too: checks GitHub never closed are
+        // not what a run with a failed result waits on.
+        let red = RunWaits {
+            ci_last: "failed".into(),
+            status: "needs_input".into(),
+            updated: 100 + RED_WAIT_SECS,
+            ..base.clone()
+        };
+        assert_eq!(
+            stale_waits(&red),
+            vec![StaleWait::CiWait(
+                "the run's final check result came after this wait was kept"
+            )]
+        );
+        // But not a fresh wait for a fix just pushed.
+        let fresh = RunWaits {
+            updated: 100 + RED_WAIT_SECS - 1,
+            ..red.clone()
+        };
+        assert!(stale_waits(&fresh).is_empty());
         // A wait kept after the run's last write is a live one (webhooks).
         let later = RunWaits {
             updated: 50,
