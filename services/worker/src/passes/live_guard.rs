@@ -111,7 +111,7 @@ impl LiveGuard {
         // unknown.
         let near = || match base {
             Some(b) => diff_shape::changed_lines(path, b, new),
-            None => vec![0..usize::MAX],
+            None => std::iter::once(0..usize::MAX).collect(),
         };
         if diff_shape::format_only(path, old, new) {
             if touched && ci {

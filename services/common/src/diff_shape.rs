@@ -289,7 +289,7 @@ pub const NEAR_LINES: usize = 3;
 pub fn changed_lines(path: &str, base: &str, new: &str) -> Vec<std::ops::Range<usize>> {
     let (a, b) = (lines(base), lines(new));
     let Some(pairs) = matching(&a, &b) else {
-        return vec![0..usize::MAX];
+        return std::iter::once(0..usize::MAX).collect();
     };
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
@@ -634,7 +634,8 @@ mod tests {
         let edited = "import { a } from './a';\n\nexport function one() {\n  return a('x', 2);\n}\n\n\n\n\n\nexport function two() {\n  return a(\"y\");\n}\n";
         let formatted = "import { a } from \"./a\";\n\nexport function one() {\n  return a(\"x\", 2);\n}\n\n\n\n\n\nexport function two() {\n  return a(\"y\");\n}\n";
         let near = changed_lines("web/a.ts", base, formatted);
-        assert_eq!(near, vec![3..4]);
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0], 3..4);
         let (kept, n) = drop_format_hunks_away("web/a.ts", edited, formatted, &near);
         // The import line is three lines from the change: it rides along.
         assert_eq!(n, 0);

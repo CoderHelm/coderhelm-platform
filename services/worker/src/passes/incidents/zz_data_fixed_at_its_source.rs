@@ -79,7 +79,8 @@ fn a_website_filter_for_a_problem_the_plan_puts_upstream_is_a_note() {
     let diff = vec![(
         "web/src/components/ClassCard.tsx".to_string(),
         "modified".to_string(),
-        "@@ -3,3 +3,4 @@\n+const shown = classes.filter((c) => c.kind !== \"gift_card\");\n".to_string(),
+        "@@ -3,3 +3,4 @@\n+const shown = classes.filter((c) => c.kind !== \"gift_card\");\n"
+            .to_string(),
     )];
     let found = review_rules::source_findings(
         &diff,
@@ -135,7 +136,9 @@ fn a_planned_change_in_another_repo_gets_its_pull_request_in_the_run() {
     ));
     assert_eq!(p.repo_tasks.len(), 2);
     assert_eq!(p.repo_tasks[1].name, "vendor-sync");
-    assert!(p.repo_tasks[1].tasks.contains("Exclude the gift card item by its ID"));
+    assert!(p.repo_tasks[1]
+        .tasks
+        .contains("Exclude the gift card item by its ID"));
     // The step is not listed twice.
     let steps = &p.fix.as_ref().unwrap().end_to_end;
     assert_eq!(steps.iter().filter(|s| s.repo == SYNC).count(), 1);
@@ -219,7 +222,11 @@ fn a_long_description_keeps_its_four_sections_and_one_short_fold() {
     assert!(body.len() > 6_000);
     let out = common::pr_layout::layout(&body);
     assert!(out.len() < 3_500, "{} characters:\n{out}", out.len());
-    for gone in ["Survey of the vendor", "Run notes", "The plan, step by step"] {
+    for gone in [
+        "Survey of the vendor",
+        "Run notes",
+        "The plan, step by step",
+    ] {
         assert!(!out.contains(gone), "{gone}: {out}");
     }
     // One collapsed section, its review notes cut to the cap, the open
@@ -229,7 +236,11 @@ fn a_long_description_keeps_its_four_sections_and_one_short_fold() {
     assert!(out.contains("- More on the run page."));
     assert!(out.contains("<!-- /coderhelm:review-fixes -->"));
     assert!(out.contains("- The vendor's staging account has no gift card"));
-    assert!(common::pr_body::defects(&out, "abc1234").is_empty(), "{:?}", common::pr_body::defects(&out, "abc1234"));
+    assert!(
+        common::pr_body::defects(&out, "abc1234").is_empty(),
+        "{:?}",
+        common::pr_body::defects(&out, "abc1234")
+    );
     assert_eq!(common::pr_layout::layout(&out), out);
 }
 
@@ -241,6 +252,7 @@ fn every_coder_and_the_planner_are_told_and_the_reviewer_too() {
     ] {
         assert!(s.contains(common::source_rules::GUIDANCE));
     }
-    let review = crate::passes::review_agent::review_system_prompt("acme", "studio-site", "", false);
+    let review =
+        crate::passes::review_agent::review_system_prompt("acme", "studio-site", "", false);
     assert!(review.contains("DATA AT ITS SOURCE"));
 }
