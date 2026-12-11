@@ -10,7 +10,9 @@ fn attr_s(val: &str) -> aws_sdk_dynamodb::types::AttributeValue {
     aws_sdk_dynamodb::types::AttributeValue::S(val.to_string())
 }
 
-/// GET /api/banners — fetch active notification banners (global + team-specific).
+/// GET /api/banners — fetch active notification banners (global + team-specific),
+/// and for admins and owners one more while a daily limit pauses automatic
+/// work today ([`daily_limit_banner`]).
 ///
 /// DynamoDB schema (main table):
 ///   Global:     pk=BANNER#GLOBAL,       sk=<banner_id>
@@ -95,5 +97,99 @@ pub async fn list_banners(
         }));
     }
 
+    if claims.role_level() >= 3 {
+        banners.extend(daily_limit_banner(&claims.team_id).await);
+    }
+
     Ok(Json(json!({ "banners": banners })))
+}
+
+/// The banner for a daily limit that pauses automatic work right now, read
+/// through the same cached check every model call asks
+/// (`common::usage::feature_refusal`), so it costs no more reads per page.
+async fn daily_limit_banner(team: &str) -> Option<Value> {
+    let mut refusals = Vec::new();
+    for f in common::token_watch::limited_features() {
+        if let Some(why) = common::usage::feature_refusal(team, f).await {
+            refusals.push(why);
+        }
+    }
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    daily_banner(&refusals, &day)
+}
+
+/// The banner's words for today's refusals (pure): the team's limit, one
+/// feature, or several; a feature turned off is a choice, not news.
+pub fn daily_banner(refusals: &[String], day: &str) -> Option<Value> {
+    use common::token_watch::{read_refusal, who, TEAM};
+    let held: Vec<common::token_watch::DayRefusal> = refusals
+        .iter()
+        .filter_map(|r| read_refusal(r))
+        .filter(|r| r.limit_usd.is_some())
+        .collect();
+    let team = who(TEAM);
+    let message = if held.iter().any(|r| r.who == team) {
+        "The team's daily limit is reached, so automatic work is paused until 00:00 UTC. Chat isn't paused.".to_string()
+    } else {
+        let mut names: Vec<&str> = held.iter().map(|r| r.who.as_str()).collect();
+        names.dedup();
+        match names.as_slice() {
+            [] => return None,
+            [one] => format!(
+                "{one} reached its daily limit, so its automatic work is paused until 00:00 UTC. Chat isn't paused."
+            ),
+            many => format!(
+                "{} features reached their daily limits ({}), so their automatic work is paused until 00:00 UTC. Chat isn't paused.",
+                many.len(),
+                many.join(", ")
+            ),
+        }
+    };
+    Some(json!({
+        "id": format!("daily-limit-{day}"),
+        "message": message,
+        "type": "warning",
+        "dismissible": true,
+        "link_text": "Daily limits",
+        "link_url": "/settings/budget#daily-limits",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::token_watch::{off_text, refusal_text, who, TEAM};
+
+    #[test]
+    fn a_daily_limit_that_pauses_work_is_one_banner_for_the_day() {
+        assert_eq!(daily_banner(&[], "2026-12-10"), None);
+        // A feature turned off is the team's own choice, not news.
+        assert_eq!(daily_banner(&[off_text("PR reviews")], "2026-12-10"), None);
+        let one = daily_banner(&[refusal_text("App map", 8.0)], "2026-12-10").unwrap();
+        assert_eq!(one["id"], "daily-limit-2026-12-10");
+        assert_eq!(
+            one["message"],
+            "App map reached its daily limit, so its automatic work is paused until 00:00 UTC. Chat isn't paused."
+        );
+        assert_eq!(one["link_url"], "/settings/budget#daily-limits");
+        let two = daily_banner(
+            &[
+                refusal_text("App map", 8.0),
+                refusal_text("PR reviews", 30.0),
+            ],
+            "2026-12-10",
+        )
+        .unwrap();
+        assert!(two["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 features reached their daily limits (App map, PR reviews)"));
+        // The team's limit says so once, whatever each feature says.
+        let team = refusal_text(&who(TEAM), 60.0);
+        let all = daily_banner(&[team.clone(), team], "2026-12-10").unwrap();
+        assert!(all["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The team's daily limit is reached"));
+    }
 }
