@@ -811,6 +811,32 @@ pub struct BoardInput<'a> {
 
 /// One agent's board: each strategy's budget factor, value per dollar,
 /// settled and provisional counts, and why it moved.
+/// The chance a strategy's value per dollar beats the rest's, once it has
+/// [`earned::MIN_TRIAL`] results and there is a rest to compare with.
+pub fn chance_better(strategy: &Stats, rest: &Stats) -> Option<f64> {
+    if strategy.n < earned::MIN_TRIAL || rest.n < 1.0 {
+        return None;
+    }
+    let (a, b) = (strategy.estimate()?, rest.estimate()?);
+    Some(earned::prob_better(&a, &b))
+}
+
+/// A strategy's standing in one word: `stopped` (retired), `too_early`
+/// (fewer than [`earned::MIN_TRIAL`] results, or nothing to compare with),
+/// `better` or `worse` (95% sure either way), or `no_clear_difference`.
+pub fn verdict_of(retired: bool, all: &Stats, chance: Option<f64>) -> &'static str {
+    if retired {
+        return "stopped";
+    }
+    match chance {
+        _ if all.n < earned::MIN_TRIAL => "too_early",
+        None => "too_early",
+        Some(p) if p >= 0.95 => "better",
+        Some(p) if p <= 0.05 => "worse",
+        Some(_) => "no_clear_difference",
+    }
+}
+
 pub fn board(i: &BoardInput) -> Value {
     let cands = candidates_for(i.rows, i.agent, i.strategies, i.pulls, i.retired, "", "");
     let rows: Vec<Value> = i
@@ -826,6 +852,8 @@ pub fn board(i: &BoardInput) -> Value {
             let factor = earned::multiplier(&all, &rest, i.frozen);
             let est = all.estimate();
             let settled = (all.n - all.provisional).max(0.0);
+            let retired = i.retired.contains(&st.key);
+            let chance = chance_better(&all, &rest);
             json!({
                 "key": st.key,
                 "label": st.label,
@@ -841,6 +869,10 @@ pub fn board(i: &BoardInput) -> Value {
                 "dollars": all.cost,
                 "under_sampled": all.n < earned::MIN_TRIAL,
                 "why": i.why.get(&st.key).cloned().unwrap_or_default(),
+                // For people: how likely it beats the others, and that said
+                // in one word (see [`verdict_of`]).
+                "chance_better": chance.map(|p| (p * 1000.0).round() / 1000.0),
+                "verdict": verdict_of(retired, &all, chance),
             })
         })
         .collect();
@@ -870,6 +902,30 @@ mod tests {
                 tokens: 400_000,
             },
         }
+    }
+
+    #[test]
+    fn a_strategy_is_called_better_or_worse_only_with_enough_results() {
+        let mut thin = Stats::default();
+        for _ in 0..3 {
+            thin.add(1.0, 1.0, false);
+        }
+        let mut good = Stats::default();
+        let mut poor = Stats::default();
+        for i in 0..30 {
+            good.add(4.0 + (i % 3) as f64 * 0.1, 1.0, false);
+            poor.add(0.5 + (i % 3) as f64 * 0.1, 1.0, false);
+        }
+        assert_eq!(chance_better(&thin, &poor), None);
+        assert_eq!(verdict_of(false, &thin, None), "too_early");
+        let p = chance_better(&good, &poor).unwrap();
+        assert!(p > 0.95);
+        assert_eq!(verdict_of(false, &good, Some(p)), "better");
+        let q = chance_better(&poor, &good).unwrap();
+        assert_eq!(verdict_of(false, &poor, Some(q)), "worse");
+        assert_eq!(verdict_of(false, &good, Some(0.6)), "no_clear_difference");
+        assert_eq!(verdict_of(true, &good, Some(p)), "stopped");
+        assert_eq!(chance_better(&good, &Stats::default()), None);
     }
 
     #[test]
