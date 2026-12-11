@@ -690,7 +690,6 @@ fn ticket_drafts(
         .filter(|k| {
             item(facts, k).is_some_and(|i| {
                 actionable(facts, i)
-                    && foryou::excluded(&i.ticket_facts()).is_none()
                     && matches!(i.stage, Stage::ToPlan | Stage::Ready)
                     && !stuck_keys.contains(&i.key)
             })
@@ -1212,6 +1211,14 @@ mod tests {
     fn tickets_with_no_plan_are_told_to_plan_and_no_order_is_invented() {
         let mut f = facts();
         f.changes.clear();
+        for i in &mut f.items {
+            i.repos = vec!["acme/api".into()];
+        }
+        // Security work is for a person, so it is not among them.
+        let mut person = item("ACME-248", Stage::Ready);
+        person.title = "Rotate the signing key".into();
+        person.repos = vec!["acme/api".into()];
+        f.items.push(person);
         let s = suggest(&f, NOW);
         assert!(s.iter().all(|s| s.kind != "order" && s.kind != "parallel"));
         let p = s

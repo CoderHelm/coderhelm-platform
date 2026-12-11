@@ -420,6 +420,9 @@ pub fn build_with(
             if let Some(t) = i.inference.touches.get(&key) {
                 item["touches"] = json!(t);
             }
+            if let Some(why) = i.inference.for_people.get(&key) {
+                item["for_person"] = json!(why);
+            }
         }
     }
     let rules: Vec<Value> = input.rules.iter().map(|r| rule_json(r, &ctx)).collect();

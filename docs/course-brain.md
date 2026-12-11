@@ -92,7 +92,7 @@ asking team's.
 | A removes what B uses | A `start_after` B; when two or more items and at least half the sprint use it, A `after_sprint_out` |
 | Facts read for both, files and tables disjoint, no import hop between them, graph read for both | `parallel_with` (at most 30 at once) |
 | Two items change the same file | a conflict, with the further-along item first; never `parallel_with` |
-| An item with no plan or pull request read | nothing; listed as `unplanned` |
+| An item with no plan or pull request read | nothing; listed as `unplanned`, or as `for_people` with the reason when For you's fit says a person should do it (`foryou::for_a_person`) |
 
 A pair is skipped when a rule between them exists. A pair that contradicts a
 person's rule, closes a loop with binding rules, or where each item uses what
