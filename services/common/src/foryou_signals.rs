@@ -553,7 +553,7 @@ fn own_prs(ctx: &Ctx, out: &mut Signals) {
     // Red repositories: a pull request failing what main fails is blocked
     // by main, not broken by its author.
     for row in ctx.rows {
-        if !mine(ctx, row) || row.stage.is_none() || row.draft {
+        if !mine(ctx, row) || row.status.is_none() || row.draft {
             continue;
         }
         let Some(rec) = find_rec(ctx.records, &row.repo, row.number) else {
@@ -759,7 +759,7 @@ pub fn dismissed_approvers(rec: &PrRecord) -> Vec<String> {
 
 fn re_reviews(ctx: &Ctx, out: &mut Signals) {
     for row in ctx.rows {
-        if row.stage.is_none() || row.draft || mine(ctx, row) {
+        if row.status.is_none() || row.draft || mine(ctx, row) {
             continue;
         }
         let Some(rec) = find_rec(ctx.records, &row.repo, row.number) else {
@@ -920,7 +920,7 @@ fn security(ctx: &Ctx, out: &mut Signals) {
         let Some(rec) = find_rec(ctx.records, &row.repo, row.number) else {
             continue;
         };
-        if !rec.is_open() || rec.category != "security" || row.stage.is_none() {
+        if !rec.is_open() || rec.category != "security" || row.status.is_none() {
             continue;
         }
         let age = ctx.now - rec.created_at.max(1);

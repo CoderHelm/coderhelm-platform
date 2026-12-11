@@ -44,8 +44,9 @@ Team comes from the session only. 404 from an older backend means "not served ye
   "draft": false, "base": "main", "head": "fix/cart-rounding",
   "created_at": "...", "updated_at": "...",
   "state": "checks_failing",
+  "status": "checks_failing",
   "state_label": "Checks failing",
-  "stage": "blocked",
+  "approval": {"by": "people", "text": "Approved by a person"},
   "ready_at": "...",
   "turn": "coderhelm",
   "next": {"code": "checks_failing", "text": "Checks fail on lint: CoderHelm is fixing them, round 2.", "from": ["coderhelm"], "since": "...", "rule": "required_check"},
@@ -90,29 +91,38 @@ coderhelm_working = coderhelm; the others = person or coderhelm (per PR, from `n
 Timeline events with a `run_id` belong to that run's collapsible block. 404 when the PR isn't the team's.
 
 
-## Stages (the overview's strip), from `common::pr_needs::stage_of`
-`draft`, `first_review`, `in_review`, `blocked`, `coderhelm_working`, `approved` (null once merged or closed).
-first_review = needs_reviewer/needs_review with no human review yet; in_review = the same after one, plus changes_requested, re_review, needs_code_owner, open_threads;
-blocked = conflicts, checks_failing, waiting_on_pr, left_queue, needs_decision, unknown; approved = in_queue, checks_running, ready_auto_merge, ready_to_merge.
-Every age and duration starts at `ready_at` (left draft, else created). Human review excludes the author, CoderHelm and every `[bot]`.
+## Plain statuses, from `common::pr_needs::Status` (`pr_view::status_of_record`)
+One per open pull request, null once merged or closed; `state_label` is its label. The overview's groups, the list's `status=` filter, the detail, For you, Chat and the digest all use it.
+`ready` (ready_to_merge without CoderHelm's gate armed), `needs_answer` (needs_decision), `review` (needs_reviewer, needs_review, re_review, needs_code_owner), `changes` (changes_requested, open_threads), `checks_failing` (checks_failing; left_queue with failing checks), `conflicts` (conflicts; left_queue with conflicts), `waiting_on_pr`, `checks_running`, `coderhelm` (coderhelm_working), `merging` (in_queue, ready_auto_merge, ready_to_merge with CoderHelm's gate armed), `draft`, `unknown`, and `forgotten`: any of these but ready, unknown and the moving ones (checks_running, coderhelm, merging) when nobody has worked on it for 30 days (`PrRecord::quiet_for`: a person's push, comment or review, or CoderHelm's push or review; CoderHelm's labels and comments don't count).
+Stuck = needs_answer, changes, checks_failing, conflicts, waiting_on_pr. `approval.by`: `people`, `coderhelm` (CoderHelm's review approved the head), `github`, `reviewed`, `nobody`, `unknown`.
+The old stages are still read on `GET /api/prs?stage=` as the statuses they meant (`Status::of_stage`). Every age and duration starts at `ready_at` (left draft, else created). Human review excludes the author, CoderHelm and every `[bot]`.
+
+## GET /api/prs/overview?org=&repo=
+`total`, `headline {text, detail, ready, stuck, review, moving, draft, forgotten, unknown}`, `groups[] {code, label, count, stuck, moving, why, act, prs[] {key, repo, number, title, url, coderhelm, owner, owner_kind, who, note, waiting_since, ask}, more}` (ready, needs_answer, then the stuck and review groups largest first, then the moving ones, drafts, unknown), `forgotten` (a group plus `drafts` and `text`) or null, `ages {dots[] {key, repo, number, title, url, status, label, age_secs, coderhelm}, shown, usual {half_secs, most_secs, of} | null, longer, text}`, `better {rate, speed, open}`, `alerts[] {kind: main_red|security_late|security_unfixed|around_rules, text, detail, url, prs[]}`, `details {usual[], borrowed, reviewed, checks[], repos[], days}`, `history_read`, `missing[]`, `unavailable[]`, `synced_at`, `sources[]`, `first_read`.
+The groups and `forgotten.count` add up to `total` (`pr_overview::counts_agree`). `owner` is the only login in the answer. `window` is accepted from old links and ignored.
+
+## The merge rate, `common::merge_rate` (one definition)
+Every pull request closed in the window is one fate: `merged`; `replaced` (closed without merging and the same ticket, or the same title of four or more words, merged in the same repository after it was opened, or `stop_reason` superseded); `cleaned_up` (closed without merging with nobody working on it for 14 days, `History::touched_at`, or closed by the stale clean-up, `STALE_PR_LOG#`); `dropped` (the rest). The rate is merged / (merged + dropped), null under 10.
+`better.rate`: `{days: 30, now, before, people, coderhelm (each {now, before} when 10 or more), merged_week, merged_week_before, text, rest, weekly, split, burst {count, at} | null (5 or more closed within an hour), rule, closed[] {key, repo, number, title, url, fate, why, by, author_type, closed_at} (newest 300 not merged)}`; a tally is `{rate, merged, dropped, cleaned_up, replaced, closed}`.
+Analytics' `merge_rate` (summary, repos, sources) is the same definition over CoderHelm's run pull requests, with `prs_dropped`, `prs_cleaned_up` and `prs_replaced`. The learning scorecard shows counts only.
 
 ## Stored shapes the overview reads (shared Rust types; do not fork them)
 All settings-table rows, `pk` = team id, body JSON in `doc`. Types live in `services/common/src/pr_record.rs` and `services/common/src/pr_history.rs`.
 
 - Current row `PRREC#owner/repo#000318` (`pr_record::PrRecord`), no expiry while open, 3 days after close. Adds to the fields above:
-  `ready_at`, `spans[] {who, state, turn, stage, from}` (the state and turn change log, newest 80),
+  `ready_at`, `spans[] {who, state, turn, from}` (the state and turn change log, newest 80; a `stage` on older rows is no longer read),
   `review_log[] {who, state, sha, at, human, has_body}`, `request_log[] {who, at, removed_at}`,
   `check_log[] {rollup: red|pending|green, at}` (newest 150 each),
   `coderhelm {run_id, session_id, run_ids[], session_ids[]}`, `links[] {kind: stack_base|stack_child|plan|depends|contract|references|reverts, repo, number}`.
 - History `PRHIST#owner/repo#000318` (`pr_history::History`), written on merge or close, kept 400 days:
   `repo, number, title, author, author_type (person|coderhelm|bot), created_at, ready_at, first_human_review_at, first_coderhelm_review_at, final_approval_at,
-  merged, merged_at, closed_at, merged_by, changes_rounds, additions, deletions, coderhelm_role (author|fixer|reviewer|none), run_ids[], session_ids[], requester,
+  merged, merged_at, closed_at, merged_by, closed_by, last_touched_at, tickets[], changes_rounds, additions, deletions, coderhelm_role (author|fixer|reviewer|none), run_ids[], session_ids[], requester,
   spans[], review_log[], request_log[], check_log[], links[], reverted_by: [repo, number, at] | null, follow_ups: [[repo, number, at]]`.
   Helpers: `cycle_secs()`, `first_review_secs()`, `waiting_on_person_secs()`, `reworked()` (revert or follow-up within 14 days; a proxy).
   Attribute `closed_at` (number) for range filters; `pr_history::all_since(team, since)`.
 - Daily snapshot `PRSNAP#<scope>#YYYY-MM-DD` (`pr_history::Snapshot`), scope = `acme` (org) or `acme/web`, kept 400 days, written nightly per team (first 300 repos):
   `scope, day, stages {stage: n}, turns {turn: n}, open, past_p85, arrivals, merges, closed_unmerged, review_requests, reviews_done, reverts, merges_by {author_type: n},
-  pct {cycle: [p50,p85,p95] secs over 90 days, first_review: [p50,p85] over 8 weeks, stage_p85 {stage: secs}, merged}, inherited (repo under 30 merges uses the org's), young (org under 8 weeks: show external bands)`.
+  pct {cycle: [p50,p85,p95] secs over 90 days, first_review: [p50,p85] over 8 weeks, stage_p85 {plain status: secs}, merged}, inherited (repo under 30 merges uses the org's), young (org under 8 weeks: show external bands)`.
   Weekly counts are the 7 days to the snapshot. `pr_history::snapshots_of(team, scope, since_day)` reads them oldest first.
 
 ## First read (`first_read`)
@@ -143,8 +153,8 @@ On the history row (`History`):
 - Security alerts: open Dependabot findings with no pull request, from the security findings CoderHelm already keeps (`SECFINDING#`). Code scanning reads as `needs_permission` until the app holds the security events permission.
 
 ## Digest and nudges (`worker::passes::pr_notify`, both opt-in)
-- Weekly digest: Monday from 13:00 UTC, once per ISO week (`PRDIGEST#<week>` claim), the overview read through the same `pr_overview_read::read` the page uses. Slack or Teams go to the team's update channels; email only to listed addresses that belong to team members.
-- Nudges: a private email to the member whose GitHub login holds the turn, at the stage's p85 (the latest repository snapshot), then two and four working days later, then never again for that stage (`PRNUDGE#owner/repo#000318`); skipped when a person acted in the last working day.
+- Weekly digest: Monday from 13:00 UTC, once per ISO week (`PRDIGEST#<week>` claim), the overview read through the same `pr_overview_read::read` the page uses: its headline, alerts, groups and the `better` sentences (`pr_notify::digest`). Slack or Teams go to the team's update channels; email only to listed addresses that belong to team members.
+- Nudges: a private email to the member whose GitHub login holds the turn, once it has waited in its plain status longer than 85 in 100 do (the latest repository snapshot), then two and four working days later, then never again for that wait (`PRNUDGE#owner/repo#000318`); skipped when a person acted in the last working day.
 
 Not stored yet (follow-ups): CODEOWNERS file versions (so `non_owner_on_owned` reads only GitHub's review decision today), policy events from the rule-suites API and audit log, KEV and EPSS beyond what security findings carry, a nightly flaky-check index, and review comment counts.
 

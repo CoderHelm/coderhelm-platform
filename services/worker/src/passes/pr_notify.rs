@@ -221,7 +221,7 @@ async fn digests_of(
         .await
         .map_err(|e| e.to_string())?;
     let records = || Some((loaded.0.as_slice(), &loaded.1, loaded.2.clone()));
-    let first = pr_overview_read::read(t, team, None, None, 7, now, records())
+    let first = pr_overview_read::read(t, team, None, None, now, records())
         .await
         .map_err(|e| e.to_string())?;
     let orgs: Vec<String> = first["scope"]["orgs"]
@@ -235,7 +235,7 @@ async fn digests_of(
         overviews.push(first);
     } else {
         for org in &orgs {
-            match pr_overview_read::read(t, team, Some(org), None, 7, now, records()).await {
+            match pr_overview_read::read(t, team, Some(org), None, now, records()).await {
                 Ok(o) => overviews.push(o),
                 Err(e) => {
                     warn!(team_id = %team, org = %org, error = %e, "Digest: org overview not read")
@@ -261,7 +261,8 @@ async fn digests_of(
 }
 
 /// Each team that turned nudges on: the open pull requests whose
-/// turn-holder has waited past the stage's p85, a private note to them.
+/// turn-holder has waited longer than most do in that status, a private
+/// note to them.
 pub async fn nudge_sweep(state: &WorkerState) -> usize {
     let now = Utc::now().timestamp();
     let t = tables(state);
@@ -298,7 +299,7 @@ async fn nudge_team(state: &WorkerState, t: &Tables<'_>, team: &str, now: i64) -
     let mut p85_by_scope: HashMap<String, std::collections::BTreeMap<String, i64>> = HashMap::new();
     let mut sent = 0;
     for row in rows.iter().filter(|r| r.turn == "person") {
-        let Some(stage) = row.stage.clone() else {
+        let Some(stage) = row.status.clone() else {
             continue;
         };
         let Some(login) = row.next.from.iter().find_map(|f| f.strip_prefix("person:")) else {
@@ -316,8 +317,8 @@ async fn nudge_team(state: &WorkerState, t: &Tables<'_>, team: &str, now: i64) -
         else {
             continue;
         };
-        // The stage's p85: the repository's own, else its org's (the
-        // nightly snapshot already chose).
+        // How long most wait in this status: the repository's own, else
+        // its org's (the nightly snapshot already chose).
         if !p85_by_scope.contains_key(&row.repo) {
             let snaps =
                 common::pr_history::snapshots_of(t.dynamo, t.settings, team, &row.repo, &since_day)

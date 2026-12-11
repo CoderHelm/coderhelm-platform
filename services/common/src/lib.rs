@@ -202,6 +202,8 @@ pub mod memory_meta;
 /// The auto-merge gate's per-PR record: keys and states (the worker runs the
 /// gate, the gateway re-arms it on GitHub events).
 pub mod merge_gate;
+/// The team's merge rate and what became of every closed pull request.
+pub mod merge_rate;
 /// Where a finished run's pull request stands on its way to merge, in the
 /// one reason that is true.
 pub mod merge_standing;

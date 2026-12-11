@@ -56,7 +56,7 @@ fn row(repo: &str, n: u64, author: &str, state: &str, turn: &str) -> Row {
         updated_at: rfc3339(NOW - 3600),
         state: state.into(),
         state_label: state.replace('_', " "),
-        stage: Some("in_review".into()),
+        status: Some("review".into()),
         ready_at: rfc3339(NOW - 2 * 3600),
         turn: turn.into(),
         next: NextOut {
@@ -70,6 +70,7 @@ fn row(repo: &str, n: u64, author: &str, state: &str, turn: &str) -> Row {
         people: vec![],
         checks: Default::default(),
         reviews: Default::default(),
+        approval: Default::default(),
         conflict: None,
         open_threads: 0,
         labels: vec![],
@@ -80,7 +81,6 @@ fn row(repo: &str, n: u64, author: &str, state: &str, turn: &str) -> Row {
         waiting_since: rfc3339(NOW - 3600),
         rank: (0, 0, 0),
         involves: vec![],
-        stale: false,
     }
 }
 

@@ -27,7 +27,7 @@ pub fn row(repo: &str, number: u64, author: &str, state: &str, turn: &str, from:
         updated_at: iso(NOW - 3600),
         state: state.into(),
         state_label: state.replace('_', " "),
-        stage: Some("in_review".into()),
+        status: Some("review".into()),
         ready_at: iso(NOW - DAY),
         turn: turn.into(),
         next: NextOut {
@@ -41,6 +41,7 @@ pub fn row(repo: &str, number: u64, author: &str, state: &str, turn: &str, from:
         people: vec![],
         checks: Default::default(),
         reviews: Default::default(),
+        approval: Default::default(),
         conflict: None,
         open_threads: 0,
         labels: vec![],
@@ -54,7 +55,6 @@ pub fn row(repo: &str, number: u64, author: &str, state: &str, turn: &str, from:
         waiting_since: iso(NOW - 2 * 3600),
         rank: (0, 0, 0),
         involves: vec![],
-        stale: false,
     }
 }
 
@@ -561,7 +561,7 @@ fn a_sprint_ticket_has_the_stage_navigator_gives_it() {
     pr.title = "BOOK-131 Show the window".into();
     let mut closed = row("acme/web", 8, "dana-ortiz", "closed", "done", &[]);
     closed.title = "BOOK-13 A first try".into();
-    closed.stage = None;
+    closed.status = None;
     let out = page(&dana(), &[pr, closed], &[], &r, &mut Prefs::default());
     assert_eq!(out["sprint"]["tickets"][2]["note"], "In progress");
     let stages: Vec<&str> = out["sprint"]["tickets"]
@@ -614,7 +614,8 @@ fn a_review_nobody_was_asked_for_is_suggested_on_its_own_row_and_withdrawn_when_
         "person",
         &["nobody"],
     );
-    open.stage = Some("first_review".into());
+    open.status = Some("review".into());
+    open.approval.by = "nobody".into();
     let records = vec![rec("acme/billing", 218, "jun", &["invoice/tax.ts"])];
     let mut p = Prefs::default();
     let out = page(&dana(), &[open.clone()], &records, &r, &mut p);

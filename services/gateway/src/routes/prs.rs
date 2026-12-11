@@ -316,6 +316,36 @@ pub(crate) async fn run_items(state: &AppState, team_id: &str, ids: &[String]) -
 }
 
 /// The team's records and joins, from the short cache or the tables.
+/// One open pull request's plain status as every page says it: the label,
+/// who approved it, and what moves it next (`common::pr_view::Row`). None
+/// when CoderHelm holds no open record of it.
+pub(crate) async fn status_line(
+    state: &AppState,
+    team_id: &str,
+    repo: &str,
+    number: u64,
+) -> Option<String> {
+    let (data, _) = read_all(state, team_id).await.ok()?;
+    let key = format!("{repo}#{number}");
+    let row = common::pr_view::rows(team_id, &data.0, &data.1, None, now())
+        .into_iter()
+        .find(|r| r.key.eq_ignore_ascii_case(&key))?;
+    row.status.as_ref()?;
+    Some(status_words(&row))
+}
+
+/// Pure: the status line of one row.
+pub fn status_words(row: &common::pr_view::Row) -> String {
+    let mut out = format!("CoderHelm's status: {}.", row.state_label);
+    if !row.approval.text.is_empty() {
+        out.push_str(&format!(" {}.", row.approval.text.trim_end_matches('.')));
+    }
+    if !row.next.text.is_empty() {
+        out.push_str(&format!(" Next: {}", row.next.text));
+    }
+    out
+}
+
 pub(crate) async fn read_all(
     state: &AppState,
     team_id: &str,
@@ -375,7 +405,11 @@ pub struct ListQuery {
     person: Option<String>,
     q: Option<String>,
     view: Option<String>,
-    /// The overview's drill-down: one stage, or open past a cycle-time percentile.
+    /// Plain statuses (`common::pr_needs::Status`), comma separated: what
+    /// the overview's groups open.
+    status: Option<String>,
+    /// Links made before the plain statuses: a stage of the old overview
+    /// (read as the statuses it meant), and open past a percentile.
     stage: Option<String>,
     past: Option<String>,
     limit: Option<usize>,
@@ -383,23 +417,22 @@ pub struct ListQuery {
 }
 
 /// Pure: the overview's drill-down filters, or 400 for a word outside them.
+/// An old stage is the statuses it meant.
 pub fn drill_of(
+    status: Option<String>,
     stage: Option<String>,
     past: Option<String>,
-) -> Result<(Option<String>, Option<u32>), StatusCode> {
-    let stage = clean(stage);
-    if stage.as_deref().is_some_and(|s| {
-        ![
-            "draft",
-            "first_review",
-            "in_review",
-            "blocked",
-            "coderhelm_working",
-            "approved",
-        ]
-        .contains(&s)
-    }) {
+) -> Result<(Vec<String>, Option<u32>), StatusCode> {
+    use common::pr_needs::Status;
+    let mut statuses: Vec<String> = clean(status)
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+    if statuses.iter().any(|s| Status::from_code(s).is_none()) {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(st) = clean(stage) {
+        let of = Status::of_stage(&st).ok_or(StatusCode::BAD_REQUEST)?;
+        statuses.extend(of.iter().map(|s| s.code().to_string()));
     }
     let past = match clean(past).as_deref() {
         None => None,
@@ -407,7 +440,7 @@ pub fn drill_of(
         Some("p95") => Some(95),
         Some(_) => return Err(StatusCode::BAD_REQUEST),
     };
-    Ok((stage, past))
+    Ok((statuses, past))
 }
 
 fn clean(v: Option<String>) -> Option<String> {
@@ -465,6 +498,7 @@ pub fn query_of(q: ListQuery) -> Result<(pr_view::Query, usize, Option<String>),
             repo,
             turn,
             states,
+            statuses: Vec::new(),
             person: clean(q.person),
             q: text,
             view,
@@ -500,48 +534,41 @@ pub async fn list_prs(
     Extension(claims): Extension<Claims>,
     Query(mut q): Query<ListQuery>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (stage, past) = drill_of(q.stage.take(), q.past.take())?;
-    let (query, limit, cursor) = query_of(q)?;
+    let (statuses, past) = drill_of(q.status.take(), q.stage.take(), q.past.take())?;
+    let (mut query, limit, cursor) = query_of(q)?;
+    query.statuses = statuses;
     let (data, mut sources) = read_all(&state, &claims.team_id).await?;
     let (items, joins) = (&data.0, &data.1);
     let viewer = claims.github_login.as_deref();
     let t = now();
     let rows = pr_view::rows(&claims.team_id, items, joins, viewer, t);
     let synced = synced_at(items, &claims.team_id, &query);
-    let page = if stage.is_none() && past.is_none() {
-        pr_view::page(rows, &query, limit, cursor.as_deref())
-    } else {
-        // The counts stay over the whole scope; the rows are the drill-down's.
-        let limit_secs = match past {
-            Some(p) => past_secs(&state, &claims.team_id, &query, p, t).await,
-            None => None,
-        };
-        if past.is_some() && limit_secs.is_none() {
-            sources.push(json!({"name": "percentiles", "read": "held", "detail": "no percentiles yet, so every open pull request is shown"}));
-        }
-        let picked: Vec<pr_view::Row> = rows
-            .iter()
-            .filter(|r| {
-                stage
-                    .as_deref()
-                    .is_none_or(|s| r.stage.as_deref() == Some(s))
-            })
-            .filter(|r| match limit_secs {
-                Some(l) => {
-                    !r.draft
-                        && r.ready_at
-                            .as_deref()
-                            .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
-                            .is_some_and(|a| t - a.timestamp() > l)
-                }
-                None => true,
-            })
-            .cloned()
-            .collect();
-        let counts = pr_view::page(rows, &query, 1, None).counts;
-        let mut p = pr_view::page(picked, &query, limit, cursor.as_deref());
-        p.counts = counts;
-        p
+    let page = match past {
+        None => pr_view::page(rows, &query, limit, cursor.as_deref()),
+        Some(p) => match past_secs(&state, &claims.team_id, &query, p, t).await {
+            Some(secs) => {
+                // The counts stay over the whole scope; the rows are the
+                // ones open longer than that.
+                let counts = pr_view::page(rows.clone(), &query, 1, None).counts;
+                let older = rows
+                    .into_iter()
+                    .filter(|r| {
+                        !r.draft
+                            && r.ready_at
+                                .as_deref()
+                                .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
+                                .is_some_and(|a| t - a.timestamp() > secs)
+                    })
+                    .collect();
+                let mut page = pr_view::page(older, &query, limit, cursor.as_deref());
+                page.counts = counts;
+                page
+            }
+            None => {
+                sources.push(json!({"name": "percentiles", "read": "held", "detail": "too few merged pull requests to say what is usual yet, so every open one is shown"}));
+                pr_view::page(rows, &query, limit, cursor.as_deref())
+            }
+        },
     };
     let (backfill, first) = futures::join!(
         backfill_progress(&state, &claims.team_id),

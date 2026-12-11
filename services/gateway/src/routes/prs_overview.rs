@@ -1,7 +1,8 @@
-//! `GET /api/prs/overview?org=&repo=&window=` — the org's pull requests in
-//! one answer (`common::pr_overview::build`): the written summary, the stage
-//! strip, the aging dots, each repository's health, the stale, failure,
-//! review and security panels, this week's events and CoderHelm's slice.
+//! `GET /api/prs/overview?org=&repo=` — the org's pull requests in one
+//! answer (`common::pr_overview::build`): the headline, every open pull
+//! request by its plain status, the forgotten ones, whether things are
+//! getting better (the merge rate among them), alerts when there are any,
+//! and the exact figures behind a "Details" view.
 //!
 //! Every pull request in the team's repositories counts: people's,
 //! CoderHelm's and other bots'. The team is the session's, never a
@@ -17,7 +18,6 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use common::pr_overview;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::error;
@@ -31,13 +31,16 @@ use crate::AppState;
 const OVERVIEW_TTL: Duration = Duration::from_secs(60);
 
 /// The built overview, keyed by
-/// `read_key(installation_id, "prs_overview#<team>#<org>#<repo>#<window>")`.
+/// `read_key(installation_id, "prs_overview#<team>#<org>#<repo>")`.
 static OVERVIEW: LazyLock<TtlCache<Arc<Value>>> = LazyLock::new(TtlCache::new);
 
 #[derive(Deserialize, Default)]
 pub struct OverviewQuery {
     org: Option<String>,
     repo: Option<String>,
+    /// Links made before the plain overview carry a window; it is read
+    /// and no longer changes anything.
+    #[allow(dead_code)]
     window: Option<String>,
 }
 
@@ -45,8 +48,8 @@ fn clean(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Pure: the scope and window, or 400 for anything outside them.
-pub fn scope_of(q: OverviewQuery) -> Result<(Option<String>, Option<String>, i64), StatusCode> {
+/// Pure: the scope, or 400 for anything outside it.
+pub fn scope_of(q: OverviewQuery) -> Result<(Option<String>, Option<String>), StatusCode> {
     let org = clean(q.org);
     if let Some(o) = &org {
         if o.len() > 100
@@ -61,9 +64,7 @@ pub fn scope_of(q: OverviewQuery) -> Result<(Option<String>, Option<String>, i64
     if let Some(r) = &repo {
         super::reviewer::validate_repo(r)?;
     }
-    let days =
-        pr_overview::window_days(clean(q.window).as_deref()).ok_or(StatusCode::BAD_REQUEST)?;
-    Ok((org, repo, days))
+    Ok((org, repo))
 }
 
 /// GET /api/prs/overview — computed facts only; what isn't stored yet is
@@ -73,7 +74,7 @@ pub async fn get_overview(
     Extension(claims): Extension<Claims>,
     Query(q): Query<OverviewQuery>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (org, repo, days) = scope_of(q)?;
+    let (org, repo) = scope_of(q)?;
     let team_id = claims.team_id.as_str();
     let installation_id = super::api::get_team_installation_id(&state, team_id)
         .await
@@ -81,7 +82,7 @@ pub async fn get_overview(
     let key = read_key(
         installation_id,
         &format!(
-            "prs_overview#{team_id}#{}#{}#{days}",
+            "prs_overview#{team_id}#{}#{}",
             org.as_deref().unwrap_or(""),
             repo.as_deref().unwrap_or("")
         ),
@@ -103,7 +104,6 @@ pub async fn get_overview(
         team_id,
         org.as_deref(),
         repo.as_deref(),
-        days,
         now,
         Some((&data.0, &data.1, sources)),
     )
@@ -182,27 +182,36 @@ mod tests {
             repo: repo.map(Into::into),
             window: w.map(Into::into),
         };
-        assert_eq!(scope_of(q(Some("acme"), None, None)).unwrap().2, 7);
         assert_eq!(
-            scope_of(q(None, Some("acme/web"), Some("28d"))).unwrap().2,
-            28
+            scope_of(q(Some("acme"), None, None)).unwrap(),
+            (Some("acme".into()), None)
         );
+        // An old link's window still opens the page.
+        assert!(scope_of(q(None, Some("acme/web"), Some("28d"))).is_ok());
         assert!(scope_of(q(Some("acme corp"), None, None)).is_err());
         assert!(scope_of(q(None, Some("acme/../web"), None)).is_err());
-        assert!(scope_of(q(None, None, Some("1y"))).is_err());
     }
 
     #[test]
-    fn the_lists_drill_down_takes_a_stage_or_a_percentile() {
+    fn the_lists_drill_down_takes_a_status_an_old_stage_or_a_percentile() {
         use super::super::prs::drill_of;
         let w = |s: &str| Some(s.to_string());
         assert_eq!(
-            drill_of(w("first_review"), None).unwrap(),
-            (w("first_review"), None)
+            drill_of(w("ready,conflicts"), None, None).unwrap(),
+            (vec!["ready".to_string(), "conflicts".to_string()], None)
         );
-        assert_eq!(drill_of(None, w("p85")).unwrap(), (None, Some(85)));
-        assert_eq!(drill_of(None, w("p95")).unwrap().1, Some(95));
-        assert!(drill_of(w("everything"), None).is_err());
-        assert!(drill_of(None, w("p99")).is_err());
+        // A link from the old overview opens what that stage meant.
+        assert_eq!(
+            drill_of(None, w("first_review"), None).unwrap(),
+            (vec!["review".to_string()], None)
+        );
+        assert!(drill_of(None, w("approved"), None)
+            .unwrap()
+            .0
+            .contains(&"ready".to_string()));
+        assert_eq!(drill_of(None, None, w("p85")).unwrap(), (vec![], Some(85)));
+        assert!(drill_of(w("everything"), None, None).is_err());
+        assert!(drill_of(None, w("everything"), None).is_err());
+        assert!(drill_of(None, None, w("p99")).is_err());
     }
 }

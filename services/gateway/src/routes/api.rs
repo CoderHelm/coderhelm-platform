@@ -5313,7 +5313,6 @@ pub async fn get_stats(
             // added later from the fallback queue (common::usage).
             "estimated_calls": n_attr(item, common::usage::ESTIMATED_CALLS),
             "recovered_calls": n_attr(item, common::usage::RECOVERED_CALLS),
-            "merge_rate": if total > 0 { completed as f64 / total as f64 } else { 0.0 },
         })
     };
 

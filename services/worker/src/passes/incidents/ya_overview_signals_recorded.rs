@@ -11,10 +11,9 @@
 //!   from the webhook; findings each time the reviewer stores a review; run
 //!   end states and cost when a pull request closes and again nightly;
 //! - every way a run ends maps to exactly one of six end states;
-//! - a signal that needs a permission CoderHelm lacks says which;
 //! - the digest and the nudges stay off until a team turns them on, a
 //!   digest goes to the team's own members or channels only, and a nudge
-//!   goes privately to the person whose turn it is, three times a stage at
+//!   goes privately to the person whose turn it is, three times a wait at
 //!   most, then never.
 
 use common::pr_ci::{blocked_by_main, MainCi};
@@ -92,13 +91,6 @@ fn every_way_a_run_ends_is_one_end_state_written_at_close_and_nightly() {
 }
 
 #[test]
-fn a_signal_without_its_permission_says_which() {
-    let o = flat(&src("common/src/pr_overview.rs"));
-    assert!(o.contains(&flat(r#""code_scanning": "needs_permission""#)));
-    assert!(o.contains("thesecurityeventspermission"));
-}
-
-#[test]
 fn the_digest_and_nudges_are_off_until_turned_on_and_go_only_where_they_should() {
     let s = PrSettings::default();
     assert!(!s.digest.enabled && !s.nudges.enabled);
@@ -112,23 +104,20 @@ fn the_digest_and_nudges_are_off_until_turned_on_and_go_only_where_they_should()
     assert!(n.contains(&flat(
         r#"row.next.from.iter().find_map(|f| f.strip_prefix("person:"))"#
     )));
-    // Three a stage, then never.
+    // Three a wait, then never.
     let st = NudgeState {
-        stage: "first_review".into(),
+        stage: "review".into(),
         since: 10,
         sent: 3,
         last_at: 0,
     };
-    assert_eq!(
-        nudge_due(&st, "first_review", 10, 3_600, 0, 10_000_000),
-        None
-    );
+    assert_eq!(nudge_due(&st, "review", 10, 3_600, 0, 10_000_000), None);
 }
 
 #[test]
-fn the_trends_and_week_over_week_come_from_history_not_snapshots() {
+fn the_trends_come_from_history_not_snapshots() {
     use common::pr_history::History;
-    use common::pr_trends::{flow, Life};
+    use common::pr_trends::open_per_day;
     let now = 1_767_614_400; // Monday 2026-01-05 12:00 UTC
     let day = 86_400;
     // A backfilled row: opened and merged dates only, no change log.
@@ -141,16 +130,12 @@ fn the_trends_and_week_over_week_come_from_history_not_snapshots() {
         merged_at: now - 3 * day,
         ..Default::default()
     };
-    let days = flow(&[Life::of_history(&h)], now);
+    let days = open_per_day(&[&h], &[], now);
     assert!(
-        days.iter().any(|d| d.total == 1),
+        days.iter().any(|d| d.1 == 1),
         "open days rebuilt from opened and merged dates"
     );
-    assert_eq!(common::pr_trends::cycle_points(&[&h], now).len(), 1);
     let o = flat(&src("common/src/pr_overview.rs"));
-    assert!(o.contains(&flat("crate::pr_trends::trends(&hist, &open_recs, now)")));
-    assert!(o.contains(&flat(r#""trends": trends,"#)));
-    // The strip and the review flow fall back to history when no snapshot is old enough.
-    assert!(o.contains(&flat(".or_else(|| flow_back(7)")));
-    assert!(o.contains(&flat("let flow = flow.or_else(||")));
+    assert!(o.contains(&flat("crate::pr_trends::open_per_day(hist, &recs, now)")));
+    assert!(o.contains(&flat("let closed = merge_rate::fates(i.hist, i.cleaned);")));
 }

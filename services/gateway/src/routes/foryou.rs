@@ -788,19 +788,22 @@ fn first_person(from: &[String]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn pr_label(state: &str) -> (&'static str, &'static str) {
-    match state {
+/// What a pull request on this page is called and its one action. A review
+/// says what it asks of you; everything else is the pull request's own
+/// plain status, the same words as on the pull requests page.
+fn pr_label(row: &Row) -> (&str, &'static str) {
+    match row.state.as_str() {
         "needs_review" => ("Review requested", "Review"),
         // Its author's move: nobody is asked yet, which is done on GitHub.
         "needs_reviewer" => ("No reviewer yet", "Ask a reviewer"),
         "re_review" => ("Review again", "Review"),
         "needs_code_owner" => ("Code owner review", "Review"),
-        "checks_failing" => ("Checks failing", "Open checks"),
-        "changes_requested" => ("Changes requested", "See comments"),
-        "conflicts" => ("Conflicts", "Resolve"),
-        "open_threads" => ("Open conversations", "Reply"),
-        "ready_to_merge" | "ready_auto_merge" => ("Ready to merge", "Merge"),
-        "needs_decision" => ("Decision needed", "Decide"),
+        "checks_failing" => (&row.state_label, "Open checks"),
+        "changes_requested" => (&row.state_label, "See comments"),
+        "conflicts" => (&row.state_label, "Resolve"),
+        "open_threads" => (&row.state_label, "Reply"),
+        "ready_to_merge" | "ready_auto_merge" => (&row.state_label, "Merge"),
+        "needs_decision" => (&row.state_label, "Decide"),
         _ => ("Your turn", "Open"),
     }
 }
@@ -897,7 +900,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         let by_coderhelm = row.author.coderhelm;
         match g {
             foryou::PrGroup::Reviews | foryou::PrGroup::Returned => {
-                let (label, action) = pr_label(&row.state);
+                let (label, action) = pr_label(row);
                 let who = if g == foryou::PrGroup::Reviews {
                     Some(row.author.login.clone())
                 } else {
@@ -944,7 +947,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     "title": row.title,
                     "next": {
                         "who": next_who,
-                        "what": row.state_label.to_lowercase(),
+                        "what": common::pr_needs::inline(&row.state_label),
                         "text": row.next.text,
                         "turn": row.turn,
                     },
@@ -1321,8 +1324,8 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             &t.category,
             &t.status,
             common::ticket_stage::Work {
-                pr_open: its_prs.iter().any(|r| r.stage.is_some() && !r.draft),
-                pr_draft: its_prs.iter().any(|r| r.stage.is_some() && r.draft),
+                pr_open: its_prs.iter().any(|r| r.status.is_some() && !r.draft),
+                pr_draft: its_prs.iter().any(|r| r.status.is_some() && r.draft),
                 pr_merged: pr_is("merged") || run.is_some_and(|r| st(r, "pr_outcome") == "merged"),
                 in_production: false,
                 run_ready: newest == Some("awaiting_change"),
@@ -1333,7 +1336,12 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         let pr_note = its_prs.iter().find(|r| r.state != "closed").map(|r| {
             match first_person(&r.next.from) {
                 Some(p) if r.turn != "you" => format!("{}#{} waits on @{p}", r.repo, r.number),
-                _ => format!("{}#{} {}", r.repo, r.number, r.state_label.to_lowercase()),
+                _ => format!(
+                    "{}#{} {}",
+                    r.repo,
+                    r.number,
+                    common::pr_needs::inline(&r.state_label)
+                ),
             }
         });
         let note =
@@ -1529,7 +1537,8 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     }
     for row in input.rows {
         let k = format!("{}#{}", row.repo, row.number);
-        let open_for_review = row.stage.as_deref() == Some("first_review")
+        let open_for_review = row.status.as_deref() == Some("review")
+            && matches!(row.approval.by.as_str(), "nobody" | "unknown")
             && !row.draft
             && row.reviews.requested.is_empty()
             && row.reviews.approvals == 0

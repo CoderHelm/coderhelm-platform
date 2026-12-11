@@ -25,7 +25,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_dynamodb::Client as DynamoClient;
 use serde::{Deserialize, Serialize};
 
-use crate::pr_needs::{self, Stage};
+use crate::pr_needs::{self, Status};
 use crate::pr_record::{
     self, is_bot, is_coderhelm, CheckTransition, Item, Link, PrRecord, RequestEvent, ReviewEvent,
     Span,
@@ -59,6 +59,9 @@ pub fn snap_sk(scope: &str, day: &str) -> String {
     format!("{SNAP_PREFIX}{scope}#{day}")
 }
 
+/// The days a merge rate and a "last month" sentence look back over.
+pub const CLOSED_WINDOW_DAYS: i64 = 30;
+
 /// Who wrote it.
 pub fn author_type(login: &str) -> &'static str {
     if is_coderhelm(login) {
@@ -89,6 +92,14 @@ pub struct History {
     pub merged_at: i64,
     pub closed_at: i64,
     pub merged_by: String,
+    /// Who closed it without merging, when an event said so (a login).
+    pub closed_by: String,
+    /// When someone last worked on it ([`PrRecord::last_touched_at`]); 0 on
+    /// rows read back from GitHub's search, which doesn't say.
+    pub last_touched_at: i64,
+    /// The tickets its title and branch name ([`Self::ticket_keys`] reads
+    /// the title on rows from before this field).
+    pub tickets: Vec<String>,
     /// People's rounds of changes requested.
     pub changes_rounds: u32,
     pub additions: u32,
@@ -259,6 +270,18 @@ impl History {
             merged_at: if merged { r.closed_at } else { 0 },
             closed_at: r.closed_at,
             merged_by: r.merged_by.clone(),
+            closed_by: if merged {
+                String::new()
+            } else {
+                r.events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "closed")
+                    .map(|e| e.actor.clone())
+                    .unwrap_or_default()
+            },
+            last_touched_at: r.last_touched_at(),
+            tickets: crate::course_state::keys_of_pr(&r.title, &r.head_ref),
             changes_rounds: r.changes_rounds(),
             additions: r.additions,
             deletions: r.deletions,
@@ -362,6 +385,33 @@ impl History {
         self.reviews_checked = true;
     }
 
+    /// The tickets it was for.
+    pub fn ticket_keys(&self) -> Vec<String> {
+        if self.tickets.is_empty() {
+            crate::course_state::keys_of_pr(&self.title, "")
+        } else {
+            self.tickets.clone()
+        }
+    }
+
+    /// When someone last worked on it, from what the row has: a person's
+    /// or CoderHelm's review, a review being asked for, and when it was
+    /// opened or made ready stand in where the time itself wasn't kept.
+    pub fn touched_at(&self) -> i64 {
+        let reviews = self
+            .review_log
+            .iter()
+            .filter(|r| r.human || is_coderhelm(&r.who))
+            .map(|r| r.at);
+        let asked = self.request_log.iter().map(|r| r.at);
+        reviews
+            .chain(asked)
+            .chain([self.last_touched_at, self.ready_at, self.created_at])
+            .filter(|t| self.closed_at == 0 || *t <= self.closed_at)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Ready to merged, in seconds.
     pub fn cycle_secs(&self) -> Option<i64> {
         (self.merged && self.merged_at > 0 && self.ready_at > 0)
@@ -429,7 +479,7 @@ pub struct Percentiles {
     pub cycle: Vec<i64>,
     /// Ready to first human review over the last 8 weeks: p50, p85.
     pub first_review: Vec<i64>,
-    /// Time in each stage before leaving it, p85, over 90 days.
+    /// Time in each plain status before leaving it, p85, over 90 days.
     pub stage_p85: BTreeMap<String, i64>,
     /// Merges they come from.
     pub merged: usize,
@@ -442,7 +492,7 @@ pub struct Snapshot {
     /// `acme` (the org) or `acme/web`.
     pub scope: String,
     pub day: String,
-    /// Open pull requests by stage and by turn.
+    /// Open pull requests by plain status (`pr_needs::Status`) and by turn.
     pub stages: BTreeMap<String, u32>,
     pub turns: BTreeMap<String, u32>,
     pub open: u32,
@@ -467,11 +517,11 @@ pub struct Snapshot {
 fn stage_durations(spans: &[Span], end: i64) -> BTreeMap<String, Vec<i64>> {
     let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for (i, s) in spans.iter().enumerate() {
-        if s.stage.is_empty() {
+        let Some(status) = s.status() else {
             continue;
-        }
+        };
         let to = spans.get(i + 1).map(|n| n.from).unwrap_or(end);
-        out.entry(s.stage.clone())
+        out.entry(status.code().to_string())
             .or_default()
             .push((to - s.from).max(0));
     }
@@ -514,7 +564,7 @@ fn pct_of(hist: &[&History], now: i64) -> Percentiles {
 
 /// Every scope's snapshot for the day of `now`: the org of each owner and
 /// each repository (the first [`MAX_SNAPSHOT_REPOS`]).
-pub fn snapshots(open: &[(PrRecord, Stage, String)], hist: &[History], now: i64) -> Vec<Snapshot> {
+pub fn snapshots(open: &[(PrRecord, Status, String)], hist: &[History], now: i64) -> Vec<Snapshot> {
     let day = chrono::DateTime::from_timestamp(now, 0)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
@@ -584,7 +634,7 @@ pub fn snapshots(open: &[(PrRecord, Stage, String)], hist: &[History], now: i64)
             young,
             ..Default::default()
         };
-        for st in pr_needs::STAGES {
+        for st in pr_needs::STATUSES {
             s.stages.insert(st.code().into(), 0);
         }
         let p85 = pct.cycle.get(1).copied();
@@ -593,7 +643,7 @@ pub fn snapshots(open: &[(PrRecord, Stage, String)], hist: &[History], now: i64)
             *s.turns.entry(turn.clone()).or_default() += 1;
             s.open += 1;
             let age = now - r.ready_or_created();
-            if *stage != Stage::Draft && p85.is_some_and(|p| age > p) {
+            if *stage != Status::Draft && p85.is_some_and(|p| age > p) {
                 s.past_p85 += 1;
             }
             if r.ready_or_created() > week {
@@ -972,12 +1022,13 @@ pub async fn snapshots_of(
 }
 
 /// The open records of a team with their stage and turn, for a snapshot.
-pub fn open_with_stage(recs: Vec<PrRecord>) -> Vec<(PrRecord, Stage, String)> {
+pub fn open_with_status(recs: Vec<PrRecord>, now: i64) -> Vec<(PrRecord, Status, String)> {
     recs.into_iter()
         .filter(PrRecord::is_open)
         .filter_map(|r| {
-            let n = pr_needs::decide(&r.repo, &r.facts());
-            let stage = pr_needs::stage_of(n.state, r.first_human_review_at().is_some())?;
+            let f = r.facts();
+            let n = pr_needs::decide(&r.repo, &f);
+            let stage = crate::pr_view::status_of_record(&r, &n, &f, now)?;
             Some((r, stage, n.turn.code().to_string()))
         })
         .collect()
@@ -1048,21 +1099,18 @@ mod tests {
                 state: "draft".into(),
                 from: 0,
                 turn: "person".into(),
-                stage: "draft".into(),
             },
             Span {
                 who: "person:mara".into(),
                 state: "needs_review".into(),
                 from: 100,
                 turn: "person".into(),
-                stage: "first_review".into(),
             },
             Span {
                 who: "ci".into(),
                 state: "checks_running".into(),
                 from: 300,
                 turn: "machines".into(),
-                stage: "approved".into(),
             },
         ];
         assert_eq!(waiting_on_person(&spans, 100, 400), 200);
@@ -1174,7 +1222,6 @@ mod tests {
             state: "needs_review".into(),
             from: NOW - DAY,
             turn: "person".into(),
-            stage: "first_review".into(),
         }];
         events.coderhelm_role = "fixer".into();
         let mut search = merged("acme/web", 9, DAY, 0);

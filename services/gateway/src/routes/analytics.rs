@@ -108,6 +108,10 @@ pub struct RunRow {
     pub merged_at: String,
     pub pr_opened_at: String,
     pub human_commits: Option<u64>,
+    /// What became of its pull request once closed without merging
+    /// (`common::merge_rate`): read from the team's history; `None` reads
+    /// as dropped.
+    pub pr_fate: Option<common::merge_rate::Fate>,
     /// The reason older failure writes saved under `error`.
     pub error_legacy: String,
     /// The pass a failed run was in (`common::run_fail`).
@@ -188,6 +192,7 @@ impl RunRow {
             ci_reruns: n(i, "ci_reruns") as u64,
             ci_flaky: b(i, "ci_flaky").unwrap_or(false),
             waiting_for: waiting_for(i),
+            pr_fate: None,
         }
     }
     /// The run failed. A failed run a person then retried or started over
@@ -894,6 +899,44 @@ pub fn waiting_groups(runs: &[&RunRow]) -> Value {
     json!({"total": total, "reasons": reasons})
 }
 
+/// What became of each closed pull request of the team, by
+/// `common::merge_rate::key`. Unread, it is empty and every closed one
+/// counts as dropped, as before.
+async fn pr_fates(state: &AppState, team: &str) -> HashMap<String, common::merge_rate::Fate> {
+    let now = chrono::Utc::now().timestamp();
+    let t = super::prs::tables(state);
+    let (hist, log) = tokio::join!(
+        common::pr_history::all_since(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+            now - common::pr_history::HISTORY_KEEP_SECS,
+        ),
+        common::pr_overview_read::items_under(&t, team, common::stale_prs::LOG_PREFIX),
+    );
+    let hist = hist.unwrap_or_default();
+    let cleaned = common::pr_overview_read::clean_ups(&log.unwrap_or_default());
+    common::merge_rate::fates(&hist, &cleaned)
+        .into_iter()
+        .map(|c| (common::merge_rate::key(&c.pr.repo, c.pr.number), c.fate))
+        .collect()
+}
+
+/// How a set of run pull requests ended, by the one definition: open ones
+/// aren't counted.
+fn tally(prs: &[&RunRow]) -> common::merge_rate::Tally {
+    use common::merge_rate::Fate;
+    let mut t = common::merge_rate::Tally::default();
+    for r in prs {
+        if r.merged() {
+            t.add(Fate::Merged);
+        } else if r.pr_outcome == "closed" {
+            t.add(r.pr_fate.unwrap_or(Fate::Dropped));
+        }
+    }
+    t
+}
+
 /// One row per pull request among `runs`: a rerun that pushed to the same PR
 /// does not open another. The row kept knows the most: a merged one first,
 /// then the latest run.
@@ -949,13 +992,18 @@ pub fn summary(runs: &[&RunRow], reviews: &[&ReviewRow]) -> Value {
         .map(|r| r.duration_s / 60.0)
         .collect();
     let posted = reviews.iter().filter(|r| r.is_posted_review()).count();
+    let fate = tally(&with_pr);
     json!({
         "runs": runs.len(),
         "prs_opened": with_pr.len(),
         "prs_merged": merged.len(),
         "prs_closed": closed,
         "prs_open": with_pr.len().saturating_sub(merged.len() + closed),
-        "merge_rate": ratio(merged.len() as f64, with_pr.len() as f64),
+        // Merged out of merged and dropped (`common::merge_rate`).
+        "merge_rate": fate.rate(),
+        "prs_dropped": fate.dropped,
+        "prs_cleaned_up": fate.cleaned_up,
+        "prs_replaced": fate.replaced,
         "failed_runs": failed,
         "failure_rate": ratio(failed as f64, total),
         "failed_then_retried": failed_then_retried,
@@ -1753,9 +1801,10 @@ pub fn build(
         .collect();
 
     // Breakdowns. PRs and merges count once per pull request.
-    type PrSets = (
+    type PrSets<'a> = (
         std::collections::HashSet<(String, u64)>,
         std::collections::HashSet<(String, u64)>,
+        HashMap<(String, u64), &'a RunRow>,
     );
     let mut source_prs: HashMap<String, PrSets> = HashMap::new();
     let mut repo_prs: HashMap<String, PrSets> = HashMap::new();
@@ -1776,6 +1825,10 @@ pub fn build(
                 if r.merged() {
                     sets.1.insert(r.pr_key());
                 }
+                let e = sets.2.entry(r.pr_key()).or_insert(r);
+                if (r.merged(), &r.created_at) > (e.merged(), &e.created_at) {
+                    *e = r;
+                }
             }
         }
         by_source.entry(src).or_default()[0] += 1.0;
@@ -1787,13 +1840,16 @@ pub fn build(
         e[4] += r.cost_usd;
         e[5] += r.tokens();
     }
-    for (src, (prs, merged)) in &source_prs {
+    let rate_of = |sets: Option<&PrSets>| {
+        sets.and_then(|s| tally(&s.2.values().copied().collect::<Vec<_>>()).rate())
+    };
+    for (src, (prs, merged, _)) in &source_prs {
         if let Some(e) = by_source.get_mut(src) {
             e[1] = prs.len() as f64;
             e[2] = merged.len() as f64;
         }
     }
-    for (repo, (prs, merged)) in &repo_prs {
+    for (repo, (prs, merged, _)) in &repo_prs {
         if let Some(e) = by_repo.get_mut(repo) {
             e[1] = prs.len() as f64;
             e[2] = merged.len() as f64;
@@ -1820,7 +1876,7 @@ pub fn build(
         .iter()
         .map(|(repo, v)| {
             json!({"repo": repo, "runs": v[0], "prs": v[1], "merged": v[2], "failed": v[3],
-                   "cost_usd": round2(v[4]), "tokens": v[5], "merge_rate": ratio(v[2], v[1]),
+                   "cost_usd": round2(v[4]), "tokens": v[5], "merge_rate": rate_of(repo_prs.get(repo)),
                    "reviews": reviews_by_repo.get(repo).copied().unwrap_or(0)})
         })
         .collect();
@@ -1832,7 +1888,7 @@ pub fn build(
     });
     let sources: Vec<Value> = by_source
         .iter()
-        .map(|(src, v)| json!({"source": src, "runs": v[0], "prs": v[1], "merged": v[2], "merge_rate": ratio(v[2], v[1])}))
+        .map(|(src, v)| json!({"source": src, "runs": v[0], "prs": v[1], "merged": v[2], "merge_rate": rate_of(source_prs.get(src))}))
         .collect();
     let mut people: Vec<Value> = groups
         .iter()
@@ -2694,10 +2750,18 @@ pub async fn get_analytics(
         .iter()
         .map(DeployRow::from_item)
         .collect();
-    let runs = runs.map_err(|e| {
+    let mut runs = runs.map_err(|e| {
         error!(error = %e, "Analytics: runs");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    // The merge rate is the one definition (`common::merge_rate`): a pull
+    // request replaced by another, or closed by a clean-up, isn't dropped.
+    let fates = pr_fates(&state, &team).await;
+    for r in runs.iter_mut().filter(|r| r.has_pr()) {
+        r.pr_fate = fates
+            .get(&common::merge_rate::key(&r.repo, r.pr_number))
+            .copied();
+    }
     let reviews: Vec<ReviewRow> = reviews
         .map_err(|e| {
             error!(error = %e, "Analytics: reviews");
@@ -3221,7 +3285,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_rate_is_merged_out_of_opened_and_never_counts_unknown_as_merged() {
+    fn merge_rate_is_merged_out_of_merged_and_dropped_and_open_ones_dont_count() {
         let mut merged = run("1", 3, "merged");
         merged.pr_number = 10;
         merged.pr_opened_at = at(3);
@@ -3254,7 +3318,11 @@ mod tests {
         assert_eq!(sm["prs_merged"], 1);
         assert_eq!(sm["prs_closed"], 1);
         assert_eq!(sm["prs_open"], 1);
-        assert!((sm["merge_rate"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        // One merged and one dropped: too few for a share
+        // (`common::merge_rate::MIN_FINISHED`), and the open one is in
+        // neither.
+        assert!(sm["merge_rate"].is_null());
+        assert_eq!(sm["prs_dropped"], 1);
         assert_eq!(sm["failed_runs"], 1);
         assert_eq!(sm["cost_per_merged_pr"], 8.0);
         assert_eq!(sm["cost_per_run"], 2.0);

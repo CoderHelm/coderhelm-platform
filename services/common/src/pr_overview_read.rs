@@ -1,24 +1,21 @@
 //! Everything the org overview reads, in one place, for the gateway's
 //! `GET /api/prs/overview` and the worker's weekly digest alike: the team's
 //! pull request records with their runs and reviewer joined, history,
-//! snapshots, backfill progress, each default branch's CI, CoderHelm's
-//! findings, the team's settings and its open security alerts. Every read is
+//! backfill progress, each default branch's CI, the stale clean-up's log,
+//! the team's settings and its open security alerts. Every read is
 //! keyed by the team.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
 use aws_sdk_dynamodb::Client as DynamoClient;
 use serde_json::{json, Value};
 use tracing::warn;
 
-use crate::pr_history::{self, Backfill, History, Snapshot};
+use crate::pr_history::{self, Backfill, History};
 use crate::pr_overview::{self, Input, Open, Sla};
 use crate::pr_record::{self, Item};
 use crate::pr_view::{self, Joins, ReviewJoin, RunJoin};
-
-/// Most repositories whose own snapshots are read for sparklines and ranges.
-pub const MAX_REPO_SNAPS: usize = 30;
 
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
@@ -314,13 +311,24 @@ pub async fn security_alerts(t: &Tables<'_>, team_id: &str, now: i64) -> pr_over
     out
 }
 
+/// Pure: what the stale clean-up closed, from its log.
+pub fn clean_ups(items: &[Item]) -> crate::merge_rate::CleanUps {
+    items
+        .iter()
+        .filter(|i| s(i, "action") == "closed")
+        .filter_map(|i| {
+            let n = n(i, "pr_number")?;
+            Some(crate::merge_rate::key(&s(i, "repo"), n.max(0) as u64))
+        })
+        .collect()
+}
+
 /// The whole overview for one scope, from the tables.
 pub async fn read(
     t: &Tables<'_>,
     team_id: &str,
     org: Option<&str>,
     repo: Option<&str>,
-    days: i64,
     now: i64,
     records: Option<(&[Item], &Joins, Vec<Value>)>,
 ) -> Result<Value, Err> {
@@ -334,15 +342,16 @@ pub async fn read(
     };
     let recs = pr_view::records_of(team_id, items);
     let rows = pr_view::rows(team_id, items, joins, None, now);
+    let by_key: HashMap<String, &pr_view::Row> = rows
+        .iter()
+        .map(|r| (r.key.to_ascii_lowercase(), r))
+        .collect();
     let open: Vec<Open> = recs
         .into_iter()
         .filter(|r| r.is_open())
         .filter_map(|rec| {
-            let k = format!("{}#{}", rec.repo, rec.number);
-            let row = rows
-                .iter()
-                .find(|r| r.key.eq_ignore_ascii_case(&k))?
-                .clone();
+            let k = format!("{}#{}", rec.repo, rec.number).to_ascii_lowercase();
+            let row = (*by_key.get(&k)?).clone();
             Some(Open { rec, row })
         })
         .collect();
@@ -350,75 +359,31 @@ pub async fn read(
         .and_then(|r| r.split('/').next())
         .map(str::to_string)
         .or(org.map(str::to_string))
-        .or_else(|| open.first().map(|o| o.rec.org().to_string()))
-        .unwrap_or_default();
-    let scope = repo
-        .map(str::to_string)
-        .unwrap_or_else(|| org_scope.clone());
-    let since_day = crate::pr_overview::day_of(now - 63 * 86_400);
-    // Each repository's own snapshots, for its sparkline and 8-week range:
-    // the busiest first, bounded.
-    let mut busy: BTreeMap<String, usize> = BTreeMap::new();
-    for o in &open {
-        if repo.is_none_or(|r| o.rec.repo.eq_ignore_ascii_case(r))
-            && (org_scope.is_empty() || o.rec.org().eq_ignore_ascii_case(&org_scope))
-        {
-            *busy.entry(o.rec.repo.clone()).or_default() += 1;
-        }
-    }
-    let mut names: Vec<(String, usize)> = busy.into_iter().collect();
-    names.sort_by_key(|b| std::cmp::Reverse(b.1));
+        .or_else(|| open.first().map(|o| o.rec.org().to_string()));
     // None of these reads depends on another: they are made together, so the
     // overview waits for the slowest one, not for the sum of them all.
-    let (hist, snaps, repo_snaps, backfill, main_ci, findings, settings, alerts) = tokio::join!(
+    let (hist, backfill, main_ci, settings, alerts, cleaned) = tokio::join!(
         pr_history::all_since(
             t.dynamo,
             t.settings,
             team_id,
             now - pr_history::HISTORY_KEEP_SECS,
         ),
-        async {
-            if scope.is_empty() {
-                Vec::new()
-            } else {
-                pr_history::snapshots_of(t.dynamo, t.settings, team_id, &scope, &since_day)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(team_id, error = %e, "Overview: snapshots not read");
-                        Vec::new()
-                    })
-            }
-        },
-        async {
-            let reads = names.iter().take(MAX_REPO_SNAPS).map(|(n, _)| {
-                let since = since_day.clone();
-                async move {
-                    let s = pr_history::snapshots_of(t.dynamo, t.settings, team_id, n, &since)
-                        .await
-                        .unwrap_or_default();
-                    (n.clone(), s)
-                }
-            });
-            futures::future::join_all(reads)
-                .await
-                .into_iter()
-                .collect::<BTreeMap<String, Vec<Snapshot>>>()
-        },
         items_under(t, team_id, pr_history::BACKFILL_PREFIX),
         items_under(t, team_id, crate::pr_ci::MAIN_PREFIX),
-        items_under(t, team_id, crate::pr_findings::PREFIX),
         async {
             crate::pr_settings::load(t.dynamo, t.settings, team_id)
                 .await
                 .unwrap_or_default()
         },
         security_alerts(t, team_id, now),
+        items_under(t, team_id, crate::stale_prs::LOG_PREFIX),
     );
     let hist: Vec<History> = match hist {
         Ok(h) => h,
         Err(e) => {
             warn!(team_id, error = %e, "Overview: history not read");
-            sources.push(json!({"name": "history", "read": "failed", "detail": "merged and closed pull requests couldn't be read; numbers that need them say so"}));
+            sources.push(json!({"name": "history", "read": "failed", "detail": "merged and closed pull requests couldn't be read, so the trends aren't shown"}));
             Vec::new()
         }
     };
@@ -443,26 +408,20 @@ pub async fn read(
             Vec::new()
         }
     };
-    let findings = match findings {
-        Ok(items) => crate::pr_findings::from_items(team_id, &items),
+    let cleaned = match cleaned {
+        Ok(items) => clean_ups(&items),
         Err(e) => {
-            warn!(team_id, error = %e, "Overview: findings not read");
-            Vec::new()
+            warn!(team_id, error = %e, "Overview: the stale clean-up's log not read");
+            sources.push(json!({"name": "clean_up", "read": "failed", "detail": "the stale clean-up's log couldn't be read, so its closes count by how long they were quiet"}));
+            Default::default()
         }
     };
     let mut out = pr_overview::build(&Input {
         open: &open,
         hist: &hist,
-        snaps: &snaps,
-        repo_snaps: &repo_snaps,
         backfill: &backfill,
-        org: if org_scope.is_empty() {
-            None
-        } else {
-            Some(org_scope.as_str())
-        },
+        org: org_scope.as_deref(),
         repo,
-        window_days: days,
         sla: Sla {
             critical: settings.sla.critical,
             high: settings.sla.high,
@@ -471,9 +430,8 @@ pub async fn read(
         },
         now,
         main_ci: &main_ci,
-        findings: &findings,
-        settings: &settings,
-        alerts: &alerts,
+        alerts: &alerts.open,
+        cleaned: &cleaned,
     });
     let mut orgs: Vec<String> = open.iter().map(|o| o.rec.org().to_string()).collect();
     orgs.sort();

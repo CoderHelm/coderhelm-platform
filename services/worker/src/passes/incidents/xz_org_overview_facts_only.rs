@@ -1,26 +1,32 @@
 //! xz. A leader opened the pull requests page to understand the state of
 //! the org's pull requests and found only a list: no summary of what was
 //! stuck, on whom, or whether that was usual. The overview above the list
-//! answers that, and it is the one place a page could rank people, write a
-//! number nothing computed, or mix two teams' pull requests.
+//! answered that, then answered it in words only someone who knew "cycle
+//! time" and "p85" could read. It now says where every pull request is in
+//! plain words, and it is still the one place a page could rank people,
+//! write a number nothing computed, or mix two teams' pull requests.
 //!
 //! Guarantees:
 //! - no per-person ranking, count or duration is ever returned; a GitHub
-//!   login appears only as the owner of one item in "Needs attention";
-//! - every number in the summary is a computed fact's value;
+//!   login appears only as the owner of one open pull request;
+//! - the headline, the groups, the forgotten, the age chart and the list
+//!   agree: every open pull request is in exactly one group, and they add up
+//!   to the total;
+//! - nothing a person reads says p50, p85, p95, cycle time, stage or scope;
 //! - one team never sees another's data: every read is keyed by the
 //!   session's team and the cache by the installation and the team;
-//! - an org with no CoderHelm pull requests still gets the whole overview;
-//! - the Stale tile and the Stale panel's headline are one number, and no
-//!   rate is shown on fewer than 10 events.
+//! - an org with no CoderHelm pull requests still gets the whole overview,
+//!   and no share is given on fewer than 10.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::pr_history::{Backfill, History};
+use common::pr_needs::Status;
 use common::pr_overview::{self, Input, Open, Sla};
 use common::pr_record::{self, Item, PrRecord, RequestEvent, ReviewEvent};
 use common::pr_view::{self, Joins};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const NOW: i64 = 1_800_000_000;
 const H: i64 = 3_600;
@@ -120,13 +126,11 @@ fn world(team: &str, coderhelm: bool) -> World {
         let author = PEOPLE[(n % 4) as usize];
         let reviewer = PEOPLE[((n + 1) % 4) as usize];
         let repo = ["acme/web", "acme/checkout", "acme/api"][(n % 3) as usize];
-        recs.push(open_pr(
-            repo,
-            100 + n,
-            author,
-            reviewer,
-            (n as i64 + 1) * 9 * H,
-        ));
+        let mut r = open_pr(repo, 100 + n, author, reviewer, (n as i64 + 1) * 9 * H);
+        if n % 5 == 0 {
+            r.conflict = Some(true);
+        }
+        recs.push(r);
     }
     if coderhelm {
         recs.push(open_pr("acme/web", 300, "coderhelm[bot]", "mara", 2 * D));
@@ -174,22 +178,17 @@ fn world(team: &str, coderhelm: bool) -> World {
 }
 
 fn overview(w: &World) -> Value {
-    let repo_snaps = BTreeMap::new();
     pr_overview::build(&Input {
         open: &w.open,
         hist: &w.hist,
-        snaps: &[],
-        repo_snaps: &repo_snaps,
         backfill: &w.backfill,
         org: Some("acme"),
         repo: None,
-        window_days: 7,
         sla: Sla::default(),
         now: NOW,
         main_ci: &[],
-        findings: &[],
-        settings: &Default::default(),
-        alerts: &Default::default(),
+        alerts: &[],
+        cleaned: &Default::default(),
     })
 }
 
@@ -216,6 +215,10 @@ fn no_person_is_ranked_counted_or_timed() {
     let o = overview(&world("TEAM#bookstore", true));
     let mut all = Vec::new();
     strings(&o, "", &mut all);
+    let owner = |path: &str| {
+        (path.starts_with(".groups[") || path.starts_with(".forgotten.prs["))
+            && path.ends_with(".owner")
+    };
     for (path, s) in &all {
         for p in PEOPLE {
             let named = s
@@ -223,84 +226,71 @@ fn no_person_is_ranked_counted_or_timed() {
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
                 .any(|w| w == p);
             if named {
-                // The only place: the owner of one item that needs attention.
-                assert!(
-                    path.starts_with(".summary.attention[") && path.ends_with(".owner"),
-                    "{p} appears at {path}: {s}"
-                );
+                // The only place: who has to act on one open pull request.
+                assert!(owner(path), "{p} appears at {path}: {s}");
             }
         }
     }
-    // Concentration is a share and a count of reviewers, never a list.
-    let c = &o["review"]["concentration"];
-    assert!(c["top_share"].is_number() || c["top_share"].is_null());
-    assert!(c.get("reviewers").is_some_and(Value::is_number));
-    assert!(
-        c["where"].is_null()
-            || c["where"]
-                .as_array()
-                .is_some_and(|a| a.iter().all(|x| x.get("repo").is_some()))
-    );
 }
 
 #[test]
-fn every_number_in_the_summary_is_a_fact() {
+fn every_count_agrees_and_adds_up_to_the_total() {
     for coderhelm in [true, false] {
-        let o = overview(&world("TEAM#bookstore", coderhelm));
-        let nums = pr_overview::summary_numbers(&o);
-        assert!(!nums.is_empty(), "the summary carries numbers");
-        let facts = o["facts"].as_array().expect("facts");
-        for (fact, n) in nums {
-            assert!(
-                facts
-                    .iter()
-                    .any(|f| f["id"] == fact && f["value"].as_f64() == Some(n)),
-                "summary number {n} ({fact}) is not a fact"
-            );
-        }
-        // No digit is written outside a number part: words carry only
-        // pull request references (#318), never a count or a duration.
-        let s = &o["summary"];
-        let mut lines: Vec<&Value> = vec![
-            &s["verdict"]["parts"],
-            &s["stability"]["parts"],
-            &s["coderhelm"]["parts"],
-            &s["changed"]["parts"],
-            &s["quiet"]["parts"],
-        ];
-        for a in s["attention"].as_array().unwrap() {
-            lines.push(&a["parts"]);
-        }
-        for line in lines.into_iter().filter_map(Value::as_array) {
-            for p in line {
-                if let Some(t) = p.get("t").and_then(Value::as_str) {
-                    let mut words = String::new();
-                    let mut ref_digits = false;
-                    for c in t.chars() {
-                        if c == '#' {
-                            ref_digits = true;
-                        } else if !c.is_ascii_digit() {
-                            ref_digits = false;
-                        }
-                        if !(ref_digits && c.is_ascii_digit()) {
-                            words.push(c);
-                        }
-                    }
-                    assert!(
-                        !words
-                            .replace("p85", "")
-                            .replace("8-week", "")
-                            .chars()
-                            .any(|c| c.is_ascii_digit()),
-                        "a number outside a fact: {t}"
-                    );
-                }
+        let w = world("TEAM#bookstore", coderhelm);
+        let o = overview(&w);
+        assert!(pr_overview::counts_agree(&o), "{}", o["headline"]);
+        assert_eq!(o["total"].as_u64().unwrap() as usize, w.open.len());
+        // Each open pull request in exactly one group: the group of its
+        // row's status, the one the list shows.
+        let mut seen = BTreeSet::new();
+        for g in o["groups"].as_array().unwrap() {
+            let code = g["code"].as_str().unwrap();
+            let n = w
+                .open
+                .iter()
+                .filter(|x| x.row.status.as_deref() == Some(code))
+                .count();
+            assert_eq!(g["count"].as_u64().unwrap() as usize, n, "{code}");
+            let st = Status::from_code(code).unwrap();
+            if st != Status::Draft {
+                assert_eq!(g["label"], st.label());
             }
+            assert!(seen.insert(code.to_string()), "{code} twice");
+            assert!(g["prs"].as_array().unwrap().len() <= pr_overview::SHOWN);
         }
-        // Always one stability line and one CoderHelm line.
-        assert!(!s["stability"]["parts"].as_array().unwrap().is_empty());
-        assert!(!s["coderhelm"]["parts"].as_array().unwrap().is_empty());
+        // The age chart's dots carry the same statuses.
+        for d in o["ages"]["dots"].as_array().unwrap() {
+            let row = &w
+                .open
+                .iter()
+                .find(|x| x.row.key == d["key"].as_str().unwrap())
+                .unwrap()
+                .row;
+            assert_eq!(d["status"].as_str(), row.status.as_deref());
+        }
     }
+}
+
+#[test]
+fn nothing_a_person_reads_is_jargon() {
+    let o = overview(&world("TEAM#bookstore", true));
+    let mut all = Vec::new();
+    strings(&o, "", &mut all);
+    for (path, s) in all.iter().filter(|(p, _)| !p.ends_with("#key")) {
+        let low = s.to_ascii_lowercase();
+        for w in [
+            "p50",
+            "p85",
+            "p95",
+            "cycle time",
+            "stage",
+            "scope",
+            "percentile",
+        ] {
+            assert!(!low.contains(w), "{w} at {path}: {s}");
+        }
+    }
+    assert!(!o["headline"]["text"].as_str().unwrap().is_empty());
 }
 
 #[test]
@@ -323,25 +313,20 @@ fn one_team_never_sees_another() {
             Open { rec, row }
         })
         .collect();
-    let repo_snaps = BTreeMap::new();
     let o = pr_overview::build(&Input {
         open: &open,
         hist: &[],
-        snaps: &[],
-        repo_snaps: &repo_snaps,
         backfill: &[],
         org: Some("acme"),
         repo: None,
-        window_days: 7,
         sla: Sla::default(),
         now: NOW,
         main_ci: &[],
-        findings: &[],
-        settings: &Default::default(),
-        alerts: &Default::default(),
+        alerts: &[],
+        cleaned: &Default::default(),
     });
     assert!(!o.to_string().contains("Another team's"));
-    assert_eq!(o["aging"]["total"], 1);
+    assert_eq!(o["total"], 1);
 
     // The route reads only the session's team, and the cache names the
     // installation and the team.
@@ -361,10 +346,9 @@ fn one_team_never_sees_another() {
     for read in [
         "pr_view::records_of(team_id, items)",
         "pr_history::all_since(t.dynamo, t.settings, team_id,",
-        "pr_history::snapshots_of(t.dynamo, t.settings, team_id,",
         "items_under(t, team_id, pr_history::BACKFILL_PREFIX)",
         "items_under(t, team_id, crate::pr_ci::MAIN_PREFIX)",
-        "items_under(t, team_id, crate::pr_findings::PREFIX)",
+        "items_under(t, team_id, crate::stale_prs::LOG_PREFIX)",
         "crate::pr_settings::load(t.dynamo, t.settings, team_id)",
         "items_under(t, team_id, sec::FINDING_PREFIX)",
         r#"if s(item, "team_id") != team_id {"#,
@@ -388,42 +372,23 @@ fn one_team_never_sees_another() {
 #[test]
 fn an_org_with_no_coderhelm_pull_requests_gets_the_whole_overview() {
     let o = overview(&world("TEAM#bookstore", false));
-    assert_eq!(o["aging"]["total"], 24);
+    assert_eq!(o["total"], 24);
     assert!(
-        o["thresholds"]["cycle"].is_object(),
-        "percentiles from people's merges"
+        o["ages"]["usual"].is_object(),
+        "what is usual, from people's merges"
     );
-    assert_eq!(o["repos"].as_array().unwrap().len(), 3);
-    assert!(o["review"]["coverage"]["merged"].as_u64().unwrap() > 0);
-    assert!(o["review"]["first_review_human"].is_object());
-    assert_eq!(o["coderhelm"]["author"]["opened"], 0);
-    let ch: String = o["summary"]["coderhelm"]["parts"]
-        .as_array()
+    assert!(o["better"]["speed"]["text"]
+        .as_str()
         .unwrap()
-        .iter()
-        .filter_map(|p| p.get("t").and_then(Value::as_str))
-        .collect();
-    assert!(ch.contains("No PRs from CoderHelm"), "{ch}");
-    assert!(o["summary"]["verdict"]["parts"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty()));
+        .starts_with("Half of pull requests merge within"));
+    assert_eq!(o["details"]["repos"].as_array().unwrap().len(), 3);
+    assert!(o["details"]["reviewed"]["merged"].as_u64().unwrap() > 0);
+    assert!(o["better"]["rate"]["coderhelm"].is_null());
 }
 
 #[test]
-fn the_stale_tile_is_the_stale_panels_headline_and_rates_need_ten() {
+fn no_share_on_fewer_than_ten() {
     let w = world("TEAM#bookstore", true);
-    let o = overview(&w);
-    let tile = o["summary"]["tiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["fact"] == "stale")
-        .unwrap()
-        .clone();
-    assert_eq!(tile["value"], o["stale"]["stale"]);
-    assert_eq!(tile["value"], o["conditions"]["stale"]["count"]);
-
-    // Under 10 merges, no rate.
     let few = World {
         open: Vec::new(),
         hist: w
@@ -439,39 +404,23 @@ fn the_stale_tile_is_the_stale_panels_headline_and_rates_need_ten() {
         backfill: w.backfill,
     };
     let o = overview(&few);
-    assert!(o["review"]["depth"]["merged_without_review"].is_null());
-    assert!(o["summary"]["tiles"][2]["value"].is_null());
-    assert!(o["coderhelm"]["author"]["merge_rate"].is_null());
+    assert!(o["better"]["rate"]["now"]["rate"].is_null());
+    assert!(o["better"]["speed"].is_null());
+    assert!(o["ages"]["usual"].is_null());
+    assert_eq!(o["headline"]["text"], "No pull requests are open.");
 }
 
 #[test]
-fn what_isnt_stored_is_named_never_estimated() {
-    let o = overview(&world("TEAM#bookstore", true));
-    let missing: Vec<&str> = o["missing"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["path"].as_str())
-        .collect();
-    for path in [
-        "failures.main_red",
-        "conditions.blocked_by_main",
-        "review.funnel",
-        "coderhelm.exceptions.cost_per_merged",
-    ] {
-        assert!(missing.contains(&path), "{path} is named in missing");
-    }
-    assert!(o["failures"]["main_red"].is_null());
-    assert!(o["conditions"]["blocked_by_main"].is_null());
-    // Before the backfill finishes, the history is young and says so.
+fn what_isnt_read_yet_is_named_never_estimated() {
+    // Before the backfill finishes, the trends say so.
     let mut w = world("TEAM#bookstore", true);
     w.backfill[0].done = false;
     let o = overview(&w);
-    assert_eq!(o["history"]["young"], true);
-    assert_eq!(o["history"]["backfill"]["done"], false);
+    assert_eq!(o["history_read"], false);
+    assert!(o["better"]["open"].is_null());
     assert!(o["missing"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["path"] == "history"));
+        .any(|m| m["path"] == "better"));
 }

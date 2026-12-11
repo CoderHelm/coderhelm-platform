@@ -64,7 +64,6 @@ async fn the_overview_reads_what_it_needs_together() {
         "TEAM#1",
         None,
         None,
-        30,
         1_800_000_000,
         None,
     )
@@ -73,7 +72,8 @@ async fn the_overview_reads_what_it_needs_together() {
     let took = at.elapsed();
     assert!(v.is_object());
     // Records, live work and gates; then history, backfill, default-branch
-    // CI, findings, settings and the alerts (two reads) at once.
+    // CI, settings, the stale clean-up's log and the alerts (two reads) at
+    // once.
     assert!(
         f.store.most_calls_at_once() >= 6,
         "only {} reads were made at once",
