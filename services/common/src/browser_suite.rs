@@ -251,9 +251,126 @@ pub fn part_command(pm: &str, part: &str) -> String {
     }
 }
 
+/// A browser runner's subcommands that run nothing in a browser.
+const RUNNER_TOOLS: &[&str] = &[
+    "install",
+    "install-deps",
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+    "codegen",
+    "show-report",
+    "show-trace",
+    "merge-reports",
+    "verify",
+];
+
+/// Package manager flags whose value names a package or its folder.
+const PACKAGE_FLAGS: &[&str] = &[
+    "--filter",
+    "-f",
+    "-c",
+    "--dir",
+    "--prefix",
+    "--cwd",
+    "-w",
+    "--workspace",
+];
+
+/// Whether one shell command, run in `dir` (from the repository root, ""
+/// for the root), runs a browser suite: a browser runner (`playwright
+/// test`, `npx cypress run`), a script whose name says end-to-end (`pnpm
+/// run test:e2e`), or a package's test script in an end-to-end package
+/// (`cd e2e && pnpm run test`, `pnpm --filter e2e test`). A type check,
+/// lint, an install or a unit runner there is not. The coder's `bash` tool
+/// refuses these the way the checks leave them to CI (`suite_of`): the
+/// sandbox has no deployed app and no reference screenshots, so the suite
+/// can only time out or fail there.
+pub fn runs_suite(dir: &str, cmd: &str) -> bool {
+    let low = without_excludes(cmd).to_ascii_lowercase();
+    let toks: Vec<&str> = low
+        .split_whitespace()
+        .skip_while(|t| t.contains('=') && !t.starts_with('-'))
+        .collect();
+    let base = |t: &str| t.rsplit('/').next().unwrap_or(t).to_string();
+    for (i, t) in toks.iter().enumerate() {
+        let b = base(t);
+        if ["playwright", "cypress", "wdio", "testcafe"].contains(&b.as_str()) {
+            return !toks.get(i + 1).is_some_and(|n| RUNNER_TOOLS.contains(n));
+        }
+    }
+    let Some(pm) = toks.first().map(|t| base(t)) else {
+        return false;
+    };
+    if !["npm", "pnpm", "yarn", "bun"].contains(&pm.as_str()) {
+        return false;
+    }
+    let mut package = dir.to_string();
+    let mut script: Option<&str> = None;
+    let mut k = 1;
+    while k < toks.len() {
+        let t = toks[k];
+        let flag = t.split('=').next().unwrap_or(t);
+        if PACKAGE_FLAGS.contains(&flag) {
+            match t.split_once('=') {
+                Some((_, v)) => package = v.to_string(),
+                None => {
+                    package = toks.get(k + 1).unwrap_or(&"").to_string();
+                    k += 1;
+                }
+            }
+        } else if !(t.starts_with('-') || t == "run" || t == "run-script") {
+            script = Some(t);
+            break;
+        }
+        k += 1;
+    }
+    let Some(script) = script else {
+        return false;
+    };
+    if BROWSER_WORDS.iter().any(|w| script.contains(w)) {
+        return true;
+    }
+    let testing = script == "test" || script == "t" || script.starts_with("test:");
+    let package = package.trim_start_matches("./").trim_end_matches('/');
+    testing
+        && (is_browser_dir(package)
+            || package
+                .split('/')
+                .any(|s| s == "e2e" || s.contains("playwright") || s.contains("cypress")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_suite_is_known_however_the_command_names_it() {
+        for (dir, cmd) in [
+            ("e2e", "CI=true pnpm run test"),
+            ("", "pnpm exec playwright test --reporter=list"),
+            ("e2e", "npx playwright test tests/list.spec.ts"),
+            ("", "npm run test:e2e"),
+            ("", "pnpm --filter e2e test"),
+            ("", "pnpm -C apps/web-e2e run test"),
+            ("apps/web", "yarn cypress run"),
+            ("", "./node_modules/.bin/playwright test"),
+        ] {
+            assert!(runs_suite(dir, cmd), "{dir}: {cmd}");
+        }
+        for (dir, cmd) in [
+            ("e2e", "pnpm exec tsc --noEmit"),
+            ("e2e", "pnpm run lint"),
+            ("e2e", "npx playwright install chromium"),
+            ("apps/web", "pnpm run test"),
+            ("", "pnpm vitest run --exclude e2e"),
+            ("", "cargo test"),
+            ("e2e", "pnpm install"),
+        ] {
+            assert!(!runs_suite(dir, cmd), "{dir}: {cmd}");
+        }
+    }
 
     fn unit(dir: &str, manifest: &str) -> Option<String> {
         match suite_of(dir, manifest) {

@@ -15,6 +15,16 @@
 //!   of a path (`prettier --check`, `cargo fmt --check`, ...): only there
 //!   may the formatter's lines ride along, and only in files the change
 //!   touches anyway.
+//! - [`about_formatting`] tells a review finding that asks only for
+//!   formatting (indentation, long lines, wrapping, trailing commas, a
+//!   formatter's output). It is the same rule seen from the reviewer's side:
+//!   a write that only reformats is refused where CI doesn't check the
+//!   file's formatting, and where it does, CI's own red check is what
+//!   blocks. So a finding that asks only for formatting never blocks and
+//!   never starts a fix round. A run once had its reviewer raise leftover
+//!   indentation and long lines on every review while its fix rounds' reformat
+//!   was refused on every write: the finding could never close, and the
+//!   rounds went on for hours.
 
 /// How a file's text is compared for formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,9 +376,112 @@ pub fn ci_formats(cmds: &[String], path: &str) -> bool {
     cmds.iter().any(|c| covers(c, path))
 }
 
+/// Words a finding uses for formatting.
+const FORMAT_WORDS: &[&str] = &[
+    "indentation",
+    "indented",
+    "indent ",
+    "whitespace",
+    "white space",
+    "trailing comma",
+    "trailing space",
+    "trailing newline",
+    "blank line",
+    "line length",
+    "long line",
+    "line is too long",
+    "lines are too long",
+    "line too long",
+    "lines too long",
+    "max-len",
+    "re-wrap",
+    "rewrap",
+    "line wrapping",
+    "wrapped differently",
+    "prettier",
+    "formatter",
+    "formatting",
+    "not formatted",
+    "unformatted",
+    "cargo fmt",
+    "rustfmt",
+    "gofmt",
+    "quote style",
+];
+
+/// Words that say a finding is about behaviour, not layout: a finding that
+/// uses them is judged as what it says, never as formatting.
+const BEHAVIOUR_WORDS: &[&str] = &[
+    "bug",
+    "breaks",
+    "broken",
+    "crash",
+    "fails",
+    "failing",
+    "throws",
+    "exception",
+    "incorrect",
+    "wrong result",
+    "wrong value",
+    "security",
+    "injection",
+    "data loss",
+    "regression",
+    "red check",
+    "check is red",
+    "ci is red",
+];
+
+/// Whether a review finding about `path` (its title and body in `text`)
+/// asks only for formatting: it names formatting and no behaviour. Where
+/// indentation is structure (Python, YAML, Makefiles) an indentation
+/// finding is never only formatting.
+pub fn about_formatting(path: &str, text: &str) -> bool {
+    let t = format!("{} ", text.to_lowercase());
+    if !FORMAT_WORDS.iter().any(|w| t.contains(w)) {
+        return false;
+    }
+    if BEHAVIOUR_WORDS.iter().any(|w| t.contains(w)) {
+        return false;
+    }
+    !(lang(path) == Lang::Indent && (t.contains("indent") || t.contains("whitespace")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finding_that_asks_only_for_formatting_is_known() {
+        assert!(about_formatting(
+            "web/src/pages/list.tsx",
+            "Leftover indentation and long lines. The block keeps its old indentation and two \
+             lines run past 120 characters; run prettier on it."
+        ));
+        assert!(about_formatting(
+            "web/src/a.ts",
+            "Trailing comma missing in the object literal"
+        ));
+        // Behaviour named: judged as what it says.
+        assert!(!about_formatting(
+            "web/src/a.ts",
+            "The formatter call breaks the date for empty input"
+        ));
+        // Indentation is structure in Python and YAML.
+        assert!(!about_formatting(
+            "jobs/run.py",
+            "Wrong indentation puts the return inside the loop"
+        ));
+        assert!(!about_formatting(
+            ".github/workflows/ci.yml",
+            "Indentation is off"
+        ));
+        // Nothing about formatting.
+        assert!(!about_formatting(
+            "web/src/a.ts",
+            "Missing null check on user"
+        ));
+    }
 
     #[test]
     fn rewrapping_and_requoting_is_formatting() {

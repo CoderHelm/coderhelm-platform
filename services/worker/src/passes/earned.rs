@@ -236,6 +236,17 @@ pub async fn caps_for(
     }
 }
 
+/// What a ticket run usually costs the team, in dollars: the coder's units
+/// that settled with value (`earned_store::usual_usd`). `None` until three
+/// have, or when the records can't be read.
+pub async fn usual_run_usd(state: &WorkerState, team: &str) -> Option<f64> {
+    let rows = store(state)
+        .stat_rows(team, rev::AGENT_CODER)
+        .await
+        .unwrap_or_default();
+    earned_store::usual_usd(&rows, rev::AGENT_CODER)
+}
+
 /// The lighter model the team allows for `agent`'s work, only ever one the
 /// team's own set holds; `None` when the team has only one allowed model.
 pub async fn lighter_model(state: &WorkerState, team: &str, agent: &str) -> Option<String> {

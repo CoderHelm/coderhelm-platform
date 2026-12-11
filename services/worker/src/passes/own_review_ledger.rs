@@ -12,7 +12,20 @@
 //! approaches was ever climbed. The finding left behind was a one-line
 //! config omission, named with its file and line.
 //!
-//! Here every finding has its own [`Track`]:
+//! Here every finding has its own [`Track`], and the loop converges: a
+//! round is worth its cost only while it changes what the review finds. A
+//! run once took review fix round after round for hours on findings that
+//! came back word for word, its pull request already open and green, each
+//! fresh step reading the whole context again.
+//!
+//! - a finding that comes back unchanged after an honest round
+//!   ([`MAX_STALLED`]: one) is [`Settled::KeptOpen`]: listed on the pull
+//!   request for its reviewer with what the round did, and no round runs on
+//!   it again;
+//! - once the run's spend reaches its review budget
+//!   ([`round_budget_usd`]: a few times what the team's runs usually cost,
+//!   never under a floor), every finding still open is kept open the same
+//!   way, with a plain note that says so ([`Ledger::stop_at_budget`]);
 //!
 //! - a round that a tool or a guard blocked ([`Blocker`]) is not a stall:
 //!   the next round on that finding removes the block (no file boundary for
@@ -60,13 +73,14 @@ use super::supervisor::Rung;
 /// Run-record field holding the ledger, as JSON.
 pub const FIELD: &str = "own_review_ledger";
 
-/// Rounds on one finding where the model tried and it stayed open: the
-/// first attempt and four changes of approach (one finding only, a fresh
-/// context, a re-split, the strongest model).
-pub const MAX_STALLED: u32 = 5;
-/// Rounds on one finding that a tool or a guard blocked, each followed by a
-/// round that removes the block.
-pub const MAX_BLOCKED: u32 = 3;
+/// Rounds on one finding where the model tried and it stayed open: one. A
+/// finding the review raises again unchanged after an honest round is kept
+/// open for the reviewer ([`Settled::KeptOpen`]); another round on the same
+/// finding set only re-reads the same context at full price.
+pub const MAX_STALLED: u32 = 1;
+/// Rounds on one finding that a tool or a guard blocked: the first, and
+/// the one after it that removes the block.
+pub const MAX_BLOCKED: u32 = 2;
 /// Rounds on one finding that CoderHelm's own environment blocked (its
 /// sandbox's network allowlist, a browser it couldn't install): the first,
 /// and one more on the widened environment or another way.
@@ -75,10 +89,28 @@ pub const MAX_TOOLING: u32 = 2;
 /// round in a fresh step with its full time. Only a safety bound: a check
 /// cut short is resumed, and a round that keeps being cut short points at
 /// something else, which the pull request then lists as a note.
-pub const MAX_CUT_SHORT: u32 = 6;
+pub const MAX_CUT_SHORT: u32 = 2;
 /// The most fix rounds a run takes on its own findings in all: every
 /// finding's bound, for the record's claim.
-pub const MAX_ROUNDS: u32 = 24;
+pub const MAX_ROUNDS: u32 = 6;
+/// The review budget's floor, in dollars of the run's whole spend.
+pub const ROUND_BUDGET_FLOOR_USD: f64 = 15.0;
+/// The review budget, in multiples of what the team's runs usually cost.
+pub const ROUND_BUDGET_TIMES_USUAL: f64 = 4.0;
+
+/// The run's spend past which no more fix rounds run on its own review's
+/// findings: [`ROUND_BUDGET_TIMES_USUAL`] times what the team's runs
+/// usually cost (`usual_usd`, from the earned budget's records of settled
+/// work), never under [`ROUND_BUDGET_FLOOR_USD`], and never over the run's
+/// ceiling (`ceiling_usd`).
+pub fn round_budget_usd(usual_usd: Option<f64>, ceiling_usd: f64) -> f64 {
+    let usual = usual_usd
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(0.0);
+    (usual * ROUND_BUDGET_TIMES_USUAL)
+        .max(ROUND_BUDGET_FLOOR_USD)
+        .min(ceiling_usd)
+}
 /// Times the completion guard sends a finished run back to its checks
 /// because its own review still asks for changes on the head.
 pub const MAX_CONTINUES: u32 = 2;
@@ -186,6 +218,10 @@ pub enum Settled {
     /// approved over: CoderHelm's verdict on the head stays as it is, so
     /// nothing merges on it.
     Noted { why: String },
+    /// Its round changed nothing the review could see (it came back
+    /// unchanged), or the run reached its review budget (`why`): listed on
+    /// the pull request for its reviewer, and no round runs on it again.
+    KeptOpen { why: String },
 }
 
 /// One finding of the run's own review and every round taken on it.
@@ -271,6 +307,8 @@ pub enum Plan {
         by_ticket: Vec<(String, String)>,
         /// CoderHelm's notes: item, and what its rounds left ([`Settled::Noted`]).
         noted: Vec<(String, String)>,
+        /// Kept open for the reviewer: item, and why ([`Settled::KeptOpen`]).
+        kept: Vec<(String, String)>,
     },
     /// Findings that survived every approach without a person-gate reason:
     /// the run is not finished and says so.
@@ -544,7 +582,10 @@ impl Ledger {
             }
             // A style-level finding the rounds addressed and the review
             // raised again: a note, not a block.
-            if is_style(item) && t.attempts >= MAX_STYLE_ATTEMPTS && t.settled.is_none() {
+            if is_style(item)
+                && (t.attempts >= MAX_STYLE_ATTEMPTS || t.stalled >= MAX_STALLED)
+                && t.settled.is_none()
+            {
                 t.settled = Some(Settled::Noted {
                     why: format!(
                         "a style-level finding CoderHelm's rounds addressed {} times; each time                          the review found it again where the code moved, so it is a note for                          the reviewer, not a blocker",
@@ -559,8 +600,39 @@ impl Ledger {
                     reason: t.person_reason.clone(),
                     what: t.person_what.clone(),
                 });
+                continue;
+            }
+            // Back unchanged after an honest round, or after its rounds ran
+            // out of time: kept open for the reviewer, never another round
+            // on the same finding set. (A round CoderHelm's own tools or
+            // sandbox blocked is retried once with the block removed, then
+            // is CoderHelm's own limit, as before.)
+            if t.settled.is_none()
+                && t.person_reason.is_empty()
+                && (t.stalled >= MAX_STALLED || t.cut_short >= MAX_CUT_SHORT)
+            {
+                t.settled = Some(Settled::KeptOpen { why: kept_why(t) });
             }
         }
+    }
+
+    /// The run's spend reached its review budget: every finding still open
+    /// on `open` is kept open for the reviewer with `why`, and no round runs.
+    /// Returns whether any was.
+    pub fn stop_at_budget(&mut self, open: &[String], why: &str) -> bool {
+        let mut any = false;
+        for t in self
+            .findings
+            .iter_mut()
+            .filter(|t| t.settled.is_none())
+            .filter(|t| open.iter().any(|o| same_finding(&t.item, o)))
+        {
+            t.settled = Some(Settled::KeptOpen {
+                why: why.to_string(),
+            });
+            any = true;
+        }
+        any
     }
 
     fn exhausted(t: &Track) -> bool {
@@ -598,9 +670,11 @@ impl Ledger {
             let mut deferred = Vec::new();
             let mut by_ticket = Vec::new();
             let mut noted = Vec::new();
+            let mut kept = Vec::new();
             for t in tracks.iter().copied() {
                 match &t.settled {
                     Some(Settled::Noted { why }) => noted.push((t.item.clone(), why.clone())),
+                    Some(Settled::KeptOpen { why }) => kept.push((t.item.clone(), why.clone())),
                     Some(Settled::ByTicket { quote }) => {
                         by_ticket.push((t.item.clone(), quote.clone()))
                     }
@@ -618,6 +692,7 @@ impl Ledger {
                 deferred,
                 by_ticket,
                 noted,
+                kept,
             }
         };
         if live.is_empty() {
@@ -906,6 +981,7 @@ pub fn typed_settle(
     deferred: &[(String, String)],
     by_ticket: &[(String, String)],
     noted: &[(String, String)],
+    kept: &[(String, String)],
 ) -> Result<Vec<String>, Vec<String>> {
     let mut lines = Vec::new();
     let mut own = Vec::new();
@@ -931,7 +1007,27 @@ pub fn typed_settle(
             .iter()
             .map(|(i, q)| format!("{i}: not done, the ticket rules it out (\"{q}\")")),
     );
+    lines.extend(kept.iter().map(|(i, why)| kept_line(i, why)));
     Ok(lines)
+}
+
+/// The pull request's line for a finding kept open ([`Settled::KeptOpen`]).
+pub fn kept_line(item: &str, why: &str) -> String {
+    format!("{item}: kept open for the reviewer ({why})")
+}
+
+/// Why a finding is kept open after its rounds, from its record.
+fn kept_why(t: &Track) -> String {
+    if t.cut_short >= MAX_CUT_SHORT {
+        format!(
+            "its {} rounds ran out of time before their checks finished",
+            t.attempts
+        )
+    } else {
+        "CoderHelm's fix round on it changed nothing the review could see, so the same round \
+         isn't run again"
+            .to_string()
+    }
 }
 
 impl Ledger {
@@ -1003,6 +1099,17 @@ pub fn completion(verdict: Option<(&str, &str)>, head: &str, ledger: &Ledger) ->
              open: {}",
             names(&noted)
         ));
+    }
+    // What the review still asks for was kept open for the reviewer (or is
+    // otherwise settled): the rounds are over, and the run completes with
+    // it listed on the pull request.
+    if ledger.findings.iter().all(|t| t.settled.is_some())
+        && ledger
+            .findings
+            .iter()
+            .any(|t| matches!(t.settled, Some(Settled::KeptOpen { .. })))
+    {
+        return Completion::Complete;
     }
     if ledger.continues >= MAX_CONTINUES {
         return Completion::Hold(format!(
@@ -1231,42 +1338,60 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_finding_climbs_its_own_ladder_and_is_never_deferred_without_a_gate_reason() {
+    fn a_finding_back_unchanged_after_an_honest_round_is_kept_open_not_looped() {
         let mut l = Ledger::default();
         let open = vec![NAV.to_string()];
         l.observe(&open, "");
-        let mut rungs = Vec::new();
-        for _ in 0..MAX_STALLED {
-            match l.decide(&open, 0.0, 200.0) {
-                Plan::Round {
-                    approach, focus, ..
-                } => {
-                    rungs.push(approach);
-                    ended(&mut l, &[focus[0].as_str()], vec![], "Tried.");
-                }
-                other => panic!("{other:?}"),
-            }
-            l.observe(&open, "");
-        }
-        assert_eq!(
-            rungs,
-            vec![
-                Approach::All,
-                Approach::Ladder(Rung::Narrow),
-                Approach::Ladder(Rung::SwitchTools),
-                Approach::Ladder(Rung::Resplit),
-                Approach::Ladder(Rung::Escalate),
-            ]
-        );
         match l.decide(&open, 0.0, 200.0) {
-            Plan::Unfixed { why } => assert!(why.contains("every approach"), "{why}"),
+            Plan::Round {
+                approach, focus, ..
+            } => {
+                assert_eq!(approach, Approach::All);
+                ended(&mut l, &[focus[0].as_str()], vec![], "Tried.");
+            }
             other => panic!("{other:?}"),
         }
-        // CoderHelm's own limit: never deferred, never held for a person,
-        // never "completed": the run stops naming what its review asks.
-        assert!(matches!(
+        // The review raises it again, unchanged: no second round.
+        l.observe(&open, "");
+        match l.decide(&open, 0.0, 200.0) {
+            Plan::Settle { kept, noted, .. } => {
+                assert!(noted.is_empty());
+                assert_eq!(kept.len(), 1);
+                assert!(kept[0].1.contains("changed nothing"), "{}", kept[0].1);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Listed for the reviewer, and the run completes: never a hold
+        // that sends it back to another round.
+        match typed_settle(&l, &[], &[], &[], &[(NAV.to_string(), "w".to_string())]) {
+            Ok(lines) => assert!(lines[0].contains("kept open for the reviewer"), "{lines:?}"),
+            Err(own) => panic!("{own:?}"),
+        }
+        assert_eq!(
             completion(Some(("REQUEST_CHANGES", "abcdef1234")), "abcdef1234", &l),
-            Completion::Hold(_)
+            Completion::Complete
+        );
+    }
+
+    #[test]
+    fn the_review_budget_is_a_few_usual_runs_with_a_floor() {
+        assert_eq!(round_budget_usd(None, 200.0), ROUND_BUDGET_FLOOR_USD);
+        assert_eq!(round_budget_usd(Some(2.0), 200.0), ROUND_BUDGET_FLOOR_USD);
+        assert_eq!(round_budget_usd(Some(10.0), 200.0), 40.0);
+        assert_eq!(round_budget_usd(Some(90.0), 200.0), 200.0);
+        assert_eq!(
+            round_budget_usd(Some(f64::NAN), 200.0),
+            ROUND_BUDGET_FLOOR_USD
+        );
+        // At the budget every open finding is kept open and no round runs.
+        let mut l = Ledger::default();
+        let open = vec![NAV.to_string()];
+        l.observe(&open, "");
+        assert!(l.stop_at_budget(&open, "the run reached its review budget"));
+        assert!(!l.stop_at_budget(&open, "again"), "once");
+        assert!(matches!(
+            l.decide(&open, 20.0, 200.0),
+            Plan::Settle { ref kept, .. } if kept.len() == 1
         ));
     }
 
@@ -1320,6 +1445,7 @@ mod tests {
                 deferred,
                 by_ticket,
                 noted,
+                ..
             } => {
                 assert!(deferred.is_empty());
                 assert_eq!(by_ticket.len(), 1);
@@ -1339,7 +1465,10 @@ mod tests {
             &format!("{TICKET_CONFLICT} {NAV} :: \"remove the navbar everywhere\""),
         );
         m.observe(&open, ticket);
-        assert!(m.settled_item(NAV).is_none());
+        assert!(!matches!(
+            m.settled_item(NAV),
+            Some(Settled::ByTicket { .. })
+        ));
         assert_eq!(m.findings[0].stalled, 1);
     }
 
@@ -1375,7 +1504,10 @@ mod tests {
             );
             m.observe(&open, "");
         }
-        assert!(m.settled_item(NAV).is_none());
+        assert!(!matches!(
+            m.settled_item(NAV),
+            Some(Settled::Deferred { .. })
+        ));
     }
 
     #[test]

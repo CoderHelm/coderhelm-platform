@@ -241,6 +241,17 @@ pub fn label(f: &Finding) -> Option<Label> {
     }
 }
 
+/// A finding that asks only for formatting, whatever category the model
+/// gave it (`common::diff_shape::about_formatting`). The one rule CoderHelm's
+/// write guard and its reviewer share: a write that only reformats is
+/// refused where CI doesn't check the file's formatting (`live_guard`), and
+/// where CI does, its red check blocks by rule before this is read
+/// ([`classify`] asks `review_rules::mandatory` first). Such a finding is a
+/// preference: never a hold, never a fix round.
+pub fn about_formatting(f: &Finding) -> bool {
+    common::diff_shape::about_formatting(&f.file, &format!("{} {}", f.title, f.body))
+}
+
 /// Pure style: a preference the reviewer inferred (wording, naming,
 /// layout). The one kind of finding CoderHelm leaves on its own pull
 /// request; an optional improvement to working code is still acted on.
@@ -373,6 +384,7 @@ pub fn classify(f: &Finding) -> Class {
     }
     if f.severity.trim().eq_ignore_ascii_case("nit")
         || category_in(&f.category, PREFERENCE_CATEGORIES)
+        || about_formatting(f)
     {
         return Class::Note(PREFERENCE);
     }

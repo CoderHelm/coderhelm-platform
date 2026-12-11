@@ -5,12 +5,17 @@
 //! with the merge armed: a person was handed a PR with three known open
 //! issues.
 //!
-//! On CoderHelm's own PRs every finding that isn't pure style (a
-//! preference the reviewer inferred: wording, naming, layout, see
-//! [`super::review_severity::pure_style`]) is work the
-//! run does itself. A finding that asks for a test is work whatever made it
-//! a note (tracked, a question, the stop judge), and one about a script
-//! carries how to test it ([`test_how`]):
+//! On CoderHelm's own PRs the work the run does itself is what holds the
+//! merge by the review standards: a concrete bug, a security problem, a
+//! failing check or a risk of data loss
+//! ([`super::review_severity::classify`]), and a description behind its
+//! code, which CoderHelm rebuilds. Everything else its review raises (a
+//! should-fix note, a suggestion, a request for a test where none is
+//! required, style and formatting) is listed on the pull request as an open
+//! item ([`open_items`]) and never starts a fix round. A run once went on
+//! in review and fix rounds for hours after its pull request was open and
+//! green, on findings like these, one of them formatting its own write
+//! guard refused to change.
 //!
 //! - The review lists them at the top of the description under "Open review
 //!   findings" ([`section`]). While the section is there the PR stays a
@@ -44,31 +49,26 @@ use super::review_agent::{Evidence, Finding};
 pub const START: &str = "<!-- coderhelm:open-findings -->";
 pub const END: &str = "<!-- /coderhelm:open-findings -->";
 
-/// The findings CoderHelm must fix on its own PR, one line each: every
-/// finding but pure style, questions the change doesn't
-/// rest on, and notes a policy made (a follow-up the PR tracks, a problem
-/// it didn't cause). `held_late` are blockers held as notes because they
-/// came late: they are still defects to fix.
-pub fn required(findings: &[Finding], held_late: &[Finding]) -> Vec<String> {
-    let line = |f: &Finding| {
-        let at = if f.line > 0 {
-            format!("`{}:{}`", f.file, f.line)
-        } else {
-            format!("`{}`", f.file)
-        };
-        let title = f.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        format!("{title} ({at})")
+/// One finding as a line: `Title (`path:line`)`.
+fn line(f: &Finding) -> String {
+    let at = if f.line > 0 {
+        format!("`{}:{}`", f.file, f.line)
+    } else {
+        format!("`{}`", f.file)
     };
+    let title = f.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{title} ({at})")
+}
+
+/// The findings CoderHelm must fix on its own PR, one line each: those that
+/// hold the merge by the review standards, and a description behind its
+/// code. `held_late` are blockers held as notes because they came late:
+/// they are still defects to fix. Nothing else starts a fix round
+/// ([`open_items`]).
+pub fn required(findings: &[Finding], held_late: &[Finding]) -> Vec<String> {
     findings
         .iter()
-        .filter(|f| {
-            f.holds_merge()
-                || about_description(f)
-                || super::review_severity::asks_for_a_test(f)
-                || (f.note_only.is_none()
-                    && f.evidence() != Evidence::Question
-                    && !super::review_severity::pure_style(f))
-        })
+        .filter(|f| f.holds_merge() || about_description(f))
         .chain(held_late.iter())
         .map(|f| match test_how(f) {
             Some(how) if super::review_severity::asks_for_a_test(f) => {
@@ -76,6 +76,33 @@ pub fn required(findings: &[Finding], held_late: &[Finding]) -> Vec<String> {
             }
             _ => line(f),
         })
+        .collect()
+}
+
+/// Whether a ticket run whose pull request's CI is green takes a fix round
+/// on its own review. The PR reviewer is the one authority (its verdict
+/// follows the review standards): when it gave one (`reviewer_blocks`) and
+/// holds nothing, no round runs, whatever the run's own pass
+/// (`own_pass_passed`) raised. Without its verdict (the reviewer is off, or
+/// didn't finish) the run's own pass decides.
+pub fn round_after_green(own_pass_passed: bool, reviewer_blocks: Option<bool>) -> bool {
+    match reviewer_blocks {
+        Some(blocks) => blocks,
+        None => !own_pass_passed,
+    }
+}
+
+/// What CoderHelm's own review raised that doesn't hold the merge and isn't
+/// a question or a policy's note: a should-fix note, a suggestion, a request
+/// for a test where none is required. Listed on the pull request as open
+/// items for its reviewer, never a fix round.
+pub fn open_items(findings: &[Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|f| !f.holds_merge() && !about_description(f))
+        .filter(|f| f.note_only.is_none() && f.evidence() != Evidence::Question)
+        .filter(|f| !super::review_severity::pure_style(f))
+        .map(line)
         .collect()
 }
 
@@ -175,16 +202,36 @@ pub fn thread_line(path: &str, line: u64, body: &str) -> String {
 
 /// The description section listing them. Empty when nothing is open (the
 /// section is then removed).
+#[cfg(test)]
 pub fn section(items: &[String]) -> String {
-    if items.is_empty() {
-        return String::new();
+    section_with(items, &[])
+}
+
+/// [`section`] with the review's open items under it ([`open_items`]):
+/// they are listed outside the markers, so they never hold the draft.
+pub fn section_with(items: &[String], notes: &[String]) -> String {
+    let mut out = String::new();
+    if !items.is_empty() {
+        let list: Vec<String> = items.iter().map(|i| format!("- {i}")).collect();
+        out = format!(
+            "{START}\n## Open review findings\nCoderHelm's own review of this pull request found \
+             these. The pull request stays a draft while any of them is listed here:\n{}\n{END}",
+            list.join("\n")
+        );
     }
-    let list: Vec<String> = items.iter().map(|i| format!("- {i}")).collect();
-    format!(
-        "{START}\n## Open review findings\nCoderHelm's own review of this pull request found \
-         these. The pull request stays a draft while any of them is listed here:\n{}\n{END}",
-        list.join("\n")
-    )
+    if !notes.is_empty() {
+        let list: Vec<String> = notes.iter().map(|i| format!("- [ ] {i}")).collect();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!(
+            "## Review notes\nCoderHelm's own review noted these. None is a bug, a security \
+             problem, a failing check or a risk of data loss, so they don't hold the pull \
+             request and CoderHelm runs no fix round on them; its reviewer decides:\n{}",
+            list.join("\n")
+        ));
+    }
+    out
 }
 
 /// The findings a description still lists as open.
@@ -444,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn everything_but_pure_style_is_fixed() {
+    fn only_what_holds_the_merge_is_fixed_and_the_rest_are_open_items() {
         let mut tracked = finding(json!({"title": "Tracked", "category": "bug"}));
         super::super::review_policy::demote(&mut tracked, "tracked");
         let fs = vec![
@@ -466,14 +513,52 @@ mod tests {
             required(&fs, &late),
             vec![
                 "Watermark skips rows (`src/a.rs:3`)".to_string(),
-                // An optional improvement to working code is not style: it
-                // is acted on before the run finishes.
-                "Could cache this (`src/a.rs:3`)".to_string(),
-                "Network might be slow (`src/a.rs:9`)".to_string(),
                 "Late bug (`b.rs`)".to_string(),
             ],
-            "a rename is pure style and stays a note"
+            "only a defect shown by evidence starts a round"
         );
+        // An optional improvement and an unshown concern are open items for
+        // the reviewer; a rename is pure style, a question and a policy's
+        // note are posted as they are.
+        assert_eq!(
+            open_items(&fs),
+            vec![
+                "Could cache this (`src/a.rs:3`)".to_string(),
+                "Network might be slow (`src/a.rs:9`)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_formatting_finding_is_never_required_whatever_its_category() {
+        let f = finding(json!({
+            "title": "Leftover indentation and long lines",
+            "body": "The block keeps its old indentation and two lines run past 120 characters.",
+            "category": "maintainability", "severity": "medium",
+            "basis": "code", "evidence": "verified-defect"
+        }));
+        assert!(!f.holds_merge());
+        assert!(required(std::slice::from_ref(&f), &[]).is_empty());
+        assert!(open_items(&[f]).is_empty(), "formatting is pure style");
+    }
+
+    #[test]
+    fn with_ci_green_only_the_pr_reviewers_hold_starts_a_round() {
+        assert!(!round_after_green(false, Some(false)));
+        assert!(!round_after_green(true, Some(false)));
+        assert!(round_after_green(true, Some(true)));
+        assert!(round_after_green(false, None));
+        assert!(!round_after_green(true, None));
+    }
+
+    #[test]
+    fn open_items_are_listed_outside_the_hold() {
+        let s = section_with(&[], &["Could cache this (`a.rs:3`)".to_string()]);
+        assert!(s.contains("## Review notes"));
+        assert!(hold(&s).is_none(), "{s}");
+        let both = section_with(&["A (`a.rs:1`)".to_string()], &["B (`b.rs:2`)".to_string()]);
+        assert_eq!(listed(&both), vec!["A (`a.rs:1`)".to_string()]);
+        assert!(section_with(&[], &[]).is_empty());
     }
 
     /// The description being behind the code is never a note left for a
