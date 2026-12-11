@@ -1186,3 +1186,216 @@ fn only_a_code_link_makes_a_jira_account_the_viewers_for_ownership() {
     v.jira_method = "code".into();
     assert_eq!(v.proven_jira(), None);
 }
+
+// ── The same person, the same page (invented data: acme, dana-ortiz) ────────
+
+fn open_rec(repo: &str, number: u64, author: &str) -> PrRecord {
+    PrRecord {
+        repo: repo.into(),
+        number,
+        author: author.into(),
+        status: "open".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn whose_pull_requests_go_by_the_record_not_by_the_session_that_asked() {
+    use super::super::foryou_link::{github_of_record, with_github};
+    let mut session = crate::models::Claims {
+        sub: "USER#dana".into(),
+        team_id: "TEAM#acme".into(),
+        email: "dana@example.com".into(),
+        role: "member".into(),
+        github_login: Some("dana-old".into()),
+        aud: "coderhelm-dashboard".into(),
+        exp: 0,
+        iat: 0,
+        support_view: None,
+        custom: None,
+        api_key: None,
+        held: false,
+        via_okta: false,
+        okta_sub: None,
+        entra: None,
+    };
+    // The record holds the login linked since; the session kept the one it
+    // signed in with.
+    let mut item: Item = HashMap::new();
+    item.insert(
+        "github_login".into(),
+        AttributeValue::S("dana-ortiz".into()),
+    );
+    let now = with_github(&session, github_of_record(Some(&item)));
+    assert_eq!(now.github_login.as_deref(), Some("dana-ortiz"));
+    // A record that holds none: the person isn't linked, whatever the
+    // session says.
+    item.insert("github_login".into(), AttributeValue::S("  ".into()));
+    assert_eq!(github_of_record(Some(&item)), Some(None));
+    assert_eq!(with_github(&session, Some(None)).github_login, None);
+    // No record to go by: the session's own login.
+    assert_eq!(github_of_record(None), None);
+    session.github_login = Some("dana-ortiz".into());
+    assert_eq!(
+        with_github(&session, None).github_login.as_deref(),
+        Some("dana-ortiz")
+    );
+}
+
+#[test]
+fn a_page_built_for_another_login_shows_none_of_the_persons_pull_requests_and_says_so() {
+    // The replayed pattern: the records hold Dana's open pull requests; a
+    // page built for the login an older session carried places none of
+    // them, though every read answered.
+    let rows = vec![
+        row(
+            "acme/web",
+            41,
+            "dana-ortiz",
+            "needs_reviewer",
+            "person",
+            &["sam-lee"],
+        ),
+        row(
+            "acme/api",
+            42,
+            "dana-ortiz",
+            "needs_reviewer",
+            "person",
+            &["sam-lee"],
+        ),
+    ];
+    let records = vec![
+        open_rec("acme/web", 41, "dana-ortiz"),
+        open_rec("acme/api", 42, "dana-ortiz"),
+    ];
+    let r = reads();
+    let mut stale = dana();
+    stale.github = Some("dana-old".into());
+    let mut prefs = Prefs::default();
+    let wrong = page(&stale, &rows, &records, &r, &mut prefs);
+    assert_eq!(
+        own_open_unplaced(&records, "dana-old", &wrong, &prefs),
+        0,
+        "dana-old has none open"
+    );
+    assert_eq!(own_open_unplaced(&records, "dana-ortiz", &wrong, &prefs), 2);
+    let right = page(&dana(), &rows, &records, &r, &mut Prefs::default());
+    assert_eq!(own_open_unplaced(&records, "dana-ortiz", &right, &prefs), 0);
+    // One the person marked done is placed on purpose.
+    let mut done = Prefs::default();
+    for k in ["pr:acme/web#41", "pr:acme/api#42"] {
+        done.marks.insert(
+            k.into(),
+            Mark {
+                done_since: "x".into(),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(own_open_unplaced(&records, "dana-ortiz", &wrong, &done), 0);
+}
+
+#[test]
+fn a_read_is_whole_only_when_nothing_failed_was_late_or_is_still_coming() {
+    let ok = vec![json!({"name": "Pull requests", "read": "ok", "detail": ""})];
+    let r = reads();
+    assert!(whole_read(&ok, &r, true, false));
+    assert!(!whole_read(&ok, &r, false, false), "no signals read");
+    assert!(!whole_read(&ok, &r, true, true), "signals still coming");
+    let mut late = ok.clone();
+    late.push(json!({"name": "Repository owners", "read": "failed", "detail": "late"}));
+    assert!(!whole_read(&late, &r, true, false));
+    let mut history = reads();
+    history.sources.push(
+        json!({"name": "Review history", "read": "failed", "detail": "it didn't answer in time"}),
+    );
+    assert!(!whole_read(&ok, &history, true, false));
+    let mut jira = reads();
+    jira.kept.pending = true;
+    assert!(!whole_read(&ok, &jira, true, false));
+    // Off is a true answer (no GitHub linked), not a miss.
+    let off = vec![json!({"name": "Pull requests", "read": "off", "detail": ""})];
+    assert!(whole_read(&off, &r, true, false));
+}
+
+#[test]
+fn the_records_read_says_what_it_could_not_read() {
+    let read = vec![
+        json!({"name": "records", "read": "ok", "detail": ""}),
+        json!({"name": "reviewer", "read": "failed", "detail": "the reviewer's records couldn't be read"}),
+    ];
+    let out = failed_parts_of_prs(&read);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["read"], "failed");
+    assert_eq!(out[0]["name"], "Pull request reviews");
+}
+
+#[test]
+fn a_kept_page_counts_as_whole_only_for_the_same_login_and_while_usable() {
+    let k = |doc: Value, at: i64| foryou_cache::Kept {
+        doc,
+        at,
+        dirty: false,
+    };
+    let whole = json!({"page": {}, "whole": true, "login": "dana-ortiz"});
+    assert!(whole_for(&k(whole.clone(), NOW - 60), "Dana-Ortiz", NOW));
+    assert!(!whole_for(&k(whole.clone(), NOW - 60), "dana-old", NOW));
+    assert!(!whole_for(
+        &k(whole.clone(), NOW - foryou_cache::USABLE_SECS - 1),
+        "dana-ortiz",
+        NOW
+    ));
+    assert!(!whole_for(
+        &k(json!({"whole": false, "login": "dana-ortiz"}), NOW),
+        "dana-ortiz",
+        NOW
+    ));
+    // A page kept before the login was kept with it is another's.
+    assert!(!made_for(&json!({"page": {}}), "dana-ortiz"));
+    assert!(made_for(&whole, "DANA-ORTIZ"));
+}
+
+#[test]
+fn a_suggested_review_is_one_thing_and_never_beside_another_row_for_the_same_pull_request() {
+    let one = |key: String, kind: &str, target: Option<String>| Suggestion {
+        key,
+        kind: kind.into(),
+        target,
+        text: String::new(),
+        action: String::new(),
+        href: None,
+        reason: String::new(),
+        evidence: Vec::new(),
+        effect: String::new(),
+        effort: String::new(),
+        deadline: None,
+        as_of: String::new(),
+        kind_words: String::new(),
+        dismiss_reasons: Vec::new(),
+        back_because: None,
+        basis: String::new(),
+        basis_words: String::new(),
+    };
+    let sug = |pr: &str| one(format!("review:{pr}"), "review", Some(format!("pr:{pr}")));
+    let give = one("give:BOOK-7".into(), "give", None);
+    let mut visible = vec![
+        sug("acme/web#7"),
+        sug("acme/web#7"),
+        sug("acme/api#8"),
+        give,
+    ];
+    let mut rows = vec![
+        json!({"key": "pr:acme/web#7", "suggestion": "review:acme/web#7"}),
+        json!({"key": "pr:acme/web#7", "suggestion": "review:acme/web#7"}),
+        json!({"key": "pr:acme/api#8", "suggestion": "review:acme/api#8"}),
+    ];
+    // acme/api#8 was asked of the person since: it is a review, not a
+    // suggestion.
+    let carried: BTreeSet<String> = ["pr:acme/api#8".to_string()].into();
+    dedupe_suggested(&mut visible, &mut rows, &carried);
+    let keys: Vec<&str> = visible.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, ["review:acme/web#7", "give:BOOK-7"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "pr:acme/web#7");
+}

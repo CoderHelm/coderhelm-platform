@@ -57,6 +57,61 @@ fn get_s(item: &std::collections::HashMap<String, AttributeValue>, k: &str) -> S
         .unwrap_or_default()
 }
 
+/// The longest the person's own record may take to read; past it the
+/// session's copy of their GitHub login is used.
+const RECORD_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The GitHub login a person's record holds now: `Some(None)` when it holds
+/// none (not linked), `None` when there is no record to go by.
+pub fn github_of_record(
+    item: Option<&std::collections::HashMap<String, AttributeValue>>,
+) -> Option<Option<String>> {
+    let item = item?;
+    let login = get_s(item, "github_login");
+    let login = login.trim();
+    Some((!login.is_empty()).then(|| login.to_string()))
+}
+
+/// The session's claims with the person's GitHub login as their record holds
+/// it now. A session keeps the login it signed in with until it ends (a
+/// refresh copies it), so a person who linked or changed their GitHub
+/// account since has sessions that disagree about who they are, and pages
+/// built from them disagree about which pull requests are theirs. Everything
+/// For you builds for a person goes by the record, the same one a connected
+/// app's request is made from. When the record can't be read, the session's
+/// login is used.
+pub async fn with_current_github(state: &AppState, claims: &Claims) -> Claims {
+    if claims.support_view.is_some() || claims.api_key.is_some() {
+        return claims.clone();
+    }
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", s(&claims.team_id))
+        .key("sk", s(&claims.sub))
+        .projection_expression("github_login")
+        .send();
+    let current = match tokio::time::timeout(RECORD_BUDGET, read).await {
+        Ok(Ok(r)) => github_of_record(r.item()),
+        Ok(Err(e)) => {
+            warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "For you: the person's record wasn't read; the session's GitHub login is used");
+            None
+        }
+        Err(_) => None,
+    };
+    with_github(claims, current)
+}
+
+/// Pure: `claims` with the record's GitHub login, when there is a record.
+pub fn with_github(claims: &Claims, current: Option<Option<String>>) -> Claims {
+    let mut out = claims.clone();
+    if let Some(login) = current {
+        out.github_login = login;
+    }
+    out
+}
+
 /// The user part of the session's id (`USER#abc` is `abc`).
 pub fn user_of(claims: &Claims) -> String {
     claims

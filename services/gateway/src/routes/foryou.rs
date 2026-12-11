@@ -840,6 +840,29 @@ fn key_of(what: &str) -> Option<String> {
     super::chat_work_tickets::valid_key(w).then(|| w.to_string())
 }
 
+/// Pure: one review suggestion per pull request, and none for a pull request
+/// another row of the page already carries (`carried`, item keys
+/// `pr:owner/name#n`). The suggested row and the suggestion go together.
+pub fn dedupe_suggested(
+    visible: &mut Vec<Suggestion>,
+    rows: &mut Vec<Value>,
+    carried: &BTreeSet<String>,
+) {
+    let mut seen = BTreeSet::new();
+    visible.retain(|s| {
+        if s.kind != "review" {
+            return true;
+        }
+        let target = s.target.clone().unwrap_or_default();
+        !carried.contains(&target) && seen.insert(target)
+    });
+    let mut seen_rows = BTreeSet::new();
+    rows.retain(|r| {
+        let k = r["key"].as_str().unwrap_or("").to_string();
+        seen.contains(&k) && seen_rows.insert(k)
+    });
+}
+
 /// Everything the page builds from, read and pure.
 pub struct Input<'a> {
     pub viewer: &'a Viewer,
@@ -1649,7 +1672,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         };
         gone.insert(k.clone(), reason);
     }
-    let (visible, withdrawn) = foryou::reconcile(computed, prefs, &gone, now);
+    let (mut visible, withdrawn) = foryou::reconcile(computed, prefs, &gone, now);
 
     // A suggested review sits in the reviews group as its own row.
     for s in visible.iter().filter(|s| s.kind == "review") {
@@ -1673,34 +1696,14 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                 "action": Value::Null,
                 "href": row.url,
                 "suggested": true,
+                // The suggestion this row is (in `suggestions`): one thing,
+                // two views of it, never two things.
+                "suggestion": s.key,
                 "size": row.size.as_ref().map(|s| s.additions + s.deletions).filter(|l| *l > 0).map(|l| json!({"lines": l, "minutes": foryou::review_minutes(l)})),
                 "pr": {"repo": row.repo, "number": row.number},
             }));
         }
     }
-
-    let summary = {
-        let gives: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "give").collect();
-        let reviews: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "review").collect();
-        let mut kinds = Vec::new();
-        if !gives.is_empty() {
-            kinds.push(json!({"kind": "give", "count": gives.len(), "text": format!("{} {} CoderHelm can take", gives.len(), if gives.len() == 1 { "ticket" } else { "tickets" })}));
-        }
-        if !reviews.is_empty() {
-            let when = if sprint_end_at > now {
-                format!(" before {}", weekday(sprint_end_at))
-            } else {
-                String::new()
-            };
-            kinds.push(json!({"kind": "review", "count": reviews.len(), "text": format!("{} {}{when}", reviews.len(), if reviews.len() == 1 { "review" } else { "reviews" })}));
-        }
-        json!({
-            "count": visible.len(),
-            "kinds": kinds,
-            "top": visible.iter().take(foryou::MAX_SUMMARY).map(|s| json!({"key": s.key, "text": s.text, "reason": s.reason})).collect::<Vec<_>>(),
-            "batch": (gives.len() > 1).then(|| json!({"kind": "give", "keys": gives.iter().map(|s| s.key.trim_start_matches("give:").to_string()).collect::<Vec<_>>(), "text": format!("Give {} to CoderHelm", if gives.len() == 2 { "both".to_string() } else { gives.len().to_string() })})),
-        })
-    };
 
     // Order within groups: oldest wait first.
     let by_since = |a: &Value, b: &Value| {
@@ -1817,6 +1820,38 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
     for list in [&mut fix_list, &mut reviews_list, &mut returned, &mut asks] {
         list.sort_by(by_since);
     }
+    // A pull request is suggested for review only while nothing else on the
+    // page carries it (a review asked of you, a signal, your own): the
+    // suggestion and its row go together.
+    let carried: BTreeSet<String> = [&fix_list, &reviews_list, &returned, &asks, &waiting]
+        .iter()
+        .flat_map(|l| l.iter())
+        .filter_map(|i| i["key"].as_str().map(str::to_string))
+        .collect();
+    dedupe_suggested(&mut visible, &mut suggested_rows, &carried);
+    let summary = {
+        let gives: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "give").collect();
+        let reviews: Vec<&Suggestion> = visible.iter().filter(|s| s.kind == "review").collect();
+        let mut kinds = Vec::new();
+        if !gives.is_empty() {
+            kinds.push(json!({"kind": "give", "count": gives.len(), "text": format!("{} {} CoderHelm can take", gives.len(), if gives.len() == 1 { "ticket" } else { "tickets" })}));
+        }
+        if !reviews.is_empty() {
+            let when = if sprint_end_at > now {
+                format!(" before {}", weekday(sprint_end_at))
+            } else {
+                String::new()
+            };
+            kinds.push(json!({"kind": "review", "count": reviews.len(), "text": format!("{} {}{when}", reviews.len(), if reviews.len() == 1 { "review" } else { "reviews" })}));
+        }
+        json!({
+            "count": visible.len(),
+            "kinds": kinds,
+            "top": visible.iter().take(foryou::MAX_SUMMARY).map(|s| json!({"key": s.key, "text": s.text, "reason": s.reason})).collect::<Vec<_>>(),
+            "batch": (gives.len() > 1).then(|| json!({"kind": "give", "keys": gives.iter().map(|s| s.key.trim_start_matches("give:").to_string()).collect::<Vec<_>>(), "text": format!("Give {} to CoderHelm", if gives.len() == 2 { "both".to_string() } else { gives.len().to_string() })})),
+        })
+    };
+
     let need_count = fix_list.len() + reviews_list.len() + returned.len() + asks.len();
     let oldest = fix_list
         .iter()
@@ -2012,12 +2047,25 @@ pub async fn get_for_you(
     // only ever computed inline for the very first load, for `?fresh=1` (the
     // page asked for it after painting), or after the person changed their
     // own settings.
+    // Who the person is on GitHub now, from their record: every session of
+    // theirs gets the same page (`foryou_link::with_current_github`).
+    let (claims, kept, (_, v)) = tokio::join!(
+        super::foryou_link::with_current_github(&state, &claims),
+        async {
+            if fresh {
+                None
+            } else {
+                foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, &user).await
+            }
+        },
+        read_prefs(&state, team, &user),
+    );
+    let login = claims.github_login.clone().unwrap_or_default();
     if !fresh {
-        let kept = foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, &user)
-            .await
-            .filter(|k| k.usable(t));
+        // A page made for another GitHub login than the person's now (a
+        // session from before they linked or changed it) is made again.
+        let kept = kept.filter(|k| k.usable(t) && made_for(&k.doc, &login));
         if let Some(k) = kept {
-            let (_, v) = read_prefs(&state, team, &user).await;
             if k.doc["prefs_v"].as_i64() == v {
                 if !k.fresh(t) {
                     refresh_page_in_background(&state, &claims);
@@ -2055,6 +2103,118 @@ fn version_of(out: &Value) -> String {
     h.iter().take(10).map(|b| format!("{b:02x}")).collect()
 }
 
+/// What the records' own read says it couldn't read, as the page's sources.
+pub fn failed_parts_of_prs(read: &[Value]) -> Vec<Value> {
+    read.iter()
+        .filter(|s| s["read"] == "failed")
+        .map(|s| {
+            json!({
+                "name": "Pull request reviews",
+                "read": "failed",
+                "detail": s["detail"].as_str().unwrap_or("it couldn't be read"),
+            })
+        })
+        .collect()
+}
+
+/// Pure: whether everything a page rests on was read: no source failed or
+/// was late, the signals were read (kept ones count), and nothing was still
+/// being read for the person for the first time.
+pub fn whole_read(
+    sources: &[Value],
+    reads: &Reads,
+    signals_read: bool,
+    signals_pending: bool,
+) -> bool {
+    let failed = |s: &Value| s["read"] == "failed";
+    !sources.iter().any(failed)
+        && !reads.sources.iter().any(failed)
+        && !reads.kept.pending
+        && signals_read
+        && !signals_pending
+}
+
+/// Pure: how many of the person's open pull requests the records hold that
+/// the built page shows nowhere (needs, waiting, later, a signal's line under
+/// waiting). Only "all of them" counts: one the person marked done, or one a
+/// red main folds into a single line, is placed on purpose.
+pub fn own_open_unplaced(
+    records: &[common::pr_record::PrRecord],
+    login: &str,
+    out: &Value,
+    prefs: &Prefs,
+) -> usize {
+    if login.is_empty() {
+        return 0;
+    }
+    let me = |w: &str| w.trim_start_matches('@').eq_ignore_ascii_case(login);
+    let own: Vec<String> = records
+        .iter()
+        .filter(|r| r.is_open() && me(&r.author))
+        .map(|r| format!("pr:{}#{}", r.repo, r.number))
+        .filter(|k| {
+            // Marked done (for what it showed then) is placed on purpose.
+            prefs.marks.get(k).is_none_or(|m| m.done_since.is_empty())
+        })
+        .collect();
+    if own.is_empty() {
+        return 0;
+    }
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    let mut take = |list: &Value| {
+        for i in list.as_array().into_iter().flatten() {
+            if let Some(k) = i["key"].as_str() {
+                shown.insert(k.to_string());
+            }
+        }
+    };
+    if let Some(needs) = out["needs"].as_object() {
+        for list in needs.values() {
+            take(list);
+        }
+    }
+    take(&out["waiting"]);
+    take(&out["later"]);
+    take(&out["working"]);
+    let folded = out["waiting_summary"]
+        .as_array()
+        .is_some_and(|l| !l.is_empty());
+    if folded || own.iter().any(|k| shown.contains(k)) {
+        0
+    } else {
+        own.len()
+    }
+}
+
+/// Pure: whether a kept page is a whole read made for this person as they
+/// are now (their GitHub login), and still usable.
+pub fn whole_for(k: &foryou_cache::Kept, login: &str, now: i64) -> bool {
+    k.usable(now)
+        && k.doc["whole"] == true
+        && k.doc["login"].as_str() == Some(login.to_ascii_lowercase().as_str())
+}
+
+/// Pure: whether a kept page was made for the person's GitHub login as it is
+/// now. A page from before the login was kept with it counts as another's.
+pub fn made_for(doc: &Value, login: &str) -> bool {
+    doc["login"].as_str() == Some(login.to_ascii_lowercase().as_str())
+}
+
+/// The names of what a page missed, for the log.
+fn missing_words(out: &Value) -> String {
+    let mut v: Vec<String> = out["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["read"] == "failed")
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    if out["kept"]["signals_pending"] == true {
+        v.push("signals".into());
+    }
+    v.join(",")
+}
+
 /// Makes the person's page again off the request's path and keeps it.
 fn refresh_page_in_background(state: &Arc<AppState>, claims: &Claims) {
     let (state, claims) = (state.clone(), claims.clone());
@@ -2071,7 +2231,9 @@ async fn compute_page(
     fresh: bool,
 ) -> Result<Value, StatusCode> {
     let state = state.clone();
-    let claims = claims.clone();
+    // Whose pull requests are whose goes by the person's record, never by
+    // the session that happened to ask (`with_current_github`).
+    let claims = super::foryou_link::with_current_github(&state, claims).await;
     let user = user_of(&claims);
     let steps = Steps::default();
     let whole = Instant::now();
@@ -2124,12 +2286,16 @@ async fn compute_page(
     );
     let t = now();
     let (rows, records, mut sources) = match prs {
-        Ok((data, _)) => {
+        Ok((data, read)) => {
             let viewer = claims.github_login.as_deref();
+            let mut sources = vec![json!({"name": "Pull requests", "read": "ok", "detail": ""})];
+            // What the records' own read couldn't read (the reviewer's work)
+            // is said, not passed off as read.
+            sources.extend(failed_parts_of_prs(&read));
             (
                 common::pr_view::rows(&claims.team_id, &data.0, &data.1, viewer, t),
                 common::pr_view::records_of(&claims.team_id, &data.0),
-                vec![json!({"name": "Pull requests", "read": "ok", "detail": ""})],
+                sources,
             )
         }
         Err(_) => (
@@ -2200,6 +2366,8 @@ async fn compute_page(
     );
     let signals_pending = gathered.as_ref().is_some_and(|g| g.pending);
     let signals_as_of = gathered.as_ref().and_then(|g| g.as_of);
+    let login = claims.github_login.clone().unwrap_or_default();
+    let read_whole = whole_read(&sources, &reads, gathered.is_some(), signals_pending);
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();
@@ -2220,10 +2388,25 @@ async fn compute_page(
             },
             &mut prefs,
         );
-        if let Some(list) = out["sources"].as_array_mut() {
-            list.append(&mut sources);
+        let mut sources = sources.clone();
+        // The person's open pull requests that the records hold and the page
+        // shows none of: the read is not whole, and says so.
+        let unplaced = own_open_unplaced(&records, &login, &out, &before);
+        if unplaced > 0 {
+            sources.push(json!({
+                "name": "Your pull requests",
+                "read": "failed",
+                "detail": format!("{unplaced} of your open pull requests couldn't be placed on this read; it is read again"),
+            }));
         }
-        let kept_v = if prefs == before {
+        let complete = read_whole && unplaced == 0;
+        if let Some(list) = out["sources"].as_array_mut() {
+            list.extend(sources);
+        }
+        // A read that missed something never moves the suggestions'
+        // lifecycle: a suggestion only missing from a short read is not
+        // withdrawn.
+        let kept_v = if prefs == before || !complete {
             v
         } else {
             prefs.tidy(t);
@@ -2241,12 +2424,40 @@ async fn compute_page(
         out["kept"]["signals_as_of"] = json!(signals_as_of.and_then(iso));
         let version = version_of(&out);
         out["version"] = json!(version);
+        // ...and never replaces a whole read kept for the same person: the
+        // asker is shown that one, with its age, and the next look reads
+        // again.
+        if !complete {
+            let kept = foryou_cache::get(&state, &claims.team_id, foryou_cache::KIND_PAGE, &user)
+                .await
+                .filter(|k| whole_for(k, &login, t));
+            if let Some(k) = kept {
+                warn!(
+                    missing = %missing_words(&out),
+                    "For you: a read that missed something was not kept over the whole one"
+                );
+                let mut page = k.doc["page"].clone();
+                if page.is_object() && k.doc["prefs_v"].as_i64() == kept_v {
+                    page["version"] = k.doc["version"].clone();
+                    page["kept"]["page_as_of"] = json!(iso(k.at));
+                    page["kept"]["page_stale"] = json!(true);
+                    return Ok(page);
+                }
+                return Ok(out);
+            }
+        }
         foryou_cache::put(
             &state,
             &claims.team_id,
             foryou_cache::KIND_PAGE,
             &user,
-            &json!({"page": out, "version": version, "prefs_v": kept_v}),
+            &json!({
+                "page": out,
+                "version": version,
+                "prefs_v": kept_v,
+                "login": login.to_ascii_lowercase(),
+                "whole": complete,
+            }),
         )
         .await;
         return Ok(out);
@@ -2261,6 +2472,7 @@ const STUCK_COLD_WAIT: Duration = Duration::from_millis(900);
 
 /// Reads Navigator's stuck work for the person and keeps it.
 async fn make_stuck(state: &Arc<AppState>, claims: &Claims, fresh: bool) -> Vec<Value> {
+    let claims = &super::foryou_link::with_current_github(state, claims).await;
     let login = claims.github_login.clone().unwrap_or_default();
     let list = super::course::stuck_for_foryou(state, claims, fresh).await;
     let rows = foryou_signals::course_items(&login, &list, &[]);

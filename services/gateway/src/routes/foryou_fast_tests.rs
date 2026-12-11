@@ -795,3 +795,115 @@ async fn a_webhook_marks_the_kept_signals_and_page_old() {
         assert!(k.dirty && !k.fresh(t) && k.usable(t), "{kind}");
     }
 }
+
+/// The replayed pattern (invented data): a whole page is kept for Dana; a
+/// read that misses something (here the signals, not read yet) answers
+/// with the whole one and leaves it kept, instead of replacing it with a
+/// page that lacks what it couldn't read.
+#[tokio::test]
+async fn a_read_that_missed_something_never_replaces_the_whole_page_kept() {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state_all_tables(&f.url);
+    let team = "TEAM#whole";
+    let whole = json!({
+        "page": {
+            "needs": {"returned": [{"key": "pr:acme/web#41", "kind": "ready_to_merge"}]},
+            "sources": [{"name": "Pull requests", "read": "ok", "detail": ""}],
+            "kept": {},
+        },
+        "version": "v-whole",
+        "prefs_v": null,
+        "login": "dana-ortiz",
+        "whole": true,
+    });
+    foryou_cache::put(&state, team, foryou_cache::KIND_PAGE, "dana", &whole).await;
+    let r = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims(team)),
+        Query(ForYouQuery {
+            fresh: Some("1".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v = body_of(r).await;
+    assert_eq!(v["version"], "v-whole", "the whole page answers");
+    assert_eq!(v["needs"]["returned"][0]["key"], "pr:acme/web#41");
+    assert_eq!(v["kept"]["page_stale"], true, "shown with its age");
+    let kept = foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, "dana")
+        .await
+        .unwrap();
+    assert_eq!(kept.doc["version"], "v-whole", "and stays kept");
+    // Once the signals are read, a whole read replaces it.
+    foryou_cache::put(
+        &state,
+        team,
+        foryou_cache::KIND_SIG,
+        "dana",
+        &kept_signals_doc(),
+    )
+    .await;
+    let r = foryou::get_for_you(
+        State(state.clone()),
+        Extension(claims(team)),
+        Query(ForYouQuery {
+            fresh: Some("1".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v = body_of(r).await;
+    assert_ne!(v["version"], "v-whole", "{} {}", v["sources"], v["kept"]);
+    let kept = foryou_cache::get(&state, team, foryou_cache::KIND_PAGE, "dana")
+        .await
+        .unwrap();
+    assert_eq!(kept.doc["whole"], true);
+    assert_eq!(kept.doc["login"], "dana-ortiz");
+}
+
+/// Two sessions of the same person, one from before they linked the GitHub
+/// account they use now: both get the page made for the record's login,
+/// and a page kept for the other login is never served to either.
+#[tokio::test]
+async fn every_session_of_one_person_gets_the_page_for_their_login_now() {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let f = fake_aws::start().await;
+    let state = fake_aws::state(&f.url);
+    let team = "TEAM#who";
+    state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.users_table_name)
+        .item("pk", A::S(team.into()))
+        .item("sk", A::S("USER#dana".into()))
+        .item("github_login", A::S("dana-ortiz".into()))
+        .send()
+        .await
+        .unwrap();
+    // A page kept for the login an older session carried.
+    foryou_cache::put(
+        &state,
+        team,
+        foryou_cache::KIND_PAGE,
+        "dana",
+        &json!({"page": {"viewer": {"github": "dana-old"}, "kept": {}}, "version": "v-old", "prefs_v": null, "login": "dana-old", "whole": true}),
+    )
+    .await;
+    let mut old = claims(team);
+    old.github_login = Some("dana-old".into());
+    for c in [old, claims(team)] {
+        let r = foryou::get_for_you(
+            State(state.clone()),
+            Extension(c),
+            Query(ForYouQuery::default()),
+        )
+        .await
+        .unwrap();
+        let v = body_of(r).await;
+        assert_ne!(v["version"], "v-old");
+        assert_eq!(v["viewer"]["github"], "dana-ortiz");
+        assert_eq!(v["accounts"]["github"]["login"], "dana-ortiz");
+    }
+}
