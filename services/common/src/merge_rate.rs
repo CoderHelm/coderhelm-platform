@@ -38,6 +38,8 @@ pub const MIN_FINISHED: usize = 10;
 const BURST: usize = 5;
 /// Most closed pull requests listed (the newest).
 const MAX_LISTED: usize = 300;
+/// Most merged pull requests listed (the newest).
+const MAX_MERGED_LISTED: usize = 50;
 
 /// The rule, in the one line shown under the rate.
 pub const RULE: &str = "Merged out of merged and dropped. Dropped means closed without merging while people were still working on it. Cleaned up means nobody had touched it for two weeks. Replaced means the same work merged through another pull request. Open pull requests aren't counted.";
@@ -403,6 +405,24 @@ pub fn report(closed: &[Closed], keep: impl Fn(&str) -> bool, now: i64) -> Value
             })
         })
         .collect();
+    let mut merged: Vec<&&Closed> = cur.iter().filter(|c| c.fate == Fate::Merged).collect();
+    merged.sort_by_key(|c| std::cmp::Reverse(c.pr.merged_at));
+    let merged_list: Vec<Value> = merged
+        .iter()
+        .take(MAX_MERGED_LISTED)
+        .map(|c| {
+            json!({
+                "key": format!("{}#{}", c.pr.repo, c.pr.number),
+                "repo": c.pr.repo,
+                "number": c.pr.number,
+                "title": c.pr.title,
+                "url": format!("https://github.com/{}/pull/{}", c.pr.repo, c.pr.number),
+                "secs": c.pr.cycle_secs(),
+                "author_type": c.pr.author_type,
+                "merged_at": rfc3339(c.pr.merged_at),
+            })
+        })
+        .collect();
     json!({
         "days": days,
         "now": now_t.json(),
@@ -418,6 +438,7 @@ pub fn report(closed: &[Closed], keep: impl Fn(&str) -> bool, now: i64) -> Value
         "burst": burst,
         "rule": RULE,
         "closed": list,
+        "merged_prs": merged_list,
     })
 }
 
@@ -445,6 +466,36 @@ mod tests {
 
     fn fate_of(v: &[Closed], n: u64) -> Fate {
         v.iter().find(|c| c.pr.number == n).unwrap().fate
+    }
+
+    #[test]
+    fn the_merged_ones_are_listed_newest_first_with_how_long_they_took() {
+        let mut hist: Vec<History> = (1..=60)
+            .map(|n| pr(n, "Merge me", 20, 1 + (n as i64 % 25), true))
+            .collect();
+        hist[0].ready_at = hist[0].merged_at - 5 * 3_600;
+        let r = report(&fates(&hist, &CleanUps::new()), |_| true, NOW);
+        let list = r["merged_prs"].as_array().unwrap();
+        assert_eq!(list.len(), MAX_MERGED_LISTED);
+        let at: Vec<&str> = list
+            .iter()
+            .map(|p| p["merged_at"].as_str().unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] >= w[1]), "newest first");
+        let first = list.iter().find(|p| p["number"] == 1).unwrap();
+        assert_eq!(
+            first,
+            &json!({
+                "key": "acme/web#1",
+                "repo": "acme/web",
+                "number": 1,
+                "title": "Merge me",
+                "url": "https://github.com/acme/web/pull/1",
+                "secs": 5 * 3_600,
+                "author_type": "person",
+                "merged_at": rfc3339(NOW - 2 * DAY),
+            })
+        );
     }
 
     #[test]
