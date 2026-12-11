@@ -47,14 +47,23 @@ impl Finding {
         matches!(self, Finding::Held | Finding::Outranked)
     }
 
+    /// Whether something happened to the change: a revert, an incident or a
+    /// close. Only these are emailed; a second reading that disagreed, with
+    /// nothing since, stays on the Learning page.
+    pub fn went_wrong(self) -> bool {
+        matches!(
+            self,
+            Finding::Reverted | Finding::Incident | Finding::Closed
+        )
+    }
+
     /// The verb a headline uses ("was reverted").
     fn verb(self) -> &'static str {
         match self {
             Finding::Reverted => "was reverted",
             Finding::Incident => "caused an incident",
             Finding::Closed => "was closed as wrong",
-            Finding::Disagreed => "was questioned by a second look",
-            Finding::Held | Finding::Outranked => "was fine",
+            Finding::Held | Finding::Outranked | Finding::Disagreed => "was fine",
         }
     }
 }
@@ -145,10 +154,7 @@ pub fn note(it: &Item) -> String {
         Finding::Reverted => format!("Reverted{on}."),
         Finding::Incident => format!("An incident was tied to it{on}."),
         Finding::Closed => format!("Closed as wrong{on}."),
-        Finding::Disagreed => {
-            "A second look didn't find the value CoderHelm counted for it, and nothing since has settled it.".to_string()
-        }
-        Finding::Held | Finding::Outranked => String::new(),
+        Finding::Held | Finding::Outranked | Finding::Disagreed => String::new(),
     }
 }
 
@@ -209,14 +215,16 @@ pub fn weekly(
     items: &[Item],
     board_link: &str,
 ) -> Option<(&'static str, Map<String, Value>)> {
-    let problems: Vec<&Item> = items.iter().filter(|i| !i.finding.held()).collect();
+    let problems: Vec<&Item> = items.iter().filter(|i| i.finding.went_wrong()).collect();
     let frozen = freeze.frozen && hold_starts;
     if d.checked == 0 || (problems.is_empty() && !frozen) {
         return None;
     }
     // The counts are the check's own totals, never the sample's: a week with
     // more problems than the list names still says so.
-    let bad = (d.disagreed + d.contradicted).max(problems.len() as u64);
+    // Only what happened to a change counts as wrong here: a second reading
+    // that disagreed is not something a person has to know about.
+    let bad = d.contradicted.max(problems.len() as u64);
     let fine = d.checked.saturating_sub(bad);
     let mut m = Map::new();
     m.insert("team".into(), json!(clip(team, 80)));
@@ -280,7 +288,7 @@ pub fn freeze_reason(d: &Drift) -> String {
     let bad = d.disagreed + d.contradicted;
     let noun = if d.checked == 1 { "change" } else { "changes" };
     format!(
-        "{bad} of the {} {noun} CoderHelm checked lately went wrong, more than it allows itself.",
+        "{bad} of the {} {noun} CoderHelm checked lately fell short, more than it allows itself.",
         d.checked
     )
 }
@@ -438,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn several_problems_each_get_a_card_and_the_button_lists_them() {
+    fn several_problems_each_get_a_card_and_a_second_reading_is_left_out() {
         let mut d = drift(14, 2);
         d.disagreed = 1;
         let items = vec![
@@ -461,19 +469,35 @@ mod tests {
         )
         .unwrap();
         let r = relayed(template, &p);
-        assert_eq!(r.subject, "Acme CoderHelm: 3 changes went wrong this week");
+        assert_eq!(r.subject, "Acme CoderHelm: 2 changes went wrong this week");
         assert!(
-            r.text.starts_with("3 changes went wrong\nAcme"),
+            r.text.starts_with("2 changes went wrong\nAcme"),
             "{}",
             r.text
         );
+        // A second reading that disagreed, with nothing since, is not
+        // something that went wrong: no card, no words about it.
+        assert!(!r.text.contains("Rename the cart total"), "{}", r.text);
+        assert!(!r.text.to_lowercase().contains("second look"), "{}", r.text);
         assert!(r.text.contains("An incident was tied to it on Dec 9."));
         assert!(r
             .text
             .contains("Review these changes: https://helm.example.org/learning/"));
         // Each card has its own run link.
-        assert_eq!(r.html.matches(">Open the run<").count(), 3, "{}", r.html);
-        assert!(r.text.contains("The other 11 checked were fine."));
+        assert_eq!(r.html.matches(">Open the run<").count(), 2, "{}", r.html);
+        assert!(
+            r.text.contains("The other 12 checked were fine."),
+            "{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn a_week_with_only_a_second_reading_against_sends_nothing() {
+        let mut d = drift(12, 0);
+        d.disagreed = 2;
+        let items = vec![item(9, "Rename the cart total", Finding::Disagreed)];
+        assert!(weekly("Acme", &d, &Freeze::default(), false, &items, APP).is_none());
     }
 
     #[test]
@@ -523,7 +547,7 @@ mod tests {
         );
         let why = r
             .text
-            .find("9 of the 24 changes CoderHelm checked lately went wrong")
+            .find("9 of the 24 changes CoderHelm checked lately fell short")
             .unwrap();
         assert!(why < r.text.find("#7 Drop the old cache key").unwrap());
         assert!(r

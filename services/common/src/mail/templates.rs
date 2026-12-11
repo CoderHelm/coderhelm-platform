@@ -291,19 +291,17 @@ const CHECK_PROBLEMS: Problems = Problems {
         ("reverted", "Reverted"),
         ("incident", "Caused an incident"),
         ("closed", "Closed as wrong"),
-        ("disagreed", "A second look disagreed"),
     ],
     did: &[
         ("reverted", "CoderHelm counted it against itself and lowered its own budget for this kind of change. It will learn from the revert."),
         ("incident", "CoderHelm counted it against itself and lowered its own budget for this kind of change. It will learn from the incident."),
         ("closed", "CoderHelm counted it against itself and lowered its own budget for this kind of change."),
-        ("disagreed", "CoderHelm counts it as a miss. Enough misses put every agent back on its standard budget."),
     ],
     fine: "held",
 };
 
 /// What leads the weekly check: the one kind of problem, or several.
-pub const CHECK_LEAD: &[&str] = &["reverted", "incident", "closed", "disagreed", "several"];
+pub const CHECK_LEAD: &[&str] = &["reverted", "incident", "closed", "several"];
 
 /// How many results the weekly check lists by name.
 pub const CHECK_MAX: usize = 8;
@@ -534,14 +532,12 @@ pub const TEMPLATES: &[Template] = &[
             ("reverted", "a change was reverted (#{lead_pr})"),
             ("incident", "a change caused an incident (#{lead_pr})"),
             ("closed", "a change was closed as wrong (#{lead_pr})"),
-            ("disagreed", "a second look disagreed with a change (#{lead_pr})"),
             ("several", "{bad} changes went wrong this week"),
         ],
         own_subjects: &[
             ("reverted", "A CoderHelm change was reverted: {chk1_title}"),
             ("incident", "A CoderHelm change caused an incident: {chk1_title}"),
             ("closed", "A CoderHelm change was closed as wrong: {chk1_title}"),
-            ("disagreed", "A second look disagreed with a CoderHelm change: {chk1_title}"),
             ("several", "{bad} CoderHelm changes went wrong this week"),
         ],
         params: check_params!("1", "2", "3", "4", "5", "6", "7", "8"),
@@ -553,7 +549,6 @@ pub const TEMPLATES: &[Template] = &[
                     ("reverted", &[Part::Title("A change was reverted", "{team}")]),
                     ("incident", &[Part::Title("A change caused an incident", "{team}")]),
                     ("closed", &[Part::Title("A change was closed as wrong", "{team}")]),
-                    ("disagreed", &[Part::Title("A second look disagreed with a change", "{team}")]),
                     ("several", &[Part::Title("{bad} changes went wrong", "{team}")]),
                     ("*", &[Part::Title("This week's check of CoderHelm's changes", "{team}")]),
                 ],

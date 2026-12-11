@@ -1206,7 +1206,7 @@ async fn email_admins(
     let mut items = Vec::new();
     for r in audit::weekly_sample(&checked)
         .iter()
-        .filter(|r| !audit_mail::finding_of(r).held())
+        .filter(|r| audit_mail::finding_of(r).went_wrong())
         .take(common::mail::templates::CHECK_MAX)
     {
         items.push(item_of(state, team, app, r, events).await);
