@@ -550,6 +550,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "graph::update_config",
             "graph::rebuild",
             "app_map::rebuild",
+            "app_map::get_settings",
+            "app_map::put_settings",
             "infrastructure::refresh_infrastructure",
             "infrastructure::refresh_repo_infrastructure",
             // A repository's preview access (see routes::preview_access).
@@ -877,11 +879,17 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "budget",
-        label: "Set the monthly token limit",
+        label: "Set the monthly token limit and the daily limits on automatic work",
 
-        short_label: "Set the token limit",
+        short_label: "Set the token limits",
         min_role: "admin",
-        handlers: &["api::update_budget", "usage_where::get_spend", "usage_where::put_watch"],
+        handlers: &[
+            "api::update_budget",
+            "usage_where::get_spend",
+            "usage_where::put_watch",
+            "usage_where::get_daily_limits",
+            "usage_where::put_daily_limits",
+        ],
     },
     Capability {
         key: "support",

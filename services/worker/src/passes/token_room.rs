@@ -12,7 +12,9 @@
 //! - [`wake_team`]: the limit's wake (`run_wake::wake_limit_waits`, from the
 //!   15-minute sweep, the month's turn at 00:00 UTC on the 1st, and a saved
 //!   limit) starts the waiting runs in place, runs paused half way first,
-//!   new runs while room is left. Runs an older release stopped on the
+//!   new runs while room is left. A run a daily limit paused goes on once
+//!   the check before each call lets its feature work again: the day
+//!   turned, or an admin resumed it or changed the limit. Runs an older release stopped on the
 //!   limit as "an error it doesn't know how to repair" are found by their
 //!   stored words ([`is_token_wait`]) and go on the same way.
 
@@ -314,8 +316,34 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
     }
 }
 
+/// The feature a daily limit's pause holds, from the name it gives (the
+/// team's limit holds every feature: ticket runs stand for it).
+pub fn day_feature(p: &Pause) -> &'static str {
+    common::usage::feature::LABELS
+        .iter()
+        .find(|(_, label)| *label == p.limit)
+        .map(|(k, _)| *k)
+        .unwrap_or(common::usage::feature::RUN)
+}
+
+/// Whether the waiting run `item` was paused by a daily limit.
+pub fn day_pause(item: &Item) -> Option<Pause> {
+    pause_of(item).filter(|p| p.kind == PauseKind::DailyLimit)
+}
+
 /// What woke the team's runs, said on each run's page.
 pub fn wake_reason(waiting: &[&Item], now: chrono::DateTime<chrono::Utc>) -> &'static str {
+    if waiting.iter().all(|i| day_pause(i).is_some()) {
+        return if waiting
+            .iter()
+            .filter_map(|i| day_pause(i))
+            .any(|p| p.month_turned(now))
+        {
+            "the day turned and its daily limit started again"
+        } else {
+            "its daily limit allowed its work again"
+        };
+    }
     let turned = waiting
         .iter()
         .filter_map(|i| pause_of(i))
@@ -336,6 +364,28 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, waiting: &[&Item]) ->
     let Some((limits, month)) = limits_and_month(state, team_id).await else {
         return 0;
     };
+    // Runs a daily limit paused wait until the check before each call lets
+    // their feature work again; the month's limit still holds them too.
+    let mut held: Vec<&str> = Vec::new();
+    for i in waiting {
+        if let Some(p) = day_pause(i) {
+            let f = day_feature(&p);
+            if limits.reached(&month).is_some()
+                || common::usage::feature_refusal(team_id, f).await.is_some()
+            {
+                held.push(s(i, "run_id"));
+            }
+        }
+    }
+    let waiting: Vec<&Item> = waiting
+        .iter()
+        .copied()
+        .filter(|i| !held.contains(&s(i, "run_id")))
+        .collect();
+    if waiting.is_empty() {
+        return 0;
+    }
+    let waiting = waiting.as_slice();
     let history = history(state, team_id).await;
     let reads: Vec<Waiting> = waiting.iter().map(|i| waiting_of(i)).collect();
     let order = tr::plan_wakes(&limits, &month, &history, &reads, MAX_WOKEN);
@@ -398,6 +448,60 @@ mod tests {
             ),
         ]);
         assert!(!is_token_wait(&done));
+    }
+
+    #[test]
+    fn a_run_a_daily_limit_paused_waits_for_the_day_and_names_its_feature() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T15:20:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let why = format!(
+            "Implement failed: {}",
+            common::token_watch::refusal_text("PR follow-ups", 12.0)
+        );
+        let needs = common::run_recovery::usage_limit_at(&why, now);
+        let p = needs
+            .pause
+            .clone()
+            .expect("a typed pause, never an unknown error");
+        assert_eq!(p.kind, PauseKind::DailyLimit);
+        assert_eq!(p.resumes_at, "2026-12-11T00:00:00+00:00");
+        assert!(
+            p.line
+                .contains("PR follow-ups reached its daily limit of $12.00"),
+            "{}",
+            p.line
+        );
+        assert!(p.line.contains("Dec 11, 00:00 UTC"), "{}", p.line);
+        assert_eq!(day_feature(&p), "feedback");
+        // The team's limit holds every feature: ticket runs stand for it.
+        let team = common::run_recovery::usage_limit_at(
+            &common::token_watch::refusal_text("The team's automatic work", 90.0),
+            now,
+        );
+        assert_eq!(day_feature(team.pause.as_ref().unwrap()), "run");
+        // The run waits on it, and was under way.
+        let wait = WaitingOn {
+            action: p.line.clone(),
+            handback: "usage_limit".into(),
+            pause: Some(p),
+            since: "2026-12-10T15:20:00Z".into(),
+            ..Default::default()
+        };
+        let mut i = item(&[("status", "needs_input"), ("run_id", "01D")]);
+        i.insert(common::run_wait::FIELD_WAITING_ON.into(), wait.to_attr());
+        assert!(is_token_wait(&i));
+        assert!(waiting_of(&i).mid_run);
+        assert!(day_pause(&i).is_some());
+        let tomorrow = now + chrono::Duration::hours(9);
+        assert_eq!(
+            wake_reason(&[&i], tomorrow),
+            "the day turned and its daily limit started again"
+        );
+        assert_eq!(
+            wake_reason(&[&i], now),
+            "its daily limit allowed its work again"
+        );
     }
 
     #[test]

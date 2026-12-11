@@ -201,6 +201,215 @@ pub struct Status {
     /// ([`unread_line`] words it for the page).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<String>,
+    /// The first default-branch push since the last build was asked for
+    /// (unix seconds, 0: none waits), and the latest one. Pushes close
+    /// together are one rebuild ([`settle`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting_since: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pushed_at: i64,
+    /// The one chain of settle messages that may start the rebuild: a
+    /// message of another is dropped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub settle: String,
+    /// Why a daily limit holds the map's work (empty: none does), and until
+    /// when (unix seconds): the page says both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held_until: i64,
+    /// What the running build has spent so far (millionths of a dollar).
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub spent_micros: u64,
+    /// The builds of the last [`HISTORY_DAYS`] days, oldest first: what
+    /// each cost, for the App map's settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<BuildRun>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+fn is_zero_u(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Days of builds the status keeps.
+pub const HISTORY_DAYS: i64 = 8;
+/// Most builds the status keeps.
+pub const HISTORY_MAX: usize = 200;
+
+/// One build that ended: when it was asked for and ended, how, and what its
+/// model calls cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRun {
+    pub started: i64,
+    pub ended: i64,
+    /// `ready`, `failed` or `held`.
+    pub state: String,
+    /// Millionths of a dollar.
+    pub micros: u64,
+}
+
+impl BuildRun {
+    pub fn usd(&self) -> f64 {
+        self.micros as f64 / 1e6
+    }
+}
+
+/// The status with the build that just ended kept in its history (older
+/// than [`HISTORY_DAYS`] dropped).
+pub fn keep_run(mut s: Status, state: &str, now: i64) -> Status {
+    s.history.push(BuildRun {
+        started: s.started,
+        ended: now,
+        state: state.to_string(),
+        micros: s.spent_micros,
+    });
+    s.spent_micros = 0;
+    s.history.retain(|r| now - r.ended <= HISTORY_DAYS * 86_400);
+    let over = s.history.len().saturating_sub(HISTORY_MAX);
+    s.history.drain(..over);
+    s
+}
+
+/// How often the map is rebuilt after pushes, set on the App map's
+/// settings: a rebuild waits for the default branches to be quiet for
+/// `quiet_minutes`, and starts at most once every `every_hours` (pushes
+/// that never stop are built once that long has passed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuilds {
+    pub quiet_minutes: u32,
+    pub every_hours: u32,
+}
+
+impl Default for Rebuilds {
+    fn default() -> Self {
+        Self {
+            quiet_minutes: 30,
+            every_hours: 3,
+        }
+    }
+}
+
+impl Rebuilds {
+    /// The settings from the page's body, checked: `Err` in plain words.
+    pub fn from_body(v: &Value) -> Result<Self, String> {
+        let n = |k: &str, lo: u64, hi: u64| -> Result<u32, String> {
+            match v[k].as_u64() {
+                Some(n) if (lo..=hi).contains(&n) => Ok(n as u32),
+                _ => Err(format!("{k} is a whole number from {lo} to {hi}")),
+            }
+        };
+        Ok(Self {
+            quiet_minutes: n("quiet_minutes", 5, 24 * 60)?,
+            every_hours: n("every_hours", 1, 7 * 24)?,
+        })
+    }
+}
+
+/// The settings item of the map's rebuilds.
+pub const REBUILDS_SK: &str = "REBUILDS";
+
+/// What a settle message does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    /// Ask for the rebuild now.
+    Build,
+    /// Look again in this many seconds.
+    Wait(i64),
+    /// Nothing waits (a build since took the pushes): the chain ends.
+    Drop,
+}
+
+/// Whether the pushes waiting are rebuilt now (pure): once the default
+/// branches were quiet for `quiet_minutes` (or pushes kept coming for
+/// `every_hours`), and never sooner than `every_hours` after the last build
+/// was asked for; never while a build runs.
+pub fn settle(now: i64, st: Option<&Status>, r: &Rebuilds) -> Settle {
+    let Some(s) = st.filter(|s| s.waiting_since > 0) else {
+        return Settle::Drop;
+    };
+    if s.is_running(now) {
+        return Settle::Wait(120);
+    }
+    let every = r.every_hours as i64 * 3600;
+    let quiet_at = s.pushed_at.max(s.waiting_since) + r.quiet_minutes as i64 * 60;
+    let forced_at = s.waiting_since + every;
+    let gap_at = if s.started > 0 { s.started + every } else { 0 };
+    let due = quiet_at.min(forced_at).max(gap_at);
+    if now >= due {
+        Settle::Build
+    } else {
+        Settle::Wait(due - now)
+    }
+}
+
+/// A push to a default branch, noted on the status (pure): `None` when the
+/// team has no status yet. When this push starts the wait, the status
+/// carries chain `chain`, whose first settle message the caller sends.
+pub fn note_push(cur: Option<&Status>, now: i64, chain: &str) -> Option<Status> {
+    let mut s = cur?.clone();
+    if s.waiting_since == 0 {
+        s.waiting_since = now;
+        s.settle = chain.to_string();
+    }
+    s.pushed_at = now;
+    Some(s)
+}
+
+/// The map's work held by a daily limit (pure): the running build (if
+/// `build` is it) stops with the reason, the pushes wait until `until`, and
+/// the page says why. `chain` is the settle chain that picks it up again.
+pub fn hold(
+    cur: Option<&Status>,
+    build: &str,
+    why: &str,
+    until: i64,
+    now: i64,
+    chain: &str,
+) -> Option<Status> {
+    let mut s = cur?.clone();
+    if s.build == build && matches!(s.state.as_str(), "queued" | "building") {
+        s.state = "failed".into();
+        s.error = why.into();
+        s.at = now;
+        s = keep_run(s, "held", now);
+    }
+    s.held = why.into();
+    s.held_until = until;
+    if s.waiting_since == 0 {
+        s.waiting_since = now;
+        s.pushed_at = now;
+    }
+    s.settle = chain.to_string();
+    Some(s)
+}
+
+/// A build's step spent `usd` (pure): added to the running build.
+pub fn add_spend(cur: Option<&Status>, build: &str, usd: f64) -> Option<Status> {
+    let s = cur.filter(|s| s.build == build && usd > 0.0)?;
+    let mut out = s.clone();
+    out.spent_micros += (usd * 1e6).round() as u64;
+    Some(out)
+}
+
+/// What the App map's settings show about rebuilds over the last 7 days at
+/// `now`: how many ended, what one cost on average and in all.
+pub fn week_of(history: &[BuildRun], now: i64) -> (usize, f64, f64) {
+    let week: Vec<&BuildRun> = history
+        .iter()
+        .filter(|r| now - r.ended <= 7 * 86_400)
+        .collect();
+    let total: f64 = week.iter().map(|r| r.usd()).sum();
+    let paid: Vec<&&BuildRun> = week.iter().filter(|r| r.micros > 0).collect();
+    let each = if paid.is_empty() {
+        0.0
+    } else {
+        paid.iter().map(|r| r.usd()).sum::<f64>() / paid.len() as f64
+    };
+    (week.len(), each, total)
 }
 
 /// The status's plain line about repositories the journeys couldn't read
@@ -261,6 +470,14 @@ pub fn queue_next(cur: Option<&Status>, now: i64, build: &str) -> Option<Status>
         extractor: prev.extractor,
         asked_extractor: prev.asked_extractor,
         unread: prev.unread,
+        // This build takes every push that waited, and nothing holds it.
+        waiting_since: 0,
+        pushed_at: 0,
+        settle: String::new(),
+        held: String::new(),
+        held_until: 0,
+        spent_micros: 0,
+        history: prev.history,
     })
 }
 
@@ -350,12 +567,14 @@ pub fn finished(
 ) -> Option<Status> {
     let s =
         cur.filter(|s| s.build == build && matches!(s.state.as_str(), "queued" | "building"))?;
-    let mut out = s.clone();
+    let mut out = keep_run(s.clone(), "ready", now);
     out.state = "ready".into();
     out.stage = STAGES[3].into();
     out.step.clear();
     out.error = note.into();
     out.at = now;
+    out.held.clear();
+    out.held_until = 0;
     if repos > 0 {
         out.repos = repos;
         out.built = now;
@@ -368,7 +587,7 @@ pub fn finished(
 pub fn failed(cur: Option<&Status>, build: &str, why: &str, now: i64) -> Option<Status> {
     let s =
         cur.filter(|s| s.build == build && matches!(s.state.as_str(), "queued" | "building"))?;
-    let mut out = s.clone();
+    let mut out = keep_run(s.clone(), "failed", now);
     out.state = "failed".into();
     out.error = why.into();
     out.at = now;
@@ -591,6 +810,42 @@ pub async fn queue_release_build(
         Updated::Written(s) => Ok(Some(s)),
         Updated::Kept(_) => Ok(None),
     }
+}
+
+/// The team's rebuild settings (the defaults when none are kept or they
+/// can't be read).
+pub async fn load_rebuilds(dynamo: &Dynamo, table: &str, team_id: &str) -> Rebuilds {
+    dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", A::S(map_pk(team_id)))
+        .key("sk", A::S(REBUILDS_SK.into()))
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| i.get("json").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default()
+}
+
+/// Keeps the team's rebuild settings.
+pub async fn save_rebuilds(
+    dynamo: &Dynamo,
+    table: &str,
+    team_id: &str,
+    r: &Rebuilds,
+) -> Result<(), String> {
+    dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", A::S(map_pk(team_id)))
+        .item("sk", A::S(REBUILDS_SK.into()))
+        .item("json", A::S(serde_json::to_string(r).unwrap_or_default()))
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(e)))
 }
 
 pub fn gzip(bytes: &[u8]) -> Vec<u8> {

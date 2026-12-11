@@ -252,12 +252,24 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
     // Review is not paused by the run's ceiling, and chat never is.
     assert!(with_feature("review", meter.admit()).await.is_ok());
     assert!(with_feature("chat", meter.admit()).await.is_ok());
-    // A person resumes it: calls go again for the rest of the day.
-    sim.settings
+    // A person resumes it at what it had spent: calls go again, with one
+    // more day's limit from there.
+    let spent: f64 = sim
+        .hours
         .lock()
         .unwrap()
-        .resumed
-        .insert("run".into(), day.into());
+        .values()
+        .flatten()
+        .filter(|(f, _, _)| f == "run")
+        .map(|(_, _, u)| u)
+        .sum();
+    sim.settings.lock().unwrap().resumed.insert(
+        "run".into(),
+        tw::Resume {
+            day: day.into(),
+            from_usd: Some(spent),
+        },
+    );
     assert!(with_feature("run", meter.admit()).await.is_ok());
 }
 
@@ -343,9 +355,10 @@ fn the_hour_row_names_who_spent_and_counts_unscoped_calls() {
     assert!(!names.values().any(|n| n == "unattributed#cost_usd"));
 }
 
-/// A person resumes a paused feature: the watch does not pause it again, or
-/// tell the admins it is paused, while it is over its ceiling for the rest of
-/// the day. And rows it could not read are not a quiet day: it says nothing.
+/// A person resumes a paused feature: the watch does not pause it again while
+/// what it spent since stays under one more day's limit, and pauses it again
+/// once that is spent too (a resume is never the rest of the day with no
+/// limit). And rows it could not read are not a quiet day: it says nothing.
 #[tokio::test]
 async fn a_resumed_feature_is_not_paused_again_and_unreadable_rows_judge_nothing() {
     let sim = Sim {
@@ -357,16 +370,21 @@ async fn a_resumed_feature_is_not_paused_again_and_unreadable_rows_judge_nothing
     }
     let first = tick(&sim, 3).await;
     assert!(first.paused.iter().any(|f| f == "app_map"), "{first:?}");
-    // A person resumes it.
-    sim.settings
-        .lock()
-        .unwrap()
-        .resumed
-        .insert("app_map".into(), "2026-12-07".into());
+    // A person resumes it at what it had spent then.
+    sim.settings.lock().unwrap().resumed.insert(
+        "app_map".into(),
+        tw::Resume {
+            day: "2026-12-07".into(),
+            from_usd: Some(36.0),
+        },
+    );
     sim.settings.lock().unwrap().paused.clear();
-    let later = tick(&sim, 6).await;
+    let later = tick(&sim, 4).await;
     assert!(later.paused.is_empty(), "not paused again: {later:?}");
     assert!(sim.settings.lock().unwrap().paused.is_empty());
+    // One more day's limit ($25) spent since the resume: paused again.
+    let again = tick(&sim, 6).await;
+    assert!(again.paused.iter().any(|f| f == "app_map"), "{again:?}");
     // The tables are down for an hour: nothing is flagged, nothing paused.
     sim.unreadable
         .store(true, std::sync::atomic::Ordering::SeqCst);

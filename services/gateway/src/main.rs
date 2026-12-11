@@ -852,6 +852,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/app-map/search", get(routes::app_map::search))
         .route("/app-map/usage", get(routes::app_map::usage))
         .route("/app-map/rebuild", post(routes::app_map::rebuild))
+        .route(
+            "/app-map/settings",
+            get(routes::app_map::get_settings).put(routes::app_map::put_settings),
+        )
         // GitHub App installation
         .route(
             "/github/link-installation",
@@ -933,6 +937,12 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/usage/watch",
             axum::routing::put(routes::usage_where::put_watch),
+        )
+        // The Token limit page's daily limits: the team's, each feature's,
+        // features turned off
+        .route(
+            "/usage/daily-limits",
+            get(routes::usage_where::get_daily_limits).put(routes::usage_where::put_daily_limits),
         )
         // Banners
         .route("/banners", get(routes::banners::list_banners))

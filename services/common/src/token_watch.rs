@@ -14,8 +14,12 @@
 //!   [`CEILING_FACTOR`] times the feature's 14 day median, never under
 //!   [`CEILING_FLOOR_USD`]. At the ceiling the feature's automatic work
 //!   pauses for the rest of the UTC day (`LimitCheck::feature_paused`, asked
-//!   before every call) and admins are told. A person resumes it, and it
-//!   stays on until the day ends.
+//!   before every call) and admins are told. A person resumes it, which
+//!   gives it one more day's limit from what it had spent then, never the
+//!   rest of the day without one.
+//! - **The team's daily limit** (optional, the team's own number) holds the
+//!   automatic work of every feature together the same way, and a team can
+//!   turn a feature's automatic work off.
 //! - Work a person asks for in the moment (chat, the brain, a question to a
 //!   team agent) and CoderHelm's own embeddings are never paused.
 //!
@@ -60,7 +64,118 @@ const NEVER_PAUSED: [&str; 4] = [
 
 /// Whether the ceiling can pause this feature's work.
 pub fn pausable(f: &str) -> bool {
-    f != feature::OTHER && !NEVER_PAUSED.contains(&f)
+    f != feature::OTHER && f != TEAM && !NEVER_PAUSED.contains(&f)
+}
+
+/// The key the team's daily limit keeps its pause and resume under (never
+/// a feature's name).
+pub const TEAM: &str = "_team";
+
+/// Features that are never paused, in the order the Token limit page names
+/// them as exempt.
+pub fn exempt() -> &'static [&'static str] {
+    &NEVER_PAUSED
+}
+
+/// The most a daily limit may be set to (dollars).
+pub const MAX_LIMIT_USD: f64 = 100_000.0;
+
+/// Every feature a daily limit can hold, in the order the Token limit page
+/// lists them: the main automatic work first, then the rest.
+pub fn limited_features() -> Vec<&'static str> {
+    let first = [
+        feature::RUN,
+        feature::REVIEW,
+        feature::FEEDBACK,
+        feature::SECURITY_FIX,
+        feature::APP_MAP,
+    ];
+    let mut out: Vec<&'static str> = first.to_vec();
+    for (k, _) in feature::LABELS {
+        if pausable(k) && !out.contains(k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Spend by feature summed over the work a limit can hold: what the team's
+/// daily limit counts.
+pub fn automatic_usd(spent: &BTreeMap<String, Spend>) -> f64 {
+    spent
+        .iter()
+        .filter(|(f, _)| pausable(f))
+        .map(|(_, s)| s.usd)
+        .sum()
+}
+
+/// The words a refused call gives when a daily limit holds it. Runs read
+/// them back ([`read_refusal`]) to wait instead of failing.
+pub fn refusal_text(who: &str, limit_usd: f64) -> String {
+    format!(
+        "{who} reached its daily limit (${limit_usd:.2}) and its automatic work is paused until \
+         00:00 UTC, when it starts again by itself. An admin can resume it or change the limit on \
+         the Token limit page."
+    )
+}
+
+/// The words a refused call gives for a feature a team turned off.
+pub fn off_text(who: &str) -> String {
+    format!(
+        "{who} is turned off: its automatic work doesn't start until an admin turns it on again \
+         on the Token limit page."
+    )
+}
+
+/// What a daily limit's refusal says, read back from its words: who it
+/// holds and the limit in dollars (`None` for a feature turned off).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayRefusal {
+    pub who: String,
+    pub limit_usd: Option<f64>,
+}
+
+/// The daily limit's refusal in `text`, wherever it sits (a pass error, a
+/// run's stored words).
+pub fn read_refusal(text: &str) -> Option<DayRefusal> {
+    const AT: &str = " reached its daily limit ($";
+    if let Some(i) = text.find(AT) {
+        let who = text[..i]
+            .rsplit([':', '.', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let rest = &text[i + AT.len()..];
+        let n = rest.split(')').next().unwrap_or("").replace(',', "");
+        if let Ok(usd) = n.trim().parse::<f64>() {
+            return Some(DayRefusal {
+                who,
+                limit_usd: Some(usd),
+            });
+        }
+    }
+    const OFF: &str = " is turned off: its automatic work doesn't start";
+    let i = text.find(OFF)?;
+    let who = text[..i]
+        .rsplit([':', '.', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(DayRefusal {
+        who,
+        limit_usd: None,
+    })
+}
+
+/// The name a limit's holder goes by in its words.
+pub fn who(f: &str) -> String {
+    if f == TEAM {
+        "The team's automatic work".to_string()
+    } else {
+        feature::label(f)
+    }
 }
 
 /// The median of `xs` (zeros count), `None` for no values.
@@ -196,14 +311,134 @@ pub struct Pause {
     pub ceiling: f64,
 }
 
+/// A person resumed a feature (or the team, [`TEAM`]) for the UTC day
+/// `day`, when it had spent `from_usd`: from there it has one more day's
+/// limit. A resume an older release wrote has no amount, and counts from
+/// the limit itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resume {
+    pub day: String,
+    pub from_usd: Option<f64>,
+}
+
 /// The team's watch settings: its own ceilings, the pauses the watch wrote
 /// and the resumes a person made.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WatchSettings {
     pub ceilings: BTreeMap<String, f64>,
     pub paused: BTreeMap<String, Pause>,
-    /// Feature to the UTC day a person resumed it for.
-    pub resumed: BTreeMap<String, String>,
+    /// Feature (or [`TEAM`]) to the resume a person made.
+    pub resumed: BTreeMap<String, Resume>,
+    /// The team's own daily limit on every feature's automatic work
+    /// together (dollars); none by default.
+    pub team_ceiling: Option<f64>,
+    /// Features whose automatic work the team turned off.
+    pub off: std::collections::BTreeSet<String>,
+}
+
+/// What an admin sets on the Token limit page: the team's daily limit, each
+/// feature's own, and the features turned off. Written whole.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DailyLimits {
+    pub team_usd: Option<f64>,
+    pub features: BTreeMap<String, f64>,
+    pub off: std::collections::BTreeSet<String>,
+}
+
+impl DailyLimits {
+    /// The limits from the page's body: `{team_usd: number | null,
+    /// features: [{feature, usd: number | null, off: bool}]}`. `Err` with
+    /// the reason in plain words.
+    pub fn from_body(body: &serde_json::Value) -> Result<Self, String> {
+        let amount = |v: &serde_json::Value, what: &str| -> Result<Option<f64>, String> {
+            match v {
+                serde_json::Value::Null => Ok(None),
+                v => match v.as_f64() {
+                    Some(n) if n > 0.0 && n <= MAX_LIMIT_USD && n.is_finite() => {
+                        Ok(Some((n * 100.0).round() / 100.0))
+                    }
+                    _ => Err(format!(
+                        "{what}: a daily limit is a number of dollars over 0 and at most {MAX_LIMIT_USD:.0}, or empty for none"
+                    )),
+                },
+            }
+        };
+        let mut out = DailyLimits {
+            team_usd: amount(
+                body.get("team_usd").unwrap_or(&serde_json::Value::Null),
+                "The team's daily limit",
+            )?,
+            ..Default::default()
+        };
+        let Some(rows) = body.get("features").and_then(|f| f.as_array()) else {
+            return Err("features: a list of each feature's limit".into());
+        };
+        let known = limited_features();
+        let mut seen = std::collections::BTreeSet::new();
+        for r in rows {
+            let f = r["feature"].as_str().unwrap_or("");
+            if !known.contains(&f) {
+                return Err(format!("{f:?} is not a feature a daily limit can hold"));
+            }
+            if !seen.insert(f) {
+                return Err(format!("{f} is given twice"));
+            }
+            if let Some(n) = amount(
+                r.get("usd").unwrap_or(&serde_json::Value::Null),
+                &feature::label(f),
+            )? {
+                out.features.insert(f.to_string(), n);
+            }
+            match r.get("off") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Bool(true)) => {
+                    out.off.insert(f.to_string());
+                }
+                Some(serde_json::Value::Bool(false)) => {}
+                Some(_) => return Err(format!("{f}: off is true or false")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// What changed from `before`, in the audit log's words (empty when
+    /// nothing did).
+    pub fn changes_from(&self, before: &WatchSettings) -> Vec<String> {
+        let money = |n: Option<f64>| match n {
+            Some(n) => format!("${n:.2}"),
+            None => "the default".to_string(),
+        };
+        let mut out = Vec::new();
+        if self.team_usd != before.team_ceiling {
+            out.push(format!(
+                "team daily limit {} to {}",
+                before
+                    .team_ceiling
+                    .map_or("none".into(), |n| format!("${n:.2}")),
+                self.team_usd.map_or("none".into(), |n| format!("${n:.2}"))
+            ));
+        }
+        for f in limited_features() {
+            let (was, now) = (
+                before.ceilings.get(f).copied(),
+                self.features.get(f).copied(),
+            );
+            if was != now {
+                out.push(format!(
+                    "{} {} to {}",
+                    feature::label(f),
+                    money(was),
+                    money(now)
+                ));
+            }
+            match (before.off.contains(f), self.off.contains(f)) {
+                (false, true) => out.push(format!("{} turned off", feature::label(f))),
+                (true, false) => out.push(format!("{} turned on", feature::label(f))),
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 impl WatchSettings {
@@ -245,12 +480,81 @@ impl WatchSettings {
         }
         if let Some(Ok(m)) = item.get("resumed").map(|v| v.as_m()) {
             for (k, v) in m {
-                if let Ok(d) = v.as_s() {
-                    s.resumed.insert(k.clone(), d.clone());
+                let r = match v {
+                    AttributeValue::S(d) => Resume {
+                        day: d.clone(),
+                        from_usd: None,
+                    },
+                    AttributeValue::M(r) => Resume {
+                        day: r
+                            .get("day")
+                            .and_then(|x| x.as_s().ok())
+                            .cloned()
+                            .unwrap_or_default(),
+                        from_usd: r
+                            .get("from_usd")
+                            .and_then(|x| x.as_n().ok())
+                            .and_then(|n| n.parse::<f64>().ok()),
+                    },
+                    _ => continue,
+                };
+                s.resumed.insert(k.clone(), r);
+            }
+        }
+        s.team_ceiling = item
+            .get("team_ceiling")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|n| *n > 0.0);
+        if let Some(Ok(m)) = item.get("off").map(|v| v.as_m()) {
+            for (k, v) in m {
+                if v.as_bool().is_ok_and(|b| *b) {
+                    s.off.insert(k.clone());
                 }
             }
         }
         s
+    }
+
+    /// Whether a person resumed `f` (or the team) for `today`.
+    pub fn resumed_on(&self, f: &str, today: &str) -> bool {
+        self.resumed.get(f).is_some_and(|r| r.day == today)
+    }
+
+    /// What of `spent` counts against a limit of `limit` today: all of it,
+    /// or after a resume today only what was spent since (a resume gives
+    /// one more day's limit, never the rest of the day without one).
+    pub fn counted(&self, f: &str, today: &str, spent: f64, limit: f64) -> f64 {
+        match self.resumed.get(f) {
+            Some(r) if r.day == today => (spent - r.from_usd.unwrap_or(limit)).max(0.0),
+            _ => spent,
+        }
+    }
+
+    /// Whether the limit holds `f` today: a pause the watch wrote for today
+    /// (and nobody resumed), or what counts reached the limit.
+    fn held(&self, f: &str, today: &str, spent: f64, limit: f64) -> bool {
+        let paused =
+            !self.resumed_on(f, today) && self.paused.get(f).is_some_and(|p| p.day == today);
+        paused || self.counted(f, today, spent, limit) >= limit
+    }
+
+    /// Why the team's daily limit holds every feature's automatic work on
+    /// `today`, with `automatic` spent so far ([`automatic_usd`]), or `None`.
+    pub fn team_refusal(&self, today: &str, automatic: f64) -> Option<String> {
+        let limit = self.team_ceiling?;
+        self.held(TEAM, today, automatic, limit)
+            .then(|| refusal_text(&who(TEAM), limit))
+    }
+
+    /// Dollars the team's automatic work may still spend today, or `None`
+    /// with no team limit set.
+    pub fn team_room_usd(&self, today: &str, automatic: f64) -> Option<f64> {
+        let limit = self.team_ceiling?;
+        if !self.resumed_on(TEAM, today) && self.paused.get(TEAM).is_some_and(|p| p.day == today) {
+            return Some(0.0);
+        }
+        Some((limit - self.counted(TEAM, today, automatic, limit)).max(0.0))
     }
 
     /// Why `feature` may not make calls on `today`, or `None`. A pause the
@@ -263,23 +567,15 @@ impl WatchSettings {
         spent_today: f64,
         day_median: f64,
     ) -> Option<String> {
-        if !pausable(feature_name)
-            || self.resumed.get(feature_name).map(String::as_str) == Some(today)
-        {
+        if !pausable(feature_name) {
             return None;
         }
+        if self.off.contains(feature_name) {
+            return Some(off_text(&who(feature_name)));
+        }
         let ceiling = ceiling_usd(self.ceilings.get(feature_name).copied(), day_median);
-        let paused_today = self
-            .paused
-            .get(feature_name)
-            .is_some_and(|p| p.day == today);
-        (paused_today || spent_today >= ceiling).then(|| {
-            format!(
-                "{} reached its daily limit (${ceiling:.0}) and its automatic work is paused until \
-                 tomorrow (UTC). An admin can resume it from the Token limit page.",
-                feature::label(feature_name)
-            )
-        })
+        self.held(feature_name, today, spent_today, ceiling)
+            .then(|| refusal_text(&who(feature_name), ceiling))
     }
 
     /// Dollars `feature` may still spend today under its ceiling: what is
@@ -292,14 +588,19 @@ impl WatchSettings {
         spent_today: f64,
         day_median: f64,
     ) -> Option<f64> {
-        if !pausable(feature) || self.resumed.get(feature).map(String::as_str) == Some(today) {
+        if !pausable(feature) {
             return None;
         }
-        if self.paused.get(feature).is_some_and(|p| p.day == today) {
+        if self.off.contains(feature) {
+            return Some(0.0);
+        }
+        if !self.resumed_on(feature, today)
+            && self.paused.get(feature).is_some_and(|p| p.day == today)
+        {
             return Some(0.0);
         }
         let ceiling = ceiling_usd(self.ceilings.get(feature).copied(), day_median);
-        Some((ceiling - spent_today).max(0.0))
+        Some((ceiling - self.counted(feature, today, spent_today, ceiling)).max(0.0))
     }
 }
 
@@ -384,8 +685,8 @@ pub fn evaluate(i: &Inputs, day: &str) -> Vec<Flag> {
                 top: top.get(f).cloned().unwrap_or_default(),
             })
         };
-        let resumed = i.settings.resumed.get(f).map(String::as_str) == Some(day.as_str());
-        if pausable(f) && today >= ceiling && !resumed {
+        let counted = i.settings.counted(f, &day, today, ceiling);
+        if pausable(f) && !i.settings.off.contains(f.as_str()) && counted >= ceiling {
             push(Why::Ceiling, today, median_day, &i.day_top);
         } else if day_flagged(today, median_day) {
             push(Why::Day, today, median_day, &i.day_top);
@@ -393,6 +694,20 @@ pub fn evaluate(i: &Inputs, day: &str) -> Vec<Flag> {
         let base = hour_baseline(&same, median_day);
         if hour_flagged(hour, base) {
             push(Why::Hour, hour, base, &i.hour_top);
+        }
+    }
+    // The team's own daily limit, on every feature's automatic work together.
+    if let Some(limit) = i.settings.team_ceiling {
+        let automatic = automatic_usd(&i.today);
+        if i.settings.counted(TEAM, &day, automatic, limit) >= limit {
+            out.push(Flag {
+                why: Why::Ceiling,
+                feature: TEAM.to_string(),
+                usd: automatic,
+                baseline: 0.0,
+                ceiling: limit,
+                top: Vec::new(),
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -417,7 +732,7 @@ pub fn notice_sk(f: &Flag, hour: &str, day: &str) -> String {
 /// The words of a notice: the headline (the feature and the dollars) and the
 /// detail (the usual, and who spent).
 pub fn notice_text(f: &Flag) -> (String, String) {
-    let name = feature::label(&f.feature);
+    let name = who(&f.feature);
     let (head, window) = match f.why {
         Why::Hour => (
             format!("{name} spent ${:.2} in the last hour", f.usd),
@@ -432,7 +747,7 @@ pub fn notice_text(f: &Flag) -> (String, String) {
                 "{name} reached its daily limit of ${:.0} (spent ${:.2}) and is paused",
                 f.ceiling, f.usd
             ),
-            "its automatic work waits until tomorrow (UTC) or until an admin resumes it".into(),
+            "its automatic work waits until 00:00 UTC, or until an admin resumes it or changes the limit".into(),
         ),
     };
     let who = if f.top.is_empty() {
@@ -612,13 +927,15 @@ pub async fn write_pause(
         .map_err(|e| e.to_string())
 }
 
-/// A person resumes a feature for the rest of the UTC day `day`.
+/// A person resumes a feature (or the team, [`TEAM`]) on the UTC day `day`,
+/// when it had spent `from_usd`: it has one more day's limit from there.
 pub async fn resume(
     db: &Client,
     settings_table: &str,
     team: &str,
     feature_name: &str,
     day: &str,
+    from_usd: f64,
 ) -> Result<(), String> {
     use AttributeValue as V;
     db.update_item()
@@ -636,7 +953,16 @@ pub async fn resume(
         .key("sk", V::S(SETTINGS_SK.to_string()))
         .update_expression("SET resumed.#f = :d REMOVE paused.#f")
         .expression_attribute_names("#f", feature_name)
-        .expression_attribute_values(":d", V::S(day.to_string()))
+        .expression_attribute_values(
+            ":d",
+            V::M(HashMap::from([
+                ("day".to_string(), V::S(day.to_string())),
+                (
+                    "from_usd".to_string(),
+                    V::N(format!("{:.4}", from_usd.max(0.0))),
+                ),
+            ])),
+        )
         .send()
         .await
         .map(|_| ())
@@ -684,6 +1010,43 @@ pub async fn set_ceiling(
             .map(|_| ())
             .map_err(|e| e.to_string()),
     }
+}
+
+/// Writes what an admin set on the Token limit page, whole: the team's
+/// daily limit, each feature's own and the features turned off. Pauses and
+/// resumes are kept as they are.
+pub async fn save_limits(
+    db: &Client,
+    settings_table: &str,
+    team: &str,
+    limits: &DailyLimits,
+) -> Result<(), String> {
+    use AttributeValue as V;
+    let ceilings: HashMap<String, V> = limits
+        .features
+        .iter()
+        .map(|(f, n)| (f.clone(), V::N(format!("{n:.2}"))))
+        .collect();
+    let off: HashMap<String, V> = limits
+        .off
+        .iter()
+        .map(|f| (f.clone(), V::Bool(true)))
+        .collect();
+    let mut u = db
+        .update_item()
+        .table_name(settings_table)
+        .key("pk", V::S(team.to_string()))
+        .key("sk", V::S(SETTINGS_SK.to_string()))
+        .expression_attribute_names("#off", "off")
+        .expression_attribute_values(":c", V::M(ceilings))
+        .expression_attribute_values(":o", V::M(off));
+    u = match limits.team_usd {
+        Some(n) => u
+            .update_expression("SET ceilings = :c, #off = :o, team_ceiling = :t")
+            .expression_attribute_values(":t", V::N(format!("{n:.2}"))),
+        None => u.update_expression("SET ceilings = :c, #off = :o REMOVE team_ceiling"),
+    };
+    u.send().await.map(|_| ()).map_err(|e| e.to_string())
 }
 
 // ── The live check ─────────────────────────────────────────────────────────
@@ -813,12 +1176,20 @@ impl PauseCache {
         }
         let (settings, today, spent, past) = self.read(rows, team).await?;
         let spent_usd = spent.get(feature_name).map(|s| s.usd).unwrap_or(0.0);
-        settings.refusal(
-            feature_name,
-            &today,
-            spent_usd,
-            feature_day_median(&past, feature_name),
-        )
+        // A feature turned off, then the team's limit, then the feature's own.
+        if settings.off.contains(feature_name) {
+            return Some(off_text(&who(feature_name)));
+        }
+        settings
+            .team_refusal(&today, automatic_usd(&spent))
+            .or_else(|| {
+                settings.refusal(
+                    feature_name,
+                    &today,
+                    spent_usd,
+                    feature_day_median(&past, feature_name),
+                )
+            })
     }
 
     /// Dollars `feature` may still spend today under its ceiling
@@ -830,12 +1201,16 @@ impl PauseCache {
         }
         let (settings, today, spent, past) = self.read(rows, team).await?;
         let spent_usd = spent.get(feature_name).map(|s| s.usd).unwrap_or(0.0);
-        settings.room_usd(
+        let own = settings.room_usd(
             feature_name,
             &today,
             spent_usd,
             feature_day_median(&past, feature_name),
-        )
+        );
+        match (own, settings.team_room_usd(&today, automatic_usd(&spent))) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -873,11 +1248,148 @@ mod tests {
         let mut s = WatchSettings::default();
         assert!(s.refusal("app_map", "2026-12-09", 39.0, 10.0).is_none());
         assert!(s.refusal("app_map", "2026-12-09", 40.0, 10.0).is_some());
-        s.resumed.insert("app_map".into(), "2026-12-09".into());
-        assert!(s.refusal("app_map", "2026-12-09", 90.0, 10.0).is_none());
+        s.resumed.insert(
+            "app_map".into(),
+            Resume {
+                day: "2026-12-09".into(),
+                from_usd: Some(40.0),
+            },
+        );
+        // A resume is one more day's limit from where it stood, never the
+        // rest of the day without one.
+        assert!(s.refusal("app_map", "2026-12-09", 79.0, 10.0).is_none());
+        assert!(s.refusal("app_map", "2026-12-09", 80.0, 10.0).is_some());
         assert!(s.refusal("app_map", "2026-12-10", 90.0, 10.0).is_some());
+        // A resume an older release wrote counts from the limit itself.
+        s.resumed.insert(
+            "app_map".into(),
+            Resume {
+                day: "2026-12-10".into(),
+                from_usd: None,
+            },
+        );
+        assert!(s.refusal("app_map", "2026-12-10", 79.0, 10.0).is_none());
+        assert!(s.refusal("app_map", "2026-12-10", 80.0, 10.0).is_some());
         // Never a person's own ask.
         assert!(s.refusal("chat", "2026-12-10", 900.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn the_team_limit_holds_every_automatic_feature_together_and_never_chat() {
+        let mut s = WatchSettings {
+            team_ceiling: Some(50.0),
+            ..Default::default()
+        };
+        let spent = spend(&[("app_map", 20.0), ("review", 25.0), ("chat", 400.0)]);
+        // Chat's own spend never counts toward the team's automatic limit.
+        assert_eq!(automatic_usd(&spent), 45.0);
+        assert!(s.team_refusal("2026-12-09", 45.0).is_none());
+        assert_eq!(s.team_room_usd("2026-12-09", 45.0), Some(5.0));
+        let why = s.team_refusal("2026-12-09", 50.0).unwrap();
+        assert!(why.contains("daily limit ($50.00)"), "{why}");
+        // The next day starts again from nothing.
+        assert!(s.team_refusal("2026-12-10", 0.0).is_none());
+        // A resume gives the team one more day's limit from there.
+        s.resumed.insert(
+            TEAM.into(),
+            Resume {
+                day: "2026-12-09".into(),
+                from_usd: Some(50.0),
+            },
+        );
+        assert!(s.team_refusal("2026-12-09", 99.0).is_none());
+        assert!(s.team_refusal("2026-12-09", 100.0).is_some());
+        // No team limit set: nothing holds the team.
+        assert!(WatchSettings::default()
+            .team_refusal("2026-12-09", 9_000.0)
+            .is_none());
+    }
+
+    #[test]
+    fn a_feature_turned_off_makes_no_automatic_call_and_chat_cannot_be_turned_off() {
+        let mut s = WatchSettings::default();
+        s.off.insert("app_map".into());
+        let why = s.refusal("app_map", "2026-12-09", 0.0, 0.0).unwrap();
+        assert!(why.contains("App map is turned off"), "{why}");
+        assert_eq!(s.room_usd("app_map", "2026-12-09", 0.0, 0.0), Some(0.0));
+        let body = serde_json::json!({
+            "team_usd": null,
+            "features": [{"feature": "chat", "usd": null, "off": true}],
+        });
+        assert!(DailyLimits::from_body(&body).is_err());
+    }
+
+    #[test]
+    fn the_limits_an_admin_sends_are_checked_and_said_in_the_audit_log() {
+        let body = serde_json::json!({
+            "team_usd": 120,
+            "features": [
+                {"feature": "app_map", "usd": 8.5, "off": false},
+                {"feature": "review", "usd": null, "off": false},
+                {"feature": "security_fix", "usd": null, "off": true},
+            ],
+        });
+        let l = DailyLimits::from_body(&body).unwrap();
+        assert_eq!(l.team_usd, Some(120.0));
+        assert_eq!(l.features.get("app_map"), Some(&8.5));
+        assert!(!l.features.contains_key("review"));
+        assert!(l.off.contains("security_fix"));
+        let changes = l.changes_from(&WatchSettings::default());
+        assert_eq!(
+            changes,
+            [
+                "team daily limit none to $120.00",
+                "Security fix runs turned off",
+                "App map the default to $8.50",
+            ]
+        );
+        for bad in [
+            serde_json::json!({"team_usd": -1, "features": []}),
+            serde_json::json!({"team_usd": 0, "features": []}),
+            serde_json::json!({"team_usd": 1e9, "features": []}),
+            serde_json::json!({"team_usd": "ten", "features": []}),
+            serde_json::json!({"team_usd": null}),
+            serde_json::json!({"team_usd": null, "features": [{"feature": "nope"}]}),
+            serde_json::json!({"team_usd": null, "features": [{"feature": "review"}, {"feature": "review"}]}),
+            serde_json::json!({"team_usd": null, "features": [{"feature": "review", "off": "yes"}]}),
+        ] {
+            assert!(DailyLimits::from_body(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_read_back_from_its_own_words() {
+        let r = read_refusal(&format!(
+            "Implement failed: {}",
+            refusal_text("Ticket runs", 25.0)
+        ))
+        .unwrap();
+        assert_eq!(r.who, "Ticket runs");
+        assert_eq!(r.limit_usd, Some(25.0));
+        let team = read_refusal(&refusal_text(&who(TEAM), 1200.5)).unwrap();
+        assert_eq!(team.who, "The team's automatic work");
+        assert_eq!(team.limit_usd, Some(1200.5));
+        let off = read_refusal(&off_text("PR reviews")).unwrap();
+        assert_eq!(off.limit_usd, None);
+        // The older wording, and a monthly refusal, which is not a daily one.
+        assert!(read_refusal(
+            "App map reached its daily limit ($40) and its automatic work is paused"
+        )
+        .is_some());
+        assert!(read_refusal("Monthly new tokens limit reached (40.3M of 40M).").is_none());
+    }
+
+    #[test]
+    fn every_automatic_feature_is_listed_and_the_exempt_ones_are_not() {
+        let all = limited_features();
+        assert_eq!(
+            &all[..5],
+            ["run", "review", "feedback", "security_fix", "app_map"]
+        );
+        for f in exempt() {
+            assert!(!all.contains(f), "{f}");
+        }
+        assert!(!all.contains(&"other") && !all.contains(&TEAM));
     }
 
     #[test]
@@ -941,15 +1453,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evaluate(&i, "2026-12-09")[0].why, Why::Ceiling);
-        i.settings
-            .resumed
-            .insert("app_map".into(), "2026-12-09".into());
+        i.settings.resumed.insert(
+            "app_map".into(),
+            Resume {
+                day: "2026-12-09".into(),
+                from_usd: Some(41.0),
+            },
+        );
         let flags = evaluate(&i, "2026-12-09");
         assert!(flags.iter().all(|f| f.why != Why::Ceiling), "{flags:?}");
         // The next day it holds again.
-        i.settings
-            .resumed
-            .insert("app_map".into(), "2026-12-08".into());
+        i.settings.resumed.insert(
+            "app_map".into(),
+            Resume {
+                day: "2026-12-08".into(),
+                from_usd: Some(41.0),
+            },
+        );
         assert_eq!(evaluate(&i, "2026-12-09")[0].why, Why::Ceiling);
     }
 

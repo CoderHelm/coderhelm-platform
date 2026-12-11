@@ -1298,6 +1298,7 @@ fn run_pause(p: common::token_room::Pause) -> RunPause {
         kind: match p.kind {
             common::token_room::PauseKind::TokenLimit => "token_limit",
             common::token_room::PauseKind::TokenRoom => "token_room",
+            common::token_room::PauseKind::DailyLimit => "daily_limit",
         }
         .to_string(),
         limit: p.limit,

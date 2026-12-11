@@ -1734,6 +1734,19 @@ pub async fn feature_room_usd(team_id: &str, feature: &str) -> Option<f64> {
     LIMITS.get()?.feature_room_usd(team_id, feature).await
 }
 
+/// Why the team's automatic work under `feature` may not start now (its
+/// daily limit, the team's, or the feature turned off), by the process's
+/// limit check: `None` when it may, when the feature is never paused, or
+/// when no check is set. Work that makes many calls asks this before it
+/// starts, so it waits whole instead of failing half way; every call still
+/// asks [`UsageMeter::admit`].
+pub async fn feature_refusal(team_id: &str, feature: &str) -> Option<String> {
+    if team_id.is_empty() || !crate::token_watch::pausable(feature) {
+        return None;
+    }
+    LIMITS.get()?.feature_paused(team_id, feature).await
+}
+
 static LIMITS: OnceLock<Arc<dyn LimitCheck>> = OnceLock::new();
 
 /// The process's limit check (set once at startup by the worker and gateway;

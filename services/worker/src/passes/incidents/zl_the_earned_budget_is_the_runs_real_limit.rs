@@ -193,9 +193,16 @@ fn a_feature_ceiling_leaves_the_rest_of_the_day_in_dollars() {
     assert_eq!(s.room_usd("run", "2026-12-09", 90.0, 3.0), Some(0.0));
     // Nothing holds a person's own ask.
     assert_eq!(s.room_usd("chat", "2026-12-09", 90.0, 3.0), None);
-    // A resume lifts it for that day only.
-    s.resumed.insert("run".into(), "2026-12-09".into());
-    assert_eq!(s.room_usd("run", "2026-12-09", 90.0, 3.0), None);
+    // A resume gives one more day's limit from what was spent then.
+    s.resumed.insert(
+        "run".into(),
+        common::token_watch::Resume {
+            day: "2026-12-09".into(),
+            from_usd: Some(90.0),
+        },
+    );
+    assert_eq!(s.room_usd("run", "2026-12-09", 90.0, 3.0), Some(40.0));
+    assert_eq!(s.room_usd("run", "2026-12-10", 15.0, 3.0), Some(25.0));
 }
 
 #[test]
