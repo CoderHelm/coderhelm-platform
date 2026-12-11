@@ -64,6 +64,8 @@ Navigator (7.2.0) reads the team's whole sprint or board and writes "Blocks" lin
 
 Navigator's forecast (7.21.0) adds two things to the same trigger's answer: when each ticket joined its sprint (`sprint_since`), and the last twelve finished sprints with their names instead of three, so each team's pace comes from its own sprints. It is a minor version too. Until a site has it, Navigator leaves out "added since the sprint started" and says when there is too little history for a forecast. How many tickets are done doesn't depend on it: every version with `team_sprint` answers one sprint by its id with the finished tickets in it, and CoderHelm reads that behind the page. Until that first read lands, Navigator says done tickets aren't counted yet and gives no forecast.
 
+Navigator's forecast from each ticket's finish (7.22.0) asks the same trigger one more question (`team_sprint` with `pace` and `finishes`): per finished ticket, when it moved to done, who had it then, and when it joined the sprint, two pages of 50 per answer with a token for the next. It uses the search and the changelog the app already reads, so it is a minor version with no new scope. A site on an older version answers with the counts per sprint it always gave, and Navigator goes by the person's merged pull requests and by those counts until the site is updated. The counts question stays as it was for CoderHelm installs from before this version.
+
 These steps stay manual too:
 
 - installing the app on a new site

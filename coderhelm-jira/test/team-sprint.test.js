@@ -12,6 +12,9 @@ const {
   teamSprintJql,
   paceJql,
   paceOf,
+  finishedJql,
+  finishesOf,
+  holderAt,
   sprintSinceOf,
   blockLinksOf,
   statusSinceOf,
@@ -375,6 +378,8 @@ test("when an issue joined the sprint is read from its changelog", () => {
   // Carried from sprint 40 into 41, then 42 added beside it.
   const joined = raw([moved("2026-12-03T09:00:00.000+0000", "40", "40, 41"), moved("2026-12-05T09:00:00.000+0000", "40, 41", "40, 41, 42")]);
   assert.equal(sprintSinceOf(joined, 41), "2026-12-03T09:00:00.000+0000");
+  // It was in 40 before its first move: since it was created.
+  assert.equal(sprintSinceOf(joined, 40), "2026-11-20T10:00:00.000+0000");
   // 41 is not 4, and 4 is in nothing.
   assert.equal(sprintSinceOf(joined, 4), "");
   // Created in the sprint: no change was ever written.
@@ -436,4 +441,100 @@ test("a server from before this version still finds every field it reads", async
     for (const k of ["start", "end", "done"]) assert.equal(typeof s[k], "number", `a past sprint's ${k}`);
     assert.ok(s.end > s.start);
   }
+});
+
+// ── Each finished ticket, dated ──────────────────────────────────────────────
+
+const when = (day, hour = 12) => new Date(Date.UTC(2026, 9, day, hour)).toISOString();
+const unix = (iso) => Date.parse(iso) / 1000;
+const ended = (n, day, sprints, extra = {}, histories = []) => ({
+  key: `ACME-${n}`,
+  fields: {
+    created: when(1, 0),
+    resolutiondate: when(day),
+    statuscategorychangedate: when(day),
+    assignee: { accountId: "acct-ana", accountType: "atlassian" },
+    customfield_10020: sprints,
+    ...extra,
+  },
+  changelog: { histories },
+});
+const handed = (day, from, to) => ({ created: when(day), items: [{ field: "assignee", from, to }] });
+
+test("finished means the done part of the workflow, resolution or not", () => {
+  assert.equal(
+    finishedJql(["ACME"]),
+    'project in ("ACME") AND sprint in closedSprints() AND statusCategory = Done AND statusCategoryChangedDate >= -120d ORDER BY statusCategoryChangedDate DESC',
+  );
+  assert.equal(finishedJql([]), null);
+  const a = sprintOf(1, 1, 14);
+  const r = finishesOf([ended(1, 5, [a]), ended(2, 9, [a], { resolutiondate: null })], "customfield_10020");
+  assert.deepEqual(r.finishes.map((f) => [f.key, f.at]), [["ACME-1", unix(when(5))], ["ACME-2", unix(when(9))]]);
+  assert.deepEqual(r.sprints.map((s) => s.name), ["ACME Sprint 1"]);
+  // How far back the page reaches is its last ticket.
+  assert.equal(r.from, unix(when(9)));
+});
+
+test("a finished ticket says when it joined each sprint it was in", () => {
+  const [a, b] = [sprintOf(1, 1, 14), sprintOf(2, 15, 28)];
+  const moved = { created: when(16), items: [{ field: "Sprint", from: "1", to: "1, 2" }] };
+  const r = finishesOf([ended(1, 20, [a, b], {}, [moved])], "customfield_10020");
+  assert.deepEqual(r.finishes[0].in, [[1, unix(when(1, 0))], [2, unix(when(16))]]);
+  // A sprint still open, or one with no dates, is not a past sprint.
+  assert.deepEqual(finishesOf([ended(2, 5, [{ id: 9, state: "active" }, { id: 8, state: "closed" }])], "customfield_10020").finishes, []);
+});
+
+test("the credit is whoever had the ticket when it was finished", () => {
+  const a = [sprintOf(1, 1, 14)];
+  const at = Date.parse(when(5));
+  // Handed to Ana before it was finished, then on to someone else after.
+  const on = ended(1, 5, a, { assignee: { accountId: "acct-cleo" } }, [handed(8, "acct-bo", "acct-cleo"), handed(6, "acct-ana", "acct-bo"), handed(2, "acct-cleo", "acct-ana")]);
+  assert.equal(holderAt(on, at), "acct-ana");
+  // Never handed on: who has it now.
+  assert.equal(holderAt(ended(2, 5, a, {}, [handed(2, "acct-cleo", "acct-ana")]), at), "acct-ana");
+  // An app's, or nobody's, is left for CoderHelm to credit.
+  assert.equal(holderAt(ended(3, 5, a, { assignee: { accountId: "acct-app", accountType: "app" } }), at), "");
+  assert.equal(holderAt(ended(4, 5, a, { assignee: null }), at), "");
+  assert.equal(holderAt(ended(5, 5, a, {}, [handed(6, "", "acct-ana")]), at), "");
+});
+
+test("finished tickets are answered a few pages at a time, and the older question still gets counts", async () => {
+  const a = sprintOf(1, 1, 14);
+  const { api, calls } = fakeJira((path, method, body) => {
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    const n = Number(body.nextPageToken || 0);
+    return { json: { issues: [ended(n + 1, 12 - n, [a])], isLast: n === 2, ...(n === 2 ? {} : { nextPageToken: String(n + 1) }) } };
+  });
+  const release = loadRelease(api);
+  const ask = async (next) => parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true, finishes: true, ...(next ? { next } : {}) } })).team_sprint.pace;
+  const one = await ask();
+  assert.deepEqual([one.finishes.map((f) => f.key), one.next], [["ACME-1", "ACME-2"], "2"]);
+  const two = await ask(one.next);
+  assert.deepEqual([two.finishes.map((f) => f.key), two.next], [["ACME-3"], ""]);
+  const sent = calls.filter((c) => c.path.endsWith("search/jql"));
+  assert.ok(sent.every((c) => c.body.expand === "changelog" && c.body.fields.includes("statuscategorychangedate")));
+  const counts = parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true } })).team_sprint.pace;
+  assert.ok(Array.isArray(counts.sprints) && counts.finishes === undefined);
+});
+
+test("a site that refuses the date it moved to done is asked for resolved tickets instead", async () => {
+  const a = sprintOf(1, 1, 14);
+  const { api, calls } = fakeJira((path, method, body) => {
+    if (path === "/rest/api/3/field") return { json: FIELDS };
+    if (/statusCategoryChangedDate/.test(body.jql)) return { status: 400, json: {} };
+    const n = Number(body.nextPageToken || 0);
+    return { json: { issues: [ended(n + 1, 12 - n, [a])], isLast: n === 2, ...(n === 2 ? {} : { nextPageToken: String(n + 1) }) } };
+  });
+  const release = loadRelease(api);
+  const ask = async (next) => parsed(await call(release, { team_sprint: { projects: ["ACME"], pace: true, finishes: true, ...(next ? { next } : {}) } })).team_sprint;
+  const one = await ask();
+  assert.deepEqual([one.pace.finishes.length, one.pace.next], [2, "r:2"]);
+  assert.equal((await ask(one.pace.next)).pace.finishes[0].key, "ACME-3");
+  assert.match(calls.at(-1).body.jql, /statusCategory = Done AND resolutiondate >= -120d/);
+  assert.equal(calls.at(-1).body.nextPageToken, "2");
+  // Any other refusal is said.
+  const closed = fakeJira((path) => (path === "/rest/api/3/field" ? { json: FIELDS } : { status: 403, json: {} }));
+  const no = parsed(await call(loadRelease(closed.api), { team_sprint: { projects: ["ACME"], pace: true, finishes: true } }));
+  assert.equal(no.team_sprint.found, false);
+  assert.match(no.team_sprint.why, /403/);
 });

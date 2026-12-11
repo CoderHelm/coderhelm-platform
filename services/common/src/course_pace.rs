@@ -1,83 +1,232 @@
-//! Navigator's sprint forecast from the team's real pace.
+//! Navigator's sprint forecast, from how past sprints really went on from here.
 //!
-//! The pace is how many tickets the team finished per working day in its own
-//! last closed sprints (Jira's record, people's tickets and CoderHelm's alike).
-//! The whole forecast is one sum a reader can do from what the page shows:
+//! In each of the last closed sprints, how many tickets were finished after
+//! the same point of the sprint as now? Each of those sprints is one answer to
+//! "how many more will finish", never more than the tickets open now. The
+//! likely number is their average and the range is the fewest and the most, so
+//! someone who finishes late, early or evenly is forecast that way with no
+//! special case:
 //!
-//!   likely done = done + pace shown x working days left (today counts)
+//!   likely done = done + average over past sprints of min(finished after this point, open now)
 //!
-//! never more than the open tickets. The pace is rounded before the sum, not
-//! after, so the sum always comes out to the count on the page. The range is
-//! the same sum with the slowest and the fastest of those sprints. What is at
-//! risk is exactly what the sum leaves out: the stuck tickets first, then the
-//! ones not started lowest in the order, then what is being built, then what
-//! is in review. Too little history says so and forecasts nothing, never a
-//! zero.
+//! The team's view counts the team's finishes. A person's own view counts
+//! theirs: from Jira's dated record, else from their merged pull requests,
+//! else (too little of either) the team's numbers at their part of the open
+//! tickets, and the answer says which. A ticket that joined a past sprint
+//! after this point of it is not counted when Jira says when it joined: it was
+//! not among the tickets open then. What is at risk is exactly what the
+//! forecast leaves out. Too little history says so and forecasts nothing,
+//! never a zero.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc, Weekday};
 use serde_json::{json, Value};
 
 use crate::course_model::Stage;
+use crate::pr_history::History;
 
-/// Past sprints needed before a pace means anything, and the finished tickets
-/// they must hold between them.
+/// Past sprints needed before the team's numbers mean anything, and the
+/// finished tickets they must hold between them.
 pub const MIN_SPRINTS: usize = 2;
-pub const MIN_FINISHED: u32 = 8;
-/// The most past sprints the pace is read from.
-pub const MAX_SPRINTS: usize = 3;
+pub const MIN_FINISHED: usize = 8;
+/// The same for one person, counted from the first sprint they finished
+/// anything in.
+pub const MIN_OWN_SPRINTS: usize = 3;
+pub const MIN_OWN_FINISHED: usize = 5;
+/// The most past sprints a forecast is read from.
+pub const MAX_SPRINTS: usize = 6;
 
-/// One closed sprint: its name, when it ran (unix seconds) and how many
-/// tickets were finished in it.
+const DAY: i64 = 86_400;
+
+/// One finished ticket of a past sprint.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Finish {
+    pub key: String,
+    /// The Jira account that had it when it was finished; empty for nobody and
+    /// for CoderHelm itself.
+    pub by: String,
+    pub at: i64,
+    /// When it was put in the sprint; 0 when that isn't known.
+    pub joined: i64,
+}
+
+/// One closed sprint: its name, when it ran (unix seconds), how many tickets
+/// were finished in it, and each of them when the Jira app dates them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PastSprint {
     pub name: String,
     pub start: i64,
     pub end: i64,
     pub done: u32,
+    /// `None`: the app is from before it dated them, only the count is known.
+    pub finishes: Option<Vec<Finish>>,
 }
 
-/// The past sprints out of the Jira app's answer (`team_sprint.pace.sprints`).
+/// The past sprints as they are kept, or as the older Jira app answers them
+/// (`team_sprint.pace.sprints`, counts only).
 pub fn past_sprints_of(v: &Value) -> Vec<PastSprint> {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     v.as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| {
             Some(PastSprint {
-                name: s["name"].as_str().unwrap_or("").to_string(),
+                name: text(&s["name"]),
                 start: s["start"].as_i64()?,
                 end: s["end"].as_i64()?,
                 done: s["done"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                finishes: s["finishes"].as_array().map(|f| {
+                    f.iter()
+                        .map(|f| Finish {
+                            key: text(&f[0]),
+                            by: text(&f[1]),
+                            at: f[2].as_i64().unwrap_or(0),
+                            joined: f[3].as_i64().unwrap_or(0),
+                        })
+                        .collect()
+                }),
             })
         })
         .collect()
 }
 
-/// A sprint's name without its number: "Web sprint 12" and "Web sprint 11" are
-/// the same team's, "Mobile sprint 12" is another's.
-fn series(name: &str) -> String {
+/// The past sprints in the shape they are kept in, read back by
+/// [`past_sprints_of`].
+pub fn kept_form(past: &[PastSprint]) -> Value {
+    past.iter()
+        .map(|s| {
+            let mut v = json!({"name": s.name, "start": s.start, "end": s.end, "done": s.done});
+            if let Some(f) = &s.finishes {
+                v["finishes"] = f
+                    .iter()
+                    .map(|f| json!([f.key, f.by, f.at, f.joined]))
+                    .collect();
+            }
+            v
+        })
+        .collect()
+}
+
+/// The past sprints out of the Jira app's dated answers (each page's
+/// `team_sprint.pace`). `from` is how far back the pages reach: a sprint that
+/// began before it was only read in part, and is left out. A ticket counts for
+/// the sprints it was in that were running when it was finished, or, when none
+/// was, for the one that closed less than a day before.
+pub fn from_pages(pages: &[Value], from: i64) -> Vec<PastSprint> {
+    let mut sprints: BTreeMap<i64, PastSprint> = BTreeMap::new();
+    for s in pages
+        .iter()
+        .filter_map(|p| p["sprints"].as_array())
+        .flatten()
+    {
+        let (Some(id), Some(start), Some(end)) =
+            (s["id"].as_i64(), s["start"].as_i64(), s["end"].as_i64())
+        else {
+            continue;
+        };
+        sprints.entry(id).or_insert_with(|| PastSprint {
+            name: s["name"].as_str().unwrap_or("").to_string(),
+            start,
+            end,
+            done: 0,
+            finishes: Some(Vec::new()),
+        });
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for f in pages
+        .iter()
+        .filter_map(|p| p["finishes"].as_array())
+        .flatten()
+    {
+        let (Some(key), Some(at)) = (f["key"].as_str(), f["at"].as_i64()) else {
+            continue;
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let rows: Vec<(i64, i64)> = f["in"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r[0].as_i64()?, r[1].as_i64().unwrap_or(0))))
+            .collect();
+        let ran = |slack: i64| -> Vec<(i64, i64)> {
+            rows.iter()
+                .copied()
+                .filter(|(id, _)| {
+                    sprints
+                        .get(id)
+                        .is_some_and(|s| at >= s.start && at <= s.end + slack)
+                })
+                .collect()
+        };
+        let during = ran(0);
+        let hits = if during.is_empty() { ran(DAY) } else { during };
+        for (id, joined) in hits {
+            if let Some(s) = sprints.get_mut(&id) {
+                s.done += 1;
+                s.finishes.get_or_insert_with(Vec::new).push(Finish {
+                    key: key.to_string(),
+                    by: f["by"].as_str().unwrap_or("").to_string(),
+                    at,
+                    joined,
+                });
+            }
+        }
+    }
+    let mut out: Vec<PastSprint> = sprints.into_values().filter(|s| s.start >= from).collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.end));
+    out
+}
+
+fn words_of(name: &str) -> BTreeSet<String> {
     name.to_lowercase()
         .split(|c: char| !c.is_alphabetic())
         .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(str::to_string)
+        .collect()
 }
 
-/// The last closed sprints of the same team as the sprint `name`, newest first:
-/// one project often runs several teams' sprints side by side, and their pace
-/// is not this team's. Sprints are told apart by their name without its
-/// number; when none shares it (a team that names its sprints freely), the
-/// newest of all are used.
-pub fn same_team(past: &[PastSprint], name: &str) -> Vec<PastSprint> {
+/// The last closed sprints of the same team as the sprint `name` (which began
+/// at `start`), newest first: one project often runs several teams' sprints
+/// side by side, and their finishes are not this team's. A team is told by the
+/// words that come back from sprint to sprint: in "Web sprint 12 - Falcon"
+/// they are "web sprint", for "Falcon" is that one sprint's own. When no past
+/// sprint shares them (a team that names its sprints freely), the newest of
+/// all are used.
+pub fn same_team(past: &[PastSprint], name: &str, start: i64) -> Vec<PastSprint> {
     let mut sorted: Vec<&PastSprint> = past.iter().collect();
     sorted.sort_by_key(|s| std::cmp::Reverse(s.end));
-    let own = series(name);
+    // When each word was first and last seen: side by side sprints that share
+    // a nickname start together.
+    let mut seen: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for (n, at) in sorted
+        .iter()
+        .map(|s| (s.name.as_str(), s.start))
+        .chain([(name, start)])
+    {
+        for w in words_of(n) {
+            let e = seen.entry(w).or_insert((at, at));
+            *e = (e.0.min(at), e.1.max(at));
+        }
+    }
+    let team = |n: &str| -> BTreeSet<String> {
+        words_of(n)
+            .into_iter()
+            .filter(|w| seen.get(w).is_some_and(|(a, b)| b - a > DAY))
+            .collect()
+    };
+    let own = team(name);
     let same: Vec<&PastSprint> = sorted
         .iter()
         .copied()
-        .filter(|s| !own.is_empty() && series(&s.name) == own)
+        .filter(|s| !own.is_empty() && team(&s.name) == own)
         .collect();
-    let pick = if same.is_empty() { sorted } else { same };
-    pick.into_iter().take(MAX_SPRINTS).cloned().collect()
+    if same.is_empty() { sorted } else { same }
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 fn utc(t: i64) -> Option<DateTime<Utc>> {
@@ -111,59 +260,197 @@ pub fn working_days(from: i64, to: i64) -> u32 {
     n
 }
 
-/// The team's pace: tickets finished per working day, over its past sprints
-/// and in the slowest and the fastest of them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rate {
-    pub per_day: f64,
-    pub slowest: f64,
-    pub fastest: f64,
-    pub sprints: usize,
-    pub finished: u32,
+// ── Whose finishes ──────────────────────────────────────────────────────────
+
+/// A ticket's merged pull requests: when the last one merged, and who wrote
+/// them or asked CoderHelm for them (GitHub logins, lower case).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Merged {
+    pub at: i64,
+    pub people: BTreeSet<String>,
 }
 
-/// The pace of the past sprints, or `None` when there is too little history.
-pub fn rate_of(past: &[PastSprint]) -> Option<Rate> {
-    let usable: Vec<(u32, u32)> = past
+/// The merged pull requests of the team's history, by the ticket they name.
+pub fn merged_of(history: &[History]) -> BTreeMap<String, Merged> {
+    let mut out: BTreeMap<String, Merged> = BTreeMap::new();
+    for h in history.iter().filter(|h| h.merged && h.merged_at > 0) {
+        let who = if h.author_type == "person" {
+            &h.author
+        } else {
+            &h.requester
+        };
+        for key in crate::course_state::keys_of_pr(&h.title, "") {
+            let m = out.entry(key).or_default();
+            m.at = m.at.max(h.merged_at);
+            if !who.is_empty() {
+                m.people.insert(who.to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// The person whose own view is forecast.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Person {
+    /// Their Jira accounts, by a link or a match.
+    pub accounts: BTreeSet<String>,
+    /// Their GitHub login.
+    pub login: String,
+    /// Tickets they gave to CoderHelm.
+    pub given: BTreeSet<String>,
+}
+
+/// Where the numbers of a forecast come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The team's finishes.
+    Team,
+    /// The person's own, from Jira's record.
+    OwnJira,
+    /// The person's own, from their merged pull requests.
+    OwnPrs,
+    /// The team's, at the person's part of the open tickets.
+    TeamShare,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Team => "team",
+            Source::OwnJira => "own_jira",
+            Source::OwnPrs => "own_pull_requests",
+            Source::TeamShare => "team_share",
+        }
+    }
+}
+
+/// Everything a forecast is worked out from besides the sprint itself.
+#[derive(Debug, Clone, Default)]
+pub struct Record<'a> {
+    /// The team's past sprints, newest first ([`same_team`]); `None` when they
+    /// were not read.
+    pub past: Option<&'a [PastSprint]>,
+    pub merged: Option<&'a BTreeMap<String, Merged>>,
+    /// How far back (unix seconds) `merged` reaches.
+    pub merged_from: i64,
+    /// Set for a person's own view.
+    pub person: Option<&'a Person>,
+    /// The person's part of the sprint's open tickets: theirs, and everyone's.
+    pub share: (usize, usize),
+}
+
+/// The sprints of `past` that hold the person's own finishes only, or `None`
+/// when that is too little to go by. Sprints from before the first one they
+/// finished anything in are not theirs; one they finished nothing in since is.
+fn own_sprints(
+    past: &[PastSprint],
+    theirs: impl Fn(&PastSprint) -> Option<Vec<Finish>>,
+) -> Option<Vec<PastSprint>> {
+    let mut out: Vec<PastSprint> = past
         .iter()
-        .map(|s| (s.done, working_days(s.start, s.end)))
-        .filter(|(_, days)| *days > 0)
+        .map_while(|s| {
+            let f = theirs(s)?;
+            Some(PastSprint {
+                done: f.len() as u32,
+                finishes: Some(f),
+                ..s.clone()
+            })
+        })
         .collect();
-    let finished: u32 = usable.iter().map(|s| s.0).sum();
-    let days: u32 = usable.iter().map(|s| s.1).sum();
-    if usable.len() < MIN_SPRINTS || finished < MIN_FINISHED || days == 0 {
+    while out.last().is_some_and(|s| s.done == 0) {
+        out.pop();
+    }
+    let finished: usize = out.iter().map(|s| s.done as usize).sum();
+    (out.len() >= MIN_OWN_SPRINTS && finished >= MIN_OWN_FINISHED).then_some(out)
+}
+
+/// The person's own past sprints and where they were read.
+fn own_record(past: &[PastSprint], r: &Record) -> Option<(Vec<PastSprint>, Source)> {
+    let p = r.person?;
+    let login = p.login.to_lowercase();
+    let wrote = |m: &Merged| !login.is_empty() && m.people.contains(&login);
+    // In Jira: theirs when it was finished, theirs to give to CoderHelm, or
+    // done with their pull request: what their own view shows of a sprint.
+    let credited = |f: &Finish| {
+        p.accounts.contains(&f.by)
+            || (f.by.is_empty() && p.given.contains(&f.key))
+            || r.merged.and_then(|m| m.get(&f.key)).is_some_and(wrote)
+    };
+    let jira = own_sprints(past, |s| {
+        let f = s.finishes.as_ref()?;
+        Some(f.iter().filter(|f| credited(f)).cloned().collect())
+    });
+    if let Some(s) = jira {
+        return Some((s, Source::OwnJira));
+    }
+    let prs = own_sprints(past, |s| {
+        (s.start >= r.merged_from).then(|| {
+            r.merged
+                .into_iter()
+                .flatten()
+                .filter(|(_, m)| wrote(m) && m.at >= s.start && m.at <= s.end)
+                .map(|(k, m)| Finish {
+                    key: k.clone(),
+                    at: m.at,
+                    ..Finish::default()
+                })
+                .collect()
+        })
+    });
+    prs.map(|s| (s, Source::OwnPrs))
+}
+
+// ── From this point on ──────────────────────────────────────────────────────
+
+/// The same point of the past sprint `s` as `now` is of the sprint `(start,
+/// end)`: as long after it began, or, when they are not equally long, as far
+/// through it. `None` when they are too unlike to compare.
+fn same_point(s: &PastSprint, now: i64, (start, end): (i64, i64)) -> Option<i64> {
+    let (len, then) = (end - start, s.end - s.start);
+    let off = (then - len).abs();
+    if len <= 0 || then <= 0 || off > (2 * DAY).max(len / 3) {
         return None;
     }
-    let each = || {
-        usable
-            .iter()
-            .map(|(done, days)| *done as f64 / *days as f64)
-    };
-    Some(Rate {
-        per_day: finished as f64 / days as f64,
-        slowest: each().fold(f64::INFINITY, f64::min),
-        fastest: each().fold(0.0, f64::max),
-        sprints: usable.len(),
-        finished,
+    let gone = (now - start).clamp(0, len);
+    Some(if off <= 2 * DAY {
+        s.start + gone
+    } else {
+        s.start + (gone as f64 * then as f64 / len as f64) as i64
     })
 }
 
-/// A pace as the page shows it: one decimal, two under one a day.
-fn shown(per_day: f64) -> f64 {
-    let by = if per_day < 1.0 { 100.0 } else { 10.0 };
-    (per_day * by).round() / by
-}
-
-/// "3 working days left, today included". At a weekend, and before the sprint
-/// starts, today is not one of them.
-fn days_words(n: u32, now: i64, start: i64) -> String {
-    let today = now >= start
-        && utc(now).is_some_and(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun));
-    format!(
-        "{n} working {} left{}",
-        if n == 1 { "day" } else { "days" },
-        if today { ", today included" } else { "" }
-    )
+/// How many of the sprint's tickets were finished after `point` of it. With
+/// only a count for the whole sprint, its part of the working days left then.
+fn more_after(
+    s: &PastSprint,
+    point: i64,
+    merged: Option<&BTreeMap<String, Merged>>,
+    at_start: bool,
+) -> f64 {
+    let Some(finishes) = &s.finishes else {
+        let all = working_days(s.start, s.end);
+        return if at_start {
+            s.done as f64
+        } else if all == 0 {
+            0.0
+        } else {
+            s.done as f64 * working_days(point, s.end).min(all) as f64 / all as f64
+        };
+    };
+    finishes
+        .iter()
+        .filter(|f| f.at > point)
+        // It joined later: it was not one of the tickets open at that point.
+        .filter(|f| f.joined <= point)
+        // Navigator counts a ticket done once its work is merged, so one that
+        // was merged and only waited for its status was done already.
+        .filter(|f| {
+            merged
+                .and_then(|m| m.get(&f.key))
+                .is_none_or(|m| m.at > point)
+        })
+        .count() as f64
 }
 
 /// One ticket of the sprint as the forecast reads it, in the order the board
@@ -179,7 +466,8 @@ fn finished(s: Stage) -> bool {
     matches!(s, Stage::Merged | Stage::Deployed | Stage::DoneNoCode)
 }
 
-/// The order tickets are left out in when the pace doesn't cover them all.
+/// The order tickets are left out in when not all of them should finish: work
+/// in review or in progress finishes more often than work not started.
 fn left_out(open: &[&Item], n: usize) -> Vec<Value> {
     let place = |i: &Item| match i.stage {
         Stage::InReview => 3,
@@ -197,16 +485,11 @@ fn left_out(open: &[&Item], n: usize) -> Vec<Value> {
         .into_iter()
         .take(n)
         .map(|(_, i)| {
+            let more = "more is open than usually finishes from here";
             let reason = match (&i.stuck, i.stage) {
-                (Some(why), _) => {
-                    format!("Stuck, and the sprint does not have room for everything: {why}")
-                }
-                (None, Stage::InReview) => {
-                    "In review, but more is open than the team's pace covers.".to_string()
-                }
-                (None, Stage::Building) => {
-                    "In progress, but more is open than the team's pace covers.".to_string()
-                }
+                (Some(why), _) => format!("Stuck, and {more}: {why}"),
+                (None, Stage::InReview) => format!("In review, but {more}."),
+                (None, Stage::Building) => format!("In progress, but {more}."),
                 _ => "Not started, and low in the order.".to_string(),
             };
             json!({"key": i.key, "reason": reason})
@@ -214,83 +497,187 @@ fn left_out(open: &[&Item], n: usize) -> Vec<Value> {
         .collect()
 }
 
-/// The forecast, as the page's JSON fields (merged into `forecast`).
-///
-/// `share` is the part of the sprint's open tickets the items are (1.0 for
-/// everyone's): the pace belongs to the whole team, so a person's own view
-/// gets that part of it. `sprint` is when the sprint starts and ends.
-pub fn forecast(
-    items: &[Item],
-    past: Option<&[PastSprint]>,
-    share: f64,
-    now: i64,
-    sprint: (i64, i64),
-) -> Value {
+/// "5 to 9 more", "3 more each time", "nothing more".
+fn more_words(low: i64, high: i64) -> String {
+    match (low, high) {
+        (_, 0) => "nothing more".into(),
+        (a, b) if a == b => format!("{b} more each time"),
+        _ => format!("{low} to {high} more"),
+    }
+}
+
+/// One sentence when most finishes of these sprints come in their second
+/// half, from the counts themselves; `None` when they don't.
+fn late_words(used: &[&PastSprint], team: bool) -> Option<String> {
+    let (mut all, mut late, mut later) = (0, 0, 0);
+    for s in used {
+        let f = s.finishes.as_ref()?;
+        let half = s.start + (s.end - s.start) / 2;
+        let n = f.iter().filter(|f| f.at >= half).count();
+        all += f.len();
+        late += n;
+        later += usize::from(n * 2 > f.len());
+    }
+    (all >= 10 && late * 10 >= all * 6 && later * 3 >= used.len() * 2).then(|| {
+        format!(
+            " {} more in the second half of a sprint: {late} of {all} in those.",
+            if team {
+                "The team finishes"
+            } else {
+                "You finish"
+            }
+        )
+    })
+}
+
+/// The forecast, as the page's JSON fields (merged into `forecast`). `sprint`
+/// is when the sprint starts and ends.
+pub fn forecast(items: &[Item], record: &Record, now: i64, sprint: (i64, i64)) -> Value {
     let (start, end) = sprint;
     let total = items.len();
-    let done = items.iter().filter(|i| finished(i.stage)).count();
+    let open: Vec<&Item> = items.iter().filter(|i| !finished(i.stage)).collect();
+    let done = total - open.len();
     let days_left = if end > now {
-        ((end - now) as f64 / 86_400.0).ceil() as i64
+        ((end - now) as f64 / DAY as f64).ceil() as i64
     } else {
         0
     };
-    let work_left = working_days(now.max(start), end);
     let mut out = json!({
         "total": total, "done": done, "likely_done": Value::Null, "range": Value::Null,
         "at_risk": [], "unknown": 0, "unknown_items": [], "days_left": days_left,
-        // Today is one of the days left, here and in the sum.
-        "workdays_left": work_left,
+        // Today is one of the days left.
+        "workdays_left": working_days(now.max(start), end),
         "workdays_total": if start > 0 { json!(working_days(start, end)) } else { Value::Null },
     });
-    let rate = past.and_then(rate_of);
-    let (Some(rate), true) = (rate, end > 0) else {
+    let dated = start > 0 && end > start;
+    let alike: Vec<PastSprint> = record
+        .past
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| same_point(s, now, sprint).is_some())
+        .cloned()
+        .collect();
+    let (past, source) = own_record(&alike, record).unwrap_or((
+        alike,
+        if record.person.is_some() {
+            Source::TeamShare
+        } else {
+            Source::Team
+        },
+    ));
+    let used: Vec<&PastSprint> = past.iter().take(MAX_SPRINTS).collect();
+    let finishes: usize = used.iter().map(|s| s.done as usize).sum();
+    let own = matches!(source, Source::OwnJira | Source::OwnPrs);
+    if !dated || (!own && (used.len() < MIN_SPRINTS || finishes < MIN_FINISHED)) {
         out["pace"] = json!({"state": "thin"});
-        out["basis"] = json!(match (past, end > 0) {
-            (_, false) => "Not enough history to forecast yet: this sprint has no end date.",
+        out["basis"] = json!(match (record.past, dated) {
+            (_, false) => "Not enough history to forecast yet: this sprint has no start and end date.",
             (None, _) => "Not enough history to forecast yet: the past sprints haven't been read from Jira yet.",
-            _ => "Not enough history to forecast yet: it needs at least two finished sprints.",
+            _ => "Not enough history to forecast yet: it needs at least two finished sprints about as long as this one.",
         });
         return out;
+    }
+    let (theirs, everyones) = record.share;
+    let part = if source == Source::TeamShare && everyones > theirs {
+        theirs as f64 / everyones as f64
+    } else {
+        1.0
     };
-    let share = share.clamp(0.0, 1.0);
-    let open: Vec<&Item> = items.iter().filter(|i| !finished(i.stage)).collect();
-    // The one sum. Every number the page shows comes from it.
-    let room = |per_day: f64| (per_day * work_left as f64).round() as usize;
-    let likely_of = |per_day: f64| done + room(per_day).min(open.len());
-    let pace = shown(rate.per_day * share);
-    let likely = likely_of(pace);
-    let low = likely_of(shown(rate.slowest * share)).min(likely);
-    let high = likely_of(shown(rate.fastest * share)).max(likely);
-    let whose = if share < 1.0 {
+    // Once the sprint is over nothing more finishes in it.
+    let over = now >= end;
+    // Each past sprint's answer, newest first.
+    let whole: Vec<f64> = used
+        .iter()
+        .map(|s| {
+            let point = same_point(s, now, sprint).unwrap_or(s.end);
+            more_after(s, point, record.merged, now <= start)
+        })
+        .collect();
+    let capped: Vec<f64> = whole
+        .iter()
+        .map(|n| {
+            if over {
+                0.0
+            } else {
+                (n * part).min(open.len() as f64)
+            }
+        })
+        .collect();
+    let least = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
+    let most = |v: &[f64]| v.iter().copied().fold(0.0, f64::max).round() as i64;
+    let likely = done + (capped.iter().sum::<f64>() / capped.len() as f64).round() as usize;
+    let (low, high) = (done as i64 + least(&capped), done as i64 + most(&capped));
+    let n = used.len();
+    let counts_only = used.iter().any(|s| s.finishes.is_none());
+    let more = more_words(least(&whole), most(&whole));
+    let team_did = if counts_only {
+        let all: Vec<f64> = used.iter().map(|s| s.done as f64).collect();
+        let span = |a: i64, b: i64| {
+            if a == b {
+                b.to_string()
+            } else {
+                format!("{a} to {b}")
+            }
+        };
         format!(
-            "your part of the team's pace over its last {} sprints",
-            rate.sprints
+            "the team finished {} tickets in each of its last {n} sprints. Spread evenly over a sprint, that is {} more from here",
+            span(least(&all), most(&all)),
+            span(least(&whole), most(&whole))
         )
     } else {
-        format!("the team's pace over its last {} sprints", rate.sprints)
+        format!("at this point in its last {n} sprints the team went on to finish {more}")
     };
-    let days = days_words(work_left, now, start);
+    let joined = used
+        .iter()
+        .filter_map(|s| s.finishes.as_ref())
+        .flatten()
+        .any(|f| f.joined > 0);
+    let aside = match source {
+        Source::OwnPrs => " Counted from your merged pull requests, so tickets that joined a sprint later are in it.",
+        _ if joined => " Tickets that joined a sprint later aren't counted.",
+        _ => "",
+    };
+    let late = if counts_only || now >= start + (end - start) / 2 {
+        None
+    } else {
+        late_words(&used, !own)
+    };
     out["basis"] = json!(if open.is_empty() {
         "Every ticket is done.".to_string()
-    } else if work_left == 0 {
-        format!("{done} done, and no working days left.")
-    } else if likely == total {
-        format!(
-            "{done} done. The other {} fit in the {days}, at about {pace} a day ({whose}).",
-            open.len()
-        )
+    } else if over {
+        format!("{done} done, and the sprint is over.")
     } else {
-        format!("{done} done, plus about {pace} a day for the {days} ({whose}).")
+        let so_far = format!("{done} done and {} still open.", open.len());
+        let late = late.unwrap_or_default();
+        match source {
+            Source::OwnJira | Source::OwnPrs => format!(
+                "{so_far} At this point in your last {n} sprints you went on to finish {more}.{aside}{late}"
+            ),
+            Source::Team => {
+                let mut s = team_did;
+                s[..1].make_ascii_uppercase();
+                format!("{so_far} {s}.{aside}{late}")
+            }
+            Source::TeamShare => format!(
+                "{so_far} There isn't enough history of your own yet, so this is your part of the team's, {theirs} of its {} open tickets: {team_did}.{aside}",
+                everyones.max(theirs)
+            ),
+        }
     });
     out["likely_done"] = json!(likely);
     out["range"] = json!({"low": low, "high": high});
     out["at_risk"] = json!(left_out(&open, total - likely));
     out["pace"] = json!({
         "state": "ok",
-        "per_day": pace,
-        "sprints": rate.sprints,
-        "finished": rate.finished,
-        "yours": share < 1.0,
+        "source": source.as_str(),
+        "yours": record.person.is_some(),
+        "sprints": n,
+        "finished": finishes,
+        // How many more were finished from this point on, sprint by sprint,
+        // newest first: what the likely number and the range come from.
+        "past": if counts_only { Value::Null } else {
+            used.iter().zip(&whole).map(|(s, n)| json!({"name": s.name, "more": *n as u64})).collect()
+        },
     });
     out
 }
@@ -299,262 +686,527 @@ pub fn forecast(
 mod tests {
     use super::*;
 
-    // 2026-10-05 is a Monday: a two-week sprint of ten working days.
+    // 2026-10-05 is a Monday: two-week sprints that begin on it, one after
+    // the other.
     const MON: i64 = 1_791_158_400;
-    const DAY: i64 = 86_400;
+    /// The sprint being forecast is the one after the past ones.
+    const NOW_SPRINT: i64 = MON + 10 * 14 * DAY;
+    const SPRINT: (i64, i64) = (NOW_SPRINT, NOW_SPRINT + 14 * DAY);
 
-    fn sprint(n: i64, done: u32) -> PastSprint {
+    /// Noon of day `d` (0: the first Monday) of the sprint.
+    fn day(d: i64) -> i64 {
+        NOW_SPRINT + d * DAY + DAY / 2
+    }
+
+    /// The sprint `ago` sprints back, with a ticket finished in the morning
+    /// of each of `days`, all `by` the same person.
+    fn sprint_by(ago: i64, by: &str, days: &[i64]) -> PastSprint {
+        let start = NOW_SPRINT - ago * 14 * DAY;
         PastSprint {
-            name: format!("Web sprint {}", n + 1),
-            start: MON + n * 14 * DAY,
-            end: MON + (n * 14 + 13) * DAY,
+            name: format!("Web sprint {}", 20 - ago),
+            start,
+            end: start + 14 * DAY,
+            done: days.len() as u32,
+            finishes: Some(
+                days.iter()
+                    .enumerate()
+                    .map(|(n, d)| Finish {
+                        key: format!("ACME-{}{n:02}", 10 + ago),
+                        by: by.into(),
+                        at: start + d * DAY + DAY / 4,
+                        joined: start,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn sprint(ago: i64, days: &[i64]) -> PastSprint {
+        sprint_by(ago, "acct-ana", days)
+    }
+
+    fn counted(ago: i64, done: u32) -> PastSprint {
+        PastSprint {
             done,
+            finishes: None,
+            ..sprint(ago, &[])
         }
     }
 
-    fn item(key: &str, stage: Stage, stuck: Option<&str>) -> Item {
-        Item {
-            key: key.into(),
-            stage,
-            stuck: stuck.map(str::to_string),
+    fn items(done: usize, open: usize) -> Vec<Item> {
+        (0..done + open)
+            .map(|n| Item {
+                key: format!("ACME-{n}"),
+                stage: if n < done {
+                    Stage::DoneNoCode
+                } else {
+                    Stage::Ready
+                },
+                stuck: None,
+            })
+            .collect()
+    }
+
+    fn ana() -> Person {
+        Person {
+            accounts: BTreeSet::from(["acct-ana".to_string()]),
+            login: "ana-dev".into(),
+            given: BTreeSet::new(),
         }
     }
 
-    /// 7 in review, 11 building, 36 not started (the owner's sprint).
-    fn big_sprint() -> Vec<Item> {
-        let mut v = Vec::new();
-        for n in 0..5 {
-            v.push(item(&format!("A-{n}"), Stage::InReview, None));
+    fn team_view(items: &[Item], past: &[PastSprint], now: i64) -> Value {
+        let r = Record {
+            past: Some(past),
+            ..Record::default()
+        };
+        checked(forecast(items, &r, now, SPRINT))
+    }
+
+    fn own_view(items: &[Item], past: &[PastSprint], now: i64) -> Value {
+        let p = ana();
+        let open = items.iter().filter(|i| !finished(i.stage)).count();
+        let r = Record {
+            past: Some(past),
+            person: Some(&p),
+            share: (open, open * 4),
+            ..Record::default()
+        };
+        checked(forecast(items, &r, now, SPRINT))
+    }
+
+    /// Every number of a forecast agrees with the others, whatever it is.
+    fn checked(v: Value) -> Value {
+        if v["likely_done"].is_null() {
+            assert_eq!(v["at_risk"], json!([]), "{v}");
+            assert!(v["range"].is_null(), "{v}");
+            return v;
         }
-        for n in 5..14 {
-            v.push(item(&format!("A-{n}"), Stage::Building, None));
-        }
-        for n in 14..48 {
-            v.push(item(&format!("A-{n}"), Stage::Ready, None));
+        let n = |v: &Value| v.as_i64().unwrap();
+        let (done, likely, total) = (n(&v["done"]), n(&v["likely_done"]), n(&v["total"]));
+        let (low, high) = (n(&v["range"]["low"]), n(&v["range"]["high"]));
+        assert!(
+            done <= low && low <= likely && likely <= high && high <= total,
+            "{v}"
+        );
+        assert_eq!(
+            v["at_risk"].as_array().unwrap().len() as i64,
+            total - likely,
+            "{v}"
+        );
+        let basis = v["basis"].as_str().unwrap();
+        assert!(!basis.contains(" a day"), "{basis}");
+        // What a reader does with the sprints shown: cap each at what is open
+        // now and take the average.
+        if let (Some(past), "team" | "own_jira" | "own_pull_requests") = (
+            v["pace"]["past"].as_array(),
+            v["pace"]["source"].as_str().unwrap(),
+        ) {
+            let each: Vec<i64> = past
+                .iter()
+                .map(|p| n(&p["more"]).min(total - done))
+                .collect();
+            if n(&v["days_left"]) > 0 {
+                let mean = (each.iter().sum::<i64>() as f64 / each.len() as f64).round() as i64;
+                assert_eq!(likely, done + mean, "{v}");
+                assert_eq!(low, done + each.iter().min().unwrap(), "{v}");
+                assert_eq!(high, done + each.iter().max().unwrap(), "{v}");
+            }
         }
         v
     }
 
+    fn nums(v: &Value) -> (i64, i64, i64) {
+        (
+            v["range"]["low"].as_i64().unwrap(),
+            v["likely_done"].as_i64().unwrap(),
+            v["range"]["high"].as_i64().unwrap(),
+        )
+    }
+
+    /// Finishes everything in the last days of a sprint.
+    const LATE: &[i64] = &[2, 8, 9, 10, 10, 11, 11];
+    /// Finishes most of it in the first days.
+    const EARLY: &[i64] = &[0, 1, 1, 2, 2, 3, 10];
+
     #[test]
-    fn working_days_skip_weekends() {
-        assert_eq!(working_days(MON, MON + 14 * DAY - 1), 10);
-        assert_eq!(working_days(MON + 5 * DAY, MON + 6 * DAY), 0);
-        assert_eq!(working_days(MON, MON), 0);
+    fn a_late_finisher_and_an_early_one_are_told_apart_at_the_same_point() {
+        let late: Vec<_> = (1..=5).map(|k| sprint(k, LATE)).collect();
+        let early: Vec<_> = (1..=5).map(|k| sprint(k, EARLY)).collect();
+        // The same seven finished in every sprint of both, and the middle of
+        // this one with one done.
+        let v = own_view(&items(1, 7), &late, day(7));
+        assert_eq!(nums(&v), (7, 7, 7));
+        assert_eq!(v["pace"]["source"], "own_jira");
+        let v = own_view(&items(1, 7), &early, day(7));
+        assert_eq!(nums(&v), (2, 2, 2));
+        assert_eq!(v["at_risk"].as_array().unwrap().len(), 6);
     }
 
     #[test]
-    fn enough_history_gives_a_pace_of_tickets_per_working_day() {
-        let r = rate_of(&[sprint(0, 26), sprint(1, 26), sprint(2, 26)]).unwrap();
-        assert_eq!(r.sprints, 3);
-        assert!((r.per_day - 2.6).abs() < 0.01, "{}", r.per_day);
+    fn the_words_are_the_persons_own_sprints_from_this_point_on() {
+        let past = [
+            sprint(1, &[1, 4, 5, 7, 8, 9]),
+            sprint(2, &[1, 2, 4, 5, 8, 9, 10, 10, 11, 11]),
+            sprint(3, &[0, 4, 7, 8, 9, 10, 11]),
+        ];
+        let v = own_view(&items(1, 9), &past, day(3));
+        assert_eq!(
+            v["basis"],
+            "1 done and 9 still open. At this point in your last 3 sprints you went on to finish 5 to 8 more. Tickets that joined a sprint later aren't counted. You finish more in the second half of a sprint: 14 of 23 in those."
+        );
+        assert_eq!(nums(&v), (6, 7, 9));
+        assert_eq!(
+            v["pace"]["past"],
+            json!([
+                {"name": "Web sprint 19", "more": 5},
+                {"name": "Web sprint 18", "more": 8},
+                {"name": "Web sprint 17", "more": 6},
+            ])
+        );
+    }
+
+    #[test]
+    fn it_follows_the_sprint_from_its_first_day_to_its_last() {
+        let past: Vec<_> = (1..=4).map(|k| sprint(k, &[1, 3, 4, 8, 9, 11])).collect();
+        let more = |now: i64| {
+            let v = own_view(&items(0, 10), &past, now);
+            v["likely_done"].as_i64().unwrap()
+        };
+        // Before it starts, the first noon, day 4, the weekend, the second
+        // Thursday, the last noon with a finish that morning behind it.
+        assert_eq!(more(NOW_SPRINT - DAY), 6);
+        assert_eq!(more(day(0)), 6);
+        assert_eq!(more(day(3)), 4);
+        assert_eq!(more(day(5)), 3);
+        assert_eq!(more(day(6)), 3);
+        assert_eq!(more(day(10)), 1);
+        assert_eq!(more(day(11)), 0);
+        let last = own_view(&items(5, 2), &past, day(11));
+        assert_eq!(nums(&last), (5, 5, 5));
+        assert!(last["basis"]
+            .as_str()
+            .unwrap()
+            .contains("you went on to finish nothing more"));
+        // Over: nothing more finishes in it.
+        let over = own_view(&items(5, 2), &past, SPRINT.1 + 1);
+        assert_eq!(over["basis"], "5 done, and the sprint is over.");
+        assert_eq!(nums(&over), (5, 5, 5));
+    }
+
+    #[test]
+    fn no_more_than_what_is_open_counts_from_any_sprint() {
+        // Eleven more twice and one once, with three open: not three for sure.
+        let past = [
+            sprint(1, &[4, 5, 5, 6, 7, 7, 8, 8, 9, 10, 11]),
+            sprint(2, &[4, 5, 5, 6, 7, 7, 8, 8, 9, 10, 11]),
+            sprint(3, &[0, 1, 9]),
+        ];
+        let v = own_view(&items(2, 3), &past, day(3));
+        assert_eq!(nums(&v), (3, 4, 5));
+        assert!(v["basis"].as_str().unwrap().contains("finish 1 to 11 more"));
+        let all = own_view(&items(2, 1), &past, day(3));
+        assert_eq!(nums(&all), (3, 3, 3));
+        assert_eq!(all["at_risk"], json!([]));
+        assert_eq!(
+            own_view(&items(4, 0), &past, day(3))["basis"],
+            "Every ticket is done."
+        );
+    }
+
+    #[test]
+    fn a_ticket_that_joined_after_this_point_was_not_open_then() {
+        let mut past: Vec<_> = (1..=3).map(|k| sprint(k, &[2, 5, 8, 9, 10])).collect();
+        let open = items(0, 9);
+        assert_eq!(nums(&own_view(&open, &past, day(3))), (4, 4, 4));
+        // The last two of each sprint were put in it in its second week.
+        for s in &mut past {
+            let start = s.start;
+            for f in s.finishes.as_mut().unwrap().iter_mut().skip(3) {
+                f.joined = start + 7 * DAY;
+            }
+        }
+        assert_eq!(nums(&own_view(&open, &past, day(3))), (2, 2, 2));
+        // At the end of that week they were in it.
+        assert_eq!(nums(&own_view(&open, &past, day(8))), (2, 2, 2));
+        // When Jira can't say when, the ticket counts, and nothing is claimed.
+        for f in past.iter_mut().flat_map(|s| s.finishes.as_mut().unwrap()) {
+            f.joined = 0;
+        }
+        let v = own_view(&open, &past, day(3));
+        assert_eq!(nums(&v), (4, 4, 4));
+        assert!(!v["basis"].as_str().unwrap().contains("joined"));
     }
 
     #[test]
     fn too_little_history_forecasts_nothing_never_zero() {
-        // One sprint, then two sprints with almost nothing finished.
-        for past in [
-            vec![sprint(0, 30)],
-            vec![sprint(0, 2), sprint(1, 3)],
-            vec![],
-        ] {
-            let v = forecast(
-                &big_sprint(),
-                Some(&past),
-                1.0,
-                MON + 100 * DAY,
-                (MON + 98 * DAY, MON + 111 * DAY),
-            );
-            assert!(v["likely_done"].is_null());
-            assert_eq!(v["at_risk"], json!([]));
-            assert!(v["basis"]
-                .as_str()
-                .unwrap()
-                .starts_with("Not enough history to forecast yet"));
-            assert_eq!(v["pace"]["state"], "thin");
+        let one = [sprint(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9])];
+        let few = [sprint(1, &[3]), sprint(2, &[4, 5])];
+        for past in [&one[..], &few[..], &[]] {
+            for v in [
+                team_view(&items(1, 8), past, day(3)),
+                own_view(&items(1, 8), past, day(3)),
+            ] {
+                assert!(v["likely_done"].is_null());
+                assert_eq!(v["pace"]["state"], "thin");
+                assert!(v["basis"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Not enough history to forecast yet"));
+            }
         }
-        let unread = forecast(&big_sprint(), None, 1.0, MON, (MON, MON + 11 * DAY));
-        assert!(unread["likely_done"].is_null());
+        let unread = forecast(&items(1, 8), &Record::default(), day(3), SPRINT);
+        assert!(unread["basis"]
+            .as_str()
+            .unwrap()
+            .contains("haven't been read"));
+        let past: Vec<_> = (1..=3).map(|k| sprint(k, LATE)).collect();
+        let r = Record {
+            past: Some(&past),
+            ..Record::default()
+        };
+        assert!(forecast(&items(1, 8), &r, day(3), (SPRINT.0, 0))["likely_done"].is_null());
+        // A sprint of another length says nothing about this one.
+        let month = (SPRINT.0, SPRINT.0 + 30 * DAY);
+        assert!(forecast(&items(1, 8), &r, day(3), month)["likely_done"].is_null());
     }
 
     #[test]
-    fn a_sprint_mostly_done_by_people_does_not_forecast_zero() {
-        // Nothing is a CoderHelm run: every ticket is a person's, yet the
-        // pace of the team's finished tickets still gives a forecast.
-        let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
-        // Thursday 2026-12-10 12:00 UTC until Monday 2026-12-21 begins: 7
-        // working days, and Monday is not one of them.
-        let now = 1_796_904_000;
-        let v = forecast(
-            &big_sprint(),
-            Some(&past),
-            1.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY - 12 * 3600),
+    fn the_teams_view_counts_everyones_finishes() {
+        let past: Vec<_> = (1..=3)
+            .map(|k| {
+                let mut s = sprint_by(k, "acct-ana", &[1, 5, 9]);
+                let bo = sprint_by(k, "acct-bo", &[2, 4, 8, 10]);
+                s.finishes.as_mut().unwrap().extend(bo.finishes.unwrap());
+                s.done = 7;
+                s
+            })
+            .collect();
+        let v = team_view(&items(2, 20), &past, day(3));
+        assert_eq!(nums(&v), (7, 7, 7));
+        assert_eq!(v["pace"]["source"], "team");
+        assert_eq!(v["pace"]["yours"], false);
+        assert!(v["basis"].as_str().unwrap().starts_with(
+            "2 done and 20 still open. At this point in its last 3 sprints the team went on to finish 5 more each time."
+        ));
+        // Ana's own view is hers alone.
+        let hers = own_view(&items(1, 4), &past, day(3));
+        assert_eq!(hers["likely_done"], 3);
+    }
+
+    #[test]
+    fn a_new_person_gets_their_part_of_the_teams_until_their_own_is_enough() {
+        // The team finishes twelve more from here; Ana has one sprint.
+        let team = [4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10, 11];
+        let mut past: Vec<_> = (1..=4).map(|k| sprint_by(k, "acct-bo", &team)).collect();
+        for f in past[0].finishes.as_mut().unwrap().iter_mut().take(6) {
+            f.by = "acct-ana".into();
+        }
+        let v = own_view(&items(0, 5), &past, day(3));
+        assert_eq!(v["pace"]["source"], "team_share");
+        assert_eq!(v["likely_done"], 3);
+        assert_eq!(
+            v["basis"],
+            "0 done and 5 still open. There isn't enough history of your own yet, so this is your part of the team's, 5 of its 20 open tickets: at this point in its last 4 sprints the team went on to finish 12 more each time. Tickets that joined a sprint later aren't counted."
         );
-        assert_eq!(v["workdays_left"], 7);
-        assert_eq!(v["days_left"], 11);
-        let likely = v["likely_done"].as_u64().unwrap();
-        // 2.6 a day over 7 days is about 18 tickets, far less than all 48.
-        assert_eq!(likely, 18);
+        // Three sprints of hers, and a sprint off since counts as it was.
+        let mut past: Vec<_> = (1..=5).map(|k| sprint(k, &[5, 9])).collect();
+        past[1] = sprint_by(2, "acct-bo", &team);
+        past[4] = sprint_by(5, "acct-bo", &team);
+        let v = own_view(&items(0, 5), &past, day(3));
+        assert_eq!(v["pace"]["source"], "own_jira");
+        assert_eq!(v["pace"]["sprints"], 4);
+        assert_eq!(nums(&v), (0, 2, 2));
+    }
+
+    fn pr(n: u64, title: &str, author: &str, requester: &str, at: i64) -> History {
+        History {
+            repo: "acme/web".into(),
+            number: n,
+            title: title.into(),
+            author: author.into(),
+            author_type: if requester.is_empty() {
+                "person"
+            } else {
+                "coderhelm"
+            }
+            .into(),
+            requester: requester.into(),
+            merged: true,
+            merged_at: at,
+            ..History::default()
+        }
+    }
+
+    #[test]
+    fn an_older_jira_app_leaves_the_persons_merged_pull_requests_to_go_by() {
+        let past: Vec<_> = (1..=4).map(|k| counted(k, 30)).collect();
+        let mut history = Vec::new();
+        for (k, s) in past.iter().enumerate() {
+            for (n, d) in [1, 6, 9].iter().enumerate() {
+                let key = format!("ACME-{k}{n}");
+                // The first try and the one that finished it, and one CoderHelm wrote for her.
+                let t = s.start + d * DAY;
+                history.push(pr(1, &format!("{key}: try"), "Ana-Dev", "", t - 3600));
+                let (who, asked) = if n == 2 {
+                    ("coderhelm", "ana-dev")
+                } else {
+                    ("ana-dev", "")
+                };
+                history.push(pr(2, &format!("{key}: it"), who, asked, t));
+            }
+            history.push(pr(
+                3,
+                &format!("ACME-9{k}: his"),
+                "bo-dev",
+                "",
+                s.start + 8 * DAY,
+            ));
+            history.push(pr(4, "No ticket named", "ana-dev", "", s.start + 8 * DAY));
+        }
+        let merged = merged_of(&history);
+        let p = ana();
+        let open = items(1, 7);
+        let mut r = Record {
+            past: Some(&past),
+            merged: Some(&merged),
+            merged_from: 0,
+            person: Some(&p),
+            share: (7, 58),
+        };
+        let v = checked(forecast(&open, &r, day(3), SPRINT));
+        assert_eq!(v["pace"]["source"], "own_pull_requests");
+        assert_eq!(nums(&v), (3, 3, 3));
         assert!(v["basis"]
             .as_str()
             .unwrap()
-            .contains("about 2.6 a day for the 7 working days left, today included"));
+            .contains("Counted from your merged pull requests"));
+        // Pull requests only known for part of the past: not enough of it.
+        r.merged_from = past[1].start;
+        let v = checked(forecast(&open, &r, day(3), SPRINT));
+        assert_eq!(v["pace"]["source"], "team_share");
+        // The team by counts alone: evenly over the working days, seven of
+        // ten left at Thursday noon.
+        r.person = None;
+        let v = checked(forecast(&items(10, 48), &r, day(3), SPRINT));
+        assert_eq!(nums(&v), (31, 31, 31));
+        assert!(v["basis"].as_str().unwrap().contains(
+            "The team finished 30 tickets in each of its last 4 sprints. Spread evenly over a sprint, that is 21 more from here."
+        ));
+        assert!(v["pace"]["past"].is_null());
     }
 
     #[test]
-    fn at_risk_is_exactly_what_the_forecast_leaves_out() {
-        let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
-        let now = 1_796_904_000;
-        let items = big_sprint();
-        let v = forecast(
-            &items,
-            Some(&past),
-            1.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY),
-        );
-        let at_risk = v["at_risk"].as_array().unwrap();
+    fn credit_follows_who_had_it_who_gave_it_and_whose_work_it_was() {
+        let mut past: Vec<_> = (1..=3)
+            .map(|k| sprint_by(k, "acct-bo", &[5, 6, 7, 8]))
+            .collect();
+        let mut p = ana();
+        let mut merged = BTreeMap::new();
+        for s in &mut past {
+            let f = s.finishes.as_mut().unwrap();
+            // Given to CoderHelm by her; CoderHelm's for someone else; and one
+            // closed by a tester after her pull request merged.
+            f[0].by = String::new();
+            p.given.insert(f[0].key.clone());
+            f[1].by = String::new();
+            merged.insert(
+                f[2].key.clone(),
+                Merged {
+                    at: f[2].at,
+                    people: BTreeSet::from(["ana-dev".to_string()]),
+                },
+            );
+        }
+        let r = Record {
+            past: Some(&past),
+            merged: Some(&merged),
+            person: Some(&p),
+            share: (5, 20),
+            ..Record::default()
+        };
+        let v = checked(forecast(&items(0, 5), &r, day(3), SPRINT));
+        assert_eq!(v["pace"]["source"], "own_jira");
+        assert_eq!(nums(&v), (2, 2, 2));
+    }
+
+    #[test]
+    fn a_ticket_merged_before_this_point_was_done_already() {
+        let past: Vec<_> = (1..=3).map(|k| sprint(k, &[5, 6, 7])).collect();
+        let mut merged = BTreeMap::new();
+        for s in &past {
+            // Merged on day 2, moved to Done in Jira on day 5.
+            let f = &s.finishes.as_ref().unwrap()[0];
+            let at = s.start + 2 * DAY;
+            merged.insert(
+                f.key.clone(),
+                Merged {
+                    at,
+                    ..Merged::default()
+                },
+            );
+        }
+        let r = Record {
+            past: Some(&past),
+            merged: Some(&merged),
+            ..Record::default()
+        };
         assert_eq!(
-            at_risk.len() as u64 + v["likely_done"].as_u64().unwrap(),
-            v["total"].as_u64().unwrap()
+            checked(forecast(&items(1, 9), &r, day(3), SPRINT))["likely_done"],
+            3
         );
-        // The not-started tickets lowest in the order, the last one first.
-        assert_eq!(at_risk[0]["key"], "A-47");
-        assert!(at_risk
-            .iter()
-            .all(|r| r["reason"].as_str().unwrap().contains("Not started")));
+        assert_eq!(
+            checked(forecast(&items(1, 9), &r, day(0), SPRINT))["likely_done"],
+            4
+        );
     }
 
     #[test]
-    fn stuck_tickets_are_named_before_the_ones_low_in_the_order() {
-        let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
-        let now = 1_796_904_000;
-        let mut items = big_sprint();
-        items[20].stuck = Some("waiting on a decision".into());
-        let v = forecast(
-            &items,
-            Some(&past),
-            1.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY),
-        );
-        let at_risk = v["at_risk"].as_array().unwrap();
-        assert_eq!(at_risk[0]["key"], "A-20");
-        assert!(at_risk[0]["reason"]
+    fn the_last_six_sprints_are_used() {
+        let past: Vec<_> = (1..=8)
+            .map(|k| sprint(k, if k <= 6 { &[5, 6] } else { &[5, 6, 7, 8, 9] }))
+            .collect();
+        let v = own_view(&items(0, 9), &past, day(3));
+        assert_eq!(v["pace"]["sprints"], 6);
+        assert_eq!(nums(&v), (2, 2, 2));
+    }
+
+    #[test]
+    fn what_is_left_out_is_work_not_started_before_work_in_review() {
+        let past: Vec<_> = (1..=3).map(|k| sprint(k, &[1, 5, 8, 9])).collect();
+        let mut open = items(1, 6);
+        open[1].stage = Stage::InReview;
+        open[2].stage = Stage::Building;
+        open[3].stuck = Some("waiting on a decision".into());
+        let v = own_view(&open, &past, day(3));
+        let keys: Vec<&str> = v["at_risk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        // Three of six finish: the stuck one, then the lowest in the order.
+        assert_eq!(keys, ["ACME-3", "ACME-6", "ACME-5"]);
+        assert!(v["at_risk"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("waiting on a decision"));
     }
 
     #[test]
-    fn nothing_is_at_risk_only_when_the_forecast_covers_the_sprint() {
-        let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
-        let now = 1_796_904_000;
-        let small: Vec<Item> = (0..12)
-            .map(|n| item(&format!("B-{n}"), Stage::Ready, None))
-            .collect();
-        let v = forecast(
-            &small,
-            Some(&past),
-            1.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY),
-        );
-        assert_eq!(v["at_risk"], json!([]));
-        assert_eq!(v["likely_done"], 12);
-        // The same pace on a sprint four times as big falls short, and says so.
-        let big = forecast(
-            &big_sprint(),
-            Some(&past),
-            1.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY),
-        );
-        assert!(!big["at_risk"].as_array().unwrap().is_empty());
-        assert!(big["likely_done"].as_u64().unwrap() < 48);
-    }
-
-    #[test]
-    fn a_persons_own_view_gets_its_part_of_the_pace() {
-        let past = [sprint(0, 26), sprint(1, 26), sprint(2, 26)];
-        let now = 1_796_904_000;
-        let mine: Vec<Item> = (0..8)
-            .map(|n| item(&format!("C-{n}"), Stage::Ready, None))
-            .collect();
-        // Eight of 48 is a sixth of the sprint: about 3.5 of the 21.
-        let v = forecast(
-            &mine,
-            Some(&past),
-            8.0 / 48.0,
-            now,
-            (now - 3 * DAY, now + 11 * DAY),
-        );
-        assert_eq!(v["pace"]["per_day"], 0.43);
-        assert_eq!(v["pace"]["yours"], true);
-        assert_eq!(v["likely_done"], 3);
-        assert!(v["basis"].as_str().unwrap().contains("your part"));
-        assert_the_sum_works(&v);
-    }
-
-    /// Does what a reader does with the page: the pace shown times the working
-    /// days shown, on top of what is done, is the count shown, and what is at
-    /// risk is the rest.
-    fn assert_the_sum_works(v: &Value) {
-        let n = |k: &str| v[k].as_u64().unwrap() as i64;
-        let pace = v["pace"]["per_day"].as_f64().unwrap();
-        let room = (pace * n("workdays_left") as f64).round() as i64;
-        assert_eq!(
-            n("likely_done"),
-            (n("done") + room).min(n("total")),
-            "the count can't be reached from the pace and the days: {v}"
-        );
-        assert_eq!(
-            v["at_risk"].as_array().unwrap().len() as i64,
-            n("total") - n("likely_done")
-        );
-        let (low, high) = (
-            v["range"]["low"].as_i64().unwrap(),
-            v["range"]["high"].as_i64().unwrap(),
-        );
-        assert!(n("done") <= low && low <= n("likely_done"));
-        assert!(n("likely_done") <= high && high <= n("total"));
-        // The line under the headline says the same numbers.
-        let basis = v["basis"].as_str().unwrap();
-        if n("likely_done") > n("done") {
-            assert!(basis.contains(&format!("about {pace} a day")), "{basis}");
-            assert!(basis.starts_with(&format!("{} done", n("done"))), "{basis}");
-            assert!(
-                basis.contains(&format!("{} working day", n("workdays_left"))),
-                "{basis}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_shown_count_is_always_reached_from_the_shown_pace_and_days() {
-        let now = 1_796_904_000;
-        for done in [0, 1, 12, 40, 48] {
-            for closed in [[4, 5, 3], [26, 26, 26], [31, 44, 49], [90, 80, 100]] {
-                for days in [0, 1, 4, 11] {
-                    for share in [1.0, 0.5, 0.15] {
-                        let mut items = big_sprint();
-                        for i in items.iter_mut().take(done) {
-                            i.stage = Stage::DoneNoCode;
-                        }
-                        let past = [
-                            sprint(0, closed[0]),
-                            sprint(1, closed[1]),
-                            sprint(2, closed[2]),
-                        ];
-                        let v = forecast(
-                            &items,
-                            Some(&past),
-                            share,
-                            now,
-                            (now - 3 * DAY, now + days * DAY),
-                        );
-                        assert_the_sum_works(&v);
+    fn the_numbers_agree_at_every_point_of_every_kind_of_sprint() {
+        let shapes: [&[i64]; 4] = [LATE, EARLY, &[0, 3, 5, 9], &[]];
+        for a in shapes {
+            for b in shapes {
+                let past = [sprint(1, a), sprint(2, b), sprint(3, a), sprint(4, b)];
+                let counts: Vec<_> = (1..=3).map(|k| counted(k, 9 + 8 * k as u32)).collect();
+                for d in -1..=15 {
+                    for (done, open) in [(0, 1), (1, 7), (3, 40), (9, 0)] {
+                        let t = items(done, open);
+                        own_view(&t, &past, day(d));
+                        team_view(&t, &past, day(d));
+                        own_view(&t, &counts, day(d));
+                        team_view(&t, &counts, day(d));
                     }
                 }
             }
@@ -562,102 +1214,103 @@ mod tests {
     }
 
     #[test]
-    fn work_in_flight_is_not_counted_past_what_the_pace_covers() {
-        // 10 done, 30 in flight, 10 not started, three working days left at
-        // 4.1 a day: 12 more finish, not 30.
-        let mut items = Vec::new();
-        for n in 0..50 {
-            let stage = match n {
-                0..=9 => Stage::DoneNoCode,
-                10..=22 => Stage::InReview,
-                23..=39 => Stage::Building,
-                _ => Stage::Ready,
-            };
-            items.push(item(&format!("A-{n}"), stage, None));
-        }
-        let past = [sprint(0, 41), sprint(1, 33), sprint(2, 49)];
-        // Wednesday noon to Friday evening.
-        let now = MON + 98 * DAY + 2 * DAY + 12 * 3600;
-        let v = forecast(
-            &items,
-            Some(&past),
-            1.0,
-            now,
-            (now - 9 * DAY, now + 2 * DAY),
-        );
-        assert_eq!(v["workdays_left"], 3);
-        assert_eq!(v["pace"]["per_day"], 4.1);
-        assert_eq!(v["likely_done"], 22);
-        assert_eq!(v["range"], json!({"low": 20, "high": 25}));
-        assert_the_sum_works(&v);
-    }
-
-    #[test]
-    fn a_sprint_that_ends_at_local_midnight_does_not_gain_a_day() {
+    fn working_days_skip_weekends_and_gain_no_day_at_local_midnight() {
+        assert_eq!(working_days(MON, MON + 14 * DAY - 1), 10);
+        assert_eq!(working_days(MON + 5 * DAY, MON + 6 * DAY), 0);
+        assert_eq!(working_days(MON, MON), 0);
         // Ends at midnight in New York as Monday starts: 05:00 UTC on Monday.
         assert_eq!(working_days(MON, MON + 7 * DAY + 5 * 3600), 5);
         // One that ends on Monday evening has Monday.
         assert_eq!(working_days(MON, MON + 7 * DAY + 22 * 3600), 6);
-        // A weekend day is not "today included".
-        let saturday = MON + 5 * DAY;
-        assert_eq!(days_words(5, saturday, MON), "5 working days left");
-        assert_eq!(
-            days_words(1, MON, MON),
-            "1 working day left, today included"
-        );
         // The last morning is still a day.
         assert_eq!(working_days(MON + 3600, MON + 9 * 3600), 1);
     }
 
     #[test]
-    fn the_pace_is_this_teams_sprints_not_the_ones_beside_them() {
-        let named = |name: &str, n: i64, done: u32| PastSprint {
+    fn a_sprint_is_this_teams_by_the_words_that_come_back() {
+        let named = |name: &str, ago: i64| PastSprint {
             name: name.into(),
-            ..sprint(n, done)
+            ..sprint(ago, &[])
+        };
+        let names = |past: &[PastSprint], name: &str| -> Vec<String> {
+            same_team(past, name, NOW_SPRINT)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
         };
         let past = [
-            named("Web sprint 11", 2, 30),
-            named("Mobile sprint 11", 2, 4),
-            named("Web sprint 10", 1, 28),
-            named("Mobile sprint 10", 1, 5),
+            named("Web sprint 11", 1),
+            named("Mobile sprint 11", 1),
+            named("Web sprint 10", 2),
+            named("Mobile sprint 10", 2),
         ];
-        let own = same_team(&past, "Web sprint 12");
-        assert_eq!(own.iter().map(|s| s.done).collect::<Vec<_>>(), [30, 28]);
+        assert_eq!(
+            names(&past, "Web sprint 12"),
+            ["Web sprint 11", "Web sprint 10"]
+        );
         // One finished sprint of its own: that one, never another team's.
-        let first = same_team(&past[1..3], "Web sprint 12");
-        assert_eq!(first.iter().map(|s| s.done).collect::<Vec<_>>(), [28]);
-        // Free names: the newest of all, at most three.
-        let free = same_team(&past, "Falcon");
-        assert_eq!(free.len(), 3);
-        assert_eq!(free[0].done, 30);
+        assert_eq!(names(&past[1..3], "Web sprint 12"), ["Web sprint 10"]);
+        // Each sprint has a nickname of its own, shared by both teams.
+        let past = [
+            named("ACME Sprint 11 - Heron", 1),
+            named("ACME Sprint 11 Mobile - Heron", 1),
+            named("ACME Sprint 10 - Gull", 2),
+            named("ACME Sprint 10 Mobile- Gull", 2),
+        ];
+        assert_eq!(
+            names(&past, "ACME Sprint 12 - Ibis"),
+            ["ACME Sprint 11 - Heron", "ACME Sprint 10 - Gull"]
+        );
+        assert_eq!(
+            names(&past, "ACME Sprint 12 Mobile - Ibis"),
+            [
+                "ACME Sprint 11 Mobile - Heron",
+                "ACME Sprint 10 Mobile- Gull"
+            ]
+        );
+        // Free names: the newest of all.
+        assert_eq!(
+            names(&[named("Osprey", 2), named("Kite", 1)], "Falcon"),
+            ["Kite", "Osprey"]
+        );
     }
 
     #[test]
-    fn the_pace_is_read_from_the_older_jira_app_and_from_the_newer_one() {
-        let row = |id: i64, name: &str, n: i64, done: u32| {
-            let s = sprint(n, done);
-            json!({"id": id, "name": name, "start": s.start, "end": s.end, "done": done})
+    fn the_jira_apps_pages_make_the_past_sprints_and_are_kept_whole() {
+        let s = |id: i64, ago: i64| {
+            let p = sprint(ago, &[]);
+            json!({"id": id, "name": p.name, "start": p.start, "end": p.end})
         };
-        // The older app: the project's newest three, whoever's they are.
-        let old = past_sprints_of(&json!([
-            row(6, "Web sprint 11", 2, 30),
-            row(5, "Mobile sprint 11", 2, 4),
-            row(4, "Web sprint 10", 1, 28),
-        ]));
-        let own = same_team(&old, "Web sprint 12");
-        assert_eq!(own.iter().map(|s| s.done).collect::<Vec<_>>(), [30, 28]);
-        assert!(rate_of(&own).is_some());
-        // The newer one: more of them, and this team's newest three are used.
-        let new = past_sprints_of(&Value::Array(
-            (0..12)
-                .map(|k| {
-                    let team = if k % 2 == 0 { "Web" } else { "Mobile" };
-                    row(40 - k, &format!("{team} sprint {}", 11 - k / 2), 12 - k, 20)
-                })
-                .collect(),
-        ));
-        let own = same_team(&new, "Web sprint 12");
-        assert_eq!(own.len(), MAX_SPRINTS);
-        assert!(own.iter().all(|s| s.name.starts_with("Web")));
+        let (one, two, three) = (sprint(1, &[]), sprint(2, &[]), sprint(3, &[]));
+        let pages = [
+            json!({"sprints": [s(1, 1), s(2, 2)], "finishes": [
+                {"key": "ACME-1", "by": "acct-ana", "at": one.start + DAY, "in": [[2, two.start], [1, one.start - 60]]},
+                // Closed as the sprint was closed, and again on the next page.
+                {"key": "ACME-2", "by": "", "at": two.end + 600, "in": [[2, 0]]},
+            ]}),
+            json!({"sprints": [s(2, 2), s(3, 3)], "finishes": [
+                {"key": "ACME-2", "by": "", "at": two.end + 600, "in": [[2, 0]]},
+                {"key": "ACME-3", "by": "acct-bo", "at": three.end - 5, "in": [[3, three.start]]},
+                // Long after its sprint: no sprint's finish.
+                {"key": "ACME-4", "by": "acct-bo", "at": one.end + 9 * DAY, "in": [[3, three.start]]},
+            ]}),
+        ];
+        // Sprint 3 began before the pages reach: it would count too low.
+        let past = from_pages(&pages, three.start + DAY);
+        assert_eq!(
+            past.iter()
+                .map(|s| (s.name.as_str(), s.done))
+                .collect::<Vec<_>>(),
+            [("Web sprint 19", 1), ("Web sprint 18", 1)]
+        );
+        assert_eq!(past[0].finishes.as_ref().unwrap()[0].joined, one.start - 60);
+        assert_eq!(from_pages(&pages, 0).len(), 3);
+        assert_eq!(past_sprints_of(&kept_form(&past)), past);
+        // An older app's answer holds counts, and is kept as that.
+        let old = past_sprints_of(
+            &json!([{"id": 6, "name": "Web sprint 11", "start": 1, "end": 2, "done": 30}]),
+        );
+        assert_eq!((old[0].done, old[0].finishes.is_none()), (30, true));
+        assert_eq!(past_sprints_of(&kept_form(&old)), old);
     }
 }

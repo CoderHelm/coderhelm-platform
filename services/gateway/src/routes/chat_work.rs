@@ -287,7 +287,8 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
                 "what": {"type": "string", "enum": ["overview", "item", "stuck", "suggestions"]},
                 "key": {"type": "string", "description": "A ticket key, for item"},
                 "board": {"type": "string", "description": "A Jira project key"},
-                "sprint": {"type": "string", "description": "A sprint id, or active"}
+                "sprint": {"type": "string", "description": "A sprint id, or active"},
+                "view": {"type": "string", "enum": ["everyone", "mine"], "description": "mine: only the asker's own tickets, with a forecast from their own past sprints. Use it for \"will I finish my tickets\""}
             }, "required": ["what"]}
         }));
     }
@@ -589,6 +590,7 @@ async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
     let p = c::Params {
         board: input["board"].as_str().map(str::to_string),
         sprint: input["sprint"].as_str().map(str::to_string),
+        view: input["view"].as_str().map(str::to_string),
         ..c::Params::default()
     };
     let r = match input["what"].as_str().unwrap_or("overview") {

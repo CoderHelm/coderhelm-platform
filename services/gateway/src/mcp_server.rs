@@ -338,7 +338,8 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({
                     "board": { "type": "string", "description": "A Jira project key. Default: every project enabled for CoderHelm." },
-                    "sprint": { "type": "string", "description": "A sprint id, or active (the default)." }
+                    "sprint": { "type": "string", "description": "A sprint id, or active (the default)." },
+                    "view": { "type": "string", "enum": ["everyone", "mine"], "description": "everyone (the default), or mine: only your own tickets, with a forecast from your own past sprints." }
                 }),
                 &[],
             )
@@ -1041,7 +1042,7 @@ async fn request_review(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult
 
 fn course_params(args: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for k in ["board", "sprint"] {
+    for k in ["board", "sprint", "view"] {
         if let Some(v) = arg(args, k) {
             parts.push(format!("{k}={}", q(v)));
         }
