@@ -54,6 +54,10 @@ pub enum PauseKind {
     TokenLimit,
     /// A new run waits: what is left is less than a run like it takes.
     TokenRoom,
+    /// A model call was refused by a daily limit (the feature's, the
+    /// team's, or the feature turned off): it goes on at 00:00 UTC, or as
+    /// soon as an admin resumes it or changes the limit.
+    DailyLimit,
 }
 
 /// A run waiting on the token limit, typed (kept in the run's
@@ -171,6 +175,14 @@ pub fn month_turn(now: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(now + Duration::days(31))
 }
 
+/// 00:00 UTC on the day after `now`'s: when the daily limits start again.
+pub fn day_turn(now: DateTime<Utc>) -> DateTime<Utc> {
+    (now.date_naive() + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .map(|t| t.and_utc())
+        .unwrap_or(now + Duration::days(1))
+}
+
 /// 00:00 UTC on the first day of `now`'s month.
 pub fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
@@ -204,6 +216,25 @@ impl Pause {
             need: 0,
             in_progress: false,
             resumes_at: month_turn(now).to_rfc3339(),
+            line: String::new(),
+            settings_path: SETTINGS_PATH.to_string(),
+        }
+        .with_line()
+    }
+
+    /// The pause for a call a daily limit refused at `now` (its words read
+    /// back by `token_watch::read_refusal`): `limit` names who the limit
+    /// holds, `max` is the limit in cents (0 for a feature turned off).
+    pub fn day_limit_reached(r: &crate::token_watch::DayRefusal, now: DateTime<Utc>) -> Pause {
+        Pause {
+            kind: PauseKind::DailyLimit,
+            limit: r.who.clone(),
+            used: 0,
+            max: r.limit_usd.map_or(0, |n| (n * 100.0).round() as u64),
+            room: 0,
+            need: 0,
+            in_progress: false,
+            resumes_at: day_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
         }
@@ -253,7 +284,7 @@ impl Pause {
 
     /// Whether the run had started: it goes first when woken.
     pub fn mid_run(&self) -> bool {
-        self.kind == PauseKind::TokenLimit || self.in_progress
+        matches!(self.kind, PauseKind::TokenLimit | PauseKind::DailyLimit) || self.in_progress
     }
 
     fn with_line(mut self) -> Self {
@@ -275,6 +306,17 @@ impl Pause {
             .map(utc_label)
             .unwrap_or_else(|| "the first of next month".to_string());
         match self.kind {
+            PauseKind::DailyLimit if self.max == 0 => format!(
+                "Paused: {} is turned off on the Token limit page. Goes on as soon as an admin \
+                 turns it on again.",
+                self.limit
+            ),
+            PauseKind::DailyLimit => format!(
+                "Paused: {} reached its daily limit of ${:.2}. Resumes by itself on {when} when \
+                 the day turns, or as soon as an admin resumes it or raises the limit.",
+                self.limit,
+                self.max as f64 / 100.0
+            ),
             PauseKind::TokenLimit => format!(
                 "Paused: {} is used up ({} of {}). Resumes by itself on {when} when the month \
                  turns, or as soon as an admin raises the limit.",
@@ -332,7 +374,7 @@ pub fn waits_on_limit(
             wait.detail.as_str(),
         ]
         .iter()
-        .any(|t| refusal(t).is_some())
+        .any(|t| refusal(t).is_some() || crate::token_watch::read_refusal(t).is_some())
 }
 
 // ── What a run takes, and the room left ─────────────────────────────────────

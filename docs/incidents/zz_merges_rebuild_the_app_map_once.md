@@ -1,0 +1,5 @@
+# zz. `zz_merges_rebuild_the_app_map_once`
+
+**What happened:** A busy org's merges rebuilt the App map dozens of times a day. Every push to a default branch queued a whole rebuild, and only the journeys had a daily budget of their own: the build and its descriptions were held by the App map's default daily ceiling alone, four times its own 14 day median and never under $25, which rose with the rebuilds' own spend. Admins had no way to set a daily limit, and a feature they resumed ran with no limit for the rest of the day.
+
+**The guarantee:** Pushes close together are one rebuild, after a quiet spell and at most every few hours (the team's own numbers on the App map's settings), and a rebuild works only on the repositories that moved. Every automatic model call asks the daily limits first: the feature's own or the default, the team's on all automatic work together, and features turned off; chat and questions to a team agent never wait. At a limit the work waits whole, says why and until when, and goes on by itself when the UTC day turns. A resume is one more day's limit, never the rest of the day without one.

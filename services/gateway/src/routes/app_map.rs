@@ -20,7 +20,11 @@
 //!   worked out from the kept `MAPUSE#` rows only
 //!   (`common::app_map_use::summarize`). Any member reads their team's
 //!   uses; Chat and MCP uses name the person only to them and to admins;
-//! - `POST /api/app-map/rebuild`: an admin builds it again.
+//! - `POST /api/app-map/rebuild`: an admin builds it again;
+//! - `GET` and `PUT /api/app-map/settings`: how often pushes rebuild the
+//!   map (after a quiet spell, at most every few hours), what a rebuild
+//!   cost this week and how often it ran, and the App map's daily limit
+//!   (set on the Token limit page). Admins and owners.
 
 use std::sync::Arc;
 
@@ -217,7 +221,128 @@ pub fn status_view(st: Option<&am::Status>, map: MapFacts, team_repos: u32, now:
         // once it can be read again).
         "unread": s.unread,
         "journeys_note": am::unread_line(&s.unread),
+        // A daily limit holds the map's work: why, and when it goes on by
+        // itself (unix seconds).
+        "held": if s.held_until > now { s.held.clone() } else { String::new() },
+        "held_until": if s.held_until > now { s.held_until } else { 0 },
+        // Pushes wait to be rebuilt in one go after a quiet spell.
+        "pushes_waiting_since": s.waiting_since,
     })
+}
+
+/// The App map's settings (pure): how often pushes rebuild it, what the
+/// rebuilds of the last week cost, and its daily limit (`limit`, the Token
+/// limit page's `app_map` row).
+pub fn settings_view(
+    st: Option<&am::Status>,
+    r: &am::Rebuilds,
+    limit: Option<&Value>,
+    now: i64,
+) -> Value {
+    let s = st.cloned().unwrap_or_default();
+    let (builds, each, total) = am::week_of(&s.history, now);
+    let d = am::Rebuilds::default();
+    let recent: Vec<Value> = s
+        .history
+        .iter()
+        .rev()
+        .take(10)
+        .map(
+            |b| json!({ "started": b.started, "ended": b.ended, "state": b.state, "usd": b.usd() }),
+        )
+        .collect();
+    json!({
+        "rebuilds": { "quiet_minutes": r.quiet_minutes, "every_hours": r.every_hours },
+        "defaults": { "quiet_minutes": d.quiet_minutes, "every_hours": d.every_hours },
+        "week": {
+            "builds": builds,
+            "each_usd": (each * 100.0).round() / 100.0,
+            "total_usd": (total * 100.0).round() / 100.0,
+        },
+        "recent": recent,
+        "held": if s.held_until > now { s.held.clone() } else { String::new() },
+        "held_until": if s.held_until > now { s.held_until } else { 0 },
+        "pushes_waiting_since": s.waiting_since,
+        "daily_limit": limit.cloned().unwrap_or(Value::Null),
+        "limits_href": "/settings/budget#daily-limits",
+    })
+}
+
+async fn settings_now(state: &AppState, team: &str) -> Result<Value, StatusCode> {
+    let table = &state.config.settings_table_name;
+    let (st, r, limits) = tokio::join!(
+        am::status(&state.dynamo, table, team),
+        am::load_rebuilds(&state.dynamo, table, team),
+        super::usage_where::daily_limits_now(state, team),
+    );
+    let limits = limits.ok();
+    let row = limits.as_ref().and_then(|l| {
+        l["features"]
+            .as_array()?
+            .iter()
+            .find(|f| f["feature"] == common::usage::feature::APP_MAP)
+            .cloned()
+    });
+    Ok(settings_view(
+        st.as_ref(),
+        &r,
+        row.as_ref(),
+        chrono::Utc::now().timestamp(),
+    ))
+}
+
+/// GET /api/app-map/settings
+pub async fn get_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    settings_now(&state, &claims.team_id).await.map(Json)
+}
+
+/// PUT /api/app-map/settings: `{quiet_minutes, every_hours}`. Written to the
+/// team's audit log.
+pub async fn put_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let fail = |code: StatusCode, why: &str| (code, Json(json!({ "error": why })));
+    let allowed = claims.require_role(3);
+    allowed.map_err(|c| fail(c, "Only admins and the owner can change this."))?;
+    let r = am::Rebuilds::from_body(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let table = &state.config.settings_table_name;
+    let before = am::load_rebuilds(&state.dynamo, table, &claims.team_id).await;
+    if before != r {
+        super::roles::record(
+            &state,
+            &claims,
+            super::roles::AuditEntry {
+                action: "app_map_rebuilds",
+                role_id: "",
+                role_name: "",
+                detail: format!(
+                    "App map rebuilds: after {} quiet minutes, at most every {} hours (was {} and {})",
+                    r.quiet_minutes, r.every_hours, before.quiet_minutes, before.every_hours
+                ),
+            },
+        )
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "The change couldn't be written to the audit log, so nothing was saved."))?;
+        am::save_rebuilds(&state.dynamo, table, &claims.team_id, &r)
+            .await
+            .map_err(|e| {
+                error!("app map: rebuild settings not saved: {e}");
+                fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The settings weren't saved.",
+                )
+            })?;
+    }
+    settings_now(&state, &claims.team_id)
+        .await
+        .map(Json)
+        .map_err(|c| fail(c, "Saved, but the settings couldn't be read back."))
 }
 
 /// What the Knowledge page says about the map: it is not embedded as
@@ -1455,6 +1580,7 @@ mod tests {
                 "estimate": {"low_secs": 15 * 60, "high_secs": 30 * 60},
                 "built_at": 0, "built_repos": 0, "now": now, "floorplan": am::FLOORPLAN_VERSION.trim(),
                 "reason": "", "unread": [], "journeys_note": "",
+                "held": "", "held_until": 0, "pushes_waiting_since": 0,
             })
         );
         // Built: when, and from how many repositories; nothing running.

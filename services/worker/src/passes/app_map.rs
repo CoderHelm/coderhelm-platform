@@ -95,6 +95,17 @@ pub struct Job {
 
 /// Whether the map there now is current: made from these heads by this
 /// extractor. Pure.
+/// The repositories whose default branch moved since the last map (every
+/// one for a first map or a map another extractor made). Pure.
+pub fn moved_repos(job: &Job) -> Vec<String> {
+    let fresh = job.built.is_empty() || job.extractor != am::EXTRACTOR_VERSION;
+    job.heads
+        .iter()
+        .filter(|(r, h)| fresh || job.built.get(*r) != Some(*h))
+        .map(|(r, _)| r.clone())
+        .collect()
+}
+
 pub fn up_to_date(have_map: bool, heads: &BTreeMap<String, String>, job: &Job) -> bool {
     have_map && *heads == job.built && job.extractor == am::EXTRACTOR_VERSION
 }
@@ -777,24 +788,124 @@ pub async fn queue(
         .is_ok()
 }
 
+/// The longest an SQS message can wait (seconds): a longer wait is several.
+const MAX_DELAY_SECS: i64 = 900;
+
 /// After a push to a default branch: a team that has a map gets it brought
-/// up to date (once, a little later, so a burst of pushes is one update).
+/// up to date, once the pushes settle (`am::settle`): one rebuild after the
+/// default branches were quiet for a while, or at most every few hours
+/// while merges keep landing, as the App map's settings say. The first push
+/// of a wait sends the one chain of settle messages; later ones only move
+/// the quiet spell on.
 pub async fn after_push(state: &WorkerState, team_id: &str) {
     if s3_get(state, &am::state_key(team_id)).await.is_none() {
         return;
     }
-    // A build already queued or running covers this push.
-    if let Ok(Ok(st)) =
-        am::queue_build(&state.dynamo, &state.config.settings_table_name, team_id).await
-    {
-        queue(state, team_id, "", &st.build, 0, 120).await;
+    let table = &state.config.settings_table_name;
+    let now = chrono::Utc::now().timestamp();
+    let chain = uuid::Uuid::new_v4().simple().to_string();
+    let noted = am::update_status(&state.dynamo, table, team_id, |cur| {
+        am::note_push(cur, now, &chain)
+    })
+    .await;
+    let Ok(am::Updated::Written(st)) = noted else {
+        return;
+    };
+    if st.settle == chain && st.waiting_since == now {
+        let r = am::load_rebuilds(&state.dynamo, table, team_id).await;
+        let first = (r.quiet_minutes as i64 * 60).min(MAX_DELAY_SECS) as i32;
+        queue(state, team_id, "settle", &chain, 0, first).await;
+    }
+}
+
+/// When the daily limits start again: 00:00 UTC after `now`.
+fn day_turn(now: i64) -> i64 {
+    (now / 86_400 + 1) * 86_400
+}
+
+/// A settle message: the rebuild starts when the pushes settled and no
+/// daily limit holds the map; otherwise the chain looks again later, so it
+/// starts by itself once the spell or the day is over.
+async fn settle_step(state: &WorkerState, team_id: &str, chain: &str) {
+    let table = &state.config.settings_table_name;
+    let now = chrono::Utc::now().timestamp();
+    let st = am::status(&state.dynamo, table, team_id).await;
+    if st.as_ref().is_none_or(|s| s.settle != chain) {
+        return;
+    }
+    let r = am::load_rebuilds(&state.dynamo, table, team_id).await;
+    match am::settle(now, st.as_ref(), &r) {
+        am::Settle::Drop => {}
+        am::Settle::Wait(secs) => {
+            queue(
+                state,
+                team_id,
+                "settle",
+                chain,
+                0,
+                secs.clamp(60, MAX_DELAY_SECS) as i32,
+            )
+            .await;
+        }
+        am::Settle::Build => {
+            if let Some(why) =
+                common::usage::feature_refusal(team_id, common::usage::feature::APP_MAP).await
+            {
+                held(state, team_id, "", &why, now).await;
+                return;
+            }
+            if let Ok(Ok(st)) = am::queue_build(&state.dynamo, table, team_id).await {
+                info!(team_id, "App map: the pushes settled, rebuilding");
+                queue(state, team_id, "", &st.build, 0, 0).await;
+            }
+        }
+    }
+}
+
+/// A daily limit holds the map's work: the build `build` (if it is the one
+/// running) stops with the reason, the page says why and until when, and a
+/// settle chain picks the pushes up again once the limit lets it.
+async fn held(state: &WorkerState, team_id: &str, build: &str, why: &str, now: i64) {
+    let chain = uuid::Uuid::new_v4().simple().to_string();
+    let until = day_turn(now);
+    let written = am::update_status(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        |cur| am::hold(cur, build, why, until, now, &chain),
+    )
+    .await;
+    info!(team_id, why, "App map: held by a daily limit");
+    if matches!(written, Ok(am::Updated::Written(_))) {
+        queue(state, team_id, "settle", &chain, 0, MAX_DELAY_SECS as i32).await;
     }
 }
 
 /// One step of a team's map: the message's turn of its build, taken once.
 pub async fn run(state: &WorkerState, msg: AppMapMessage) {
     let team_id = msg.team_id.clone();
+    if msg.step == "settle" {
+        settle_step(state, &team_id, &msg.build).await;
+        return;
+    }
     if msg.step == "flows" {
+        // A daily limit holds the journeys too: the same message looks
+        // again later, and goes on once the limit lets it.
+        if common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP)
+            .await
+            .is_some()
+        {
+            queue(
+                state,
+                &team_id,
+                "flows",
+                &msg.build,
+                msg.turn,
+                MAX_DELAY_SECS as i32,
+            )
+            .await;
+            return;
+        }
         // The journeys come after the map is ready, outside the build's
         // turns; the step runs once (it takes its input before asking).
         let call = flows_step(state, &team_id, msg.turn);
@@ -829,8 +940,44 @@ pub async fn run(state: &WorkerState, msg: AppMapMessage) {
         }
     };
     let build = st.build.clone();
-    let call = step(state, msg, &build, st.turn);
-    if let Err(e) = common::usage::with_feature(common::usage::feature::APP_MAP, call).await {
+    // Asked before any of the step's model calls: a map held by a daily
+    // limit makes none, and waits whole instead of failing half way.
+    if let Some(why) =
+        common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP).await
+    {
+        held(state, &team_id, &build, &why, now).await;
+        return;
+    }
+    let tally = std::sync::Arc::new(common::usage::SpendTally::default());
+    let call = common::usage::with_spend_tally(tally.clone(), step(state, msg, &build, st.turn));
+    let result = common::usage::with_feature(common::usage::feature::APP_MAP, call).await;
+    // What the step's model calls cost goes on the build, for the App
+    // map's settings (what a rebuild costs).
+    let spent = tally.usd();
+    if spent > 0.0 {
+        let _ = am::update_status(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &team_id,
+            |cur| am::add_spend(cur, &build, spent),
+        )
+        .await;
+    }
+    if let Err(e) = result {
+        // A daily limit reached half way: the build waits for it, said so.
+        if let Some(why) =
+            common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP).await
+        {
+            held(
+                state,
+                &team_id,
+                &build,
+                &why,
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+            return;
+        }
         warn!(team_id, error = %e, "App map: the step failed");
         let _ = change(state, &team_id, |cur, now| am::failed(cur, &build, &e, now)).await;
     }
@@ -1137,9 +1284,11 @@ async fn step(
             )
             .await?;
             // What CoderHelm already knows about each repository (its code
-            // map) helps where Floorplan's scan summary is thin.
+            // map) helps where Floorplan's scan summary is thin: on an
+            // update, only the repositories whose default branch moved.
+            let moved = moved_repos(&job);
             let mut known = String::new();
-            for r in job.heads.keys() {
+            for r in job.heads.keys().filter(|r| moved.contains(r)) {
                 if let Some(m) = common::code_map::load(
                     &state.dynamo,
                     &state.config.settings_table_name,
@@ -1184,6 +1333,18 @@ async fn step(
                     },
                 ),
                 ("What CoderHelm already knows about each repository", known),
+                (
+                    "Repositories whose default branch moved since the last map (the rest are unchanged)",
+                    if job.built.is_empty() {
+                        String::new()
+                    } else {
+                        moved
+                            .iter()
+                            .map(|r| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                ),
             ];
             let answer = run_job(
                 state,

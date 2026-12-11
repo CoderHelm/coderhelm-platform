@@ -3,6 +3,13 @@
 //! that spent most; and the admin's controls over each feature's daily limit
 //! (set, clear, resume). The rows are read and added up by
 //! `common::spend_view`; who spent is given its real name and link here.
+//!
+//! `GET /api/usage/daily-limits` and `PUT` are the Token limit page's daily
+//! limits: the team's own on every feature's automatic work together, each
+//! feature's own (or the default), features turned off, and today's spend
+//! against each. They live in the one place the check before each model
+//! call reads (`common::token_watch`, `SETTINGS#TOKEN_WATCH`), and every
+//! save is in the team's audit log.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -108,8 +115,10 @@ fn daily_limit(p: &Parts, f: &str, today: &str) -> Value {
         "set_by_team": p.settings.ceilings.contains_key(f),
         "spent_usd": usd(spent),
         "usual_day_usd": usd(usual),
-        "paused": p.settings.refusal(f, today, spent, usual).is_some(),
-        "resumed": p.settings.resumed.get(f).map(String::as_str) == Some(today),
+        // A feature turned off is not "paused": nothing resumes it today.
+        "paused": !p.settings.off.contains(f) && p.settings.refusal(f, today, spent, usual).is_some(),
+        "resumed": p.settings.resumed_on(f, today),
+        "off": p.settings.off.contains(f),
         "over_usual": tw::day_flagged(spent, usual),
     })
 }
@@ -561,19 +570,46 @@ pub async fn put_watch(
 ) -> Result<StatusCode, StatusCode> {
     claims.require_role(3)?;
     let feature = body["feature"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-    if !tw::pausable(feature) {
+    let team_wide = feature == tw::TEAM;
+    if !tw::pausable(feature) && !team_wide {
         return Err(StatusCode::BAD_REQUEST);
     }
     let table = &state.config.settings_table_name;
     if body["resume"].as_bool() == Some(true) {
         let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        tw::resume(&state.dynamo, table, &claims.team_id, feature, &day)
+        // One more day's limit from what it has spent now.
+        let spent = tw::try_day(
+            &state.dynamo,
+            &state.config.analytics_table_name,
+            &claims.team_id,
+            &day,
+        )
+        .await
+        .map_err(|e| {
+            error!("Failed to read today's spend for a resume: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        let from = if team_wide {
+            tw::automatic_usd(&spent)
+        } else {
+            spent.get(feature).map(|s| s.usd).unwrap_or(0.0)
+        };
+        audit(
+            &state,
+            &claims,
+            format!("{} resumed for today at ${from:.2}", tw::who(feature)),
+        )
+        .await?;
+        tw::resume(&state.dynamo, table, &claims.team_id, feature, &day, from)
             .await
             .map_err(|e| {
                 error!("Failed to resume a feature: {e}");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
         return Ok(StatusCode::OK);
+    }
+    if team_wide {
+        return Err(StatusCode::BAD_REQUEST);
     }
     let usd = match body.get("ceiling_usd") {
         Some(Value::Null) => None,
@@ -583,6 +619,16 @@ pub async fn put_watch(
         },
         None => return Err(StatusCode::BAD_REQUEST),
     };
+    audit(
+        &state,
+        &claims,
+        format!(
+            "{} daily limit set to {}",
+            usage::feature::label(feature),
+            usd.map_or("the default".to_string(), |n| format!("${n:.2}"))
+        ),
+    )
+    .await?;
     tw::set_ceiling(&state.dynamo, table, &claims.team_id, feature, usd)
         .await
         .map_err(|e| {
@@ -590,6 +636,165 @@ pub async fn put_watch(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     Ok(StatusCode::OK)
+}
+
+/// One line in the team's audit log; the change is refused when it can't be
+/// written, so no limit changes without a record of it.
+async fn audit(state: &AppState, claims: &Claims, detail: String) -> Result<(), StatusCode> {
+    super::roles::record(
+        state,
+        claims,
+        super::roles::AuditEntry {
+            action: "token_limits",
+            role_id: "",
+            role_name: "",
+            detail,
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+// ── The Token limit page's daily limits ────────────────────────────────────
+
+/// GET /api/usage/daily-limits: the team's daily limit, each feature's, the
+/// features turned off and the work never paused, with today's spend
+/// against each. Admins and owners only.
+pub async fn get_daily_limits(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<Value>, StatusCode> {
+    claims.require_role(3)?;
+    daily_limits_now(&state, &claims.team_id).await.map(Json)
+}
+
+pub(crate) async fn daily_limits_now(state: &AppState, team: &str) -> Result<Value, StatusCode> {
+    let now = chrono::Utc::now();
+    let (view, settings) = tokio::join!(
+        sv::load(
+            &state.dynamo,
+            &state.config.analytics_table_name,
+            team,
+            Period::Today,
+            None,
+            now
+        ),
+        tw::load_settings(&state.dynamo, &state.config.settings_table_name, team),
+    );
+    let view = view.map_err(|e| {
+        error!("Failed to read today's usage for the daily limits: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(limits_body(&settings, &view.today, &view.past, now))
+}
+
+/// PUT /api/usage/daily-limits: `{team_usd: number | null, features:
+/// [{feature, usd: number | null, off: bool}]}`, written whole. A feature
+/// left out keeps the default and is on. Answers with the limits as saved.
+pub async fn put_daily_limits(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let fail = |code: StatusCode, why: &str| (code, Json(json!({ "error": why })));
+    let allowed = claims.require_role(3);
+    allowed.map_err(|c| fail(c, "Only admins and the owner can change the limits."))?;
+    let limits =
+        tw::DailyLimits::from_body(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let table = &state.config.settings_table_name;
+    let before = tw::load_settings(&state.dynamo, table, &claims.team_id).await;
+    let changes = limits.changes_from(&before);
+    if !changes.is_empty() {
+        audit(
+            &state,
+            &claims,
+            format!("Daily limits: {}", changes.join("; ")),
+        )
+        .await
+        .map_err(|c| {
+            fail(
+                c,
+                "The change couldn't be written to the audit log, so nothing was saved.",
+            )
+        })?;
+        tw::save_limits(&state.dynamo, table, &claims.team_id, &limits)
+            .await
+            .map_err(|e| {
+                error!("Failed to save the daily limits: {e}");
+                fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The limits weren't saved.",
+                )
+            })?;
+    }
+    daily_limits_now(&state, &claims.team_id)
+        .await
+        .map(Json)
+        .map_err(|c| fail(c, "Saved, but today's use couldn't be read."))
+}
+
+/// The page's answer (pure): each limit and today's spend against it.
+pub fn limits_body(
+    s: &tw::WatchSettings,
+    today_spend: &BTreeMap<String, tw::Spend>,
+    past: &[BTreeMap<String, tw::Spend>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    let today = now.format("%Y-%m-%d").to_string();
+    let automatic = tw::automatic_usd(today_spend);
+    let team_paused = s.team_refusal(&today, automatic).is_some();
+    let features: Vec<Value> = tw::limited_features()
+        .into_iter()
+        .map(|f| {
+            let usual = tw::feature_day_median(past, f);
+            let spent = today_spend.get(f).cloned().unwrap_or_default();
+            let set = s.ceilings.get(f).copied();
+            let off = s.off.contains(f);
+            let held = !off && s.refusal(f, &today, spent.usd, usual).is_some();
+            json!({
+                "feature": f,
+                "label": feature::label(f),
+                "set_usd": set,
+                "default_usd": usd(tw::ceiling_usd(None, usual)),
+                "usd": usd(tw::ceiling_usd(set, usual)),
+                "usual_day_usd": usd(usual),
+                "spent_usd": usd(spent.usd),
+                "calls": spent.calls,
+                "off": off,
+                "paused": held,
+                "resumed": s.resumed_on(f, &today),
+            })
+        })
+        .collect();
+    let exempt: Vec<Value> = tw::exempt()
+        .iter()
+        .map(|f| {
+            json!({
+                "feature": f,
+                "label": feature::label(f),
+                "spent_usd": usd(today_spend.get(*f).map(|x| x.usd).unwrap_or(0.0)),
+            })
+        })
+        .collect();
+    json!({
+        "day": today,
+        "resets_at": (now.date_naive() + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .map(|t| t.and_utc().to_rfc3339()),
+        "default": {
+            "factor": tw::CEILING_FACTOR,
+            "floor_usd": tw::CEILING_FLOOR_USD,
+            "baseline_days": tw::BASELINE_DAYS,
+        },
+        "team": {
+            "usd": s.team_ceiling,
+            "spent_usd": usd(automatic),
+            "paused": team_paused,
+            "resumed": s.resumed_on(tw::TEAM, &today),
+        },
+        "features": features,
+        "exempt": exempt,
+    })
 }
 
 #[cfg(test)]
@@ -724,6 +929,66 @@ mod tests {
         let a = answer(&view(&[("review", 26.0, 8)], false), &s);
         assert_eq!(a["features"].as_array().unwrap().len(), 1);
         assert_eq!(a["features"][0]["daily_limit"], Value::Null);
+    }
+
+    #[test]
+    fn the_daily_limits_show_todays_use_against_each_and_the_default_when_none_is_set() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 21, 0, 0).unwrap();
+        let past = vec![spent(&[("app_map", 3.0, 40), ("review", 10.0, 9)]); 14];
+        let today = spent(&[
+            ("app_map", 9.5, 120),
+            ("review", 4.0, 3),
+            ("chat", 30.0, 12),
+        ]);
+        let mut s = tw::WatchSettings {
+            team_ceiling: Some(60.0),
+            ..Default::default()
+        };
+        s.ceilings.insert("app_map".into(), 8.0);
+        s.off.insert("security_fix".into());
+        let a = limits_body(&s, &today, &past, now);
+        let of = |f: &str| {
+            a["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["feature"] == f)
+                .unwrap()
+                .clone()
+        };
+        let map = of("app_map");
+        assert_eq!(map["set_usd"], 8.0);
+        assert_eq!(map["usd"], 8.0);
+        assert_eq!(
+            map["default_usd"], 25.0,
+            "four times $3 is under the $25 floor"
+        );
+        assert_eq!(map["spent_usd"], 9.5);
+        assert_eq!(map["paused"], true);
+        let review = of("review");
+        assert_eq!(review["set_usd"], Value::Null);
+        assert_eq!(review["usd"], 40.0, "four times a usual $10 day");
+        assert_eq!(review["paused"], false);
+        assert_eq!(of("security_fix")["off"], true);
+        assert_eq!(of("security_fix")["paused"], false);
+        // The team's limit counts automatic work only: chat is exempt.
+        assert_eq!(a["team"]["usd"], 60.0);
+        assert_eq!(a["team"]["spent_usd"], 13.5);
+        assert_eq!(a["team"]["paused"], false);
+        let exempt: Vec<&str> = a["exempt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["feature"].as_str().unwrap())
+            .collect();
+        assert!(exempt.contains(&"chat") && exempt.contains(&"brain"));
+        assert!(!a["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["feature"] == "chat"));
+        assert_eq!(a["resets_at"], "2026-12-11T00:00:00+00:00");
+        assert_eq!(a["default"]["floor_usd"], 25.0);
     }
 
     #[test]

@@ -326,7 +326,8 @@ pub fn classify(text: &str) -> Classified {
 
     // The team's monthly token limit refused a model call, in either
     // wording: a pause that resumes by itself, never a person's step.
-    if crate::token_room::refusal(raw).is_some() {
+    if crate::token_room::refusal(raw).is_some() || crate::token_watch::read_refusal(raw).is_some()
+    {
         return mk(Kind::TokenLimit, None, Some(HumanOnly::UsageLimit));
     }
 
@@ -901,6 +902,9 @@ pub fn own_problem_line(c: &Classified) -> String {
 /// when the month turns or an admin raises the limit; nobody is asked to do
 /// anything.
 pub fn usage_limit_at(reason: &str, now: chrono::DateTime<chrono::Utc>) -> NeedsYou {
+    if let Some(d) = crate::token_watch::read_refusal(reason) {
+        return paused(crate::token_room::Pause::day_limit_reached(&d, now));
+    }
     match crate::token_room::refusal(reason) {
         Some(r) => paused(crate::token_room::Pause::limit_reached(&r, now)),
         None => {
