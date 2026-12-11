@@ -237,7 +237,15 @@ pub struct Round {
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
 /// its own, never the pull request's head.
 pub fn wip_branch(pr_branch: &str) -> String {
-    format!("coderhelm-wip/{pr_branch}")
+    format!("{WIP_PREFIX}{pr_branch}")
+}
+
+const WIP_PREFIX: &str = "coderhelm-wip/";
+
+/// The pull request's branch a round's WIP branch belongs to. `None` for a
+/// branch that is no round's.
+pub fn pr_branch_of(wip: &str) -> Option<&str> {
+    wip.strip_prefix(WIP_PREFIX).filter(|b| !b.is_empty())
 }
 
 fn s(v: &str) -> AttributeValue {

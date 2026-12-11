@@ -302,6 +302,8 @@ pub const CAPABILITIES: &[Capability] = &[
         handlers: &[
             "run_start::start_run",
             "foryou_give::give",
+            "give_start::change_start",
+            "give_start::give_back",
             "foryou_signals::act",
             "course::add_rule",
             "course::remove_rule",

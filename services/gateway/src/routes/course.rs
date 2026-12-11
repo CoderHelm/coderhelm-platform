@@ -315,13 +315,17 @@ fn pace_kept() -> &'static std::sync::Mutex<HashMap<String, PaceRow>> {
     C.get_or_init(Default::default)
 }
 
+/// The kept shape of the past sprints. One kept by a version from before the
+/// finished tickets were dated is served, and read again at once.
+const PACE_SHAPE: i64 = 2;
+
 /// What the team finished in its last closed sprints, from Jira's own record
 /// (the app's `pace` read), and whether its first read is on its way. A
 /// request never waits on Jira for it: what is kept (here, or in the table,
 /// where every instance and a restarted one find it) is returned at once, old
 /// or not, and a new read runs behind the request when it is old or `refresh`
 /// asks. `None` before the first read finishes, or when the Jira app is from
-/// before the read: the forecast then says it has no pace to go by.
+/// before the read: the forecast then says it has nothing to go by.
 async fn read_pace(
     state: &Arc<AppState>,
     team: &str,
@@ -336,7 +340,12 @@ async fn read_pace(
     if kept.is_none() {
         if let Some(k) = store::get(state, team, store::KIND_PACE, &name).await {
             let rows = common::course_pace::past_sprints_of(&k.doc["sprints"]);
-            let row: PaceRow = (k.at, Some(rows));
+            let at = if k.doc["shape"].as_i64() == Some(PACE_SHAPE) {
+                k.at
+            } else {
+                0
+            };
+            let row: PaceRow = (at, Some(rows));
             if let Ok(mut c) = pace_kept().lock() {
                 c.insert(key.clone(), row.clone());
             }
@@ -356,30 +365,32 @@ async fn read_pace(
             projects.to_vec(),
         );
         store::spawn_once(format!("pace#{key}"), async move {
-            let read = fetch_pace(&app, &projects).await;
-            let rows = read.as_ref().map(common::course_pace::past_sprints_of);
+            let rows = fetch_pace(&app, &projects).await;
+            let doc = rows.as_ref().map(
+                |r| json!({"shape": PACE_SHAPE, "sprints": common::course_pace::kept_form(r)}),
+            );
             let first = pace_kept()
                 .lock()
                 .map(|mut c| {
-                    let had = matches!(c.get(&key), Some((_, Some(_))));
-                    // A failed read never takes a good one away.
-                    if rows.is_some() || !had {
-                        c.insert(key, (now(), rows));
+                    // The answers made without it, or from an older shape, are
+                    // made again.
+                    let had = matches!(c.get(&key), Some((at, Some(_))) if *at > 0);
+                    match (rows, c.get_mut(&key)) {
+                        // A failed read never takes a good one away; it is
+                        // tried again in a while, not on every request.
+                        (None, Some((at, Some(_)))) => {
+                            *at = now() - PACE_KEPT_SECS + PACE_RETRY_SECS;
+                        }
+                        (rows, _) => {
+                            c.insert(key, (now(), rows));
+                        }
                     }
                     !had
                 })
                 .unwrap_or(false);
-            if let Some(v) = read {
-                store::put(
-                    &state,
-                    &team,
-                    store::KIND_PACE,
-                    &name,
-                    &json!({"sprints": v}),
-                )
-                .await;
+            if let Some(doc) = doc {
+                store::put(&state, &team, store::KIND_PACE, &name, &doc).await;
                 if first {
-                    // The answers made without a pace are made again.
                     store::touch(&state, &team, &[store::KIND_NAV], None, false).await;
                 }
             }
@@ -389,20 +400,64 @@ async fn read_pace(
     (kept.and_then(|(_, rows)| rows), reading)
 }
 
-/// The background read behind [`read_pace`]: the past sprints as sent.
-async fn fetch_pace(app: &super::chat_work_tickets::JiraApp, projects: &[String]) -> Option<Value> {
-    let v = ask(
-        app,
-        json!({ "forge_secret": app.secret, "team_sprint": { "projects": projects, "pace": true } }),
-    )
-    .await
-    .ok()?;
-    let ts = &v["team_sprint"];
-    if ts["found"] != true || !ts["pace"].is_object() {
-        return None;
+/// The most answers one read of the finished tickets goes through (100 tickets
+/// each).
+const PACE_PAGES: usize = 20;
+
+/// The background read behind [`read_pace`]: each ticket finished in the past
+/// sprints, dated, a few pages of Jira at a time. An app from before it dated
+/// them answers the first question with the counts alone, and those are used.
+async fn fetch_pace(
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+) -> Option<Vec<common::course_pace::PastSprint>> {
+    let mut pages: Vec<Value> = Vec::new();
+    let mut next = String::new();
+    // How far back the pages reach: the look-back, or less when they run out.
+    let mut from = i64::MAX;
+    for _ in 0..PACE_PAGES {
+        let page = finishes_page(app, projects, &next).await?;
+        if !page["finishes"].is_array() {
+            return Some(common::course_pace::past_sprints_of(&page["sprints"]));
+        }
+        next = page["next"].as_str().unwrap_or("").to_string();
+        from = page["from"].as_i64().unwrap_or(from);
+        pages.push(page);
+        if next.is_empty() {
+            from = now() - PACE_LOOKBACK_SECS;
+            break;
+        }
     }
-    Some(ts["pace"]["sprints"].clone())
+    Some(common::course_pace::from_pages(&pages, from))
 }
+
+/// One answer of the app, asked for again when Jira was busy: a read that
+/// lost a page would count some sprints low.
+async fn finishes_page(
+    app: &super::chat_work_tickets::JiraApp,
+    projects: &[String],
+    next: &str,
+) -> Option<Value> {
+    for wait in [0, 2, 10] {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        let v = ask(
+            app,
+            json!({ "forge_secret": app.secret, "team_sprint": {
+                "projects": projects, "pace": true, "finishes": true, "next": next,
+            } }),
+        )
+        .await;
+        if let Ok(v) = v {
+            if v["team_sprint"]["found"] == true && v["team_sprint"]["pace"].is_object() {
+                return Some(v["team_sprint"]["pace"].clone());
+            }
+        }
+    }
+    None
+}
+
+/// How far back the Jira app reads finished tickets (seconds).
+const PACE_LOOKBACK_SECS: i64 = 120 * 86_400;
 
 const NO_SPRINT_FIELD: &str = "Jira didn't say which sprint each ticket is in, so Navigator can't tell your sprint from the rest. In Jira, check that the CoderHelm app can read the Sprint field (Apps, CoderHelm), then reload.";
 
@@ -437,9 +492,17 @@ fn raw_of(v: &Value) -> RawItem {
 
 // ── GitHub's compare, through the team's installation ───────────────────────
 
-struct GatewayCompare<'a> {
+pub(super) struct GatewayCompare<'a> {
     state: &'a AppState,
     token: Option<String>,
+}
+
+/// GitHub's compare as the team's connection.
+pub(super) async fn compare<'a>(state: &'a AppState, team: &str) -> GatewayCompare<'a> {
+    GatewayCompare {
+        state,
+        token: super::brain::github_token(state, team).await,
+    }
 }
 
 #[async_trait::async_trait]
@@ -470,7 +533,7 @@ fn facts(state: &AppState) -> DynamoFacts {
     super::course_hooks::facts(state)
 }
 
-fn rules_store(state: &AppState) -> DynamoRules {
+pub(super) fn rules_store(state: &AppState) -> DynamoRules {
     DynamoRules {
         dynamo: state.dynamo.clone(),
         settings_table: state.config.settings_table_name.clone(),
@@ -531,6 +594,60 @@ const DISMISS_PREFIX: &str = "COURSE#DISMISS#";
 /// A Jira link whose rule a person removed while the link stays in Jira.
 const IGNORE_LINK_PREFIX: &str = "COURSE#IGNORELINK#";
 
+/// How long the link CoderHelm itself wrote for a rule that went is left
+/// unread: until no kept read of the sprint still shows it.
+const WRITTEN_LINK_IGNORED_SECS: i64 = 900;
+
+/// Leaves the Jira link behind a removed rule unread: for good when a person
+/// made the link in Jira (it stays there), for a while when CoderHelm wrote it
+/// (it is taken away, and a sprint read kept from before still shows it).
+pub(super) async fn ignore_link(state: &AppState, team: &str, rule: &Rule) {
+    let Some((id, until)) = ignored_link_of(rule, now()) else {
+        return;
+    };
+    let mut put = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(team.to_string()))
+        .item("sk", AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{id}")))
+        .item("at", AttributeValue::N(now().to_string()));
+    if let Some(until) = until {
+        put = put.item("until", AttributeValue::N(until.to_string()));
+    }
+    if let Err(e) = put.send().await {
+        warn!(error = %e, "Navigator: a removed rule's Jira link isn't ignored");
+    }
+}
+
+/// The link of this rule counts again.
+pub(super) async fn unignore_link(state: &AppState, team: &str, rule: &Rule) {
+    let Some((id, _)) = ignored_link_of(rule, 0) else {
+        return;
+    };
+    let _ = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(team.to_string()))
+        .key("sk", AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{id}")))
+        .send()
+        .await;
+}
+
+/// The id a rule's Jira link is read back as, and until when to leave it
+/// unread (`None`: for good). `None` when no link stands behind the rule.
+fn ignored_link_of(rule: &Rule, now: i64) -> Option<(String, Option<i64>)> {
+    if rule.source == Source::JiraLink {
+        return Some((rule.id.clone(), None));
+    }
+    if rule.kind != RuleKind::StartAfter {
+        return None;
+    }
+    let link = order_rules::from_jira_link(rule.object_key.as_deref()?, &rule.subject_key, now)?;
+    Some((link.id, Some(now + WRITTEN_LINK_IGNORED_SECS)))
+}
+
 /// Rule ids of Jira links whose rule a person removed.
 async fn ignored_links(state: &AppState, team: &str) -> BTreeSet<String> {
     let Ok(out) = state
@@ -545,8 +662,13 @@ async fn ignored_links(state: &AppState, team: &str) -> BTreeSet<String> {
     else {
         return BTreeSet::new();
     };
+    let t = now();
     out.items()
         .iter()
+        .filter(|i| {
+            let until = num(i, "until") as i64;
+            until == 0 || t < until
+        })
         .filter_map(|i| {
             st(i, "sk")
                 .strip_prefix(IGNORE_LINK_PREFIX)
@@ -1353,6 +1475,9 @@ async fn viewer_of(state: &AppState, claims: &Claims) -> Viewer {
     }
 }
 
+/// How far back the team's closed pull requests are read (seconds).
+const HISTORY_SECS: i64 = 90 * 86_400;
+
 /// Everything the brain reads for one gathered board, from the team's own
 /// records only: the stored change facts of the team's partition, its closed
 /// pull requests, and its Jira tickets.
@@ -1364,7 +1489,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
         viewer_of(state, claims),
         ticket_infos(state, team, g),
         async {
-            common::pr_history::all_since(&state.dynamo, table, team, t - 90 * 86_400)
+            common::pr_history::all_since(&state.dynamo, table, team, t - HISTORY_SECS)
                 .await
                 .unwrap_or_else(|e| {
                     warn!(team, error = %e, "Navigator: pull request history not read");
@@ -1392,6 +1517,7 @@ pub async fn team_read(state: &Arc<AppState>, claims: &Claims, g: &Gathered) -> 
         .map(|r| (st(r, "run_id").to_string(), run_note(r)))
         .collect();
     let mut input = g.input.clone();
+    input.merged_from = t - HISTORY_SECS;
     // A plan counts as read when its facts are stored (current schema).
     let stored = course_wire::team_rows(team, &rows);
     input.plans_read = stored
@@ -1491,9 +1617,10 @@ async fn read_answer(
     let mine = course_wire::mine_keys(&read, g.matched_account.as_deref(), &given_by);
     let tickets = course_wire::ticket_accounts(&read);
     let everyone = read.input.raw.len();
-    // The pace is the whole team's: a person's own view gets its part of it,
-    // by how much of the sprint's unfinished work is theirs.
+    // Where a person has too little history of their own, their view gets
+    // their part of the team's, by how much of the open work is theirs.
     read.input.sprint_open = course_wire::open_tickets(&read);
+    read.input.merged = common::course_pace::merged_of(&read.history);
     let mine_n = mine.keys.len();
     if ask_for_facts {
         // The facts of the whole sprint are read, whichever view is shown.
@@ -1501,6 +1628,11 @@ async fn read_answer(
     }
     if wants_mine(p) {
         course_wire::narrow_to(&mut read, &mine.keys);
+        read.input.person = Some(course_wire::person_of(
+            &read.viewer,
+            g.matched_account.as_deref(),
+            given_by,
+        ));
     }
     let mut answer = course_wire::answer(&read, now());
     answer.value["view"] = json!(if wants_mine(p) { "mine" } else { "everyone" });
@@ -1766,7 +1898,7 @@ fn nav_name(user: &str, key: &str) -> String {
 }
 
 /// Drops what is kept for a team, here and in the table, after a change.
-async fn forget_all(state: &AppState, team: &str) {
+pub(super) async fn forget_all(state: &AppState, team: &str) {
     forget_answers(team);
     super::foryou_cache::touch(state, team, &[super::foryou_cache::KIND_NAV], None, true).await;
 }
@@ -1858,7 +1990,7 @@ pub struct RuleBody {
     pub fallback_merged: bool,
 }
 
-fn rule_refusal(e: RuleError) -> Refusal {
+pub(super) fn rule_refusal(e: RuleError) -> Refusal {
     let code = match &e {
         RuleError::NotFound => StatusCode::NOT_FOUND,
         RuleError::Conflict => StatusCode::CONFLICT,
@@ -1886,7 +2018,7 @@ async fn jira_app(state: &AppState, team: &str) -> Option<super::chat_work_ticke
 /// Writes (or takes away) the Jira "blocks" link of a start-after rule, as the
 /// person: it needs their proven Jira link. Returns what the rule's `jira`
 /// field and the person's message say.
-async fn jira_link(
+pub(super) async fn jira_link(
     state: &AppState,
     claims: &Claims,
     rule: &Rule,
@@ -2016,6 +2148,22 @@ async fn finish_rule(
         added.jira_sync = jira;
     }
     let mut message = format!("Added: {}.", added.text());
+    if order_rules::holds_start(&added) {
+        use super::give_start::Where;
+        match super::give_start::run_of(state, team, &added.subject_key).await {
+            // Said as it is: the order decides when a run starts, and this
+            // one has.
+            Ok(Where::Started { .. }) => message.push_str(&format!(
+                " CoderHelm has already started {}, so this won't pause it.",
+                added.subject_key
+            )),
+            // A run already waiting reads the new rule at once.
+            Ok(Where::Held { .. }) => {
+                super::give_start::check_waiting(state, team).await;
+            }
+            _ => {}
+        }
+    }
     if !said.is_empty() {
         message.push(' ');
         message.push_str(&said);
@@ -2035,6 +2183,14 @@ async fn finish_rule(
     out["rule"] = rule_json;
     out["message"] = json!(message);
     Ok(out)
+}
+
+/// Whether the ticket's run is held by the order rules now.
+async fn waits_to_start(state: &AppState, team: &str, key: &str) -> bool {
+    matches!(
+        super::give_start::run_of(state, team, key).await,
+        Ok(super::give_start::Where::Held { .. })
+    )
 }
 
 pub async fn remove_rule_value(
@@ -2077,18 +2233,7 @@ pub async fn remove_rule_value(
         if !said.contains("removed") {
             // The link stays in Jira. A rule read from it is not read again.
             if rule.source == Source::JiraLink {
-                let _ = state
-                    .dynamo
-                    .put_item()
-                    .table_name(&state.config.settings_table_name)
-                    .item("pk", AttributeValue::S(team.to_string()))
-                    .item(
-                        "sk",
-                        AttributeValue::S(format!("{IGNORE_LINK_PREFIX}{}", rule.id)),
-                    )
-                    .item("at", AttributeValue::N(now().to_string()))
-                    .send()
-                    .await;
+                ignore_link(state, team, &rule).await;
             }
             if !said.is_empty() {
                 said.push_str(" The Jira link stays: remove it in Jira.");
@@ -2098,6 +2243,15 @@ pub async fn remove_rule_value(
     let gone = order_rules::remove(&store, team, id)
         .await
         .map_err(rule_refusal)?;
+    // The link was taken away, but a sprint read kept from before still shows
+    // it: it isn't read back as a rule meanwhile.
+    if said.contains("removed") {
+        ignore_link(state, team, &gone).await;
+    }
+    // A run this rule held goes on now, not at the next merge.
+    if order_rules::holds_start(&gone) && waits_to_start(state, team, &gone.subject_key).await {
+        super::give_start::check_waiting(state, team).await;
+    }
     let mut message = format!("Removed: {}.", gone.text());
     if !said.is_empty() {
         message.push(' ');
@@ -2247,9 +2401,11 @@ pub async fn accept_value(
         }
         Accept::Give { ticket } => {
             let v = give_ticket(state, claims, &ticket, false).await?;
-            Ok(
-                json!({"done": true, "result": v, "message": format!("Given {ticket} to CoderHelm.")}),
-            )
+            // The give's own words: it may wait on the order.
+            let said = v["result"]["message"]
+                .as_str()
+                .map_or_else(|| format!("Given {ticket} to CoderHelm."), str::to_string);
+            Ok(json!({"done": true, "result": v, "message": said}))
         }
         Accept::DraftPlan { tickets } => {
             // A "Draft a plan first" run: CoderHelm writes the plan and its

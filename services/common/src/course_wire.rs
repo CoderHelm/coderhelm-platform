@@ -312,6 +312,25 @@ pub fn mine_keys(r: &TeamRead, account: Option<&str>, given_by: &BTreeSet<String
     }
 }
 
+/// The viewer as the forecast of their own view reads them: the accounts and
+/// the pull requests their tickets are told by in [`mine_keys`].
+pub fn person_of(
+    viewer: &Viewer,
+    account: Option<&str>,
+    given: BTreeSet<String>,
+) -> crate::course_pace::Person {
+    crate::course_pace::Person {
+        accounts: account
+            .into_iter()
+            .chain(viewer.jira_account.as_deref())
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .collect(),
+        login: viewer.login.clone(),
+        given,
+    }
+}
+
 /// How many of the board's tickets are not finished, by the same stage the
 /// page counts with.
 pub fn open_tickets(r: &TeamRead) -> usize {

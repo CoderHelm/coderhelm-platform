@@ -708,6 +708,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/foryou/give",
             get(routes::foryou_give::preview).post(routes::foryou_give::give),
         )
+        .route("/foryou/give/start", post(routes::give_start::change_start))
         .route("/foryou/plan", get(routes::foryou_plan::plan))
         .route("/foryou/act", post(routes::foryou_signals::act))
         .route(
@@ -730,6 +731,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/navigator", get(routes::course::overview))
         .route("/navigator/item", get(routes::course::item))
         .route("/navigator/boards", get(routes::course::boards))
+        .route(
+            "/navigator/items/:key/give-back",
+            post(routes::give_start::give_back),
+        )
         .route("/navigator/rules", post(routes::course::add_rule))
         .route("/navigator/rules/:id", delete(routes::course::remove_rule))
         .route(

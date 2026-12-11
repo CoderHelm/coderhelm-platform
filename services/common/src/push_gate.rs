@@ -16,6 +16,10 @@
 //!   that owns each touched test file and the steps its CI runs. A red
 //!   result holds the push; a fix nothing ran on is not pushed; a sandbox
 //!   that could not install pushes with an `Unverified:` line in the commit.
+//!   A browser suite is never a step ([`crate::browser_suite`]): CI runs it.
+//!   A step that was red with the same failures before the change is not the
+//!   change's ([`crate::whose_failure`]): the push goes with `Unverified:`
+//!   and that reason, and CI decides.
 //! - **A commit message matches its diff** ([`message_problems`],
 //!   [`true_message`]): a message that says revert, remove or drop and adds
 //!   test lines, one that says add and only deletes, or one that names a
@@ -35,6 +39,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::browser_suite::{is_browser_dir, is_browser_file, part_command, suite_of, Suite};
+
 // ── Checks before every push ───────────────────────────────────────────────
 
 /// What the sandbox's last check run on the commit's tree came to.
@@ -48,6 +54,12 @@ pub struct Checked {
     pub tests_passed: bool,
     pub types_ran: bool,
     pub types_passed: bool,
+    /// The code it changes is covered by a browser suite alone, which only
+    /// CI runs.
+    pub browser_only: bool,
+    /// Steps that were red with the same failures before the change, each
+    /// with what it was: not counted in `tests_passed` and `types_passed`.
+    pub before: Vec<String>,
     /// Why the last attempt gave no result (the install failed, the build
     /// had no result).
     pub failure: Option<String>,
@@ -71,6 +83,10 @@ pub enum Verdict {
 
 /// The push verdict for a fix, from its last check run.
 pub fn verdict(c: &Checked) -> Verdict {
+    let browser = "the changed code is an end-to-end suite's, and its browser tests run only in CI";
+    if !c.sandbox && c.browser_only {
+        return Verdict::Unverified(browser.into());
+    }
     if !c.sandbox {
         return Verdict::Unverified("no sandbox could run the repository's checks".into());
     }
@@ -89,6 +105,12 @@ pub fn verdict(c: &Checked) -> Verdict {
     }
     if !red.is_empty() {
         return Verdict::Red(format!("{} failed in the sandbox", red.join(" and ")));
+    }
+    if !c.before.is_empty() {
+        return Verdict::Unverified(c.before.join("; "));
+    }
+    if c.browser_only {
+        return Verdict::Unverified(browser.into());
     }
     if c.touched_tests && !c.tests_ran {
         return Verdict::Unverified(
@@ -125,17 +147,6 @@ pub fn is_test_file(path: &str) -> bool {
     base.contains(".test.") || base.contains(".spec.") || p.contains("__tests__/")
 }
 
-/// A test that needs a browser or deployed services: never a sandbox step.
-fn is_browser_test(path: &str, script: &str) -> bool {
-    let p = path.to_lowercase();
-    let s = script.to_lowercase();
-    p.starts_with("e2e/")
-        || p.contains("/e2e/")
-        || ["playwright", "cypress", "e2e"]
-            .iter()
-            .any(|w| s.contains(w))
-}
-
 /// A source file a unit suite can cover (not a doc, an asset or a config).
 pub fn is_code_file(path: &str) -> bool {
     let p = path.to_lowercase();
@@ -170,6 +181,37 @@ fn run_script(pm: &str, script: &str, args: &str) -> String {
     }
 }
 
+/// A package's unit script as one run: `vitest` alone watches, `vitest run`
+/// runs once.
+fn unit_command(pm: &str, name: &str, body: &str, args: &str) -> String {
+    let low = body.to_lowercase();
+    if low.trim_start().starts_with("vitest") && !low.contains(" run") {
+        format!("{pm} exec vitest run {args}")
+            .trim_end()
+            .to_string()
+    } else {
+        run_script(pm, name, args)
+    }
+}
+
+/// The code files among `touched` whose package's only suite is a browser
+/// one: what the sandbox leaves to CI.
+pub fn browser_files(touched: &[String], manifests: &[(String, String)]) -> Vec<String> {
+    let dirs: Vec<String> = manifests.iter().map(|(d, _)| d.clone()).collect();
+    touched
+        .iter()
+        .filter(|p| is_code_file(p))
+        .filter(|p| {
+            owner_dir(p, &dirs).is_some_and(|dir| {
+                manifests
+                    .iter()
+                    .any(|(d, m)| d == dir && suite_of(d, m) == Suite::Browser)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// The folder of the nearest manifest above `path` (`manifests`: folder,
 /// "" for the root).
 fn owner_dir<'a>(path: &str, dirs: &'a [String]) -> Option<&'a String> {
@@ -182,8 +224,9 @@ fn owner_dir<'a>(path: &str, dirs: &'a [String]) -> Option<&'a String> {
 /// for each package that owns a touched file (`manifests`: package folder
 /// and its `package.json`), its test script on the touched test files, and
 /// its type-check and lint scripts. `root_files`: the files at the
-/// repository root (the lockfile names the package manager). Browser and
-/// end-to-end tests are left to CI. Nothing is hard-coded per repository:
+/// repository root (the lockfile names the package manager). A browser or
+/// end-to-end suite is left to CI ([`crate::browser_suite`]); its package's
+/// type check and lint still run. Nothing is hard-coded per repository:
 /// a package without such a script gets no step for it.
 pub fn package_steps(
     touched: &[String],
@@ -226,46 +269,54 @@ pub fn package_steps(
             p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "./_-[]()".contains(c))
         };
-        // The test script: the unit one when the package splits them.
-        let test = ["test:unit", "test"]
-            .iter()
-            .find_map(|n| scripts.get(*n).map(|s| (*n, s.as_str())))
-            .filter(|(_, s)| !s.trim().is_empty());
+        // The unit suite the sandbox can run, never a browser one.
+        let suite = suite_of(&dir, manifest);
+        // In an end-to-end package only a script named for unit tests is
+        // left to run, whole: which of its files that script takes is its
+        // own to say.
+        let end_to_end = is_browser_dir(&dir);
+        let unit_file = |f: &str| end_to_end || !is_browser_file(f);
         let tests: Vec<String> = files
             .iter()
-            .filter(|f| is_test_file(f))
-            .filter(|f| !is_browser_test(&rel(f), test.map_or("", |(_, s)| s)))
+            .filter(|f| is_test_file(f) && unit_file(f))
             .map(|f| rel(f))
             .filter(|f| safe(f))
             .collect();
         // A change to code that isn't a test reaches callers outside the
         // diff (a shared helper's other users): the package's whole unit
         // suite runs, the command CI runs for it. Only a change to nothing
-        // but test files runs just those files.
+        // but test files runs just those files. An end-to-end spec or page
+        // helper (by its whole path) is neither.
         let code_changed = files
             .iter()
-            .any(|f| !is_test_file(f) && is_code_file(f) && !is_browser_test(&rel(f), ""));
-        if let (Some((name, body)), true) = (test, code_changed || !tests.is_empty()) {
-            let low = body.to_lowercase();
-            let files = if code_changed {
+            .any(|f| is_code_file(f) && unit_file(f) && (end_to_end || !is_test_file(f)));
+        if code_changed || !tests.is_empty() {
+            let args = if code_changed {
                 String::new()
             } else {
                 tests.join(" ")
             };
-            let watch = low.trim_start().starts_with("vitest") && !low.contains(" run");
-            let cmd = if watch {
-                // `vitest` alone watches; `vitest run` runs once.
-                format!("{pm} exec vitest run {files}")
-                    .trim_end()
-                    .to_string()
-            } else {
-                run_script(pm, name, &files)
+            let run = match &suite {
+                Suite::Unit { name, body } => Some(unit_command(pm, name, body, &args)),
+                // The unit half of a chained script takes no file names: the
+                // last command would get them, whichever it is.
+                Suite::Parts(parts) => Some(
+                    parts
+                        .iter()
+                        .map(|p| part_command(pm, p))
+                        .collect::<Vec<_>>()
+                        .join(" && CI=true "),
+                ),
+                Suite::Browser | Suite::None => None,
             };
-            out.push(PkgStep {
-                kind: if code_changed { "suite" } else { "tests" },
-                dir: dir.clone(),
-                cmd: cd(format!("CI=true {cmd}")),
-            });
+            if let Some(cmd) = run {
+                let whole = code_changed || matches!(suite, Suite::Parts(_));
+                out.push(PkgStep {
+                    kind: if whole { "suite" } else { "tests" },
+                    dir: dir.clone(),
+                    cmd: cd(format!("CI=true {cmd}")),
+                });
+            }
         }
         if let Some(name) = ["check-types", "typecheck", "type-check", "types", "tsc"]
             .iter()
@@ -641,7 +692,8 @@ impl Stop {
 }
 
 /// The failing tests a CI log names: vitest and jest (`FAIL file > name`,
-/// `✕`/`×` lines), Playwright (`✘ … › name`), pytest (`FAILED path::name`),
+/// `✕`/`×` lines, jest's `● suite › name`), Playwright (`✘ … › name`, and
+/// the list its run ends with, `[project] › file › name`), pytest (`FAILED path::name`),
 /// cargo (`test name ... FAILED`) and go (`--- FAIL: Name`). Timestamps of
 /// the Actions log are dropped. Empty when none is named.
 pub fn failing_tests(logs: &str) -> Vec<String> {
@@ -651,6 +703,8 @@ pub fn failing_tests(logs: &str) -> Vec<String> {
     let pats = [
         regex::Regex::new(r"^\s*FAIL\s+(\S+\.(?:test|spec)\.[jt]sx?\s*>\s*.+?)\s*$").unwrap(),
         regex::Regex::new(r"^\s*(?:✘|×|✕)\s+(?:\d+\s+)?(?:\[[^\]]+\]\s*›\s*)?(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$").unwrap(),
+        regex::Regex::new(r"^\s*(?:\d+\)\s+)?\[[^\]]+\]\s*›\s*(\S+\.(?:spec|test)\.[cm]?[jt]sx?:\d+:\d+\s*›\s*.+?)(?:\s+[─-]{2,})?\s*$").unwrap(),
+        regex::Regex::new(r"^\s*●\s+(.+\s›\s.+?)\s*$").unwrap(),
         regex::Regex::new(r"^\s*FAILED\s+(\S+::\S+)").unwrap(),
         regex::Regex::new(r"^\s*test\s+(\S+)\s+\.\.\.\s+FAILED").unwrap(),
         regex::Regex::new(r"^\s*--- FAIL:\s+(\S+)").unwrap(),
@@ -871,6 +925,77 @@ mod tests {
         assert_eq!(
             manifest_dirs(&["apps/web/src/a.ts".into()]),
             vec!["", "apps/web/src", "apps/web", "apps"]
+        );
+    }
+
+    #[test]
+    fn a_browser_suite_is_no_step_and_unit_tests_beside_it_still_are() {
+        let cmds = |files: &[&str], dir: &str, manifest: &str| -> Vec<String> {
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            package_steps(&files, &[(dir.into(), manifest.into())], &[])
+                .into_iter()
+                .map(|s| s.cmd)
+                .collect()
+        };
+        let e2e = r#"{"scripts":{"test":"playwright test","tsc":"tsc"}}"#;
+        let helper = ["e2e/pages/cart.ts"];
+        assert_eq!(cmds(&helper, "e2e", e2e), vec!["cd e2e && npm run tsc"]);
+        assert_eq!(
+            browser_files(
+                &["qa/cart.ts".into(), "qa/notes.md".into()],
+                &[("qa".into(), e2e.into())]
+            ),
+            vec!["qa/cart.ts"]
+        );
+        // Its own unit script runs, whole.
+        let both = r#"{"scripts":{"test":"playwright test","test:unit":"vitest run"}}"#;
+        assert_eq!(
+            cmds(&helper, "e2e", both),
+            vec!["cd e2e && CI=true npm run test:unit"]
+        );
+        // One package with both: an end-to-end file starts no unit suite, a
+        // source file does, and only the unit half of it.
+        let root = r#"{"scripts":{"test":"vitest run && playwright test"}}"#;
+        assert!(cmds(&["e2e/cart.spec.ts"], "", root).is_empty());
+        assert_eq!(
+            cmds(&["src/cart.ts", "e2e/cart.spec.ts"], "", root),
+            vec!["CI=true npm exec -- vitest run"]
+        );
+    }
+
+    #[test]
+    fn a_step_red_before_the_change_and_a_browser_only_one_are_unverified() {
+        let ok = Checked {
+            sandbox: true,
+            types_ran: true,
+            types_passed: true,
+            ..Default::default()
+        };
+        let only = Checked {
+            browser_only: true,
+            ..ok.clone()
+        };
+        assert!(matches!(verdict(&only), Verdict::Unverified(w) if w.contains("only in CI")));
+        // Its own type error still holds it.
+        let typed = Checked {
+            types_passed: false,
+            ..only
+        };
+        assert!(matches!(verdict(&typed), Verdict::Red(_)));
+        let before = Checked {
+            before: vec!["`npm test` was already red".into()],
+            tests_ran: true,
+            tests_passed: true,
+            ..ok
+        };
+        assert!(matches!(verdict(&before), Verdict::Unverified(w) if w.contains("already red")));
+        let new = Checked {
+            tests_passed: false,
+            ..before
+        };
+        assert!(
+            matches!(verdict(&new), Verdict::Red(_)),
+            "a new failure holds"
         );
     }
 

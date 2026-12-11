@@ -114,6 +114,12 @@ pub enum Reads {
 }
 
 impl RoundFor {
+    /// A round that may be a CI fix: one for a failing check, or the same
+    /// round with a person's comments folded into it.
+    pub fn is_ci_fix(self) -> bool {
+        matches!(self, RoundFor::CiFix | RoundFor::PersonAsk)
+    }
+
     /// Whether the round has a file boundary at all.
     pub fn bounded(self) -> bool {
         !matches!(

@@ -471,15 +471,44 @@ pub fn kinds_of(cmd: &str) -> Vec<CheckKind> {
 /// The output marker each step's exit code is reported under.
 const STEP_MARK: &str = "CODERHELM_STEP";
 
+/// What a check run prints of its failing steps, in bytes: they share it,
+/// and a passing step takes none. Under `sandbox::CHECK_OUTPUT_CHARS`, with
+/// room for the headers and the summary.
+const OUTPUT_BYTES: usize = 10_000;
+
+/// The shell function a failing test step prints with: the lines that name
+/// its failing tests (how many, then as many as fit), the errors under them,
+/// then the end of its output. The end alone of a long suite's output is a
+/// list of names without one error, or neither. A suite whose output names
+/// no failing test prints its end.
+const TESTS_SAID: &str = r#"ch_tests() {
+  sed -e 's/\x1b\[[0-9;]*m//g' -e 's/[[:space:]]*([0-9.]*m\{0,1\}s)[[:space:]]*$//' "$1" > "$1.txt"
+  grep -E '^[[:space:]]*([0-9]+\)[[:space:]]+)?(FAIL[[:space:]]|FAILED[[:space:]]|--- FAIL:|✘|×|✕|●[[:space:]].* › |\[[^]]+\] › |test .* \.\.\. FAILED)' "$1.txt" | awk '!seen[$0]++' > "$1.names"
+  if [ -s "$1.names" ]; then
+    echo "failing tests named: $(wc -l < "$1.names")"
+    head -c $(($2 * 3 / 10)) "$1.names"; echo
+    echo "their errors:"
+    grep -E -B 2 -A 8 '^[[:space:]]*([A-Za-z]*Error:|E  |panicked at|thread .* panicked|Expected:|expected )' "$1.txt" | head -c $(($2 * 4 / 10)); echo
+    echo "the end of its output:"
+    tail -c $(($2 * 3 / 10)) "$1.txt"
+  else
+    tail -c "$2" "$1"
+  fi
+}
+"#;
+
 /// One shell script that runs every step on its own, so a failing step never
 /// stops or hides the next: each step's output goes to its own log, a failed
-/// step's log tail is printed, then one `CODERHELM_STEP <n> <exit>` line per
-/// step, last, where the sandbox's output tail always keeps it. Exits non-zero
-/// when any step failed.
+/// step's part of it is printed (a test step's failures with their errors,
+/// [`TESTS_SAID`]), then one `CODERHELM_STEP <n> <exit>` line per step, last,
+/// where the sandbox's output tail always keeps it. Exits non-zero when any
+/// step failed.
 pub fn script(steps: &[Step]) -> String {
-    // The sandbox keeps the last ~6000 characters of output.
-    let per_step = 5000 / steps.len().max(1);
+    let tests = |s: &Step| s.kinds.contains(&CheckKind::Tests);
     let mut out = String::new();
+    if steps.iter().any(tests) {
+        out.push_str(TESTS_SAID);
+    }
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
         out.push_str(&format!(
@@ -487,11 +516,27 @@ pub fn script(steps: &[Step]) -> String {
             s.cmd
         ));
     }
+    // Only the steps that failed share the output.
+    out.push_str("ch_red=0\n");
+    for n in 1..=steps.len() {
+        out.push_str(&format!(
+            "if [ $ch_s{n} -ne 0 ]; then ch_red=$((ch_red + 1)); fi\n"
+        ));
+    }
+    out.push_str(&format!(
+        "ch_per={OUTPUT_BYTES}; if [ $ch_red -gt 1 ]; then ch_per=$(({OUTPUT_BYTES} / ch_red)); fi\n"
+    ));
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
+        let log = format!("/tmp/coderhelm-step-{n}.log");
+        let print = if tests(s) {
+            format!("ch_tests {log} $ch_per")
+        } else {
+            format!("tail -c $ch_per {log}")
+        };
         out.push_str(&format!(
             "if [ $ch_s{n} -ne 0 ]; then echo \"--- {label} failed (exit $ch_s{n}), last output ---\"; \
-             tail -c {per_step} /tmp/coderhelm-step-{n}.log; echo; fi\n",
+             {print}; echo; fi\n",
             label = s.label(),
         ));
     }
@@ -1357,6 +1402,47 @@ jobs:
         let out = "noise\n=== CoderHelm check summary ===\nCODERHELM_STEP 1 0\nCODERHELM_STEP 2 1\nCODERHELM_STEP 9 0\n";
         assert_eq!(step_results(out, 2), vec![Some(0), Some(1)]);
         assert_eq!(step_results("timed out", 2), vec![None, None]);
+    }
+
+    /// Runs [`script`] as the sandbox does, in a shell.
+    fn ran(steps: &[Step]) -> String {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script(steps))
+            .output()
+            .expect("bash runs");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// A long suite's output: the failures and their errors come first and
+    /// thousands of lines follow. What is kept holds both.
+    #[test]
+    fn a_failing_suites_kept_output_holds_the_failures_and_their_errors() {
+        let suite = "printf ' FAIL  src/cart.test.ts > cart > totals a basket\\nAssertionError: expected 12 to be 11\\n - Expected\\n + Received\\n'; \
+                     i=0; while [ $i -lt 2000 ]; do echo \"coverage row $i\"; i=$((i+1)); done; \
+                     echo 'Tests  1 failed | 40 passed'; exit 1";
+        let mut steps: Vec<Step> = (0..8).map(|_| step(&[CheckKind::Lint], "true")).collect();
+        steps.push(step(&[CheckKind::Tests], suite));
+        let out = ran(&steps);
+        assert!(
+            out.contains("--- tests failed (exit 1), last output ---"),
+            "{out}"
+        );
+        assert!(out.contains("FAIL  src/cart.test.ts > cart > totals a basket"));
+        assert!(out.contains("AssertionError: expected 12 to be 11"));
+        assert!(out.contains("Tests  1 failed | 40 passed"));
+        assert!(out.len() < 12_000, "{}", out.len());
+        assert_eq!(step_results(&out, 9)[8], Some(1));
+        assert_eq!(step_results(&out, 9)[0], Some(0));
+        // What is kept names the failure for `common::whose_failure`.
+        let run = common::whose_failure::StepRun::of(suite, 1, &out);
+        assert_eq!(
+            run.failures,
+            vec!["src/cart.test.ts > cart > totals a basket"]
+        );
+        // A suite that names no failing test prints its end.
+        let crash = ran(&[step(&[CheckKind::Tests], "echo 'config not found'; exit 2")]);
+        assert!(crash.contains("config not found"), "{crash}");
     }
 
     #[test]

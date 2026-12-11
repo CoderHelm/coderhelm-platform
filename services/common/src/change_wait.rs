@@ -54,6 +54,10 @@ pub struct Dependency {
     /// What the ticket and the run page say about an order-rule wait.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub line: String,
+    /// What an order-rule wait waits for, to follow "Waiting for" ("ACME-9 to
+    /// merge"). Empty for a wait the planner found ([`Dependency::waiting_for`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waits_for: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -74,6 +78,17 @@ impl Dependency {
         }
     }
 
+    /// What the pages say after "Waiting for".
+    pub fn waiting_for(&self) -> String {
+        if !self.waits_for.is_empty() {
+            return self.waits_for.clone();
+        }
+        if !self.rule_id.is_empty() && self.ticket.is_empty() {
+            return "the rest of the sprint to be out".into();
+        }
+        format!("{} to merge", self.label())
+    }
+
     /// The same change (a wait already noted for it is not noted again).
     pub fn same(&self, other: &Dependency) -> bool {
         (!self.ticket.is_empty() && self.ticket.eq_ignore_ascii_case(&other.ticket))
@@ -88,6 +103,14 @@ impl Dependency {
         serde_json::from_str(s).ok()
     }
 }
+
+/// Run attribute: when a waiting run was last sent on its way (unix seconds).
+/// Two checks at the same moment (a person's "Start now" and a pull request
+/// event) would each send the run on; the one that writes this first does.
+pub const RELEASED: &str = "wait_released_at";
+/// A run sent on and still waiting after this long is sent again (its message
+/// was lost).
+pub const RELEASE_SECS: i64 = 600;
 
 /// The one note on the ticket.
 pub fn note(dep: &Dependency) -> String {

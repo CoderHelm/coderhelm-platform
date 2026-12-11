@@ -104,6 +104,13 @@ pub struct Input {
     /// How many unfinished tickets the whole sprint holds, when `raw` is only
     /// a part of it (a person's own view); 0 when `raw` is all of it.
     pub sprint_open: usize,
+    /// The team's merged pull requests by the ticket they name, and how far
+    /// back they reach (unix seconds).
+    pub merged: BTreeMap<String, crate::course_pace::Merged>,
+    pub merged_from: i64,
+    /// Whose own view this is: their own finishes are the forecast then. Never
+    /// set for the team's view, and never anyone but the viewer.
+    pub person: Option<crate::course_pace::Person>,
     /// The sprint's finished tickets aren't here yet: what is done isn't
     /// known then, so neither a count of it nor a forecast is given.
     pub done_missing: bool,
@@ -429,9 +436,9 @@ pub fn build_with(
     let (waves, wave_note) = waves(input, &facts);
     let mut forecast = forecast(input, &facts, &cycle, now);
     if forecast["kind"].as_str() == Some("scrum") {
-        // The forecast is the team's real pace of finished tickets, applied
-        // to what is open here by where it is; what is at risk is exactly
-        // what that leaves out (`course_pace`).
+        // The forecast is how many more were finished from this point on in
+        // past sprints, by the team or by the person whose view this is; what
+        // is at risk is exactly what that leaves out (`course_pace`).
         let pace_items: Vec<crate::course_pace::Item> = facts
             .items
             .iter()
@@ -445,18 +452,22 @@ pub fn build_with(
             })
             .collect();
         let open = pace_items.iter().filter(|i| !finished(i.stage)).count();
-        let share = if input.sprint_open > open {
-            open as f64 / input.sprint_open as f64
-        } else {
-            1.0
+        let (name, dates) = input
+            .sprint
+            .as_ref()
+            .map_or(("", (0, 0)), |s| (s.name.as_str(), (s.start, s.end)));
+        let past = input
+            .pace
+            .as_deref()
+            .map(|p| crate::course_pace::same_team(p, name, dates.0));
+        let record = crate::course_pace::Record {
+            past: past.as_deref(),
+            merged: Some(&input.merged),
+            merged_from: input.merged_from,
+            person: input.person.as_ref(),
+            share: (open, input.sprint_open),
         };
-        let dates = input.sprint.as_ref().map_or((0, 0), |s| (s.start, s.end));
-        let past = input.pace.as_deref().map(|p| {
-            let name = input.sprint.as_ref().map_or("", |s| s.name.as_str());
-            crate::course_pace::same_team(p, name)
-        });
-        let mut pace =
-            crate::course_pace::forecast(&pace_items, past.as_deref(), share, now, dates);
+        let mut pace = crate::course_pace::forecast(&pace_items, &record, now, dates);
         pace["done_read"] = json!(!input.done_missing);
         if input.done_missing {
             for k in ["done", "likely_done", "range"] {
@@ -855,6 +866,15 @@ fn item_json(input: &Input, it: &ItemFact, ctx: &Ctx, stuck: &[Stuck]) -> Value 
                 "rule_id": r.id,
                 "text": waits_text(r),
                 "met": blocker_met(r, ctx),
+                // Whether CoderHelm waits for it before it starts the ticket,
+                // and what for, to follow "Waiting for". A plan's task and a
+                // run's own wait are held by their own records.
+                "holds_start": order_rules::holds_start(r),
+                "waits_for": order_rules::waits_for(r),
+                "unknown_reason": match order_rules::evaluate(r, ctx) {
+                    Tri::Unknown(why) => json!(why),
+                    _ => Value::Null,
+                },
             })
         })
         .collect();
@@ -921,11 +941,17 @@ fn status_line(it: &ItemFact, waits: &[Value], stuck: &[Stuck]) -> String {
         Stage::Ready => "Ready to build".into(),
         Stage::Building => match it.runs.first() {
             Some(r) if r.state == "needs_input" => "CoderHelm is waiting for an answer".into(),
-            Some(r) if r.steps_total > 0 => {
+            Some(r) if r.steps_total > 0 && crate::ticket_stage::run_is_active(&r.state) => {
                 format!("Building: step {} of {}", r.step, r.steps_total)
             }
-            Some(_) => "CoderHelm is building it".into(),
-            None => "In progress in Jira".into(),
+            Some(r) if crate::ticket_stage::run_is_active(&r.state) => {
+                "CoderHelm is building it".into()
+            }
+            // Nothing of CoderHelm's is at work on it: Jira alone says so.
+            _ if !it.prs.is_empty() && it.prs.iter().all(|p| p.state == "closed") => {
+                "In progress in Jira; its last pull request was closed without merging".into()
+            }
+            _ => "In progress in Jira".into(),
         },
         Stage::InReview => match it.prs.iter().find(|p| p.state == "open") {
             Some(p) => format!(
@@ -1408,6 +1434,42 @@ mod tests {
         assert_eq!(two["waits_on"][0]["met"], false);
         assert_eq!(two["status_line"], "Waits on ACME-1 to merge");
         assert_eq!(v["rules"][0]["met"], false);
+        // What the page says once CoderHelm has the ticket.
+        assert_eq!(two["waits_on"][0]["waits_for"], "ACME-1 to merge");
+        assert_eq!(two["waits_on"][0]["holds_start"], true);
+        assert_eq!(two["waits_on"][0]["unknown_reason"], Value::Null);
+    }
+
+    #[test]
+    fn a_ticket_in_progress_says_what_is_really_at_work_on_it() {
+        let mut i = input(vec![raw("ACME-1", "indeterminate")]);
+        let line = |i: &Input| build(i, &NoBrain, NOW)["items"][0]["status_line"].clone();
+        let run = |ticket: &str, state: &str| RunIn {
+            ticket: ticket.into(),
+            fact: RunFact {
+                id: "run-1".into(),
+                state: state.into(),
+                step: 0,
+                steps_total: 0,
+                last_event_at: NOW - 60,
+                started_at: NOW - 600,
+                asked_at: 0,
+            },
+            repo: "acme/api".into(),
+            pr_number: 0,
+            pr_outcome: String::new(),
+            created_at: NOW - 600,
+            merged_at: 0,
+        };
+        assert_eq!(line(&i), "In progress in Jira");
+        i.prs = vec![pr("acme/api", 41, "closed", &["ACME-1"])];
+        let closed = "In progress in Jira; its last pull request was closed without merging";
+        assert_eq!(line(&i), closed);
+        // A run that ended is not building it.
+        i.runs = vec![run("ACME-1", "cancelled")];
+        assert_eq!(line(&i), closed);
+        i.runs = vec![run("ACME-1", "running")];
+        assert_eq!(line(&i), "CoderHelm is building it");
     }
 
     #[test]
@@ -1461,6 +1523,7 @@ mod tests {
                 start: mon + k * 14 * 86_400,
                 end: mon + (k * 14 + 13) * 86_400,
                 done: 26,
+                finishes: None,
             })
             .collect()
     }
@@ -1499,7 +1562,7 @@ mod tests {
         assert!(f["basis"]
             .as_str()
             .unwrap()
-            .contains("the team's pace over its last 3 sprints"));
+            .contains("The team finished 26 tickets in each of its last 3 sprints"));
     }
 
     #[test]

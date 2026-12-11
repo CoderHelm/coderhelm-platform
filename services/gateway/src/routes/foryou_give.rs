@@ -13,7 +13,9 @@
 //!   (`jira_webhook::ticket_triggers`), crediting the owner
 //!   ([`owner_for_event`]). CoderHelm is the delegate; the ticket stays
 //!   assigned to the person. Answered at once; the page then shows the run
-//!   from the runs table as it starts.
+//!   from the runs table as it starts. With `start_after` (or `start_now`) it
+//!   also says when: the order rule and the give are one action
+//!   (`give_start::give_with`).
 
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ use tracing::{info, warn};
 
 use super::foryou::{reads, repo_hints, sprint_ticket, Sprint};
 use super::foryou_link::user_of;
+use super::give_start::{self, Order, Start, StartAfter};
 use crate::models::Claims;
 use crate::AppState;
 
@@ -89,6 +92,19 @@ pub async fn preview(
     Query(q): Query<KeyQuery>,
 ) -> Result<Json<Value>, Refusal> {
     let (t, _, r) = own_ticket(&state, &claims, q.key.trim()).await?;
+    let waits = {
+        let store = super::course::rules_store(&state);
+        let facts = super::course_hooks::facts(&state);
+        let cmp = super::course::compare(&state, &claims.team_id).await;
+        let order = Order {
+            store: &store,
+            facts: &facts,
+            cmp: &cmp,
+            team: &claims.team_id,
+            now: chrono::Utc::now().timestamp(),
+        };
+        order.waits(&t.key).await.unwrap_or_default()
+    };
     let repos = super::brain::load_repos(&state, &claims.team_id).await;
     let names: Vec<String> = repos.iter().map(|x| x.name.clone()).collect();
     let (hint, source) = repo_hints(&t, &names, &r.runs);
@@ -180,6 +196,9 @@ pub async fn preview(
         "criteria": criteria,
         "plan": plan,
         "plan_first_default": fit.band != foryou::Band::Good,
+        // That this server takes `start_after` and `start_now`, and what holds
+        // the ticket's start already.
+        "start": { "after": true, "waits": give_start::waits_json(&waits) },
         "owner": "you",
         "delegate": "CoderHelm",
         "effect": "The ticket stays assigned to you in Jira. CoderHelm opens one pull request on its own branch, and someone other than you approves it. You can stop it at any time.",
@@ -191,6 +210,14 @@ pub struct GiveBody {
     pub key: String,
     #[serde(default)]
     pub plan_first: bool,
+    /// Start after this ticket merges (or is in staging or production), in
+    /// place of the order rules that hold it now.
+    #[serde(default)]
+    pub start_after: Option<StartAfter>,
+    /// Start now: the order rules that hold it are removed. Neither this nor
+    /// `start_after`: the order stands as it is.
+    #[serde(default)]
+    pub start_now: bool,
 }
 
 /// POST /api/foryou/give — start CoderHelm on one of your sprint tickets.
@@ -222,65 +249,108 @@ pub async fn give(
             &format!("CoderHelm is already working on {key}."),
         ));
     }
+    if r.runs.iter().any(|i| {
+        let s = |k: &str| i.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+        s("ticket_id") == Some(key.as_str())
+            && s("status") == Some(common::run_status::AWAITING_CHANGE)
+    }) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            &format!("CoderHelm already has {key} and is waiting to start it."),
+        ));
+    }
+    let t_now = chrono::Utc::now().timestamp();
+    let start = give_start::start_of(
+        &key,
+        body.start_after.as_ref(),
+        body.start_now,
+        &user_of(&claims),
+        t_now,
+    )?;
     let jira = super::chat_work_tickets::load(&state, &claims.team_id).await;
     let Some(app) = jira.app.as_ref() else {
         return Err(refuse(StatusCode::CONFLICT, jira.off_words()));
     };
     let label = super::jira_webhook::trigger_label_of(&state, &claims.team_id).await;
-    let t_now = chrono::Utc::now().timestamp();
     let owner_name = super::run_close::profile_name(&state, &claims)
         .await
         .unwrap_or_default();
-    let given = Given {
-        ticket: key.clone(),
-        owner: claims.sub.clone(),
-        owner_name,
-        owner_jira: account.clone(),
-        plan_first: body.plan_first,
-        given_at: t_now,
-        approved_at: 0,
-        started_at: 0,
+    let table = state.config.settings_table_name.as_str();
+    let team = claims.team_id.as_str();
+    let store = super::course::rules_store(&state);
+    let facts = super::course_hooks::facts(&state);
+    let cmp = super::course::compare(&state, team).await;
+    let order = Order {
+        store: &store,
+        facts: &facts,
+        cmp: &cmp,
+        team,
+        now: t_now,
     };
-    foryou::put_given(
-        &state.dynamo,
-        &state.config.settings_table_name,
-        &claims.team_id,
-        &given,
-    )
-    .await
-    .map_err(|e| {
-        warn!(error = %e, "For you: give not recorded");
-        refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "That couldn't be saved. Try again.",
-        )
-    })?;
-    let http = common::mcp_remote::http::GuardedHttps;
-    match ask_give(&http, app, &key, &label, &account).await {
-        GiveAnswer::Given => {}
-        GiveAnswer::Old => {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                &format!(
+    let changed = {
+        let (state, claims, body) = (&state, &claims, &body);
+        let (key, account, label) = (&key, &account, &label);
+        give_start::give_with(&order, key, &start, |waits_for| async move {
+            let before = foryou::read_given(&state.dynamo, table, team, key).await;
+            let given = Given {
+                ticket: key.clone(),
+                owner: claims.sub.clone(),
+                owner_name,
+                owner_jira: account.clone(),
+                plan_first: body.plan_first,
+                given_at: t_now,
+                approved_at: 0,
+                started_at: 0,
+                waits_for,
+            };
+            foryou::put_given(&state.dynamo, table, team, &given)
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "For you: give not recorded");
+                    refuse(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "That couldn't be saved. Try again.",
+                    )
+                })?;
+            let http = common::mcp_remote::http::GuardedHttps;
+            let why = match ask_give(&http, app, key, label, account).await {
+                GiveAnswer::Given => return Ok(()),
+                GiveAnswer::Old => format!(
                     "Your Jira site runs an older CoderHelm app that can't start work from here. Add the label {label} to {key} in Jira (you stay the owner), or ask your Jira admin to update the app."
                 ),
-            ))
-        }
-        GiveAnswer::Refused(why) => {
-            return Err(refuse(StatusCode::CONFLICT, &format!("Jira didn't take it: {why}.")))
-        }
+                GiveAnswer::Refused(why) => format!("Jira didn't take it: {why}."),
+            };
+            // Nothing was given: the page must not say CoderHelm has it.
+            let back = match &before {
+                Some(g) => foryou::put_given(&state.dynamo, table, team, g).await,
+                None => foryou::delete_given(&state.dynamo, table, team, key).await,
+            };
+            if let Err(e) = back {
+                warn!(error = %e, "For you: a failed give wasn't taken back");
+            }
+            Err(refuse(StatusCode::CONFLICT, &why))
+        })
+        .await?
+    };
+    // The run reads the order when it starts, which is after this.
+    give_start::links_ignored(&state, team, &changed.change).await;
+    give_start::links_written(&state, &claims, &changed.change).await;
+    if start != Start::Keep {
+        super::course::forget_all(&state, team).await;
     }
     super::foryou::person_changed(&state, &claims).await;
-    info!(team_id = %claims.team_id, plan_first = body.plan_first, "For you: a ticket was given to CoderHelm");
+    info!(team_id = %claims.team_id, plan_first = body.plan_first, waits = changed.waits.len(), "For you: a ticket was given to CoderHelm");
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
-            "state": "starting",
+            "state": if changed.waits.is_empty() { "starting" } else { "waiting" },
             "ticket": key,
             "plan_first": body.plan_first,
+            "waits": give_start::waits_json(&changed.waits),
+            "met": changed.met,
             "owner": "you",
             "delegate": "CoderHelm",
-            "message": format!("CoderHelm picked up {key}. You stay the owner."),
+            "message": give_start::given_message(&key, &changed, body.plan_first),
         })),
     ))
 }

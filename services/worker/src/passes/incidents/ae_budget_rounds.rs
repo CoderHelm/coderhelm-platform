@@ -139,6 +139,7 @@ fn ci_only_rounds_without_progress_change_approach_then_end_with_the_cause() {
             resume::Tally {
                 rounds: tried.len() as u32,
                 pushed: tried.len() as u32,
+                ..Default::default()
             }
         ),
         tried.join("; ")
@@ -252,7 +253,7 @@ fn neither_loop_ends_by_waiting_on_a_comment() {
     assert!(gate.contains("super::claim_auto_fix_round("));
     assert!(!gate.contains("claim_auto_fix_slot("));
     let rs = include_str!("../resume.rs");
-    let red = fn_src(rs, "\npub(crate) async fn end_red_ci_rounds(");
+    let red = fn_src(rs, "\nasync fn end_red_ci_rounds_as(");
     let (revert, fail) = (
         red.find("take_out_failing_bumps(").unwrap(),
         red.find("stop_red(").unwrap(),
