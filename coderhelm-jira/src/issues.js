@@ -313,6 +313,80 @@ function paceOf(rawIssues, sprintFieldId, from = 0) {
   return [...bySprint.values()].sort((a, b) => b.end - a.end).slice(0, PACE_SPRINTS);
 }
 
+/**
+ * The JQL for each ticket the team finished lately, newest first. Finished is
+ * the done part of the workflow, not a resolution: some workflows never set
+ * one. The date it moved there is Jira's own, so no changelog is searched.
+ */
+function finishedJql(projects) {
+  const keys = projectKeys(projects);
+  if (!keys.length) return null;
+  return `project in (${keys.map((k) => `"${k}"`).join(", ")}) AND sprint in closedSprints() AND statusCategory = Done AND statusCategoryChangedDate >= -${PACE_LOOKBACK_DAYS}d ORDER BY statusCategoryChangedDate DESC`;
+}
+
+/** The same for a site whose Jira refuses that date: resolved tickets only. */
+function resolvedJql(projects) {
+  const jql = paceJql(projects);
+  return jql && jql.replace(" AND resolutiondate", " AND statusCategory = Done AND resolutiondate");
+}
+
+/** The fields a finished ticket is read from. */
+const finishedFields = (ids) => ["resolutiondate", "statuscategorychangedate", "assignee", "created", ids.sprint];
+
+/**
+ * Who had the issue at `at` (ms), as an account id: a ticket handed on after
+ * it was finished stays with who finished it. "" for nobody and for an app
+ * (CoderHelm itself), so CoderHelm can credit who gave it the ticket.
+ */
+function holderAt(raw, at) {
+  const now = (raw && raw.fields && raw.fields.assignee) || null;
+  const histories = (raw && raw.changelog && raw.changelog.histories) || [];
+  let first = Infinity;
+  let was = null;
+  for (const h of Array.isArray(histories) ? histories : []) {
+    const t = msOf(h && h.created);
+    if (!t || t <= at || t >= first) continue;
+    const i = (Array.isArray(h.items) ? h.items : []).find((x) => x && x.field === "assignee");
+    if (!i) continue;
+    first = t;
+    was = String(i.from || "");
+  }
+  if (was !== null) return was;
+  return now && now.accountType === "app" ? "" : accountIdOf(now);
+}
+
+/** A time in ms as whole seconds. */
+const secs = (ms) => Math.floor(ms / 1000);
+
+/**
+ * Finished tickets for Navigator's forecast: per ticket its key, when it was
+ * finished, who had it then, and the closed sprints it was in with when it
+ * joined each (0 when Jira can't say). `sprints` are those sprints' names and
+ * dates. `from` is how far back (seconds) this page reaches.
+ */
+function finishesOf(rawIssues, sprintFieldId) {
+  const sprints = new Map();
+  const finishes = [];
+  let from = 0;
+  for (const raw of Array.isArray(rawIssues) ? rawIssues : []) {
+    const f = (raw && raw.fields) || {};
+    const at = msOf(f.resolutiondate) || msOf(f.statuscategorychangedate);
+    if (!raw || !raw.key || !at) continue;
+    from = secs(msOf(f.statuscategorychangedate) || at);
+    const joined = [];
+    for (const s of sprintFieldId && Array.isArray(f[sprintFieldId]) ? f[sprintFieldId] : []) {
+      if (!s || typeof s !== "object" || s.state !== "closed" || s.id === undefined || s.id === null) continue;
+      const start = msOf(s.startDate);
+      const end = msOf(s.completeDate) || msOf(s.endDate);
+      if (!start || !end || end <= start) continue;
+      sprints.set(s.id, { id: s.id, name: String(s.name || ""), start: secs(start), end: secs(end) });
+      joined.push([s.id, secs(msOf(sprintSinceOf(raw, s.id)))]);
+    }
+    if (joined.length) finishes.push({ key: String(raw.key), by: holderAt(raw, at), at: secs(at), in: joined });
+  }
+  return { sprints: [...sprints.values()], finishes, from };
+}
+
 /** The "Blocks" links of an issue: the keys it blocks and the keys that block it. */
 function blockLinksOf(raw) {
   const links = (raw && raw.fields && raw.fields.issuelinks) || [];
@@ -339,8 +413,8 @@ function statusSinceOf(raw) {
 
 /**
  * When the issue was put in the sprint `sprintId`, from its changelog; its
- * creation when the changelog never moved it (created in the sprint, so no
- * change was written); "" when it can't be told.
+ * creation when it was created in the sprint (no change was written for it);
+ * "" when it can't be told.
  */
 function sprintSinceOf(raw, sprintId) {
   if (sprintId === undefined || sprintId === null || sprintId === "") return "";
@@ -350,17 +424,25 @@ function sprintSinceOf(raw, sprintId) {
   if (!log || !Array.isArray(log.histories)) return "";
   let at = "";
   let moved = false;
+  // The first move there was, and whether the ticket was in the sprint before it.
+  let first = Infinity;
+  let before = false;
   for (const h of log.histories) {
     for (const i of Array.isArray(h.items) ? h.items : []) {
       if (!i || i.field !== "Sprint") continue;
       moved = true;
+      const t = Date.parse(h.created) || Infinity;
+      if (t < first) {
+        first = t;
+        before = has(i.from);
+      }
       if (has(i.to) && !has(i.from) && h.created && Date.parse(h.created) > (Date.parse(at) || 0)) at = String(h.created);
     }
   }
   if (at) return at;
   // A long changelog is cut short: then nobody can say.
   const whole = typeof log.total !== "number" || log.histories.length >= log.total;
-  return moved || !whole ? "" : String((raw.fields && raw.fields.created) || "");
+  return !whole || (moved && !before) ? "" : String((raw.fields && raw.fields.created) || "");
 }
 
 /** The whole sprint object of an issue (the active one, else a future one). */
@@ -427,6 +509,11 @@ module.exports = {
   sprintSinceOf,
   paceJql,
   paceOf,
+  finishedJql,
+  resolvedJql,
+  finishedFields,
+  finishesOf,
+  holderAt,
   PACE_SPRINTS,
   openSprintProbeJql,
   blockLinksOf,

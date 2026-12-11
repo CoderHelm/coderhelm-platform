@@ -433,7 +433,8 @@ mod tests {
                 "team sprint and board for Navigator",
                 "Blocks links for Navigator",
                 "tickets added to a sprint for Navigator",
-                "each team's own pace for Navigator"
+                "each team's own pace for Navigator",
+                "when each ticket finished, for Navigator's forecast"
             ]
         );
         assert_eq!(
@@ -442,15 +443,17 @@ mod tests {
                 "team sprint and board for Navigator",
                 "Blocks links for Navigator",
                 "tickets added to a sprint for Navigator",
-                "each team's own pace for Navigator"
+                "each team's own pace for Navigator",
+                "when each ticket finished, for Navigator's forecast"
             ]
         );
-        assert_eq!(missing_since(Version::parse("7.2.0")).len(), 2);
-        assert!(missing_since(Version::parse("7.21.0")).is_empty());
+        assert_eq!(missing_since(Version::parse("7.2.0")).len(), 3);
+        assert_eq!(missing_since(Version::parse("7.21.0")).len(), 1);
+        assert!(missing_since(Version::parse("7.22.0")).is_empty());
         assert_eq!(missing_on_major(5).len(), features().len());
         assert_eq!(
             missing_on_major(6).len(),
-            7,
+            8,
             "a site on 6 lacks everything 7 added"
         );
         assert!(missing_on_major(7).is_empty());
@@ -525,7 +528,7 @@ mod tests {
             "a self-hosted copy"
         );
         // Behind the latest, but newer than every feature: no Missing sentence.
-        let b = assess(Some(&seen("7.21.0")), Some(&latest("7.22.0")), SITE).unwrap();
+        let b = assess(Some(&seen("7.22.0")), Some(&latest("7.23.0")), SITE).unwrap();
         assert!(b.missing.is_empty());
         assert!(!b.message.contains("Missing"));
     }
