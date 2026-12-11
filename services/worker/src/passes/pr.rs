@@ -1948,7 +1948,8 @@ fn strip_code_fences(s: &str) -> String {
 /// which win over the default structure.
 fn writer_system(voice_block: &str, standards_block: &str, team_instructions: &str) -> String {
     format!(
-        "You are writing a pull request description. Be concise and technical. Return only markdown.{voice_block}{standards_block}{team}",
+        "You are writing a pull request description. Be concise and technical. Return only markdown.{shape}{voice_block}{standards_block}{team}",
+        shape = common::pr_body::SHAPE_RULE,
         team = super::team_instructions_block(team_instructions),
     )
 }
@@ -2295,6 +2296,7 @@ fn with_checks(body: &str, plan: &PlanResult, proof: &Proof<'_>, repo: &str) -> 
     new.merge_order = owned.merge_order;
     new.reviewer_guide = owned.reviewer_guide;
     new.ci_notes = owned.ci_notes;
+    new.elsewhere = owned.elsewhere;
     if new.mirrors.is_empty() {
         new.mirrors = owned.mirrors;
     }
@@ -2320,6 +2322,7 @@ fn owned_sections(plan: &PlanResult, proof: &Proof<'_>, repo: &str) -> super::co
         open_findings: String::new(),
         objections: String::new(),
         draft_status: String::new(),
+        elsewhere: String::new(),
         // Built from the diff and the head's checks (`reviewer_guide`), and
         // from a red check's judgement (`flaky`): never from the plan.
         reviewer_guide: String::new(),
@@ -2375,10 +2378,10 @@ fn request_block(requests: &[String]) -> String {
         "\n## What a person with write access asked to change in the description\n{asks}\
          Apply exactly these changes, whether or not the code changed. Where they ask for a \
          section with an owner per item, every item names its owner.\n\
-         - Keep this shape: Summary, Changes (with the block the change copies), Merge order, \
-         Not in this PR (one bullet per step, each with its owner), Risk, Verification, and Open \
-         items at the bottom (each item, then what settles it). No warning or note banner \
-         anywhere.\n\
+         - Keep this shape: Problem, Changes, Risk, Verification, two or three lines each, \
+         and Open items at the bottom (each item, then what settles it). Run notes, surveys and \
+         evidence lists are on the run page, never in the description. No warning or note \
+         banner anywhere.\n\
          - Keep each `<!-- coderhelm:... -->` line with the section it wraps, and the \
          `<!-- coderhelm:ci -->` mark on any item CI settles. Put a new Not in this PR section \
          between `<!-- coderhelm:not-in-pr -->` and `<!-- /coderhelm:not-in-pr -->` lines, and a \

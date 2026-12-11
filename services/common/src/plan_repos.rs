@@ -239,6 +239,113 @@ impl PlanRepos {
     }
 }
 
+// ── A planned change in another repository with no pull request ─────────
+
+/// The block at the very top of a description while a change the plan puts
+/// in another connected repository has no pull request.
+pub const ELSEWHERE_START: &str = "<!-- coderhelm:elsewhere -->";
+pub const ELSEWHERE_END: &str = "<!-- /coderhelm:elsewhere -->";
+/// How the block's line starts.
+pub const NOT_FINISHED: &str = "**Not finished:**";
+/// Words of the change, at most, in the line.
+const CHANGE_WORDS: usize = 25;
+
+/// A change the plan puts in another repository that has no pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// `owner/name`.
+    pub repo: String,
+    /// The change, in the plan's words.
+    pub change: String,
+}
+
+impl Elsewhere {
+    /// The one line a reader, the run page and For you show.
+    pub fn line(&self) -> String {
+        let words: Vec<&str> = self.change.split_whitespace().collect();
+        let mut change = words
+            .iter()
+            .take(CHANGE_WORDS)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if words.len() > CHANGE_WORDS {
+            change.push_str(" ...");
+        }
+        let change = change.trim_end_matches('.');
+        let change = match change.chars().next() {
+            Some(c) => format!("{}{}", c.to_lowercase(), &change[c.len_utf8()..]),
+            None => String::new(),
+        };
+        format!("Not finished: {} still needs {change}.", self.repo)
+    }
+}
+
+/// The deterministic check at the pull request and at the hand-off: every
+/// change the plan puts in another repository the team connected
+/// (`planned`: repository, change) against the repositories the run has a
+/// pull request in (`with_prs`). A repository that isn't connected is not
+/// CoderHelm's to open (it stays under "Not in this PR"); the run's own
+/// repository is this pull request. One per repository, in the plan's order.
+pub fn missing_prs(
+    planned: &[(String, String)],
+    connected: &[String],
+    with_prs: &[String],
+    primary: &str,
+) -> Vec<Elsewhere> {
+    let has = |list: &[String], r: &str| list.iter().any(|x| x.trim().eq_ignore_ascii_case(r));
+    let mut out: Vec<Elsewhere> = Vec::new();
+    for (repo, change) in planned {
+        let repo = repo.trim();
+        if repo.is_empty()
+            || repo.eq_ignore_ascii_case(primary)
+            || !has(connected, repo)
+            || has(with_prs, repo)
+            || out.iter().any(|e| e.repo.eq_ignore_ascii_case(repo))
+        {
+            continue;
+        }
+        out.push(Elsewhere {
+            repo: repo.to_string(),
+            change: change.split_whitespace().collect::<Vec<_>>().join(" "),
+        });
+    }
+    out
+}
+
+/// The block for the top of the description: one line per repository.
+/// Empty when nothing is missing.
+pub fn elsewhere_section(missing: &[Elsewhere]) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = missing
+        .iter()
+        .map(|e| {
+            format!(
+                "{NOT_FINISHED} {}",
+                e.line().trim_start_matches("Not finished: ")
+            )
+        })
+        .collect();
+    format!("{ELSEWHERE_START}\n{}\n{ELSEWHERE_END}", lines.join("\n"))
+}
+
+/// The lines of the block a description carries, each as the run page and
+/// For you show it ("Not finished: ..."). Empty when there is none.
+pub fn elsewhere_lines(body: &str) -> Vec<String> {
+    let Some(a) = body.find(ELSEWHERE_START) else {
+        return Vec::new();
+    };
+    let rest = &body[a + ELSEWHERE_START.len()..];
+    let inner = rest.find(ELSEWHERE_END).map_or(rest, |e| &rest[..e]);
+    inner
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(NOT_FINISHED))
+        .map(|l| format!("Not finished: {}", l.trim()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +425,35 @@ mod tests {
         )
         .is_none());
         assert!(PlanRepos::from_json("{\"plan_repo\":\"a/b\",\"parts\":[]}").is_none());
+    }
+
+    #[test]
+    fn a_planned_change_in_a_connected_repo_without_a_pr_is_missing() {
+        let planned = vec![
+            (
+                "acme/vendor-sync".to_string(),
+                "Exclude the gift card item by its ID in the vendor import.".to_string(),
+            ),
+            ("acme/not-connected".to_string(), "Anything".to_string()),
+            ("acme/site".to_string(), "The page".to_string()),
+        ];
+        let connected = vec!["acme/site".to_string(), "acme/vendor-sync".to_string()];
+        let missing = missing_prs(&planned, &connected, &["acme/site".into()], "acme/site");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing[0].line(),
+            "Not finished: acme/vendor-sync still needs exclude the gift card item by its ID in the vendor import."
+        );
+        let block = elsewhere_section(&missing);
+        assert!(block.starts_with(ELSEWHERE_START));
+        assert_eq!(elsewhere_lines(&block), vec![missing[0].line()]);
+        // Once its pull request is open, nothing is missing.
+        assert!(missing_prs(
+            &planned,
+            &connected,
+            &["acme/site".into(), "acme/vendor-sync".into()],
+            "acme/site"
+        )
+        .is_empty());
     }
 }

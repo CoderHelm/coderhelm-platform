@@ -20,8 +20,10 @@
 //!   kept as unprobed in the round's evidence, which the pull request
 //!   lists: never a dead end, never silent.
 //! - **A write that only reformats is not made, and a write's formatting
-//!   hunks are put back** ([`LiveGuard::shape`]), unless the repository's
-//!   CI checks that file's formatting and the change touches it anyway.
+//!   hunks are put back** ([`LiveGuard::shape`]). Where the repository's CI
+//!   checks that file's formatting, only the formatter's hunks next to the
+//!   change's own lines stay: a formatter runs on the lines the change
+//!   touches, never on the whole file.
 
 use std::sync::Mutex;
 
@@ -88,18 +90,44 @@ impl LiveGuard {
     }
 
     /// The text a write of `path` makes, from `old` (the branch's) to
-    /// `new`. `touched` says whether the change already changes the file
-    /// against the base branch.
-    pub fn shape(&self, path: &str, old: &str, new: &str, touched: bool) -> Shaped {
+    /// `new`. `base` is the file on the base branch (`None`: unread, or a
+    /// file the change adds); the change already changes the file when it
+    /// differs from `old`.
+    ///
+    /// A formatter runs only on the lines the change touches: where CI
+    /// checks the file's formatting, the formatter's hunks within
+    /// [`diff_shape::NEAR_LINES`] of the change's own lines ride along and
+    /// every hunk away from them that only reformats is put back; where it
+    /// doesn't, every formatting hunk is put back. One rule with the
+    /// reviewer's (`diff_shape::about_formatting`): formatting is never the
+    /// change.
+    pub fn shape(&self, path: &str, base: Option<&str>, old: &str, new: &str) -> Shaped {
         if old == new {
             return Shaped::Write(new.to_string(), 0);
         }
+        let touched = base.is_none_or(|b| b != old);
         let ci = diff_shape::ci_formats(&self.ci_formats, path);
+        // The change's own lines in `new`: every line when the base is
+        // unknown.
+        let near = || match base {
+            Some(b) => diff_shape::changed_lines(path, b, new),
+            None => vec![0..usize::MAX],
+        };
         if diff_shape::format_only(path, old, new) {
             if touched && ci {
                 // CI checks this file's formatting and the change is in it:
-                // the formatter's lines are the change's to carry.
-                return Shaped::Write(new.to_string(), 0);
+                // the formatter's lines next to the change are the change's
+                // to carry, and only those.
+                let (kept, n) = diff_shape::drop_format_hunks_away(path, old, new, &near());
+                if kept == old {
+                    return Shaped::Refused(format!(
+                        "Not written: this write only reformats lines of `{path}` the change doesn't touch. Run the formatter only on the lines you changed, never on the whole file."
+                    ));
+                }
+                if n > 0 {
+                    self.dropped.lock().unwrap().push((path.to_string(), n));
+                }
+                return Shaped::Write(kept, n);
             }
             return Shaped::Refused(format!(
                 "Not written: this write only reformats `{path}` (whitespace, wrapping, quotes, trailing commas). {} Keep the file as it is and change only the lines the fix needs.",
@@ -110,10 +138,11 @@ impl LiveGuard {
                 }
             ));
         }
-        if ci {
-            return Shaped::Write(new.to_string(), 0);
-        }
-        let (kept, n) = diff_shape::drop_format_hunks(path, old, new);
+        let (kept, n) = if ci {
+            diff_shape::drop_format_hunks_away(path, old, new, &near())
+        } else {
+            diff_shape::drop_format_hunks(path, old, new)
+        };
         if n > 0 {
             self.dropped.lock().unwrap().push((path.to_string(), n));
         }
@@ -683,12 +712,12 @@ mod tests {
         let old = "expect(\n  a('x')\n).toBe(1)\nconst n = 1\n";
         let reformat = "expect(a(\"x\")).toBe(1);\nconst n = 1;\n";
         assert!(matches!(
-            g.shape("e2e/a.spec.ts", old, reformat, false),
+            g.shape("e2e/a.spec.ts", Some(old), old, reformat),
             Shaped::Refused(m) if m.contains("only reformats")
         ));
         let mixed = "expect(a(\"x\")).toBe(1);\nconst n = 2;\n";
         assert_eq!(
-            g.shape("e2e/a.spec.ts", old, mixed, true),
+            g.shape("e2e/a.spec.ts", None, old, mixed),
             Shaped::Write("expect(\n  a('x')\n).toBe(1)\nconst n = 2;\n".into(), 1)
         );
         assert!(g
@@ -698,11 +727,11 @@ mod tests {
         // formatter's lines stay.
         let ci = LiveGuard::new(vec!["npx prettier --check .".into()], vec![], vec![]);
         assert_eq!(
-            ci.shape("web/a.ts", old, reformat, true),
+            ci.shape("web/a.ts", None, old, reformat),
             Shaped::Write(reformat.into(), 0)
         );
         assert!(matches!(
-            ci.shape("web/a.ts", old, reformat, false),
+            ci.shape("web/a.ts", Some(old), old, reformat),
             Shaped::Refused(_)
         ));
     }

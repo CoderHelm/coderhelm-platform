@@ -4449,8 +4449,21 @@ async fn run_passes(
     // repository (an `other_repo` step, or the outside change naming that
     // repository) opens that pull request too, never a note that it "has to
     // be made there" with stand-in work in this one.
-    if fix_route == fix_location::Route::CodeAndOutside && plan_result.repo_tasks.is_empty() {
-        let linked = match log_ev.as_ref() {
+    // A code plan whose end-to-end list gives another repository a step is
+    // the same: that repository gets its pull request in this run.
+    let step_elsewhere = fix_route == fix_location::Route::Code
+        && plan_result.fix.as_ref().is_some_and(|d| {
+            let primary = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            d.end_to_end.iter().any(|s| {
+                s.by == "other_repo"
+                    && !s.repo.trim().is_empty()
+                    && !s.repo.trim().eq_ignore_ascii_case(&primary)
+            })
+        });
+    if (fix_route == fix_location::Route::CodeAndOutside || step_elsewhere)
+        && plan_result.repo_tasks.is_empty()
+    {
+        let linked = match log_ev.as_ref().filter(|_| !step_elsewhere) {
             Some(ev) => {
                 infra_repo::link_outside_change(
                     state,
@@ -8306,6 +8319,19 @@ false,
             habits: habits_pr.as_ref(),
             keep_commits: false,
         },
+    )
+    .await;
+    // Every change the plan puts in another connected repository has its
+    // pull request in this run; one that has none is said at the top and
+    // keeps this one a draft (`infra_repo::check_planned_repos`).
+    infra_repo::check_planned_repos(
+        state,
+        &github,
+        msg,
+        run_id,
+        &plan_result,
+        pr_result.pr_number,
+        &[format!("{}/{}", msg.repo_owner, msg.repo_name)],
     )
     .await;
     // A round the guard refused shows up only as that round's failure.

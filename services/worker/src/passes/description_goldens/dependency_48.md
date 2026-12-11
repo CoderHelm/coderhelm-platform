@@ -109,7 +109,7 @@ On 4be19a0 (head of this PR):
 </details><!-- fold -->
 
 <details><!-- fold -->
-<summary>Full test evidence</summary><!-- fold -->
+<summary>Notes and open items</summary><!-- fold -->
 
 <!-- coderhelm:all-checks -->
 Every check on this head:
@@ -123,15 +123,6 @@ Every check on this head:
 - [`E2E on preview`](https://ci.example.com/E2E-on-preview): passed
 - [`Deploy preview to production`](https://ci.example.com/Deploy-preview-to-production): skipped (its conditions left this PR out)
 <!-- /coderhelm:all-checks -->
-
-</details><!-- fold -->
-
-<details><!-- fold -->
-<summary>How CoderHelm built this</summary><!-- fold -->
-
-<!-- coderhelm:built -->
-Plan, steps and logs: [the run page](https://app.example.com/runs/detail?id=run-4907).
-<!-- /coderhelm:built -->
 
 </details><!-- fold -->
 

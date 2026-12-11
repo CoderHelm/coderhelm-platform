@@ -277,6 +277,93 @@ pub fn drop_format_hunks(path: &str, old: &str, new: &str) -> (String, usize) {
     (out, dropped)
 }
 
+/// Lines of a formatter's output, either side of a line the change makes,
+/// that may ride along with it (a call re-wrapped because an argument was
+/// added).
+pub const NEAR_LINES: usize = 3;
+
+/// The lines of `new` (as 0-based ranges) where it changes something
+/// against `base` beyond formatting: the change's own lines. A hunk that
+/// only reformats is not one. Every line when the texts are too far apart
+/// to compare line by line.
+pub fn changed_lines(path: &str, base: &str, new: &str) -> Vec<std::ops::Range<usize>> {
+    let (a, b) = (lines(base), lines(new));
+    let Some(pairs) = matching(&a, &b) else {
+        return vec![0..usize::MAX];
+    };
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let mut hunk = |ai: std::ops::Range<usize>, bj: std::ops::Range<usize>| {
+        if ai.is_empty() && bj.is_empty() {
+            return;
+        }
+        let (x, y) = (a[ai].concat(), b[bj.clone()].concat());
+        let blank = x.trim().is_empty() && y.trim().is_empty();
+        let same = !canonical(path, &x).is_empty() && canonical(path, &x) == canonical(path, &y);
+        if blank || same {
+            return;
+        }
+        // A deletion is a change at the line where it was.
+        out.push(if bj.is_empty() {
+            bj.start..bj.start + 1
+        } else {
+            bj
+        });
+    };
+    for (pi, pj) in pairs {
+        hunk(i..pi, j..pj);
+        i = pi + 1;
+        j = pj + 1;
+    }
+    hunk(i..a.len(), j..b.len());
+    out
+}
+
+/// [`drop_format_hunks`] for a file whose formatting the repository's CI
+/// checks: a hunk within [`NEAR_LINES`] of the change's own lines (`near`,
+/// ranges of `new`'s lines from [`changed_lines`]) is kept as the
+/// formatter wrote it; every hunk away from them that only reformats is
+/// put back. A formatter runs on the lines the change touches, never on
+/// the whole file.
+pub fn drop_format_hunks_away(
+    path: &str,
+    old: &str,
+    new: &str,
+    near: &[std::ops::Range<usize>],
+) -> (String, usize) {
+    let (a, b) = (lines(old), lines(new));
+    let Some(pairs) = matching(&a, &b) else {
+        return (new.to_string(), 0);
+    };
+    let close = |bj: &std::ops::Range<usize>| {
+        let (lo, hi) = (
+            bj.start.saturating_sub(NEAR_LINES),
+            bj.end.max(bj.start + 1).saturating_add(NEAR_LINES),
+        );
+        near.iter().any(|r| r.start < hi && lo < r.end)
+    };
+    let mut out = String::with_capacity(new.len());
+    let mut dropped = 0;
+    let (mut i, mut j) = (0, 0);
+    let mut hunk = |ai: std::ops::Range<usize>, bj: std::ops::Range<usize>, out: &mut String| {
+        if close(&bj) {
+            out.push_str(&b[bj].concat());
+            return;
+        }
+        let (text, n) = shape_hunk(path, &a[ai], &b[bj]);
+        dropped += n;
+        out.push_str(&text);
+    };
+    for (pi, pj) in pairs {
+        hunk(i..pi, j..pj, &mut out);
+        out.push_str(b[pj]);
+        i = pi + 1;
+        j = pj + 1;
+    }
+    hunk(i..a.len(), j..b.len(), &mut out);
+    (out, dropped)
+}
+
 /// One changed hunk, `a` (old lines) against `b` (new lines): the text it
 /// keeps and how many parts of it were only formatting and went back. A
 /// hunk that reformats lines and changes others is split where the
@@ -537,5 +624,30 @@ mod tests {
             "services/a.rs"
         ));
         assert!(!ci_formats(&[], "a.ts"));
+    }
+
+    #[test]
+    fn a_formatter_on_a_whole_file_keeps_only_the_lines_near_the_change() {
+        // The change adds an argument on one line; the formatter also
+        // re-wrapped a call far away and re-quoted a string.
+        let base = "import { a } from './a';\n\nexport function one() {\n  return a('x');\n}\n\n\n\n\n\nexport function two() {\n  return a(\"y\");\n}\n";
+        let edited = "import { a } from './a';\n\nexport function one() {\n  return a('x', 2);\n}\n\n\n\n\n\nexport function two() {\n  return a(\"y\");\n}\n";
+        let formatted = "import { a } from \"./a\";\n\nexport function one() {\n  return a(\"x\", 2);\n}\n\n\n\n\n\nexport function two() {\n  return a(\"y\");\n}\n";
+        let near = changed_lines("web/a.ts", base, formatted);
+        assert_eq!(near, vec![3..4]);
+        let (kept, n) = drop_format_hunks_away("web/a.ts", edited, formatted, &near);
+        // The import line is three lines from the change: it rides along.
+        assert_eq!(n, 0);
+        assert_eq!(kept, formatted);
+        // Far from the change, a reformat goes back.
+        let pad = "let n = 1;\n".repeat(20);
+        let far_base = format!("const z = 'q';\n{pad}{base}");
+        let far_edited = format!("const z = 'q';\n{pad}{edited}");
+        let far_formatted = format!("const z = \"q\";\n{pad}{formatted}");
+        let near = changed_lines("web/a.ts", &far_base, &far_formatted);
+        let (kept, n) = drop_format_hunks_away("web/a.ts", &far_edited, &far_formatted, &near);
+        assert_eq!(n, 1, "{kept}");
+        assert!(kept.starts_with("const z = 'q';\n"), "{kept}");
+        assert!(kept.contains("a(\"x\", 2)"), "{kept}");
     }
 }

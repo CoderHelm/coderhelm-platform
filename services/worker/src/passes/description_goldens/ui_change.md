@@ -46,16 +46,7 @@ How to check: `npm test -- book-blurb-check`.
 <!-- /coderhelm:lead -->
 
 <details><!-- fold -->
-<summary>Implementation notes</summary><!-- fold -->
-
-- `book-blurb-check.ts`: a `Rule.custom` that returns a warning (not an error) above 200 characters, so publishing is never blocked.
-- `book.ts` and `models/index.ts`: register the rule on the Hardcover format only; other book formats have their own layouts.
-- Rejected: `Rule.max(200)`, which is an error and would block 5 published documents from being re-saved.
-
-</details><!-- fold -->
-
-<details><!-- fold -->
-<summary>Full test evidence</summary><!-- fold -->
+<summary>Notes and open items</summary><!-- fold -->
 
 <!-- coderhelm:all-checks -->
 Every check on this head:
@@ -64,21 +55,6 @@ Every check on this head:
 - [`Admin build`](https://ci.example.com/Admin-build): passed
 - [`Deploy to Production`](https://ci.example.com/Deploy-to-Production): skipped (its conditions left this PR out)
 <!-- /coderhelm:all-checks -->
-
-<!-- coderhelm:evidence -->
-## Steps and evidence
-- Done: Post the 5 documents already over the limit on KEY-123 (posted on the ticket for the content team).
-- Checked: Admin in local dev, manual, warning shows at 201 characters; Publish stays enabled.
-<!-- /coderhelm:evidence -->
-
-</details><!-- fold -->
-
-<details><!-- fold -->
-<summary>How CoderHelm built this</summary><!-- fold -->
-
-<!-- coderhelm:built -->
-Plan, steps and logs: [the run page](https://app.example.com/runs/detail?id=run-4812).
-<!-- /coderhelm:built -->
 
 </details><!-- fold -->
 

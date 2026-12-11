@@ -500,6 +500,10 @@ pub const SOURCE_DATA_RULE: &str = "SOURCE DATA OVERRIDES: when the diff INTRODU
      entries carry no note saying which record each is and why (a comment naming it), and never \
      an argument that the decision belongs elsewhere. ";
 
+/// Data fixed where it comes from, hidden by ID, never filtered after a
+/// page came back (`common::source_rules`).
+pub const DATA_AT_SOURCE_RULE: &str = common::source_rules::REVIEW_RULE;
+
 /// Consistency with the code around a change is never a defect by itself.
 pub const EXISTING_PATTERN_RULE: &str = "EXISTING PATTERNS: before objecting to HOW a change does \
      something, search the file and the repository for the same approach. When the diff follows \
@@ -1818,6 +1822,7 @@ pub fn review_system_prompt(
          {BLOCKING_RULE}\
          {MANUAL_CHECK_RULE}\
          {SOURCE_DATA_RULE}\
+         {DATA_AT_SOURCE_RULE}\
 {EXISTING_PATTERN_RULE}\
          {PROOF_RULE}\
          {CRITICAL_PATH_RULE}\
