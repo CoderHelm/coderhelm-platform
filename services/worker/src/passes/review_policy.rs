@@ -630,6 +630,26 @@ pub fn person_spoke_since(comments: &[serde_json::Value], since: &str) -> Option
     })
 }
 
+/// Whether CoderHelm's earlier review threads still open hold the merge in
+/// this review. They do unless this review, reading them, finds nothing
+/// that holds: the model approved (`model_verdict`), no finding of this
+/// review holds the merge (`holding_now`), and no check failed
+/// (`verify_failed`). A review once found nothing blocking, its model
+/// approved, and it posted "changes requested" anyway on one earlier thread
+/// from a review before it, so the pull request stayed held on a question
+/// the run had already answered. A thread for a required rule still holds
+/// (a rule, never a judgment): see [`earlier_thread_holds`].
+pub fn earlier_threads_hold(model_verdict: &str, holding_now: usize, verify_failed: bool) -> bool {
+    !(model_verdict.trim().eq_ignore_ascii_case("APPROVE") && holding_now == 0 && !verify_failed)
+}
+
+/// Whether one earlier thread (its first comment `body`) holds the merge,
+/// given [`earlier_threads_hold`] for this review.
+pub fn earlier_thread_holds(body: &str, threads_hold: bool) -> bool {
+    super::review_agent::thread_holds_merge(body)
+        && (threads_hold || body.contains(super::review_rules::REQUIRED_MARK))
+}
+
 /// Everything holding the merge, by name, on every route: findings that hold
 /// it, earlier threads still open (path, line, body), unconfirmed facts that
 /// block, a failed verification, findings CoderHelm fixes on its own PR, and

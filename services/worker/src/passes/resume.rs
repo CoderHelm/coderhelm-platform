@@ -5594,6 +5594,21 @@ async fn run_fix_round(
                     Ok(RoundEnd::Done { files: 0 })
                 }
                 super::round::Landed::Refused(why) => {
+                    // A review fix round refused for undoing an earlier
+                    // review fix: the reviews disagree, and the findings it
+                    // took are kept open for people, never flipped back and
+                    // forth in more rounds.
+                    if round.kind == run_round::Kind::ReviewFix
+                        && why.contains(super::round_agree::UNDO_MARK)
+                    {
+                        let mut l =
+                            super::own_review_ledger::load(state, &msg.team_id, &msg.run_id).await;
+                        if l.keep_undoing_open() > 0 {
+                            super::own_review_ledger::save(state, &msg.team_id, &msg.run_id, &l)
+                                .await;
+                            info!(run_id = %msg.run_id, "A review fix would undo an earlier review fix: its findings are kept open for people");
+                        }
+                    }
                     // A planned-work round refused for undoing a review fix
                     // met the review's decision on those files: the check
                     // after it follows that decision (`after_planned_round`).
@@ -7819,6 +7834,9 @@ pub(crate) async fn mark_pr_ready(
         .is_some();
     let mut ctx = super::ready::Ctx::new(state, github, team_id, repo_owner, repo_name, pr_number);
     ctx.squash_keep_first = Some(keep_first);
+    // The run ends right after this decision: no round runs on its own
+    // review's findings (`own_review::run_ended`).
+    ctx.finishing = true;
     super::ready::settle(&ctx).await;
 }
 
@@ -7836,6 +7854,7 @@ pub(crate) async fn ready_or_prove(
 ) {
     use super::e2e::Proof;
     let mut ctx = super::ready::Ctx::new(state, github, team_id, repo_owner, repo_name, pr_number);
+    ctx.finishing = true;
     match super::e2e::start_fix_proof(state, github, team_id, repo_owner, repo_name, pr_number)
         .await
     {

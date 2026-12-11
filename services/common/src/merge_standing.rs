@@ -317,17 +317,20 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
                         none(),
                     )
                 } else {
-                    // CoderHelm's own review is CoderHelm's to answer: a
-                    // fix round, or its review reading what its rounds
-                    // settled. Never a person's wait.
+                    // Nothing is working on it: the run ended, and an
+                    // ended run runs no fix round. Never promise one: what
+                    // the review asked for is listed on the pull request as
+                    // review notes, for its reviewer and the people on it.
                     Standing::new(
                         "review_changes_requested",
                         format!(
-                            "CoderHelm's review asks for changes on `{}`; CoderHelm takes them \
-                             in its next fix round.",
+                            "CoderHelm's review asked for changes on `{}`; the run has ended \
+                             and runs no more fix rounds, so they are listed on the pull \
+                             request as review notes.",
                             short(sha)
                         ),
-                        "The fix is pushed and its review reads the new head.",
+                        "Its reviewer, or a person on the pull request, decides on the notes; \
+                         a new push is reviewed again.",
                         false,
                         none(),
                     )
@@ -505,7 +508,9 @@ mod tests {
         assert_eq!(s.code, "review_changes_requested");
         assert!(!s.needs_person);
         assert!(!s.text.contains("deferred") && !s.text.contains("could not"));
-        assert!(s.text.contains("next fix round"), "{}", s.text);
+        // Not working means no round runs: none is promised.
+        assert!(!s.text.contains("next fix round"), "{}", s.text);
+        assert!(s.text.contains("review notes"), "{}", s.text);
     }
 
     #[test]

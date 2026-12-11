@@ -769,6 +769,32 @@ pub fn is_working(act: &Act, performed: Performed, status: &str) -> bool {
     started || common::run_status::IN_FLIGHT.contains(&status)
 }
 
+/// The listed findings of a run that ended become review notes on the pull
+/// request, and the draft is decided again (`ready::settle`), which marks it
+/// ready when nothing a person must decide holds it.
+async fn settle_ended_findings(
+    state: &WorkerState,
+    github: &GitHubClient,
+    c: &Candidate,
+    body: &str,
+) -> Performed {
+    let now = super::own_review::settle_as_notes(body, super::own_review::ENDED_WHY);
+    if now != body {
+        if let Err(e) =
+            crate::passes::description::save(github, &c.owner, &c.repo, c.pr, &now).await
+        {
+            warn!(run_id = %c.run_id, error = %e, "PR watch: could not list the ended run's findings as review notes");
+            return Performed::NotStarted;
+        }
+    }
+    info!(run_id = %c.run_id, pr = c.pr, "PR watch: the run ended, so its review's findings are review notes; deciding the draft again");
+    let mut ctx = super::ready::Ctx::new(state, github, &c.team_id, &c.owner, &c.repo, c.pr);
+    ctx.run_id = c.run_id.clone();
+    let outcome = super::ready::settle(&ctx).await;
+    info!(run_id = %c.run_id, pr = c.pr, ?outcome, "PR watch: the ended run's draft decided again");
+    Performed::Settled
+}
+
 /// Does `act`, and says what came of it ([`Performed`]).
 async fn perform(
     state: &WorkerState,
@@ -806,6 +832,13 @@ async fn perform(
                 .and_then(|p| p["body"].as_str().map(str::to_string))
                 .unwrap_or_default();
             let items = super::own_review::listed(&body);
+            // A run that ended runs no round (`own_review::run_ended`, the run's
+            // status the one source of truth): its review's findings become
+            // review notes and the draft is decided again, never a fix round
+            // started after the run said it was done.
+            if !items.is_empty() && super::own_review::run_ended(&c.status, false) {
+                return settle_ended_findings(state, github, c, &body).await;
+            }
             if items.is_empty() {
                 // The verdict asks for changes and the description lists
                 // none: they disagree, and a placeholder is never deferred
