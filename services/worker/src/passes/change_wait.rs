@@ -145,7 +145,7 @@ pub async fn begin(
              tokens_in = if_not_exists(tokens_in, :uzero) + :ti, tokens_out = if_not_exists(tokens_out, :uzero) + :to, \
              cache_read_tokens = if_not_exists(cache_read_tokens, :uzero) + :crt, cache_write_tokens = if_not_exists(cache_write_tokens, :uzero) + :cwt, \
              cost_usd = if_not_exists(cost_usd, :uzero) + :c \
-             REMOVE failed_pass, error_detail, error_kind",
+             REMOVE failed_pass, error_detail, error_kind, wait_released_at",
         )
         .condition_expression(common::run_status::not_ended("#s"))
         .expression_attribute_names("#s", "status")
@@ -523,6 +523,9 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             Some(false)
         }
         Settled::Merged => {
+            if !claim_release(state, team_id, run_id).await {
+                return None;
+            }
             // Planned again against the new base: the plan made before the
             // merge said there was nothing to change yet.
             if let Some((o, r)) = s(item, "repo").split_once('/') {
@@ -574,11 +577,100 @@ async fn order_settle(state: &WorkerState, item: &HashMap<String, AttributeValue
         return Settled::Merged;
     }
     let line = super::order_gate::wait_line(&held);
+    let run_id = s(item, "run_id");
     if s(item, "error_message") != line {
-        let run_id = s(item, "run_id");
         set_line(state, team_id, run_id, &line).await;
     }
+    // A person changed what it waits on: the run's own record follows, so
+    // every page names the rule that holds it now.
+    if let (Some(first), Some(dep)) = (held.first(), Dependency::from_json(s(item, cw::FIELD))) {
+        let next = held_by(&dep, first, &held, &line);
+        if next != dep {
+            set_dependency(state, team_id, run_id, &next).await;
+        }
+    }
     Settled::Waiting
+}
+
+/// `dep` as the rules that hold the run now say it. When it began and that
+/// the ticket was told stay: one wait, one note.
+fn held_by(
+    dep: &Dependency,
+    first: &common::order_rules::Blocker,
+    held: &[common::order_rules::Blocker],
+    line: &str,
+) -> Dependency {
+    Dependency {
+        ticket: first.object_key.clone().unwrap_or_default(),
+        rule_id: first.rule_id.clone(),
+        line: line.to_string(),
+        waits_for: super::order_gate::waits_for(held),
+        since: dep.since.clone(),
+        noted: dep.noted,
+        ..Dependency::default()
+    }
+}
+
+async fn set_dependency(state: &WorkerState, team_id: &str, run_id: &str, dep: &Dependency) {
+    let res = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #w = :w")
+        .condition_expression("#s = :a")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#w", cw::FIELD)
+        .expression_attribute_values(":a", attr_s(AWAITING_CHANGE))
+        .expression_attribute_values(":w", attr_s(&dep.to_json()))
+        .send()
+        .await;
+    if let Err(e) = res {
+        warn!(run_id, error = %e, "What the run waits on was not written again");
+    }
+}
+
+/// Whether this check is the one that sends the waiting run on. Checks come
+/// from pull requests, deploys, the sweep and a person's change of the order,
+/// and two at once must not start one run twice.
+async fn claim_release(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let res = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #r = :now")
+        .condition_expression("#s = :w AND (attribute_not_exists(#r) OR #r < :old)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#r", cw::RELEASED)
+        .expression_attribute_values(":w", attr_s(AWAITING_CHANGE))
+        .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+        .expression_attribute_values(
+            ":old",
+            AttributeValue::N((now - cw::RELEASE_SECS).to_string()),
+        )
+        .send()
+        .await;
+    match res {
+        Ok(_) => true,
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
+        {
+            info!(
+                run_id,
+                "The waiting run was sent on already, or is no longer waiting"
+            );
+            false
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "The waiting run couldn't be claimed; the next check tries again");
+            false
+        }
+    }
 }
 
 async fn set_line(state: &WorkerState, team_id: &str, run_id: &str, line: &str) {
@@ -612,4 +704,63 @@ pub async fn wait_failed_run(state: &WorkerState, item: &HashMap<String, Attribu
     // `begin` writes only over a run that isn't ended; a failed run is not.
     begin(state, &msg, s(item, "run_id"), dep, &TokenUsage::default()).await;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::order_rules::{Blocker, Tri};
+
+    fn blocker(id: &str, key: Option<&str>, waits_for: &str) -> Blocker {
+        Blocker {
+            rule_id: id.into(),
+            text: format!("Waits on {waits_for}"),
+            object_key: key.map(str::to_string),
+            waits_for: waits_for.into(),
+            met: Tri::No,
+        }
+    }
+
+    #[test]
+    fn a_wait_names_the_rule_that_holds_it_now_after_a_person_changes_the_order() {
+        let before = Dependency {
+            ticket: "ACME-9".into(),
+            since: "2026-03-02T09:00:00Z".into(),
+            noted: true,
+            rule_id: "r1".into(),
+            line: "Waits on ACME-9 to merge.".into(),
+            waits_for: "ACME-9 to merge".into(),
+            ..Default::default()
+        };
+        let held = [
+            blocker("r2", Some("ACME-7"), "ACME-7 to reach staging"),
+            blocker("r3", None, "the rest of the sprint to be out"),
+        ];
+        let next = held_by(&before, &held[0], &held, "line");
+        assert_eq!(
+            (next.ticket.as_str(), next.rule_id.as_str()),
+            ("ACME-7", "r2")
+        );
+        assert_eq!(
+            next.waiting_for(),
+            "ACME-7 to reach staging and the rest of the sprint to be out"
+        );
+        assert_eq!(next.since, before.since);
+        assert!(next.noted, "the ticket is not told twice");
+    }
+
+    #[test]
+    fn a_wait_from_before_the_words_were_kept_still_says_what_it_waits_for() {
+        let dep = |ticket: &str, rule: &str| Dependency {
+            ticket: ticket.into(),
+            rule_id: rule.into(),
+            ..Default::default()
+        };
+        assert_eq!(dep("ACME-9", "r1").waiting_for(), "ACME-9 to merge");
+        assert_eq!(dep("ACME-9", "").waiting_for(), "ACME-9 to merge");
+        assert_eq!(
+            dep("", "r1").waiting_for(),
+            "the rest of the sprint to be out"
+        );
+    }
 }

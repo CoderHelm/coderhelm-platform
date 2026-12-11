@@ -65,6 +65,7 @@ pub mod github_hybrid;
 #[cfg(test)]
 mod github_link_flows;
 pub mod github_webhook;
+pub mod give_start;
 pub mod graph;
 pub mod hybrid;
 pub mod hybrid_admin;

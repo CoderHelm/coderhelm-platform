@@ -285,7 +285,7 @@ fn attr_s(v: &str) -> AttributeValue {
 }
 
 /// The ticket's runs, any order.
-async fn ticket_runs(
+pub(super) async fn ticket_runs(
     state: &AppState,
     team_id: &str,
     ticket_id: &str,
