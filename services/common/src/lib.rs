@@ -313,6 +313,8 @@ pub mod pr_dependency;
 pub mod pr_facts;
 pub mod pr_findings;
 pub mod pr_history;
+/// What changed in how pull requests move, why, and what would help.
+pub mod pr_insights;
 pub mod pr_kept;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
