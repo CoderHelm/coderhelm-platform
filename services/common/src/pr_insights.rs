@@ -11,7 +11,7 @@
 //! [`WINDOW_DAYS`] before:
 //!
 //! - `repo_review_wait`: one repository's wait for a first review moved a
-//!   lot, with who stopped giving first reviews when that is what changed;
+//!   lot, and when one regular first reviewer gave far fewer (never named);
 //! - `merge_time`: the org's time to merge moved, and the repository that
 //!   accounts for most of the move;
 //! - `coderhelm_wait`: CoderHelm's pull requests wait much longer for a
@@ -310,8 +310,9 @@ pub fn repo_review_wait(hist: &[&History], now: i64) -> Vec<Insight> {
                 ));
             }
         }
-        // Who stopped (or started) giving first reviews: the driver when
-        // it is one person's change.
+        // A regular first reviewer who gave far fewer: the driver when it
+        // is one person's change. Never named: the page says what changed,
+        // it doesn't blame anyone (no per-person counts, as everywhere).
         let firsts = |v: &[&History]| -> BTreeMap<String, usize> {
             let mut m = BTreeMap::new();
             for h in v {
@@ -329,10 +330,9 @@ pub fn repo_review_wait(hist: &[&History], now: i64) -> Vec<Insight> {
                 b >= l && b - l >= MIN_REVIEWER_DROP && (*l as f64) <= REVIEWER_KEEP * *b as f64
             })
             .max_by_key(|(w, b, l)| (b - l, std::cmp::Reverse((*w).clone())));
-        if let (true, Some((who, b, l))) = (up, drop) {
+        if let (true, Some((_, b, l))) = (up, drop) {
             ev.push_str(&format!(
-                " {who} gave {} in the {WINDOW_DAYS} days before and {l} in the last {WINDOW_DAYS}.",
-                plural(b, "first review", "first reviews")
+                " One regular first reviewer went from {b} first reviews to {l}."
             ));
         }
         let help = if up {
@@ -984,16 +984,17 @@ mod tests {
     }
 
     #[test]
-    fn a_first_reviewer_who_stopped_is_named_as_the_driver() {
+    fn a_first_reviewer_who_stopped_is_the_driver_and_never_named() {
         let mut v = waits("acme/harbor", 10, 2 * HOUR, 20 * HOUR);
         for h in v.iter_mut().filter(|h| h.number < 100) {
             h.review_log[0].who = "carla".into();
         }
         let got = repo_review_wait(&refs(&v), NOW);
+        assert!(!got[0].evidence.contains("carla"), "{}", got[0].evidence);
         assert!(
-            got[0].evidence.contains(
-                "carla gave 10 first reviews in the 30 days before and 0 in the last 30."
-            ),
+            got[0]
+                .evidence
+                .contains("One regular first reviewer went from 10 first reviews to 0."),
             "{}",
             got[0].evidence
         );
