@@ -275,7 +275,7 @@ pub fn build(hist: &[&History], now: i64) -> Value {
     let change = match (avg, before, tone) {
         (Some(_), Some(b), Some("steady")) => {
             format!(
-                "About the same as the {AVG_WEEKS} weeks before ({} a week).",
+                "About the same as the {AVG_WEEKS} weeks before ({}).",
                 num(b)
             )
         }
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(o["tone"], "steady");
         assert_eq!(
             o["change"],
-            "About the same as the 4 weeks before (4 a week)."
+            "About the same as the 4 weeks before (4)."
         );
         assert_eq!(
             o["ai"]["text"],
