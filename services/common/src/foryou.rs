@@ -1821,6 +1821,10 @@ pub struct Given {
     /// to merge"): the page says it until the run is there to say it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub waits_for: String,
+    /// How CoderHelm would do it, as the person saw it before giving it
+    /// (`ticket_approach::markdown`): the run's planner starts from it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub approach: String,
 }
 
 /// How long a give waits for its Jira event to credit the owner.

@@ -229,6 +229,31 @@ pub struct RepoTasks {
     pub tasks: String,
 }
 
+/// The approach a person saw before giving the ticket, as the planner is
+/// told it: its starting point. Empty when none was made.
+pub fn starting_approach(given: Option<&common::foryou::Given>) -> String {
+    given
+        .map(|g| common::ticket_approach::planner_block(&g.approach))
+        .unwrap_or_default()
+}
+
+/// A hash of the starting approach on the ticket's give (empty without
+/// one), for the plan's cache key: a plan made without it is not reused
+/// once there is one.
+pub async fn approach_digest(state: &WorkerState, msg: &TicketMessage) -> String {
+    common::foryou::read_given(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &msg.ticket_id,
+    )
+    .await
+    .map(|g| g.approach)
+    .filter(|a| !a.trim().is_empty())
+    .map(|a| common::sha256_hex(&[&a]))
+    .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: &WorkerState,
@@ -321,14 +346,24 @@ pub async fn run(
         }
         None => String::new(),
     };
+    // How CoderHelm would do it, when a person asked for that before giving
+    // the ticket (`common::ticket_approach`): the plan starts from it.
+    let given = common::foryou::read_given(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &msg.ticket_id,
+    )
+    .await;
     let system = format!(
         "You are the planning engineer for the {owner}/{repo} repository. {stance}\
          Research the codebase using the provided tools, then generate an implementation plan \
          that CoderHelm carries out to the end, verification included.\n\n\
          You have access to these repos:\n{repos_list}\n\n\
          All tools default to {owner}/{repo} when the `repo` parameter is omitted. \
-         To explore another repo, pass `repo` as `owner/name` (e.g. `\"{default_repo}\"`).{cross_repo}{instructions_block}{code_map}{team_block}{tests_block}{feature_block}{smallest}{criteria_map}{nfr}",
+         To explore another repo, pass `repo` as `owner/name` (e.g. `\"{default_repo}\"`).{cross_repo}{instructions_block}{code_map}{team_block}{tests_block}{feature_block}{smallest}{criteria_map}{nfr}{approach_block}",
         nfr = common::nfr_check::planner_section(),
+        approach_block = starting_approach(given.as_ref()),
         owner = msg.repo_owner,
         repo = msg.repo_name,
         stance = super::ownership::planner_stance(),
@@ -3061,6 +3096,24 @@ mod questions_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_planner_starts_from_the_approach_the_person_saw() {
+        let given = common::foryou::Given {
+            ticket: "ACME-12".into(),
+            approach: "Summary: Show the balance.\n\nSteps:\n1. Add the row.\n".into(),
+            ..Default::default()
+        };
+        let block = starting_approach(Some(&given));
+        assert!(block.contains("## A starting approach"));
+        assert!(block.contains("1. Add the row."));
+        // No approach made, or no give: the planner is told nothing.
+        assert_eq!(starting_approach(None), "");
+        assert_eq!(
+            starting_approach(Some(&common::foryou::Given::default())),
+            ""
+        );
+    }
 
     #[test]
     fn the_planner_gets_the_graph_tools() {

@@ -299,6 +299,10 @@ pub enum WorkerMessage {
     /// and use, and keep the facts by head (`crate::course_facts`).
     #[serde(rename = "course_facts")]
     CourseFacts(CourseFactsMessage),
+    /// Make how CoderHelm would do one ticket, because a person asked
+    /// (`crate::ticket_approach`). Never sent by anything automatic.
+    #[serde(rename = "ticket_approach")]
+    TicketApproach(crate::ticket_approach::ApproachMessage),
 }
 
 /// One batch of items whose plan or pull request Navigator reads for facts.
@@ -559,6 +563,7 @@ impl WorkerMessage {
             WorkerMessage::BedrockSync(_) | WorkerMessage::KnowledgeSyncSweep => f::EMBEDDING,
             WorkerMessage::HiddenSuggest(_) => f::DATA_SOURCE,
             WorkerMessage::CourseFacts(_) => f::NAVIGATOR,
+            WorkerMessage::TicketApproach(_) => f::APPROACH,
             WorkerMessage::AlertEpisodeCheck(_) => f::ALERT,
             WorkerMessage::LogAutofix => f::LOG_ANALYSIS,
             // Runs that go on by themselves.
@@ -695,6 +700,7 @@ impl WorkerMessage {
             | WorkerMessage::SupportSync
             | WorkerMessage::AlertEpisodeCheck(_)
             | WorkerMessage::CourseFacts(_)
+            | WorkerMessage::TicketApproach(_)
             | WorkerMessage::PluginTrigger(_)
             | WorkerMessage::PluginResults(_)
             | WorkerMessage::SkillRun(_) => None,

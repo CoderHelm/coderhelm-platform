@@ -302,7 +302,11 @@ pub async fn give(
                 approved_at: 0,
                 started_at: 0,
                 waits_for,
+                approach: String::new(),
             };
+            // How CoderHelm would do it, when the person asked for that
+            // first: the run's planner starts from it.
+            let given = super::ticket_details::given_with_approach(state, team, given).await;
             foryou::put_given(&state.dynamo, table, team, &given)
                 .await
                 .map_err(|e| {
