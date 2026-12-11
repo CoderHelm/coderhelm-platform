@@ -66,6 +66,13 @@ pub const MIN_START_SECS: u64 = 420;
 /// The most invocations one round may use, all told: the bound on a round
 /// that keeps making progress (about two hours of work).
 pub const MAX_STEPS: u32 = 12;
+/// The most invocations a review fix round may use. Its findings are the
+/// ones that hold the merge, each named with its file and line: a fix that
+/// needs more steps than this is not converging, and every fresh step reads
+/// the round's whole context again at full price. A review fix round once
+/// ran step after step, each re-running a browser suite the sandbox can't
+/// finish, before it stopped at a dead end.
+pub const REVIEW_FIX_MAX_STEPS: u32 = 3;
 /// Steps in a row that saved nothing new on the round's WIP branch: a
 /// round with this many is at a dead end and stops.
 pub const MAX_IDLE_STEPS: u32 = 2;
@@ -132,6 +139,14 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The most invocations a round of this kind may use.
+    pub fn max_steps(self) -> u32 {
+        match self {
+            Kind::ReviewFix => REVIEW_FIX_MAX_STEPS,
+            _ => MAX_STEPS,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::CiFix => "ci_fix",
@@ -325,7 +340,7 @@ impl Round {
     /// Whether another invocation may continue this round: it is under its
     /// ceiling and its steps still save work.
     pub fn may_continue(&self) -> bool {
-        self.attempt < MAX_STEPS && self.idle < MAX_IDLE_STEPS
+        self.attempt < self.kind.max_steps() && self.idle < MAX_IDLE_STEPS
     }
 
     /// This round after a step that ended with its WIP branch at `head`: a
@@ -598,8 +613,9 @@ pub fn out_of_time(round: &Round, owed: &str) -> String {
         )
     } else {
         format!(
-            "the {} used all {MAX_STEPS} steps a round may take",
-            round.kind.label()
+            "the {} used all {} steps a round may take",
+            round.kind.label(),
+            round.kind.max_steps()
         )
     };
     match owed.trim() {
@@ -859,7 +875,7 @@ mod tests {
     fn a_round_continues_while_its_steps_make_progress() {
         // Every step saves new checkpoints: it goes on past three steps,
         // up to the ceiling.
-        let mut r = Round::start(Kind::ReviewFix, 1, "", "", true, now());
+        let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
         r.last_head = "h0".into();
         let mut continued = 0;
         while r.may_continue() {

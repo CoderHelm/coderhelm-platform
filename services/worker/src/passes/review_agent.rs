@@ -1776,7 +1776,9 @@ pub fn review_system_prompt(
          Judge correctness, cross-file breakage (a changed signature with un-updated callers, \
          missing migration, race, broken contract), security, and violations of the repo's rules. \
          Prefer FEW high-confidence findings over many shallow ones; do not nitpick style unless \
-         it causes a bug. \
+         it causes a bug. Never raise formatting (indentation, long lines, wrapping, quotes, \
+         trailing commas): the repository's formatter and its CI check own it, a red format \
+         check already blocks, and CoderHelm's fix rounds never reformat a file CI doesn't check. \
          Also check SCOPE: if the PR changes files clearly unrelated to its stated purpose/title \
          (e.g. a one-line URL fix that also edits README, package.json, unrelated components or \
          tests, or `.claude/skills`), flag it as a `scope` finding — these are usually accidental \

@@ -154,7 +154,7 @@ fn a_review_never_writes_back_the_description_it_started_with() {
     );
     let review = include_str!("../review_pr.rs");
     let write = &review[review
-        .find("let section = super::own_review::section(&own_open);")
+        .find("super::own_review::section_with(&own_open")
         .unwrap()..];
     let write = &write[..1800];
     assert!(write.contains("description::edit("));
@@ -279,10 +279,14 @@ fn a_finding_on_coderhelms_own_pull_request_is_acted_on() {
     );
     let style = f(serde_json::json!({"title": "Rename the script", "category": "naming"}));
     assert!(own_review::about_description(&stale));
-    let required = own_review::required(&[stale, improvement, style], &[]);
-    assert_eq!(required.len(), 2, "{required:?}");
+    let all = [stale, improvement, style];
+    let required = own_review::required(&all, &[]);
+    assert_eq!(required.len(), 1, "{required:?}");
     assert!(required[0].starts_with("The PR description still says"));
-    assert!(required[1].starts_with("Drop the unused override"));
+    // An optional improvement is listed for the reviewer, never a round.
+    let items = own_review::open_items(&all);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].starts_with("Drop the unused override"));
     // The review rebuilds the description for such a finding before it
     // decides what is open, and drops the finding the rebuild settled.
     let review = include_str!("../review_pr.rs");

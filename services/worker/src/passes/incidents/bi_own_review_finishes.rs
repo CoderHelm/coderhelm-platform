@@ -123,6 +123,7 @@ fn a_finding_the_ticket_comment_rules_out_is_dropped_by_the_ticket_not_deferred(
         deferred,
         by_ticket,
         noted,
+        ..
     } = l.decide(&[NAV_AGAIN.to_string()], 0.0, 200.0)
     else {
         panic!("settled by the ticket");
