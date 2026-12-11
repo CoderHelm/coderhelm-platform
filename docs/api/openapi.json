@@ -1636,6 +1636,16 @@
             ],
             "type": "boolean"
           },
+          "name": {
+            "description": "The person's name, as their sign-in gave it (Google, Microsoft, Okta\nor GitHub). Null when it gave none, and for an API key.",
+            "examples": [
+              "Dana Ortiz"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "platform_admin": {
             "description": "Whether the caller administers the whole CoderHelm install (its\noperators, set in the install's configuration). Always false for an\nAPI key.",
             "examples": [
