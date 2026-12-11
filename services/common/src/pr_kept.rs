@@ -474,10 +474,7 @@ mod tests {
         assert_eq!(o["avg"], 3.75);
         assert_eq!(o["avg_before"], 4.0);
         assert_eq!(o["tone"], "steady");
-        assert_eq!(
-            o["change"],
-            "About the same as the 4 weeks before (4)."
-        );
+        assert_eq!(o["change"], "About the same as the 4 weeks before (4).");
         assert_eq!(
             o["ai"]["text"],
             "CoderHelm wrote 27% of it, up 2 points from the 4 weeks before."
