@@ -162,8 +162,13 @@ fn tables(c: &ChangeFacts) -> BTreeSet<String> {
         .collect()
 }
 
-fn files_of(c: &ChangeFacts) -> BTreeSet<&FileRef> {
-    c.files.iter().collect()
+/// The files of a change, each once: GitHub takes a repository's name in any
+/// case, and the facts hold it as each source wrote it.
+fn files_of(c: &ChangeFacts) -> BTreeMap<(String, &str), &FileRef> {
+    c.files
+        .iter()
+        .map(|f| ((f.repo.to_ascii_lowercase(), f.path.as_str()), f))
+        .collect()
 }
 
 /// A pair has an order (a rule in the store, or one decided here).
@@ -534,7 +539,11 @@ pub fn analyze(facts: &Board) -> Inference {
                 continue;
             }
             let (fa, fb) = (files_of(ca), files_of(cb));
-            let shared: Vec<FileRef> = fa.intersection(&fb).map(|f| (*f).clone()).collect();
+            let shared: Vec<FileRef> = fa
+                .iter()
+                .filter(|(k, _)| fb.contains_key(*k))
+                .map(|(_, f)| (*f).clone())
+                .collect();
             if !shared.is_empty() {
                 let first = match progress(a.stage).cmp(&progress(b.stage)) {
                     std::cmp::Ordering::Greater => a.key.clone(),

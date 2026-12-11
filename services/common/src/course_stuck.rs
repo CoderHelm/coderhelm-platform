@@ -67,9 +67,10 @@ pub fn weekday_secs(from: i64, to: i64) -> i64 {
     if to <= from {
         return 0;
     }
-    let to = to.min(from + 120 * DAY);
-    let mut total = 0;
-    let mut t = from;
+    // Every whole week holds five weekdays; only the rest is walked.
+    let weeks = (to - from) / (7 * DAY);
+    let mut total = weeks * 5 * DAY;
+    let mut t = from + weeks * 7 * DAY;
     while t < to {
         let next = ((t / DAY) + 1) * DAY;
         let end = next.min(to);
@@ -124,6 +125,12 @@ pub fn human(secs: i64) -> String {
     } else {
         format!("{d:.1} days")
     }
+}
+
+/// A span of weekday time in words ("2 working days"), so it is never read as
+/// calendar days. Under a day and a half it is hours either way.
+pub fn human_weekdays(secs: i64) -> String {
+    human(secs).replace(" day", " working day")
 }
 
 /// One threshold and where it came from.
@@ -474,7 +481,10 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 format!("{} asked and has not reviewed", pr.requested.join(", "))
             };
             let mut evidence = vec![ev(
-                format!("{label} has waited for a review for {}", human(waited)),
+                format!(
+                    "{label} has waited for a review for {}",
+                    human_weekdays(waited)
+                ),
                 Some(&pr.repo),
                 None,
             )];
@@ -502,8 +512,8 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 since,
                 format!(
                     "{label} has waited {} for a review since {from} (reviews here usually start within {}{}). {who}.{suffix}",
-                    human(waited),
-                    human(th.review.secs),
+                    human_weekdays(waited),
+                    human_weekdays(th.review.secs),
                     usual_note(&th.review)
                 ),
                 act,
@@ -561,13 +571,13 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
                 pr.approved_at,
                 format!(
                     "{label} has been approved and green for {} and is not merged (merges here usually follow within {}{}).",
-                    human(waited),
-                    human(th.approved.secs),
+                    human_weekdays(waited),
+                    human_weekdays(th.approved.secs),
                     usual_note(&th.approved)
                 ),
                 nudge(i, &format!("{label} is approved and green: it can merge.")),
                 Some(pr),
-                vec![ev(format!("{label} approved {} ago", human(waited)), Some(&pr.repo), None)],
+                vec![ev(format!("{label} was approved {} ago", human_weekdays(waited)), Some(&pr.repo), None)],
             ));
         }
         // Dropped from the merge queue.
@@ -630,14 +640,24 @@ pub fn item_stuck(facts: &Board, i: &ItemFacts, th: &Thresholds, now: i64) -> Ve
             "no_activity",
             i.in_progress_since,
             format!(
-                "In progress in Jira ({}) for {} with no branch, run or pull request.",
-                i.jira_status,
-                human(waited)
+                "In progress in Jira{} for {} with no branch, run or pull request.",
+                // "In progress in Jira (In Progress)" says it twice.
+                if i.jira_status.is_empty() || i.jira_status.eq_ignore_ascii_case("in progress") {
+                    String::new()
+                } else {
+                    format!(" ({})", i.jira_status)
+                },
+                human_weekdays(waited)
             ),
             act,
             None,
             vec![ev(
-                format!("{} has been {} for {}", i.key, i.jira_status, human(waited)),
+                format!(
+                    "{} has been {} for {}",
+                    i.key,
+                    i.jira_status,
+                    human_weekdays(waited)
+                ),
                 None,
                 None,
             )],
@@ -1152,6 +1172,23 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wait_is_counted_to_the_end_in_working_days() {
+        // 40 weeks is 200 weekdays, and a part of a week still skips the
+        // weekend, wherever the span starts.
+        let mon = Utc
+            .with_ymd_and_hms(2026, 1, 5, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(weekday_secs(mon, mon + 280 * DAY), 200 * DAY);
+        assert_eq!(weekday_secs(mon, mon + 287 * DAY), 205 * DAY);
+        let fri = mon + 4 * DAY;
+        assert_eq!(weekday_secs(fri, fri + 283 * DAY), 201 * DAY);
+        assert_eq!(human_weekdays(200 * DAY), "200 working days");
+        assert_eq!(human_weekdays(DAY * 2), "2 working days");
+        assert_eq!(human_weekdays(5 * HOUR), "5 h");
+    }
+
+    #[test]
     fn a_pull_request_waiting_a_working_day_for_review_names_who_to_ask() {
         let mut i = item("ACME-1", Stage::InReview);
         i.assignee = Assignee {
@@ -1648,7 +1685,7 @@ mod tests {
         assert_eq!(kinds(&s), vec!["review_waiting"]);
         assert!(
             s[0].reason
-                .contains("2 days for a review since its last push"),
+                .contains("2 working days for a review since its last push"),
             "{}",
             s[0].reason
         );

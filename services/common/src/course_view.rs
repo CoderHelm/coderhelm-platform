@@ -111,59 +111,29 @@ pub struct Input {
 
 // ── Stage ───────────────────────────────────────────────────────────────────
 
-fn active_run(state: &str) -> bool {
-    matches!(
-        state,
-        "pending"
-            | "queued"
-            | "running"
-            | "awaiting_ci"
-            | "awaiting_setup"
-            | "needs_input"
-            | "needs_outside_change"
-    )
-}
-
 /// The stage of one ticket, from its pull requests, its runs, its state and
-/// Jira's own category.
-pub fn stage_of(category: &str, runs: &[&RunIn], prs: &[&PrIn], st: Option<&ItemState>) -> Stage {
-    let merged = prs.iter().any(|p| p.fact.state == "merged")
-        || runs.iter().any(|r| r.pr_outcome == "merged");
-    let open: Vec<&&PrIn> = prs
-        .iter()
-        .filter(|p| matches!(p.fact.state.as_str(), "open" | "draft"))
-        .collect();
-    if !open.is_empty() {
-        return if open.iter().all(|p| p.fact.state == "draft") {
-            Stage::Building
-        } else {
-            Stage::InReview
-        };
-    }
-    if merged {
-        return if st.is_some_and(|s| s.in_production.is_yes()) {
-            Stage::Deployed
-        } else {
-            Stage::Merged
-        };
-    }
-    if let Some(r) = runs.first() {
-        if r.fact.state == "awaiting_change" {
-            return Stage::Ready;
-        }
-        if active_run(&r.fact.state) {
-            return Stage::Building;
-        }
-    }
-    // Jira says done and nothing is open, merged or running: done without
-    // code, even when a pull request was closed unmerged or a run ended.
-    if category == "done" {
-        return Stage::DoneNoCode;
-    }
-    if category == "indeterminate" {
-        return Stage::Building;
-    }
-    Stage::ToPlan
+/// its status in Jira ([`crate::ticket_stage`], which For you reads too).
+pub fn stage_of(
+    category: &str,
+    status: &str,
+    runs: &[&RunIn],
+    prs: &[&PrIn],
+    st: Option<&ItemState>,
+) -> Stage {
+    let pr = |s: &str| prs.iter().any(|p| p.fact.state == s);
+    let newest = runs.first().map(|r| r.fact.state.as_str());
+    crate::ticket_stage::stage_of(
+        category,
+        status,
+        crate::ticket_stage::Work {
+            pr_open: pr("open"),
+            pr_draft: pr("draft"),
+            pr_merged: pr("merged") || runs.iter().any(|r| r.pr_outcome == "merged"),
+            in_production: st.is_some_and(|s| s.in_production.is_yes()),
+            run_ready: newest == Some("awaiting_change"),
+            run_active: newest.is_some_and(crate::ticket_stage::run_is_active),
+        },
+    )
 }
 
 // ── Facts for the brain ─────────────────────────────────────────────────────
@@ -202,7 +172,7 @@ pub fn facts_of(input: &Input, cycle: &[CycleTime]) -> CourseFacts {
             let runs = runs_of(input, &raw.key);
             let prs = prs_of(input, &raw.key);
             let st = input.states.get(&raw.key);
-            let stage = stage_of(&raw.category, &runs, &prs, st);
+            let stage = stage_of(&raw.category, &raw.status, &runs, &prs, st);
             ItemFact {
                 key: raw.key.clone(),
                 title: raw.title.clone(),
@@ -281,9 +251,9 @@ fn item_url(input: &Input, key: &str) -> String {
 }
 
 fn assignee_of(input: &Input, raw: &RawItem, runs: &[&RunIn]) -> AssigneeFact {
-    let live = runs
-        .first()
-        .is_some_and(|r| active_run(&r.fact.state) || r.fact.state == "awaiting_change");
+    let live = runs.first().is_some_and(|r| {
+        crate::ticket_stage::run_is_active(&r.fact.state) || r.fact.state == "awaiting_change"
+    });
     if live || input.given.contains_key(&raw.key) {
         return AssigneeFact {
             kind: AssigneeKind::Coderhelm,
@@ -956,11 +926,17 @@ fn status_line(it: &ItemFact, waits: &[Value], stuck: &[Stuck]) -> String {
         },
         Stage::InReview => match it.prs.iter().find(|p| p.state == "open") {
             Some(p) => format!(
-                "{}#{} is in review ({})",
+                "{}#{} is in review{}",
                 p.repo,
                 p.number,
-                p.review.replace('_', " ")
+                match p.review.as_str() {
+                    // Nobody has reviewed it: there is nothing to add.
+                    "" | "none" => String::new(),
+                    r => format!(" ({})", r.replace('_', " ")),
+                }
             ),
+            // Jira's own word for it, such as "QA in Jira".
+            None if !it.jira_status.is_empty() => format!("{} in Jira", it.jira_status),
             None => "In review".into(),
         },
         Stage::Merged => "Merged".into(),
@@ -1723,18 +1699,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_in_qa_is_in_review_and_says_jiras_word() {
+        let mut r = raw("ACME-1", "indeterminate");
+        r.status = "QA".into();
+        let v = build(&input(vec![r]), &NoBrain, NOW);
+        assert_eq!(v["items"][0]["stage"], "in_review");
+        assert_eq!(v["items"][0]["status_line"], "QA in Jira");
+    }
+
+    #[test]
     fn a_done_ticket_with_a_closed_unmerged_pull_request_is_done_without_code() {
         let p = pr("acme/web", 7, "closed", &["ACME-1"]);
         assert_eq!(
-            stage_of("done", &[], &[&p], None),
+            stage_of("done", "Done", &[], &[&p], None),
             Stage::DoneNoCode,
             "Jira says done and nothing is open, merged or running"
         );
         // A ticket that is not done in Jira stays to plan.
-        assert_eq!(stage_of("new", &[], &[&p], None), Stage::ToPlan);
+        assert_eq!(stage_of("new", "To Do", &[], &[&p], None), Stage::ToPlan);
         // An open pull request still wins.
         let open = pr("acme/web", 8, "open", &["ACME-1"]);
-        assert_eq!(stage_of("done", &[], &[&open], None), Stage::InReview);
+        assert_eq!(
+            stage_of("done", "Done", &[], &[&open], None),
+            Stage::InReview
+        );
     }
 
     #[test]
