@@ -48,6 +48,8 @@ const EXPIRE_SECS: i64 = 6 * 3600;
 pub const LONG_EXPIRE_SECS: i64 = 4 * 24 * 3600;
 /// The longest a store call may take: a slow table never holds the page.
 const STORE_BUDGET: Duration = Duration::from_millis(1500);
+/// How old a read may be for its write to be sent a second time.
+const RESAVE_SECS: i64 = 15;
 
 /// The kinds of kept reads.
 pub const KIND_HTTP: &str = "http";
@@ -148,23 +150,43 @@ pub async fn put(state: &AppState, team: &str, kind: &str, name: &str, doc: &Val
         KIND_TEAM | KIND_PACE => LONG_EXPIRE_SECS,
         _ => EXPIRE_SECS,
     };
-    let sent = tokio::time::timeout(
+    let item = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(team.into()))
+        .item("sk", AttributeValue::S(sk(kind, name)))
+        .item(field, AttributeValue::S(body))
+        .item("at", AttributeValue::N(t.to_string()))
+        .item("ttl", AttributeValue::N((t + expire).to_string()));
+    let saved = saved_within(
         STORE_BUDGET,
-        state
-            .dynamo
-            .put_item()
-            .table_name(&state.config.settings_table_name)
-            .item("pk", AttributeValue::S(team.into()))
-            .item("sk", AttributeValue::S(sk(kind, name)))
-            .item(field, AttributeValue::S(body))
-            .item("at", AttributeValue::N(t.to_string()))
-            .item("ttl", AttributeValue::N((t + expire).to_string()))
-            .send(),
+        || now() - t <= RESAVE_SECS,
+        || item.clone().send(),
     )
     .await;
-    if !matches!(sent, Ok(Ok(_))) {
+    if !saved {
         warn!(kind, "For you: a read wasn't kept");
     }
+}
+
+/// Sends a write, and once more when its time ran out or it failed. The
+/// process is frozen between requests: a write under way at that moment finds
+/// its time gone when the process runs again, though nothing is wrong with
+/// the table. `still_new` says whether what is written is recent enough to
+/// send again (an older one could cover what another instance kept since).
+async fn saved_within<F, T, E>(
+    budget: Duration,
+    still_new: impl Fn() -> bool,
+    send: impl Fn() -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    if matches!(tokio::time::timeout(budget, send()).await, Ok(Ok(_))) {
+        return true;
+    }
+    still_new() && matches!(tokio::time::timeout(budget, send()).await, Ok(Ok(_)))
 }
 
 /// A big answer as gzip in base64 text.
@@ -490,5 +512,46 @@ impl Http for KeptHttp {
         Err(HttpError::Unreachable(
             "it is being read for you now".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A write whose first `lost` sends never end (the process was frozen
+    /// under them). Returns whether it was saved and how often it was sent.
+    async fn save(lost: usize, still_new: bool) -> (bool, usize) {
+        let sends = AtomicUsize::new(0);
+        let saved = saved_within(
+            Duration::from_millis(20),
+            || still_new,
+            || {
+                let n = sends.fetch_add(1, SeqCst);
+                async move {
+                    if n < lost {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, ()>(())
+                }
+            },
+        )
+        .await;
+        (saved, sends.load(SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_time_ran_out_is_sent_once_more() {
+        assert_eq!(save(0, true).await, (true, 1));
+        assert_eq!(save(1, true).await, (true, 2));
+        assert_eq!(save(9, true).await, (false, 2), "never a third time");
+    }
+
+    #[tokio::test]
+    async fn an_old_read_is_not_sent_again() {
+        // Another instance may have kept a newer one, or the person's own
+        // change may have dropped it, since.
+        assert_eq!(save(1, false).await, (false, 1));
     }
 }

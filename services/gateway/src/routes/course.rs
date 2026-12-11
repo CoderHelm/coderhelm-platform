@@ -1724,16 +1724,10 @@ pub async fn overview_value(
         }
     }
     let v = build_answer(state, claims, p).await?;
-    {
-        let (state, team, v, key, name) = (
-            state.clone(),
-            team.to_string(),
-            v.clone(),
-            key.clone(),
-            name.clone(),
-        );
-        tokio::spawn(async move { keep_answer(&state, &team, key, name, &v).await });
-    }
+    // Kept before it is answered: the process is frozen once the answer is
+    // out, so a write left behind it is lost, and the next visit would wait
+    // for the whole build again.
+    keep_answer(state, team, key, name, &v).await;
     Ok(with_age(v, 0))
 }
 
@@ -2513,6 +2507,19 @@ mod tests {
         let new = super::raw_of(&v);
         assert_eq!(new.joined_at - new.status_since, 86_400);
         assert_eq!(new.key, old.key);
+    }
+
+    #[test]
+    fn a_board_built_for_a_request_is_kept_before_it_is_answered() {
+        // The process is frozen once the answer is out: a write spawned
+        // behind it is lost, and every later visit builds the board again.
+        let all = include_str!("course.rs");
+        let from = all.find("pub async fn overview_value(").unwrap();
+        let end = all[from..].find("async fn keep_answer(").unwrap();
+        let body = &all[from..from + end];
+        let inline = &body[body.rfind("build_answer(state, claims, p)").unwrap()..];
+        assert!(inline.contains("keep_answer(state, team, key, name, &v).await;"));
+        assert!(!inline.contains("spawn"));
     }
 
     #[test]
