@@ -489,6 +489,67 @@ fn merged_by(login: &str, n: u64, files: &[&str]) -> History {
 }
 
 #[test]
+fn a_sprint_ticket_has_the_stage_navigator_gives_it() {
+    let mut r = reads();
+    let t = |key: &str, category: &str, status: &str| {
+        let mut t = ticket(key, "Show the delivery window", "", 1.0, category, &[]);
+        t["status"] = json!(status);
+        t
+    };
+    r.sprint = Sprint::Ok(vec![
+        t("BOOK-130", "indeterminate", "QA"),
+        t("BOOK-131", "indeterminate", "In Progress"),
+        t("BOOK-13", "indeterminate", "In Progress"),
+        t("BOOK-132", "new", "To Do"),
+    ]);
+    let mut pr = row(
+        "acme/web",
+        7,
+        "dana-ortiz",
+        "needs_review",
+        "person",
+        &["person:lee"],
+    );
+    pr.title = "BOOK-131 Show the window".into();
+    let mut closed = row("acme/web", 8, "dana-ortiz", "closed", "done", &[]);
+    closed.title = "BOOK-13 A first try".into();
+    closed.stage = None;
+    let out = page(&dana(), &[pr, closed], &[], &r, &mut Prefs::default());
+    assert_eq!(out["sprint"]["tickets"][2]["note"], "In progress");
+    let stages: Vec<&str> = out["sprint"]["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["stage"].as_str().unwrap())
+        .collect();
+    // An open pull request is in review; BOOK-13 is not BOOK-131.
+    assert_eq!(stages, ["in_review", "in_review", "building", "to_plan"]);
+}
+
+#[test]
+fn your_own_pull_request_with_no_reviewer_asks_for_one_and_never_offers_you_a_review() {
+    let r = row(
+        "acme/billing",
+        219,
+        "dana-ortiz",
+        "needs_reviewer",
+        "you",
+        &["person:dana-ortiz"],
+    );
+    let out = page(
+        &dana(),
+        std::slice::from_ref(&r),
+        &[],
+        &reads(),
+        &mut Prefs::default(),
+    );
+    let it = &out["needs"]["returned"][0];
+    assert_eq!(it["label"], "No reviewer yet");
+    assert_eq!(it["action"]["label"], "Ask a reviewer");
+    assert_eq!(it["action"]["href"], r.url);
+}
+
+#[test]
 fn a_review_nobody_was_asked_for_is_suggested_on_its_own_row_and_withdrawn_when_taken() {
     let mut r = reads();
     r.history = vec![

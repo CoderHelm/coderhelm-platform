@@ -763,7 +763,9 @@ fn first_person(from: &[String]) -> Option<String> {
 
 fn pr_label(state: &str) -> (&'static str, &'static str) {
     match state {
-        "needs_review" | "needs_reviewer" => ("Review requested", "Review"),
+        "needs_review" => ("Review requested", "Review"),
+        // Its author's move: nobody is asked yet, which is done on GitHub.
+        "needs_reviewer" => ("No reviewer yet", "Ask a reviewer"),
         "re_review" => ("Review again", "Review"),
         "needs_code_owner" => ("Code owner review", "Review"),
         "checks_failing" => ("Checks failing", "Open checks"),
@@ -1251,14 +1253,37 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             tf.tests_why = why;
         }
         let fit = (t.category == "new" && delegated.is_none()).then(|| foryou::fit(&tf));
-        let pr_note = input
+        let its_prs: Vec<&Row> = input
             .rows
             .iter()
-            .find(|r| r.title.contains(&t.key) || r.head.to_ascii_uppercase().contains(&t.key))
-            .map(|r| match first_person(&r.next.from) {
+            .filter(|r| {
+                common::course_state::keys_of_pr(&r.title, &r.head)
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&t.key))
+            })
+            .collect();
+        let pr_is = |state: &str| its_prs.iter().any(|r| r.state == state);
+        // The stage Navigator gives it too, so the two pages agree.
+        let newest = run.map(|r| st(r, "status"));
+        let stage = common::ticket_stage::stage_of(
+            &t.category,
+            &t.status,
+            common::ticket_stage::Work {
+                pr_open: its_prs.iter().any(|r| r.stage.is_some() && !r.draft),
+                pr_draft: its_prs.iter().any(|r| r.stage.is_some() && r.draft),
+                pr_merged: pr_is("merged") || run.is_some_and(|r| st(r, "pr_outcome") == "merged"),
+                in_production: false,
+                run_ready: newest == Some("awaiting_change"),
+                run_active: newest.is_some_and(common::ticket_stage::run_is_active),
+            },
+        );
+        // One closed without merging says nothing of where the ticket is.
+        let pr_note = its_prs.iter().find(|r| r.state != "closed").map(|r| {
+            match first_person(&r.next.from) {
                 Some(p) if r.turn != "you" => format!("{}#{} waits on @{p}", r.repo, r.number),
                 _ => format!("{}#{} {}", r.repo, r.number, r.state_label.to_lowercase()),
-            });
+            }
+        });
         let note =
             pr_note.or_else(|| (t.category == "indeterminate").then(|| "In progress".to_string()));
         sprint_tickets.push(json!({
@@ -1267,6 +1292,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             "url": if reads.site.is_empty() { Value::Null } else { json!(format!("{}/browse/{}", reads.site.trim_end_matches('/'), t.key)) },
             "status": t.status,
             "status_category": t.category,
+            "stage": stage.as_str(),
             "points": t.points,
             "type": t.issue_type,
             "repos": repos,
@@ -1496,7 +1522,6 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             .as_ref()
             .map(|s| s.additions + s.deletions)
             .unwrap_or(0);
-        let minutes = foryou::review_minutes(lines);
         let opened = row
             .ready_at
             .clone()
@@ -1537,7 +1562,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
             ],
             effect: "Adds you as a reviewer on GitHub. No comment is posted.".into(),
             effort: if lines > 0 {
-                format!("{lines} lines, about {minutes} min")
+                foryou::review_effort(lines)
             } else {
                 "A first review".into()
             },
