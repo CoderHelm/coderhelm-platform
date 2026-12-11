@@ -104,7 +104,8 @@ pub enum Part {
     Facts(&'static [(&'static str, &'static str)]),
     /// A command to paste into a terminal.
     Command(&'static str),
-    /// The parts for one value of a `OneOf` parameter.
+    /// The parts for one value of a `OneOf` parameter; a `"*"` entry is
+    /// used when no other value matches (or the parameter is missing).
     Case(&'static str, &'static [(&'static str, &'static [Part])]),
     /// A button: label and the link parameter it opens. The first button
     /// an email shows is its one primary button; any later one is a plain
@@ -124,6 +125,9 @@ pub enum Part {
     ),
     /// A list sent as numbered parameters (see [`Items`]).
     Items(&'static Items),
+    /// Only what went wrong, each on its own card (see [`Problems`]), then
+    /// one quiet line for everything that was fine.
+    Problems(&'static Problems),
     /// A small link in the footer, never a button (unsubscribe, settings).
     FooterLink(&'static str, &'static str),
     /// Why the reader gets this email, in the footer.
@@ -253,8 +257,8 @@ const WEEKLY_MERGED: Items = Items {
     extras: false,
 };
 
-/// What the weekly check of credited results lists: each result, named by
-/// its pull request, with what was credited and what the check found.
+/// How a checked change turned out. `held` and `outranked` were fine;
+/// the rest went wrong.
 pub const CHECK_WHY: &[&str] = &[
     "held",
     "reverted",
@@ -264,27 +268,42 @@ pub const CHECK_WHY: &[&str] = &[
     "outranked",
 ];
 
-const CHECK_ITEMS: Items = Items {
-    heading: "What was checked",
+/// What a list of problems reads: `{prefix}N_title` (linked to
+/// `{prefix}N_pull` on GitHub, else `{prefix}N_link`), `{prefix}N_repo`,
+/// `{prefix}N_why` (one of `what`), `{prefix}N_note` (what happened, one
+/// line) and `{prefix}N_link` (its run in CoderHelm).
+#[derive(Debug, Clone, Copy)]
+pub struct Problems {
+    pub prefix: &'static str,
+    pub max: usize,
+    /// Each `why` value that is a problem, and its short label.
+    pub what: &'static [(&'static str, &'static str)],
+    /// What CoderHelm did about each kind of problem.
+    pub did: &'static [(&'static str, &'static str)],
+    /// The parameter counting what was fine, for the closing line.
+    pub fine: &'static str,
+}
+
+const CHECK_PROBLEMS: Problems = Problems {
     prefix: "chk",
     max: CHECK_MAX,
-    by_repo: false,
-    why: &[
-        ("held", "Held up"),
-        ("reverted", "Did not hold up: reverted"),
-        ("incident", "Did not hold up: tied to an incident"),
-        ("closed", "Did not hold up: closed as wrong"),
-        ("disagreed", "A second reading disagreed"),
-        ("outranked", "A second reading disagreed; the merge stands"),
+    what: &[
+        ("reverted", "Reverted"),
+        ("incident", "Caused an incident"),
+        ("closed", "Closed as wrong"),
+        ("disagreed", "A second look disagreed"),
     ],
-    total: "checked",
-    more: "link",
-    none: "",
-    count_only: "",
-    legacy: "",
-    legacy_lead: "",
-    extras: true,
+    did: &[
+        ("reverted", "CoderHelm counted it against itself and lowered its own budget for this kind of change. It will learn from the revert."),
+        ("incident", "CoderHelm counted it against itself and lowered its own budget for this kind of change. It will learn from the incident."),
+        ("closed", "CoderHelm counted it against itself and lowered its own budget for this kind of change."),
+        ("disagreed", "CoderHelm counts it as a miss. Enough misses put every agent back on its standard budget."),
+    ],
+    fine: "held",
 };
+
+/// What leads the weekly check: the one kind of problem, or several.
+pub const CHECK_LEAD: &[&str] = &["reverted", "incident", "closed", "disagreed", "several"];
 
 /// How many results the weekly check lists by name.
 pub const CHECK_MAX: usize = 8;
@@ -295,9 +314,13 @@ macro_rules! check_params {
             p("team", Kind::Line(80)),
             p("checked", Kind::Number),
             p("held", Kind::Number),
+            // The preview line.
             p("summary", Kind::Text(600)),
             optional("reason", Kind::Text(600)),
             p("link", Kind::Link),
+            newer("lead", Kind::OneOf(CHECK_LEAD)),
+            newer("lead_pr", Kind::Number),
+            newer("bad", Kind::Number),
             $(
                 optional(concat!("chk", $n, "_title"), Kind::Line(200)),
                 optional(concat!("chk", $n, "_repo"), Kind::Line(100)),
@@ -323,6 +346,11 @@ pub struct Template {
     /// parameter.
     pub subject_by: &'static str,
     pub subjects: &'static [(&'static str, &'static str)],
+    /// The subject when the install sends the email itself (its own SES, or
+    /// the hosted deployment), by the same `subject_by` value. Only the
+    /// relay's subjects are limited to values that can't carry words: here
+    /// a title may be named. Without one, the plain subject, capitalized.
+    pub own_subjects: &'static [(&'static str, &'static str)],
     pub params: &'static [Param],
     pub body: &'static [Part],
     /// Whether an install may ask for it (false: the relay's own notices).
@@ -383,6 +411,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "test email, delivery works",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[],
         body: &[
             Part::Para("This is a test email from your CoderHelm install. It arrived, so email works: run results, invites and update notices will come the same way."),
@@ -396,6 +425,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "you're invited to join a team",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("team", Kind::Line(80)),
             p("inviter", Kind::Line(80)),
@@ -403,9 +433,17 @@ pub const TEMPLATES: &[Template] = &[
             p("link", Kind::Link),
         ],
         body: &[
-            Part::Para("{inviter} invited you to the {team} workspace on your organization's CoderHelm."),
-            Part::Facts(&[("Team", "{team}"), ("Your role", "{role}"), ("Invited by", "{inviter}"), ("Install", "{install}")]),
-            Part::Para("Press the button to create your account (or sign in) and join. If you weren't expecting this, ignore it: nothing happens until you accept."),
+            Part::Case(
+                "role",
+                &[
+                    ("viewer", &[Part::Para("{inviter} invited you to join the {team} team on CoderHelm as a viewer.")]),
+                    ("member", &[Part::Para("{inviter} invited you to join the {team} team on CoderHelm as a member.")]),
+                    ("billing", &[Part::Para("{inviter} invited you to join the {team} team on CoderHelm to look after billing.")]),
+                    ("admin", &[Part::Para("{inviter} invited you to join the {team} team on CoderHelm as an admin.")]),
+                    ("owner", &[Part::Para("{inviter} invited you to join the {team} team on CoderHelm as an owner.")]),
+                ],
+            ),
+            Part::Para("Accept to create your account, or sign in, and join. If you weren't expecting this, ignore it: nothing happens until you accept."),
             Part::Button("Accept the invite", "link"),
         ],
         install_may_send: true,
@@ -415,6 +453,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "your account is ready",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("link", Kind::Link)],
         body: &[
             Part::Para("Your CoderHelm account is ready."),
@@ -429,6 +468,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a plugin draft is waiting for your approval",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[("*", "Approve or reject: {title}")],
         params: &[
             p("plugin", Kind::Line(80)),
             p("title", Kind::Line(200)),
@@ -438,12 +478,11 @@ pub const TEMPLATES: &[Template] = &[
             p("review_link", Kind::Link),
         ],
         body: &[
-            Part::Para("A draft from the {plugin} plugin is waiting for your approval before it publishes."),
-            Part::Facts(&[("Plugin", "{plugin}"), ("Draft", "{title}"), ("Version", "{version}")]),
+            Part::Para("A draft from the {plugin} plugin waits for your approval before it publishes."),
+            Part::Facts(&[("Draft", "{title}"), ("Version", "{version}")]),
             Part::Quote("What it says", "excerpt"),
-            Part::Para("Approve or reject this exact version. The approval link works for three days and only for you; nothing is published until someone other than the requester approves it."),
+            Part::Para("Approve or reject this exact version. The link works for three days and only for you; nothing is published until someone other than the requester approves it."),
             Part::Button("Approve or reject", "approve_link"),
-            Part::Button("Review it in CoderHelm", "review_link"),
         ],
         install_may_send: true,
     },
@@ -452,6 +491,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a scheduled skill run ended",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("skill", Kind::Line(120)),
             p("outcome", Kind::Text(1500)),
@@ -470,6 +510,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a knowledge source needs signing in again",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("source", Kind::Line(80)),
             p("problem", Kind::Text(300)),
@@ -477,7 +518,6 @@ pub const TEMPLATES: &[Template] = &[
         ],
         body: &[
             Part::Para("CoderHelm can't read the {source} knowledge source any more, so it stopped syncing. Work goes on without what it holds until someone signs in again."),
-            Part::Facts(&[("Source", "{source}")]),
             Part::Quote("What went wrong", "problem"),
             Part::Para("Open the source in Settings, Knowledge and sign in again. The next sync picks up where it stopped."),
             Part::Button("Sign in again", "link"),
@@ -486,34 +526,65 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "reward_check",
-        subject: "weekly check: {held} of {checked} credited results held up",
-        subject_by: "",
-        subjects: &[],
+        // Sent only when a change CoderHelm took credit for went wrong
+        // (`worker::passes::earned`): it leads with that change.
+        subject: "weekly check: {held} of {checked} changes were fine",
+        subject_by: "lead",
+        subjects: &[
+            ("reverted", "a change was reverted (#{lead_pr})"),
+            ("incident", "a change caused an incident (#{lead_pr})"),
+            ("closed", "a change was closed as wrong (#{lead_pr})"),
+            ("disagreed", "a second look disagreed with a change (#{lead_pr})"),
+            ("several", "{bad} changes went wrong this week"),
+        ],
+        own_subjects: &[
+            ("reverted", "A CoderHelm change was reverted: {chk1_title}"),
+            ("incident", "A CoderHelm change caused an incident: {chk1_title}"),
+            ("closed", "A CoderHelm change was closed as wrong: {chk1_title}"),
+            ("disagreed", "A second look disagreed with a CoderHelm change: {chk1_title}"),
+            ("several", "{bad} CoderHelm changes went wrong this week"),
+        ],
         params: check_params!("1", "2", "3", "4", "5", "6", "7", "8"),
         body: &[
             Part::Preview("{summary}"),
-            Part::Title("Weekly check of credited results", "{team}"),
-            Part::Para("{summary}"),
-            Part::Items(&CHECK_ITEMS),
-            Part::Button("Open the strategy board", "link"),
-            Part::Para("Each result is read again by a separate Claude model in a clean context that sees only the change and what people and CI did about it. CI and people's actions outrank it."),
+            Part::Case(
+                "lead",
+                &[
+                    ("reverted", &[Part::Title("A change was reverted", "{team}")]),
+                    ("incident", &[Part::Title("A change caused an incident", "{team}")]),
+                    ("closed", &[Part::Title("A change was closed as wrong", "{team}")]),
+                    ("disagreed", &[Part::Title("A second look disagreed with a change", "{team}")]),
+                    ("several", &[Part::Title("{bad} changes went wrong", "{team}")]),
+                    ("*", &[Part::Title("This week's check of CoderHelm's changes", "{team}")]),
+                ],
+            ),
+            Part::Problems(&CHECK_PROBLEMS),
+            Part::Case(
+                "lead",
+                &[
+                    ("several", &[Part::Button("Review these changes", "link")]),
+                    ("*", &[Part::Button("Open the run", "link")]),
+                ],
+            ),
+            Part::Why("You get this because you're an admin of {team}. It comes only when a change CoderHelm made went wrong."),
         ],
         install_may_send: true,
     },
     Template {
         id: "reward_frozen",
-        subject: "agent budgets are held at 1x",
+        subject: "agents are back on their standard budget",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[("*", "CoderHelm is back on its standard budget")],
         params: check_params!("1", "2", "3", "4", "5", "6", "7", "8"),
         body: &[
             Part::Preview("{reason}"),
-            Part::Title("Agent budgets are held at 1x", "{team}"),
+            Part::Title("CoderHelm is back on its standard budget", "{team}"),
             Part::Para("{reason}"),
-            Part::Para("Until the checks agree with the credit again, every agent runs on its base budget, with no earned increase or cut."),
-            Part::Items(&CHECK_ITEMS),
-            Part::Button("Review the results and lift the hold", "link"),
-            Part::Para("An admin can lift the hold from the strategy board."),
+            Part::Para("Every agent keeps working, on its standard budget, until fewer of its changes go wrong, or an admin lifts the hold."),
+            Part::Problems(&CHECK_PROBLEMS),
+            Part::Button("Review and lift the hold", "link"),
+            Part::Why("You get this because you're an admin of {team}."),
         ],
         install_may_send: true,
     },
@@ -522,6 +593,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "{pct}% of the monthly token limit used",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("limit_name", Kind::Line(40)),
             p("month", Kind::Line(20)),
@@ -545,6 +617,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "monthly token limit reached, new work waits",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("limit_name", Kind::Line(40)),
             p("month", Kind::Line(20)),
@@ -565,6 +638,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "news on a support ticket",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[
             p("ticket", Kind::Line(200)),
             p("note", Kind::Text(2000)),
@@ -594,6 +668,7 @@ pub const TEMPLATES: &[Template] = &[
             ("review", "update to {version} needs your OK"),
             ("digest", "what's new, up to {version}"),
         ],
+        own_subjects: &[],
         params: UPDATE_PARAMS,
         body: &[Part::Case(
             "what",
@@ -759,6 +834,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "your week: {merged} merged, {runs} runs",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: weekly_params!("1", "2", "3", "4", "5"),
         body: &[
             Part::Preview("{waiting} waiting on someone · {merged} merged · {runs|run|runs} finished"),
@@ -788,13 +864,14 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a feature's token spend needs a look",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[("*", "{headline}")],
         params: &[
             p("headline", Kind::Line(120)),
             p("detail", Kind::Text(500)),
             p("link", Kind::Link),
         ],
         body: &[
-            Part::Para("{headline}."),
+            Part::Title("{headline}", ""),
             Part::Para("{detail}"),
             Part::Para("Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day."),
             Part::Button("See where tokens went", "link"),
@@ -806,12 +883,12 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a webhook endpoint was turned off after {days} days of failures",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // No endpoint URL or host: the address can carry a secret, and
         // the relay never needs it.
         params: &[p("days", Kind::Number), p("link", Kind::Link)],
         body: &[
             Part::Para("Every delivery to one of your team's webhook endpoints failed for {days} days, so CoderHelm stopped sending to it."),
-            Part::Facts(&[("Failing for", "{days} days")]),
             Part::Para("Open Settings, Webhooks to see the endpoint's last errors. Fix the receiving side, turn the endpoint back on, then replay what it missed."),
             Part::Button("Open Webhooks", "link"),
         ],
@@ -822,11 +899,11 @@ pub const TEMPLATES: &[Template] = &[
         subject: "two-factor sign-in paused for {minutes} minutes",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // No name or address: the install's own SES email carries those.
         params: &[p("minutes", Kind::Number), p("link", Kind::Link)],
         body: &[
             Part::Para("Two-factor sign-in was paused for {minutes} minutes for someone in your organization after too many wrong codes."),
-            Part::Facts(&[("Paused for", "{minutes} minutes")]),
             Part::Para("If they lost their phone, check it's really them, then reset their two-factor sign-in in Settings, Sign-in. If it wasn't them, someone may know their password: ask them to change it."),
             Part::Button("Open Settings", "link"),
         ],
@@ -837,6 +914,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "two-factor sign-in is now required",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // No team or admin name: the install's own SES email carries those.
         params: &[p("link", Kind::Link)],
         body: &[
@@ -851,13 +929,13 @@ pub const TEMPLATES: &[Template] = &[
         subject: "an Okta email domain failed its DNS check",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // No team name: the install's own SES email carries it.
         // No domain name: a name in an email reads as a link to it.
         params: &[p("until", Kind::Line(40)), p("link", Kind::Link)],
         body: &[
             Part::Para("The DNS record that proves one of your team's Okta email domains is gone."),
             Part::Para("Okta sign-in is required, so CoderHelm keeps the domain until {until} and people can still sign in. Add the TXT record back, then choose Verify domains in Settings, Sign-in rules. If it is still gone then, the domain is released."),
-            Part::Facts(&[("Kept until", "{until}")]),
             Part::Button("Open Sign-in rules", "link"),
         ],
         install_may_send: true,
@@ -867,6 +945,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "an Okta email domain was released",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("reason", Kind::Line(240)), p("link", Kind::Link)],
         body: &[
             // Why: its record is gone, it stayed gone past the grace
@@ -882,6 +961,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "Require single sign-on was turned off",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // Who did it is fixed text: no parameter may claim to be support.
         params: &[p("provider", Kind::Line(40)), p("link", Kind::Link)],
         body: &[
@@ -896,6 +976,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a single sign-on claim link was issued",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         // No member named: an address in an email reads as a link.
         params: &[p("actor", Kind::Line(80)), p("provider", Kind::Line(40)), p("link", Kind::Link)],
         body: &[
@@ -910,6 +991,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "a single sign-on claim link was used",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("provider", Kind::Line(40)), p("link", Kind::Link)],
         body: &[
             Part::Para("A member of your team used their one-time link: their {provider} account is now linked and they signed in."),
@@ -923,6 +1005,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "your two-factor sign-in was reset",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("link", Kind::Link)],
         body: &[
             Part::Para("An admin reset your two-factor sign-in. You'll set it up again at your next sign-in."),
@@ -936,6 +1019,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "your authenticator app was changed",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("link", Kind::Link)],
         body: &[
             Part::Para("The authenticator app for your two-factor sign-in was changed. Your old app no longer works."),
@@ -950,6 +1034,7 @@ pub const TEMPLATES: &[Template] = &[
         subject: "CoderHelm paused email for your install",
         subject_by: "",
         subjects: &[],
+        own_subjects: &[],
         params: &[p("reason", Kind::OneOf(&["bounces", "complaints"]))],
         body: &[
             Part::Para("CoderHelm stopped sending email for your self-hosted install because too many recent emails {reason}."),
@@ -1468,6 +1553,10 @@ pub fn subject(t: &Template, v: &Values) -> String {
 // Light by default; mail apps that support it get the dark palette from
 // `prefers-color-scheme`, and Outlook.com's dark mode (`data-ogsc`,
 // `data-ogsb`) gets the same values. Text colors pass AA contrast on both.
+//
+// One type ramp, nothing between: 24/32 the heading, 16/24 reading text,
+// 14/20 details, 12/18 labels and the footer. Red means something went
+// wrong; amber, something waits on a person; grey, everything else.
 
 /// The light palette, used inline everywhere.
 mod c {
@@ -1482,9 +1571,14 @@ mod c {
     pub const BLUE: &str = "#2563eb";
     pub const BUTTON: &str = "#2563eb";
     pub const BAR: &str = "#d4d4d8";
-    /// Status chips: (background, text).
-    pub const CHIP_A: (&str, &str) = ("#fef3c7", "#92400e");
-    pub const CHIP_R: (&str, &str) = ("#dbeafe", "#1e40af");
+    /// Status chips: (background, text). Bad: something went wrong.
+    pub const CHIP_BAD: (&str, &str) = ("#fee2e2", "#991b1b");
+    /// Something waits on the reader.
+    pub const CHIP_WAIT: (&str, &str) = ("#fef3c7", "#92400e");
+    /// Anything else.
+    pub const CHIP_INFO: (&str, &str) = ("#f4f4f5", "#3f3f46");
+    /// The edge of a card for something that went wrong.
+    pub const BAD_EDGE: &str = "#dc2626";
 }
 
 const FONT: &str = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
@@ -1499,8 +1593,10 @@ const DARK_RULES: &str = ".bg-page{background:#09090b !important}\
 .t2{color:#d4d4d8 !important}\
 .t3{color:#a1a1aa !important}\
 .lk{color:#93c5fd !important}\
-.chip-a{background:#422006 !important;color:#fde68a !important}\
-.chip-r{background:#172554 !important;color:#bfdbfe !important}";
+.chip-bad{background:#450a0a !important;color:#fecaca !important}\
+.chip-wait{background:#422006 !important;color:#fde68a !important}\
+.chip-info{background:#27272a !important;color:#d4d4d8 !important}\
+.bg-bad{background:#18181b !important;border-color:#3f3f46 !important;border-left-color:#f87171 !important}";
 
 fn style_block() -> String {
     let ogsc: String = DARK_RULES
@@ -1523,8 +1619,8 @@ a[x-apple-data-detectors]{{color:inherit !important;text-decoration:none !import
 @media (prefers-color-scheme:dark){{{DARK_RULES}}}\
 {ogsc}\
 @media (max-width:480px){{\
-.px{{padding-left:20px !important;padding-right:20px !important}}\
-.h1{{font-size:22px !important;line-height:28px !important}}\
+.px{{padding:28px 24px 24px !important}}\
+.pg{{padding:16px 8px 24px !important}}\
 .stack{{display:block !important;width:100% !important;box-sizing:border-box;margin:0 0 8px}}\
 .gap{{display:none !important}}\
 }}"
@@ -1540,16 +1636,16 @@ fn p_html(inner: &str) -> String {
 
 fn h2_html(text: &str) -> String {
     format!(
-        r#"<h2 class="t3" style="margin:0 0 4px;font-family:{FONT};font-size:13px;line-height:20px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:{t3}">{}</h2>"#,
+        r#"<h2 class="t1" style="margin:0 0 4px;font-family:{FONT};font-size:14px;line-height:20px;font-weight:600;color:{t1}">{}</h2>"#,
         escape(text),
-        t3 = c::T3
+        t1 = c::T1
     )
 }
 
 /// A section with space and a hairline above it.
 fn section_html(inner: &str) -> String {
     format!(
-        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:8px 0 16px"><tr><td class="ln" style="padding:24px 0 0;border-top:1px solid {line}">{inner}</td></tr></table>"#,
+        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:8px 0 24px"><tr><td class="ln" style="padding:24px 0 0;border-top:1px solid {line}">{inner}</td></tr></table>"#,
         line = c::BORDER
     )
 }
@@ -1575,6 +1671,150 @@ fn link_html(label: &str, url: &str) -> String {
         escape(label),
         lk = c::LINK
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Bad,
+    Wait,
+    Info,
+}
+
+fn chip_html(label: &str, tone: Tone) -> String {
+    let ((bg, fg), class) = match tone {
+        Tone::Bad => (c::CHIP_BAD, "chip-bad"),
+        Tone::Wait => (c::CHIP_WAIT, "chip-wait"),
+        Tone::Info => (c::CHIP_INFO, "chip-info"),
+    };
+    format!(
+        r#"<span class="{class}" style="display:inline-block;padding:1px 8px;border-radius:999px;background:{bg};color:{fg};font-size:12px;line-height:18px;font-weight:600;white-space:nowrap">{}</span>"#,
+        escape(label)
+    )
+}
+
+/// What went wrong, one card each, then one line for the rest.
+fn write_problems(list: &Problems, v: &Values, out: &mut Out) {
+    let button = v.get("link");
+    let mut html = String::new();
+    let mut text = Vec::new();
+    let mut shown = 0;
+    for i in 1..=list.max {
+        let get = |f: &str| v.get(&format!("{}{i}_{f}", list.prefix)).to_string();
+        let title = get("title");
+        let why = get("why");
+        let Some((_, label)) = list.what.iter().find(|(k, _)| *k == why) else {
+            // Fine, or an older install's item without a kind: not listed.
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        shown += 1;
+        let (repo, run, pull, note) = (get("repo"), get("link"), get("pull"), get("note"));
+        let did = list
+            .did
+            .iter()
+            .find(|(k, _)| *k == why)
+            .map(|(_, d)| *d)
+            .unwrap_or("");
+        let target = if pull.is_empty() { &run } else { &pull };
+        let title_html = if target.is_empty() {
+            format!(
+                r#"<span class="t1" style="color:{t1};font-size:16px;line-height:24px;font-weight:600">{}</span>"#,
+                escape(&title),
+                t1 = c::T1
+            )
+        } else {
+            format!(
+                r#"<a href="{}" class="t1" style="color:{t1};font-size:16px;line-height:24px;font-weight:600;text-decoration:none">{}</a>"#,
+                escape(target),
+                escape(&title),
+                t1 = c::T1,
+            )
+        };
+        let mut head = chip_html(label, Tone::Bad);
+        if !repo.is_empty() {
+            head.push_str(&format!(
+                r#"&nbsp;&nbsp;<span class="t3" style="font-size:14px;line-height:20px;color:{t3}">{}</span>"#,
+                escape(&repo),
+                t3 = c::T3
+            ));
+        }
+        let line = |s: &str, top: u8, cls: &str, color: &str| {
+            format!(
+                r#"<div class="{cls}" style="margin-top:{top}px;font-size:14px;line-height:20px;color:{color}">{s}</div>"#
+            )
+        };
+        let mut body = format!(
+            r#"<div style="font-size:12px;line-height:18px">{head}</div><div style="margin-top:8px">{title_html}</div>"#
+        );
+        if !note.is_empty() {
+            body.push_str(&line(&escape(&note), 4, "t2", c::T2));
+        }
+        if !did.is_empty() {
+            body.push_str(&line(&escape(did), 12, "t3", c::T3));
+        }
+        // Its run, unless the button already opens it.
+        let own_link = !run.is_empty() && run != button;
+        if own_link {
+            body.push_str(&format!(
+                r#"<div style="margin-top:12px;font-size:14px;line-height:20px">{}</div>"#,
+                link_html("Open the run", &run)
+            ));
+        }
+        html.push_str(&format!(
+            r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px;border-collapse:separate"><tr><td class="bg-bad" style="padding:20px 20px 20px 18px;border:1px solid {border};border-left:4px solid {edge};border-radius:8px;word-break:break-word">{body}</td></tr></table>"#,
+            border = c::BORDER,
+            edge = c::BAD_EDGE,
+        ));
+        let mut t = vec![format!("{} ({label})", title)];
+        if !repo.is_empty() {
+            t.push(repo.clone());
+        }
+        if !note.is_empty() {
+            t.push(note.clone());
+        }
+        if !did.is_empty() {
+            t.push(did.to_string());
+        }
+        if !pull.is_empty() {
+            t.push(format!("On GitHub: {pull}"));
+        }
+        if own_link {
+            t.push(format!("Open the run: {run}"));
+        }
+        text.push(t.join("\n"));
+    }
+    if shown == 0 {
+        return;
+    }
+    let fine: u64 = v.get(list.fine).parse().unwrap_or(0);
+    let bad: u64 = v.get("bad").parse().unwrap_or(0);
+    let mut quiet = Vec::new();
+    if bad > shown as u64 {
+        let more = bad - shown as u64;
+        quiet.push(if more == 1 {
+            "One more went wrong.".to_string()
+        } else {
+            format!("{more} more went wrong.")
+        });
+    }
+    if fine == 1 {
+        quiet.push("The other one checked was fine.".to_string());
+    } else if fine > 1 {
+        quiet.push(format!("The other {fine} checked were fine."));
+    }
+    if !quiet.is_empty() {
+        let q = quiet.join(" ");
+        html.push_str(&format!(
+            r#"<p class="t3" style="margin:4px 0 24px;font-size:14px;line-height:20px;color:{t3}">{}</p>"#,
+            escape(&q),
+            t3 = c::T3
+        ));
+        text.push(q);
+    }
+    out.html.push_str(&html);
+    out.text.push(text.join("\n\n"));
 }
 
 /// Everything a template's parts add, before the page is put together.
@@ -1672,24 +1912,16 @@ fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
     };
     let mut meta = Vec::new();
     if !it.why.is_empty() {
-        let (bg, fg, class) = if it.why.contains("answer")
-            || it.why.starts_with("Held up")
-            || it.why.contains("merge stands")
-        {
-            (c::CHIP_A.0, c::CHIP_A.1, "chip-a")
+        // Waiting on the reader is amber; anything else is grey.
+        let tone = if it.why.contains("your answer") {
+            Tone::Wait
         } else {
-            (c::CHIP_R.0, c::CHIP_R.1, "chip-r")
+            Tone::Info
         };
-        meta.push(format!(
-            r#"<span class="{class}" style="display:inline-block;padding:0 8px;border-radius:999px;background:{bg};color:{fg};font-size:12px;line-height:20px;font-weight:600;white-space:nowrap">{}</span>"#,
-            escape(&it.why)
-        ));
+        meta.push(chip_html(&it.why, tone));
     }
     if show_repo && !it.repo.is_empty() {
-        meta.push(format!(
-            r#"<span style="font-family:{MONO};font-size:13px">{}</span>"#,
-            escape(&it.repo)
-        ));
+        meta.push(format!(r#"<span>{}</span>"#, escape(&it.repo)));
     }
     let meta = if meta.is_empty() {
         String::new()
@@ -1704,7 +1936,7 @@ fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
         String::new()
     } else {
         format!(
-            r#"<div class="t2" style="margin-top:4px;font-size:15px;line-height:22px;color:{t2}">{}</div>"#,
+            r#"<div class="t2" style="margin-top:4px;font-size:14px;line-height:20px;color:{t2}">{}</div>"#,
             escape(&it.note),
             t2 = c::T2
         )
@@ -1718,7 +1950,7 @@ fn item_row_html(it: &Item, show_repo: bool, first: bool) -> String {
         )
     };
     format!(
-        r#"<tr><td class="ln item" style="padding:10px 0;{border}word-break:break-word">{title}{meta}{note}{pull}</td></tr>"#
+        r#"<tr><td class="ln item" style="padding:12px 0;{border}word-break:break-word">{title}{meta}{note}{pull}</td></tr>"#
     )
 }
 
@@ -1770,7 +2002,7 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
     for (gi, (repo, group)) in groups.iter().enumerate() {
         if !repo.is_empty() {
             rows.push_str(&format!(
-                r#"<tr><td class="t3" style="padding:{top} 0 2px;font-family:{MONO};font-size:13px;line-height:20px;font-weight:600;color:{t3}">{}</td></tr>"#,
+                r#"<tr><td class="t3" style="padding:{top} 0 2px;font-size:12px;line-height:18px;font-weight:600;color:{t3}">{}</td></tr>"#,
                 escape(repo),
                 top = if gi == 0 { "8px" } else { "18px" },
                 t3 = c::T3
@@ -1815,7 +2047,7 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
         let label = format!("and {more} more");
         if more_link.is_empty() {
             html.push_str(&format!(
-                r#"<p class="t3" style="margin:8px 0 0;font-size:15px;line-height:22px;color:{t3}">{}</p>"#,
+                r#"<p class="t3" style="margin:8px 0 0;font-size:14px;line-height:20px;color:{t3}">{}</p>"#,
                 escape(&label),
                 t3 = c::T3
             ));
@@ -1823,7 +2055,7 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
             text.push(format!("{indent}{label}"));
         } else {
             html.push_str(&format!(
-                r#"<p style="margin:8px 0 0;font-size:15px;line-height:22px">{}</p>"#,
+                r#"<p style="margin:8px 0 0;font-size:14px;line-height:20px">{}</p>"#,
                 link_html(&label, more_link)
             ));
             let indent = if list.by_repo { "\n" } else { "  " };
@@ -1863,14 +2095,14 @@ fn write_stats(rows: &[(&str, &str, &str)], since: &str, v: &Values, out: &mut O
         let delta = delta
             .map(|d| {
                 format!(
-                    r#"<div class="t3" style="margin-top:2px;font-size:13px;line-height:18px;color:{t3}">{}</div>"#,
+                    r#"<div class="t3" style="margin-top:2px;font-size:12px;line-height:18px;color:{t3}">{}</div>"#,
                     escape(&d),
                     t3 = c::T3
                 )
             })
             .unwrap_or_default();
         cells.push(format!(
-            r#"<td valign="top" width="32%" class="stack bg-tile" bgcolor="{tile}" style="width:32%;padding:16px;background:{tile};border:1px solid {border};border-radius:10px"><div class="t1" style="font-size:28px;line-height:34px;font-weight:700;letter-spacing:-0.02em;color:{t1};font-variant-numeric:tabular-nums">{}</div><div class="t2" style="margin-top:4px;font-size:14px;line-height:20px;color:{t2}">{}</div>{delta}</td>"#,
+            r#"<td valign="top" width="32%" class="stack bg-tile" bgcolor="{tile}" style="width:32%;padding:16px;background:{tile};border:1px solid {border};border-radius:10px"><div class="t1" style="font-size:24px;line-height:32px;font-weight:700;letter-spacing:-0.01em;color:{t1};font-variant-numeric:tabular-nums">{}</div><div class="t2" style="margin-top:4px;font-size:14px;line-height:20px;color:{t2}">{}</div>{delta}</td>"#,
             escape(v.get(n)),
             escape(label),
             tile = c::TILE,
@@ -1906,7 +2138,7 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                 let quoted = q.lines().map(|l| format!("> {l}")).collect::<Vec<_>>();
                 out.text.push(format!("{heading}:\n{}", quoted.join("\n")));
                 out.html.push_str(&format!(
-                    r#"<p class="t1" style="margin:0 0 6px;font-size:14px;line-height:20px;font-weight:600;color:{t1}">{}</p><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="t2" style="border-left:3px solid {bar};padding:2px 0 2px 12px;font-size:15px;line-height:22px;color:{t2}">{}</td></tr></table>"#,
+                    r#"<p class="t1" style="margin:0 0 6px;font-size:14px;line-height:20px;font-weight:600;color:{t1}">{}</p><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="t2" style="border-left:3px solid {bar};padding:2px 0 2px 12px;font-size:16px;line-height:24px;color:{t2}">{}</td></tr></table>"#,
                     escape(heading),
                     lines_html(q),
                     t1 = c::T1,
@@ -1950,7 +2182,7 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                 }
                 out.text.push(format!("    {}", fill(cmd, v, false)));
                 out.html.push_str(&format!(
-                    r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="bg-tile t1" bgcolor="{tile}" style="background:{tile};border:1px solid {border};border-radius:6px;padding:10px 12px;font-family:{MONO};font-size:13px;line-height:20px;color:{t1};word-break:break-all">{}</td></tr></table>"#,
+                    r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px"><tr><td class="bg-tile t1" bgcolor="{tile}" style="background:{tile};border:1px solid {border};border-radius:6px;padding:10px 12px;font-family:{MONO};font-size:14px;line-height:20px;color:{t1};word-break:break-all">{}</td></tr></table>"#,
                     fill(cmd, v, true),
                     tile = c::TILE,
                     border = c::BORDER,
@@ -1959,7 +2191,11 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
             }
             Part::Case(name, cases) => {
                 let value = v.get(name);
-                if let Some((_, inner)) = cases.iter().find(|(k, _)| *k == value) {
+                let chosen = cases
+                    .iter()
+                    .find(|(k, _)| *k == value && *k != "*")
+                    .or_else(|| cases.iter().find(|(k, _)| *k == "*"));
+                if let Some((_, inner)) = chosen {
                     write_parts(inner, v, out);
                 }
             }
@@ -1974,7 +2210,7 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                     out.html.push_str(&primary_button(label, link));
                 } else {
                     out.html.push_str(&format!(
-                        r#"<p style="margin:12px 0 0;font-size:15px;line-height:22px">{}</p>"#,
+                        r#"<p style="margin:12px 0 0;font-size:14px;line-height:20px">{}</p>"#,
                         link_html(label, link)
                     ));
                 }
@@ -1987,7 +2223,7 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                     } else {
                         String::new()
                     };
-                    out.title = Some((fill(title, v, false), sub));
+                    out.title = Some((sentence_case(&fill(title, v, false)), sub));
                 }
             }
             Part::Preview(p) => {
@@ -1997,6 +2233,7 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
             }
             Part::Stats(rows, since) => write_stats(rows, since, v, out),
             Part::Items(list) => write_items(list, v, out),
+            Part::Problems(list) => write_problems(list, v, out),
             Part::FooterLink(label, name) => {
                 let link = v.get(name);
                 if !link.is_empty() {
@@ -2034,6 +2271,33 @@ fn sentence_case(s: &str) -> String {
     }
 }
 
+/// The subject when the install or the hosted deployment sends the email
+/// itself: the own subject for the `subject_by` value (or `"*"`) when every
+/// parameter it names is there, else the relay's, capitalized.
+pub fn own_subject(t: &Template, v: &Values) -> String {
+    let value = if t.subject_by.is_empty() {
+        ""
+    } else {
+        v.get(t.subject_by)
+    };
+    t.own_subjects
+        .iter()
+        .find(|(k, _)| *k == value && *k != "*")
+        .or_else(|| t.own_subjects.iter().find(|(k, _)| *k == "*"))
+        .map(|(_, s)| *s)
+        .filter(|s| complete(s, v))
+        .map(|s| sentence_case(&fill(s, v, false)))
+        .unwrap_or_else(|| sentence_case(&subject(t, v)))
+}
+
+/// Who sends an email: CoderHelm's relay for an install, or the install
+/// (or the hosted deployment) itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    Relay,
+    Own { hosted: bool },
+}
+
 /// Writes the email. `install_host` is the install's address, named in the
 /// body and footer so a reader knows whose email this is; `contact` is the
 /// install admin people can ask (the relay checks it is one); `label` is
@@ -2045,21 +2309,45 @@ pub fn render(
     contact: Option<&str>,
     label: Option<&str>,
 ) -> Rendered {
+    render_as(t, v, install_host, contact, label, Sender::Relay)
+}
+
+/// Writes the email the install (or the hosted deployment, `hosted`) sends
+/// through its own Amazon SES: the same body, its own subject
+/// ([`own_subject`]), and a footer that says it sent it.
+pub fn render_own(t: &Template, v: &Values, host: &str, hosted: bool) -> Rendered {
+    render_as(t, v, host, None, None, Sender::Own { hosted })
+}
+
+fn render_as(
+    t: &Template,
+    v: &Values,
+    install_host: &str,
+    contact: Option<&str>,
+    label: Option<&str>,
+    sender: Sender,
+) -> Rendered {
     let mut v = v.clone();
     v.0.insert(INSTALL_SLOT.to_string(), install_host.to_string());
     let mut out = Out::default();
     write_parts(t.body, &v, &mut out);
     let subject_line = subject(t, &v);
-    let subject = if t.install_may_send {
-        format!("{}{subject_line}", super::naming::subject_prefix(label))
-    } else {
-        subject_line.clone()
+    let subject = match sender {
+        Sender::Own { .. } => own_subject(t, &v),
+        Sender::Relay if t.install_may_send => {
+            format!("{}{subject_line}", super::naming::subject_prefix(label))
+        }
+        Sender::Relay => subject_line.clone(),
     };
     let (title, sub) = out
         .title
         .clone()
         .unwrap_or_else(|| (sentence_case(&subject_line), String::new()));
-    let footer = footer(install_host, contact);
+    let footer = match sender {
+        Sender::Relay => footer(install_host, contact),
+        Sender::Own { hosted } => own_footer(install_host, hosted),
+    };
+    let label = if sender == Sender::Relay { label } else { None };
 
     // ── Plain text ──
     let mut text = vec![if sub.is_empty() {
@@ -2137,20 +2425,20 @@ pub fn render(
 <body class="bg-page" bgcolor="{page}" style="margin:0;padding:0;background:{page};word-spacing:normal">
 {pre}
 <div role="article" aria-roledescription="email" aria-label="{title_tag}" lang="en" dir="ltr" class="bg-page" style="background:{page};font-family:{FONT};font-size:16px">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-page" bgcolor="{page}" style="width:100%;background:{page}"><tr><td align="center" style="padding:24px 12px 32px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-page" bgcolor="{page}" style="width:100%;background:{page}"><tr><td align="center" class="pg" style="padding:32px 16px 40px">
 <!--[if mso]><table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
 <div style="max-width:600px;margin:0 auto">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 <td style="padding:0 4px 16px;font-family:{MONO};font-size:16px;line-height:24px;font-weight:700;white-space:nowrap"><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span><span style="color:{blue};letter-spacing:-0.08em">/</span><span class="t1" style="color:{t1};letter-spacing:-0.08em">/</span>&nbsp;<span class="t1" style="color:{t1};letter-spacing:-0.02em">CoderHelm</span></td>{brand}
 </tr></table>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="bg-card" bgcolor="{card}" style="width:100%;background:{card};border:1px solid {border};border-radius:12px;border-collapse:separate">
-<tr><td class="px" style="padding:32px 32px 28px;text-align:left">
-<h1 class="t1 h1" style="margin:0;font-family:{FONT};font-size:24px;line-height:32px;font-weight:700;letter-spacing:-0.01em;color:{t1}">{title_html}</h1>{sub_html}
-<div style="height:20px;line-height:20px;font-size:0">&nbsp;</div>
+<tr><td class="px" style="padding:40px 40px 32px;text-align:left">
+<h1 class="t1" style="margin:0;font-family:{FONT};font-size:24px;line-height:32px;font-weight:700;letter-spacing:-0.01em;color:{t1}">{title_html}</h1>{sub_html}
+<div style="height:24px;line-height:24px;font-size:0">&nbsp;</div>
 {body}
 </td></tr>
 </table>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" class="t3" style="padding:20px 16px 0;font-size:12px;line-height:18px;color:{t3}">{foot_html}</td></tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" class="t3" style="padding:24px 24px 0;font-size:12px;line-height:18px;color:{t3}">{foot_html}</td></tr></table>
 </div>
 <!--[if mso]></td></tr></table><![endif]-->
 </td></tr></table>
@@ -2173,6 +2461,16 @@ pub fn render(
         subject,
         text: text.join("\n\n"),
         html,
+    }
+}
+
+/// What an email the install or the hosted deployment sends itself ends with.
+pub fn own_footer(host: &str, hosted: bool) -> String {
+    if hosted {
+        "Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email."
+            .to_string()
+    } else {
+        format!("Sent by your team's CoderHelm at {host}. It never asks for your password or sign-in codes by email.")
     }
 }
 
@@ -2296,6 +2594,15 @@ mod tests {
                     }
                     text(list.count_only, out);
                 }
+                Part::Problems(list) => {
+                    for i in 1..=list.max {
+                        for f in ["title", "repo", "why", "note"] {
+                            out.push((format!("{}{i}_{f}", list.prefix), false));
+                        }
+                        out.push((format!("{}{i}_link", list.prefix), true));
+                    }
+                    out.push((list.fine.to_string(), false));
+                }
                 Part::Quote(_, n) => out.push((n.to_string(), false)),
                 Part::Button(_, n) | Part::FooterLink(_, n) => out.push((n.to_string(), true)),
                 Part::Case(n, cases) => {
@@ -2340,7 +2647,11 @@ mod tests {
                         panic!("{}: a case is on a OneOf parameter", t.id);
                     };
                     for (k, _) in *cases {
-                        assert!(words.contains(k), "{}: {k} isn't a value of {n}", t.id);
+                        assert!(
+                            *k == "*" || words.contains(k),
+                            "{}: {k} isn't a value of {n}",
+                            t.id
+                        );
                     }
                 }
             }
@@ -2381,6 +2692,26 @@ mod tests {
                 };
                 for (k, _) in t.subjects {
                     assert!(words.contains(k), "{}: {k}", t.id);
+                }
+            }
+        }
+    }
+
+    /// An own subject is the install's own email and may name a title, but
+    /// only parameters the template has, for a value `subject_by` can take.
+    #[test]
+    fn own_subjects_name_only_known_parameters() {
+        for t in TEMPLATES {
+            for (k, subject) in t.own_subjects {
+                for n in slots(subject) {
+                    assert!(
+                        t.params.iter().any(|p| p.name == n),
+                        "{}: own subject names {n}",
+                        t.id
+                    );
+                }
+                if *k != "*" {
+                    assert!(t.subjects.iter().any(|(s, _)| s == k), "{}: {k}", t.id);
                 }
             }
         }

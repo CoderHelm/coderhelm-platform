@@ -1,15 +1,15 @@
-//! The weekly check of credited results, as an email people can read.
+//! The weekly check of CoderHelm's changes, as an email people can read.
 //!
 //! One pure builder from what was checked to the parameters of the
-//! `reward_check` and `reward_frozen` templates (`mail::templates`), which
-//! lay it out like every other CoderHelm email. Nothing is built when
-//! nothing was checked: there is no zero-of-zero email. Each result is named
-//! by its pull request (title and number), linked to its CoderHelm page and
-//! to GitHub, and says in plain words what was credited and what the check
-//! found. Storage keys, timestamps and lists of "not judged" never reach it.
+//! `reward_check` and `reward_frozen` templates (`mail::templates`). It is
+//! about what went wrong: each change that went wrong, named by its pull
+//! request, with what happened to it and what CoderHelm did about it. What
+//! was fine is one count. Nothing is built when nothing went wrong, and no
+//! storage key, timestamp or word about how the check works reaches it.
 
 use super::audit::Drift;
 use super::earned::Freeze;
+use super::event::{RewardEvent, RewardKind};
 use serde_json::{json, Map, Value};
 
 /// How a checked result turned out.
@@ -47,29 +47,14 @@ impl Finding {
         matches!(self, Finding::Held | Finding::Outranked)
     }
 
-    fn plain(self) -> &'static str {
+    /// The verb a headline uses ("was reverted").
+    fn verb(self) -> &'static str {
         match self {
-            Finding::Held => "The check found nothing against the credit.",
-            Finding::Reverted => "It was reverted after it merged, so the credit did not hold.",
-            Finding::Incident => "An incident was tied to it, so the credit did not hold.",
-            Finding::Closed => "A person closed it as wrong, so the credit did not hold.",
-            Finding::Disagreed => {
-                "A second reading did not agree with the credit, and nothing since has settled it."
-            }
-            Finding::Outranked => {
-                "A second reading disagreed, but the change settled and stands, and that outranks it."
-            }
-        }
-    }
-
-    /// The short reason a headline gives for a result that did not hold.
-    fn short(self) -> &'static str {
-        match self {
-            Finding::Reverted => "reverted after merge",
-            Finding::Incident => "tied to an incident",
-            Finding::Closed => "closed as wrong",
-            Finding::Disagreed => "a second reading disagreed",
-            Finding::Held | Finding::Outranked => "held up",
+            Finding::Reverted => "was reverted",
+            Finding::Incident => "caused an incident",
+            Finding::Closed => "was closed as wrong",
+            Finding::Disagreed => "was questioned by a second look",
+            Finding::Held | Finding::Outranked => "was fine",
         }
     }
 }
@@ -87,6 +72,10 @@ pub struct Item {
     /// The pull request on GitHub, when there is one.
     pub pull: String,
     pub finding: Finding,
+    /// When it happened, as people say it ("Dec 9"); empty when unknown.
+    pub when: String,
+    /// The pull request that reverted it (0 when unknown).
+    pub by: u64,
 }
 
 /// How a checked record turned out, from what was kept on it.
@@ -105,16 +94,61 @@ pub fn finding_of(r: &super::audit::Record) -> Finding {
     }
 }
 
-/// What an agent was credited for, in plain words.
-fn credited(agent: &str) -> &'static str {
-    match agent {
-        "reviewer" => "Credited for a review finding that a person acted on.",
-        "planner" => "Credited for a plan whose tasks people approved.",
-        "chat" => "Credited for a plan chat answer.",
-        "feedback" => "Credited for follow-up work that merged.",
-        "alert_fix" => "Credited for an alert fix that merged.",
-        "security_fix" => "Credited for a security fix that merged.",
-        _ => "Credited for a change that merged and stayed.",
+/// When the change was reverted, tied to an incident or closed, and the
+/// pull request that reverted it, from the unit's events: the date as
+/// people say it ("Dec 9") and the number (0 when none says).
+pub fn what_happened(events: &[RewardEvent], unit: &str) -> (String, u64) {
+    let hit = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                Some(
+                    RewardKind::PrReverted
+                        | RewardKind::IncidentLinked
+                        | RewardKind::PrClosedUnmerged
+                )
+            ) && super::ledger::unit_of(e) == unit
+        })
+        .max_by(|a, b| a.at.cmp(&b.at));
+    let Some(e) = hit else {
+        return (String::new(), 0);
+    };
+    let when = chrono::DateTime::parse_from_rfc3339(&e.at)
+        .map(|t| t.format("%b %-d").to_string())
+        .unwrap_or_default();
+    // "PR #223 was reverted by #230".
+    let by = e
+        .detail
+        .rsplit_once("by #")
+        .and_then(|(_, n)| {
+            n.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    (when, by)
+}
+
+/// What happened to it, in one line.
+pub fn note(it: &Item) -> String {
+    let on = if it.when.is_empty() {
+        String::new()
+    } else {
+        format!(" on {}", it.when)
+    };
+    match it.finding {
+        Finding::Reverted if it.by > 0 => format!("Reverted{on} by #{}.", it.by),
+        Finding::Reverted if on.is_empty() => "Reverted after it merged.".to_string(),
+        Finding::Reverted => format!("Reverted{on}."),
+        Finding::Incident => format!("An incident was tied to it{on}."),
+        Finding::Closed => format!("Closed as wrong{on}."),
+        Finding::Disagreed => {
+            "A second look didn't find the value CoderHelm counted for it, and nothing since has settled it.".to_string()
+        }
+        Finding::Held | Finding::Outranked => String::new(),
     }
 }
 
@@ -128,58 +162,45 @@ fn looks_stored(t: &str) -> bool {
         || l.chars().filter(|c| *c == '#').count() > 1
 }
 
-/// The name of a result: its title and number, never a key.
+/// The name of a result: its number and title, never a key.
 pub fn name(it: &Item) -> String {
     let title = it.title.trim();
     match (it.pr, title.is_empty() || looks_stored(title)) {
-        (0, true) => "A credited result".to_string(),
+        (0, true) => "A change".to_string(),
         (n, true) => format!("Pull request #{n}"),
         (0, false) => title.to_string(),
         (n, false) => format!("#{n} {title}"),
     }
 }
 
-/// The headline: what was checked, what held, what did not, and whether
-/// budgets keep moving. A hold on budgets comes first.
-pub fn summary(checked: u64, held: u64, items: &[Item], freeze: &Freeze) -> String {
-    let bad: Vec<&Item> = items.iter().filter(|i| !i.finding.held()).collect();
-    let n_bad = checked.saturating_sub(held);
-    let noun = if checked == 1 { "result" } else { "results" };
-    let mut s = String::new();
-    if freeze.frozen {
-        s.push_str("Budgets are held at 1x. ");
+/// "The other 11 checked were fine."
+fn fine_line(fine: u64) -> String {
+    match fine {
+        0 => String::new(),
+        1 => " The other one checked was fine.".to_string(),
+        n => format!(" The other {n} checked were fine."),
     }
-    s.push_str(&format!("Checked {checked} credited {noun} this week: "));
-    if n_bad == 0 {
-        s.push_str(&if checked == 1 {
-            "it held up.".to_string()
-        } else {
-            format!("all {checked} held up.")
-        });
-    } else {
-        let shown: Vec<String> = bad
-            .iter()
-            .take(3)
-            .map(|i| format!("{}, {}", name(i), i.finding.short()))
-            .collect();
-        let more = if n_bad as usize > shown.len() {
-            "; and more"
-        } else {
-            ""
-        };
-        s.push_str(&format!(
-            "{held} held up, {n_bad} didn't ({}{more}).",
-            shown.join("; ")
-        ));
-    }
-    if !freeze.frozen {
-        s.push_str(" Budgets keep moving.");
-    }
-    s
 }
 
-/// The email for the week: its template and parameters, or `None` when
-/// nothing was checked (nothing is ever sent for zero of zero).
+/// The line mail apps show next to the subject.
+pub fn summary(bad: u64, fine: u64, problems: &[&Item]) -> String {
+    let head = match (bad, problems.first()) {
+        (0 | 1, Some(it)) => {
+            let on = if it.when.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", it.when)
+            };
+            format!("{} {}{on}.", name(it), it.finding.verb())
+        }
+        (n, _) => format!("{n} changes went wrong this week."),
+    };
+    format!("{head}{}", fine_line(fine))
+}
+
+/// The email: its template and parameters, or `None` when nothing went
+/// wrong (nothing is sent for a week where every change was fine). When a
+/// hold on budgets starts, it is that email, with the same list.
 pub fn weekly(
     team: &str,
     d: &Drift,
@@ -188,22 +209,46 @@ pub fn weekly(
     items: &[Item],
     board_link: &str,
 ) -> Option<(&'static str, Map<String, Value>)> {
-    if d.checked == 0 || items.is_empty() {
+    let problems: Vec<&Item> = items.iter().filter(|i| !i.finding.held()).collect();
+    let frozen = freeze.frozen && hold_starts;
+    if d.checked == 0 || (problems.is_empty() && !frozen) {
         return None;
     }
     // The counts are the check's own totals, never the sample's: a week with
-    // more results that did not hold than the list can name still says so.
-    let held = d.checked.saturating_sub(d.disagreed + d.contradicted);
+    // more problems than the list names still says so.
+    let bad = (d.disagreed + d.contradicted).max(problems.len() as u64);
+    let fine = d.checked.saturating_sub(bad);
     let mut m = Map::new();
     m.insert("team".into(), json!(clip(team, 80)));
     m.insert("checked".into(), json!(d.checked));
-    m.insert("held".into(), json!(held));
+    m.insert("held".into(), json!(fine));
+    m.insert("bad".into(), json!(bad));
     m.insert(
         "summary".into(),
-        json!(clip(&summary(d.checked, held, items, freeze), 600)),
+        json!(clip(&summary(bad, fine, &problems), 600)),
     );
-    m.insert("link".into(), json!(board_link));
-    for (i, it) in items
+    let single = bad == 1 && problems.len() == 1;
+    if let Some(first) = problems.first() {
+        m.insert(
+            "lead".into(),
+            json!(if single {
+                first.finding.code()
+            } else {
+                "several"
+            }),
+        );
+        if single && first.pr > 0 {
+            m.insert("lead_pr".into(), json!(first.pr));
+        }
+    }
+    // The one button: the run when there is one change to look at, else
+    // the page that lists them.
+    let link = match problems.first() {
+        Some(it) if single && !frozen && !it.page.is_empty() => it.page.clone(),
+        _ => board_link.to_string(),
+    };
+    m.insert("link".into(), json!(link));
+    for (i, it) in problems
         .iter()
         .take(crate::mail::templates::CHECK_MAX)
         .enumerate()
@@ -220,19 +265,10 @@ pub fn weekly(
             m.insert(format!("chk{n}_pull"), json!(it.pull));
         }
         m.insert(format!("chk{n}_why"), json!(it.finding.code()));
-        m.insert(
-            format!("chk{n}_note"),
-            json!(clip(
-                &format!("{} {}", credited(&it.agent), it.finding.plain()),
-                300
-            )),
-        );
+        m.insert(format!("chk{n}_note"), json!(clip(&note(it), 300)));
     }
-    // The notice that budgets are held goes out once, when the hold starts;
-    // the weekly check after it is the ordinary one, and still says first
-    // that budgets are held.
-    if freeze.frozen && hold_starts {
-        m.insert("reason".into(), json!(clip(&freeze_reason(freeze, d), 600)));
+    if frozen {
+        m.insert("reason".into(), json!(clip(&freeze_reason(d), 600)));
         Some(("reward_frozen", m))
     } else {
         Some(("reward_check", m))
@@ -240,23 +276,13 @@ pub fn weekly(
 }
 
 /// Why budgets are held, in plain words.
-pub fn freeze_reason(freeze: &Freeze, d: &Drift) -> String {
+pub fn freeze_reason(d: &Drift) -> String {
     let bad = d.disagreed + d.contradicted;
-    let first = freeze
-        .reason
-        .split(" (")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if first.is_empty() {
-        format!(
-            "{bad} of {} checked results did not hold up, more than the tolerance allows.",
-            d.checked
-        )
-    } else {
-        format!("{first}.")
-    }
+    let noun = if d.checked == 1 { "change" } else { "changes" };
+    format!(
+        "{bad} of the {} {noun} CoderHelm checked lately went wrong, more than it allows itself.",
+        d.checked
+    )
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -266,7 +292,7 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mail::templates::{check, render};
+    use crate::mail::templates::{check, get, render, render_own};
 
     const APP: &str = "https://helm.example.org";
 
@@ -279,61 +305,79 @@ mod tests {
             page: format!("{APP}/runs/detail?id=r{pr}"),
             pull: format!("https://github.com/acme/web/pull/{pr}"),
             finding,
+            when: if finding.held() {
+                String::new()
+            } else {
+                "Dec 9".into()
+            },
+            by: if finding == Finding::Reverted {
+                pr + 7
+            } else {
+                0
+            },
         }
     }
 
-    fn drift(checked: u64) -> Drift {
+    fn drift(checked: u64, contradicted: u64) -> Drift {
         Drift {
             judged: checked,
             disagreed: 0,
             outranked: 0,
-            contradicted: 0,
+            contradicted,
             checked,
             rate: 0.0,
             lower: 0.0,
         }
     }
 
-    fn render_of(template: &str, params: &Map<String, Value>) -> crate::mail::templates::Rendered {
+    fn relayed(template: &str, params: &Map<String, Value>) -> crate::mail::templates::Rendered {
         let hosts = vec!["helm.example.org".to_string()];
         let (t, v) =
             check(template, params, &hosts, true).unwrap_or_else(|e| panic!("{template}: {e:?}"));
         render(t, &v, "helm.example.org", None, Some("Acme"))
     }
 
-    #[test]
-    fn nothing_checked_sends_nothing() {
-        let none = weekly(
-            "Acme",
-            &drift(0),
-            &Freeze::default(),
-            false,
-            &[],
-            &format!("{APP}/learning/"),
-        );
-        assert!(none.is_none());
-        // Items without a count, or a count without items, send nothing either.
-        assert!(weekly(
-            "Acme",
-            &drift(0),
-            &Freeze::default(),
-            false,
-            &[item(1, "x", Finding::Held)],
-            APP
-        )
-        .is_none());
-        assert!(weekly("Acme", &drift(4), &Freeze::default(), false, &[], APP).is_none());
+    fn own(template: &str, params: &Map<String, Value>) -> crate::mail::templates::Rendered {
+        let hosts = vec!["helm.example.org".to_string()];
+        let (t, v) = check(template, params, &hosts, false).unwrap();
+        render_own(t, &v, "helm.example.org", true)
     }
 
     #[test]
-    fn all_held_up_reads_in_one_line_and_lists_each_result() {
+    fn nothing_wrong_sends_nothing() {
+        let link = format!("{APP}/learning/");
+        assert!(weekly("Acme", &drift(0, 0), &Freeze::default(), false, &[], &link).is_none());
+        // Every change fine: no email, however many were checked.
+        let fine = vec![
+            item(1, "A change", Finding::Held),
+            item(2, "Another", Finding::Outranked),
+        ];
+        assert!(weekly(
+            "Acme",
+            &drift(12, 0),
+            &Freeze::default(),
+            false,
+            &fine,
+            &link
+        )
+        .is_none());
+        assert!(weekly("Acme", &drift(4, 1), &Freeze::default(), false, &[], &link).is_none());
+    }
+
+    #[test]
+    fn one_reverted_change_leads_and_the_fine_ones_are_one_line() {
         let items = vec![
-            item(101, "Retry the webhook send on timeout", Finding::Held),
-            item(102, "Show the gift wrap option at checkout", Finding::Held),
+            item(
+                223,
+                "Cache the price lookup for a minute",
+                Finding::Reverted,
+            ),
+            item(214, "Show the gift wrap option at checkout", Finding::Held),
+            item(219, "Retry the webhook send on a timeout", Finding::Held),
         ];
         let (template, p) = weekly(
             "Acme Books",
-            &drift(12),
+            &drift(12, 1),
             &Freeze::default(),
             false,
             &items,
@@ -341,40 +385,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(template, "reward_check");
-        let r = render_of(template, &p);
+        let r = relayed(template, &p);
+        assert_eq!(r.subject, "Acme CoderHelm: a change was reverted (#223)");
+        let o = own(template, &p);
         assert_eq!(
-            r.subject,
-            "Acme CoderHelm: weekly check: 12 of 12 credited results held up"
+            o.subject,
+            "A CoderHelm change was reverted: #223 Cache the price lookup for a minute"
         );
-        assert!(
-            r.text.contains(
-                "Checked 12 credited results this week: all 12 held up. Budgets keep moving."
-            ),
-            "{}",
-            r.text
-        );
-        assert!(r.text.contains("#101 Retry the webhook send on timeout"));
-        assert!(r
-            .text
-            .contains("On GitHub: https://github.com/acme/web/pull/101"));
-        assert!(r
-            .text
-            .contains("https://helm.example.org/runs/detail?id=r101"));
-        assert!(r
-            .text
-            .contains("a separate Claude model in a clean context"));
-        assert!(r.html.contains("The pull request on GitHub"));
-        assert!(r.html.contains("Held up"));
+        for r in [&r, &o] {
+            assert!(
+                r.text.starts_with("A change was reverted\nAcme Books"),
+                "{}",
+                r.text
+            );
+            assert!(r.text.contains("Reverted on Dec 9 by #230."), "{}", r.text);
+            assert!(r
+                .text
+                .contains("lowered its own budget for this kind of change"));
+            assert!(
+                r.text.contains("The other 11 checked were fine."),
+                "{}",
+                r.text
+            );
+            // Only the problem is listed.
+            assert!(!r.text.contains("gift wrap"), "{}", r.text);
+            assert!(!r.html.contains("Held up"));
+            // One button, to the run.
+            assert!(r
+                .text
+                .contains("Open the run: https://helm.example.org/runs/detail?id=r223"));
+            assert_eq!(r.html.matches("Open the run").count(), 1, "{}", r.html);
+            // The title links to the pull request.
+            assert!(r
+                .html
+                .contains("href=\"https://github.com/acme/web/pull/223\""));
+            // Red for what went wrong.
+            assert!(r.html.contains("chip-bad"));
+            for gone in [
+                "credited",
+                "held up",
+                "Budgets keep moving",
+                "strategy board",
+                "Claude model",
+                "clean context",
+                "random",
+                "different family",
+                "not judged",
+            ] {
+                assert!(!r.text.contains(gone), "{gone} in {}", r.text);
+            }
+        }
     }
 
     #[test]
-    fn a_result_that_did_not_hold_is_named_in_the_headline() {
+    fn several_problems_each_get_a_card_and_the_button_lists_them() {
+        let mut d = drift(14, 2);
+        d.disagreed = 1;
         let items = vec![
-            item(123, "Cache the price lookup", Finding::Reverted),
-            item(124, "Fix the paperback price rounding", Finding::Held),
+            item(
+                223,
+                "Cache the price lookup for a minute",
+                Finding::Reverted,
+            ),
+            item(7, "Drop the old cache key", Finding::Incident),
+            item(9, "Rename the cart total", Finding::Disagreed),
+            item(214, "Show the gift wrap option", Finding::Held),
         ];
-        let mut d = drift(12);
-        d.contradicted = 1;
         let (template, p) = weekly(
             "Acme",
             &d,
@@ -384,46 +460,49 @@ mod tests {
             &format!("{APP}/learning/"),
         )
         .unwrap();
-        let r = render_of(template, &p);
+        let r = relayed(template, &p);
+        assert_eq!(r.subject, "Acme CoderHelm: 3 changes went wrong this week");
         assert!(
-            r.text.contains("Checked 12 credited results this week: 11 held up, 1 didn't (#123 Cache the price lookup, reverted after merge). Budgets keep moving."),
+            r.text.starts_with("3 changes went wrong\nAcme"),
             "{}",
             r.text
         );
+        assert!(r.text.contains("An incident was tied to it on Dec 9."));
         assert!(r
             .text
-            .contains("It was reverted after it merged, so the credit did not hold."));
-        assert!(r.html.contains("Did not hold up: reverted"));
+            .contains("Review these changes: https://helm.example.org/learning/"));
+        // Each card has its own run link.
+        assert_eq!(r.html.matches(">Open the run<").count(), 3, "{}", r.html);
+        assert!(r.text.contains("The other 11 checked were fine."));
     }
 
     #[test]
-    fn the_headline_counts_the_whole_check_not_the_names_it_lists() {
+    fn the_counts_are_the_whole_check_not_the_names_listed() {
         let items = vec![item(7, "Drop the old cache key", Finding::Incident)];
-        let mut d = drift(24);
-        d.contradicted = 9;
-        let held = d.checked - d.contradicted;
-        let text = summary(d.checked, held, &items, &Freeze::default());
-        assert!(
-            text.starts_with("Checked 24 credited results this week: 15 held up, 9 didn't (#7 Drop the old cache key, tied to an incident; and more)."),
-            "{text}"
-        );
+        let d = drift(24, 9);
         let (_, p) = weekly("Acme", &d, &Freeze::default(), false, &items, APP).unwrap();
         assert_eq!(p["held"], 15);
+        assert_eq!(p["bad"], 9);
+        let r = relayed("reward_check", &p);
+        assert!(
+            r.text
+                .contains("8 more went wrong. The other 15 checked were fine."),
+            "{}",
+            r.text
+        );
     }
 
     #[test]
-    fn a_hold_on_budgets_comes_first_with_the_reason_and_the_link_to_lift_it() {
+    fn a_hold_on_budgets_says_why_and_how_to_lift_it() {
         let freeze = Freeze {
             frozen: true,
             reason: "9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)".into(),
             since: "2026-12-09T00:00:00Z".into(),
         };
-        let mut d = drift(24);
-        d.contradicted = 9;
         let items = vec![item(7, "Drop the old cache key", Finding::Incident)];
         let (template, p) = weekly(
             "Acme",
-            &d,
+            &drift(24, 9),
             &freeze,
             true,
             &items,
@@ -431,50 +510,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(template, "reward_frozen");
-        let r = render_of(template, &p);
+        let r = relayed(template, &p);
+        assert_eq!(
+            r.subject,
+            "Acme CoderHelm: agents are back on their standard budget"
+        );
         assert!(
-            r.text.starts_with("Agent budgets are held at 1x\nAcme"),
+            r.text
+                .starts_with("CoderHelm is back on its standard budget\nAcme"),
             "{}",
             r.text
         );
-        let body = &r.text;
-        let reason = body
-            .find("9 of 24 independently checked results disagreed")
+        let why = r
+            .text
+            .find("9 of the 24 changes CoderHelm checked lately went wrong")
             .unwrap();
-        let list = body.find("WHAT WAS CHECKED").unwrap();
-        assert!(reason < list);
-        assert!(body
-            .contains("Review the results and lift the hold: https://helm.example.org/learning/"));
-        assert!(!body.contains("95% confidence"));
-        assert!(body.contains("An incident was tied to it"));
+        assert!(why < r.text.find("#7 Drop the old cache key").unwrap());
+        assert!(r
+            .text
+            .contains("Review and lift the hold: https://helm.example.org/learning/"));
+        assert!(!r.text.contains("95% confidence") && !r.text.contains("1x"));
+        assert_eq!(
+            own(template, &p).subject,
+            "CoderHelm is back on its standard budget"
+        );
+        // The hold is told even when the list names nothing.
+        assert!(weekly("Acme", &drift(24, 9), &freeze, true, &[], APP).is_some());
+    }
+
+    #[test]
+    fn an_older_installs_list_still_shows_only_what_went_wrong() {
+        // What installs sent before: every item, held ones included, and no
+        // lead. The email lists the problem and counts the rest.
+        let p = json!({
+            "team": "Acme", "checked": 12, "held": 11,
+            "summary": "Checked 12 credited results this week: 11 held up, 1 didn't.",
+            "link": format!("{APP}/learning/"),
+            "chk1_title": "#223 Cache the price lookup", "chk1_why": "reverted",
+            "chk1_note": "It was reverted after it merged.",
+            "chk1_link": format!("{APP}/runs/detail?id=r223"),
+            "chk2_title": "#214 Show the gift wrap option", "chk2_why": "held",
+        });
+        let r = relayed("reward_check", p.as_object().unwrap());
+        assert_eq!(
+            r.subject,
+            "Acme CoderHelm: weekly check: 11 of 12 changes were fine"
+        );
+        assert!(r.text.contains("#223 Cache the price lookup"));
+        assert!(!r.text.contains("gift wrap"));
+        assert!(r.text.contains("The other 11 checked were fine."));
+        assert!(get("reward_check").is_some());
+    }
+
+    #[test]
+    fn what_happened_reads_the_revert_from_its_event() {
+        let mut ev = RewardEvent::new(
+            "t1",
+            RewardKind::PrReverted,
+            crate::rewards::event::AGENT_CODER,
+            "2026-12-09T15:04:05Z",
+            "reverted#acme/web#223",
+        )
+        .with_repo("acme/web", 223)
+        .with_detail("PR #223 was reverted by #230");
+        ev.run_id = "r223".into();
+        let unit = crate::rewards::ledger::unit_of(&ev);
+        assert_eq!(
+            what_happened(&[ev.clone()], &unit),
+            ("Dec 9".to_string(), 230)
+        );
+        assert_eq!(what_happened(&[ev], "run:other"), (String::new(), 0));
     }
 
     #[test]
     fn no_storage_key_or_timestamp_can_reach_an_email() {
-        let dirty = [
+        for t in [
             "review:REVIEW#CoderHelm/coderhelm-platform#001005#2026-12-06T22:27:49.548268808+00:00",
             "run:01HZ0000000000",
             "REVIEW#a/b#001005",
-        ];
-        for t in dirty {
-            let items = vec![item(1005, t, Finding::Held)];
+        ] {
+            let items = vec![item(1005, t, Finding::Reverted)];
             let (template, p) =
-                weekly("Acme", &drift(3), &Freeze::default(), false, &items, APP).unwrap();
-            let r = render_of(template, &p);
-            for part in [&r.subject, &r.text, &r.html] {
-                for bad in ["REVIEW#", "#00", "+00:00", "run:", ".548268808"] {
-                    assert!(!part.contains(bad), "{bad} in {part}");
+                weekly("Acme", &drift(3, 1), &Freeze::default(), false, &items, APP).unwrap();
+            for r in [relayed(template, &p), own(template, &p)] {
+                for part in [&r.subject, &r.text, &r.html] {
+                    for bad in ["REVIEW#", "#00", "+00:00", "run:01", ".548268808"] {
+                        assert!(!part.contains(bad), "{bad} in {part}");
+                    }
                 }
+                assert!(r.text.contains("Pull request #1005"));
             }
-            assert!(r.text.contains("Pull request #1005"));
         }
-        // And nothing says "not judged".
-        let items = vec![item(1, "A change", Finding::Held)];
-        let (template, p) =
-            weekly("Acme", &drift(1), &Freeze::default(), false, &items, APP).unwrap();
-        let r = render_of(template, &p);
-        assert!(!r.text.to_lowercase().contains("not judged"));
-        assert!(!r.text.contains("different family"));
     }
 
     #[test]
@@ -491,9 +617,9 @@ mod tests {
         ] {
             assert!(!is_pull_link(bad), "{bad}");
         }
-        let mut it = item(5, "A change", Finding::Held);
+        let mut it = item(5, "A change", Finding::Reverted);
         it.pull = "https://evil.example/x".into();
-        let (_, p) = weekly("Acme", &drift(1), &Freeze::default(), false, &[it], APP).unwrap();
+        let (_, p) = weekly("Acme", &drift(1, 1), &Freeze::default(), false, &[it], APP).unwrap();
         assert!(!p.contains_key("chk1_pull"));
     }
 }
