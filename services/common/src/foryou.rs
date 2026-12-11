@@ -1817,6 +1817,10 @@ pub struct Given {
     /// The Jira event that started its run arrived (the owner was credited
     /// once; a later edit by someone else isn't credited to them).
     pub started_at: i64,
+    /// What it waited for when it was given, to follow "Waiting for" ("ACME-9
+    /// to merge"): the page says it until the run is there to say it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub waits_for: String,
 }
 
 /// How long a give waits for its Jira event to credit the owner.
@@ -1862,6 +1866,25 @@ pub async fn put_given(
             "doc",
             AttributeValue::S(serde_json::to_string(g).map_err(|e| e.to_string())?),
         )
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
+/// Removes a give row: the ticket is no longer CoderHelm's.
+pub async fn delete_given(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    ticket: &str,
+) -> Result<(), String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    dynamo
+        .delete_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team.into()))
+        .key("sk", AttributeValue::S(give_sk(ticket)))
         .send()
         .await
         .map(|_| ())

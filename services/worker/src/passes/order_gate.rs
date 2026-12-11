@@ -13,9 +13,7 @@
 //! holds the run and says so. A failure to read the rules at all holds
 //! nothing: CoderHelm's own trouble never stops a person's ticket.
 
-use std::collections::HashMap;
-
-use common::course_state::{self, Compare, DynamoFacts, Facts};
+use common::course_state::{self, Compare, DynamoFacts};
 use common::order_rules::{self, Blocker, Ctx, DynamoRules, Gate, ItemState, RuleStore};
 use tracing::warn;
 
@@ -79,27 +77,12 @@ pub async fn start_blockers(
             return Vec::new();
         }
     };
-    let gating = |r: &order_rules::Rule| {
-        r.binding
-            && r.subject_key == subject
-            && matches!(
-                r.kind,
-                common::course_model::RuleKind::StartAfter
-                    | common::course_model::RuleKind::AfterSprintOut
-            )
-            && !matches!(
-                r.source,
-                order_rules::Source::Plan | order_rules::Source::ChangeWait
-            )
-    };
-    if !all.iter().any(gating) {
+    if !all
+        .iter()
+        .any(|r| r.subject_key == subject && order_rules::holds_start(r))
+    {
         return Vec::new();
     }
-    let f = facts(state);
-    let now = chrono::Utc::now().timestamp();
-    let snap = f.sprint(team_id).await.ok().flatten().unwrap_or_default();
-    let sprint: Option<Vec<String>> = snap.fresh_keys(now).map(<[String]>::to_vec);
-    let keys = course_state::keys_to_read(&all, &subject, sprint.as_deref().unwrap_or(&[]));
     let github = GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
@@ -107,20 +90,16 @@ pub async fn start_blockers(
         &state.http,
     )
     .ok();
-    let cmp = GithubCompare(github.as_ref());
-    let states: HashMap<String, ItemState> =
-        course_state::states_for(&f, &cmp, team_id, &keys, &snap.done).await;
-    let state_of = |k: &str| {
-        states
-            .get(k)
-            .cloned()
-            .unwrap_or_else(|| ItemState::unknown("it wasn't read"))
-    };
-    let ctx = Ctx {
-        state_of: &state_of,
-        sprint: sprint.as_deref(),
-    };
-    order_rules::blockers(&all, &subject, Gate::Start, &ctx)
+    let now = chrono::Utc::now().timestamp();
+    course_state::start_blockers(
+        &facts(state),
+        &GithubCompare(github.as_ref()),
+        team_id,
+        &all,
+        &subject,
+        now,
+    )
+    .await
 }
 
 /// What the ticket and the run page say about a wait on order rules.
@@ -131,6 +110,16 @@ pub fn wait_line(blockers: &[Blocker]) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!("{what}. CoderHelm starts this run by itself when that holds.")
+}
+
+/// What the pages say after "Waiting for": "ACME-9 to merge and ACME-7 to
+/// reach staging".
+pub fn waits_for(blockers: &[Blocker]) -> String {
+    blockers
+        .iter()
+        .map(|b| b.waits_for.clone())
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// A fresh run whose ticket has binding rules not yet met waits (true: the
@@ -151,6 +140,7 @@ pub async fn hold(
         since: chrono::Utc::now().to_rfc3339(),
         rule_id: first.rule_id.clone(),
         line: wait_line(&held),
+        waits_for: waits_for(&held),
         ..Default::default()
     };
     // A wait that could not be written is no wait: the run starts normally

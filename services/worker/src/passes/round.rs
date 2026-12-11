@@ -511,6 +511,28 @@ pub(crate) fn changed_from_compare(compare: &serde_json::Value) -> Vec<Changed> 
         .unwrap_or_default()
 }
 
+/// Every file the round changes: what this step wrote (`wrote`) and what
+/// the earlier steps of it left on the WIP branch since `base_sha`.
+pub(crate) async fn round_files(
+    pr: &Pr<'_>,
+    wip: &str,
+    base_sha: &str,
+    wrote: &[String],
+) -> Vec<String> {
+    let mut files = wrote.to_vec();
+    if wip.is_empty() || base_sha.is_empty() {
+        return files;
+    }
+    if let Ok(compare) = pr.github.get_diff(pr.owner, pr.repo, base_sha, wip).await {
+        for c in changed_from_compare(&compare) {
+            if !files.contains(&c.path) {
+                files.push(c.path);
+            }
+        }
+    }
+    files
+}
+
 /// Files the pull request changed since the round started (someone else's
 /// push) that the round changed too: landing would overwrite them.
 pub(crate) fn overlap(ours: &[Changed], theirs: &[String]) -> Vec<String> {

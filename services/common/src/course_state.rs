@@ -429,6 +429,41 @@ pub fn keys_to_read(
     out
 }
 
+/// The rules that hold `subject`'s first run back now, judged from the team's
+/// facts. The one judgment the worker's gate and the dashboard's give ask, so
+/// what a person is told at the give is what the run does.
+pub async fn start_blockers(
+    facts: &dyn Facts,
+    cmp: &dyn Compare,
+    team: &str,
+    rules: &[crate::order_rules::Rule],
+    subject: &str,
+    now: i64,
+) -> Vec<crate::order_rules::Blocker> {
+    use crate::order_rules::{blockers, holds_start, Ctx, Gate};
+    if !rules
+        .iter()
+        .any(|r| r.subject_key == subject && holds_start(r))
+    {
+        return Vec::new();
+    }
+    let snap = facts.sprint(team).await.ok().flatten().unwrap_or_default();
+    let sprint: Option<Vec<String>> = snap.fresh_keys(now).map(<[String]>::to_vec);
+    let keys = keys_to_read(rules, subject, sprint.as_deref().unwrap_or(&[]));
+    let states = states_for(facts, cmp, team, &keys, &snap.done).await;
+    let state_of = |k: &str| {
+        states
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| ItemState::unknown("it wasn't read"))
+    };
+    let ctx = Ctx {
+        state_of: &state_of,
+        sprint: sprint.as_deref(),
+    };
+    blockers(rules, subject, Gate::Start, &ctx)
+}
+
 // ── Storage ─────────────────────────────────────────────────────────────────
 
 fn s(v: &str) -> AttributeValue {

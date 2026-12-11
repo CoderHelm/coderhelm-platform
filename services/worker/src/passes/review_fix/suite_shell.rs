@@ -642,11 +642,16 @@ pub fn simplest_command(files: &[(String, String)]) -> Option<String> {
         }
     }
     if let Some(p) = has("package.json") {
-        let v: serde_json::Value = serde_json::from_str(p).unwrap_or_default();
-        if let Some(t) = v["scripts"]["test"].as_str() {
-            if !t.contains("no test specified") {
-                return Some("npm test".into());
+        // Never a browser suite (`common::browser_suite`): CI runs it.
+        use common::browser_suite::{part_command, suite_of, Suite};
+        match suite_of("", p) {
+            Suite::Unit { name, .. } if name == "test" => return Some("npm test".into()),
+            Suite::Unit { name, .. } => return Some(format!("npm run {name}")),
+            Suite::Parts(parts) => {
+                let cmd: Vec<String> = parts.iter().map(|p| part_command("npm", p)).collect();
+                return Some(cmd.join(" && "));
             }
+            Suite::Browser | Suite::None => {}
         }
     }
     let pytest = has("pytest.ini").is_some()

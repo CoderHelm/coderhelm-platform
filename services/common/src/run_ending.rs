@@ -94,6 +94,8 @@ pub struct Tried {
     pub rounds: u32,
     /// Fixes pushed.
     pub pushed: u32,
+    /// The last fix was made and not pushed: its own checks hold it.
+    pub held: bool,
     /// The steps taken, each in a few words.
     pub steps: Vec<String>,
 }
@@ -105,10 +107,11 @@ impl Tried {
         let mut parts = Vec::new();
         if self.rounds > 0 {
             parts.push(format!(
-                "{} fix round{} ({} pushed)",
+                "{} fix round{} ({} pushed{})",
                 self.rounds,
                 if self.rounds == 1 { "" } else { "s" },
-                self.pushed
+                self.pushed,
+                if self.held { ", the last fix held" } else { "" }
             ));
         }
         if self.retries > 0 {

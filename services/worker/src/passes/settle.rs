@@ -541,7 +541,10 @@ impl Record {
         self.failing = if self.failed().is_empty() {
             String::new()
         } else {
-            common::tail_str(output.trim(), 3000).to_string()
+            // From the first failing step's header: a suite's failures and
+            // their errors come before the end of its output.
+            let from = output.find("--- ").map_or(output, |i| &output[i..]);
+            common::head_tail_str(from.trim(), 6000).to_string()
         };
     }
 
@@ -579,8 +582,7 @@ impl Record {
             evidence.sandbox = SandboxRecord {
                 ran: kinds(&self.ran),
                 passed: kinds(&self.passed),
-                failure: None,
-                refused_for_time: false,
+                ..Default::default()
             };
         }
         evidence.audits = self.audits.clone();

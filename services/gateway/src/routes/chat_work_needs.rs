@@ -1441,6 +1441,8 @@ impl Store for Dynamo<'_> {
                 "error_message",
                 "error",
                 common::run_questions::FIELD_QUESTIONS,
+                // What a waiting run waits for.
+                common::change_wait::FIELD,
             ])
             .collect();
         let names: std::collections::HashMap<String, String> = attrs

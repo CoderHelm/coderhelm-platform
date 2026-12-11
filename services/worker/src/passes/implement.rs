@@ -71,6 +71,49 @@ fn extra_steps(
     steps
 }
 
+/// The red steps of a check run that were red the same way before the fix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Known {
+    /// For the coder: which, and that they are settled.
+    note: String,
+    /// Every red step that could hold the fix is one of them.
+    settled: bool,
+}
+
+/// Reads [`Known`] from the comparison runs the run already has.
+fn known_before(
+    record: &super::proof::SandboxRecord,
+    seen: &common::whose_failure::Seen,
+    held: &super::held_fix::HeldFix,
+) -> Known {
+    use common::whose_failure::{before_line, whose, Whose};
+    let holding = record.holding();
+    let lines: Vec<String> = holding
+        .iter()
+        .filter(|s| {
+            whose(
+                &s.run,
+                seen.before(&s.run.cmd),
+                &held.asked,
+                held.asked_known,
+            ) == Whose::Before
+        })
+        .map(|s| format!("- {}", before_line(&s.run)))
+        .collect();
+    if lines.is_empty() {
+        return Known::default();
+    }
+    Known {
+        settled: lines.len() == holding.len(),
+        note: format!(
+            "Settled, and not this change's: CoderHelm ran these on the code before this fix and \
+             they failed the same way. Don't change code for them and don't call run_checks \
+             again for them; they don't hold the fix, and CI decides.\n{}",
+            lines.join("\n")
+        ),
+    }
+}
+
 /// What run_checks tells the agent: the verdict, each command that ran with
 /// its result, why the full test suite didn't run, then the real output.
 fn checks_report(
@@ -915,6 +958,7 @@ pub async fn run(
     let executor = CombinedWriteToolExecutor {
         write_executor: WriteToolExecutor {
             github,
+            team_id: msg.team_id.clone(),
             owner: msg.repo_owner.clone(),
             repo: msg.repo_name.clone(),
             branch: branch.to_string(),
@@ -972,6 +1016,55 @@ pub async fn run(
         script_runs: std::sync::atomic::AtomicUsize::new(0),
         description,
     };
+
+    // A CI fix round's facts (`held_fix`): what CI reported, and a fix the
+    // last step left waiting for a comparison it had no time to run. That
+    // runs first, and a fix it clears goes to the push gate as it is, with
+    // no model call.
+    let ci_fix = match run_id {
+        Some(rid) if round_for.is_ci_fix() && common::run_round::pr_branch_of(branch).is_some() => {
+            let here = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            Some(super::held_fix::load(state, &msg.team_id, rid).await).filter(|h| h.repo == here)
+        }
+        _ => None,
+    };
+    if let Some(held) = &ci_fix {
+        if let Some(waiting) = held.waiting.clone() {
+            let head = github
+                .get_ref(&msg.repo_owner, &msg.repo_name, branch)
+                .await
+                .unwrap_or_default();
+            if !head.is_empty() && head == waiting.head {
+                let mut sandbox = waiting.sandbox;
+                executor
+                    .write_executor
+                    .compare_with_before(&mut sandbox, held)
+                    .await;
+                if sandbox.holding().is_empty() {
+                    tracing::info!(
+                        run_id,
+                        "The held fix's red checks were red before it: it goes to the push gate"
+                    );
+                    return Ok(ImplementResult {
+                        files_modified: Vec::new(),
+                        timed_out: false,
+                        conversation_log: Vec::new(),
+                        evidence: super::proof::RunEvidence {
+                            notes: waiting.notes,
+                            checks: waiting.checks,
+                            sandbox,
+                            ..Default::default()
+                        },
+                        writes: Default::default(),
+                        outside_plan: Vec::new(),
+                        refused: Vec::new(),
+                        owed: Vec::new(),
+                        description_rebuild: false,
+                    });
+                }
+            }
+        }
+    }
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
@@ -1388,6 +1481,16 @@ pub async fn run(
             .unchecked
             .load(std::sync::atomic::Ordering::SeqCst),
     );
+    // Whose a CI fix's red checks are, decided before the push gate reads
+    // them (`common::whose_failure`).
+    if let Some(held) = &ci_fix {
+        if !timed_out && !sandbox.refused_for_time {
+            executor
+                .write_executor
+                .compare_with_before(&mut sandbox, held)
+                .await;
+        }
+    }
     let ci_gates = super::checks::kinds_from(&ci);
     let writes = std::mem::take(&mut *executor.write_executor.writes.lock().unwrap());
     // The edits outside the plan's files the round made, with why: the
@@ -2171,6 +2274,7 @@ pub(crate) fn is_protected_path(path: &str) -> bool {
 
 struct WriteToolExecutor<'a> {
     github: &'a GitHubClient,
+    team_id: String,
     owner: String,
     repo: String,
     branch: String,
@@ -3786,17 +3890,18 @@ impl<'a> WriteToolExecutor<'a> {
         .unwrap_or_default();
         // The owning packages' own scripts run the touched tests and, when
         // code changed, their unit suite (`push_checks::merge_steps`).
-        let steps = super::push_checks::merge_steps(
-            check_steps(&plan, &self.ci_steps),
-            super::push_checks::package_steps(
-                self.github,
-                &self.owner,
-                &self.repo,
-                &self.branch,
-                &changed,
-            )
-            .await,
-        );
+        let package = super::push_checks::package_steps(
+            self.github,
+            &self.owner,
+            &self.repo,
+            &self.branch,
+            &changed,
+        )
+        .await;
+        // What a browser suite covers is CI's, whatever else runs here.
+        self.sandbox_record.lock().unwrap().browser = package.browser.clone();
+        let steps =
+            super::push_checks::merge_steps(check_steps(&plan, &self.ci_steps), package.steps);
         if steps.is_empty() {
             note(LogOutcome::soft_fail(
                 "not run: nothing the branch changes is in a package to check",
@@ -3857,11 +3962,15 @@ impl<'a> WriteToolExecutor<'a> {
                 let lines = judged.lines(&steps);
                 let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
                 record.failure = judged.unchecked_reason();
+                record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
+                record.browser = package.browser;
+                let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
                 // Lint is reported, not part of it: a lint-config quirk in the
-                // sandbox must not force a remediation pass.
-                let passed = !judged.failed;
+                // sandbox must not force a remediation pass. Neither is a
+                // step known to be red the same way before the change.
+                let passed = !judged.failed || known.settled;
                 self.last_checks_passed
                     .store(passed, std::sync::atomic::Ordering::SeqCst);
                 *self.check_results.lock().unwrap() = lines.clone();
@@ -3872,6 +3981,9 @@ impl<'a> WriteToolExecutor<'a> {
                     !steps.iter().any(|s| s.kinds.contains(&CheckKind::Tests)),
                     &o.output,
                 );
+                if !known.note.is_empty() {
+                    report = format!("{}\n\n{report}", known.note);
+                }
                 if let Some(own) =
                     super::check_plan::own_note(&judged.own, &mut self.own_told.lock().unwrap())
                 {
@@ -3929,6 +4041,122 @@ impl<'a> WriteToolExecutor<'a> {
         }
     }
 
+    /// Keeps a check run's steps on the run with the tree they ran on, and
+    /// says which red ones were red the same way on the code before a fix
+    /// (`common::whose_failure`).
+    async fn remember(&self, run_id: &str, record: &super::proof::SandboxRecord) -> Known {
+        let tree = self
+            .github
+            .get_tree_sha(&self.owner, &self.repo, &self.branch)
+            .await
+            .unwrap_or_default();
+        let runs: Vec<_> = record.steps.iter().map(|s| s.run.clone()).collect();
+        let seen =
+            super::held_fix::record_steps(self.state, &self.team_id, run_id, &tree, false, &runs)
+                .await;
+        if record.holding().is_empty() {
+            return Known::default();
+        }
+        let held = super::held_fix::load(self.state, &self.team_id, run_id).await;
+        known_before(record, &seen, &held)
+    }
+
+    /// The red steps of a CI fix compared with the code before it: what the
+    /// run already has from that tree, else those steps run there once. A
+    /// step too short for that build leaves it owed (`compare_owed`).
+    async fn compare_with_before(
+        &self,
+        record: &mut super::proof::SandboxRecord,
+        held: &super::held_fix::HeldFix,
+    ) {
+        record.compare_owed = false;
+        let (Some(sandbox), Some(run_id), Some(pr_branch)) = (
+            &self.sandbox,
+            &self.run_id,
+            common::run_round::pr_branch_of(&self.branch),
+        ) else {
+            return;
+        };
+        if record.holding().is_empty() {
+            return;
+        }
+        let Ok(tree) = self
+            .github
+            .get_tree_sha(&self.owner, &self.repo, pr_branch)
+            .await
+        else {
+            return;
+        };
+        let seen = super::held_fix::seen(self.state, &self.team_id, run_id).await;
+        let red = super::push_checks::compare(record, &seen, &tree, held);
+        if red.is_empty() {
+            return;
+        }
+        // Only when the comparison could change the answer: every step that
+        // holds the fix is one still to compare.
+        if red.len() < record.holding().len() {
+            return;
+        }
+        if !sandbox.has_time(self.deadline) {
+            record.compare_owed = true;
+            return;
+        }
+        let steps = super::push_checks::compare_steps(record, &red);
+        match self.run_on(sandbox, run_id, pr_branch, &steps).await {
+            Ok(runs) => {
+                let seen = super::held_fix::record_steps(
+                    self.state,
+                    &self.team_id,
+                    run_id,
+                    &tree,
+                    true,
+                    &runs,
+                )
+                .await;
+                super::push_checks::compare(record, &seen, &tree, held);
+            }
+            Err(e) => {
+                warn!(run_id, error = %e, "Could not run the red checks on the code before the fix");
+            }
+        }
+    }
+
+    /// `steps` run on `git_ref`, each that reported a result.
+    async fn run_on(
+        &self,
+        sandbox: &crate::clients::sandbox::SandboxClient<'_>,
+        run_id: &str,
+        git_ref: &str,
+        steps: &[super::checks::Step],
+    ) -> Result<Vec<common::whose_failure::StepRun>, Box<dyn std::error::Error + Send + Sync>> {
+        let head = self
+            .github
+            .get_ref(&self.owner, &self.repo, git_ref)
+            .await?;
+        let source = sandbox
+            .ensure_source(run_id, &head, || {
+                self.github.download_tarball(&self.owner, &self.repo, &head)
+            })
+            .await?;
+        let o = sandbox
+            .run_checks(
+                &source,
+                &super::checks::script(steps),
+                self.node_version.as_deref(),
+                self.terraform_version.as_deref(),
+                self.deadline,
+            )
+            .await?;
+        if !o.ran {
+            return Err(o.reason.into());
+        }
+        let judged = super::check_plan::judge(&Default::default(), steps, &[], &o.output);
+        Ok(super::check_plan::step_runs(steps, &judged, &o.output)
+            .into_iter()
+            .map(|s| s.run)
+            .collect())
+    }
+
     /// Records that the sandbox gave no result and why (`n` builds in a row
     /// when counted), as the run's check results: each step with no result,
     /// then the reason, which the proof check and the PR name.
@@ -3944,8 +4172,10 @@ impl<'a> WriteToolExecutor<'a> {
             .collect();
         lines.push(format!("- sandbox: no result, {reason}"));
         *self.check_results.lock().unwrap() = lines;
-        *self.sandbox_record.lock().unwrap() = super::proof::SandboxRecord {
+        let mut record = self.sandbox_record.lock().unwrap();
+        *record = super::proof::SandboxRecord {
             failure: Some(reason),
+            browser: std::mem::take(&mut record.browser),
             ..Default::default()
         };
     }
