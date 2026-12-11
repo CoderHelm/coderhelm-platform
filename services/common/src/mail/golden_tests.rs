@@ -14,65 +14,76 @@ const APP: &str = "https://helm.example.org";
 const HOST: &str = "helm.example.org";
 const RELAY_FROM: &str = "notifications@notify.coderhelm.com";
 
-/// The weekly check of credited results as the worker builds it: every
-/// result held up, or one was reverted, with or without budgets held.
-fn reward_case(one_failed: bool, frozen: bool) -> Value {
+/// The weekly check as the worker builds it: one change reverted, several
+/// that went wrong, or a hold on budgets starting.
+fn reward_case(kind: &str) -> Value {
     use crate::rewards::audit::Drift;
     use crate::rewards::audit_mail::{weekly, Finding, Item};
     use crate::rewards::earned::Freeze;
-    let it = |pr: u64, title: &str, agent: &str, finding| Item {
-        agent: agent.into(),
+    let it = |pr: u64, title: &str, agent: &str, finding, by| Item {
+        agent: String::from(agent),
         repo: "acme/web".into(),
         pr,
         title: title.into(),
-        page: if agent == "reviewer" {
-            format!("{APP}/reviewer/pr?repo=acme/web&pr={pr}")
-        } else {
-            format!("{APP}/runs/detail?id=r{pr}")
-        },
+        page: format!("{APP}/runs/detail?id=r{pr}"),
         pull: format!("https://github.com/acme/web/pull/{pr}"),
         finding,
+        when: "Dec 9".into(),
+        by,
     };
     let mut items = vec![
+        it(
+            223,
+            "Cache the price lookup for a minute",
+            "coder",
+            Finding::Reverted,
+            230,
+        ),
         it(
             214,
             "Show the gift wrap option at checkout",
             "coder",
             Finding::Held,
-        ),
-        it(
-            219,
-            "Retry the webhook send on a timeout",
-            "reviewer",
-            Finding::Held,
+            0,
         ),
     ];
     let mut d = Drift {
         judged: 12,
         disagreed: 0,
         outranked: 0,
-        contradicted: 0,
+        contradicted: 1,
         checked: 12,
         rate: 0.0,
         lower: 0.0,
     };
-    if one_failed {
-        items.insert(
+    if kind != "one" {
+        items.push(it(
+            219,
+            "Retry the warehouse stock sync after a timeout",
+            "coder",
+            Finding::Incident,
             0,
-            it(
-                223,
-                "Cache the price lookup for a minute",
-                "coder",
-                Finding::Reverted,
-            ),
-        );
-        d.contradicted = if frozen { 9 } else { 1 };
-        d.checked = if frozen { 24 } else { 12 };
+        ));
+        items.push(it(
+            208,
+            "Round the paperback price once",
+            "coder",
+            Finding::Disagreed,
+            0,
+        ));
+        d.contradicted = 2;
+        d.disagreed = 1;
+        d.checked = 14;
+    }
+    let frozen = kind == "frozen";
+    if frozen {
+        d.contradicted = 8;
+        d.checked = 24;
     }
     let freeze = if frozen {
         Freeze {
             frozen: true,
-            reason: "9 of 24 independently checked results disagreed with the credit (at least 20% with 95% confidence; the tolerance is 25%)".into(),
+            reason: "9 of 24 independently checked results disagreed with the credit".into(),
             since: "2026-12-09T00:00:00Z".into(),
         }
     } else {
@@ -86,7 +97,7 @@ fn reward_case(one_failed: bool, frozen: bool) -> Value {
         &items,
         &format!("{APP}/learning/"),
     )
-    .expect("something was checked");
+    .expect("something went wrong");
     Value::Object(params)
 }
 
@@ -138,21 +149,21 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
-            "reward_check_all_held",
+            "reward_check_one_reverted",
             "reward_check",
-            reward_case(false, false),
+            reward_case("one"),
             Some("Acme"),
         ),
         (
-            "reward_check_some_contradicted",
+            "reward_check_several",
             "reward_check",
-            reward_case(true, false),
+            reward_case("several"),
             Some("Acme"),
         ),
         (
             "reward_frozen",
             "reward_frozen",
-            reward_case(true, true),
+            reward_case("frozen"),
             Some("Acme"),
         ),
         (
@@ -456,6 +467,21 @@ fn every_relayed_email_matches_its_golden_file() {
                 r.html
             );
             std::fs::write(std::path::Path::new(p).join(format!("{name}.html")), page).unwrap();
+            // As the install (or the hosted deployment) sends it itself.
+            let t = super::templates::get(template).unwrap();
+            let hosts = vec![HOST.to_string()];
+            let (t, v) = check(t.id, params.as_object().unwrap(), &hosts, false).unwrap();
+            let own = super::templates::render_own(t, &v, HOST, true);
+            let page = format!(
+                "<!-- {name} -->\n<div style=\"font:13px/1.5 Menlo,monospace;background:#f4f4f4;padding:12px 24px;border-bottom:1px solid #ddd\">From: CoderHelm<br>Subject: {}</div>\n{}",
+                escape(&own.subject),
+                own.html
+            );
+            std::fs::write(
+                std::path::Path::new(p).join(format!("{name}.own.html")),
+                page,
+            )
+            .unwrap();
         }
         let want = std::fs::read_to_string(&tp)
             .unwrap_or_else(|_| panic!("{name}: no golden file; run with UPDATE_GOLDEN=1"));

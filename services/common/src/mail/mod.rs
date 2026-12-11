@@ -100,8 +100,8 @@ pub const ESSENTIAL: &[EssentialEmail] = &[
     EssentialEmail { id: "team_invite", label: "Team invites", why: "The only way an invited person learns how to join." },
     EssentialEmail { id: "plugin_approval", label: "Plugin approval requests", why: "A named approver must approve a plugin draft before it publishes." },
     EssentialEmail { id: "knowledge_signin", label: "Knowledge source sign-in alerts", why: "Tells admins when a knowledge source stopped syncing and needs signing in again." },
-    EssentialEmail { id: "reward_check", label: "Weekly check of credited results", why: "Tells admins and owners how a random tenth of the week's credited results held up when read again by a separate Claude model in a clean context, as a list of the pull requests checked, each linked, with what was credited and what the check found. Never sent when nothing was checked." },
-    EssentialEmail { id: "reward_frozen", label: "Agent budgets held at their base", why: "Tells admins and owners when the independent check found credit and outcomes drifting apart, so every agent runs on its base budget until an admin lifts the hold or the check recovers." },
+    EssentialEmail { id: "reward_check", label: "A CoderHelm change went wrong", why: "Tells admins and owners when a change CoderHelm made was reverted, caused an incident or was closed as wrong: which one, what happened and what CoderHelm did about it. Never sent in a week where every change it checked was fine." },
+    EssentialEmail { id: "reward_frozen", label: "CoderHelm back on its standard budget", why: "Tells admins and owners when too many of CoderHelm's changes went wrong, so every agent works on its standard budget until fewer of its changes go wrong, or an admin lifts the hold." },
     EssentialEmail { id: "token_warning", label: "Token limit warnings", why: "Tells the team before work stops at the monthly limit, and when it does. Each person can turn these off." },
     EssentialEmail { id: "token_spend", label: "Token spend alerts", why: "Tells a team's admins within the hour when a feature spends far more than usual, or reaches its daily limit and pauses." },
     EssentialEmail { id: "support_update", label: "Support ticket updates", why: "Replies and status changes on tickets someone filed." },
@@ -404,6 +404,36 @@ pub async fn send(s: &Sender<'_>, mail: &Mail) -> Result<Route, SendError> {
     }
 }
 
+/// Emails that used to go out through SES as plain text, or from the old
+/// SES templates, and are written from their template instead, so every
+/// email looks the same whichever way it leaves.
+pub const OWN_FROM_TEMPLATE: &[&str] = &[
+    "team_invite",
+    "welcome",
+    "plugin_approval",
+    "knowledge_signin",
+    "skill_run_result",
+    "test_email",
+    "token_warning",
+    "token_limit_reached",
+    "token_spend",
+    "webhook_disabled",
+];
+
+/// The email as the install (or the hosted deployment) writes it itself,
+/// from its template and parameters; `None` when they don't pass the
+/// template's check.
+pub fn own_email(template: &str, params: &Map<String, Value>) -> Option<templates::Rendered> {
+    let host = crate::public_urls::host_of(crate::public_urls::app_url_from_env()).to_string();
+    let (t, v) = templates::check(template, params, std::slice::from_ref(&host), false).ok()?;
+    Some(templates::render_own(
+        t,
+        &v,
+        &host,
+        deployment() == Deployment::Hosted,
+    ))
+}
+
 async fn send_ses(s: &Sender<'_>, mail: &Mail) -> Result<(), SendError> {
     use aws_sdk_sesv2::types::{
         Body, Content, Destination, EmailContent, Message, MessageHeader, Template,
@@ -411,7 +441,20 @@ async fn send_ses(s: &Sender<'_>, mail: &Mail) -> Result<(), SendError> {
     if s.from.is_empty() {
         return Err(err("email_not_configured", "No sender address configured."));
     }
-    let content = match &mail.ses {
+    let own = OWN_FROM_TEMPLATE
+        .contains(&mail.template)
+        .then(|| own_email(mail.template, &mail.params))
+        .flatten()
+        .map(|r| SesBody::Simple {
+            subject: r.subject,
+            text: r.text,
+            html: Some(r.html),
+            headers: match &mail.ses {
+                SesBody::Simple { headers, .. } => headers.clone(),
+                SesBody::Template { .. } => vec![],
+            },
+        });
+    let content = match own.as_ref().unwrap_or(&mail.ses) {
         SesBody::Simple {
             subject,
             text,

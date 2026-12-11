@@ -1059,7 +1059,10 @@ async fn check_independently(
                 .first_sight(team, &format!("frozen#{}", decided.since))
                 .await
         {
-            email_admins(state, team, &decided, &d, &recent, true).await;
+            email_admins(state, team, &decided, &d, &recent, events, true).await;
+            // The hold's email lists the same changes: no second email this
+            // week for them.
+            let _ = st.first_sight(team, &format!("digest#{week}")).await;
         }
     }
     // The weekly sample, once a week, and only when something was checked and
@@ -1068,7 +1071,7 @@ async fn check_independently(
         && !recent.is_empty()
         && st.first_sight(team, &format!("digest#{week}")).await
     {
-        email_admins(state, team, &decided, &d, &recent, false).await;
+        email_admins(state, team, &decided, &d, &recent, events, false).await;
     }
 }
 
@@ -1124,7 +1127,10 @@ async fn item_of(
     team: &str,
     app: &str,
     r: &audit::Record,
+    events: &[RewardEvent],
 ) -> audit_mail::Item {
+    // When it was reverted, tied to an incident or closed, and by what.
+    let (when, by) = audit_mail::what_happened(events, &r.unit);
     use aws_sdk_dynamodb::types::AttributeValue as Av;
     let pr = r.pull_number();
     let (mut title, mut page) = (String::new(), String::new());
@@ -1182,18 +1188,21 @@ async fn item_of(
             String::new()
         },
         finding: audit_mail::finding_of(r),
+        when,
+        by,
     }
 }
 
-/// Mails the admins the check of credited results as the standard
-/// CoderHelm email (`reward_check`, or `reward_frozen` when drift holds
-/// budgets). Nothing is built when nothing was checked.
+/// Mails the admins what went wrong as the standard CoderHelm email
+/// (`reward_check`, or `reward_frozen` when a hold on budgets starts).
+/// Nothing is built when nothing went wrong.
 async fn email_admins(
     state: &WorkerState,
     team: &str,
     freeze: &earned::Freeze,
     d: &audit::Drift,
     recent: &[audit::Record],
+    events: &[RewardEvent],
     hold_starts: bool,
 ) {
     let app = common::public_urls::app_url(&state.config.stage);
@@ -1204,12 +1213,14 @@ async fn email_admins(
         .filter(|r| r.judge_agrees.is_some() || r.outcome_checked || r.outcome_contradicts)
         .cloned()
         .collect();
+    // Only what went wrong is named: the email counts the rest.
     let mut items = Vec::new();
     for r in audit::weekly_sample(&checked)
         .iter()
+        .filter(|r| audit_mail::finding_of(r).went_wrong())
         .take(common::mail::templates::CHECK_MAX)
     {
-        items.push(item_of(state, team, app, r).await);
+        items.push(item_of(state, team, app, r, events).await);
     }
     let team_name = match super::weekly_summary::team_name(state, team).await {
         n if n.trim().is_empty() => "Your team".to_string(),
@@ -1235,7 +1246,10 @@ async fn email_admins(
         );
         return;
     };
-    let email = common::mail::templates::render(t, &v, &host, None, None);
+    // The install's (or the hosted deployment's) own email: its subject may
+    // name the change; the relay writes its own from the same values.
+    let hosted = common::mail::deployment() == common::mail::Deployment::Hosted;
+    let email = common::mail::templates::render_own(t, &v, &host, hosted);
     for to in admin_emails(state, team).await {
         let mail = common::mail::Mail {
             kind: template.into(),

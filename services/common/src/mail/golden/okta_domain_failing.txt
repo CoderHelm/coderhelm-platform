@@ -7,8 +7,6 @@ The DNS record that proves one of your team's Okta email domains is gone.
 
 Okta sign-in is required, so CoderHelm keeps the domain until November 28, 2026 and people can still sign in. Add the TXT record back, then choose Verify domains in Settings, Sign-in rules. If it is still gone then, the domain is released.
 
-Kept until: November 28, 2026
-
 Open Sign-in rules: https://helm.example.org/settings/sign-in/
 
 --

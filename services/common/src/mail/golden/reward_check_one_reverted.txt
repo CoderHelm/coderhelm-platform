@@ -1,0 +1,19 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: a change was reverted (#223)
+
+A change was reverted
+Acme Books
+
+#223 Cache the price lookup for a minute (Reverted)
+acme/web
+Reverted on Dec 9 by #230.
+CoderHelm counted it against itself and lowered its own budget for this kind of change. It will learn from the revert.
+On GitHub: https://github.com/acme/web/pull/223
+
+The other 11 checked were fine.
+
+Open the run: https://helm.example.org/runs/detail?id=r223
+
+--
+You get this because you're an admin of Acme Books. It comes only when a change CoderHelm made went wrong.
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

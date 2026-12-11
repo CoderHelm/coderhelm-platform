@@ -5,8 +5,6 @@ A knowledge source needs signing in again
 
 CoderHelm can't read the Engineering wiki knowledge source any more, so it stopped syncing. Work goes on without what it holds until someone signs in again.
 
-Source: Engineering wiki
-
 What went wrong:
 > The sign-in expired on 2026-10-30.
 

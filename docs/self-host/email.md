@@ -16,8 +16,8 @@ A self-hosted install sends the emails it needs, and nothing else until you turn
 | Team invites | Essential | The only way an invited person learns how to join. |
 | Plugin approval requests | Essential | A named approver must approve a plugin draft before it publishes. |
 | Knowledge source sign-in alerts | Essential | Tells admins a knowledge source stopped syncing. |
-| Weekly check of credited results | Essential | Tells admins how a random tenth of credited results held up when read again by a separate Claude model in a clean context, listing each pull request checked with links and what was found. It is not sent in a week when nothing was checked. |
-| Agent budgets held at their base | Essential | Tells admins that every agent runs on its base budget because credit and outcomes drifted apart. |
+| A CoderHelm change went wrong | Essential | Tells admins when a change CoderHelm made was reverted, caused an incident or was closed as wrong: which change, what happened and what CoderHelm did about it. At most once a week, and never in a week when every change it checked was fine. |
+| CoderHelm back on its standard budget | Essential | Tells admins when too many of CoderHelm's changes went wrong, so every agent works on its standard budget until fewer go wrong or an admin lifts the hold. That week's check comes in the same email. |
 | Token limit warnings | Essential | Tells the team at 80% and 95% of a monthly limit, once each a month, with the day it runs out at this pace, and when it is reached. Runs that reach it pause and go on by themselves. Each person can turn these off. |
 | Support ticket updates | Essential | Replies and status changes on tickets someone filed. |
 | Webhook endpoint turned off | Essential | Tells a team's admins when CoderHelm stopped sending to an endpoint that failed for days. |

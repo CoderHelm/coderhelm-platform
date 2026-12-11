@@ -5,8 +5,6 @@ A webhook endpoint was turned off after 3 days of failures
 
 Every delivery to one of your team's webhook endpoints failed for 3 days, so CoderHelm stopped sending to it.
 
-Failing for: 3 days
-
 Open Settings, Webhooks to see the endpoint's last errors. Fix the receiving side, turn the endpoint back on, then replay what it missed.
 
 Open Webhooks: https://helm.example.org/settings/webhooks/
