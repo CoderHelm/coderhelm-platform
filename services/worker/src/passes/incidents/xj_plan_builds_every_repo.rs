@@ -253,6 +253,7 @@ fn only_a_typed_person_only_reason_defers() {
         &[],
         &[],
         &[(ITEM.into(), "every approach taken".into())],
+        &[],
     );
     assert!(own.is_err());
     // A "reason" that is no person-gate reason: never deferred.
@@ -263,7 +264,14 @@ fn only_a_typed_person_only_reason_defers() {
             what: String::new(),
         },
     );
-    assert!(typed_settle(&untyped, &[(ITEM.into(), "no progress".into())], &[], &[]).is_err());
+    assert!(typed_settle(
+        &untyped,
+        &[(ITEM.into(), "no progress".into())],
+        &[],
+        &[],
+        &[]
+    )
+    .is_err());
     // A credential only a person holds: deferred, typed and named.
     let typed = ledger_with(
         ITEM,
@@ -272,7 +280,7 @@ fn only_a_typed_person_only_reason_defers() {
             what: "Add the STOCK_FEED_TOKEN secret in the API repository's settings".into(),
         },
     );
-    let lines = typed_settle(&typed, &[(ITEM.into(), "credential".into())], &[], &[]).unwrap();
+    let lines = typed_settle(&typed, &[(ITEM.into(), "credential".into())], &[], &[], &[]).unwrap();
     assert!(lines[0].contains("STOCK_FEED_TOKEN"), "{lines:?}");
 }
 

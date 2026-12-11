@@ -72,7 +72,12 @@ fn the_own_review_requests_changes_and_lists_every_non_optional_finding() {
     );
     // On its own PR they are the run's to fix, listed at the top.
     let open = own_review::required(&findings, &[]);
-    assert_eq!(open.len(), 3);
+    assert_eq!(
+        open.len(),
+        2,
+        "the should-fix note is listed, never a round"
+    );
+    assert_eq!(own_review::open_items(&findings).len(), 1);
     let body = completeness::with_section(
         "## Summary\nKeeps the prices current.\n\n## Changes\n- The merge.\n",
         Section::OpenFindings,
@@ -137,8 +142,7 @@ fn the_review_posts_never_approve_with_a_blocker_and_arms_nothing_on_open_findin
 
 #[test]
 fn the_run_fixes_them_in_rounds_and_never_defers_by_a_count_of_rounds() {
-    use crate::passes::own_review_ledger::{Approach, Ledger, Plan};
-    use crate::passes::supervisor::Rung;
+    use crate::passes::own_review_ledger::{Ledger, Plan};
     let resume = include_str!("../resume.rs");
     // A review with open own findings fails the run's review: a fix round
     // follows, never ready_or_prove.
@@ -157,36 +161,18 @@ fn the_run_fixes_them_in_rounds_and_never_defers_by_a_count_of_rounds() {
     l.start_round(&three);
     l.end_round(vec![], "");
     l.observe(&open, "");
-    // The same two open after an honest round: each climbs its own ladder,
-    // one finding at a time, past the old cap of two.
-    for item in &open {
-        for rung in [
-            Rung::Narrow,
-            Rung::SwitchTools,
-            Rung::Resplit,
-            Rung::Escalate,
-        ] {
-            match l.decide(&open, 0.0, 200.0) {
-                Plan::Round {
-                    focus, approach, ..
-                } => {
-                    assert_eq!(approach, Approach::Ladder(rung));
-                    assert_eq!(&focus, &vec![item.clone()]);
-                    l.start_round(&focus);
-                    l.end_round(vec![], "");
-                }
-                other => panic!("{other:?}"),
-            }
-            l.observe(&open, "");
-        }
-    }
-    // Every approach taken and no reason only a person can give: never
-    // deferred, never "completed".
+    // The same two open, unchanged after an honest round: no round runs on
+    // the same finding set again. They are kept open for the reviewer,
+    // never deferred to a person.
     match l.decide(&open, 0.0, 200.0) {
-        Plan::Unfixed { why } => end.said(why),
+        Plan::Settle { kept, deferred, .. } => {
+            assert!(deferred.is_empty());
+            assert_eq!(kept.len(), 2);
+            end.said(kept[0].1.clone());
+        }
         other => panic!("{other:?}"),
     }
-    assert!(end.says("every approach"));
+    assert!(end.says("changed nothing the review could see"));
     assert!(!end.says("deferred"));
     // Nothing open: ready.
     assert_eq!(l.decide(&[], 0.0, 200.0), Plan::Ready);

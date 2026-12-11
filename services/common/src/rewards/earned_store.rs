@@ -281,6 +281,17 @@ pub fn usd_per_token_observed(
     None
 }
 
+/// What one unit of an agent's work usually costs the team, in dollars: the
+/// mean of the units that settled with value, across its repositories and
+/// kinds of work (cached reads included). `None` under three such units.
+pub fn usual_usd(rows: &[StatRow], agent: &str) -> Option<f64> {
+    let (n, usd) = rows
+        .iter()
+        .filter(|r| r.agent == agent && r.good > 0 && r.good_usd > 0.0)
+        .fold((0u64, 0.0f64), |(n, u), r| (n + r.good, u + r.good_usd));
+    (n >= 3).then(|| usd / n as f64)
+}
+
 /// Everything the other strategies of an agent have done, as one record: the
 /// reference a strategy's budget factor is read against.
 pub fn rest_of(cands: &[Candidate], key: &str) -> Stats {

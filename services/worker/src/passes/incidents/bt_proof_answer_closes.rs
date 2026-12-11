@@ -71,7 +71,7 @@ fn a_check_cut_short_by_time_is_resumed_never_blocked() {
     l.observe(&open, "");
     // Round after round cut short by the step's time: past the block cap,
     // the finding still gets a fresh round, never a hand-back.
-    for n in 1..=ledger::MAX_BLOCKED + 1 {
+    for n in 1..ledger::MAX_CUT_SHORT {
         let Plan::Round { focus, .. } = l.decide(&open, 0.0, 200.0) else {
             panic!("round {n}: another round, not an ending");
         };
@@ -203,20 +203,22 @@ fn what_is_left_after_every_approach_is_a_note_on_a_ready_pull_request() {
         l.end_round(vec![], "Tried.");
         l.observe(&open, "");
     }
-    let Plan::Unfixed { why } = l.decide(&open, 0.0, 200.0) else {
-        panic!("every approach taken");
+    let Plan::Settle { kept, .. } = l.decide(&open, 0.0, 200.0) else {
+        panic!("kept open after its round");
     };
-    // CoderHelm's limit: never "completed" over it and never deferred; the
-    // run stops naming what its review asks (never a person's wait).
+    let why = kept[0].1.clone();
+    // Kept open for the reviewer: the rounds end, never another one on the
+    // same finding.
     assert!(matches!(
         ledger::completion(Some(("REQUEST_CHANGES", HEAD)), HEAD, &l),
-        Completion::Hold(_)
+        Completion::Complete
     ));
     l.note(&open, &why);
     let Plan::Settle {
         deferred,
         by_ticket,
         noted,
+        ..
     } = l.decide(&open, 0.0, 200.0)
     else {
         panic!("settled as a note");

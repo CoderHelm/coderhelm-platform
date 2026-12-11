@@ -964,6 +964,9 @@ pub async fn all_since(
         }
         start = page.last_evaluated_key().cloned();
         if start.is_none() || out.len() >= MAX_HISTORY_READ {
+            // Reverts and fixes, worked out from the rows on every read
+            // (nothing ever wrote them; `pr_rework`).
+            crate::pr_rework::fill(&mut out);
             return Ok(out);
         }
     }

@@ -4913,7 +4913,10 @@ async fn run_once(
     };
     let mut description_after = pr_body.to_string();
     if self_authored {
-        let section = super::own_review::section(&own_open);
+        // What doesn't hold the merge is listed for the reviewer under the
+        // findings, never a fix round (`own_review::open_items`).
+        let section =
+            super::own_review::section_with(&own_open, &super::own_review::open_items(&findings));
         // On the description as it is now, and only while this review's
         // head is still the pull request's: a copy read when the review
         // started would undo every write made since, and a review of a
@@ -7034,6 +7037,7 @@ pub(crate) fn settle_own_findings(
         }
         // Only through the typed hand-off (#930): see `untyped` below.
         Settled::Deferred { .. } => String::new(),
+        Settled::KeptOpen { why } => format!("Kept open for the reviewer: {why}."),
         Settled::Fixed | Settled::Noted { .. } => String::new(),
     };
     // A deferral whose reason doesn't type as a person-only one is no

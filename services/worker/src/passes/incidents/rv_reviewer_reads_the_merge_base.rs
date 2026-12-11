@@ -200,7 +200,8 @@ fn what_is_still_unobserved_the_reviewer_probes_and_decides_from_the_record() {
     )
     .unwrap();
     assert!(f.required.is_none() && !f.holds_merge());
-    assert_eq!(own_review::required(&[f], &[]).len(), 1);
+    // Not a hold, so no fix round: the reviewer reads it as a note.
+    assert!(own_review::required(&[f], &[]).is_empty());
 }
 
 #[test]
@@ -282,8 +283,10 @@ fn a_request_for_a_test_of_a_ci_script_is_the_coders_work_with_how() {
         note_only: Some("A note, not a block: the PR already tracks this as a follow-up.".into()),
         ..Default::default()
     };
-    let items = own_review::required(&[tracked], &[]);
-    assert_eq!(items.len(), 1, "a tracked test ask still reaches the coder");
-    assert!(items[0].contains("stub commands first on PATH"));
-    assert!(items[0].contains("fixture"));
+    // A tracked test ask holds nothing, so it starts no round; a test the
+    // coder does write for a script still carries how.
+    assert!(own_review::required(std::slice::from_ref(&tracked), &[]).is_empty());
+    let how = own_review::test_how(&tracked).unwrap();
+    assert!(how.contains("stub commands first on PATH"));
+    assert!(how.contains("fixture"));
 }

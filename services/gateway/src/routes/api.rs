@@ -35,6 +35,10 @@ pub struct Me {
     /// The person's picture. Always null for an API key.
     #[schema(example = "https://avatars.githubusercontent.com/u/583231")]
     pub avatar_url: Option<String>,
+    /// The person's name, as their sign-in gave it (Google, Microsoft, Okta
+    /// or GitHub). Null when it gave none, and for an API key.
+    #[schema(example = "Dana Ortiz")]
+    pub name: Option<String>,
     /// The built-in role requests run as: `viewer`, `member`, `admin` or
     /// `owner`. For a custom role or an API key, the highest built-in role
     /// whose capabilities are all held; `capabilities` says exactly what is.
@@ -155,6 +159,7 @@ pub async fn me(
             github_login: claims.github_login.clone(),
             email: claims.email.clone(),
             avatar_url: None,
+            name: None,
             role: claims.holder().floor().to_string(),
             custom_role: None,
             capabilities: Some(key.scopes.clone()),
@@ -182,6 +187,7 @@ pub async fn me(
             github_login: None,
             email: sv.admin_email.clone(),
             avatar_url: None,
+            name: None,
             role: claims.role.clone(),
             custom_role: None,
             capabilities: None,
@@ -251,6 +257,11 @@ pub async fn me(
         github_login: claims.github_login.clone(),
         email: claims.email.clone(),
         avatar_url: item.get("avatar_url").and_then(|v| v.as_s().ok()).cloned(),
+        name: item
+            .get("name")
+            .and_then(|v| v.as_s().ok())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty()),
         // For a custom role, `role` is the built-in role the member's requests
         // run as outside their role's capabilities (pages check it), and
         // `custom_role` and `capabilities` say what they hold.

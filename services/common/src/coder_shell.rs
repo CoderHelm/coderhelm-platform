@@ -1370,6 +1370,22 @@ pub fn classify(line: &str) -> Shell {
             ));
         }
     }
+    // A browser suite is CI's (`browser_suite::runs_suite`): the sandbox
+    // has no deployed app and no reference screenshots, so it only runs out
+    // of time or fails there. A fix round once ran the end-to-end suite on
+    // every step until its time was spent, and the round ended at a dead
+    // end with the suite never finished.
+    let mut at = dir.clone().unwrap_or_default();
+    for c in rest {
+        if c.is_cd() {
+            let to = c.words().get(1).cloned().unwrap_or_default();
+            at = repo_path(Some(at.as_str()).filter(|d| !d.is_empty()), &to);
+            continue;
+        }
+        if crate::browser_suite::runs_suite(&at, &c.text(false)) {
+            return Shell::Refuse(browser_suite_refusal(&c.text(false)));
+        }
+    }
     // Filters at the very end are dropped: the output comes back cut to
     // its end anyway.
     let last = rest.last().expect("not empty");
@@ -1409,6 +1425,17 @@ pub fn classify(line: &str) -> Shell {
         dropped,
         parts,
     }
+}
+
+/// What the coder is told when it sends a browser suite.
+pub fn browser_suite_refusal(cmd: &str) -> String {
+    format!(
+        "`{cmd}` runs the browser (end-to-end) suite, which doesn't run in the sandbox: it has no \
+         deployed app and no reference screenshots, so it can only time out or fail here. CI runs \
+         it on the pull request and its result is read there. Run the package's type check and \
+         lint (and its unit tests, if it has any) instead, and say in your summary that the \
+         browser suite is CI's."
+    )
 }
 
 /// Why one command of a line never runs here, or `None`.
@@ -1856,5 +1883,30 @@ mod tests {
             Some("vitest".into())
         );
         assert_eq!(missing_program("1 test failed\n"), None);
+    }
+
+    #[test]
+    fn a_browser_suite_is_refused_and_left_to_ci() {
+        for line in [
+            "cd e2e && CI=true pnpm run test",
+            "pnpm exec playwright test --reporter=list",
+            "cd e2e && pnpm install && pnpm exec playwright test",
+        ] {
+            match classify(line) {
+                Shell::Refuse(why) => {
+                    assert!(why.contains("browser (end-to-end) suite"), "{line}: {why}");
+                    assert!(why.contains("CI runs it"), "{why}");
+                }
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        // Its type check, lint and a unit suite still run.
+        for line in [
+            "cd e2e && pnpm exec tsc --noEmit",
+            "cd e2e && pnpm run lint",
+            "cd apps/web && pnpm run test",
+        ] {
+            assert!(matches!(classify(line), Shell::Run { .. }), "{line}");
+        }
     }
 }

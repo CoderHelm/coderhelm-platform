@@ -313,6 +313,7 @@ pub mod pr_dependency;
 pub mod pr_facts;
 pub mod pr_findings;
 pub mod pr_history;
+pub mod pr_kept;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
 pub mod pr_needs;
@@ -326,6 +327,7 @@ pub mod pr_reader;
 pub mod pr_record;
 /// The final read of a description before it is posted.
 pub mod pr_review;
+pub mod pr_rework;
 pub mod pr_runs;
 pub mod pr_settings;
 /// The work around a pull request that is not in its diff, each step with

@@ -96,7 +96,7 @@ fn a_fix_round_that_runs_out_of_time_three_times_finishes_from_its_checkpoints()
     ];
     let mut wip: Vec<&str> = Vec::new();
     let mut round = Round::start(
-        Kind::ReviewFix,
+        Kind::CiFix,
         2,
         "base0",
         "Keep the cart total current",

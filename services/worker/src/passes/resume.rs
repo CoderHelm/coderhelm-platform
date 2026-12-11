@@ -4464,7 +4464,21 @@ pub async fn run(
                         return Ok(());
                     }
                 }
-                if own_pass_passed && rr.blocks() {
+                if !super::own_review::round_after_green(own_pass_passed, Some(rr.blocks())) {
+                    // CI is green and the PR reviewer holds nothing: the
+                    // run's own pass raising more is no reason for a round
+                    // (`own_review::round_after_green`).
+                    if !own_pass_passed {
+                        info!(
+                            run_id = msg.run_id,
+                            "CI green and the PR reviewer holds nothing — the run's own pass findings start no round"
+                        );
+                        review_result = review::ReviewResult {
+                            passed: true,
+                            summary: review_result.summary.clone(),
+                        };
+                    }
+                } else if own_pass_passed && rr.blocks() {
                     info!(
                         run_id = msg.run_id,
                         open = rr.open_findings.len(),
@@ -4538,6 +4552,7 @@ pub async fn run(
                         deferred,
                         by_ticket,
                         noted,
+                        kept,
                     } => {
                         // Only a typed person-only reason defers; anything
                         // else is CoderHelm's own and keeps its review open.
@@ -4548,6 +4563,7 @@ pub async fn run(
                             &deferred,
                             &by_ticket,
                             &noted,
+                            &kept,
                         ) {
                             Ok(lines) => lines,
                             Err(own) => {
@@ -5100,7 +5116,7 @@ async fn park_round(
             round.kind.label(),
             round.number,
             parked.attempt,
-            run_round::MAX_STEPS
+            round.kind.max_steps()
         )
     } else {
         format!(
@@ -7951,6 +7967,7 @@ async fn own_review_decide(
         .await
         .map(|t| t.spend_usd)
         .unwrap_or(0.0);
+    stop_rounds_at_budget(state, team_id, run_id, &mut l, open, spent).await;
     let plan = l.decide(open, spent, super::run_ceiling::MAX_RUN_SPEND_USD);
     if let ledger::Plan::Round { focus, .. } = &plan {
         l.start_round(focus);
@@ -7963,6 +7980,55 @@ async fn own_review_decide(
         "Own review findings: the ledger's decision"
     );
     OwnDecided { plan, ticket }
+}
+
+/// The review budget (`own_review_ledger::round_budget_usd`): once the
+/// run's spend reaches it, what its own review still lists is kept open for
+/// the reviewer and no round runs, with a plain note on the run.
+async fn stop_rounds_at_budget(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    l: &mut super::own_review_ledger::Ledger,
+    open: &[String],
+    spent: f64,
+) {
+    use super::own_review_ledger as ledger;
+    let usual = super::earned::usual_run_usd(state, team_id).await;
+    let budget = ledger::round_budget_usd(usual, super::run_ceiling::MAX_RUN_SPEND_USD);
+    if spent < budget {
+        return;
+    }
+    let why = format!(
+        "the run reached its review budget: ${spent:.2} spent, the budget is ${budget:.2} ({})",
+        match usual {
+            Some(u) => format!(
+                "{:.0} times the team's usual run of ${u:.2}, at least ${:.0}",
+                ledger::ROUND_BUDGET_TIMES_USUAL,
+                ledger::ROUND_BUDGET_FLOOR_USD
+            ),
+            None => format!(
+                "${:.0} until the team has settled runs to measure",
+                ledger::ROUND_BUDGET_FLOOR_USD
+            ),
+        }
+    );
+    if l.stop_at_budget(open, &why) {
+        info!(
+            run_id,
+            spent, budget, "Own review rounds stopped at the review budget"
+        );
+        super::add_progress_note(
+            state,
+            team_id,
+            run_id,
+            &format!(
+                "CoderHelm stopped its fix rounds on its own review's findings: {why}. What the \
+                 review still lists is kept open on the pull request for its reviewer."
+            ),
+        )
+        .await;
+    }
 }
 
 /// The completion guard (`own_review_ledger::completion`): a run is never
@@ -8486,6 +8552,7 @@ pub(crate) async fn queue_own_review_round(
         .await
         .map(|t| t.spend_usd)
         .unwrap_or(0.0);
+    stop_rounds_at_budget(state, team_id, run_id, &mut ledger, items, spent).await;
     let plan = ledger.decide(items, spent, super::run_ceiling::MAX_RUN_SPEND_USD);
     let (focus, approach, unscoped) = match plan {
         super::own_review_ledger::Plan::Round {
@@ -8498,10 +8565,11 @@ pub(crate) async fn queue_own_review_round(
             deferred,
             by_ticket,
             noted,
+            kept,
         } => {
             super::own_review_ledger::save(state, team_id, run_id, &ledger).await;
             return match super::own_review_ledger::typed_settle(
-                &ledger, &deferred, &by_ticket, &noted,
+                &ledger, &deferred, &by_ticket, &noted, &kept,
             ) {
                 Ok(lines) => OwnRound::Defer(Deferred(lines)),
                 Err(own) => {
