@@ -11,6 +11,8 @@
 //!   can move first, each with why and the pull requests themselves;
 //! - `forgotten`: the ones nobody has touched for a month, in one line.
 //!   The groups and the forgotten add up to `total`, always;
+//! - `kept`: the headline figure, pull requests merged and kept a week
+//!   ([`crate::pr_kept`]);
 //! - `better`: a few trends, a sentence each. The merge rate is
 //!   [`crate::merge_rate`]'s, the one definition;
 //! - `alerts`: security, a failing main branch and merges around the
@@ -49,6 +51,9 @@ pub const SHOWN: usize = 5;
 pub const MAX_DOTS: usize = 400;
 /// Most repositories in the details.
 pub const MAX_REPOS: usize = 300;
+/// Most pull requests named under each month of the speed trend (the
+/// slowest) and each week of the open trend (the oldest).
+pub const LISTED: usize = 10;
 
 /// Security deadlines by severity (days). Known-exploited counts as critical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,15 +475,50 @@ fn ts(d: chrono::NaiveDate) -> i64 {
         .timestamp()
 }
 
+/// Merged in `(from, to]`, each with how long it took from ready to merged.
+fn merged_in<'a>(hist: &[&'a History], from: i64, to: i64) -> Vec<(i64, &'a History)> {
+    hist.iter()
+        .filter(|h| h.merged && h.merged_at > from && h.merged_at <= to)
+        .filter_map(|h| h.cycle_secs().map(|s| (s, *h)))
+        .collect()
+}
+
+fn gh_url(repo: &str, number: u64) -> String {
+    format!("https://github.com/{repo}/pull/{number}")
+}
+
+/// The slowest of `v` (at most [`LISTED`]), slowest first.
+fn slowest(v: &[(i64, &History)]) -> Vec<Value> {
+    let mut v: Vec<&(i64, &History)> = v.iter().collect();
+    v.sort_by_key(|(s, h)| (std::cmp::Reverse(*s), h.repo.clone(), h.number));
+    v.iter()
+        .take(LISTED)
+        .map(|(secs, h)| {
+            json!({
+                "key": format!("{}#{}", h.repo, h.number),
+                "repo": h.repo,
+                "number": h.number,
+                "title": h.title,
+                "url": gh_url(&h.repo, h.number),
+                "secs": secs,
+                "merged_at": rfc3339(h.merged_at),
+                "coderhelm": h.author_type == "coderhelm",
+            })
+        })
+        .collect()
+}
+
 /// How fast pull requests merge: the last 30 days beside each whole month
-/// before them (up to six), said against the newest month with enough.
+/// before them (up to six), said against the newest month with enough. Each
+/// month names its slowest pull requests (`prs`, at most [`LISTED`]).
 fn speed(hist: &[&History], now: i64) -> Value {
     let from = now - CLOSED_WINDOW_DAYS * DAY;
-    let last = cycles(hist, from, now);
+    let last_prs = merged_in(hist, from, now);
+    let last: Vec<i64> = last_prs.iter().map(|(s, _)| *s).collect();
     let Some(half) = pct(&last, 50) else {
         return Value::Null;
     };
-    let mut months: Vec<(String, String, i64, usize)> = Vec::new();
+    let mut months: Vec<(String, String, i64, usize, Vec<Value>)> = Vec::new();
     let Some(mut end) =
         chrono::DateTime::from_timestamp(from, 0).and_then(|d| d.date_naive().with_day(1))
     else {
@@ -488,19 +528,21 @@ fn speed(hist: &[&History], now: i64) -> Value {
         let Some(start) = end.pred_opt().and_then(|d| d.with_day(1)) else {
             break;
         };
-        let v = cycles(hist, ts(start) - 1, ts(end) - 1);
+        let m = merged_in(hist, ts(start) - 1, ts(end) - 1);
+        let v: Vec<i64> = m.iter().map(|(s, _)| *s).collect();
         if let Some(h) = pct(&v, 50) {
             months.push((
                 start.format("%B").to_string(),
                 start.format("%b").to_string(),
                 h,
                 v.len(),
+                slowest(&m),
             ));
         }
         end = start;
     }
     let (text, tone) = match months.first() {
-        Some((m, _, b, _)) => {
+        Some((m, _, b, _, _)) => {
             let (a, w) = (dur_words(half), dur_words(*b));
             if a == w {
                 (
@@ -526,9 +568,9 @@ fn speed(hist: &[&History], now: i64) -> Value {
     let mut series: Vec<Value> = months
         .iter()
         .rev()
-        .map(|(_, short, h, n)| json!({"label": short, "secs": h, "merged": n}))
+        .map(|(_, short, h, n, prs)| json!({"label": short, "secs": h, "merged": n, "prs": prs}))
         .collect();
-    series.push(json!({"label": "Last 30 days", "secs": half, "merged": last.len()}));
+    series.push(json!({"label": "Last 30 days", "secs": half, "merged": last.len(), "prs": slowest(&last_prs)}));
     json!({"text": text, "tone": tone, "half_secs": half, "series": series})
 }
 
@@ -543,11 +585,72 @@ fn pile(hist: &[&History], open: &[&Open], now: i64) -> Value {
     if was == 0 && is == 0 {
         return Value::Null;
     }
+    // Who was open at the end of each week: the same lives
+    // `open_per_day` counts, so `prs` and `more` add up to `open`.
+    let open_keys: BTreeSet<(String, u64)> = open
+        .iter()
+        .map(|o| (o.rec.repo.to_ascii_lowercase(), o.rec.number))
+        .collect();
+    let lives: Vec<(i64, i64, &str, u64, &str, String)> = hist
+        .iter()
+        .filter(|h| !open_keys.contains(&(h.repo.to_ascii_lowercase(), h.number)))
+        .map(|h| {
+            (
+                h.created_at,
+                if h.merged { h.merged_at } else { h.closed_at },
+                h.repo.as_str(),
+                h.number,
+                h.title.as_str(),
+                gh_url(&h.repo, h.number),
+            )
+        })
+        .chain(open.iter().map(|o| {
+            (
+                o.rec.created_at,
+                0,
+                o.rec.repo.as_str(),
+                o.rec.number,
+                o.rec.title.as_str(),
+                o.row.url.clone(),
+            )
+        }))
+        .filter(|l| l.0 > 0)
+        .collect();
+    let today = now - now.rem_euclid(DAY);
     let mut series: Vec<Value> = days
         .iter()
         .rev()
         .step_by(7)
-        .map(|(day, n)| json!({"day": day, "open": n}))
+        .enumerate()
+        .map(|(k, (day, n))| {
+            let back = 7 * k as i64;
+            let t = if back == 0 {
+                now
+            } else {
+                today - back * DAY + DAY - 1
+            };
+            let mut at: Vec<&(i64, i64, &str, u64, &str, String)> = lives
+                .iter()
+                .filter(|(c, e, ..)| *c <= t && (*e == 0 || *e > t))
+                .collect();
+            at.sort_by_key(|l| (l.0, l.2, l.3));
+            let prs: Vec<Value> = at
+                .iter()
+                .take(LISTED)
+                .map(|(c, e, repo, number, title, url)| {
+                    json!({
+                        "key": format!("{repo}#{number}"),
+                        "repo": repo,
+                        "number": number,
+                        "title": title,
+                        "url": url,
+                        "open_secs": t - c,
+                        "still_open": *e == 0,
+                    })
+                })
+                .collect();
+            json!({"day": day, "open": n, "prs": prs, "more": at.len().saturating_sub(LISTED)})
+        })
         .collect();
     series.reverse();
     let weeks = crate::pr_trends::OPEN_DAYS / 7;
@@ -981,6 +1084,12 @@ pub fn build(i: &Input) -> Value {
     } else {
         Value::Null
     };
+    // The headline figure: merged and kept, a week (`pr_kept`).
+    let kept = if read_back {
+        crate::pr_kept::build(&hist, now)
+    } else {
+        Value::Null
+    };
     let first: Vec<i64> = hist
         .iter()
         .filter(|h| h.closed_at > now - 90 * DAY)
@@ -1001,6 +1110,7 @@ pub fn build(i: &Input) -> Value {
             "longer": longer,
             "text": ages_text,
         },
+        "kept": kept,
         "better": {"rate": rate, "speed": speed, "open": pile},
         "alerts": alerts(i, &open, &hist),
         "details": {
@@ -1100,6 +1210,79 @@ mod tests {
             h(&[(Status::Conflicts, 1), (Status::Draft, 1)])["text"],
             "Nothing can be merged right now. 1 is stuck."
         );
+    }
+
+    fn merged(n: u64, ready_days_ago: i64, took: i64) -> History {
+        let ready = NOW - ready_days_ago * DAY;
+        History {
+            repo: "acme/web".into(),
+            number: n,
+            title: format!("Change {n}"),
+            author_type: "person".into(),
+            created_at: ready,
+            ready_at: ready,
+            merged: true,
+            merged_at: ready + took,
+            closed_at: ready + took,
+            ..Default::default()
+        }
+    }
+
+    // Monday 2026-01-05 12:00 UTC.
+    const NOW: i64 = 1_767_571_200 + 12 * HOUR;
+
+    #[test]
+    fn each_month_of_the_speed_trend_names_its_slowest_pull_requests() {
+        // 14 merged in the last 30 days, n hours each; 12 in November.
+        let mut v: Vec<History> = (1..=14).map(|n| merged(n, 20, n as i64 * HOUR)).collect();
+        v.extend((20..32).map(|n| merged(n, 60, (n as i64 - 18) * DAY)));
+        let hist: Vec<&History> = v.iter().collect();
+        let s = speed(&hist, NOW);
+        let series = s["series"].as_array().unwrap();
+        let last = series.last().unwrap();
+        assert_eq!(last["label"], "Last 30 days");
+        assert_eq!(last["merged"], 14);
+        let prs = last["prs"].as_array().unwrap();
+        assert_eq!(prs.len(), LISTED);
+        assert_eq!(prs[0]["key"], "acme/web#14");
+        assert_eq!(prs[0]["secs"], 14 * HOUR);
+        assert_eq!(prs[0]["url"], "https://github.com/acme/web/pull/14");
+        let secs: Vec<i64> = prs.iter().map(|p| p["secs"].as_i64().unwrap()).collect();
+        assert!(secs.windows(2).all(|w| w[0] >= w[1]), "slowest first");
+        let month = &series[series.len() - 2];
+        assert_eq!(month["label"], "Nov");
+        assert_eq!(month["merged"], 12);
+        assert_eq!(month["prs"].as_array().unwrap().len(), LISTED);
+        assert_eq!(month["prs"][0]["key"], "acme/web#31");
+    }
+
+    #[test]
+    fn each_week_of_the_open_trend_names_who_was_open_and_adds_up() {
+        // 15 opened 70 days ago; one closes every 4 days from 54 days
+        // ago, the last one still to come.
+        let v: Vec<History> = (1..=15)
+            .map(|n| {
+                let mut h = merged(n, 70, (12 + 4 * n as i64) * DAY);
+                h.created_at = NOW - 70 * DAY + n as i64 * HOUR;
+                h
+            })
+            .collect();
+        let hist: Vec<&History> = v.iter().collect();
+        let p = pile(&hist, &[], NOW);
+        let series = p["series"].as_array().unwrap();
+        assert!(!series.is_empty());
+        for w in series {
+            let n = w["open"].as_u64().unwrap();
+            let shown = w["prs"].as_array().unwrap().len() as u64;
+            assert!(shown <= LISTED as u64);
+            assert_eq!(shown + w["more"].as_u64().unwrap(), n, "{w}");
+        }
+        let busy = series.iter().find(|w| w["open"] == 15).unwrap();
+        assert_eq!(busy["more"], 5);
+        // The oldest first, with how long it had been open that week.
+        assert_eq!(busy["prs"][0]["key"], "acme/web#1");
+        assert!(busy["prs"][0]["open_secs"].as_i64().unwrap() > 0);
+        assert_eq!(busy["prs"][0]["still_open"], false);
     }
 
     #[test]
