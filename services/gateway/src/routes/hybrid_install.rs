@@ -189,7 +189,7 @@ async fn save_local(state: &AppState, l: &Local) -> Result<(), (StatusCode, Json
 }
 
 /// The registration, from memory or (after another instance registered) the secret.
-async fn creds_now() -> Option<Credentials> {
+pub(crate) async fn creds_now() -> Option<Credentials> {
     if let Some(c) = client::credentials() {
         return Some(c);
     }
@@ -205,7 +205,7 @@ async fn creds_now() -> Option<Credentials> {
 
 // ── Who may ask ──────────────────────────────────────────────────────────
 
-fn admin(claims: &Claims) -> Result<(), (StatusCode, Json<Value>)> {
+pub(crate) fn admin(claims: &Claims) -> Result<(), (StatusCode, Json<Value>)> {
     claims.require_role(3).map_err(admins_only)?;
     if !super::api::is_platform_admin(claims) {
         return Err(fail(

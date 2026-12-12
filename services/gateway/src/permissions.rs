@@ -941,6 +941,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "hybrid_install::jira_link",
             "hybrid_install::jira_unlink",
             "hybrid_install::put_settings",
+            "hybrid_billing::install_status",
+            "hybrid_billing::install_link",
         ],
     },
     Capability {
