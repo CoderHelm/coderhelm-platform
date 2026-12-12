@@ -13,7 +13,8 @@
 //! - `rework`: of what merged in the same weeks, how much was reverted or
 //!   fixed, people and CoderHelm apart, each with its pull requests;
 //! - `speed`: from ready for review to merged, people and CoderHelm apart,
-//!   with the wait for a first review;
+//!   with the wait for a person's first review (CoderHelm's own review is
+//!   never counted as one);
 //! - `detail`: one quiet line, when there is something to say.
 //!
 //! Weeks start on Monday (UTC). Nothing before the oldest history row is
@@ -170,22 +171,20 @@ fn speed_side(merged: &[&History], coderhelm: bool) -> Value {
     if took.len() < MIN_MERGED {
         return Value::Null;
     }
+    // The wait for a person's first review, as Insights measures it
+    // (`History::first_review_secs`): CoderHelm's own review isn't a wait
+    // for anyone, so it never counts here.
     let first: Vec<i64> = mine
         .iter()
-        .filter(|h| !h.reviews_unknown() && h.ready_at > 0)
-        .filter_map(|h| {
-            [h.first_human_review_at, h.first_coderhelm_review_at]
-                .into_iter()
-                .filter(|t| *t > 0)
-                .min()
-                .map(|t| (t - h.ready_at).max(0))
-        })
+        .filter(|h| !h.reviews_unknown())
+        .filter_map(|h| h.first_review_secs())
         .collect();
     json!({
         "merged": took.len(),
         "half_secs": percentile(&took, 50),
         "p90_secs": percentile(&took, 90),
         "first_review_secs": (first.len() >= MIN_MERGED).then(|| percentile(&first, 50)).flatten(),
+        "first_review_of": first.len(),
     })
 }
 
@@ -553,7 +552,9 @@ mod tests {
         for (i, h) in v.iter_mut().enumerate() {
             h.reviews_checked = true;
             h.source = "events".into();
-            h.first_coderhelm_review_at = h.ready_at + 3_600;
+            // CoderHelm reviews in a minute; a person an hour in.
+            h.first_coderhelm_review_at = h.ready_at + 60;
+            h.first_human_review_at = h.ready_at + 3_600;
             h.coverage = if i < 3 {
                 "ai_only".into()
             } else {
@@ -563,7 +564,9 @@ mod tests {
         let hist: Vec<&History> = v.iter().collect();
         let o = build(&hist, NOW);
         assert_eq!(o["speed"]["people"]["half_secs"], DAY);
+        // A person's first review, never CoderHelm's.
         assert_eq!(o["speed"]["people"]["first_review_secs"], 3_600);
+        assert_eq!(o["speed"]["people"]["first_review_of"], 6);
         assert!(o["speed"]["coderhelm"].is_null());
         assert_eq!(
             o["detail"],
