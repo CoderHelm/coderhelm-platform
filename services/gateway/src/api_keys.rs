@@ -206,6 +206,8 @@ pub fn key_holder(key: &StoredKey, maker: &Holder) -> Holder {
         .chain(std::iter::once(&BASE_SCOPE.to_string()))
         .filter_map(|k| permissions::capability(k))
         .filter(|c| is_key_scope(c.key) && maker.holds(c.key))
+        // Billing is managed by people in the dashboard, never by a key.
+        .filter(|c| !permissions::NEVER_FOR_KEYS_OR_APPS.contains(&c.key))
         .map(|c| c.key)
         .collect();
     Holder {

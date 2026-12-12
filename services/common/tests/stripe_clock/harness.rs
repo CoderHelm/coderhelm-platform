@@ -36,6 +36,7 @@ use common::billing::effects::Recording;
 use common::billing::entitlements::{entitlements_with, Sources};
 use common::billing::events;
 use common::billing::reconcile::{Clock, Reason, Reconciler};
+use common::billing::routes;
 use common::billing::store::{self, Memory, Table};
 use common::billing::stripe::{Client, Http, Method, Params, Request, SecretKey};
 use common::billing::types::{FLAGS_PK, FLAGS_SK};
@@ -693,8 +694,208 @@ pub trait Routes: Send + Sync {
     async fn staff_clear_dispute(&self, s: &Scenario) -> Value;
 }
 
-/// The routes, once task 1b is merged. Until then the scenarios that need
-/// them are `#[ignore]`d with the route they wait on.
+/// The billing routes (`common::billing::routes`, what the gateway's
+/// handlers run), called as the team's owner on the scenario's table, clock
+/// and CI account. Each call lets the events it caused settle.
 pub fn routes() -> Arc<dyn Routes> {
-    panic!("pending: the billing routes (task 1b) are not merged yet")
+    Arc::new(BillingRoutes)
+}
+
+struct BillingRoutes;
+
+fn route_ctx(s: &Scenario) -> routes::ctx::Ctx {
+    routes::ctx::Ctx {
+        table: s.table.clone(),
+        usage: s.usage.clone(),
+        stripe: s.ci.stripe(),
+        prices: s.ci.prices.clone(),
+        publishable_key: String::new(),
+        mode: common::billing::types::StripeMode::Test,
+        effects: s.effects.clone(),
+        clock: s.now.clone(),
+        dir: Arc::new(routes::ctx::NoDirectory),
+        relay: Arc::new(routes::ctx::StoredRelayKeep(s.table.clone())),
+    }
+}
+
+fn owner(s: &Scenario) -> routes::ctx::Caller {
+    routes::ctx::Caller {
+        team: s.team.clone(),
+        sub: "USER#ci-owner".into(),
+        name: "Dana Lee".into(),
+        email: "dana@example.com".into(),
+        manages: true,
+        read_only: false,
+    }
+}
+
+fn key() -> String {
+    ulid::Ulid::new().to_string()
+}
+
+fn interval(i: &str) -> common::billing::types::Interval {
+    common::billing::types::Interval::from_stripe(i).expect("month or year")
+}
+
+fn answer(r: Result<routes::ctx::Reply, routes::error::ApiError>) -> Value {
+    match r {
+        Ok(reply) => reply.body,
+        Err(e) => {
+            let mut body = e.body();
+            body["status"] = json!(e.status);
+            body
+        }
+    }
+}
+
+fn value<T: serde::Serialize>(r: Result<T, routes::error::ApiError>) -> Value {
+    answer(r.map(|v| routes::ctx::Reply {
+        status: 200,
+        body: serde_json::to_value(v).unwrap_or(Value::Null),
+    }))
+}
+
+#[async_trait::async_trait]
+impl Routes for BillingRoutes {
+    async fn subscribe(&self, s: &Scenario, i: &str, card: Card) -> Value {
+        let ctx = route_ctx(s);
+        // The header the dashboard sends in the clock suite.
+        let clock = ctx.test_clock(Some(&s.clock_id)).await;
+        assert_eq!(
+            clock.as_deref(),
+            Some(s.clock_id.as_str()),
+            "the clock hook refused"
+        );
+        let row = routes::team::ensure_customer(&ctx, &s.team, clock.as_deref())
+            .await
+            .expect("the customer");
+        let customer = row.stripe_customer_id.expect("a customer id");
+        let pm = s.set_card(&customer, card).await;
+        let address = common::billing::types::Address {
+            line1: Some("1 Main St".into()),
+            line2: None,
+            city: Some("Springfield".into()),
+            state: Some("CA".into()),
+            postal_code: Some("90001".into()),
+            country: Some("US".into()),
+        };
+        let preview = routes::team::preview(
+            &ctx,
+            &owner(s),
+            &common::billing::api::PreviewRequest {
+                interval: interval(i),
+                address: Some(address.clone()),
+                tax_id: None,
+            },
+        )
+        .await
+        .expect("a preview");
+        let req = common::billing::api::SubscribeRequest {
+            interval: interval(i),
+            expected_total: preview.today,
+            billing_name: "Acme CI".into(),
+            billing_email: "billing@example.com".into(),
+            address,
+            tax_id: None,
+            payment_method: Some(pm),
+        };
+        let out =
+            answer(routes::team::subscribe(&ctx, &owner(s), &key(), req, clock.as_deref()).await);
+        s.settle().await;
+        out
+    }
+
+    async fn set_default_card(&self, s: &Scenario, card: Card) -> Value {
+        let ctx = route_ctx(s);
+        let customer = s.row().await.stripe_customer_id.expect("a customer");
+        let pm = s.set_card(&customer, card).await;
+        let out = answer(routes::team::card_default(&ctx, &owner(s), &key(), &pm).await);
+        s.settle().await;
+        out
+    }
+
+    async fn pay_invoice(&self, s: &Scenario, invoice: &str) -> Value {
+        let ctx = route_ctx(s);
+        let out = answer(routes::team::pay_invoice(&ctx, &owner(s), &key(), invoice, None).await);
+        s.settle().await;
+        out
+    }
+
+    async fn cancel(&self, s: &Scenario, keep_relay_installs: &[&str]) -> Value {
+        let ctx = route_ctx(s);
+        let req = common::billing::api::CancelRequest {
+            reason: Some("too_expensive".into()),
+            keep_relay_installs: (!keep_relay_installs.is_empty())
+                .then(|| keep_relay_installs.iter().map(|i| i.to_string()).collect()),
+            ..Default::default()
+        };
+        let out = answer(routes::team::cancel(&ctx, &owner(s), &key(), &req).await);
+        s.settle().await;
+        out
+    }
+
+    async fn resume(&self, s: &Scenario) -> Value {
+        let ctx = route_ctx(s);
+        let out = answer(routes::team::resume(&ctx, &owner(s), &key()).await);
+        s.settle().await;
+        out
+    }
+
+    async fn interval_preview(&self, s: &Scenario, i: &str) -> Value {
+        let ctx = route_ctx(s);
+        value(routes::team::interval_preview(&ctx, &owner(s), interval(i)).await)
+    }
+
+    async fn change_interval(&self, s: &Scenario, i: &str) -> Value {
+        let ctx = route_ctx(s);
+        // The total the preview showed, as the dashboard sends it.
+        let expected = routes::team::interval_preview(&ctx, &owner(s), interval(i))
+            .await
+            .ok()
+            .map(|p| p.today);
+        let out =
+            answer(routes::team::interval(&ctx, &owner(s), &key(), interval(i), expected).await);
+        s.settle().await;
+        out
+    }
+
+    async fn restore_preview(&self, s: &Scenario) -> Value {
+        let ctx = route_ctx(s);
+        value(routes::team::restore_preview(&ctx, &owner(s)).await)
+    }
+
+    async fn relay_add(&self, _s: &Scenario, _install: &str) -> Value {
+        panic!("pending: POST /api/relay/subscribe is task 3's")
+    }
+
+    async fn relay_remove(&self, _s: &Scenario, _install: &str) -> Value {
+        panic!("pending: DELETE /api/relay/installs/{{install}} is task 3's")
+    }
+
+    async fn staff_refund_cancel_now(&self, s: &Scenario, invoice: &str) -> Value {
+        let ctx = route_ctx(s);
+        let req = routes::staff::RefundStaffRequest {
+            invoice_id: invoice.into(),
+            amount: None,
+            reason: Some("Asked within 14 days".into()),
+            cancel_now: true,
+        };
+        let out = answer(
+            routes::staff::staff_refund(&ctx, &s.team, "staff@example.com", &key(), &req).await,
+        );
+        s.settle().await;
+        out
+    }
+
+    async fn staff_clear_dispute(&self, s: &Scenario) -> Value {
+        let ctx = route_ctx(s);
+        let req = routes::staff::NoteRequest {
+            note: Some("Dispute won".into()),
+        };
+        let out = answer(
+            routes::staff::staff_clear_dispute(&ctx, &s.team, "staff@example.com", &req).await,
+        );
+        s.settle().await;
+        out
+    }
 }

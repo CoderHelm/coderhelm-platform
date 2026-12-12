@@ -26,6 +26,7 @@ pub mod events;
 pub mod mail;
 pub mod notices;
 pub mod reconcile;
+pub mod routes;
 pub mod store;
 pub mod stripe;
 pub mod sweep;

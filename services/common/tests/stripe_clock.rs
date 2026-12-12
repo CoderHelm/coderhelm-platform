@@ -13,9 +13,9 @@
 //!
 //! H-01 and H-02 prove the harness and the core (task 1a) against real
 //! Stripe; they create the subscription on Stripe directly. TC-01 to TC-20
-//! create it through the billing routes, so each is `#[ignore]`d, naming
-//! the route it waits on, until task 1b is merged; then the ignore comes
-//! off and the row is required.
+//! create it through the billing routes (`common::billing::routes`, what
+//! the gateway's handlers run). The four relay rows stay `#[ignore]`d until
+//! the relay routes (task 3) are merged.
 
 #[path = "stripe_clock/harness.rs"]
 #[macro_use]
@@ -91,7 +91,6 @@ async fn h02_failed_renewal_is_past_due() {
 
 /// TC-01: subscribe monthly; advance a month: renewal paid, `payment_receipt`.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc01_monthly_renewal() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -108,7 +107,6 @@ async fn tc01_monthly_renewal() {
 /// TC-02: three monthly renewals (a pause between advances: 10 new
 /// invoices a minute per subscription at most).
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc02_three_monthly_renewals() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -126,7 +124,6 @@ async fn tc02_three_monthly_renewals() {
 /// TC-03: annual: at 11 months `annual_renewal_upcoming` (30 days before);
 /// a month later the renewal is paid.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc03_annual_renewal() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -145,7 +142,6 @@ async fn tc03_annual_renewal() {
 /// TC-04: the renewal fails (0341), Smart Retries run, the card is replaced
 /// on day 5: recovered, `payment_recovered`.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe and /card/default (task 1b)"]
 async fn tc04_card_replaced_during_retries() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -168,7 +164,6 @@ async fn tc04_card_replaced_during_retries() {
 /// TC-05: past due; the card is replaced: our `invoices.pay` pays at once,
 /// with no wait for Stripe's next retry.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/card/default (task 1b)"]
 async fn tc05_new_card_pays_at_once() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -195,7 +190,6 @@ async fn tc05_new_card_pays_at_once() {
 /// day 14 `restricted`, Free limits apply. Also proves the CI account's
 /// retry setting by behaviour.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc06_restricted_on_day_14() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -224,7 +218,6 @@ async fn tc06_restricted_on_day_14() {
 /// TC-07: restricted until day 44: canceled, the invoice uncollectible,
 /// `free`, `subscription_ended_unpaid`.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc07_day_44_cancels() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -251,7 +244,6 @@ async fn tc07_day_44_cancels() {
 /// on day 35: the draft is voided, the period re-anchored to day 35, the
 /// total equals the restore preview, `active`.
 #[tokio::test]
-#[ignore = "pending: needs /restore/preview and /invoices/{id}/pay (task 1b)"]
 async fn tc07b_restore_voids_the_draft_and_reanchors() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -283,7 +275,6 @@ async fn tc07b_restore_voids_the_draft_and_reanchors() {
 
 /// TC-08: cancel at period end; advance: `free`, repositories over 2 paused.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/cancel (task 1b)"]
 async fn tc08_cancel_at_period_end() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -301,7 +292,6 @@ async fn tc08_cancel_at_period_end() {
 
 /// TC-09: resubscribe after TC-08's ending.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/cancel and /subscribe (task 1b)"]
 async fn tc09_resubscribe_after_ending() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -321,7 +311,6 @@ async fn tc09_resubscribe_after_ending() {
 /// TC-10: monthly to annual on day 10: the proration credit equals the
 /// preview.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/interval and its preview (task 1b)"]
 async fn tc10_monthly_to_annual() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -347,7 +336,6 @@ async fn tc10_monthly_to_annual() {
 /// TC-11: annual to monthly, scheduled: at the term's end the next invoice
 /// is the monthly price.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/interval (task 1b)"]
 async fn tc11_annual_to_monthly_scheduled() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -387,7 +375,6 @@ async fn tc12_relay_quantity() {
 /// TC-13: a card that expires next month: `card_expiring` once at 30 days
 /// and once at 7.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc13_card_expiring() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -416,7 +403,6 @@ async fn tc13_card_expiring() {
 
 /// TC-14: an annual refund within 14 days with cancel now.
 #[tokio::test]
-#[ignore = "pending: needs the staff refund route (task 1b)"]
 async fn tc14_annual_refund_cancel_now() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -434,7 +420,6 @@ async fn tc14_annual_refund_cancel_now() {
 
 /// TC-15: a dispute (0259): `disputed`, a staff alert.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe (task 1b)"]
 async fn tc15_dispute() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -473,7 +458,6 @@ async fn tc16_relay_free_month() {
 /// TC-17: annual to monthly scheduled, then cancel: the schedule ends with
 /// the cancel; no monthly invoice.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/interval and /cancel (task 1b)"]
 async fn tc17_scheduled_change_then_cancel() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -535,7 +519,6 @@ async fn tc19_relay_payer_upgrades() {
 /// TC-20: a dispute pauses collection: advancing a month attempts no
 /// invoice; clearing the block resumes.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe and the staff dispute route (task 1b)"]
 async fn tc20_dispute_pauses_collection() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();

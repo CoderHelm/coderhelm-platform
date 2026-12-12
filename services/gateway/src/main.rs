@@ -1844,6 +1844,118 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/memories/:memory_id",
             delete(routes::memory::delete_memory).put(routes::memory::update_memory),
         )
+        // Billing (hosted only; spec 15.1): billing.view reads, the rest
+        // billing.manage (permissions::CAPABILITIES).
+        .route("/billing/config", get(routes::billing::get_config))
+        .route("/billing/summary", get(routes::billing::get_summary))
+        .route("/billing/usage", get(routes::billing::get_usage))
+        .route("/billing/status", get(routes::billing::get_status))
+        .route("/billing/preview", post(routes::billing::preview))
+        .route("/billing/subscribe", post(routes::billing::subscribe))
+        .route(
+            "/billing/subscribe/confirm",
+            post(routes::billing::subscribe_confirm),
+        )
+        .route(
+            "/billing/subscribe/abandon",
+            post(routes::billing::subscribe_abandon),
+        )
+        .route("/billing/card/setup", post(routes::billing::card_setup))
+        .route("/billing/card/default", post(routes::billing::card_default))
+        .route("/billing/card", delete(routes::billing::card_remove))
+        .route("/billing/invoices", get(routes::billing::list_invoices))
+        .route(
+            "/billing/invoices/archive",
+            post(routes::billing::invoices_archive),
+        )
+        .route("/billing/invoices/:id", get(routes::billing::get_invoice))
+        .route(
+            "/billing/invoices/:id/pay",
+            post(routes::billing::invoice_pay),
+        )
+        .route(
+            "/billing/invoices/:id/pay-intent",
+            post(routes::billing::invoice_pay_intent),
+        )
+        .route(
+            "/billing/invoices/:id/send",
+            post(routes::billing::invoice_send),
+        )
+        .route(
+            "/billing/restore/preview",
+            post(routes::billing::restore_preview),
+        )
+        .route("/billing/details", put(routes::billing::put_details))
+        .route("/billing/tax-ids", post(routes::billing::add_tax_id))
+        .route(
+            "/billing/tax-ids/:id",
+            delete(routes::billing::remove_tax_id),
+        )
+        .route("/billing/cancel", post(routes::billing::cancel))
+        .route("/billing/resume", post(routes::billing::resume))
+        .route("/billing/interval", post(routes::billing::change_interval))
+        .route(
+            "/billing/interval/preview",
+            post(routes::billing::interval_preview),
+        )
+        .route(
+            "/billing/interval/scheduled",
+            delete(routes::billing::unschedule_interval),
+        )
+        .route("/billing/stop", post(routes::billing::stop))
+        .route(
+            "/billing/refund-request",
+            post(routes::billing::refund_request),
+        )
+        // Staff billing tools (platform admins; spec 15.3).
+        .route(
+            "/admin/billing/teams",
+            get(routes::billing_admin::list_teams),
+        )
+        .route(
+            "/admin/billing/teams/:team/internal",
+            post(routes::billing_admin::set_internal),
+        )
+        .route(
+            "/admin/billing/teams/:team/refund",
+            post(routes::billing_admin::refund),
+        )
+        .route(
+            "/admin/billing/teams/:team/cancel-now",
+            post(routes::billing_admin::cancel_now),
+        )
+        .route(
+            "/admin/billing/teams/:team/coupon",
+            post(routes::billing_admin::coupon),
+        )
+        .route(
+            "/admin/billing/teams/:team/clear-dispute",
+            post(routes::billing_admin::clear_dispute),
+        )
+        .route(
+            "/admin/billing/teams/:team/reconcile",
+            post(routes::billing_admin::reconcile_team),
+        )
+        .route(
+            "/admin/billing/teams/:team/reissue",
+            post(routes::billing_admin::reissue),
+        )
+        .route(
+            "/admin/billing/installs/:install",
+            post(routes::billing_admin::install_state),
+        )
+        .route(
+            "/admin/billing/teams/:team/tax-exempt",
+            post(routes::billing_admin::tax_exempt),
+        )
+        .route(
+            "/admin/billing/teams/:team/tax-hold-override",
+            post(routes::billing_admin::tax_hold_override),
+        )
+        .route(
+            "/admin/billing/teams/:team/restore-from-payment",
+            post(routes::billing_admin::restore_from_payment),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::auth::require_auth,
