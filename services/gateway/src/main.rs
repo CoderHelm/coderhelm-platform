@@ -847,6 +847,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/settings/two-attempts",
             get(routes::learning::get_attempts_setting).put(routes::learning::put_attempts_setting),
         )
+        .route(
+            "/settings/second-reading",
+            get(routes::learning::get_second_reading).put(routes::learning::put_second_reading),
+        )
         .route("/releases", get(routes::reviewer::list_releases))
         .route("/releases/send", post(routes::reviewer::send_release))
         .route("/releases/pending", get(routes::reviewer::pending_releases))

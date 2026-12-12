@@ -128,7 +128,14 @@ pub async fn pick_with(
         .as_ref()
         .map(|p| models::allowed_models(agent, &p.team_models()))
         .unwrap_or_default();
-    all.extend(models::model_variants(agent, &allowed));
+    // A model strategy that would run this work's own route model is the
+    // standard way again: it is not tried (`models::model_variants_beside`).
+    let route = provider.as_ref().map(|p| model_for(p, agent, work));
+    all.extend(models::model_variants_beside(
+        agent,
+        &allowed,
+        route.as_deref(),
+    ));
     let default = strategies::default_key(agent);
     let weights = st.weights(team).await;
     let rows = st.stat_rows(team, agent).await.unwrap_or_default();
@@ -495,6 +502,7 @@ pub struct Report {
     pub judged: usize,
     pub frozen: usize,
     pub proposals: usize,
+    pub second_readings: usize,
 }
 
 pub async fn sweep(state: &WorkerState) -> Report {
@@ -555,6 +563,8 @@ async fn maintain(state: &WorkerState, team: &str, report: &mut Report) {
         return;
     }
     retire_losers(&st, team, &rows, report).await;
+    // Second readings, where the team turned them on (off by default).
+    report.second_readings += super::second_reading::tick(state, &st, team, &events, &rows).await;
     check_independently(state, &st, team, &results, &events, now, report).await;
     propose_variants(state, &st, team, &rows, now, report).await;
 }
@@ -813,7 +823,13 @@ async fn retire_losers(
         let pinned = st.pin(team, agent).await;
         let cands =
             earned_store::candidates_for(rows, agent, &all, &weights_pulls, &retired, "", "");
-        for r in earned::retirements(&cands, pinned.as_deref()) {
+        let name = |k: &str| {
+            all.iter()
+                .find(|s| s.key == k)
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| k.replace('_', " "))
+        };
+        for r in earned::retirements_named(&cands, pinned.as_deref(), &name) {
             if st
                 .retire(team, agent, &r.key, &r.evidence, "The allocator")
                 .await

@@ -8,8 +8,9 @@
 //! * [`pooled`] lends a repository the whole team's results until it has
 //!   [`MIN_POOL`] of its own;
 //! * [`choose`] picks a strategy for a new unit by Thompson sampling, with
-//!   [`PROTECTED_SHARE`] of tries kept for strategies that have too few
-//!   results, and an admin pin that wins over everything;
+//!   up to [`EARLY_SHARE`] of tries for strategies that still need results
+//!   while few of their tries wait for one, [`PROTECTED_SHARE`] after that,
+//!   and an admin pin that wins over everything;
 //! * [`multiplier`] turns the posterior into a budget factor in
 //!   [[`MULT_MIN`], [`MULT_MAX`]]: 1 at an even chance of beating the rest;
 //! * [`earned_tokens`] applies it to a base budget and never passes any cap;
@@ -32,6 +33,15 @@ pub const MIN_TRIAL: f64 = 8.0;
 pub const MIN_RETIRE: f64 = 12.0;
 /// The share of tries kept for under-sampled strategies.
 pub const PROTECTED_SHARE: f64 = 0.10;
+/// The share of tries a strategy that still needs results may take while
+/// few of its tries are waiting for one: a verdict in weeks, not months,
+/// for a few more tries than the fixed tenth spends (see [`WAITING_HEADROOM`]
+/// and the simulation in the tests).
+pub const EARLY_SHARE: f64 = 1.0 / 3.0;
+/// How many tries may wait for a result, as a multiple of the results a
+/// strategy still needs, before it falls back to [`PROTECTED_SHARE`]. Above
+/// one because some tries never settle (handed back to a person).
+pub const WAITING_HEADROOM: f64 = 1.5;
 /// The smallest and largest budget factor.
 pub const MULT_MIN: f64 = 0.5;
 pub const MULT_MAX: f64 = 2.0;
@@ -170,6 +180,19 @@ impl Candidate {
     pub fn under_sampled(&self) -> bool {
         self.stats.n < MIN_TRIAL
     }
+
+    /// Whether it still needs results and few of its tries wait for one:
+    /// it may take up to [`EARLY_SHARE`] of the tries. Tries that fell out
+    /// of the record's window count as waiting, which only ever falls back
+    /// to the [`PROTECTED_SHARE`] rule.
+    pub fn hungry(&self) -> bool {
+        if !self.under_sampled() {
+            return false;
+        }
+        let have = self.stats.n.max(0.0);
+        let waiting = (self.pulls as f64 - have).max(0.0);
+        waiting < ((MIN_TRIAL - have) * WAITING_HEADROOM).ceil()
+    }
 }
 
 /// Why a strategy was picked.
@@ -231,24 +254,35 @@ pub fn choose<R: Rng>(
         _ => {}
     }
     // The protected share: strategies with too few results keep at least a
-    // tenth of the tries. The default is not "under-sampled": it runs when
+    // tenth of the tries, and up to a third while few of their tries are
+    // waiting for a result. The default is not "under-sampled": it runs when
     // nothing else is known.
     let total: u64 = active.iter().map(|c| c.pulls).sum();
     let under: Vec<&&Candidate> = active
         .iter()
         .filter(|c| c.key != default && c.under_sampled())
         .collect();
-    if !under.is_empty() {
+    // Before there are any tries at all the default goes first.
+    if !under.is_empty() && total > 0 {
         let used: u64 = under.iter().map(|c| c.pulls).sum();
-        // Before there are any tries at all the default goes first.
-        if total > 0 && (used as f64) < PROTECTED_SHARE * (total as f64 + 1.0) {
-            let pick = under
-                .iter()
+        let room = |share: f64| (used as f64) < share * (total as f64 + 1.0);
+        let fewest = |list: &[&&Candidate]| {
+            list.iter()
                 .min_by(|a, b| a.pulls.cmp(&b.pulls).then(a.key.cmp(&b.key)))
                 .map(|c| c.key.clone())
-                .unwrap_or_default();
+                .unwrap_or_default()
+        };
+        let hungry: Vec<&&Candidate> = under.iter().copied().filter(|c| c.hungry()).collect();
+        let pick = if !hungry.is_empty() && room(EARLY_SHARE) {
+            Some(fewest(&hungry))
+        } else if room(PROTECTED_SHARE) {
+            Some(fewest(&under))
+        } else {
+            None
+        };
+        if let Some(key) = pick {
             return Choice {
-                key: pick,
+                key,
                 why: Why::Protected,
             };
         }
@@ -408,6 +442,16 @@ pub struct Retirement {
 /// chance of at least [`RETIRE_PROB`] of being worse than the best. The best
 /// is never retired, nor is the last strategy left active, nor a pinned one.
 pub fn retirements(cands: &[Candidate], pinned: Option<&str>) -> Vec<Retirement> {
+    retirements_named(cands, pinned, &|k: &str| k.to_string())
+}
+
+/// [`retirements`] with each strategy's name for the evidence, which people
+/// read: plain words, no ratio, no internal key.
+pub fn retirements_named(
+    cands: &[Candidate],
+    pinned: Option<&str>,
+    name: &dyn Fn(&str) -> String,
+) -> Vec<Retirement> {
     let active: Vec<&Candidate> = cands.iter().filter(|c| !c.retired).collect();
     let sampled: Vec<(&Candidate, Estimate)> = active
         .iter()
@@ -432,20 +476,33 @@ pub fn retirements(cands: &[Candidate], pinned: Option<&str>) -> Vec<Retirement>
                 key: c.key.clone(),
                 probability: p,
                 best: bc.key.clone(),
-                evidence: format!(
-                    "{:.2} value per dollar over {:.0} results, against {:.2} over {:.0} for `{}`; \
-                     {:.0}% sure it is worse",
-                    e.mean,
-                    e.n,
-                    be.mean,
-                    be.n,
-                    bc.key,
-                    p * 100.0
-                ),
+                evidence: retirement_words(&name(&bc.key), e.n, be.n, p),
             });
         }
     }
     out
+}
+
+/// Why a strategy was stopped, for people: who did better, on how many
+/// results each, and how sure, never a raw score.
+pub fn retirement_words(best: &str, n: f64, best_n: f64, p: f64) -> String {
+    format!(
+        "Stopped: {best} did more of the work that lasted for the tokens it used, \
+         over {:.0} results against {:.0}. {} sure it is worse.",
+        n,
+        best_n,
+        sure_words(p)
+    )
+}
+
+/// How sure, in words with the number: never "100%".
+pub fn sure_words(p: f64) -> String {
+    let pct = (p * 100.0).round().clamp(0.0, 99.0);
+    if p >= 0.995 {
+        "More than 99%".into()
+    } else {
+        format!("{pct:.0}%")
+    }
 }
 
 /// Whether the allocator is frozen, and why.
@@ -694,6 +751,19 @@ mod tests {
         assert_eq!(keys, vec!["bad"]);
         assert!(r[0].probability >= RETIRE_PROB);
         assert!(r[0].evidence.contains("sure it is worse"));
+        // People read it: no ratio, no dollars, no key in backticks.
+        assert!(!r[0].evidence.contains("dollar"), "{}", r[0].evidence);
+        assert!(!r[0].evidence.contains('`'));
+        let named = retirements_named(&[best.clone(), bad.clone()], None, &|k: &str| {
+            format!("the {k} way")
+        });
+        assert!(
+            named[0].evidence.contains("the best way did more"),
+            "{}",
+            named[0].evidence
+        );
+        assert_eq!(sure_words(1.0), "More than 99%");
+        assert_eq!(sure_words(0.97), "97%");
         // A pinned strategy is not retired.
         assert!(retirements(&[best.clone(), bad.clone()], Some("bad")).is_empty());
         // The only active strategy is never retired.
@@ -715,5 +785,113 @@ mod tests {
         assert!((phi(0.0) - 0.5).abs() < 1e-6);
         assert!((phi(1.959964) - 0.975).abs() < 1e-4);
         assert!((phi(-1.0) - 0.158655).abs() < 1e-4);
+    }
+
+    /// The units an agent's work brings in, results arriving some days
+    /// later and a tenth never settling: how many steps until every
+    /// alternative has [`MIN_TRIAL`] results, and how many tries the
+    /// alternatives took by then. Returns (steps, tries off the default).
+    fn steps_to_every_verdict(early: bool, lag: u64, seed: u64) -> (u64, u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let keys = ["standard", "a", "b", "c"];
+        let mut cands: Vec<Candidate> = keys.iter().map(|k| cand(k, 0, &[])).collect();
+        // The default has a record; the alternatives are new.
+        cands[0].stats = stats_from(&repeat(0.5, 1.0, 30));
+        cands[0].pulls = 30;
+        let mut waiting: Vec<(u64, usize)> = vec![];
+        for step in 0..20_000u64 {
+            let (now, later): (Vec<_>, Vec<_>) =
+                waiting.into_iter().partition(|(due, _)| *due <= step);
+            waiting = later;
+            for (_, i) in now {
+                cands[i].stats.add(0.5, 1.0, false);
+            }
+            if cands[1..].iter().all(|c| !c.under_sampled()) {
+                return (step, cands[1..].iter().map(|c| c.pulls).sum());
+            }
+            let ch = if early {
+                choose(&cands, "standard", None, &mut rng).key
+            } else {
+                choose_fixed_tenth(&cands, "standard")
+            };
+            let i = cands.iter().position(|c| c.key == ch).unwrap();
+            cands[i].pulls += 1;
+            if rng.random::<f64>() > 0.1 {
+                waiting.push((
+                    step + 1 + (rng.random::<f64>() * 2.0 * lag as f64) as u64,
+                    i,
+                ));
+            }
+        }
+        (20_000, cands[1..].iter().map(|c| c.pulls).sum())
+    }
+
+    /// The rule before [`EARLY_SHARE`]: a fixed tenth for every
+    /// under-sampled strategy, the default otherwise.
+    fn choose_fixed_tenth(cands: &[Candidate], default: &str) -> String {
+        let total: u64 = cands.iter().map(|c| c.pulls).sum();
+        let under: Vec<&Candidate> = cands
+            .iter()
+            .filter(|c| c.key != default && c.under_sampled())
+            .collect();
+        let used: u64 = under.iter().map(|c| c.pulls).sum();
+        if total > 0 && !under.is_empty() && (used as f64) < PROTECTED_SHARE * (total as f64 + 1.0)
+        {
+            return under.iter().min_by_key(|c| c.pulls).unwrap().key.clone();
+        }
+        default.to_string()
+    }
+
+    #[test]
+    fn exploring_more_while_undecided_reaches_verdicts_several_times_sooner_for_a_few_more_tries() {
+        // Three alternatives, results arriving a few units of work later.
+        let runs = 60;
+        let (mut fixed_steps, mut early_steps) = (vec![], vec![]);
+        let (mut fixed_tries, mut early_tries) = (0u64, 0u64);
+        for seed in 0..runs {
+            let (s, t) = steps_to_every_verdict(false, 6, seed);
+            fixed_steps.push(s);
+            fixed_tries += t;
+            let (s, t) = steps_to_every_verdict(true, 6, seed);
+            early_steps.push(s);
+            early_tries += t;
+        }
+        fixed_steps.sort_unstable();
+        early_steps.sort_unstable();
+        let (f, e) = (
+            fixed_steps[runs as usize / 2],
+            early_steps[runs as usize / 2],
+        );
+        // Every alternative ready for a verdict in under a third of the work
+        // (measured: 53 steps against 203).
+        assert!(e * 3 < f, "early {e} steps against fixed {f}");
+        // For a few more tries on the alternatives (measured: about 17% more,
+        // some 5 per round of experiments), each of them real work: the
+        // waiting cap keeps tries from piling up while results are on their
+        // way. A cap of 1x instead stalls and then piles up more.
+        assert!(
+            (early_tries as f64) <= fixed_tries as f64 * 1.25,
+            "early {early_tries} tries against fixed {fixed_tries}"
+        );
+    }
+
+    #[test]
+    fn a_strategy_whose_tries_never_settle_falls_back_to_the_protected_tenth() {
+        let mut c = cand("x", 0, &[]);
+        assert!(c.hungry());
+        // Twelve tries waiting for the eight results it needs: no longer
+        // hungry, so it only gets the tenth.
+        c.pulls = 12;
+        assert!(!c.hungry());
+        c.pulls = 11;
+        assert!(c.hungry());
+        // With results in, fewer may wait.
+        c.stats = stats_from(&repeat(0.5, 1.0, 6));
+        c.pulls = 6 + 3;
+        assert!(!c.hungry());
+        // Enough results: never hungry.
+        c.stats = stats_from(&repeat(0.5, 1.0, 8));
+        c.pulls = 8;
+        assert!(!c.hungry());
     }
 }

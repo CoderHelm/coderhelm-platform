@@ -85,6 +85,11 @@ pub mod feature {
     /// How CoderHelm would do a ticket, made when a person asks for it
     /// (`crate::ticket_approach`).
     pub const APPROACH: &str = "approach";
+    /// Second readings: a closed pull request read again by the reviewer's
+    /// standard way and one it is trying, never posted, to compare them on
+    /// what people did (`rewards::second_reading`). Off unless a team turns
+    /// it on, with its own daily token cap.
+    pub const SECOND_READING: &str = "second_reading";
     /// CoderHelm's own housekeeping: release checks of the model, records
     /// and sweeps. Named so that a model call made there is never unnamed.
     pub const UPKEEP: &str = "upkeep";
@@ -121,6 +126,7 @@ pub mod feature {
         (APP_MAP, "App map"),
         (NAVIGATOR, "Navigator"),
         (APPROACH, "Ticket approaches"),
+        (SECOND_READING, "Second readings"),
         (UPKEEP, "Upkeep"),
         (OTHER, "Other"),
     ];
