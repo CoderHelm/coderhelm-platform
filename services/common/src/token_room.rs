@@ -307,7 +307,7 @@ impl Pause {
             .unwrap_or_else(|| "the first of next month".to_string());
         match self.kind {
             PauseKind::DailyLimit if self.max == 0 => format!(
-                "Paused: {} is turned off on the Token limit page. Goes on as soon as an admin \
+                "Paused: {} is turned off on the Token limits page. Goes on as soon as an admin \
                  turns it on again.",
                 self.limit
             ),

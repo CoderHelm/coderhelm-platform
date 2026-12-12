@@ -399,7 +399,7 @@ pub async fn write_new_limits(
 pub fn call_refused_reason(hit: &LimitUse) -> String {
     format!(
         "Monthly {} limit reached ({} of {}). New model calls are stopped until \
-         the month turns or an admin raises the limit in Settings, Token Limit.",
+         the month turns or an admin raises the limit in Settings, Token limits.",
         hit.kind.label(),
         short_tokens(hit.used),
         short_tokens(hit.max)

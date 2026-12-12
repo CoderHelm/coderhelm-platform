@@ -427,7 +427,7 @@ mod tests {
                 "CoderHelm met an error it doesn't know how to repair, and stopped without trying \
                  again: Monthly new tokens limit reached (40.3M of 40M). New model calls are \
                  stopped until the month turns or an admin raises the limit in Settings, Token \
-                 Limit.",
+                 limits.",
             ),
         ]);
         assert!(is_token_wait(&stuck));

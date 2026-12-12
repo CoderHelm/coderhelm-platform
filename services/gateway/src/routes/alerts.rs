@@ -1210,9 +1210,9 @@ pub fn notify_line(
 pub fn no_rule_line(alarm: Option<&str>, base: &str) -> String {
     let what = if alarm.is_some() { "alarm" } else { "alert" };
     let add = if base.is_empty() {
-        "Add a rule for it in the alert route settings".to_string()
+        "Add a rule for it on Alert routes".to_string()
     } else {
-        format!("[Add a rule for it]({base}/settings/alerts)")
+        format!("[Add a rule for it]({base}/alerts/routes)")
     };
     format!("No rule on this route names this {what}, so no fix was started. {add} to have CoderHelm open a pull request when it fires.")
 }
@@ -2756,7 +2756,7 @@ pub async fn test_notify(
         "recommendations" => notify::messages::test_message("New log findings", &format!("{base}/logs")),
         "updates" => notify::messages::test_message(
             "Updates and requests for a person",
-            &format!("{base}/settings/alerts"),
+            &format!("{base}/alerts/routes"),
         ),
         _ => notify::messages::test_message("Review reminders", &format!("{base}/reviewer")),
     };
@@ -3088,7 +3088,7 @@ mod tests {
         assert_eq!(
             line,
             "No rule on this route names this alarm, so no fix was started. \
-             [Add a rule for it](https://app.example.com/settings/alerts) to have CoderHelm open a \
+             [Add a rule for it](https://app.example.com/alerts/routes) to have CoderHelm open a \
              pull request when it fires."
         );
         assert!(!line.contains("Notification only"));

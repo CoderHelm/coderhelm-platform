@@ -1403,7 +1403,7 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
     if has_usage {
         let _ = writeln!(
             text,
-            "\nTOKEN USAGE\n{usage_head}\n{month_line}{week_line}\nToken limit: {app}/settings/budget/"
+            "\nTOKEN USAGE\n{usage_head}\n{month_line}{week_line}\nToken limits: {app}/settings/budget/"
         );
     }
     let _ = write!(
@@ -1566,7 +1566,7 @@ pub fn render(sm: &Summary, access: Access, unsubscribe_url: &str) -> Rendered {
             r#"{h}{lines}{split}{more}"#,
             h = h2("Token usage"),
             split = token_table(u.week_tokens.as_ref(), &u.month_tokens, month),
-            more = more_link("Token limit", &format!("{app}/settings/budget/")),
+            more = more_link("Token limits", &format!("{app}/settings/budget/")),
         )));
     }
     let _ = write!(

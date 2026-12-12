@@ -71,7 +71,7 @@ pub fn pausable(f: &str) -> bool {
 /// a feature's name).
 pub const TEAM: &str = "_team";
 
-/// Features that are never paused, in the order the Token limit page names
+/// Features that are never paused, in the order the Token limits page names
 /// them as exempt.
 pub fn exempt() -> &'static [&'static str] {
     &NEVER_PAUSED
@@ -80,7 +80,7 @@ pub fn exempt() -> &'static [&'static str] {
 /// The most a daily limit may be set to (dollars).
 pub const MAX_LIMIT_USD: f64 = 100_000.0;
 
-/// Every feature a daily limit can hold, in the order the Token limit page
+/// Every feature a daily limit can hold, in the order the Token limits page
 /// lists them: the main automatic work first, then the rest.
 pub fn limited_features() -> Vec<&'static str> {
     let first = [
@@ -115,7 +115,7 @@ pub fn refusal_text(who: &str, limit_usd: f64) -> String {
     format!(
         "{who} reached its daily limit (${limit_usd:.2}) and its automatic work is paused until \
          00:00 UTC, when it starts again by itself. An admin can resume it or change the limit on \
-         the Token limit page."
+         the Token limits page."
     )
 }
 
@@ -123,7 +123,7 @@ pub fn refusal_text(who: &str, limit_usd: f64) -> String {
 pub fn off_text(who: &str) -> String {
     format!(
         "{who} is turned off: its automatic work doesn't start until an admin turns it on again \
-         on the Token limit page."
+         on the Token limits page."
     )
 }
 
@@ -336,7 +336,7 @@ pub struct WatchSettings {
     pub off: std::collections::BTreeSet<String>,
 }
 
-/// What an admin sets on the Token limit page: the team's daily limit, each
+/// What an admin sets on the Token limits page: the team's daily limit, each
 /// feature's own, and the features turned off. Written whole.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DailyLimits {
@@ -1012,7 +1012,7 @@ pub async fn set_ceiling(
     }
 }
 
-/// Writes what an admin set on the Token limit page, whole: the team's
+/// Writes what an admin set on the Token limits page, whole: the team's
 /// daily limit, each feature's own and the features turned off. Pauses and
 /// resumes are kept as they are.
 pub async fn save_limits(

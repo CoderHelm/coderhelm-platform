@@ -143,7 +143,7 @@ pub fn settings_href(f: Feature, repo: &str) -> String {
         Feature::Security => "/security/policy".into(),
         Feature::Instructions | Feature::AgentFile => "/settings/instructions".into(),
         Feature::GitConventions => "/settings/workflow".into(),
-        Feature::Alerts => "/settings/alerts".into(),
+        Feature::Alerts => "/alerts/routes".into(),
         Feature::CodeGraph => "/graph".into(),
     }
 }

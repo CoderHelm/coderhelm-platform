@@ -100,7 +100,7 @@ pub fn end_if_overdue(s: &mut NoteStep, now: chrono::DateTime<chrono::Utc>) -> b
     let file = r.workflow.rsplit('/').next().unwrap_or(&r.workflow);
     s.result = if r.state == WAITING_APPROVAL {
         format!(
-            "not done: the approval it asked for on the Agent permissions page had no answer in {} hours; CoderHelm stopped waiting on it",
+            "not done: the approval it asked for on the Agent approvals page had no answer in {} hours; CoderHelm stopped waiting on it",
             APPROVAL_LIMIT_SECS / 3600
         )
     } else if r.workflow_run_id == 0 {
@@ -136,7 +136,7 @@ pub fn waiting_line(c: &OutsideChange) -> Option<String> {
     let s = c.steps.iter().find(|s| outside_work::under_way(s))?;
     let r = s.run.as_ref()?;
     let what = if r.state == WAITING_APPROVAL {
-        "an answer to its approval card on the Agent permissions page".to_string()
+        "an answer to its approval card on the Agent approvals page".to_string()
     } else {
         let file = r.workflow.rsplit('/').next().unwrap_or(&r.workflow);
         if r.workflow_run_id == 0 {
@@ -514,7 +514,7 @@ async fn act(
                 ..Default::default()
             });
             s.result = format!(
-                "waiting for approval on the Agent permissions page ({}); CoderHelm does it once it is approved",
+                "waiting for approval on the Agent approvals page ({}); CoderHelm does it once it is approved",
                 headline.trim_end_matches('.')
             );
             return;
@@ -522,7 +522,7 @@ async fn act(
         Gated::Refused(m) => {
             s.run = None;
             s.result = format!(
-                "not done: the team's agent permissions refuse `{tool}` here ({}); allow `{tool}` for this repository on the Agent permissions page",
+                "not done: the team's agent permissions refuse `{tool}` here ({}); allow `{tool}` for this repository on the Agent approvals page",
                 one_line(&m)
             );
             return;
@@ -637,13 +637,13 @@ async fn note_permission_needed(cx: &Ctx<'_>) {
 }
 
 /// What the run page says, once, when the GitHub app lacks Actions: write:
-/// the one install-level item and where it is lifted (the Setup checks
+/// the one install-level item and where it is lifted (the Install checks
 /// page's "Starting workflows" check links the app's permissions page).
 pub fn actions_write_note() -> String {
     format!(
         "{}. Without it CoderHelm starts workflows through the labels they run on, reads the \
          results already there, and never re-runs a failed job; only if the team wants it to, \
-         Setup checks, \"Starting workflows\", links the permission page.",
+         Install checks, \"Starting workflows\", links the permission page.",
         common::github_grants::install_item(
             "actions",
             "write",

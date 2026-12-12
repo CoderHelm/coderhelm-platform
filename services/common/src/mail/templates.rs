@@ -868,7 +868,7 @@ pub const TEMPLATES: &[Template] = &[
         body: &[
             Part::Title("{headline}", ""),
             Part::Para("{detail}"),
-            Part::Para("Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day."),
+            Part::Para("Where tokens went, on the Token limits page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day."),
             Part::Button("See where tokens went", "link"),
         ],
         install_may_send: true,

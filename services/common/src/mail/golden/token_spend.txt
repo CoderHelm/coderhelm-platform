@@ -5,7 +5,7 @@ Review spent $12.00 in the last hour
 
 A usual hour is $2.00. Most of it: pull request acme_web_7 $9.00 (12 calls).
 
-Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
+Where tokens went, on the Token limits page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
 
 See where tokens went: https://helm.example.org/settings/budget/
 
