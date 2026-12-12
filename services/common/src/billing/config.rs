@@ -179,8 +179,10 @@ mod tests {
         assert_eq!(c.prices.team_month, "price_TEST_TEAM_MONTH");
         assert_eq!(c.tax_behavior, "exclusive");
         assert_eq!(c.webhook_secrets, vec!["whsec_example_one".to_string()]);
-        let shown = format!("{c:?}");
-        assert!(!shown.contains("FAKE_FOR_TESTS_ONLY"), "{shown}");
+        assert!(
+            !format!("{c:?}").contains("FAKE_FOR_TESTS_ONLY"),
+            "Debug printed the key"
+        );
     }
 
     #[test]

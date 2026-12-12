@@ -1461,7 +1461,10 @@ mod tests {
     fn the_key_is_never_printed() {
         let c = Client::new(Arc::new(Fake::new()), test_key());
         let shown = format!("{c:?} {} {:?}", test_key(), test_key());
-        assert!(!shown.contains("FAKE_FOR_TESTS_ONLY"), "{shown}");
+        assert!(
+            !shown.contains("FAKE_FOR_TESTS_ONLY"),
+            "Debug printed the key"
+        );
         assert!(shown.contains("sk_***"));
         assert_eq!(test_key().mode(), Some(StripeMode::Test));
         assert_eq!(SecretKey::new("sk_live_x").mode(), Some(StripeMode::Live));
