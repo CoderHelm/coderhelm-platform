@@ -60,6 +60,7 @@ pub mod foryou_nudge;
 pub mod foryou_plan;
 pub mod foryou_signals;
 pub mod foryou_tests;
+pub mod foryou_turns;
 pub mod github;
 pub mod github_hybrid;
 #[cfg(test)]

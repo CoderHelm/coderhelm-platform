@@ -38,3 +38,17 @@ The dashboard paints from the first request and fills the rest in as each part
 arrives: a loading line for Navigator, plans and findings, then their rows. A
 page that hasn't changed is read less often (every 15 seconds, backing off to a
 minute); the slow parts are read on every fourth look.
+
+## The order
+
+`GET /api/foryou` carries its own order beside the lists, made by
+`routes/foryou_turns.rs`: `next` (the one thing to do first and why it is
+first), `groups` (Yours now, Waiting on others, With CoderHelm, each thing
+once, three or more security findings as one row), `counts` (with the sentence
+under the page's title) and `folded` (the sections below, each with its line).
+The stuck slice last kept is ranked with the rest, so Navigator is never asked
+on this path; the answer's `version` includes it, so a poll sees a new slice.
+The dashboard shows this order, the side menu counts it, and the MCP server's
+`for_you` tool answers with it in short. The dashboard orders the page itself
+only for an older server, or for the moment it knows more than the answer (a
+row just put away, a card held under the pointer, rows read after it).
