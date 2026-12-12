@@ -2211,24 +2211,32 @@ async fn handle_pull_request(
     // A Tests setup pull request: record it and check the workflow again.
     super::tests_setup::on_pr_closed(state, payload, installation_id, team_id, merged).await;
 
-    // A stopped auto-merge has no loop running to see the PR close: record it
-    // here (any PR, not only CoderHelm's).
+    // The PR's merge gate, whatever it waited on, records the close here
+    // (any PR, not only CoderHelm's). Only a gate polling CI reads the PR
+    // again on its own; one waiting on approvals, a failing check, a stop
+    // or a conflict has nothing left that wakes it once a person or the
+    // merge queue merges, so it stayed "waiting" with auto-merge armed.
     {
         let repo = &payload["repository"];
         let pr_number = payload["pull_request"]["number"].as_u64().unwrap_or(0);
         if pr_number != 0 {
-            if let Err(e) = merge_gate::finish_stopped(
-                &state.dynamo,
-                &state.config.settings_table_name,
-                team_id,
-                repo["owner"]["login"].as_str().unwrap_or(""),
-                repo["name"].as_str().unwrap_or(""),
-                pr_number,
-                merged,
-            )
-            .await
+            if let Some((gate_merged, merged_by)) =
+                merge_gate::closed_outcome(&payload["pull_request"])
             {
-                warn!(pr_number, error = %e, "Could not record a stopped auto-merge's PR as closed");
+                if let Err(e) = merge_gate::finish_closed(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    team_id,
+                    repo["owner"]["login"].as_str().unwrap_or(""),
+                    repo["name"].as_str().unwrap_or(""),
+                    pr_number,
+                    gate_merged,
+                    &merged_by,
+                )
+                .await
+                {
+                    warn!(pr_number, error = %e, "Could not record the merge gate's PR as closed");
+                }
             }
             // Merged with CoderHelm's request for changes on it: the flagged
             // lines left as they were, or fixed first (the outcome log),

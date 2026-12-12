@@ -41,9 +41,8 @@ use crate::passes::{attr_n, attr_s};
 use crate::WorkerState;
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::merge_gate::{
-    record_sk as gate_sk, Control, Stopped, STATE_BLOCKED_CI, STATE_CLOSED, STATE_DECLINED,
-    STATE_HEAD_MOVED, STATE_MERGED, STATE_PAUSED, STATE_STOPPED, STATE_WAITING_APPROVAL,
-    STATE_WAITING_CI,
+    record_sk as gate_sk, Control, Stopped, STATE_BLOCKED_CI, STATE_DECLINED, STATE_HEAD_MOVED,
+    STATE_MERGED, STATE_PAUSED, STATE_STOPPED, STATE_WAITING_APPROVAL, STATE_WAITING_CI,
 };
 use std::collections::HashMap;
 use tracing::{info, warn};
@@ -1601,17 +1600,6 @@ async fn evaluate(
         if by_coderhelm && queued && claim_queue_merged(state, msg).await {
             return after_merge(state, github, msg, record, &cfg, Vec::new(), None).await;
         }
-        set_state(
-            state,
-            msg,
-            if by_coderhelm {
-                STATE_MERGED
-            } else {
-                STATE_CLOSED
-            },
-            "",
-        )
-        .await;
         if record.status_comment_id.is_some() || !record.status_body.is_empty() {
             let note = if by_coderhelm {
                 "Merged. Nothing left to do."
@@ -1622,6 +1610,25 @@ async fn evaluate(
             };
             let body = render_status(&msg.head_sha, &msg.base_branch, &[], Some(note), None);
             publish_status(state, github, msg, record, &body).await;
+        }
+        // After the status edit (which is bound to this chain): the record
+        // says merged for any merge (by hand, the queue or this gate) and
+        // closed otherwise, and every chain on it stops.
+        let (merged, merged_by) = common::merge_gate::closed_outcome(&pr)
+            .unwrap_or((pr["merged"].as_bool() == Some(true), String::new()));
+        if let Err(e) = common::merge_gate::finish_closed(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &msg.team_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+            msg.pr_number,
+            merged,
+            &merged_by,
+        )
+        .await
+        {
+            warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the PR as closed");
         }
         return Ok(Next::Stop);
     }
@@ -3430,12 +3437,27 @@ pub async fn wake_after_review(
 /// check runs, its commit statuses).
 pub(crate) const SWEEP_LOOK_REQUESTS: u64 = 3;
 
-/// The backstop (part of the pull request watch sweep): every gate record
-/// still open and idle (`common::merge_gate::sweep_looks`) is read against
-/// its PR's current head. One CoderHelm approved at that head, with every
-/// check passed, gets one wake per head, ever (`sweep_claim_sk`), so a
-/// merge an event never re-triggered still happens, and a PR the gate then
-/// declines is never looped on. The gate decides the merge itself. Returns
+/// The backstop and the sync (part of the pull request watch sweep).
+///
+/// Every gate record not finished and idle a few minutes
+/// (`common::merge_gate::sync_looks`) is read against GitHub, least recently
+/// read first and at most `SYNC_MAX_LOOKS` a sweep, inside the sweep's
+/// GitHub budget:
+///
+/// - its pull request merged or closed: the record says so
+///   (`finish_closed`), so a close no event reported (a missed delivery)
+///   still leaves the reviewer page's waiting list;
+/// - open on the gate's head: the head's checks as they are now are written
+///   beside the gate (`record_synced`), so a check that passed since the
+///   gate last wrote shows as passing;
+/// - one CoderHelm approved at its head, with every check passed and idle
+///   past `SWEEP_IDLE_SECS`, gets one wake per head, ever
+///   (`sweep_claim_sk`), so a merge an event never re-triggered still
+///   happens, and a PR the gate then declines is never looped on. The gate
+///   decides the merge itself.
+///
+/// A team whose every due gate was read gets the time (`mark_team_synced`):
+/// the page says when its list was last read against GitHub. Returns
 /// `owner/repo#pr` for each woken.
 pub(crate) async fn sweep_stalled(
     state: &WorkerState,
@@ -3444,6 +3466,8 @@ pub(crate) async fn sweep_stalled(
 ) -> Vec<String> {
     let now = chrono::Utc::now().timestamp();
     let mut woken = Vec::new();
+    let mut healed = Vec::new();
+    let mut looks = 0usize;
     for team in super::learning_wait::teams(state).await {
         let items = match gate_records(state, &team).await {
             Ok(i) => i,
@@ -3452,25 +3476,22 @@ pub(crate) async fn sweep_stalled(
                 continue;
             }
         };
-        for item in items {
-            let sk = text(&item, "sk");
-            let Some((owner, repo, pr)) = common::merge_gate::parse_record_sk(&sk) else {
+        // A team with no gate has nothing to read: it is synced too.
+        let due = sync_due(&items, now);
+        let (mut looked, mut closed, mut missed) = (0usize, 0usize, 0usize);
+        for item in due {
+            let Some((owner, repo, pr)) = common::merge_gate::parse_record_sk(&text(item, "sk"))
+            else {
                 continue;
             };
-            let idle = now - common::merge_gate::last_touched(&item);
-            if !common::merge_gate::sweep_looks(
-                &text(&item, "state"),
-                common::merge_gate::stopped(&item).is_some(),
-                idle,
-            ) {
-                continue;
-            }
-            let installation_id = num(&item, "installation_id").unwrap_or(0) as u64;
-            if installation_id == 0
+            let installation_id = num(item, "installation_id").unwrap_or(0) as u64;
+            if looks >= common::merge_gate::SYNC_MAX_LOOKS
+                || installation_id == 0
                 || !budget
                     .allows(state, installation_id, SWEEP_LOOK_REQUESTS)
                     .await
             {
+                missed += 1;
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(v) = clients.entry(installation_id) {
@@ -3483,33 +3504,232 @@ pub(crate) async fn sweep_stalled(
                     Ok(g) => {
                         v.insert(g);
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        missed += 1;
+                        continue;
+                    }
                 }
             }
+            looks += 1;
             let github = &clients[&installation_id];
-            let self_authored = item
-                .get("self_authored")
-                .and_then(|v| v.as_bool().ok())
-                .copied()
-                .unwrap_or(false);
-            if sweep_one(
+            match sync_one(
                 state,
                 github,
                 &team,
                 installation_id,
                 (&owner, &repo, pr),
-                self_authored,
+                item,
+                now,
             )
             .await
             {
-                woken.push(format!("{owner}/{repo}#{pr}"));
+                Synced::Closed => {
+                    looked += 1;
+                    closed += 1;
+                    healed.push(format!("{owner}/{repo}#{pr}"));
+                }
+                Synced::Open { woken: w } => {
+                    looked += 1;
+                    if w {
+                        woken.push(format!("{owner}/{repo}#{pr}"));
+                    }
+                }
+                Synced::Failed => missed += 1,
             }
         }
+        // Only a team whose every due gate was read is "synced" now.
+        if missed == 0 {
+            if let Err(e) = common::merge_gate::mark_team_synced(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &team,
+                now,
+                looked,
+                closed,
+            )
+            .await
+            {
+                warn!(team_id = %team, error = %e, "Merge gate sweep: could not record the sync");
+            }
+        }
+    }
+    if !healed.is_empty() {
+        info!(prs = ?healed, "Merge gate sweep: merged or closed with no event recorded, now recorded");
     }
     if !woken.is_empty() {
         info!(prs = ?woken, "Merge gate sweep: approved and green, woken");
     }
     woken
+}
+
+/// Pure: the gate records the sync reads now
+/// (`common::merge_gate::sync_looks`), least recently read first.
+pub(crate) fn sync_due(
+    items: &[HashMap<String, AttributeValue>],
+    now: i64,
+) -> Vec<&HashMap<String, AttributeValue>> {
+    let mut due: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            common::merge_gate::sync_looks(
+                &text(item, "state"),
+                now - common::merge_gate::last_touched(item),
+                num(item, "synced_at"),
+                now,
+            )
+        })
+        .collect();
+    due.sort_by_key(|item| num(item, "synced_at").unwrap_or(0));
+    due
+}
+
+/// How one gate's read went.
+enum Synced {
+    /// Merged or closed: recorded.
+    Closed,
+    /// Open; `woken` when the backstop woke its gate.
+    Open { woken: bool },
+    /// GitHub couldn't be read, or the record couldn't be written.
+    Failed,
+}
+
+/// Reads one gate's pull request and brings its record up to date
+/// ([`sweep_stalled`]).
+async fn sync_one(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team: &str,
+    installation_id: u64,
+    (owner, repo, pr_number): (&str, &str, u64),
+    item: &HashMap<String, AttributeValue>,
+    now: i64,
+) -> Synced {
+    let table = &state.config.settings_table_name;
+    let pr = match github.get_pull_request(owner, repo, pr_number).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read the PR");
+            return Synced::Failed;
+        }
+    };
+    if let Some((merged, merged_by)) = common::merge_gate::closed_outcome(&pr) {
+        return match common::merge_gate::finish_closed(
+            &state.dynamo,
+            table,
+            team,
+            owner,
+            repo,
+            pr_number,
+            merged,
+            &merged_by,
+        )
+        .await
+        {
+            Ok(_) => Synced::Closed,
+            Err(e) => {
+                warn!(pr = pr_number, error = %e, "Merge gate sweep: could not record the PR as closed");
+                Synced::Failed
+            }
+        };
+    }
+    let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
+    // The checks of the head the gate is bound to: what its CI line speaks of.
+    let ci = if !head.is_empty() && head == text(item, "head_sha") {
+        match ci_summary(github, owner, repo, &head).await {
+            Ok(summary) => Some(summary),
+            Err(e) => {
+                warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ci_now = ci.as_ref().map(|c| common::merge_gate::CiNow {
+        pending: c.pending.clone(),
+        failing: c.failing.clone(),
+    });
+    if let Err(e) = common::merge_gate::record_synced(
+        &state.dynamo,
+        table,
+        team,
+        owner,
+        repo,
+        pr_number,
+        now,
+        ci_now.as_ref().map(|c| (head.as_str(), c)),
+    )
+    .await
+    {
+        warn!(pr = pr_number, error = %e, "Merge gate sweep: could not record the read");
+        return Synced::Failed;
+    }
+    // CI on the gate's head moved since the gate last looked, and no event
+    // woke it: wake it once for this head and CI state, so its own state
+    // and status comment catch up.
+    if let Some(c) = ci_now.as_ref() {
+        let state_now = text(item, "state");
+        let gate_ci = common::merge_gate::gate_ci_state(&text(item, "status_body"));
+        if common::merge_gate::sync_wakes(&state_now, gate_ci, c) {
+            let claim = common::claim::claim(
+                &state.dynamo,
+                table,
+                team,
+                &common::merge_gate::sync_claim_sk(owner, repo, pr_number, &head, c.state()),
+                common::merge_gate::SWEEP_CLAIM_SECS,
+            )
+            .await;
+            if claim == common::claim::Claim::Won {
+                let msg = AwaitMergeMessage {
+                    team_id: team.to_string(),
+                    installation_id,
+                    repo_owner: owner.to_string(),
+                    repo_name: repo.to_string(),
+                    pr_number,
+                    head_sha: head.clone(),
+                    base_branch: pr["base"]["ref"].as_str().unwrap_or("").to_string(),
+                    self_authored: item
+                        .get("self_authored")
+                        .and_then(|v| v.as_bool().ok())
+                        .copied()
+                        .unwrap_or(false),
+                    attempts: 0,
+                    chain_id: String::new(),
+                    error_retries: 0,
+                    wake: common::merge_gate::WAKE_SWEEP.to_string(),
+                };
+                return Synced::Open {
+                    woken: send(state, &msg, 0, 0).await,
+                };
+            }
+        }
+    }
+    let idle = now - common::merge_gate::last_touched(item);
+    if !common::merge_gate::sweep_looks(
+        &text(item, "state"),
+        common::merge_gate::stopped(item).is_some(),
+        idle,
+    ) {
+        return Synced::Open { woken: false };
+    }
+    let self_authored = item
+        .get("self_authored")
+        .and_then(|v| v.as_bool().ok())
+        .copied()
+        .unwrap_or(false);
+    let green = ci.as_ref().map(|c| c.ci() == Ci::Green);
+    let woken = sweep_one(
+        state,
+        github,
+        team,
+        installation_id,
+        (owner, repo, pr_number),
+        &pr,
+        green,
+        self_authored,
+    )
+    .await;
+    Synced::Open { woken }
 }
 
 /// The repositories of one team's gate records (each armed in the
@@ -3562,23 +3782,20 @@ async fn gate_records(
     .await
 }
 
-/// Reads one idle gate's PR and wakes it when it is approved and green at
-/// its current head. True when woken.
+/// Wakes one idle gate whose open PR (`pr`, just read) CoderHelm approved
+/// at its current head with every check passed (`green`: the head's checks
+/// as the sync read them, `None` when it read none). True when woken.
+#[allow(clippy::too_many_arguments)]
 async fn sweep_one(
     state: &WorkerState,
     github: &GitHubClient,
     team: &str,
     installation_id: u64,
     (owner, repo, pr_number): (&str, &str, u64),
+    pr: &serde_json::Value,
+    green: Option<bool>,
     self_authored: bool,
 ) -> bool {
-    let pr = match github.get_pull_request(owner, repo, pr_number).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read the PR");
-            return false;
-        }
-    };
     let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
     let open = pr["state"].as_str() == Some("open") && !head.is_empty();
     if !open {
@@ -3604,12 +3821,16 @@ async fn sweep_one(
     if verdict.as_deref() != Some("APPROVE") {
         return false;
     }
-    let green = match ci_summary(github, owner, repo, &head).await {
-        Ok(summary) => summary.ci() == Ci::Green,
-        Err(e) => {
-            warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
-            return false;
-        }
+    // The gate's head moved: the sync read no checks for this head.
+    let green = match green {
+        Some(g) => g,
+        None => match ci_summary(github, owner, repo, &head).await {
+            Ok(summary) => summary.ci() == Ci::Green,
+            Err(e) => {
+                warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
+                return false;
+            }
+        },
     };
     if !common::merge_gate::sweep_wakes(open, verdict.as_deref(), green) {
         return false;
