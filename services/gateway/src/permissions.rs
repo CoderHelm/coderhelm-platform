@@ -23,10 +23,20 @@ pub fn role_level(role: &str) -> u8 {
     }
 }
 
-/// Roles the gateway accepts on a record. `billing` is kept for older records;
-/// nothing requires it, so it has exactly a member's access and is not offered.
+/// Roles the gateway accepts on a record. `billing` is a member who also
+/// manages billing (`billing.manage`).
 /// `reader` is a person who connected an AI tool without an account
 /// (`bases::READER_ROLE`): a viewer's reads, never a seat.
+/// See the plan (everyone on the team).
+pub const BILLING_VIEW: &str = "billing.view";
+/// Pay, change the card, cancel, invoices, details (owners, admins, the
+/// Billing role, and custom roles that hold it). Never an API key or an app.
+pub const BILLING_MANAGE: &str = "billing.manage";
+
+/// Capabilities no API key and no connected app ever holds, whatever its
+/// scopes: billing is managed by people in the dashboard.
+pub const NEVER_FOR_KEYS_OR_APPS: &[&str] = &[BILLING_MANAGE];
+
 pub const VALID_ROLES: &[&str] = &["owner", "admin", "billing", "member", "viewer", "reader"];
 
 #[derive(Serialize, Clone, Copy)]
@@ -65,8 +75,8 @@ pub const ROLES: &[RoleInfo] = &[
         key: "billing",
         label: "Billing",
         level: 2,
-        summary: "Older role with the same access as Member.",
-        assignable: false,
+        summary: "Works with CoderHelm like a Member, and manages billing: plan, card, invoices.",
+        assignable: true,
     },
     RoleInfo {
         key: "admin",
@@ -193,6 +203,20 @@ pub const CAPABILITIES: &[Capability] = &[
         short_label: "See the team",
         min_role: "viewer",
         handlers: &["users::list_users", "roles::list_roles"],
+    },
+    Capability {
+        key: BILLING_VIEW,
+        label: "See the team's plan, its status and what it includes",
+
+        short_label: "See the plan",
+        min_role: "viewer",
+        handlers: &[
+            "billing::get_config",
+            "billing::get_summary",
+            "billing::get_usage",
+            "billing::get_status",
+            "hybrid_billing::link_view",
+        ],
     },
     Capability {
         key: "own_account",
@@ -410,6 +434,43 @@ pub const CAPABILITIES: &[Capability] = &[
             "plugin_pkgs::reject_draft",
             "plugin_pkgs::stop_draft",
             "plugin_pkgs::cancel_draft",
+        ],
+    },
+    // ── Billing role (and admins, owners) ───────────────────────────
+    Capability {
+        key: BILLING_MANAGE,
+        label: "Manage billing: choose the plan, pay, change the card, cancel or restart the plan, see and download invoices, and set the billing email and tax details",
+
+        short_label: "Manage billing",
+        min_role: "billing",
+        handlers: &[
+            "billing::preview",
+            "billing::subscribe",
+            "billing::subscribe_confirm",
+            "billing::subscribe_abandon",
+            "billing::card_setup",
+            "billing::card_default",
+            "billing::card_remove",
+            "billing::list_invoices",
+            "billing::invoices_archive",
+            "billing::get_invoice",
+            "billing::invoice_pay",
+            "billing::invoice_pay_intent",
+            "billing::invoice_send",
+            "billing::restore_preview",
+            "billing::put_details",
+            "billing::add_tax_id",
+            "billing::remove_tax_id",
+            "billing::cancel",
+            "billing::resume",
+            "billing::change_interval",
+            "billing::interval_preview",
+            "billing::unschedule_interval",
+            "billing::stop",
+            "billing::refund_request",
+            "hybrid_billing::link_confirm",
+            "hybrid_billing::relay_subscribe",
+            "hybrid_billing::relay_remove",
         ],
     },
     // ── Admins ──────────────────────────────────────────────────────
@@ -1473,7 +1534,13 @@ mod tests {
         }
         let mut out = BTreeMap::new();
         for (file, func) in routed {
-            let path = dir.join("routes").join(format!("{file}.rs"));
+            let flat = dir.join("routes").join(format!("{file}.rs"));
+            // A module kept in its own folder (`routes/billing/mod.rs`).
+            let path = if flat.exists() {
+                flat
+            } else {
+                dir.join("routes").join(&file).join("mod.rs")
+            };
             let Ok(src) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -1509,6 +1576,9 @@ mod tests {
                     "{h} is listed under more than one capability"
                 );
                 let Some(actual) = guards.get(*h) else {
+                    if pending_handler(h) {
+                        continue;
+                    }
                     panic!("{h} (capability {}) is not a routed handler", cap.key);
                 };
                 assert_eq!(
@@ -1534,6 +1604,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Handlers listed ahead of the pull request that routes them: the relay
+    /// billing routes (task 3). Checked like any other once their file exists.
+    fn pending_handler(h: &str) -> bool {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+        h.starts_with("hybrid_billing::") && !dir.join("hybrid_billing.rs").exists()
+    }
+
+    #[test]
+    fn every_billing_handler_is_in_a_billing_capability_and_only_the_reads_are_baseline() {
+        let main = include_str!("main.rs");
+        let mut routed: BTreeSet<String> = BTreeSet::new();
+        for chunk in main.split("routes::billing::").skip(1) {
+            let name: String = chunk
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && name != "webhook" {
+                routed.insert(format!("billing::{name}"));
+            }
+        }
+        for chunk in main.split("routes::hybrid_billing::").skip(1) {
+            let name: String = chunk
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            routed.insert(format!("hybrid_billing::{name}"));
+        }
+        assert!(routed.len() >= 28, "only {} billing routes", routed.len());
+        for h in &routed {
+            let cap = handler_capability(h)
+                .unwrap_or_else(|| panic!("{h} is routed but in no capability"));
+            assert!(
+                cap.key == BILLING_VIEW || cap.key == BILLING_MANAGE,
+                "{h} is under {}",
+                cap.key
+            );
+        }
+        let view = capability(BILLING_VIEW).unwrap();
+        assert!(is_baseline(view));
+        let reads: BTreeSet<&str> = view.handlers.iter().copied().collect();
+        assert_eq!(
+            reads,
+            BTreeSet::from([
+                "billing::get_config",
+                "billing::get_summary",
+                "billing::get_usage",
+                "billing::get_status",
+                "hybrid_billing::link_view",
+            ])
+        );
+        let manage = capability(BILLING_MANAGE).unwrap();
+        assert_eq!(manage.min_role, "billing");
+        assert!(customizable(manage));
+        // The webhook is outside the session API: never decided by a role.
+        assert!(routed_handler("POST", "/webhooks/stripe").is_none());
+    }
+
+    #[test]
+    fn the_billing_role_is_assignable_and_holds_billing_with_a_members_work() {
+        let billing = ROLES.iter().find(|r| r.key == "billing").unwrap();
+        assert!(billing.assignable);
+        let caps = builtin_capabilities("billing");
+        assert!(caps.contains(BILLING_MANAGE));
+        assert!(builtin_capabilities("member").is_subset(&caps));
+        assert!(!caps.contains("repos"));
+        for r in ["owner", "admin"] {
+            assert!(builtin_capabilities(r).contains(BILLING_MANAGE), "{r}");
+        }
+        for r in ["member", "viewer", "reader"] {
+            let c = builtin_capabilities(r);
+            assert!(!c.contains(BILLING_MANAGE), "{r}");
+            assert!(c.contains(BILLING_VIEW), "{r}");
+        }
+        // Admins may give the Billing role, as they give Member.
+        assert!(can_grant("admin", "billing"));
+        assert!(!can_grant("member", "billing"));
+        assert!(grantable_roles("admin").contains(&"billing"));
+        // A finance custom role: the baseline reads plus billing.manage.
+        let finance = custom(&[BILLING_MANAGE]);
+        assert!(matches!(
+            resolve_access(&finance, Some("billing::subscribe")),
+            Access::Allow {
+                effective_role: "billing"
+            }
+        ));
+        assert!(matches!(
+            resolve_access(&finance, Some("api::sync_repos")),
+            Access::Deny { .. }
+        ));
     }
 
     fn custom(caps: &[&str]) -> Holder {
@@ -1678,7 +1839,9 @@ mod tests {
             .unwrap()
             .iter()
             .all(|k| customizable(capability(k).unwrap())));
-        assert!(template_capabilities("billing").is_none());
+        assert!(template_capabilities("billing")
+            .unwrap()
+            .contains(&BILLING_MANAGE));
     }
 
     #[test]
@@ -1919,7 +2082,7 @@ mod tests {
         assert!(routes.len() > 150, "read {} routes", routes.len());
         let routed: BTreeSet<&str> = routes.values().map(String::as_str).collect();
         for cap in CAPABILITIES {
-            for h in cap.handlers {
+            for h in cap.handlers.iter().filter(|h| !pending_handler(h)) {
                 assert!(routed.contains(h), "{h} has no route in the API router");
             }
         }
@@ -2007,10 +2170,13 @@ mod tests {
         assert!(can_grant("owner", "owner"));
         assert!(!can_grant("owner", "superuser"));
 
-        assert_eq!(grantable_roles("admin"), vec!["reader", "viewer", "member"]);
+        assert_eq!(
+            grantable_roles("admin"),
+            vec!["reader", "viewer", "member", "billing"]
+        );
         assert_eq!(
             grantable_roles("owner"),
-            vec!["reader", "viewer", "member", "admin", "owner"]
+            vec!["reader", "viewer", "member", "billing", "admin", "owner"]
         );
         // A reader (connected from an AI tool, not a seat) reads what a
         // viewer reads, and admins manage readers.

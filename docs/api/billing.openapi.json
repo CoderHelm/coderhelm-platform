@@ -1,0 +1,2614 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "CoderHelm billing API (dashboard)",
+    "description": "The routes the dashboard's billing screens call, with a signed-in session. Hosted only: a self-hosted install answers 404. Mutations need an `Idempotency-Key` header (a new UUID whenever the body changes) and an `If-Match` header with the summary's `version`. Amounts are integers in cents, USD. Errors are `{code, message}`.",
+    "license": {
+      "name": "FSL-1.1-ALv2",
+      "identifier": "FSL-1.1-ALv2"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/billing/config": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The publishable key, the mode and the prices.",
+        "operationId": "get_config",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/summary": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The team's plan and status; the card, details and invoices only for\n`billing.manage` holders.",
+        "operationId": "get_summary",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/usage": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The month's plan usage (the gate's own counts).",
+        "operationId": "get_usage",
+        "parameters": [
+          {
+            "name": "month",
+            "in": "query",
+            "description": "YYYY-MM; this month when left out",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/status": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Whether our payment provider answers.",
+        "operationId": "get_status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/preview": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The first invoice for an interval and address, tax included.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/subscribe": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Starts Team (12.1); a Free team paying for the relay upgrades its own\nsubscription (12.1b).",
+        "operationId": "subscribe",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscribeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscribeResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/subscribe/confirm": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "After the client confirmed the payment: the state now.",
+        "operationId": "subscribe_confirm",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/subscribe/abandon": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Cancels a pending first payment (Start again).",
+        "operationId": "subscribe_abandon",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/card/setup": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "A SetupIntent for a new card.",
+        "operationId": "card_setup",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientSecret"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/card/default": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Makes a saved card the one charged; pays what is owed with it (12.3).",
+        "operationId": "card_default",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentMethodRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/card": {
+      "delete": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Removes the saved card (only when nothing will be charged).",
+        "operationId": "card_remove",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/invoices": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The team's invoices, newest first.",
+        "operationId": "list_invoices",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvoiceList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/invoices/archive": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Every invoice PDF in one zip, linked for five minutes.",
+        "operationId": "invoices_archive",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{url}`"
+          }
+        }
+      }
+    },
+    "/api/billing/invoices/{id}": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "One invoice with its lines, tax, payment and credit notes.",
+        "operationId": "get_invoice",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The invoice"
+          }
+        }
+      }
+    },
+    "/api/billing/invoices/{id}/pay": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Pays an open invoice; on a paused team, restores Team (T12).",
+        "operationId": "invoice_pay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PayRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/invoices/{id}/pay-intent": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The invoice's confirmation secret (save card and pay, 12.3).",
+        "operationId": "invoice_pay_intent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayIntentResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/invoices/{id}/send": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Emails a copy of the invoice (five a day).",
+        "operationId": "invoice_send",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Sent"
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/restore/preview": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "What restoring a paused team charges today.",
+        "operationId": "restore_preview",
+        "responses": {
+          "200": {
+            "description": "`{total, lines}`"
+          }
+        }
+      }
+    },
+    "/api/billing/details": {
+      "put": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The billing name, email and address (future invoices).",
+        "operationId": "put_details",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetailsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/tax-ids": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Adds a tax id.",
+        "operationId": "add_tax_id",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaxIdInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/tax-ids/{id}": {
+      "delete": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Removes a tax id.",
+        "operationId": "remove_tax_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/cancel": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Cancels at the end of the period (12.6).",
+        "operationId": "cancel",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/resume": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Undoes a cancel before the period ends.",
+        "operationId": "resume",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/interval": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Monthly to annual now; annual to monthly at the term end (12.9).",
+        "operationId": "change_interval",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntervalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/interval/preview": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "What switching the billing period charges.",
+        "operationId": "interval_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntervalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/interval/scheduled": {
+      "delete": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Undoes a scheduled move to monthly.",
+        "operationId": "unschedule_interval",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/stop": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Past due or paused: end Team now (12.5).",
+        "operationId": "stop",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/billing/refund-request": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Asks support for a refund (a ticket).",
+        "operationId": "refund_request",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefundRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{ticket_id}`"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Address": {
+        "type": "object",
+        "description": "A billing address, mirrored from the Stripe customer for display.",
+        "properties": {
+          "line1": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line2": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "city": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "postal_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CancelRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/cancel`",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keep_repos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "keep_relay_installs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CardView": {
+        "type": "object",
+        "required": [
+          "brand",
+          "last4",
+          "exp_month",
+          "exp_year"
+        ],
+        "properties": {
+          "brand": {
+            "type": "string"
+          },
+          "last4": {
+            "type": "string"
+          },
+          "exp_month": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "exp_year": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "CheckoutPending": {
+        "type": "object",
+        "required": [
+          "invoice_id"
+        ],
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ClientSecret": {
+        "type": "object",
+        "required": [
+          "client_secret"
+        ],
+        "properties": {
+          "client_secret": {
+            "type": "string"
+          }
+        }
+      },
+      "ConfigResponse": {
+        "type": "object",
+        "description": "`GET /api/billing/config`",
+        "required": [
+          "publishable_key",
+          "mode",
+          "prices"
+        ],
+        "properties": {
+          "publishable_key": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/StripeMode"
+          },
+          "prices": {
+            "$ref": "#/components/schemas/Prices"
+          }
+        }
+      },
+      "DetailsRequest": {
+        "type": "object",
+        "description": "`PUT /api/billing/details`",
+        "properties": {
+          "billing_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ]
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "An error body: `{code, message}` with the codes of 13.3.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Interval": {
+        "type": "string",
+        "description": "The Team item's billing interval.",
+        "enum": [
+          "month",
+          "year"
+        ]
+      },
+      "IntervalRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/interval`",
+        "required": [
+          "interval"
+        ],
+        "properties": {
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          }
+        }
+      },
+      "InvoiceList": {
+        "type": "object",
+        "description": "`GET /api/billing/invoices`",
+        "required": [
+          "invoices"
+        ],
+        "properties": {
+          "invoices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvoiceRow"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "InvoiceRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "created",
+          "status_chip",
+          "amount_due",
+          "amount_paid",
+          "total",
+          "tax",
+          "refunded"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "string"
+          },
+          "period_start": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "period_end": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status_chip": {
+            "type": "string"
+          },
+          "amount_due": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "amount_paid": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tax": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "refunded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pdf_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Line": {
+        "type": "object",
+        "required": [
+          "description",
+          "amount"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Manager": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only for `billing.manage` holders."
+          }
+        }
+      },
+      "MessageKey": {
+        "type": "object",
+        "required": [
+          "message_key"
+        ],
+        "properties": {
+          "message_key": {
+            "type": "string"
+          }
+        }
+      },
+      "NextCharge": {
+        "type": "object",
+        "required": [
+          "amount",
+          "at"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "at": {
+            "type": "string"
+          }
+        }
+      },
+      "OpenInvoice": {
+        "type": "object",
+        "required": [
+          "id",
+          "amount_due",
+          "attempt_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount_due": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "next_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MessageKey"
+              }
+            ]
+          }
+        }
+      },
+      "PayIntentResponse": {
+        "type": "object",
+        "required": [
+          "client_secret",
+          "amount_due"
+        ],
+        "properties": {
+          "client_secret": {
+            "type": "string"
+          },
+          "amount_due": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PayRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/invoices/{id}/pay`",
+        "properties": {
+          "payment_method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PayResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/PayStatus"
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PayStatus": {
+        "type": "string",
+        "enum": [
+          "paid",
+          "requires_action",
+          "failed"
+        ]
+      },
+      "PaymentMethodRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/card/default`",
+        "required": [
+          "payment_method"
+        ],
+        "properties": {
+          "payment_method": {
+            "type": "string"
+          }
+        }
+      },
+      "Plan": {
+        "type": "string",
+        "description": "What a team is entitled to. `SelfHosted` is never stored: it is what\nevery plan read answers on a self-hosted install.",
+        "enum": [
+          "free",
+          "team",
+          "self_hosted"
+        ]
+      },
+      "PreviewRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/preview` and `/interval/preview`",
+        "required": [
+          "interval"
+        ],
+        "properties": {
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          },
+          "address": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ]
+          },
+          "tax_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaxIdInput"
+              }
+            ]
+          }
+        }
+      },
+      "PreviewResponse": {
+        "type": "object",
+        "required": [
+          "subtotal",
+          "tax",
+          "total",
+          "lines",
+          "today",
+          "then"
+        ],
+        "properties": {
+          "subtotal": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tax": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tax_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            }
+          },
+          "today": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "then": {
+            "$ref": "#/components/schemas/Then"
+          }
+        }
+      },
+      "PriceView": {
+        "type": "object",
+        "required": [
+          "amount",
+          "interval"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          }
+        }
+      },
+      "Prices": {
+        "type": "object",
+        "required": [
+          "team_month",
+          "team_year",
+          "relay_month",
+          "relay_year"
+        ],
+        "properties": {
+          "team_month": {
+            "$ref": "#/components/schemas/PriceView"
+          },
+          "team_year": {
+            "$ref": "#/components/schemas/PriceView"
+          },
+          "relay_month": {
+            "$ref": "#/components/schemas/PriceView"
+          },
+          "relay_year": {
+            "$ref": "#/components/schemas/PriceView"
+          }
+        }
+      },
+      "RefundRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/refund-request`",
+        "required": [
+          "invoice_id",
+          "message"
+        ],
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "RelayInstallInfo": {
+        "type": "object",
+        "required": [
+          "address",
+          "cloudfront",
+          "registered_at",
+          "version",
+          "github_orgs"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "cloudfront": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "github_orgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RelayInstallView": {
+        "type": "object",
+        "required": [
+          "install_id",
+          "address",
+          "state",
+          "since"
+        ],
+        "properties": {
+          "install_id": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RelayState"
+          },
+          "since": {
+            "type": "string"
+          }
+        }
+      },
+      "RelayLinkRequest": {
+        "type": "object",
+        "description": "`POST /api/relay/link/{token}`",
+        "required": [
+          "team_id",
+          "code"
+        ],
+        "properties": {
+          "team_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "confirm_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RelayLinkStart": {
+        "type": "object",
+        "description": "`POST /hybrid/billing/link-start`",
+        "required": [
+          "url",
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        }
+      },
+      "RelayLinkView": {
+        "type": "object",
+        "description": "`GET /api/relay/link/{token}`",
+        "required": [
+          "install",
+          "teams"
+        ],
+        "properties": {
+          "install": {
+            "$ref": "#/components/schemas/RelayInstallInfo"
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelayTeamChoice"
+            }
+          }
+        }
+      },
+      "RelayState": {
+        "type": "string",
+        "description": "An install's relay billing state (8.5). Task 3 owns the flows; the\nreconciler moves the installs of a team when the team's state changes.",
+        "enum": [
+          "free_month",
+          "paid",
+          "included",
+          "grandfathered",
+          "past_due",
+          "grace",
+          "stopped",
+          "ended"
+        ]
+      },
+      "RelayStatus": {
+        "type": "object",
+        "description": "`GET /hybrid/billing/status` (signed by CoderHelm).",
+        "required": [
+          "state",
+          "manage_url"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/RelayState"
+          },
+          "free_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing_team_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manage_url": {
+            "type": "string"
+          }
+        }
+      },
+      "RelaySubscribeRequest": {
+        "type": "object",
+        "description": "`POST /api/relay/subscribe`",
+        "required": [
+          "install_id",
+          "interval",
+          "expected_total",
+          "billing_name",
+          "billing_email",
+          "address"
+        ],
+        "properties": {
+          "install_id": {
+            "type": "string"
+          },
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          },
+          "expected_total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "billing_name": {
+            "type": "string"
+          },
+          "billing_email": {
+            "type": "string"
+          },
+          "address": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "tax_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaxIdInput"
+              }
+            ]
+          }
+        }
+      },
+      "RelayTeamChoice": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "plan",
+          "can_manage",
+          "shares_github_org"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "can_manage": {
+            "type": "boolean"
+          },
+          "shares_github_org": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RunsByKind": {
+        "type": "object",
+        "required": [
+          "ticket",
+          "plan",
+          "alert",
+          "security",
+          "tests",
+          "plugin"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "plan": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "alert": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "security": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tests": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "plugin": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SendRequest": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The billing email or a team member's address; the billing email when\nleft out."
+          }
+        }
+      },
+      "State": {
+        "type": "string",
+        "description": "The billing state (spec 11.1). Stored lowercase in `state`.",
+        "enum": [
+          "free",
+          "checkout_pending",
+          "active",
+          "canceling",
+          "past_due",
+          "restricted",
+          "disputed",
+          "internal"
+        ]
+      },
+      "StatusResponse": {
+        "type": "object",
+        "description": "`GET /api/billing/status`",
+        "required": [
+          "stripe"
+        ],
+        "properties": {
+          "stripe": {
+            "$ref": "#/components/schemas/StripeHealth"
+          }
+        }
+      },
+      "StripeHealth": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "degraded"
+        ]
+      },
+      "StripeMode": {
+        "type": "string",
+        "description": "The mode a customer was created in. A row whose mode differs from the\nrunning config refuses every Stripe call (test ids never meet live keys).",
+        "enum": [
+          "test",
+          "live"
+        ]
+      },
+      "SubscribeRequest": {
+        "type": "object",
+        "description": "`POST /api/billing/subscribe`",
+        "required": [
+          "interval",
+          "expected_total",
+          "billing_name",
+          "billing_email",
+          "address"
+        ],
+        "properties": {
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          },
+          "expected_total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "billing_name": {
+            "type": "string"
+          },
+          "billing_email": {
+            "type": "string"
+          },
+          "address": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "tax_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaxIdInput"
+              }
+            ]
+          },
+          "payment_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A saved card when resubscribing; otherwise the client confirms."
+          }
+        }
+      },
+      "SubscribeResponse": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "active"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_secret",
+              "kind",
+              "status"
+            ],
+            "properties": {
+              "client_secret": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "requires_confirmation"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_secret",
+              "status"
+            ],
+            "properties": {
+              "client_secret": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "requires_action"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "Summary": {
+        "type": "object",
+        "description": "`GET /api/billing/summary` (and what most mutations answer). The\n`billing.manage`-only fields are absent for everyone else.",
+        "required": [
+          "plan",
+          "state",
+          "internal",
+          "version",
+          "cancel_at_period_end",
+          "managers",
+          "can_manage"
+        ],
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "internal": {
+            "type": "boolean"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Interval"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "current_period_end": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cancel_at_period_end": {
+            "type": "boolean"
+          },
+          "scheduled_interval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Interval"
+              }
+            ]
+          },
+          "past_due_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restricted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restricted_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Day 44: when an unpaid restricted plan ends."
+          },
+          "next_charge": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NextCharge"
+              }
+            ]
+          },
+          "managers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Manager"
+            }
+          },
+          "checkout_lock_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "can_manage": {
+            "type": "boolean"
+          },
+          "default_pm": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CardView"
+              }
+            ]
+          },
+          "billing_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ]
+          },
+          "tax_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TaxIdView"
+            }
+          },
+          "open_invoice": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenInvoice"
+              }
+            ]
+          },
+          "relay_installs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/RelayInstallView"
+            }
+          },
+          "checkout_pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckoutPending"
+              }
+            ]
+          }
+        }
+      },
+      "TaxIdInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "value"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "TaxIdView": {
+        "type": "object",
+        "required": [
+          "type",
+          "value_masked"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "value_masked": {
+            "type": "string"
+          },
+          "verification": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Then": {
+        "type": "object",
+        "required": [
+          "amount",
+          "every"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "every": {
+            "$ref": "#/components/schemas/Interval"
+          }
+        }
+      },
+      "UsageCounts": {
+        "type": "object",
+        "required": [
+          "runs",
+          "reviews",
+          "repos"
+        ],
+        "properties": {
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reviews": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repos": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "build_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "UsageLimits": {
+        "type": "object",
+        "properties": {
+          "runs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reviews": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "build_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only for `billing.manage` holders (not advertised).",
+            "minimum": 0
+          }
+        }
+      },
+      "UsageResponse": {
+        "type": "object",
+        "description": "`GET /api/billing/usage?month=YYYY-MM`",
+        "required": [
+          "month",
+          "resets_at",
+          "plan",
+          "limits",
+          "used",
+          "runs_by_kind",
+          "waiting"
+        ],
+        "properties": {
+          "month": {
+            "type": "string"
+          },
+          "resets_at": {
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/UsageLimits"
+          },
+          "used": {
+            "$ref": "#/components/schemas/UsageCounts"
+          },
+          "runs_by_kind": {
+            "$ref": "#/components/schemas/RunsByKind"
+          },
+          "waiting": {
+            "$ref": "#/components/schemas/Waiting"
+          }
+        }
+      },
+      "Waiting": {
+        "type": "object",
+        "required": [
+          "runs",
+          "reviews"
+        ],
+        "properties": {
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reviews": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Billing",
+      "description": "The team's plan, card, invoices and details."
+    }
+  ]
+}
