@@ -214,15 +214,15 @@ pub fn outcomes(
         .collect()
 }
 
-/// Per agent: the tokens of the work units (runs, reviews) behind this
+/// Per agent: the dollars of the work units (runs, reviews) behind this
 /// period's outcomes, each unit counted once, and how many units had a
-/// recorded token count out of all units with an outcome. Tokens, never
-/// dollars: model cost in dollars is shown only on Settings, Budget.
+/// recorded cost out of all units with an outcome.
 pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<Value> {
     #[derive(Default)]
     struct Agent {
         units: BTreeSet<String>,
-        counted: BTreeMap<String, u64>,
+        costed: BTreeMap<String, f64>,
+        tokens: BTreeMap<String, u64>,
         good: u64,
     }
     let mut m: BTreeMap<String, Agent> = BTreeMap::new();
@@ -236,9 +236,13 @@ pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<
         };
         let a = m.entry(e.agent.clone()).or_default();
         a.units.insert(unit.clone());
+        if e.cost_usd > 0.0 {
+            let c = a.costed.entry(unit.clone()).or_insert(0.0);
+            // A unit's cost is the same on each of its events: keep one.
+            *c = c.max(e.cost_usd);
+        }
         if e.tokens > 0 {
-            let t = a.counted.entry(unit).or_insert(0);
-            // A unit's tokens are the same on each of its events: keep one.
+            let t = a.tokens.entry(unit.clone()).or_insert(0);
             *t = (*t).max(e.tokens);
         }
         if score(e, w) > 0.0 {
@@ -247,16 +251,122 @@ pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<
     }
     m.into_iter()
         .map(|(agent, a)| {
-            let tokens: u64 = a.counted.values().sum();
+            let dollars: f64 = a.costed.values().sum();
             json!({
                 "agent": agent,
-                "tokens": tokens,
+                "dollars": (dollars * 100.0).round() / 100.0,
+                // Tokens are what people see (dollars only on the budget page).
+                "tokens": a.tokens.values().sum::<u64>(),
+                "units_tokens": a.tokens.len(),
                 "units": a.units.len(),
-                "units_counted": a.counted.len(),
+                "units_costed": a.costed.len(),
                 "good": a.good,
             })
         })
         .collect()
+}
+
+/// The month (`YYYY-MM`) of an RFC 3339 time.
+pub fn month_of(at: &str) -> Option<String> {
+    let m = at.get(..7)?;
+    (m.len() == 7 && m.as_bytes()[4] == b'-').then(|| m.to_string())
+}
+
+/// Per month, agent and repository: outcomes that landed well, badly or
+/// neither. Oldest month first. Long ranges and agents with few outcomes a
+/// week read better by month.
+pub fn monthly(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<Value> {
+    let mut m: BTreeMap<(String, String, String), Tally> = BTreeMap::new();
+    for e in mine(team, repo, events) {
+        let Some(month) = month_of(&e.at) else {
+            continue;
+        };
+        m.entry((month, e.agent.clone(), e.repo.clone()))
+            .or_default()
+            .add(score(e, w));
+    }
+    m.into_iter()
+        .map(|((month, agent, repo), t)| {
+            json!({"month": month, "agent": agent, "repo": repo, "good": t.good, "bad": t.bad, "neutral": t.neutral})
+        })
+        .collect()
+}
+
+/// The agents a ticket run's pull request belongs to (the planner planned it).
+fn ticket_agent(agent: &str) -> bool {
+    use super::event::{AGENT_ALERT_FIX, AGENT_CODER, AGENT_SECURITY_FIX};
+    [AGENT_CODER, AGENT_ALERT_FIX, AGENT_SECURITY_FIX].contains(&agent)
+}
+
+/// The planner's outcomes for runs that have none of their own. Every
+/// ticket run is planned, and the planner's outcome is its run's pull
+/// request merged and kept, closed or reverted (`ledger::mirror`); runs from
+/// before the planner's outcomes were recorded only kept the coding agent's.
+/// Returns the derived events only, under the planner's standard way.
+pub fn planner_history(events: &[RewardEvent]) -> Vec<RewardEvent> {
+    use super::event::AGENT_PLANNER;
+    let mut by_run: BTreeMap<&str, Vec<RewardEvent>> = BTreeMap::new();
+    let mut planned: BTreeSet<&str> = BTreeSet::new();
+    for e in events.iter().filter(|e| !e.run_id.is_empty()) {
+        if e.agent == AGENT_PLANNER {
+            planned.insert(e.run_id.as_str());
+        } else if ticket_agent(&e.agent) {
+            by_run.entry(e.run_id.as_str()).or_default().push(e.clone());
+        }
+    }
+    let standard = super::strategies::PLANNER_ARMS[0].key;
+    by_run
+        .into_iter()
+        .filter(|(run, _)| !planned.contains(run))
+        .flat_map(|(_, evs)| super::ledger::mirror(&evs, AGENT_PLANNER, standard, 0))
+        .collect()
+}
+
+/// One pull request CoderHelm opened, as the runs table keeps it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenedPr {
+    pub run_id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub pr: u64,
+    /// When it merged; empty if it was closed without merging.
+    pub merged_at: String,
+    pub closed_at: String,
+}
+
+/// What became of CoderHelm's pull requests before its outcomes were
+/// recorded (`until`, the first recorded outcome): each merged one landed
+/// well, each closed one badly, for the coding agent and the planner that
+/// planned it. Nothing else is known about those weeks.
+pub fn pr_history(team: &str, prs: &[OpenedPr], until: &str) -> Vec<RewardEvent> {
+    use super::event::{RewardKind, AGENT_CODER};
+    let mut out = vec![];
+    for p in prs {
+        let (kind, at) = if !p.merged_at.is_empty() {
+            (RewardKind::PrMergedUnchanged, p.merged_at.as_str())
+        } else if !p.closed_at.is_empty() {
+            (RewardKind::PrClosedUnmerged, p.closed_at.as_str())
+        } else {
+            continue;
+        };
+        if !until.is_empty() && at >= until {
+            continue;
+        }
+        let mut e = RewardEvent::new(
+            team,
+            kind,
+            AGENT_CODER,
+            at,
+            &format!("history#{}", p.run_id),
+        )
+        .with_repo(&p.repo, p.pr);
+        e.run_id = p.run_id.clone();
+        e.source = "history:pull_request".into();
+        out.push(e);
+    }
+    let planner = planner_history(&out);
+    out.extend(planner);
+    out
 }
 
 #[cfg(test)]
@@ -271,6 +381,147 @@ mod tests {
 
     fn many(kind: RewardKind, agent: &str, at: &str, n: u32) -> Vec<RewardEvent> {
         (0..n).map(|i| ev(kind, agent, at, i)).collect()
+    }
+
+    #[test]
+    fn months_group_outcomes_by_calendar_month() {
+        let w = Weights::defaults();
+        let events = vec![
+            ev(
+                RewardKind::FindingAccepted,
+                AGENT_REVIEWER,
+                "2026-11-30T23:00:00Z",
+                1,
+            ),
+            ev(
+                RewardKind::FindingDismissed,
+                AGENT_REVIEWER,
+                "2026-12-01T01:00:00Z",
+                2,
+            ),
+            ev(
+                RewardKind::FindingAccepted,
+                AGENT_REVIEWER,
+                "2026-12-09T01:00:00Z",
+                3,
+            ),
+        ];
+        let rows = monthly("TEAM#a", "", &events, &w);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["month"], "2026-11");
+        assert_eq!(rows[1]["month"], "2026-12");
+        assert_eq!(
+            (rows[1]["good"].as_u64(), rows[1]["bad"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(month_of("bad"), None);
+    }
+
+    #[test]
+    fn a_run_with_no_planner_outcome_gets_one_from_its_pull_request() {
+        let mut merged = ev(
+            RewardKind::PrMergedUnchanged,
+            AGENT_CODER,
+            "2026-11-02T00:00:00Z",
+            1,
+        );
+        merged.run_id = "R1".into();
+        let mut closed = ev(
+            RewardKind::PrClosedUnmerged,
+            AGENT_CODER,
+            "2026-11-03T00:00:00Z",
+            2,
+        );
+        closed.run_id = "R2".into();
+        // R3 already has its planner's own outcome: nothing is added.
+        let mut kept = ev(
+            RewardKind::PrMergedUnchanged,
+            AGENT_CODER,
+            "2026-11-04T00:00:00Z",
+            3,
+        );
+        kept.run_id = "R3".into();
+        let mut own = ev(
+            RewardKind::PlanLedToMerge,
+            AGENT_PLANNER,
+            "2026-11-04T00:00:00Z",
+            4,
+        );
+        own.run_id = "R3".into();
+        // A review's events are never a plan's.
+        let mut review = ev(
+            RewardKind::FindingAccepted,
+            AGENT_REVIEWER,
+            "2026-11-04T00:00:00Z",
+            5,
+        );
+        review.run_id = "R4".into();
+        let derived = planner_history(&[merged, closed, kept, own, review]);
+        let mut got: Vec<(String, Option<RewardKind>)> =
+            derived.iter().map(|e| (e.run_id.clone(), e.kind)).collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            vec![
+                ("R1".to_string(), Some(RewardKind::PlanLedToMerge)),
+                ("R2".to_string(), Some(RewardKind::PrClosedUnmerged)),
+            ]
+        );
+        assert!(derived
+            .iter()
+            .all(|e| e.agent == AGENT_PLANNER && e.variant == "standard"));
+    }
+
+    #[test]
+    fn pull_requests_from_before_the_first_outcome_fill_the_early_weeks() {
+        let w = Weights::defaults();
+        let prs = vec![
+            OpenedPr {
+                run_id: "R1".into(),
+                repo: "acme/web".into(),
+                pr: 1,
+                merged_at: "2026-04-02T00:00:00Z".into(),
+                closed_at: "2026-04-02T00:00:00Z".into(),
+            },
+            OpenedPr {
+                run_id: "R2".into(),
+                repo: "acme/web".into(),
+                pr: 2,
+                merged_at: String::new(),
+                closed_at: "2026-07-10T00:00:00Z".into(),
+            },
+            // After the first recorded outcome: its own events say what happened.
+            OpenedPr {
+                run_id: "R3".into(),
+                repo: "acme/web".into(),
+                pr: 3,
+                merged_at: "2026-11-02T00:00:00Z".into(),
+                closed_at: String::new(),
+            },
+            // Still open: nothing to say.
+            OpenedPr {
+                run_id: "R4".into(),
+                repo: "acme/web".into(),
+                pr: 4,
+                ..Default::default()
+            },
+        ];
+        let h = pr_history("TEAM#a", &prs, "2026-10-26T00:00:00Z");
+        let coder: Vec<&RewardEvent> = h.iter().filter(|e| e.agent == AGENT_CODER).collect();
+        assert_eq!(coder.len(), 2);
+        assert_eq!(h.iter().filter(|e| e.agent == AGENT_PLANNER).count(), 2);
+        let rows = monthly("TEAM#a", "", &h, &w);
+        let april = rows
+            .iter()
+            .find(|r| r["month"] == "2026-04" && r["agent"] == "coder")
+            .unwrap();
+        assert_eq!(april["good"], 1);
+        let july = rows
+            .iter()
+            .find(|r| r["month"] == "2026-07" && r["agent"] == "planner")
+            .unwrap();
+        assert_eq!(july["bad"], 1);
+        assert!(h.iter().all(|e| e.source == "history:pull_request"));
     }
 
     #[test]
@@ -434,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_counts_each_unit_once_in_tokens_and_says_how_many_have_a_count() {
+    fn cost_counts_each_unit_once_and_says_how_many_have_a_cost() {
         let w = Weights::defaults();
         let mut a = ev(RewardKind::PrStayed, AGENT_CODER, "2026-12-08T00:00:00Z", 1);
         a.run_id = "R1".into();
@@ -458,13 +709,12 @@ mod tests {
         c.run_id = "R2".into();
         let rows = cost("TEAM#a", "", &[a, b, c], &w);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["tokens"], 840_000);
-        assert!(
-            rows[0].get("dollars").is_none(),
-            "no dollars outside Budget"
-        );
+        assert_eq!(rows[0]["dollars"], 4.0);
         assert_eq!(rows[0]["units"], 2);
-        assert_eq!(rows[0]["units_counted"], 1);
+        assert_eq!(rows[0]["units_costed"], 1);
+        // What the page shows: each unit's tokens once.
+        assert_eq!(rows[0]["tokens"], 840_000);
+        assert_eq!(rows[0]["units_tokens"], 1);
         assert_eq!(rows[0]["good"], 2);
     }
 }
