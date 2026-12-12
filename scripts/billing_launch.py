@@ -119,16 +119,19 @@ def installs(settings_table):
 
 
 def billing_role_records(users_table):
+    """How many user records hold the older `billing` role (a number only)."""
     if users_table is None:
         return None
-    items = scan_all(
+    n = 0
+    for _ in scan_all(
         users_table,
         FilterExpression="#r = :b",
         ExpressionAttributeNames={"#r": "role"},
         ExpressionAttributeValues={":b": "billing"},
         ProjectionExpression="pk",
-    )
-    return len(items)
+    ):
+        n += 1
+    return n
 
 
 def run(main_table, billing_table, settings_table, users_table, launch_at, apply, now=None):
@@ -168,17 +171,23 @@ def run(main_table, billing_table, settings_table, users_table, launch_at, apply
     return counts
 
 
+LABELS = [
+    ("teams_marked_internal", "teams marked internal"),
+    ("teams_with_a_billing_row", "teams that already had a billing row"),
+    ("installs_grandfathered", "installs grandfathered"),
+    ("installs_with_a_relay_row", "installs that already had a relay row"),
+    ("billing_role_records", "billing-role records"),
+]
+
+
 def report(counts, apply):
+    """The printed report: fixed labels and whole numbers, nothing else."""
     mode = "applied" if apply else "dry run (nothing written; --apply writes)"
-    lines = [
-        f"billing launch: {mode}",
-        f"teams marked internal: {counts['teams_marked_internal']}",
-        f"teams that already had a billing row: {counts['teams_with_a_billing_row']}",
-        f"installs grandfathered: {counts['installs_grandfathered']}",
-        f"installs that already had a relay row: {counts['installs_with_a_relay_row']}",
-    ]
-    if counts["billing_role_records"] is not None:
-        lines.append(f"billing-role records: {counts['billing_role_records']}")
+    lines = ["billing launch: " + mode]
+    for key, label in LABELS:
+        value = counts.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            lines.append("%s: %d" % (label, value))
     return "\n".join(lines)
 
 

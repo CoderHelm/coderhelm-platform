@@ -114,11 +114,12 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("team_month", err)
 
-    def test_webhook_secret_is_shown_only_when_created(self):
+    def test_the_webhook_secret_is_never_printed(self):
         f = FakeStripe(TEST_KEY)
         url = "https://api.example.com/webhooks/stripe"
         _, out, _, _ = run(["--webhook-url", url], {"STRIPE_SECRET_KEY": TEST_KEY}, f)
-        self.assertIn("whsec_example_shown_once", out)
+        self.assertNotIn("whsec_", out)
+        self.assertIn("webhook endpoint created", out)
         self.assertEqual(f.hooks[0]["enabled_events"], setup.EVENTS)
         _, out, _, _ = run(["--webhook-url", url], {"STRIPE_SECRET_KEY": TEST_KEY}, f)
         self.assertNotIn("whsec_", out)

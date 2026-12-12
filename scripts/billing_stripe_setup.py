@@ -14,8 +14,8 @@ and never in a file):
   a second run creates nothing and prints the same ids.
 * Prints only object ids, for the deployment's secret fields
   (`stripe_price_team_month` and so on). With `--webhook-url`, the endpoint
-  is created with the events billing reads and its signing secret is printed
-  to this terminal once, for the secret's `stripe_webhook_secret`.
+  is created with the events billing reads; its signing secret is never
+  printed (reveal it in the Dashboard for the secret's `stripe_webhook_secret`).
 """
 
 import argparse
@@ -174,19 +174,20 @@ def ensure(s, tax_behavior="exclusive"):
 
 
 def ensure_webhook(s, url):
-    """The endpoint for `url`; its secret only when it is created now."""
+    """The endpoint for `url`, and whether it was created now. Its signing
+    secret is never printed: a person reveals it in the Dashboard."""
     r = s.call("GET", "/v1/webhook_endpoints", {"limit": 100})
     for e in r.get("data", []):
         if e.get("url") == url:
             missing = sorted(set(EVENTS) - set(e.get("enabled_events", [])))
             if missing:
                 s.call("POST", f"/v1/webhook_endpoints/{e['id']}", {"enabled_events": EVENTS})
-            return e["id"], None
+            return e["id"], False
     e = s.call("POST", "/v1/webhook_endpoints", {
         "url": url, "enabled_events": EVENTS, "api_version": API_VERSION,
         "description": "CoderHelm billing",
     }, idempotency_key=f"setup:webhook:{url}")
-    return e["id"], e.get("secret")
+    return e["id"], True
 
 
 def main(argv, environ=os.environ, stripe_factory=Stripe):
@@ -204,10 +205,11 @@ def main(argv, environ=os.environ, stripe_factory=Stripe):
         for k, v in prices.items():
             print(f"stripe_price_{k}: {v}")
         if a.webhook_url:
-            wid, secret = ensure_webhook(s, a.webhook_url)
+            wid, created = ensure_webhook(s, a.webhook_url)
             print(f"webhook endpoint: {wid}")
-            if secret:
-                print(f"stripe_webhook_secret (shown once, store it in the secret now): {secret}")
+            if created:
+                print("webhook endpoint created: reveal its signing secret in the Stripe "
+                      "Dashboard (Developers, Webhooks) and store it as stripe_webhook_secret")
             else:
                 print("webhook endpoint existed: keep the stored signing secret")
     except Refused as e:
