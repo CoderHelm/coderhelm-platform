@@ -883,7 +883,11 @@ fn an_urgent_major_gets_one_coder_pass_and_a_failed_one_is_deferred() {
     assert_eq!(run.code_fixes, 2);
     assert!((run.spent_usd - 1.2).abs() < 1e-9);
     let report = run.report_md();
-    assert!(report.contains("40000 tokens, $0.60"), "{report}");
+    assert!(report.contains("deferred, 40K tokens\n"), "{report}");
+    assert!(
+        !report.contains('$'),
+        "no dollars outside Settings, Budget: {report}"
+    );
 }
 
 #[test]
@@ -1592,7 +1596,7 @@ fn a_run_proves_the_build_and_the_start_after_its_batches() {
     assert!(report.contains("- Build `pnpm build` (from the CI workflow `ci.yml`, job `build`): passes with these bumps."), "{report}");
     assert!(report.contains("the application started in the sandbox and answered on port 38411. `GET /` 200, `GET /api/health` 200."), "{report}");
     assert!(
-        report.contains("and 2 runtime proof build(s); model $0.00"),
+        report.contains("and 2 runtime proof build(s); model 0 tokens"),
         "{report}"
     );
 }

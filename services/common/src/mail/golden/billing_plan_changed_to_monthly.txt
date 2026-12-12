@@ -1,0 +1,16 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Acme moves to monthly on Jan 12
+
+Acme moves to monthly on Jan 12
+
+Acme stays on annual until Jan 12, 2027, then moves to Team, monthly at $99.00 a month plus tax.
+
+Changed your mind? Stay on annual from the Billing page any time before then.
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

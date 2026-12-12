@@ -2114,6 +2114,18 @@
               "null"
             ]
           },
+          "run_tokens": {
+            "description": "New input plus output tokens its tasks' runs used so far, every\nattempt counted: what the plan's pages show.",
+            "examples": [
+              1840000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "state": {
             "description": "Where the plan stands, from its tasks' work: `drafting` (nothing\napproved yet), `running`, `needs_you` (a task asks a person\nsomething, failed, or drafts remain once the rest finished), `done`\n(every task merged or dropped) or `stalled` (open work and nothing\nmoved for 3 days).",
             "examples": [
@@ -2552,15 +2564,28 @@
               "null"
             ]
           },
+          "run_tokens": {
+            "description": "New input plus output tokens its runs used: what the plan's pages\nshow.",
+            "examples": [
+              720000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "runs": {
-            "description": "Every attempt, oldest first: `{run_id, status, created_at, cost_usd}`.",
+            "description": "Every attempt, oldest first: `{run_id, status, created_at, cost_usd,\ntokens}`.",
             "examples": [
               [
                 {
                   "cost_usd": 3.6,
                   "created_at": "2026-10-22T14:02:11+00:00",
                   "run_id": "01JB8X6F4M2C9QZ3T7V5W1K0HA",
-                  "status": "completed"
+                  "status": "completed",
+                  "tokens": 360000
                 }
               ]
             ],
@@ -3833,6 +3858,18 @@
               "$ref": "#/components/schemas/SessionStep"
             },
             "type": "array"
+          },
+          "tokens": {
+            "description": "New input plus output tokens of the review's model calls: what the\nsession page shows. Null on sessions from before they were kept.",
+            "examples": [
+              84000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "trigger": {
             "description": "What asked for it, such as `label`, `push`, `rerequest` or `reply`.",
@@ -7000,6 +7037,24 @@
             "format": "double",
             "type": "number"
           },
+          "per_run_tokens_high": {
+            "description": "One run's typical tokens, high end.",
+            "examples": [
+              495000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "per_run_tokens_low": {
+            "description": "One run's typical tokens, low end.",
+            "examples": [
+              210000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "runs_high": {
             "description": "Runs expected with the attempts a ticket took lately.",
             "examples": [
@@ -7035,6 +7090,24 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "tokens_high": {
+            "description": "The high end in new input plus output tokens.",
+            "examples": [
+              1980000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens_low": {
+            "description": "The low end in new input plus output tokens.",
+            "examples": [
+              630000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -7045,6 +7118,10 @@
           "cost_high",
           "per_run_low",
           "per_run_high",
+          "tokens_low",
+          "tokens_high",
+          "per_run_tokens_low",
+          "per_run_tokens_high",
           "sample"
         ],
         "type": "object"

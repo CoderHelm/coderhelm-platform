@@ -221,6 +221,9 @@ pub struct Status {
     /// What the running build has spent so far (millionths of a dollar).
     #[serde(default, skip_serializing_if = "is_zero_u")]
     pub spent_micros: u64,
+    /// The new input plus output tokens the running build has used so far.
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub spent_tokens: u64,
     /// The builds of the last [`HISTORY_DAYS`] days, oldest first: what
     /// each cost, for the App map's settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -250,6 +253,10 @@ pub struct BuildRun {
     pub state: String,
     /// Millionths of a dollar.
     pub micros: u64,
+    /// New input plus output tokens: what the App map's settings show
+    /// (0 on builds from before they were kept).
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub tokens: u64,
 }
 
 impl BuildRun {
@@ -266,8 +273,10 @@ pub fn keep_run(mut s: Status, state: &str, now: i64) -> Status {
         ended: now,
         state: state.to_string(),
         micros: s.spent_micros,
+        tokens: s.spent_tokens,
     });
     s.spent_micros = 0;
+    s.spent_tokens = 0;
     s.history.retain(|r| now - r.ended <= HISTORY_DAYS * 86_400);
     let over = s.history.len().saturating_sub(HISTORY_MAX);
     s.history.drain(..over);
@@ -387,27 +396,29 @@ pub fn hold(
     Some(s)
 }
 
-/// A build's step spent `usd` (pure): added to the running build.
-pub fn add_spend(cur: Option<&Status>, build: &str, usd: f64) -> Option<Status> {
-    let s = cur.filter(|s| s.build == build && usd > 0.0)?;
+/// A build's step spent `usd` and used `tokens` (pure): added to the
+/// running build.
+pub fn add_spend(cur: Option<&Status>, build: &str, usd: f64, tokens: u64) -> Option<Status> {
+    let s = cur.filter(|s| s.build == build && (usd > 0.0 || tokens > 0))?;
     let mut out = s.clone();
-    out.spent_micros += (usd * 1e6).round() as u64;
+    out.spent_micros += (usd.max(0.0) * 1e6).round() as u64;
+    out.spent_tokens += tokens;
     Some(out)
 }
 
 /// What the App map's settings show about rebuilds over the last 7 days at
-/// `now`: how many ended, what one cost on average and in all.
-pub fn week_of(history: &[BuildRun], now: i64) -> (usize, f64, f64) {
+/// `now`: how many ended, and the tokens one used on average and in all.
+pub fn week_of(history: &[BuildRun], now: i64) -> (usize, u64, u64) {
     let week: Vec<&BuildRun> = history
         .iter()
         .filter(|r| now - r.ended <= 7 * 86_400)
         .collect();
-    let total: f64 = week.iter().map(|r| r.usd()).sum();
-    let paid: Vec<&&BuildRun> = week.iter().filter(|r| r.micros > 0).collect();
-    let each = if paid.is_empty() {
-        0.0
+    let total: u64 = week.iter().map(|r| r.tokens).sum();
+    let counted: Vec<&&BuildRun> = week.iter().filter(|r| r.tokens > 0).collect();
+    let each = if counted.is_empty() {
+        0
     } else {
-        paid.iter().map(|r| r.usd()).sum::<f64>() / paid.len() as f64
+        counted.iter().map(|r| r.tokens).sum::<u64>() / counted.len() as u64
     };
     (week.len(), each, total)
 }
@@ -477,6 +488,7 @@ pub fn queue_next(cur: Option<&Status>, now: i64, build: &str) -> Option<Status>
         held: String::new(),
         held_until: 0,
         spent_micros: 0,
+        spent_tokens: 0,
         history: prev.history,
     })
 }

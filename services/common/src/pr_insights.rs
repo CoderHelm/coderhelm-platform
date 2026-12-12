@@ -169,8 +169,13 @@ pub struct Insight {
     /// How many pull requests stand behind it (`prs` lists at most
     /// [`LISTED`]).
     pub count: usize,
-    /// A small supporting line, oldest first: `{label, secs}`.
+    /// A small supporting line, oldest first: `{label, secs}` (kept for
+    /// dashboards from before `chart`).
     pub spark: Vec<Value>,
+    /// The number to read first and what it is set against ([`figure`]).
+    pub figure: Value,
+    /// The small chart behind it ([`line_chart`], [`bar_chart`]), or null.
+    pub chart: Value,
     pub score: f64,
 }
 
@@ -186,6 +191,8 @@ impl Insight {
             "prs": self.prs,
             "more": self.count.saturating_sub(self.prs.len()),
             "spark": self.spark,
+            "figure": self.figure,
+            "chart": self.chart,
         })
     }
 }
@@ -217,6 +224,104 @@ fn spark(
         return Vec::new();
     }
     out
+}
+
+/// The headline figure: `now` against `was` (null when there is nothing
+/// to set it against), each with a few words; `unit` is `secs` or `count`.
+pub fn figure(unit: &str, now: i64, now_label: &str, was: Option<i64>, was_label: &str) -> Value {
+    json!({"unit": unit, "now": now, "now_label": now_label, "was": was, "was_label": was_label})
+}
+
+/// The last [`SPARK_WEEKS`] weeks, oldest first: (start, end, label).
+fn weeks(now: i64) -> Vec<(i64, i64, String)> {
+    (0..SPARK_WEEKS)
+        .rev()
+        .map(|w| {
+            let end = now - w * 7 * DAY;
+            let start = end - 7 * DAY;
+            (start, end, crate::pr_overview::day_of(start + DAY))
+        })
+        .collect()
+}
+
+/// One line of weekly medians of `val` over the rows `keep` picks, each
+/// placed in its week by `at`. A week with no row has a null value.
+fn weekly_medians(
+    hist: &[&History],
+    now: i64,
+    name: &str,
+    keep: impl Fn(&History) -> bool,
+    at: impl Fn(&History) -> i64,
+    val: impl Fn(&History) -> Option<i64>,
+) -> Value {
+    let points: Vec<Value> = weeks(now)
+        .into_iter()
+        .map(|(start, end, label)| {
+            let v: Vec<i64> = hist
+                .iter()
+                .filter(|h| keep(h) && at(h) > start && at(h) <= end)
+                .filter_map(|h| val(h))
+                .collect();
+            json!({"label": label, "value": median(&v), "n": v.len()})
+        })
+        .collect();
+    json!({"name": name, "points": points})
+}
+
+/// Weekly counts of the rows `keep` picks, placed by `at`.
+fn weekly_counts(
+    hist: &[&History],
+    now: i64,
+    name: &str,
+    keep: impl Fn(&History) -> bool,
+    at: impl Fn(&History) -> i64,
+) -> Value {
+    let points: Vec<Value> = weeks(now)
+        .into_iter()
+        .map(|(start, end, label)| {
+            let n = hist
+                .iter()
+                .filter(|h| keep(h) && at(h) > start && at(h) <= end)
+                .count();
+            json!({"label": label, "value": n, "n": n})
+        })
+        .collect();
+    json!({"name": name, "points": points})
+}
+
+/// A small line chart of one or two weekly series, or null when the first
+/// has too few weeks with a value to draw a line.
+pub fn line_chart(unit: &str, series: Vec<Value>) -> Value {
+    let filled = series
+        .first()
+        .and_then(|s| s["points"].as_array())
+        .map(|p| p.iter().filter(|x| !x["value"].is_null()).count())
+        .unwrap_or(0);
+    if (filled as i64) < SPARK_WEEKS - 2 {
+        return Value::Null;
+    }
+    json!({"kind": "line", "unit": unit, "series": series})
+}
+
+/// A small bar chart: one series of labelled values.
+pub fn bar_chart(unit: &str, series: Value) -> Value {
+    json!({"kind": "bars", "unit": unit, "series": [series]})
+}
+
+fn merged_at(h: &History) -> i64 {
+    if h.merged {
+        h.merged_at
+    } else {
+        0
+    }
+}
+
+fn ended_at(h: &History) -> i64 {
+    if h.merged {
+        h.merged_at
+    } else {
+        h.closed_at
+    }
 }
 
 fn moved(before: i64, now: i64, ratio: f64, min_delta: i64) -> bool {
@@ -371,6 +476,24 @@ pub fn repo_review_wait(hist: &[&History], now: i64) -> Vec<Insight> {
                 |h| is_person(h) && h.repo.eq_ignore_ascii_case(&key_repo),
                 first_wait,
             ),
+            figure: figure(
+                "secs",
+                ml,
+                "to a first review",
+                Some(mb),
+                &format!("the {WINDOW_DAYS} days before"),
+            ),
+            chart: line_chart(
+                "secs",
+                vec![weekly_medians(
+                    hist,
+                    now,
+                    &name,
+                    |h| counted(h) && is_person(h) && h.repo.eq_ignore_ascii_case(&key_repo),
+                    merged_at,
+                    first_wait,
+                )],
+            ),
             score: wl.len() as f64 * ratio_of(mb, ml),
         });
     }
@@ -497,6 +620,24 @@ pub fn merge_time(hist: &[&History], now: i64) -> Option<Insight> {
             .collect(),
         count,
         spark: spark(hist, now, is_person, |h| h.cycle_secs()),
+        figure: figure(
+            "secs",
+            ml,
+            "to merge",
+            Some(mb),
+            &format!("the {WINDOW_DAYS} days before"),
+        ),
+        chart: line_chart(
+            "secs",
+            vec![weekly_medians(
+                hist,
+                now,
+                "Time to merge",
+                |h| counted(h) && is_person(h),
+                merged_at,
+                |h| h.cycle_secs(),
+            )],
+        ),
         score: last.len() as f64 * ratio_of(mb, ml) * 0.8,
     })
 }
@@ -607,8 +748,33 @@ pub fn coderhelm_wait(hist: &[&History], open: &[&PrRecord], now: i64) -> Option
         prs,
         count,
         spark: Vec::new(),
+        figure: figure("secs", mc, "CoderHelm's", Some(mp), "people's"),
+        chart: line_chart(
+            "secs",
+            vec![
+                weekly_medians(hist, now, "CoderHelm's", is_ch, ended_at, first_wait),
+                weekly_medians(
+                    hist,
+                    now,
+                    "People's",
+                    |h| is_person(h) && !crate::pr_kept::is_revert(h),
+                    ended_at,
+                    first_wait,
+                ),
+            ],
+        ),
         score: (ch.len() + unasked.len()) as f64 * ratio_of(mp, mc),
     })
+}
+
+/// One of CoderHelm's pull requests closed without merging, its reviews
+/// read and none by a person.
+fn unreviewed_close(h: &History) -> bool {
+    is_ch(h)
+        && !h.merged
+        && !crate::pr_kept::is_revert(h)
+        && !h.reviews_unknown()
+        && h.first_human_review_at == 0
 }
 
 /// CoderHelm's pull requests closing without merging, never reviewed.
@@ -628,8 +794,9 @@ pub fn coderhelm_unreviewed(hist: &[&History], now: i64) -> Option<Insight> {
     let mut never: Vec<&History> = last
         .iter()
         .copied()
-        .filter(|h| !h.merged && !h.reviews_unknown() && h.first_human_review_at == 0)
+        .filter(|h| unreviewed_close(h))
         .collect();
+    let before_never = before.iter().filter(|h| unreviewed_close(h)).count();
     if never.len() < MIN_UNREVIEWED || (never.len() as f64) < UNREVIEWED_SHARE * last.len() as f64 {
         return None;
     }
@@ -704,6 +871,23 @@ pub fn coderhelm_unreviewed(hist: &[&History], now: i64) -> Option<Insight> {
             .collect(),
         count,
         spark: Vec::new(),
+        figure: figure(
+            "count",
+            count as i64,
+            "closed, nobody reviewed",
+            Some(before_never as i64),
+            &format!("the {WINDOW_DAYS} days before"),
+        ),
+        chart: bar_chart(
+            "count",
+            weekly_counts(
+                hist,
+                now,
+                "Closed, nobody reviewed",
+                unreviewed_close,
+                |h| h.closed_at,
+            ),
+        ),
         score: count as f64 * 3.0,
     })
 }
@@ -769,6 +953,28 @@ pub fn big_prs(hist: &[&History], now: i64) -> Option<Insight> {
             .collect(),
         count: big.len(),
         spark: Vec::new(),
+        figure: figure("secs", mb, &format!("{BIG_LINES}+ lines"), Some(ms), "smaller ones"),
+        chart: line_chart(
+            "secs",
+            vec![
+                weekly_medians(
+                    hist,
+                    now,
+                    &format!("{BIG_LINES}+ lines"),
+                    |h| counted(h) && is_person(h) && lines(h) >= BIG_LINES,
+                    merged_at,
+                    |h| h.cycle_secs(),
+                ),
+                weekly_medians(
+                    hist,
+                    now,
+                    "Smaller",
+                    |h| counted(h) && is_person(h) && lines(h) < BIG_LINES,
+                    merged_at,
+                    |h| h.cycle_secs(),
+                ),
+            ],
+        ),
         score: big.len() as f64 * ratio_of(ms, mb) * 0.5,
     })
 }
@@ -855,8 +1061,33 @@ pub fn stale_pile(open: &[&PrRecord], now: i64) -> Option<Insight> {
             .collect(),
         count,
         spark: Vec::new(),
+        figure: figure("count", count as i64, "untouched 3 months or more", None, ""),
+        chart: bar_chart("count", stale_ages(&v, now)),
         score: count as f64,
     })
+}
+
+/// How long the stale pile has sat: how many in each age band.
+fn stale_ages(v: &[&PrRecord], now: i64) -> Value {
+    let bands: [(&str, i64, i64); 3] = [
+        ("3 to 6 months", 90, 180),
+        ("6 to 12 months", 180, 365),
+        ("Over a year", 365, i64::MAX / DAY),
+    ];
+    let points: Vec<Value> = bands
+        .iter()
+        .map(|(label, lo, hi)| {
+            let n = v
+                .iter()
+                .filter(|r| {
+                    let d = (now - touched(r)) / DAY;
+                    d >= *lo && d < *hi
+                })
+                .count();
+            json!({"label": label, "value": n, "n": n})
+        })
+        .collect();
+    json!({"name": "Untouched for", "points": points})
 }
 
 /// Every insight that holds, the strongest first, at most [`MAX_SHOWN`].
@@ -1171,6 +1402,32 @@ mod tests {
     }
 
     #[test]
+    fn a_line_chart_needs_most_weeks_and_says_null_otherwise() {
+        // One merge every three days over eight weeks: waits of 20 hours
+        // lately, 2 hours before.
+        let v: Vec<History> = (0..20u64)
+            .map(|i| {
+                let w = if i < 10 { 20 * HOUR } else { 2 * HOUR };
+                pr(
+                    "acme/harbor",
+                    i,
+                    (2 + 3 * i as i64) * DAY,
+                    Some(w),
+                    w + HOUR,
+                )
+            })
+            .collect();
+        let got = repo_review_wait(&refs(&v), NOW);
+        assert_eq!(got[0].figure["now"], 20 * HOUR);
+        assert_eq!(got[0].figure["was"], 2 * HOUR);
+        assert_eq!(got[0].chart["kind"], "line");
+        let pts = got[0].chart["series"][0]["points"].as_array().unwrap();
+        assert_eq!(pts.len() as i64, SPARK_WEEKS);
+        let sparse = json!({"name": "x", "points": [{"label": "a", "value": 1}, {"label": "b", "value": null}]});
+        assert!(line_chart("secs", vec![sparse]).is_null());
+    }
+
+    #[test]
     fn a_stale_pile_in_one_repository_fires_and_a_scattered_one_does_not() {
         let mut open: Vec<PrRecord> = (0..6)
             .map(|i| {
@@ -1287,10 +1544,10 @@ mod tests {
                 "priya",
             ));
         }
-        for i in 0..10i64 {
+        for i in 0..16i64 {
             let mut h = next(
                 "acme/web",
-                3 * DAY + i * 2 * DAY,
+                2 * DAY + i * 84 * HOUR,
                 Some(9 * HOUR + i * 900),
                 22 * HOUR + i * 1_800,
                 "jonas",
@@ -1298,10 +1555,10 @@ mod tests {
             h.additions = 700 + i as u32 * 40;
             v.push(h);
         }
-        for i in 0..10i64 {
+        for i in 0..16i64 {
             v.push(ch(next(
                 "acme/storefront",
-                3 * DAY + i * 2 * DAY,
+                2 * DAY + i * 3 * DAY,
                 Some(31 * HOUR + i * 1_800),
                 40 * HOUR,
                 "priya",
@@ -1355,6 +1612,11 @@ mod tests {
             "stale_pile",
         ] {
             assert!(kinds.contains(&k), "{k} missing from {kinds:?}");
+        }
+        // Every insight carries its figure and a chart to draw.
+        for i in b["items"].as_array().unwrap() {
+            assert!(i["figure"]["now"].is_i64(), "{}", i["kind"]);
+            assert!(!i["chart"].is_null(), "{} has no chart", i["kind"]);
         }
         if let Ok(path) = std::env::var("INSIGHTS_FIXTURE_OUT") {
             std::fs::write(path, serde_json::to_string_pretty(&b).unwrap()).unwrap();

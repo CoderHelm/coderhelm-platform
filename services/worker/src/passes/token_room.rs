@@ -468,8 +468,7 @@ mod tests {
         assert_eq!(p.kind, PauseKind::DailyLimit);
         assert_eq!(p.resumes_at, "2026-12-11T00:00:00+00:00");
         assert!(
-            p.line
-                .contains("PR follow-ups reached its daily limit of $12.00"),
+            p.line.contains("PR follow-ups reached its daily limit. ") && !p.line.contains('$'),
             "{}",
             p.line
         );

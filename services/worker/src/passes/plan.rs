@@ -1879,7 +1879,12 @@ Then the ```fix_location.json block described above."#,
                 state,
                 &msg.team_id,
                 run_id,
-                &super::skills::review_note("plan", &reviews, revised, cost),
+                &super::skills::review_note(
+                    "plan",
+                    &reviews,
+                    revised,
+                    super::skills::reviews_tokens(&reviews),
+                ),
             )
             .await;
         }

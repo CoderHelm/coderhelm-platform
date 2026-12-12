@@ -7056,7 +7056,9 @@ pub async fn update_model_provider(
 
     let now = chrono::Utc::now().to_rfc3339();
 
-    state
+    // On hosted the key is sealed too; the plain field stays for one release
+    // (`common::model_key_seal`).
+    let mut put = state
         .dynamo
         .put_item()
         .table_name(&state.config.settings_table_name)
@@ -7067,13 +7069,14 @@ pub async fn update_model_provider(
         .item("primary_model", attr_s(primary_model))
         .item("heavy_model", attr_s(heavy_model))
         .item("review_model_route", attr_s(review_route))
-        .item("updated_at", attr_s(&now))
-        .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to save model provider settings: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        .item("updated_at", attr_s(&now));
+    for (k, v) in common::model_key_seal::fields_for_save(&claims.team_id, &api_key, &now).await {
+        put = put.item(k, attr_s(&v));
+    }
+    put.send().await.map_err(|e| {
+        error!("Failed to save model provider settings: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     // Runs that waited for a key start within a minute (hosted, while
     // billing is enforced: no run waits on a key otherwise).

@@ -147,6 +147,9 @@ pub struct History {
     pub files: Vec<String>,
     /// What CoderHelm's runs on it cost, in millionths of a dollar.
     pub cost_micro_usd: u64,
+    /// New input plus output tokens CoderHelm's runs on it used: what a
+    /// person is shown (0 on rows from before they were kept).
+    pub tokens: u64,
     /// Where the row came from: `events` (written when the pull request
     /// closed, from its record) or `search` (the backfill). An events row
     /// is never thinned by a search row ([`merge`]).
@@ -314,6 +317,7 @@ impl History {
             stop_reason: String::new(),
             files: r.files.clone(),
             cost_micro_usd: 0,
+            tokens: 0,
             source: "events".into(),
         }
     }

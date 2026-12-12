@@ -243,6 +243,7 @@ fn the_brief_states_dollars_from_what_the_work_really_cost_or_list_prices() {
         tok_max: 200_000,
         good_usd: 8.0,
         good_tokens: 800_000,
+        ..Default::default()
     };
     let per = common::rewards::earned_store::usd_per_token_observed(
         std::slice::from_ref(&observed),

@@ -69,13 +69,23 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts -p test_brand_spelling.py
           python3 .github/scripts/brand_spelling.py
-      # No tracked file holds a whole webhook signing secret (whsec_ and
-      # base64), which secret scanning reads as a leaked one; examples are
-      # whsec_example_... (.github/scripts/secret_literals.py).
+      # No tracked file holds a Stripe key, a webhook signing secret or a
+      # Stripe object id (examples are whsec_example_... or _TEST_
+      # placeholders); a pull request's added lines also hold no name on
+      # the billing denylist, an Actions secret of hashes
+      # (.github/scripts/secret_literals.py). The nightly billing run checks
+      # the whole tree for names too.
       - name: Secret-looking literals
+        env:
+          BILLING_DENYLIST_SHA256: ${{ secrets.BILLING_DENYLIST_SHA256 }}
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           python3 -m unittest discover -s .github/scripts -p test_secret_literals.py
-          python3 .github/scripts/secret_literals.py
+          BILLING_DENYLIST_SHA256='' python3 .github/scripts/secret_literals.py
+          if [ "$EVENT" = "pull_request" ]; then
+            python3 .github/scripts/secret_literals.py --diff "origin/${BASE_REF}"
+          fi
       # The billing launch and Stripe setup scripts (scripts/billing_*.py)
       # against in-memory tables and an in-memory Stripe: no network.
       - name: Billing scripts

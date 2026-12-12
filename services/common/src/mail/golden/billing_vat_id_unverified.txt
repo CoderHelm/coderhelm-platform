@@ -1,0 +1,13 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Your VAT number couldn't be verified
+
+Your VAT number couldn't be verified
+
+The tax authority couldn't verify DE•••••6789 for Acme. Update it so invoices stay correct.
+
+Update tax ID: https://app.coderhelm.com/settings/billing/?details=tax
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

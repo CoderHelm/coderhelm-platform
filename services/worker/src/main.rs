@@ -94,6 +94,8 @@ async fn main() -> Result<(), Error> {
             }),
         )));
     }
+    // A hosted team's model key is sealed with the secrets key.
+    common::model_key_seal::set_kms(kms.clone(), &config.secrets_key_id);
     // A model call whose usage can't be written waits on the tickets queue.
     common::usage::set_fallback(Arc::new(common::usage::SqsFallback {
         sqs: sqs.clone(),

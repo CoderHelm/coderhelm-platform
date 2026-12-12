@@ -1343,6 +1343,9 @@ pub struct DepRun {
     pub last_checks: Vec<(String, bool)>,
     pub budget_usd: f64,
     pub spent_usd: f64,
+    /// New input plus output tokens the coder's fixes used: what the pull
+    /// request says (dollars are on Settings, Budget).
+    pub spent_tokens: u64,
     /// The budget stopped the run: what it left is deferred `later`, and
     /// [`DepRun::resume_with_budget`] picks it up.
     pub budget_stop: bool,
@@ -1854,6 +1857,7 @@ impl DepRun {
     pub fn on_code_fix(&mut self, bump: usize, r: CodeFixed, tokens: u64, usd: f64) {
         self.code_fixes += 1;
         self.spent_usd += usd;
+        self.spent_tokens += tokens;
         if let Some(u) = self.uses.get_mut(self.batch) {
             u.tokens += tokens;
             u.usd += usd;
@@ -2432,14 +2436,14 @@ impl DepRun {
             s.push_str(&self.verify_md());
         }
         s.push_str(&format!(
-            "\n**Cost:** {} sandbox probe(s){}; model ${:.2}",
+            "\n**Used:** {} sandbox probe(s){}; model {}",
             self.probes,
             if self.proof.runs > 0 {
                 format!(" and {} runtime proof build(s)", self.proof.runs)
             } else {
                 String::new()
             },
-            self.spent_usd
+            crate::token_limits::tokens_text(self.spent_tokens)
         ));
         let used: Vec<&BatchUse> = self
             .uses
@@ -2450,8 +2454,12 @@ impl DepRun {
             s.push_str(" by batch:\n");
             for u in used {
                 s.push_str(&format!(
-                    "- {}: {} probe(s), {} applied, {} deferred, {} tokens, ${:.2}\n",
-                    u.label, u.probes, u.applied, u.dropped, u.tokens, u.usd
+                    "- {}: {} probe(s), {} applied, {} deferred, {}\n",
+                    u.label,
+                    u.probes,
+                    u.applied,
+                    u.dropped,
+                    crate::token_limits::tokens_text(u.tokens)
                 ));
             }
         } else {

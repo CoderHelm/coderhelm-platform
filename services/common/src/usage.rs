@@ -85,6 +85,11 @@ pub mod feature {
     /// How CoderHelm would do a ticket, made when a person asks for it
     /// (`crate::ticket_approach`).
     pub const APPROACH: &str = "approach";
+    /// Second readings: a closed pull request read again by the reviewer's
+    /// standard way and one it is trying, never posted, to compare them on
+    /// what people did (`rewards::second_reading`). Off unless a team turns
+    /// it on, with its own daily token cap.
+    pub const SECOND_READING: &str = "second_reading";
     /// CoderHelm's own housekeeping: release checks of the model, records
     /// and sweeps. Named so that a model call made there is never unnamed.
     pub const UPKEEP: &str = "upkeep";
@@ -121,6 +126,7 @@ pub mod feature {
         (APP_MAP, "App map"),
         (NAVIGATOR, "Navigator"),
         (APPROACH, "Ticket approaches"),
+        (SECOND_READING, "Second readings"),
         (UPKEEP, "Upkeep"),
         (OTHER, "Other"),
     ];
@@ -347,12 +353,20 @@ pub async fn with_run_allowance<F: std::future::Future>(
 pub struct SpendTally {
     /// Millionths of a dollar.
     micro: std::sync::atomic::AtomicU64,
+    /// New input plus output tokens: what a person is shown (dollars stay
+    /// on Settings, Budget).
+    tokens: std::sync::atomic::AtomicU64,
 }
 
 impl SpendTally {
     /// Dollars spent so far.
     pub fn usd(&self) -> f64 {
         self.micro.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// New input plus output tokens used so far.
+    pub fn tokens(&self) -> u64 {
+        self.tokens.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -366,6 +380,14 @@ pub fn take_spend_tally() -> f64 {
     SPEND_TALLY
         .try_with(|t| t.micro.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
         .unwrap_or(0.0)
+}
+
+/// New input plus output tokens the current tally counted since this was
+/// last asked, and zero outside one.
+pub fn take_token_tally() -> u64 {
+    SPEND_TALLY
+        .try_with(|t| t.tokens.swap(0, std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 /// Runs `fut` with what its model calls cost added to `tally`.
@@ -397,6 +419,10 @@ pub fn note_run_spend(cost_usd: f64) {
 /// A model call's new input and output tokens, against the current
 /// allowance: the run's token ceiling holds the calls after it.
 pub fn note_run_tokens(tokens: u64) {
+    let _ = SPEND_TALLY.try_with(|t| {
+        t.tokens
+            .fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+    });
     let _ = RUN_ALLOWANCE.try_with(|a| {
         for m in a.earned.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             m.used
@@ -2347,8 +2373,11 @@ mod tests {
             let allowance = std::sync::Arc::new(RunAllowance::new(10.0));
             with_run_allowance(allowance, async { note_run_spend(0.5) }).await;
             note_run_spend(-1.0);
+            note_run_tokens(12_000);
             assert!((take_spend_tally() - 0.75).abs() < 1e-9);
             assert_eq!(take_spend_tally(), 0.0);
+            assert_eq!(take_token_tally(), 12_000);
+            assert_eq!(take_token_tally(), 0);
             note_run_spend(0.75);
         })
         .await;
@@ -3161,6 +3190,25 @@ mod run_attribution_tests {
         // Outside an allowance there is no run to bind.
         bind_run("R9");
         assert_eq!(current_run(), "");
+    }
+
+    #[tokio::test]
+    async fn an_allowance_held_only_to_tokens_refuses_once_they_are_used() {
+        // A scheduled skill run: its tokens are its limit; no dollar cap of
+        // its own (the team's daily budget is asked separately).
+        let (meter, _) = meter();
+        let allowance = Arc::new(RunAllowance::new(f64::MAX).with_tokens_left(1_000));
+        with_run_allowance(allowance, async {
+            note_run_spend(1_000_000.0);
+            assert!(meter.admit().await.is_ok());
+            note_run_tokens(999);
+            assert!(meter.admit().await.is_ok());
+            note_run_tokens(1);
+            let e = meter.admit().await.unwrap_err();
+            assert_eq!(e.kind, crate::model_retry::ModelErrorKind::LimitReached);
+            assert!(e.message.contains("model tokens"), "{}", e.message);
+        })
+        .await;
     }
 
     #[test]

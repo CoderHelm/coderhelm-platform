@@ -360,16 +360,18 @@ pub fn build(hist: &[&History], now: i64) -> Value {
             (only as f64 * 100.0 / people_known.len() as f64).round() as i64
         ));
     }
-    let paid: Vec<u64> = last
+    // Tokens, never dollars: model cost in dollars is on Settings, Budget.
+    let used: Vec<u64> = last
         .iter()
         .flat_map(|w| w.merged.iter())
-        .filter(|h| h.author_type == "coderhelm" && undone(h).is_none() && h.cost_micro_usd > 0)
-        .map(|h| h.cost_micro_usd)
+        .filter(|h| h.author_type == "coderhelm" && undone(h).is_none() && h.tokens > 0)
+        .map(|h| h.tokens)
         .collect();
-    if !paid.is_empty() {
-        let each = paid.iter().sum::<u64>() as f64 / paid.len() as f64 / 1_000_000.0;
+    if !used.is_empty() {
+        let each = used.iter().sum::<u64>() / used.len() as u64;
         detail.push(format!(
-            "CoderHelm's runs cost ${each:.2} for each pull request it wrote that was kept."
+            "CoderHelm's runs used about {} for each pull request it wrote that was kept.",
+            crate::token_limits::tokens_text(each)
         ));
     }
 
@@ -578,6 +580,26 @@ mod tests {
         }
         let hist: Vec<&History> = v.iter().collect();
         assert_eq!(build(&hist, NOW)["detail"], "");
+    }
+
+    #[test]
+    fn what_a_kept_pull_request_used_reads_in_tokens() {
+        let mut v: Vec<History> = (1..=2).map(|n| pr(n, "coderhelm[bot]", 40)).collect();
+        v[0].tokens = 900_000;
+        v[0].cost_micro_usd = 9_000_000;
+        v[1].tokens = 1_500_000;
+        // An older row, so the history covers their whole week.
+        v.push(pr(9, "mara", 70));
+        let hist: Vec<&History> = v.iter().collect();
+        let d = build(&hist, NOW)["detail"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            d.contains("CoderHelm's runs used about 1.2M tokens for each pull request it wrote that was kept."),
+            "{d}"
+        );
+        assert!(!d.contains('$'), "no dollars outside Settings, Budget: {d}");
     }
 
     #[test]

@@ -216,6 +216,9 @@ pub struct RunFacts {
     pub created_at: String,
     pub updated_at: String,
     pub cost_usd: f64,
+    /// New input plus output tokens (`tokens_in` + `tokens_out`): what the
+    /// plan's pages show (dollars are on Settings, Budget).
+    pub tokens: u64,
     pub current_pass: String,
     pub error: String,
     pub close_reason: String,
@@ -290,6 +293,9 @@ pub struct RunLine {
     pub status: String,
     pub created_at: String,
     pub cost_usd: f64,
+    /// New input plus output tokens of the run.
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 /// Something a person has to do for the plan to go on: the exact ask.
@@ -343,6 +349,9 @@ pub struct TaskView {
     pub prs: Vec<PrChip>,
     pub attempts: usize,
     pub cost_usd: f64,
+    /// New input plus output tokens of every attempt.
+    #[serde(default)]
+    pub tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<NeedsItem>,
     pub drift: Vec<Drift>,
@@ -463,10 +472,12 @@ pub fn task_view(task: &TaskFacts, runs: &[RunFacts], waits_on: Option<&str>) ->
                 status: r.status.clone(),
                 created_at: r.created_at.clone(),
                 cost_usd: r.cost_usd,
+                tokens: r.tokens,
             })
             .collect(),
         attempts: runs.len(),
         cost_usd: runs.iter().map(|r| r.cost_usd).sum(),
+        tokens: runs.iter().map(|r| r.tokens).sum(),
         ticket_filed: !runs.is_empty()
             || matches!(task.status.as_str(), "filed" | "done" | "issue_created"),
         ..Default::default()
@@ -1143,6 +1154,9 @@ pub struct PlanView {
     pub summary: String,
     pub counts: Counts,
     pub cost_usd: f64,
+    /// New input plus output tokens of every task's attempts.
+    #[serde(default)]
+    pub tokens: u64,
     pub attempts: usize,
     /// Everything waiting on a person, in task order.
     pub needs: Vec<NeedsItem>,
@@ -1157,6 +1171,7 @@ pub fn plan_view(tasks: &[(&TaskFacts, &TaskView)], now: &str) -> PlanView {
     for (_, v) in tasks {
         p.counts.add(v.state);
         p.cost_usd += v.cost_usd;
+        p.tokens += v.tokens;
         p.attempts += v.attempts;
         if let Some(n) = &v.needs {
             p.needs.push(n.clone());

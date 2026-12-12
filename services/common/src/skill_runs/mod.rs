@@ -43,11 +43,13 @@ pub const MAX_SCHEDULES: usize = 25;
 pub const MAX_TOOLS: usize = 30;
 /// Runs of one schedule its page lists.
 pub const HISTORY: usize = 30;
-/// The largest budget a schedule may set.
-pub const MAX_BUDGET_USD: f64 = 50.0;
+/// The largest model budget a schedule may set, in tokens (new input plus
+/// output).
+pub const MAX_BUDGET_TOKENS: u64 = 10_000_000;
 pub const MAX_MINUTES: u32 = 120;
-/// What a new schedule gets.
-pub const DEFAULT_BUDGET_USD: f64 = 5.0;
+/// What a new schedule gets, and what a schedule stored before budgets were
+/// in tokens reads as.
+pub const DEFAULT_BUDGET_TOKENS: u64 = 1_000_000;
 pub const DEFAULT_MINUTES: u32 = 30;
 /// Athena data one run may scan at most, in GB.
 pub const MAX_ATHENA_GB: f64 = 200.0;
@@ -137,21 +139,30 @@ fn default_region() -> String {
 fn default_gb() -> f64 {
     30.0
 }
+fn default_budget_tokens() -> u64 {
+    DEFAULT_BUDGET_TOKENS
+}
+fn default_minutes() -> u32 {
+    DEFAULT_MINUTES
+}
 
-/// What one run may spend.
+/// What one run may use.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Budget {
-    /// Model spend, in USD (the run's allowance: every model call is
-    /// refused once it is used).
-    pub max_usd: f64,
+    /// Model tokens, new input plus output (the run's allowance: every model
+    /// call is refused once they are used). A schedule stored with a dollar
+    /// budget (`max_usd`, no longer read) gets the default.
+    #[serde(default = "default_budget_tokens")]
+    pub max_tokens: u64,
     /// Wall-clock minutes.
+    #[serde(default = "default_minutes")]
     pub max_minutes: u32,
 }
 
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            max_usd: DEFAULT_BUDGET_USD,
+            max_tokens: DEFAULT_BUDGET_TOKENS,
             max_minutes: DEFAULT_MINUTES,
         }
     }
@@ -455,9 +466,10 @@ pub fn validate(s: &mut Schedule) -> Result<(), String> {
         }
     }
     s.state_dirs = dirs;
-    if !(s.budget.max_usd > 0.0 && s.budget.max_usd <= MAX_BUDGET_USD) {
+    if s.budget.max_tokens == 0 || s.budget.max_tokens > MAX_BUDGET_TOKENS {
         return Err(format!(
-            "The model budget per run is between $0 and ${MAX_BUDGET_USD}."
+            "The model budget per run is 1 to {}.",
+            crate::token_limits::tokens_text(MAX_BUDGET_TOKENS)
         ));
     }
     if s.budget.max_minutes == 0 || s.budget.max_minutes > MAX_MINUTES {
@@ -688,6 +700,36 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_stored_with_a_dollar_budget_reads_with_the_default_tokens() {
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["budget"] = serde_json::json!({"max_usd": 7.5, "max_minutes": 20});
+        let s: Schedule = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.budget.max_tokens, DEFAULT_BUDGET_TOKENS);
+        assert_eq!(s.budget.max_minutes, 20);
+        v["budget"] = serde_json::json!({"max_usd": 7.5});
+        let s: Schedule = serde_json::from_value(v).unwrap();
+        assert_eq!(s.budget, Budget::default());
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["budget"]["max_tokens"], 1_000_000);
+        assert!(back["budget"].get("max_usd").is_none());
+    }
+
+    #[test]
+    fn the_model_budget_is_one_to_ten_million_tokens() {
+        for ok in [1, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS] {
+            let mut s = sample();
+            s.budget.max_tokens = ok;
+            validate(&mut s).unwrap();
+        }
+        let mut s = sample();
+        s.budget.max_tokens = MAX_BUDGET_TOKENS + 1;
+        assert_eq!(
+            validate(&mut s).unwrap_err(),
+            "The model budget per run is 1 to 10M tokens."
+        );
+    }
+
+    #[test]
     fn schedules_that_cant_run_safely_are_refused() {
         type Change = Box<dyn Fn(&mut Schedule)>;
         let cases: Vec<(Change, &str)> = vec![
@@ -713,7 +755,11 @@ mod tests {
                 "plain folder",
             ),
             (Box::new(|s| s.state_dirs = vec!["work".into()]), "scratch"),
-            (Box::new(|s| s.budget.max_usd = 500.0), "model budget"),
+            (
+                Box::new(|s| s.budget.max_tokens = MAX_BUDGET_TOKENS + 1),
+                "model budget",
+            ),
+            (Box::new(|s| s.budget.max_tokens = 0), "model budget"),
             (Box::new(|s| s.budget.max_minutes = 0), "time budget"),
             (Box::new(|s| s.notify.chat = "sometimes".into()), "always"),
             (

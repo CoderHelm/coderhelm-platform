@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Runs still waiting from last month
+
+Runs still waiting from last month
+
+Runs assigned last month waited more than 7 days on Acme's Free plan limit, so they didn't start by themselves when the month turned.
+
+Start or cancel each from its run page. Nothing is lost.
+
+Review waiting runs: https://app.coderhelm.com/runs/?waiting=plan
+
+--
+You get this because you assigned one of these runs on Acme.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

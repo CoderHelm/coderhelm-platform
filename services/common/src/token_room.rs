@@ -243,13 +243,19 @@ impl Pause {
 
     /// The pause for a call a daily limit refused at `now` (its words read
     /// back by `token_watch::read_refusal`): `limit` names who the limit
-    /// holds, `max` is the limit in cents (0 for a feature turned off).
+    /// holds, `max` is the limit in cents when the words said it, 1 when
+    /// they did not, and 0 for a feature turned off.
     pub fn day_limit_reached(r: &crate::token_watch::DayRefusal, now: DateTime<Utc>) -> Pause {
         Pause {
             kind: PauseKind::DailyLimit,
             limit: r.who.clone(),
             used: 0,
-            max: r.limit_usd.map_or(0, |n| (n * 100.0).round() as u64),
+            max: if r.off {
+                0
+            } else {
+                r.limit_usd
+                    .map_or(1, |n| ((n * 100.0).round() as u64).max(1))
+            },
             room: 0,
             need: 0,
             in_progress: false,
@@ -372,11 +378,12 @@ impl Pause {
                  turns it on again.",
                 self.limit
             ),
+            // The amount is not said here: limits in dollars are shown only
+            // on Settings, Budget.
             PauseKind::DailyLimit => format!(
-                "Paused: {} reached its daily limit of ${:.2}. Resumes by itself on {when} when \
-                 the day turns, or as soon as an admin resumes it or raises the limit.",
-                self.limit,
-                self.max as f64 / 100.0
+                "Paused: {} reached its daily limit. Resumes by itself on {when} when the day \
+                 turns, or as soon as an admin resumes it or raises the limit on Settings, Budget.",
+                self.limit
             ),
             PauseKind::TokenLimit => format!(
                 "Paused: {} is used up ({} of {}). Resumes by itself on {when} when the month \

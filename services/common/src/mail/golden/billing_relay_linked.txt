@@ -1,0 +1,16 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Acme-prod's relay is paid by Acme
+
+Acme-prod's relay is paid by Acme
+
+CoderHelm's relay for the self-hosted install acme-prod is included with Acme's Team plan. Nothing more to pay.
+
+To stop, choose Stop paying for this install on the Billing page.
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

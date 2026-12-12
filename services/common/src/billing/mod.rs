@@ -26,6 +26,7 @@ pub mod effects;
 pub mod entitlements;
 pub mod events;
 pub mod gate;
+pub mod mail;
 pub mod notices;
 pub mod plan_effects;
 pub mod reconcile;
