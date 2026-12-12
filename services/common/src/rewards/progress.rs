@@ -214,14 +214,15 @@ pub fn outcomes(
         .collect()
 }
 
-/// Per agent: the dollars of the work units (runs, reviews) behind this
+/// Per agent: the tokens of the work units (runs, reviews) behind this
 /// period's outcomes, each unit counted once, and how many units had a
-/// recorded cost out of all units with an outcome.
+/// recorded token count out of all units with an outcome. Tokens, never
+/// dollars: model cost in dollars is shown only on Settings, Budget.
 pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<Value> {
     #[derive(Default)]
     struct Agent {
         units: BTreeSet<String>,
-        costed: BTreeMap<String, f64>,
+        counted: BTreeMap<String, u64>,
         good: u64,
     }
     let mut m: BTreeMap<String, Agent> = BTreeMap::new();
@@ -235,10 +236,10 @@ pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<
         };
         let a = m.entry(e.agent.clone()).or_default();
         a.units.insert(unit.clone());
-        if e.cost_usd > 0.0 {
-            let c = a.costed.entry(unit).or_insert(0.0);
-            // A unit's cost is the same on each of its events: keep one.
-            *c = c.max(e.cost_usd);
+        if e.tokens > 0 {
+            let t = a.counted.entry(unit).or_insert(0);
+            // A unit's tokens are the same on each of its events: keep one.
+            *t = (*t).max(e.tokens);
         }
         if score(e, w) > 0.0 {
             a.good += 1;
@@ -246,12 +247,12 @@ pub fn cost(team: &str, repo: &str, events: &[RewardEvent], w: &Weights) -> Vec<
     }
     m.into_iter()
         .map(|(agent, a)| {
-            let dollars: f64 = a.costed.values().sum();
+            let tokens: u64 = a.counted.values().sum();
             json!({
                 "agent": agent,
-                "dollars": (dollars * 100.0).round() / 100.0,
+                "tokens": tokens,
                 "units": a.units.len(),
-                "units_costed": a.costed.len(),
+                "units_counted": a.counted.len(),
                 "good": a.good,
             })
         })
@@ -433,11 +434,12 @@ mod tests {
     }
 
     #[test]
-    fn cost_counts_each_unit_once_and_says_how_many_have_a_cost() {
+    fn cost_counts_each_unit_once_in_tokens_and_says_how_many_have_a_count() {
         let w = Weights::defaults();
         let mut a = ev(RewardKind::PrStayed, AGENT_CODER, "2026-12-08T00:00:00Z", 1);
         a.run_id = "R1".into();
         a.cost_usd = 4.0;
+        a.tokens = 840_000;
         let mut b = ev(
             RewardKind::CiFirstTry,
             AGENT_CODER,
@@ -446,6 +448,7 @@ mod tests {
         );
         b.run_id = "R1".into();
         b.cost_usd = 4.0;
+        b.tokens = 840_000;
         let mut c = ev(
             RewardKind::PrClosedUnmerged,
             AGENT_CODER,
@@ -455,9 +458,13 @@ mod tests {
         c.run_id = "R2".into();
         let rows = cost("TEAM#a", "", &[a, b, c], &w);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["dollars"], 4.0);
+        assert_eq!(rows[0]["tokens"], 840_000);
+        assert!(
+            rows[0].get("dollars").is_none(),
+            "no dollars outside Budget"
+        );
         assert_eq!(rows[0]["units"], 2);
-        assert_eq!(rows[0]["units_costed"], 1);
+        assert_eq!(rows[0]["units_counted"], 1);
         assert_eq!(rows[0]["good"], 2);
     }
 }

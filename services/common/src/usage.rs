@@ -347,12 +347,20 @@ pub async fn with_run_allowance<F: std::future::Future>(
 pub struct SpendTally {
     /// Millionths of a dollar.
     micro: std::sync::atomic::AtomicU64,
+    /// New input plus output tokens: what a person is shown (dollars stay
+    /// on Settings, Budget).
+    tokens: std::sync::atomic::AtomicU64,
 }
 
 impl SpendTally {
     /// Dollars spent so far.
     pub fn usd(&self) -> f64 {
         self.micro.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// New input plus output tokens used so far.
+    pub fn tokens(&self) -> u64 {
+        self.tokens.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -366,6 +374,14 @@ pub fn take_spend_tally() -> f64 {
     SPEND_TALLY
         .try_with(|t| t.micro.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
         .unwrap_or(0.0)
+}
+
+/// New input plus output tokens the current tally counted since this was
+/// last asked, and zero outside one.
+pub fn take_token_tally() -> u64 {
+    SPEND_TALLY
+        .try_with(|t| t.tokens.swap(0, std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 /// Runs `fut` with what its model calls cost added to `tally`.
@@ -397,6 +413,10 @@ pub fn note_run_spend(cost_usd: f64) {
 /// A model call's new input and output tokens, against the current
 /// allowance: the run's token ceiling holds the calls after it.
 pub fn note_run_tokens(tokens: u64) {
+    let _ = SPEND_TALLY.try_with(|t| {
+        t.tokens
+            .fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+    });
     let _ = RUN_ALLOWANCE.try_with(|a| {
         for m in a.earned.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             m.used
@@ -2347,8 +2367,11 @@ mod tests {
             let allowance = std::sync::Arc::new(RunAllowance::new(10.0));
             with_run_allowance(allowance, async { note_run_spend(0.5) }).await;
             note_run_spend(-1.0);
+            note_run_tokens(12_000);
             assert!((take_spend_tally() - 0.75).abs() < 1e-9);
             assert_eq!(take_spend_tally(), 0.0);
+            assert_eq!(take_token_tally(), 12_000);
+            assert_eq!(take_token_tally(), 0);
             note_run_spend(0.75);
         })
         .await;

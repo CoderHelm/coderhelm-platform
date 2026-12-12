@@ -1399,9 +1399,18 @@ pub fn reviews_cost(reviews: &[Review]) -> f64 {
     reviews.iter().map(|r| r.usage.cost_usd).sum()
 }
 
+/// The new input plus output tokens all the reviews used.
+pub fn reviews_tokens(reviews: &[Review]) -> u64 {
+    reviews
+        .iter()
+        .map(|r| r.usage.input_tokens + r.usage.output_tokens)
+        .sum()
+}
+
 /// The line on the run's activity for a review step: who reviewed, how many
-/// found gaps, whether the draft was revised, and the cost.
-pub fn review_note(subject: &str, reviews: &[Review], revised: bool, cost_usd: f64) -> String {
+/// found gaps, whether the draft was revised, and the tokens it used (never
+/// dollars: those are on Settings, Budget).
+pub fn review_note(subject: &str, reviews: &[Review], revised: bool, tokens: u64) -> String {
     let each: Vec<String> = reviews
         .iter()
         .map(|r| {
@@ -1420,14 +1429,15 @@ pub fn review_note(subject: &str, reviews: &[Review], revised: bool, cost_usd: f
         .collect();
     let any = reviews.iter().any(|r| r.gaps.is_some());
     format!(
-        "{} reviewed by {}; {} · cost ${cost_usd:.3}",
+        "{} reviewed by {}; {} · {}",
         capitalize(subject),
         each.join(", "),
         match (any, revised) {
             (false, _) => "kept as written",
             (true, true) => "revised once on their notes",
             (true, false) => "kept as written (the revision didn't hold)",
-        }
+        },
+        common::token_limits::tokens_text(tokens)
     )
 }
 
@@ -2349,6 +2359,8 @@ mod tests {
             outcome: outcome.into(),
             usage: crate::models::TokenUsage {
                 cost_usd: cost,
+                input_tokens: (cost * 1_000_000.0) as u64,
+                output_tokens: (cost * 100_000.0) as u64,
                 ..Default::default()
             },
             ms: 10,
@@ -2376,13 +2388,14 @@ mod tests {
         assert!(for_reviewer.contains("Raise one as a finding only when you agree"));
         assert!(reviewer_advice(&reviews[1..]).is_empty());
 
-        let note = review_note("plan", &reviews, true, reviews_cost(&reviews));
+        let note = review_note("plan", &reviews, true, reviews_tokens(&reviews));
         assert_eq!(
             note,
             "Plan reviewed by spec-review (2 gaps), api-review (no gaps), slow-review (no answer \
-             in time); revised once on their notes · cost $0.030"
+             in time); revised once on their notes · 33K tokens"
         );
-        assert!(review_note("plan", &reviews[1..], false, 0.0).contains("kept as written"));
+        assert!(!note.contains('$'), "no dollars outside Settings, Budget");
+        assert!(review_note("plan", &reviews[1..], false, 0).contains("kept as written"));
         let d = review_detail("plan", &reviews, true);
         assert_eq!(d["revised"], true);
         assert_eq!(d["reviews"][0]["agent"], "spec-review");
