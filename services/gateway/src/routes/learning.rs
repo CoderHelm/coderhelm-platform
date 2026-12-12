@@ -8,8 +8,8 @@
 use axum::extract::{Query, State};
 use axum::{http::StatusCode, Extension, Json};
 use common::rewards::{
-    attempts, audit, bandit, earned, earned_store, event::AGENTS, health, judge, models,
-    store::Store, strategies, summary,
+    attempts, audit, bandit, earned, earned_store, event::AGENTS, health, judge, ledger, models,
+    second_reading, store::Store, strategies, summary, trying,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -402,14 +402,39 @@ pub async fn get_strategies(
     let frozen = earned_store::frozen_from(&states);
     let all_changes = st.changes(team).await.map_err(internal)?;
     let team_models = team_models(&state, team).await;
+    let can_manage = claims.holder().holds("learning");
+    // The pace of each experiment: results in the last weeks.
+    let now = chrono::Utc::now();
+    let pace_since = (now - chrono::Duration::days((trying::PACE_WEEKS * 7.0) as i64)).to_rfc3339();
+    let weights_now = st.weights(team).await;
+    let recent = recent_results(
+        &st.events_since(team, &pace_since).await.unwrap_or_default(),
+        &weights_now,
+        &now.to_rfc3339(),
+    );
+    let seconds: Vec<second_reading::Record> = st
+        .query_prefix(team, second_reading::PREFIX, None)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(second_reading::Record::from_item)
+        .collect();
     let mut agents = vec![];
+    let mut trying_in = vec![];
     for agent in AGENTS {
         let mut strats = strategies::builtin(agent);
         strats.extend(st.trial_strategies(team, agent).await);
         // Where the team allows a cheaper and a stronger model for the
-        // step, choosing the model is a strategy too.
+        // step, choosing the model is a strategy too; one that would run
+        // the step's own model again is no experiment (`model_variants_beside`).
         let allowed = models::allowed_models(agent, &team_models);
-        strats.extend(models::model_variants(agent, &allowed));
+        let fixed_route = (*agent == common::rewards::event::AGENT_REVIEWER)
+            .then(|| models::route_model(agent, &team_models, ""));
+        strats.extend(models::model_variants_beside(
+            agent,
+            &allowed,
+            fixed_route.as_deref(),
+        ));
         let rows = st.stat_rows(team, agent).await.map_err(internal)?;
         let pulls: std::collections::BTreeMap<String, u64> = st
             .arm_stats(team, agent, &weights)
@@ -429,7 +454,13 @@ pub async fn get_strategies(
                 c.key.strip_prefix(&format!("{agent}:")).map(str::to_string)
             };
             if let Some(k) = named {
-                why.insert(k, c.reason.clone());
+                why.insert(
+                    k,
+                    trying::plain_reason(
+                        &c.reason,
+                        "Stopped: very likely worse than another way, for the tokens it used.",
+                    ),
+                );
             }
         }
         let mut b = earned_store::board(&earned_store::BoardInput {
@@ -459,8 +490,28 @@ pub async fn get_strategies(
                 }
             }
         }
+        trying_in.push(trying_input(
+            agent,
+            &b,
+            &rows,
+            &team_models,
+            &allowed,
+            &recent,
+            &second_reading::tally(&seconds, agent),
+        ));
         agents.push(b);
     }
+    let second_settings =
+        second_reading::load(&state.dynamo, &state.config.settings_table_name, team).await;
+    let today = now.format("%Y-%m-%d").to_string();
+    let mut trying_view = trying::view(&trying_in, can_manage);
+    trying_view["second_reading"] = json!({
+        "enabled": second_settings.enabled,
+        "daily_tokens": second_settings.daily_tokens,
+        "spent_today_tokens": second_reading::spent_on(&seconds, &today),
+        "line": second_settings.line(second_reading::spent_on(&seconds, &today)),
+    });
+    trying_view["settings_link"] = json!("/settings/models");
     let audits = st.audits(team).await.map_err(internal)?;
     let drift = audit::drift(&audits);
     let judge_settings = judge::load(&state.dynamo, &state.config.settings_table_name, team).await;
@@ -481,11 +532,13 @@ pub async fn get_strategies(
         .find(|c| c.id == freeze_change)
         .map(|c| c.reason.clone())
         .unwrap_or_default();
+    let judge_price = judge_usd_per_token(&team_models);
     Ok(Json(json!({
         "agents": agents,
+        "trying": trying_view,
         "frozen": frozen,
         "freeze": {"change": freeze_change, "reason": freeze_reason},
-        "can_manage": claims.holder().holds("learning"),
+        "can_manage": can_manage,
         "check": {
             "judged": drift.judged,
             "checked": drift.checked,
@@ -497,8 +550,8 @@ pub async fn get_strategies(
             "sample_share": audit::SAMPLE_SHARE,
             "judge": {
                 "enabled": judge_settings.enabled,
-                "daily_usd": judge_settings.daily_usd,
-                "spent_today_usd": judge_spent,
+                "daily_tokens": tokens_at(judge_settings.daily_usd, judge_price),
+                "spent_today_tokens": tokens_at(judge_spent, judge_price),
                 "line": judge_settings.board_line(judge_spent),
             },
         },
@@ -513,6 +566,150 @@ pub async fn get_strategies(
 pub struct StrategyBody {
     agent: String,
     strategy: String,
+}
+
+/// Results each (agent, strategy) had in `events` (settled or provisional).
+pub fn recent_results(
+    events: &[common::rewards::event::RewardEvent],
+    w: &common::rewards::score::Weights,
+    now: &str,
+) -> std::collections::BTreeMap<(String, String), f64> {
+    let mut m = std::collections::BTreeMap::new();
+    for u in ledger::unit_results(events, w, now) {
+        if matches!(
+            u.settlement.state,
+            ledger::State::Settled | ledger::State::Provisional
+        ) {
+            *m.entry((u.agent, u.strategy)).or_insert(0.0) += 1.0;
+        }
+    }
+    m
+}
+
+/// One agent of the "what it's trying now" view, from its board.
+pub fn trying_input(
+    agent: &str,
+    board: &Value,
+    rows: &[earned_store::StatRow],
+    team_models: &models::TeamModels,
+    allowed: &[String],
+    recent: &std::collections::BTreeMap<(String, String), f64>,
+    second: &std::collections::BTreeMap<String, (u64, u64, u64)>,
+) -> trying::AgentIn {
+    let default = strategies::default_key(agent);
+    // What the standard way runs on, per kind of work where that differs.
+    let works: Vec<&str> =
+        if agent == common::rewards::event::AGENT_REVIEWER || !models::has_model_choice(agent) {
+            vec![""]
+        } else {
+            models::WORK_KINDS.to_vec()
+        };
+    let route: Vec<(String, String)> = works
+        .iter()
+        .map(|w| {
+            (
+                w.to_string(),
+                models::model_name(&models::route_model(agent, team_models, w)),
+            )
+        })
+        .collect();
+    let route = if route.iter().all(|(_, m)| *m == route[0].1) {
+        vec![(String::new(), route[0].1.clone())]
+    } else {
+        route
+    };
+    let arm_of = |item: &Value| {
+        let key = item["key"].as_str().unwrap_or("").to_string();
+        let plain = rows
+            .iter()
+            .filter(|r| r.agent == agent && r.strategy == key)
+            .fold(earned_store::Plain::default(), |a, r| a.plus(&r.plain));
+        let model = item["model"].as_str().map(str::to_string);
+        // A model experiment that only differs on some work says where.
+        let note = match &model {
+            Some(m) if works.len() > 1 => {
+                let differs: Vec<&str> = works
+                    .iter()
+                    .copied()
+                    .filter(|w| models::route_model(agent, team_models, w) != *m)
+                    .collect();
+                if differs.len() < works.len() && !differs.is_empty() {
+                    let words: Vec<&str> = differs
+                        .iter()
+                        .map(|w| match *w {
+                            "small" => "small",
+                            "complex" => "large",
+                            _ => "medium",
+                        })
+                        .collect();
+                    format!(
+                        "Tried on {} tickets only: the standard way already runs on {} for the rest.",
+                        words.join(" and "),
+                        models::model_name(m)
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        trying::Arm {
+            key: key.clone(),
+            label: item["label"].as_str().unwrap_or("").to_string(),
+            dimension: item["dimension"].as_str().unwrap_or("way").to_string(),
+            proposed: item["proposed"].as_bool().unwrap_or(false),
+            model,
+            plain,
+            results: item["settled"].as_f64().unwrap_or(0.0)
+                + item["provisional"].as_f64().unwrap_or(0.0),
+            tries: item["tries"].as_u64().unwrap_or(0),
+            verdict: item["verdict"].as_str().unwrap_or("").to_string(),
+            chance_better: item["chance_better"].as_f64(),
+            retired: item["retired"].as_bool().unwrap_or(false),
+            pinned: item["pinned"].as_bool().unwrap_or(false),
+            why: item["why"].as_str().unwrap_or("").to_string(),
+            recent: recent
+                .get(&(agent.to_string(), key.clone()))
+                .copied()
+                .unwrap_or(0.0),
+            note,
+            second: second.get(&key).copied(),
+        }
+    };
+    let list = board["strategies"].as_array().cloned().unwrap_or_default();
+    let standard = list
+        .iter()
+        .find(|i| i["key"] == default)
+        .map(arm_of)
+        .unwrap_or_default();
+    // An experiment is shown once it ran or was stopped.
+    let experiments = list
+        .iter()
+        .filter(|i| i["key"] != default)
+        .filter(|i| i["tries"].as_u64().unwrap_or(0) > 0 || i["retired"].as_bool().unwrap_or(false))
+        .map(arm_of)
+        .collect();
+    trying::AgentIn {
+        agent: agent.to_string(),
+        standard,
+        experiments,
+        route,
+        allowed: allowed.iter().map(|m| models::model_name(m)).collect(),
+    }
+}
+
+/// Dollars per token of the independent judge's model, for stating its
+/// budget in tokens: the judge of the team's usual model.
+fn judge_usd_per_token(t: &models::TeamModels) -> f64 {
+    common::usage::list_usd_per_token(audit::judge_model_for(&t.primary))
+}
+
+/// About how many tokens `usd` buys at `price` dollars per token.
+pub fn tokens_at(usd: f64, price: f64) -> u64 {
+    if price <= 0.0 || !usd.is_finite() {
+        return 0;
+    }
+    (usd / price).round().max(0.0) as u64
 }
 
 /// The team's model settings, for the allowed models of each step.
@@ -575,8 +772,8 @@ async fn attempts_view(state: &AppState, st: &Store, team: &str) -> Value {
     json!({
         "off": settings.off,
         "supported": supported,
-        "lighter": {"settled": light.n, "per_dollar": light.per_dollar()},
-        "stronger": {"settled": strong.n, "per_dollar": strong.per_dollar()},
+        "lighter": {"settled": light.n},
+        "stronger": {"settled": strong.n},
         "line": common::two_attempts::board_line(settings.off, supported, &last),
         "last": last
             .iter()
@@ -603,10 +800,12 @@ pub async fn get_judge_setting(
     )
     .await;
     let spent = judge_spent_today(&state, &claims.team_id).await;
+    let price = judge_usd_per_token(&team_models(&state, &claims.team_id).await);
     Json(json!({
         "enabled": s.enabled,
-        "daily_usd": s.daily_usd,
-        "max_daily_usd": judge::MAX_DAILY_USD,
+        "daily_tokens": tokens_at(s.daily_usd, price),
+        "max_daily_tokens": tokens_at(judge::MAX_DAILY_USD, price),
+        "spent_today_tokens": tokens_at(spent, price),
         "line": s.board_line(spent),
         "can_manage": claims.holder().holds("learning"),
     }))
@@ -629,6 +828,19 @@ pub async fn put_judge_setting(
         &claims.team_id,
     )
     .await;
+    // The page sets the budget in tokens; it is kept as what those tokens
+    // cost at the judge's model price.
+    let mut body = body;
+    if let Some(t) = body.get("daily_tokens").cloned() {
+        let Some(t) = t.as_u64() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "`daily_tokens` must be a whole number" })),
+            ));
+        };
+        let price = judge_usd_per_token(&team_models(&state, &claims.team_id).await);
+        body["daily_usd"] = json!(t as f64 * price);
+    }
     let next = parse_judge_body(&body, current)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     judge::save(
@@ -645,8 +857,77 @@ pub async fn put_judge_setting(
             Json(json!({ "error": "Could not save the setting." })),
         )
     })?;
+    Ok(Json(json!({"enabled": next.enabled})))
+}
+
+/// GET /api/settings/second-reading: whether closed pull requests are read
+/// a second time to compare the reviewer's experiments, and its daily cap.
+pub async fn get_second_reading(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Json<Value> {
+    let s = second_reading::load(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await;
+    let records: Vec<second_reading::Record> = store(&state)
+        .query_prefix(&claims.team_id, second_reading::PREFIX, None)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(second_reading::Record::from_item)
+        .collect();
+    let spent =
+        second_reading::spent_on(&records, &chrono::Utc::now().format("%Y-%m-%d").to_string());
+    Json(json!({
+        "enabled": s.enabled,
+        "daily_tokens": s.daily_tokens,
+        "max_daily_tokens": second_reading::MAX_DAILY_TOKENS,
+        "spent_today_tokens": spent,
+        "read": records.len(),
+        "line": s.line(spent),
+        "can_manage": claims.holder().holds("learning"),
+    }))
+}
+
+/// PUT /api/settings/second-reading: `{"enabled": bool, "daily_tokens": n}`
+/// (admins). Off by default; on, it never passes its cap or the team's
+/// daily limit.
+pub async fn put_second_reading(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(s) = claims.require_role(3) {
+        return Err((s, Json(json!({ "error": "Only admins can change this." }))));
+    }
+    let current = second_reading::load(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await;
+    let next = second_reading::parse_body(&body, current)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    second_reading::save(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &next,
+    )
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Could not save the second reading setting");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Could not save the setting." })),
+        )
+    })?;
+    info!(team_id = %claims.team_id, enabled = next.enabled, daily_tokens = next.daily_tokens, "Second readings set by an admin");
     Ok(Json(
-        json!({"enabled": next.enabled, "daily_usd": next.daily_usd}),
+        json!({"enabled": next.enabled, "daily_tokens": next.daily_tokens}),
     ))
 }
 
@@ -826,7 +1107,14 @@ pub async fn pin_variant(
 ) -> Result<Json<Value>, StatusCode> {
     claims.require_role(3)?;
     let arm = body.arm.as_deref().filter(|a| !a.is_empty());
-    check_pin(&body.agent, arm)?;
+    // Any real strategy of the agent: a way of working, a model, or a
+    // variant in trial.
+    check_pin(&body.agent, None)?;
+    if let Some(a) = arm {
+        if !real_strategy(&store(&state), &claims.team_id, &body.agent, a).await {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     store(&state)
         .set_pin(&claims.team_id, &body.agent, arm, &claims.display_name())
         .await
@@ -1497,6 +1785,91 @@ mod tests {
         let got = closed_prs_of(&[with("read_first"), with("focused"), with("nope")]);
         let arms: Vec<&str> = got.iter().map(|p| p.variant.as_str()).collect();
         assert_eq!(arms, vec!["read_first", "", ""]);
+    }
+
+    fn board_row(key: &str, dim: &str, over: Value) -> Value {
+        let mut v = json!({
+            "key": key, "label": key, "dimension": dim, "proposed": false,
+            "retired": false, "pinned": false, "settled": 10.0, "provisional": 0.0,
+            "tries": 12, "verdict": "too_early", "chance_better": null, "why": "",
+            "model": null,
+        });
+        if let (Some(o), Some(m)) = (over.as_object(), v.as_object_mut()) {
+            for (k, x) in o {
+                m.insert(k.clone(), x.clone());
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn the_trying_view_names_models_splits_ways_and_never_says_dollars() {
+        let t = models::TeamModels::default();
+        let allowed = models::allowed_models("coder", &t);
+        let board = json!({"strategies": [
+            board_row("standard", "prompt", json!({})),
+            board_row("read_first", "prompt", json!({"tries": 3, "settled": 3.0})),
+            board_row("model_stronger", "model", json!({"model": "claude-opus-5-5", "settled": 2.0})),
+            // Never tried: not an experiment yet.
+            board_row("smallest_change", "prompt", json!({"tries": 0, "settled": 0.0})),
+        ]});
+        let mut recent = std::collections::BTreeMap::new();
+        recent.insert(("coder".to_string(), "read_first".to_string()), 4.0);
+        let i = trying_input(
+            "coder",
+            &board,
+            &[],
+            &t,
+            &allowed,
+            &recent,
+            &Default::default(),
+        );
+        assert_eq!(i.experiments.len(), 2);
+        assert_eq!(i.allowed, vec!["Sonnet 5.5", "Opus 5.5"]);
+        // The standard way runs on two models by size of ticket.
+        assert_eq!(i.route.len(), 3);
+        let stronger = i
+            .experiments
+            .iter()
+            .find(|a| a.key == "model_stronger")
+            .unwrap();
+        assert_eq!(
+            stronger.note,
+            "Tried on small and medium tickets only: the standard way already runs on Opus 5.5 for the rest."
+        );
+        let v = trying::view(&[i], true);
+        let text = v.to_string();
+        assert!(!text.contains("dollar") && !text.contains('$'), "{text}");
+        assert_eq!(v["agents"][0]["models"][0]["model_name"], "Opus 5.5");
+        assert_eq!(v["agents"][0]["ways"][0]["progress"]["have"], 3);
+        // The MCP tool answers with the same view, one agent when asked.
+        let page = json!({"trying": v, "agents": []});
+        let one = crate::mcp_server::trying_compact(&page, Some("reviewer"));
+        assert_eq!(one["agents"].as_array().map(Vec::len), Some(0));
+        let all = crate::mcp_server::trying_compact(&page, None);
+        assert_eq!(all["agents"][0]["now"], v["agents"][0]["now"]);
+        assert!(all["page"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/learning#trying"));
+    }
+
+    #[test]
+    fn a_reviewer_whose_route_is_the_lighter_model_only_tries_the_stronger_one() {
+        let t = models::TeamModels::default();
+        let allowed = models::allowed_models("reviewer", &t);
+        let route = models::route_model("reviewer", &t, "");
+        let v = models::model_variants_beside("reviewer", &allowed, Some(route.as_str()));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].key, models::STRONGER);
+    }
+
+    #[test]
+    fn a_judge_budget_in_dollars_is_said_in_tokens() {
+        assert_eq!(tokens_at(2.0, 0.000_01), 200_000);
+        assert_eq!(tokens_at(2.0, 0.0), 0);
+        assert_eq!(tokens_at(f64::NAN, 0.1), 0);
+        assert!(judge_usd_per_token(&models::TeamModels::default()) > 0.0);
     }
 
     #[test]

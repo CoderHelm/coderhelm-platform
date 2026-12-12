@@ -645,6 +645,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "learning::put_guide_setting",
             "learning::put_judge_setting",
             "learning::put_attempts_setting",
+            "learning::put_second_reading",
         ],
     },
     Capability {

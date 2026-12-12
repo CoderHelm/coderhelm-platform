@@ -54,6 +54,7 @@ pub const READ_HANDLERS: &[&str] = &[
     "course::item",
     "foryou::get_for_you",
     "ticket_details::details",
+    "learning::get_strategies",
 ];
 
 /// The routes the acting tools call, reached with `runs:write`.
@@ -70,6 +71,9 @@ pub const WRITE_HANDLERS: &[&str] = &[
     "foryou_give::give",
     "foryou_nudge::nudge",
     "ticket_details::make_approach",
+    "learning::pin_variant",
+    "learning::retire_strategy",
+    "learning::restore_strategy",
 ];
 
 /// The API router the tools call through, as main() builds it.
@@ -521,6 +525,67 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({ "pr_url": { "type": "string", "description": "The pull request, https://github.com/acme/web/pull/318 or acme/web#318." } }),
                 &["pr_url"],
+            )
+        },
+    },
+    Tool {
+        name: "learning_trying",
+        title: "Learning: what it's trying now",
+        description: "What each agent is trying now, as the Learning page's \"What it's trying now\" says it. Per agent: what runs now (the way of working and the model by name, such as Opus 5.5, and whether a person pinned it), the standard way's model and how much of its work was kept, then its experiments in two groups, other ways of working and other models (each model named, from the team's model settings). Each experiment: its state (working better, working worse, no clear difference, gathering results, stopped), how much of its work was kept against the standard way and the tokens a result used against it, how sure in words, its progress toward a verdict (results of the 8 needed) with when a verdict is likely at the current pace, and paired second readings when the team turned them on. Also which of learning_pin, learning_stop and learning_restore apply (admins only).",
+        write: false,
+        handlers: &["learning::get_strategies"],
+        schema: || {
+            obj(
+                json!({ "agent": { "type": "string", "description": "Only this agent, such as reviewer or coder." } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "learning_pin",
+        title: "Learning: pin a way or a model",
+        description: "Pins one agent to one way of working or one model (a key from learning_trying, such as standard, read_first or model_stronger): it runs that way every time and its other experiments pause. Without strategy, the pin is removed and the experiments go on. Admins only, as on the page.",
+        write: true,
+        handlers: &["learning::pin_variant"],
+        schema: || {
+            obj(
+                json!({
+                    "agent": { "type": "string", "description": "The agent, such as reviewer or coder." },
+                    "strategy": { "type": "string", "description": "The key to pin. Leave out to remove the pin." }
+                }),
+                &["agent"],
+            )
+        },
+    },
+    Tool {
+        name: "learning_stop",
+        title: "Learning: stop an experiment",
+        description: "Stops one of an agent's experiments: it gets no more work. Its results are kept, and learning_restore brings it back. Admins only.",
+        write: true,
+        handlers: &["learning::retire_strategy"],
+        schema: || {
+            obj(
+                json!({
+                    "agent": { "type": "string", "description": "The agent." },
+                    "strategy": { "type": "string", "description": "The experiment's key, from learning_trying." }
+                }),
+                &["agent", "strategy"],
+            )
+        },
+    },
+    Tool {
+        name: "learning_restore",
+        title: "Learning: restore an experiment",
+        description: "Brings back an experiment that was stopped, by a person or by CoderHelm. Admins only.",
+        write: true,
+        handlers: &["learning::restore_strategy"],
+        schema: || {
+            obj(
+                json!({
+                    "agent": { "type": "string", "description": "The agent." },
+                    "strategy": { "type": "string", "description": "The experiment's key, from learning_trying." }
+                }),
+                &["agent", "strategy"],
             )
         },
     },
@@ -1577,6 +1642,59 @@ async fn for_you_give(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
         .map_err(from_call)
 }
 
+/// The "What it's trying now" view as the page reads it, optionally one
+/// agent's.
+async fn learning_trying(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let v = call(api, c, Method::GET, "/api/learning/strategies", None)
+        .await
+        .map_err(from_call)?;
+    Ok(trying_compact(&v, arg(args, "agent")))
+}
+
+/// The page's section from the board's answer: the server's own view, so
+/// the tool and the page say the same.
+pub fn trying_compact(board: &Value, agent: Option<&str>) -> Value {
+    let mut t = board.get("trying").cloned().unwrap_or_else(|| json!({}));
+    if let Some(a) = agent.filter(|a| !a.is_empty()) {
+        if let Some(list) = t.get_mut("agents").and_then(Value::as_array_mut) {
+            list.retain(|x| x["agent"] == a);
+        }
+    }
+    if let Some(path) = t.get("settings_link").and_then(Value::as_str) {
+        t["settings_link"] = json!(link(path));
+    }
+    t["page"] = json!(link("/learning#trying"));
+    t
+}
+
+async fn learning_pin(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let agent = arg(args, "agent").ok_or("Give agent.")?;
+    let arm = arg(args, "strategy").filter(|s| !s.is_empty());
+    call(
+        api,
+        c,
+        Method::POST,
+        "/api/learning/pin",
+        Some(json!({ "agent": agent, "arm": arm })),
+    )
+    .await
+    .map_err(from_call)
+}
+
+async fn learning_strategy(api: &McpApi, c: &McpCaller, args: &Value, what: &str) -> ToolResult {
+    let agent = arg(args, "agent").ok_or("Give agent.")?;
+    let strategy = arg(args, "strategy").ok_or("Give strategy.")?;
+    call(
+        api,
+        c,
+        Method::POST,
+        &format!("/api/learning/strategies/{what}"),
+        Some(json!({ "agent": agent, "strategy": strategy })),
+    )
+    .await
+    .map_err(from_call)
+}
+
 async fn for_you_nudge(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     let pr = arg(args, "pr_url").ok_or("Give pr_url.")?;
     let (repo, number) = parse_github_ref(pr, "pull")
@@ -1614,6 +1732,10 @@ async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -> Tool
         "ticket_approach" => ticket_approach(api, c, args).await,
         "for_you_give" => for_you_give(api, c, args).await,
         "for_you_nudge" => for_you_nudge(api, c, args).await,
+        "learning_trying" => learning_trying(api, c, args).await,
+        "learning_pin" => learning_pin(api, c, args).await,
+        "learning_stop" => learning_strategy(api, c, args, "retire").await,
+        "learning_restore" => learning_strategy(api, c, args, "restore").await,
         _ => Err(format!("There is no tool called {name}.")),
     }
 }
@@ -2587,8 +2709,9 @@ mod tests {
         let list = tools_list();
         let tools = list["tools"].as_array().unwrap();
         // The run and review tools, the knowledge tools, and the lookups a
-        // runs-only connection reaches (search, fetch, list_bases).
-        assert_eq!(tools.len(), 26);
+        // runs-only connection reaches (search, fetch, list_bases), and the
+        // learning tools (learning_trying, _pin, _stop, _restore).
+        assert_eq!(tools.len(), 30);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -2619,6 +2742,7 @@ mod tests {
                     | "navigator_suggestions"
                     | "for_you"
                     | "ticket_details"
+                    | "learning_trying"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
@@ -2990,7 +3114,10 @@ mod tests {
         // The full list grows with the scopes: code adds its lookups and the
         // app map's, work its own.
         let all = tools_for(false, &scopes, false);
-        assert_eq!(all["tools"].as_array().unwrap().len(), 23 + 3 + 4 + 7 + 4);
+        assert_eq!(
+            all["tools"].as_array().unwrap().len(),
+            23 + 3 + 4 + 7 + 4 + 4
+        );
         assert!(all["tools"]
             .as_array()
             .unwrap()
