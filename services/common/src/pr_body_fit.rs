@@ -708,7 +708,7 @@ mod tests {
             ));
         }
         s.push_str("\n**Checks run in the sandbox:**\n- test: passes with these bumps\n- lint: fails on the base branch too (not caused by this change; not fixed here)\n");
-        s.push_str("\n**Cost:** 4 sandbox probe(s); model $0.42 by batch:\n- batch 1: 2 probe(s), 30 applied, 0 deferred, 1200 tokens, $0.20\n");
+        s.push_str("\n**Used:** 4 sandbox probe(s); model 42K tokens by batch:\n- batch 1: 2 probe(s), 30 applied, 0 deferred, 1.2K tokens\n");
         s
     }
 

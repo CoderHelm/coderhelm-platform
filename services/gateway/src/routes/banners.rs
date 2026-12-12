@@ -125,7 +125,7 @@ pub fn daily_banner(refusals: &[String], day: &str) -> Option<Value> {
     let held: Vec<common::token_watch::DayRefusal> = refusals
         .iter()
         .filter_map(|r| read_refusal(r))
-        .filter(|r| r.limit_usd.is_some())
+        .filter(|r| !r.off)
         .collect();
     let team = who(TEAM);
     let message = if held.iter().any(|r| r.who == team) {

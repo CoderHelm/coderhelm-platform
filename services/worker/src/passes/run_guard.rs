@@ -207,10 +207,11 @@ impl Trip {
                  and no green CI",
                 g.transitions
             ),
-            Trip::Spend => format!(
-                "it spent ${:.2} with no task finished, no fewer open findings and no green CI",
-                g.spend_usd
-            ),
+            // Said in tokens, never dollars (those are on Settings, Budget):
+            // the guard's limit is about five full steps of model calls.
+            Trip::Spend => "it used about five full steps' worth of tokens with no task finished, \
+                 no fewer open findings and no green CI (what it used is on the run page)"
+                .to_string(),
         };
         format!(
             "CoderHelm stopped this run and handed it to you: {what}. Everything it did is on the \
@@ -2142,7 +2143,12 @@ mod tests {
             spend_usd: 20.5,
             ..Default::default()
         };
-        assert!(Trip::Spend.reason(&g).contains("$20.50"));
+        let why = Trip::Spend.reason(&g);
+        assert!(why.contains("five full steps' worth of tokens"), "{why}");
+        assert!(
+            !why.contains('$'),
+            "no dollars outside Settings, Budget: {why}"
+        );
     }
 
     #[test]

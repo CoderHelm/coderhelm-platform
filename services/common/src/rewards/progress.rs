@@ -690,6 +690,7 @@ mod tests {
         let mut a = ev(RewardKind::PrStayed, AGENT_CODER, "2026-12-08T00:00:00Z", 1);
         a.run_id = "R1".into();
         a.cost_usd = 4.0;
+        a.tokens = 840_000;
         let mut b = ev(
             RewardKind::CiFirstTry,
             AGENT_CODER,
@@ -698,6 +699,7 @@ mod tests {
         );
         b.run_id = "R1".into();
         b.cost_usd = 4.0;
+        b.tokens = 840_000;
         let mut c = ev(
             RewardKind::PrClosedUnmerged,
             AGENT_CODER,
@@ -710,6 +712,9 @@ mod tests {
         assert_eq!(rows[0]["dollars"], 4.0);
         assert_eq!(rows[0]["units"], 2);
         assert_eq!(rows[0]["units_costed"], 1);
+        // What the page shows: each unit's tokens once.
+        assert_eq!(rows[0]["tokens"], 840_000);
+        assert_eq!(rows[0]["units_tokens"], 1);
         assert_eq!(rows[0]["good"], 2);
     }
 }

@@ -69,8 +69,11 @@ impl Env for Sim {
         let mut last = BTreeMap::new();
         let mut hour_top: BTreeMap<String, Vec<(String, f64, u64)>> = BTreeMap::new();
         for (f, s, u) in hours.get(&(h - 1)).cloned().unwrap_or_default() {
-            last.entry(f.clone())
-                .or_insert(Spend { usd: 0.0, calls: 0 });
+            last.entry(f.clone()).or_insert(Spend {
+                usd: 0.0,
+                calls: 0,
+                tokens: 0,
+            });
             let e = last.get_mut(&f).unwrap();
             e.usd += u;
             e.calls += 1;
@@ -86,9 +89,11 @@ impl Env for Sim {
                     .or_default()
                     .entry(s.clone())
                     .or_default() += u;
-                let e: &mut Spend = today
-                    .entry(f.clone())
-                    .or_insert(Spend { usd: 0.0, calls: 0 });
+                let e: &mut Spend = today.entry(f.clone()).or_insert(Spend {
+                    usd: 0.0,
+                    calls: 0,
+                    tokens: 0,
+                });
                 e.usd += u;
                 e.calls += 1;
             }
@@ -101,7 +106,16 @@ impl Env for Sim {
                 .map(|_| {
                     self.quiet_day
                         .iter()
-                        .map(|(f, u)| (f.clone(), Spend { usd: *u, calls: 10 }))
+                        .map(|(f, u)| {
+                            (
+                                f.clone(),
+                                Spend {
+                                    usd: *u,
+                                    calls: 10,
+                                    tokens: 0,
+                                },
+                            )
+                        })
                         .collect()
                 })
                 .collect(),
@@ -229,10 +243,11 @@ async fn a_loop_is_told_within_the_hour_it_starts_and_is_paused_at_its_ceiling()
         .iter()
         .find(|n| n.1.starts_with("Ticket runs "))
         .unwrap();
+    assert!(first.2.contains("run loop ("), "names the run: {}", first.2);
+    // Tokens and multiples, never dollars: those are on Settings, Budget.
     assert!(
-        first.2.contains("run loop $36.00"),
-        "names the run: {}",
-        first.2
+        !first.1.contains('$') && !first.2.contains('$'),
+        "{first:?}"
     );
     assert_eq!(first.3, LINK, "links to the usage page");
     // The default ceiling is four times the usual day (floor $25): the third

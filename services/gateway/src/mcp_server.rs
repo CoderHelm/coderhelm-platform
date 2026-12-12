@@ -834,7 +834,11 @@ pub fn run_detail(r: &Value) -> Value {
         "covered_by": r["covered_by"],
         "files_changed": r["files_modified"],
         "log_summary": { "notes_total": notes.len(), "latest_notes": latest },
-        "cost_usd": r["cost_usd"],
+        // Model use in tokens; dollars are shown only on Settings, Budget.
+        "tokens": match r["tokens_in"].as_u64().unwrap_or(0) + r["tokens_out"].as_u64().unwrap_or(0) {
+            0 => Value::Null,
+            t => json!(t),
+        },
         "tokens_in": r["tokens_in"],
         "tokens_out": r["tokens_out"],
         "duration_s": r["duration_s"],
@@ -2956,6 +2960,23 @@ mod tests {
         assert_eq!(d["log_summary"]["latest_notes"][14]["text"], "n19");
         assert_eq!(d["pull_request"], "https://github.com/acme/web/pull/1");
         assert!(d["url"].as_str().unwrap().ends_with("/runs/detail?id=r1"));
+    }
+
+    #[test]
+    fn a_run_says_its_model_use_in_tokens_never_dollars() {
+        let r = json!({
+            "run_id": "r2",
+            "status": "completed",
+            "cost_usd": 4.2,
+            "tokens_in": 410_000,
+            "tokens_out": 38_000,
+        });
+        let d = run_detail(&r);
+        assert_eq!(d["tokens"], 448_000);
+        assert!(d.get("cost_usd").is_none(), "{d}");
+        assert!(!d.to_string().contains("usd"), "{d}");
+        let none = run_detail(&json!({ "run_id": "r3", "status": "queued" }));
+        assert!(none.get("tokens").is_none(), "{none}");
     }
 
     #[test]
