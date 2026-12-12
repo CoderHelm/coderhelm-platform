@@ -106,6 +106,15 @@ pub enum WorkerMessage {
     /// again (self-scheduled with SQS delay, about 24 hours of backoff).
     #[serde(rename = "relay_retry")]
     RelayRetry(RelayRetryMessage),
+    /// A verified Stripe event for one team (`common::billing::webhook`):
+    /// the worker reconciles the team from Stripe and runs the outbox
+    /// (`common::billing::events`).
+    #[serde(rename = "billing_event")]
+    BillingEvent(crate::billing::webhook::BillingEventMessage),
+    /// The daily billing sweep (EventBridge, 06:00 UTC;
+    /// `common::billing::sweep`).
+    #[serde(rename = "billing_sweep")]
+    BillingSweep,
     /// An event for the team's webhook endpoints (`crate::webhooks`), put on
     /// the webhooks queue by `emit_event` wherever the work happened.
     #[serde(rename = "webhook_emit")]
@@ -582,6 +591,8 @@ impl WorkerMessage {
             // Records, deliveries and sweeps. They call no model today; one
             // that starts to is counted here by name, never as unnamed.
             WorkerMessage::RelayRetry(_)
+            | WorkerMessage::BillingEvent(_)
+            | WorkerMessage::BillingSweep
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::GraphIndex(_)
@@ -658,6 +669,8 @@ impl WorkerMessage {
             | WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
             | WorkerMessage::RelayRetry(_)
+            | WorkerMessage::BillingEvent(_)
+            | WorkerMessage::BillingSweep
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::TagSweep(_)

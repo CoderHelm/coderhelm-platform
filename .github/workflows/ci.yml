@@ -76,6 +76,10 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts -p test_secret_literals.py
           python3 .github/scripts/secret_literals.py
+      # The billing launch and Stripe setup scripts (scripts/billing_*.py)
+      # against in-memory tables and an in-memory Stripe: no network.
+      - name: Billing scripts
+        run: python3 -m unittest discover -s scripts -p 'test_billing_*.py'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"

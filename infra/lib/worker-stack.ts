@@ -32,7 +32,7 @@ interface WorkerStackProps extends cdk.StackProps {
   reposTable: dynamodb.TableV2;
   settingsTable: dynamodb.TableV2;
   infraTable: dynamodb.TableV2;
-  billingTable: dynamodb.TableV2; // Retained — cross-stack ref still needed for CF migration
+  billingTable: dynamodb.TableV2;
   mcpConfigsTable: dynamodb.TableV2;
   tracesTable: dynamodb.TableV2;
   checkpointsTable: dynamodb.TableV2;
@@ -112,7 +112,7 @@ export class WorkerStack extends cdk.Stack {
         // Seals a remote MCP server's renewed sign-in (see the grant below).
         SECRETS_KEY_ID: props.secretsKey.keyId,
         INFRA_TABLE_NAME: props.infraTable.tableName,
-        BILLING_TABLE_NAME: props.billingTable.tableName, // Retained for CF migration
+        BILLING_TABLE_NAME: props.billingTable.tableName,
         TRACES_TABLE_NAME: props.tracesTable.tableName,
         CHECKPOINTS_TABLE_NAME: props.checkpointsTable.tableName,
         EVENTS_TABLE_NAME: props.eventsTable.tableName,
@@ -249,7 +249,7 @@ export class WorkerStack extends cdk.Stack {
       }),
     );
     props.infraTable.grantReadWriteData(this.workerFunction);
-    props.billingTable.grantReadWriteData(this.workerFunction); // Retained for CF migration
+    props.billingTable.grantReadWriteData(this.workerFunction);
     props.tracesTable.grantReadWriteData(this.workerFunction);
     props.checkpointsTable.grantReadWriteData(this.workerFunction);
     props.eventsTable.grantReadWriteData(this.workerFunction);

@@ -1,0 +1,21 @@
+{
+  "id": "evt_TEST_0022",
+  "object": "event",
+  "type": "customer.tax_id.created",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "txi_TEST_0001",
+      "object": "tax_id",
+      "customer": "cus_TEST_ACME",
+      "type": "eu_vat",
+      "value": "DE123456789",
+      "country": "DE",
+      "verification": {
+        "status": "pending"
+      }
+    }
+  }
+}

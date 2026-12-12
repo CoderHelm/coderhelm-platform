@@ -1,0 +1,21 @@
+{
+  "id": "evt_TEST_0033",
+  "object": "event",
+  "type": "subscription_schedule.released",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "sub_sched_TEST_0001",
+      "object": "subscription_schedule",
+      "customer": "cus_TEST_ACME",
+      "status": "released",
+      "subscription": "sub_TEST_ACME",
+      "phases": [],
+      "metadata": {
+        "team_id": "TEAM#acme"
+      }
+    }
+  }
+}

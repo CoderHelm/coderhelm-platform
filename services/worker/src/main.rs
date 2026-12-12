@@ -69,6 +69,17 @@ async fn main() -> Result<(), Error> {
         secrets.hybrid_install_secret.as_deref(),
         secrets.hybrid_relay_key.as_deref(),
     ));
+    // Billing on the hosted deployment (nothing on a self-hosted install).
+    common::billing::init(
+        dynamo.clone(),
+        sqs.clone(),
+        &sm,
+        &config.secrets_name,
+        &config.analytics_table_name,
+        &config.ticket_queue_url,
+        reqwest::Client::new(),
+    )
+    .await;
     // A model call whose usage can't be written waits on the tickets queue.
     common::usage::set_fallback(Arc::new(common::usage::SqsFallback {
         sqs: sqs.clone(),
@@ -1194,6 +1205,23 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             let out = passes::knowledge_sync::sync(&state, &msg).await;
             info!(team_id = %msg.team_id, source = %msg.source_id, result = %out, "Knowledge source synced");
         }
+        models::WorkerMessage::BillingEvent(msg) => {
+            info!(team_id = %msg.team_id, event = %msg.event_id, kind = %msg.event_type, attempt = msg.attempt, "Billing event");
+            if let Err(e) = passes::billing_events::run(&state, msg).await {
+                error!("Billing event failed: {e}");
+            }
+        }
+        models::WorkerMessage::BillingSweep => match passes::billing_sweep::run().await {
+            Some(r) => info!(
+                rows = r.rows,
+                reconciled = r.reconciled,
+                canceled_unpaid = r.canceled_unpaid,
+                refunds = r.refunds,
+                errors = r.errors,
+                "Billing sweep done"
+            ),
+            None => info!("Billing sweep: billing doesn't apply here"),
+        },
         models::WorkerMessage::DlqCleanup => {
             info!("DLQ cleanup");
             match passes::dlq_cleanup::run(&state).await {

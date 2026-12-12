@@ -1,0 +1,437 @@
+{
+  "customer": {
+    "id": "cus_TEST_ACME",
+    "object": "customer",
+    "email": "ap@example.com",
+    "name": "Acme",
+    "address": {
+      "line1": "1 Example St",
+      "city": "New York",
+      "state": "NY",
+      "postal_code": "10001",
+      "country": "US"
+    },
+    "invoice_settings": {
+      "default_payment_method": {
+        "id": "pm_TEST_VISA",
+        "object": "payment_method",
+        "customer": "cus_TEST_ACME",
+        "card": {
+          "brand": "visa",
+          "last4": "4242",
+          "exp_month": 1,
+          "exp_year": 2028,
+          "wallet": null
+        }
+      }
+    },
+    "metadata": {
+      "team_id": "TEAM#acme"
+    },
+    "tax_ids": {
+      "object": "list",
+      "data": []
+    }
+  },
+  "payment_method": {
+    "id": "pm_TEST_VISA",
+    "object": "payment_method",
+    "customer": "cus_TEST_ACME",
+    "card": {
+      "brand": "visa",
+      "last4": "4242",
+      "exp_month": 1,
+      "exp_year": 2028,
+      "wallet": null
+    }
+  },
+  "charge_refunded": {
+    "id": "ch_TEST_0001",
+    "object": "charge",
+    "customer": "cus_TEST_ACME",
+    "amount": 9900,
+    "amount_refunded": 9900,
+    "refunded": true
+  },
+  "charge_disputed": {
+    "id": "ch_TEST_0002",
+    "object": "charge",
+    "customer": "cus_TEST_ACME",
+    "amount": 9900,
+    "amount_refunded": 0,
+    "refunded": false
+  },
+  "dispute": {
+    "id": "dp_TEST_0001",
+    "object": "dispute",
+    "charge": "ch_TEST_0002",
+    "amount": 9900,
+    "status": "needs_response"
+  },
+  "sub_incomplete": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "incomplete",
+    "created": 1796083200,
+    "cancel_at_period_end": false,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0001",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "sub_active": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "active",
+    "created": 1796083200,
+    "cancel_at_period_end": false,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0001",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "sub_past_due": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "past_due",
+    "created": 1796083200,
+    "cancel_at_period_end": false,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0002",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "sub_canceling": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "active",
+    "created": 1796083200,
+    "cancel_at_period_end": true,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0001",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "sub_canceled": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "canceled",
+    "created": 1796083200,
+    "cancel_at_period_end": false,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0001",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "sub_unpaid": {
+    "id": "sub_TEST_ACME",
+    "object": "subscription",
+    "customer": "cus_TEST_ACME",
+    "status": "unpaid",
+    "created": 1796083200,
+    "cancel_at_period_end": false,
+    "cancel_at": null,
+    "items": {
+      "object": "list",
+      "data": [
+        {
+          "id": "si_TEST_TEAM_MONTH",
+          "object": "subscription_item",
+          "price": {
+            "id": "price_TEST_TEAM_MONTH",
+            "object": "price",
+            "lookup_key": "team_month",
+            "currency": "usd",
+            "recurring": {
+              "interval": "month"
+            }
+          },
+          "quantity": 1,
+          "current_period_start": 1796083200,
+          "current_period_end": 1798761600
+        }
+      ]
+    },
+    "latest_invoice": "in_TEST_0002",
+    "schedule": null,
+    "pending_update": null,
+    "pause_collection": null,
+    "metadata": {
+      "team_id": "TEAM#acme"
+    }
+  },
+  "invoice_first_open": {
+    "id": "in_TEST_0001",
+    "object": "invoice",
+    "customer": "cus_TEST_ACME",
+    "status": "open",
+    "number": "CH-TEST-0001",
+    "billing_reason": "subscription_create",
+    "amount_due": 9900,
+    "amount_paid": 0,
+    "total": 9900,
+    "currency": "usd",
+    "attempt_count": 1,
+    "next_payment_attempt": null,
+    "created": 1796083200,
+    "period_start": 1796083200,
+    "period_end": 1798761600,
+    "status_transitions": {
+      "finalized_at": 1796086800,
+      "paid_at": null
+    },
+    "parent": {
+      "type": "subscription_details",
+      "subscription_details": {
+        "subscription": "sub_TEST_ACME",
+        "metadata": {
+          "team_id": "TEAM#acme"
+        }
+      }
+    },
+    "invoice_pdf": "https://example.com/invoice_TEST.pdf"
+  },
+  "invoice_first_paid": {
+    "id": "in_TEST_0001",
+    "object": "invoice",
+    "customer": "cus_TEST_ACME",
+    "status": "paid",
+    "number": "CH-TEST-0001",
+    "billing_reason": "subscription_create",
+    "amount_due": 9900,
+    "amount_paid": 9900,
+    "total": 9900,
+    "currency": "usd",
+    "attempt_count": 1,
+    "next_payment_attempt": null,
+    "created": 1796083200,
+    "period_start": 1796083200,
+    "period_end": 1798761600,
+    "status_transitions": {
+      "finalized_at": 1796086800,
+      "paid_at": 1796086800
+    },
+    "parent": {
+      "type": "subscription_details",
+      "subscription_details": {
+        "subscription": "sub_TEST_ACME",
+        "metadata": {
+          "team_id": "TEAM#acme"
+        }
+      }
+    },
+    "invoice_pdf": "https://example.com/invoice_TEST.pdf"
+  },
+  "invoice_renewal_open": {
+    "id": "in_TEST_0002",
+    "object": "invoice",
+    "customer": "cus_TEST_ACME",
+    "status": "open",
+    "number": "CH-TEST-0001",
+    "billing_reason": "subscription_cycle",
+    "amount_due": 9900,
+    "amount_paid": 0,
+    "total": 9900,
+    "currency": "usd",
+    "attempt_count": 1,
+    "next_payment_attempt": null,
+    "created": 1796083200,
+    "period_start": 1796083200,
+    "period_end": 1798761600,
+    "status_transitions": {
+      "finalized_at": 1796086800,
+      "paid_at": null
+    },
+    "parent": {
+      "type": "subscription_details",
+      "subscription_details": {
+        "subscription": "sub_TEST_ACME",
+        "metadata": {
+          "team_id": "TEAM#acme"
+        }
+      }
+    },
+    "invoice_pdf": "https://example.com/invoice_TEST.pdf",
+    "payments": {
+      "object": "list",
+      "data": [
+        {
+          "created": 1796086800,
+          "status": "failed",
+          "payment": {
+            "type": "payment_intent",
+            "payment_intent": {
+              "id": "pi_TEST_0002",
+              "status": "requires_payment_method",
+              "last_payment_error": {
+                "code": "card_declined",
+                "decline_code": "insufficient_funds"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "invoice_renewal_paid": {
+    "id": "in_TEST_0002",
+    "object": "invoice",
+    "customer": "cus_TEST_ACME",
+    "status": "paid",
+    "number": "CH-TEST-0001",
+    "billing_reason": "subscription_cycle",
+    "amount_due": 9900,
+    "amount_paid": 9900,
+    "total": 9900,
+    "currency": "usd",
+    "attempt_count": 3,
+    "next_payment_attempt": null,
+    "created": 1796083200,
+    "period_start": 1796083200,
+    "period_end": 1798761600,
+    "status_transitions": {
+      "finalized_at": 1796086800,
+      "paid_at": 1796086800
+    },
+    "parent": {
+      "type": "subscription_details",
+      "subscription_details": {
+        "subscription": "sub_TEST_ACME",
+        "metadata": {
+          "team_id": "TEAM#acme"
+        }
+      }
+    },
+    "invoice_pdf": "https://example.com/invoice_TEST.pdf"
+  }
+}

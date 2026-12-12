@@ -105,6 +105,19 @@ async fn main() -> Result<(), Error> {
     ));
 
     let config = models::Config::from_env();
+    // Billing on the hosted deployment: its table, usage reads, the queue
+    // its webhook events go to, and the Stripe fields of the secret (a
+    // self-hosted install reads none of them).
+    common::billing::init(
+        dynamo.clone(),
+        sqs.clone(),
+        &sm,
+        &secrets_name,
+        &config.analytics_table_name,
+        &config.ticket_queue_url,
+        reqwest::Client::new(),
+    )
+    .await;
     // A model call whose usage can't be written waits on the tickets queue.
     common::usage::set_fallback(Arc::new(common::usage::SqsFallback {
         sqs: sqs.clone(),
@@ -1846,6 +1859,9 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(JIRA_LINK_BODY_LIMIT)),
         )
         .route("/alerts/sns", post(routes::alerts::handle_sns))
+        // Stripe's billing events (hosted only; 404 on a self-hosted
+        // install): signature, marker, team, then queued for the worker.
+        .route("/stripe", post(routes::billing::webhook::handle))
         // Knowledge sources: a provider says pages changed (signed).
         .route(
             "/knowledge/:token",

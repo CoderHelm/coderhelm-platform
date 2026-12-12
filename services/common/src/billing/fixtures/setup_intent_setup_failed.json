@@ -1,0 +1,16 @@
+{
+  "id": "evt_TEST_0036",
+  "object": "event",
+  "type": "setup_intent.setup_failed",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "seti_TEST_0001",
+      "object": "setup_intent",
+      "customer": "cus_TEST_ACME",
+      "status": "requires_payment_method"
+    }
+  }
+}

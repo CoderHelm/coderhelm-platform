@@ -1,0 +1,48 @@
+{
+  "id": "evt_TEST_0003",
+  "object": "event",
+  "type": "customer.subscription.deleted",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "sub_TEST_ACME",
+      "object": "subscription",
+      "customer": "cus_TEST_ACME",
+      "status": "canceled",
+      "created": 1796083200,
+      "cancel_at_period_end": false,
+      "cancel_at": null,
+      "items": {
+        "object": "list",
+        "data": [
+          {
+            "id": "si_TEST_TEAM_MONTH",
+            "object": "subscription_item",
+            "price": {
+              "id": "price_TEST_TEAM_MONTH",
+              "object": "price",
+              "lookup_key": "team_month",
+              "currency": "usd",
+              "recurring": {
+                "interval": "month"
+              }
+            },
+            "quantity": 1,
+            "current_period_start": 1796083200,
+            "current_period_end": 1798761600
+          }
+        ]
+      },
+      "latest_invoice": "in_TEST_0001",
+      "schedule": null,
+      "pending_update": null,
+      "pause_collection": null,
+      "metadata": {
+        "team_id": "TEAM#acme"
+      },
+      "canceled_at": 1798761600
+    }
+  }
+}

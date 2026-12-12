@@ -155,6 +155,12 @@ const INBOUND: &[(&str, &str, &str, &str)] = &[
         "the same OIDC repository id match",
     ),
     (
+        "routes::billing::webhook::handle",
+        "common/src/billing/webhook.rs",
+        "store::team_for_customer(self.table.as_ref(), &c)",
+        "Stripe's signature; the team whose billing row owns the event's Stripe customer (gsi1), and metadata only when that team's row names the same customer",
+    ),
+    (
         "routes::hybrid_install::intake",
         "gateway/src/routes/hybrid_install.rs",
         "only_team(&state)",
@@ -402,6 +408,7 @@ const CACHES: &[(&str, &str)] = &[
         "gateway/src/routes/course_map_kept.rs::S",
         "team id from the signed-in claims: one slot per team holds only that team's own map",
     ),
+    ("common/src/billing/entitlements.rs::C", "team id; holds only that team's own plan, limits and usage"),
     ("worker/src/passes/run_guard.rs::REENTRY", "run id (a ULID)"),
     ("worker/src/passes/stop_gate.rs::DIAGNOSES", "run id (a ULID)"),
 ];

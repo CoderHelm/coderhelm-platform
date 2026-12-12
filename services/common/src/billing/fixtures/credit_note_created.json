@@ -1,0 +1,17 @@
+{
+  "id": "evt_TEST_0026",
+  "object": "event",
+  "type": "credit_note.created",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "cn_TEST_0001",
+      "object": "credit_note",
+      "customer": "cus_TEST_ACME",
+      "invoice": "in_TEST_0001",
+      "amount": 9900
+    }
+  }
+}
