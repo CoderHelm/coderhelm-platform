@@ -1120,7 +1120,7 @@ async fn the_fake_refuses_a_credit_note_without_an_amount_or_lines() {
         .await;
     assert!(
         matches!(r, Err(super::stripe::StripeError::Api { status: 400, .. })),
-        "{r:?}"
+        "a credit note without an amount was accepted"
     );
 }
 
