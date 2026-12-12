@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::derive::PriceIds;
-use super::stripe::SecretKey;
-use super::types::StripeMode;
+use super::stripe::{Params, SecretKey};
+use super::types::{BillingFlags, StripeMode};
 
 pub const REFRESH_EVERY: Duration = Duration::from_secs(600);
 
@@ -93,6 +93,36 @@ impl BillingConfig {
             tax_code: present(f.stripe_tax_code),
             mode,
         })
+    }
+}
+
+/// The header the clock suite sends with `POST /api/billing/subscribe` and
+/// customer creation to put the new Stripe customer on a test clock
+/// (spec 19.4).
+pub const TEST_CLOCK_HEADER: &str = "X-CoderHelm-Test-Clock";
+
+/// The test clock a request asks for, when it may have one: only when the
+/// running key is a test key AND staff turned `allow_test_clock` on, and
+/// only for a value shaped like a clock id. In live mode the header is never
+/// read, whatever the flags say.
+pub fn test_clock(header: Option<&str>, mode: StripeMode, flags: &BillingFlags) -> Option<String> {
+    if mode != StripeMode::Test || !flags.allow_test_clock {
+        return None;
+    }
+    let v = header?.trim();
+    let tail = v.strip_prefix("clock_")?;
+    let shaped = !tail.is_empty()
+        && tail.len() <= 64
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    shaped.then(|| v.to_string())
+}
+
+/// Customer creation params with the test clock, when [`test_clock`]
+/// allowed one. Subscriptions follow their customer's clock.
+pub fn with_test_clock(params: Params, clock: Option<&str>) -> Params {
+    match clock {
+        Some(c) => params.add("test_clock", c),
+        None => params,
     }
 }
 
@@ -183,6 +213,60 @@ mod tests {
             !format!("{c:?}").contains("FAKE_FOR_TESTS_ONLY"),
             "Debug printed the key"
         );
+    }
+
+    fn allowed() -> BillingFlags {
+        BillingFlags {
+            allow_test_clock: true,
+            ..BillingFlags::default()
+        }
+    }
+
+    #[test]
+    fn the_test_clock_header_is_read_only_in_test_mode_with_the_flag() {
+        let h = Some("clock_TEST_ACME1");
+        assert_eq!(
+            test_clock(h, StripeMode::Test, &allowed()).as_deref(),
+            Some("clock_TEST_ACME1")
+        );
+        // Flag off (the default): ignored.
+        assert_eq!(
+            test_clock(h, StripeMode::Test, &BillingFlags::default()),
+            None
+        );
+        // Live mode: ignored even with the flag on.
+        assert_eq!(test_clock(h, StripeMode::Live, &allowed()), None);
+        assert_eq!(
+            test_clock(h, StripeMode::Live, &BillingFlags::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_test_clock_header_must_look_like_a_clock() {
+        let f = allowed();
+        for bad in [
+            None,
+            Some(""),
+            Some("clock_"),
+            Some("cus_TEST_ACME"),
+            Some("clock_a&b=c"),
+            Some("clock_TEST\nx"),
+        ] {
+            assert_eq!(test_clock(bad, StripeMode::Test, &f), None, "{bad:?}");
+        }
+        let long = format!("clock_{}", "a".repeat(65));
+        assert_eq!(test_clock(Some(&long), StripeMode::Test, &f), None);
+    }
+
+    #[test]
+    fn customer_params_carry_the_clock_only_when_allowed() {
+        let p = Params::new().add("email", "dana@example.com");
+        assert_eq!(with_test_clock(p.clone(), None), p);
+        let c = with_test_clock(p, Some("clock_TEST_ACME1"));
+        assert!(c
+            .0
+            .contains(&("test_clock".into(), "clock_TEST_ACME1".into())));
     }
 
     #[test]

@@ -338,6 +338,13 @@ pub fn event_sk(at: &str, dedup: &str) -> String {
     format!("{EVENT_PREFIX}{at}#{hash}")
 }
 
+/// The time an event's sort key ([`event_sk`]) was written for.
+pub fn at_of_sk(sk: &str) -> Option<String> {
+    let rest = sk.strip_prefix(EVENT_PREFIX)?;
+    let at = rest.rsplit_once('#').map(|(a, _)| a).unwrap_or(rest);
+    (!at.is_empty()).then(|| at.to_string())
+}
+
 /// Sort-key prefix of the marker that makes each signal count once.
 pub const SEEN_PREFIX: &str = "REWARDSEEN#";
 
@@ -510,6 +517,13 @@ impl RewardEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_key_gives_back_its_time() {
+        let sk = event_sk("2026-10-26T09:00:00Z", "x");
+        assert_eq!(at_of_sk(&sk).as_deref(), Some("2026-10-26T09:00:00Z"));
+        assert_eq!(at_of_sk("REVIEW#x"), None);
+    }
 
     #[test]
     fn kinds_round_trip_by_key() {

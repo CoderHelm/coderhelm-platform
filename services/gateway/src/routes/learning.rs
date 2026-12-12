@@ -108,8 +108,88 @@ pub async fn get_learning(
         exemplars: &exemplars,
         arms: &arms,
     });
+    // Before the first recorded outcome, only what became of CoderHelm's
+    // pull requests is known: read from runs, for a period that reaches
+    // back past it (`progress::pr_history`).
+    let recorded_since = st.first_event_at(team).await.unwrap_or_default();
+    let history = if recorded_since.is_empty() || before_since.as_str() < recorded_since.as_str() {
+        let runs = closed_runs(&state, team, &before_since).await;
+        progress_history(team, &runs, &recorded_since)
+    } else {
+        vec![]
+    };
     add_progress(&mut page, team, &repo, &events, &earlier, &weights);
+    add_history(
+        &mut page,
+        team,
+        &repo,
+        &since,
+        &events,
+        &earlier,
+        history,
+        &recorded_since,
+        &weights,
+    );
     Ok(Json(page))
+}
+
+/// The pull requests in `runs` (run items), as `progress::OpenedPr`.
+pub fn opened_prs(runs: &[Item]) -> Vec<common::rewards::progress::OpenedPr> {
+    runs.iter()
+        .filter_map(|r| {
+            let (owner, name, pr) = common::pr_outcome::parse_pr_url(&item_s(r, "pr_url"))?;
+            Some(common::rewards::progress::OpenedPr {
+                run_id: item_s(r, "run_id"),
+                repo: format!("{owner}/{name}"),
+                pr,
+                merged_at: item_s(r, "merged_at"),
+                closed_at: item_s(r, "pr_closed_at"),
+            })
+        })
+        .collect()
+}
+
+fn progress_history(
+    team: &str,
+    runs: &[Item],
+    recorded_since: &str,
+) -> Vec<common::rewards::RewardEvent> {
+    common::rewards::progress::pr_history(team, &opened_prs(runs), recorded_since)
+}
+
+/// The page's figures over the team's whole history: the recorded outcomes,
+/// the planner's for runs that recorded only the coding agent's, and, before
+/// the first recorded outcome, what became of CoderHelm's pull requests.
+/// `weekly`, `monthly` and `outcomes` are rebuilt from all of it; the older
+/// fields stay on the recorded outcomes alone.
+#[allow(clippy::too_many_arguments)]
+pub fn add_history(
+    page: &mut Value,
+    team: &str,
+    repo: &str,
+    since: &str,
+    events: &[common::rewards::RewardEvent],
+    earlier: &[common::rewards::RewardEvent],
+    history: Vec<common::rewards::RewardEvent>,
+    recorded_since: &str,
+    w: &common::rewards::score::Weights,
+) {
+    use common::rewards::progress;
+    let history_until = history
+        .iter()
+        .map(|e| e.at.clone())
+        .max()
+        .unwrap_or_default();
+    let mut all: Vec<_> = events.iter().chain(earlier).cloned().collect();
+    all.extend(progress::planner_history(&all));
+    all.extend(history);
+    let (now, before): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.at.as_str() >= since);
+    page["weekly"] = json!(progress::weekly(team, repo, &now, w));
+    page["monthly"] = json!(progress::monthly(team, repo, &now, w));
+    page["outcomes"] = json!(progress::outcomes(team, repo, &now, &before, w));
+    page["recorded_since"] = json!(recorded_since);
+    // Points up to here come from pull requests only (empty with none).
+    page["history_until"] = json!(history_until);
 }
 
 /// The page's plain figures (`common::rewards::progress`), added beside the
@@ -1106,6 +1186,74 @@ pub async fn put_guide_setting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_long_range_reaches_back_past_the_first_outcome_and_every_agent() {
+        use common::rewards::{event::AGENT_CODER, RewardEvent, RewardKind};
+        let w = common::rewards::score::Weights::defaults();
+        let mut merged = RewardEvent::new(
+            "TEAM#a",
+            RewardKind::PrMergedUnchanged,
+            AGENT_CODER,
+            "2026-11-02T00:00:00Z",
+            "1",
+        )
+        .with_repo("acme/web", 7);
+        merged.run_id = "R7".into();
+        let old_pr = common::rewards::progress::OpenedPr {
+            run_id: "R1".into(),
+            repo: "acme/web".into(),
+            pr: 1,
+            merged_at: String::new(),
+            closed_at: "2026-04-03T00:00:00Z".into(),
+        };
+        let history =
+            common::rewards::progress::pr_history("TEAM#a", &[old_pr], "2026-10-26T00:00:00Z");
+        let mut page = json!({});
+        add_history(
+            &mut page,
+            "TEAM#a",
+            "",
+            "2026-01-01T00:00:00Z",
+            &[merged],
+            &[],
+            history,
+            "2026-10-26T00:00:00Z",
+            &w,
+        );
+        let weeks: Vec<&str> = page["weekly"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["week"].as_str().unwrap())
+            .collect();
+        // The first week is April's pull request, months before the first outcome.
+        assert_eq!(weeks.iter().min(), Some(&"2026-03-30"));
+        let months: Vec<(String, String)> = page["monthly"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["month"].as_str().unwrap().to_string(),
+                    r["agent"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(months.contains(&("2026-04".into(), "planner".into())));
+        assert!(months.contains(&("2026-11".into(), "planner".into())));
+        assert_eq!(page["recorded_since"], "2026-10-26T00:00:00Z");
+        assert_eq!(page["history_until"], "2026-04-03T00:00:00Z");
+        let planner = page["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["agent"] == "planner")
+            .unwrap()
+            .clone();
+        assert_eq!(planner["now"]["good"], 1);
+        assert_eq!(planner["now"]["bad"], 1);
+    }
 
     #[test]
     fn the_page_gets_plain_figures_beside_the_old_ones() {
