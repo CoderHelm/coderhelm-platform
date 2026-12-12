@@ -181,7 +181,7 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
         (
             "token_spend",
             "token_spend",
-            json!({"headline": "review spent $12.00 in the last hour", "detail": "A usual hour is $2.00. Most of it: pull request acme_web_7 $9.00 (12 calls).", "link": format!("{APP}/settings/budget/")}),
+            json!({"headline": "review used 1.2M tokens in the last hour", "detail": "About 6 times a usual hour. Most of it: pull request acme_web_7 (12 calls).", "link": format!("{APP}/settings/budget/")}),
             Some("Acme"),
         ),
         (

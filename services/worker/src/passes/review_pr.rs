@@ -976,6 +976,7 @@ impl LiveJob {
             team_id,
             &self.id,
             common::usage::take_spend_tally(),
+            common::usage::take_token_tally(),
         )
         .await;
     }

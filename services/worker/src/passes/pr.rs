@@ -469,7 +469,6 @@ Return ONLY the markdown body text."#,
                 }
             }
         }
-        let cost = (usage.cost_usd - before.cost_usd).max(0.0);
         super::write_pass_trace_with(
             state,
             &msg.team_id,
@@ -486,7 +485,12 @@ Return ONLY the markdown body text."#,
             state,
             &msg.team_id,
             run_id,
-            &super::skills::review_note("pull request description", &reviews, revised, cost),
+            &super::skills::review_note(
+                "pull request description",
+                &reviews,
+                revised,
+                super::skills::reviews_tokens(&reviews),
+            ),
         )
         .await;
     }

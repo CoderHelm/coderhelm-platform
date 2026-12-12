@@ -553,8 +553,7 @@ pub fn tools(s: &Schedule, granted: &[Granted]) -> Vec<ToolDef> {
             &format!(
                 "One read-only Athena query (SELECT, WITH, SHOW or DESCRIBE) through the team's \
                  AWS reader role, in workgroup {}. Queries run one at a time; this run may scan \
-                 {} GB in all. Returns rows as tab-separated lines and a 'Scanned N GB (about \
-                 $X)' line.",
+                 {} GB in all. Returns rows as tab-separated lines and a 'Scanned N GB' line.",
                 a.workgroup, a.max_gb
             ),
             json!({"type":"object","properties":{
@@ -1135,11 +1134,7 @@ impl Exec<'_> {
             Ok(r) => {
                 *self.athena_bytes.lock().unwrap() += r.scanned_bytes;
                 let gb = r.scanned_bytes as f64 / 1e9;
-                Ok(format!(
-                    "{}\nScanned {gb:.2} GB (about ${:.2})",
-                    r.text,
-                    gb * 5.0 / 1000.0
-                ))
+                Ok(format!("{}\nScanned {gb:.2} GB", r.text))
             }
             Err(AwsError::Access(e)) => {
                 self.aws_refusal(ATHENA_TOOL, &grant.account, &e).await;

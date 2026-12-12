@@ -240,6 +240,7 @@ fn apply_view(plan: &mut Plan, r: &common::plan_sync::Refreshed) {
     plan.counts = Some(v.counts.clone());
     plan.needs_count = v.needs.len() as u64;
     plan.cost_usd = Some(round_cents(v.cost_usd));
+    plan.run_tokens = Some(v.tokens);
     plan.attempts = Some(v.attempts as u64);
     plan.criteria_met = Some(r.criteria.iter().filter(|c| c.met).count() as u64);
     plan.criteria_count = Some(r.criteria.len() as u64);
@@ -769,6 +770,7 @@ fn apply_task_view(task: &mut PlanTask, d: &common::plan_sync::TaskDetail) {
     task.state_reason = Some(v.reason.clone()).filter(|s| !s.is_empty());
     task.attempts = Some(v.attempts as u64);
     task.cost_usd = Some(round_cents(v.cost_usd));
+    task.run_tokens = Some(v.tokens);
     task.runs = Some(v.runs.clone());
     task.prs = Some(v.prs.clone());
     task.needs = v.needs.clone();
@@ -1937,6 +1939,10 @@ pub struct Plan {
     /// What its tasks' runs cost so far, in US dollars, every attempt counted.
     #[schema(example = 18.4)]
     pub cost_usd: Option<f64>,
+    /// New input plus output tokens its tasks' runs used so far, every
+    /// attempt counted: what the plan's pages show.
+    #[schema(example = 1840000)]
+    pub run_tokens: Option<u64>,
     /// Runs its tasks took, every attempt counted.
     #[schema(example = 6)]
     pub attempts: Option<u64>,
@@ -2072,6 +2078,18 @@ pub struct StartEstimate {
     /// One run's typical cost, high end.
     #[schema(example = 4.95)]
     per_run_high: f64,
+    /// The low end in new input plus output tokens.
+    #[schema(example = 630000)]
+    tokens_low: u64,
+    /// The high end in new input plus output tokens.
+    #[schema(example = 1980000)]
+    tokens_high: u64,
+    /// One run's typical tokens, low end.
+    #[schema(example = 210000)]
+    per_run_tokens_low: u64,
+    /// One run's typical tokens, high end.
+    #[schema(example = 495000)]
+    per_run_tokens_high: u64,
     /// Finished runs the numbers come from; 0 means no history yet.
     #[schema(example = 40)]
     sample: u64,
@@ -2118,8 +2136,13 @@ pub struct PlanTask {
     /// What its runs cost, in US dollars.
     #[schema(example = 7.2)]
     pub cost_usd: Option<f64>,
-    /// Every attempt, oldest first: `{run_id, status, created_at, cost_usd}`.
-    #[schema(value_type = Option<Vec<Object>>, example = json!([{"run_id": "01JB8X6F4M2C9QZ3T7V5W1K0HA", "status": "completed", "created_at": "2026-10-22T14:02:11+00:00", "cost_usd": 3.6}]))]
+    /// New input plus output tokens its runs used: what the plan's pages
+    /// show.
+    #[schema(example = 720000)]
+    pub run_tokens: Option<u64>,
+    /// Every attempt, oldest first: `{run_id, status, created_at, cost_usd,
+    /// tokens}`.
+    #[schema(value_type = Option<Vec<Object>>, example = json!([{"run_id": "01JB8X6F4M2C9QZ3T7V5W1K0HA", "status": "completed", "created_at": "2026-10-22T14:02:11+00:00", "cost_usd": 3.6, "tokens": 360000}]))]
     pub runs: Option<Vec<common::plan_state::RunLine>>,
     /// Its pull requests, newest attempt first: `{number, url, repo, state,
     /// checks, review, tone, additions, deletions, run_id}`. `tone` is the
@@ -2227,6 +2250,7 @@ fn plan_of(item: &PlanItem) -> Plan {
         counts: stored.state.map(|_| stored.counts.clone()),
         needs_count: stored.needs_count,
         cost_usd: stored.state.map(|_| round_cents(stored.cost_usd)),
+        run_tokens: stored.state.map(|_| stored.tokens),
         attempts: stored.state.map(|_| stored.attempts),
         criteria_met: stored.state.map(|_| stored.criteria_met),
         criteria_count: stored.state.map(|_| stored.criteria_count),
@@ -2263,6 +2287,7 @@ fn task_of(item: &PlanItem) -> PlanTask {
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse::<f64>().ok())
             .map(round_cents),
+        run_tokens: item_u64(item, "run_tokens"),
         runs: None,
         prs: item_str(item, "prs").and_then(|s| serde_json::from_str(&s).ok()),
         needs: None,
