@@ -14,7 +14,9 @@
 //! - files: the data bucket (outputs and the memory folder);
 //! - the run: the runs table (`ticket_source` `skill_run`) and its notes;
 //! - the agent: the tool loop as `Agent::SkillRun`, every model call held to
-//!   the schedule's model budget and attributed to `skill_run`.
+//!   the schedule's model budget in tokens (new input plus output) and
+//!   attributed to `skill_run`. The dollar limits are the team's daily ones
+//!   on Settings, Budget.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -653,7 +655,7 @@ impl engine::Agent for WorkerAgent<'_> {
         system: &str,
         tools: &[ToolDef],
         exec: &dyn ToolExec,
-        budget_usd: f64,
+        budget_tokens: u64,
         deadline: Instant,
         convo: &mut Vec<Value>,
     ) -> Result<(Step, u64, f64), String> {
@@ -675,7 +677,10 @@ impl engine::Agent for WorkerAgent<'_> {
         let mut messages = convo_in(convo);
         let mut usage = crate::models::TokenUsage::default();
         let model = provider.primary_model_id().to_string();
-        let allowance = Arc::new(common::usage::RunAllowance::new(budget_usd));
+        // Held to the schedule's tokens; dollars are limited only by the
+        // team's daily budget (feature `skill_run`), which every call asks.
+        let allowance =
+            Arc::new(common::usage::RunAllowance::new(f64::MAX).with_tokens_left(budget_tokens));
         let r = common::usage::with_run_allowance(
             allowance,
             common::usage::with_feature(
@@ -703,10 +708,13 @@ impl engine::Agent for WorkerAgent<'_> {
         )
         .await;
         *convo = convo_out(&messages);
+        // New input plus output: what the allowance counted against the
+        // budget (cache reads and writes are not part of it).
+        let used = usage.input_tokens + usage.output_tokens;
         match r {
-            Ok(text) => Ok((Step::Done(text), usage.total_tokens(), usage.cost_usd)),
+            Ok(text) => Ok((Step::Done(text), used, usage.cost_usd)),
             Err(e) if e.downcast_ref::<crate::agent::llm::StepEnds>().is_some() => {
-                Ok((Step::More, usage.total_tokens(), usage.cost_usd))
+                Ok((Step::More, used, usage.cost_usd))
             }
             Err(e) => Err(e.to_string()),
         }

@@ -3186,6 +3186,25 @@ mod run_attribution_tests {
         assert_eq!(current_run(), "");
     }
 
+    #[tokio::test]
+    async fn an_allowance_held_only_to_tokens_refuses_once_they_are_used() {
+        // A scheduled skill run: its tokens are its limit; no dollar cap of
+        // its own (the team's daily budget is asked separately).
+        let (meter, _) = meter();
+        let allowance = Arc::new(RunAllowance::new(f64::MAX).with_tokens_left(1_000));
+        with_run_allowance(allowance, async {
+            note_run_spend(1_000_000.0);
+            assert!(meter.admit().await.is_ok());
+            note_run_tokens(999);
+            assert!(meter.admit().await.is_ok());
+            note_run_tokens(1);
+            let e = meter.admit().await.unwrap_err();
+            assert_eq!(e.kind, crate::model_retry::ModelErrorKind::LimitReached);
+            assert!(e.message.contains("model tokens"), "{}", e.message);
+        })
+        .await;
+    }
+
     #[test]
     fn a_calls_run_id_survives_the_fallback_queue() {
         let mut rec = CallRecord::now("TEAM#1", "run", "claude-opus-5-5", call(5));
