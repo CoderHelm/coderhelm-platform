@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: CoderHelm Team is paused for Acme
+
+CoderHelm Team is paused for Acme
+
+The $107.79 invoice wasn't paid, so new work follows the Free plan's limits. Pay by Jan 25, 2027 to restore Team at once.
+
+Nothing is deleted, and work already running finishes. Paused days aren't billed: paying starts a new period that day.
+
+Pay $107.79: https://app.coderhelm.com/settings/billing/?pay=in_TEST_0007
+
+--
+You get this because you manage billing for Acme on CoderHelm, or you're one of its admins.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

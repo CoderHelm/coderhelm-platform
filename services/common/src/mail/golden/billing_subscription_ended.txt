@@ -1,0 +1,14 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Acme is on the Free plan now
+
+Acme is on the Free plan now
+
+Team ended on Jan 12, 2027. Free: 2 repositories, 25 runs and 100 reviews a month. Nothing is deleted.
+
+Upgrade again: https://app.coderhelm.com/settings/billing/upgrade/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

@@ -1,0 +1,17 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Invoice CH-0042-0007 from CoderHelm
+
+Invoice CH-0042-0007 from CoderHelm
+
+Here is invoice CH-0042-0007 for Acme, as asked.
+
+Amount: $107.79
+Period: Dec 12 to Jan 12, 2027
+Status: Open, not paid yet
+
+Download invoice: https://app.coderhelm.com/settings/billing/?invoice=in_TEST_0007
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

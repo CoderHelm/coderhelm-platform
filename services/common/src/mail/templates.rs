@@ -132,6 +132,10 @@ pub enum Part {
     FooterLink(&'static str, &'static str),
     /// Why the reader gets this email, in the footer.
     Why(&'static str),
+    /// A status chip above the body: `"bad"` (red) for something that went
+    /// wrong, `"wait"` (amber) for something waiting on the reader. Grey
+    /// emails have none. The label may name parameters.
+    Status(&'static str, &'static str),
 }
 
 /// A list an install sends as numbered parameters: `{prefix}1_title`,
@@ -402,6 +406,44 @@ const UPDATE_PARAMS: &[Param] = &[
     // The digest: whether the install already runs the newest release.
     optional("on_latest", Kind::OneOf(&["yes", "no"])),
 ];
+
+// ── Billing email pieces ─────────────────────────────────────────────────
+
+/// What a Free plan limit email is about.
+pub const LIMIT_KINDS: &[&str] = &["runs", "reviews", "build_minutes"];
+
+const TEAM: Param = p("team", Kind::Line(80));
+const LINK: Param = p("link", Kind::Link);
+/// Settings, Notifications, where a person turns off the billing emails
+/// that can be turned off.
+const PREFS: Param = optional("prefs", Kind::Link);
+const FOOTER_PREFS: Part = Part::FooterLink("Choose billing emails", "prefs");
+const WHY_BILLING: Part =
+    Part::Why("You get this because you manage billing for {team} on CoderHelm.");
+const WHY_ADMIN: Part = Part::Why(
+    "You get this because you manage billing for {team} on CoderHelm, or you're one of its admins.",
+);
+const WHY_INSTALL: Part =
+    Part::Why("You get this because you're an admin of the self-hosted install {address}, or you manage billing for it.");
+const WHY_ASSIGNED: Part =
+    Part::Why("You get this because you assigned one of these runs on {team}.");
+
+/// A billing email: hosted only, its subject the own subject (which may
+/// name the team), the same words as its heading.
+macro_rules! billing {
+    ($id:literal, $subject:literal, [$($param:expr),* $(,)?], [$($part:expr),* $(,)?]) => {
+        Template {
+            id: $id,
+            subject: "a note about CoderHelm billing",
+            subject_by: "",
+            subjects: &[],
+            own_subjects: &[("*", $subject)],
+            params: &[$($param),*],
+            body: &[Part::Title($subject, ""), $($part),*],
+            install_may_send: false,
+        }
+    };
+}
 
 pub const TEMPLATES: &[Template] = &[
     Template {
@@ -1037,6 +1079,504 @@ pub const TEMPLATES: &[Template] = &[
         ],
         install_may_send: false,
     },
+    // ── Billing (hosted only; never sent by or for an install) ──────────
+    //
+    // Written by the hosted deployment with `render_own`, from
+    // `billing::mail`. Their subject is the own subject; the relay subject
+    // is a fixed line no install can ask for. Red (`bad`) only for what
+    // went wrong, amber (`wait`) for what waits on the reader.
+    billing!(
+        "subscription_started",
+        "You're on CoderHelm Team",
+        [TEAM, p("amount", Kind::Line(20)), p("card", Kind::Line(60)), p("plan", Kind::Line(40)),
+         optional("next_date", Kind::Line(40)), optional("next_amount", Kind::Line(20)),
+         optional("invoice", Kind::Line(40)), LINK, PREFS],
+        [
+            Part::Preview("{team} is on Team from today."),
+            Part::Para("{team} is on Team from today: unlimited repositories, runs and reviews. We charged {amount} to {card}."),
+            Part::Facts(&[("Plan", "{plan}"), ("Next charge", "{next_amount} plus tax on {next_date}"), ("Invoice", "{invoice}")]),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "payment_receipt",
+        "Receipt for CoderHelm Team, {date}",
+        [TEAM, p("date", Kind::Line(40)), p("total", Kind::Line(20)), p("card", Kind::Line(60)),
+         p("period", Kind::Line(60)), optional("subtotal", Kind::Line(20)), optional("tax", Kind::Line(40)),
+         optional("invoice", Kind::Line(40)), LINK, PREFS],
+        [
+            Part::Para("We charged {total} to {card} for Team, {period}."),
+            Part::Facts(&[("Subtotal", "{subtotal}"), ("Tax", "{tax}"), ("Total", "{total}"), ("Invoice", "{invoice}")]),
+            Part::Button("Download invoice", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "annual_renewal_upcoming",
+        "Your CoderHelm Team plan renews on {day}",
+        [TEAM, p("day", Kind::Line(20)), p("date", Kind::Line(40)), p("amount", Kind::Line(20)),
+         p("card", Kind::Line(60)), LINK, PREFS],
+        [
+            Part::Para("{team}'s annual Team plan renews on {date} for {amount} plus tax, charged to {card}."),
+            Part::Para("To change or cancel, do it before then. Nothing to do if it should renew."),
+            Part::Button("Review billing", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "payment_failed",
+        "Payment for CoderHelm Team didn't go through",
+        [TEAM, p("amount", Kind::Line(20)), p("card", Kind::Line(60)), p("why", Kind::Line(120)),
+         optional("retry_date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Payment failed"),
+            Part::Para("We couldn't charge {card} for {amount}: {why}"),
+            Part::Para("We'll try again on {retry_date}. Team keeps running for {team} for now."),
+            Part::Para("Update the card and we'll pay the invoice with it right away."),
+            Part::Button("Update card", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "payment_failed_reminder",
+        "Reminder: CoderHelm Team payment still failing",
+        [TEAM, p("amount", Kind::Line(20)), p("card", Kind::Line(60)), p("attempts", Kind::Number),
+         p("pause_date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Payment still failing"),
+            Part::Para("We've tried {attempts|time|times} to charge {amount} to {card}. Team pauses for {team} on {pause_date} if it isn't paid."),
+            Part::Para("Paused means new work follows the Free plan's limits. Nothing is deleted."),
+            Part::Button("Update card", "link"),
+            WHY_ADMIN,
+        ]
+    ),
+    billing!(
+        "payment_failed_final",
+        "CoderHelm Team pauses in {days|day|days}",
+        [TEAM, p("days", Kind::Number), p("amount", Kind::Line(20)), p("pause_date", Kind::Line(40)), LINK],
+        [
+            Part::Status("bad", "Team pauses on {pause_date}"),
+            Part::Para("Unless the {amount} invoice is paid by {pause_date}, {team} moves to the Free plan's limits. Nothing is deleted."),
+            Part::Button("Pay now", "link"),
+            WHY_ADMIN,
+        ]
+    ),
+    billing!(
+        "team_restricted",
+        "CoderHelm Team is paused for {team}",
+        [TEAM, p("amount", Kind::Line(20)), p("restore_by", Kind::Line(40)), LINK],
+        [
+            Part::Status("bad", "Team paused"),
+            Part::Para("The {amount} invoice wasn't paid, so new work follows the Free plan's limits. Pay by {restore_by} to restore Team at once."),
+            Part::Para("Nothing is deleted, and work already running finishes. Paused days aren't billed: paying starts a new period that day."),
+            Part::Button("Pay {amount}", "link"),
+            WHY_ADMIN,
+        ]
+    ),
+    billing!(
+        "payment_recovered",
+        "Thanks, payment received",
+        [TEAM, optional("amount", Kind::Line(20)), optional("card", Kind::Line(60)),
+         optional("invoice", Kind::Line(40)), LINK],
+        [
+            Part::Para("Team is running normally for {team}."),
+            Part::Facts(&[("Paid", "{amount}"), ("Card", "{card}"), ("Invoice", "{invoice}")]),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "payment_action_required",
+        "Your bank wants to confirm a CoderHelm payment",
+        [TEAM, p("amount", Kind::Line(20)), LINK],
+        [
+            Part::Status("wait", "Waiting on you"),
+            Part::Para("Confirm the {amount} payment so Team keeps running for {team}."),
+            Part::Para("Banks ask for this now and then. It takes a moment in your bank's app or with a code they send you."),
+            Part::Button("Confirm payment", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "card_expiring",
+        "Your card for CoderHelm expires soon",
+        [TEAM, p("card", Kind::Line(60)), p("expires", Kind::Line(40)), optional("next_date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Card expiring"),
+            Part::Para("{card} expires at the end of {expires}."),
+            Part::Para("The next charge for {team} is on {next_date}. Update the card before then so Team keeps running."),
+            Part::Button("Update card", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "card_changed",
+        "Card for CoderHelm changed",
+        [TEAM, p("card", Kind::Line(60)), optional("actor", Kind::Line(80)), LINK],
+        [
+            Part::Para("The card for {team}'s plan is now {card}."),
+            Part::Para("Changed by {actor}."),
+            Part::Para("If this wasn't you or someone you know, contact support."),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "cancel_scheduled",
+        "Team ends on {day}",
+        [TEAM, p("day", Kind::Line(20)), p("date", Kind::Line(40)), LINK, PREFS],
+        [
+            Part::Para("{team} keeps Team until {date}, then moves to the Free plan. Nothing is deleted."),
+            Part::Para("Changed your mind? Keep Team any time before then."),
+            Part::Button("Keep Team", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "cancel_undone",
+        "Team will keep renewing",
+        [TEAM, p("date", Kind::Line(40)), LINK, PREFS],
+        [
+            Part::Para("{team}'s Team plan renews on {date}."),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "subscription_ended",
+        "{team} is on the Free plan now",
+        [TEAM, p("date", Kind::Line(40)), p("repos", Kind::Number), p("runs", Kind::Number),
+         p("reviews", Kind::Number), optional("kept", Kind::Line(200)), LINK, PREFS],
+        [
+            Part::Para("Team ended on {date}. Free: {repos} repositories, {runs} runs and {reviews} reviews a month. Nothing is deleted."),
+            Part::Facts(&[("Kept on", "{kept}")]),
+            Part::Button("Upgrade again", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "subscription_ended_unpaid",
+        "Team ended for {team}",
+        [TEAM, p("invoice_date", Kind::Line(40)), LINK],
+        [
+            Part::Para("The {invoice_date} invoice wasn't paid, so Team ended. The invoice is written off. {team} is on the Free plan."),
+            Part::Para("Nothing is deleted. Upgrading again starts Team the day you pay."),
+            Part::Button("Upgrade again", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    Template {
+        id: "plan_changed",
+        subject: "a note about CoderHelm billing",
+        subject_by: "change",
+        subjects: &[
+            ("to_annual", "your plan is now annual"),
+            ("to_monthly", "your plan moves to monthly"),
+        ],
+        own_subjects: &[
+            ("to_annual", "{team} is now on Team, annual"),
+            ("to_monthly", "{team} moves to monthly on {day}"),
+        ],
+        params: &[
+            TEAM,
+            p("change", Kind::OneOf(&["to_annual", "to_monthly"])),
+            optional("day", Kind::Line(20)),
+            optional("date", Kind::Line(40)),
+            optional("amount", Kind::Line(20)),
+            optional("card", Kind::Line(60)),
+            optional("next_date", Kind::Line(40)),
+            optional("next_amount", Kind::Line(20)),
+            LINK,
+            PREFS,
+        ],
+        body: &[
+            Part::Case(
+                "change",
+                &[
+                    (
+                        "to_annual",
+                        &[
+                            Part::Title("{team} is now on Team, annual", ""),
+                            Part::Para("{team} is on Team, annual, from today. We charged {amount} to {card}, with the unused part of the month credited."),
+                            Part::Facts(&[("Next charge", "{next_amount} plus tax on {next_date}")]),
+                        ],
+                    ),
+                    (
+                        "to_monthly",
+                        &[
+                            Part::Title("{team} moves to monthly on {day}", ""),
+                            Part::Para("{team} stays on annual until {date}, then moves to Team, monthly at {next_amount} a month plus tax."),
+                            Part::Para("Changed your mind? Stay on annual from the Billing page any time before then."),
+                        ],
+                    ),
+                ],
+            ),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ],
+        install_may_send: false,
+    },
+    billing!(
+        "plan_changed_by_staff",
+        "Your CoderHelm plan changed",
+        [TEAM, p("plan", Kind::Line(40)), optional("reason", Kind::Text(500)), LINK],
+        [
+            Part::Para("CoderHelm staff moved {team} to {plan}."),
+            Part::Quote("Why", "reason"),
+            Part::Para("Questions? Reply to this email or open a support ticket."),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "refund_issued",
+        "Refund of {amount} from CoderHelm",
+        [TEAM, p("amount", Kind::Line(20)), p("card", Kind::Line(60)), optional("invoice", Kind::Line(40)), LINK],
+        [
+            Part::Para("We refunded {amount} to {card}. It can take 5 to 10 days to show on your statement."),
+            Part::Facts(&[("Invoice", "{invoice}")]),
+            Part::Button("Download credit note", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "dispute_opened",
+        "A CoderHelm charge was disputed",
+        [TEAM, p("amount", Kind::Line(20)), LINK],
+        [
+            Part::Status("bad", "Charge disputed"),
+            Part::Para("Your bank told us you disputed a {amount} charge from CoderHelm. While it's open, {team} is on the Free plan."),
+            Part::Para("If this was a mistake, reply to this email or open a support ticket and we'll sort it out with you. Nothing is deleted."),
+            Part::Button("Contact support", "link"),
+            WHY_ADMIN,
+        ]
+    ),
+    Template {
+        id: "free_limit_near",
+        subject: "a note about CoderHelm billing",
+        subject_by: "kind",
+        subjects: &[
+            ("runs", "most of this month's runs are used"),
+            ("reviews", "most of this month's reviews are used"),
+            ("build_minutes", "most of this month's build minutes are used"),
+        ],
+        own_subjects: &[
+            ("runs", "{team} has used {used} of {limit} runs this month"),
+            ("reviews", "{team} has used {used} of {limit} pull request reviews this month"),
+            ("build_minutes", "{team} has used {used} of {limit} build minutes this month"),
+        ],
+        params: &[
+            TEAM,
+            p("kind", Kind::OneOf(LIMIT_KINDS)),
+            p("used", Kind::Number),
+            p("limit", Kind::Number),
+            p("reset", Kind::Line(60)),
+            LINK,
+            PREFS,
+        ],
+        body: &[
+            Part::Status("wait", "Free plan, {used} of {limit}"),
+            Part::Case(
+                "kind",
+                &[
+                    ("runs", &[
+                        Part::Title("{team} has used {used} of {limit} runs this month", ""),
+                        Part::Para("Runs reset on {reset}. Team has no limits."),
+                    ]),
+                    ("reviews", &[
+                        Part::Title("{team} has used {used} of {limit} pull request reviews this month", ""),
+                        Part::Para("Reviews reset on {reset}. A review counts when it starts, once per pull request a month. Team has no limits."),
+                    ]),
+                    ("build_minutes", &[
+                        Part::Title("{team} has used {used} of {limit} build minutes this month", ""),
+                        Part::Para("Build minutes reset on {reset}. Team has no limits."),
+                    ]),
+                ],
+            ),
+            Part::Button("Upgrade to Team", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ],
+        install_may_send: false,
+    },
+    Template {
+        id: "free_limit_reached",
+        subject: "a note about CoderHelm billing",
+        subject_by: "kind",
+        subjects: &[
+            ("runs", "this month's runs are used"),
+            ("reviews", "this month's reviews are used"),
+            ("build_minutes", "this month's build minutes are used"),
+        ],
+        own_subjects: &[
+            ("runs", "{team} reached the Free plan's {limit} runs"),
+            ("reviews", "{team} reached the Free plan's {limit} reviews"),
+            ("build_minutes", "{team} reached the Free plan's {limit} build minutes"),
+        ],
+        params: &[
+            TEAM,
+            p("kind", Kind::OneOf(LIMIT_KINDS)),
+            p("limit", Kind::Number),
+            p("reset", Kind::Line(60)),
+            LINK,
+            PREFS,
+        ],
+        body: &[
+            Part::Status("bad", "Free plan limit reached"),
+            Part::Case(
+                "kind",
+                &[
+                    ("runs", &[
+                        Part::Title("{team} reached the Free plan's {limit} runs", ""),
+                        Part::Para("New runs wait until {reset}. Work already running finishes; nothing is lost."),
+                    ]),
+                    ("reviews", &[
+                        Part::Title("{team} reached the Free plan's {limit} reviews", ""),
+                        Part::Para("New pull requests aren't reviewed until {reset}. Each gets a neutral \"Review skipped\" check, which never blocks a merge."),
+                    ]),
+                    ("build_minutes", &[
+                        Part::Title("{team} reached the Free plan's {limit} build minutes", ""),
+                        Part::Para("Runs that need a build wait until {reset}. Nothing is lost."),
+                    ]),
+                ],
+            ),
+            Part::Para("On Team, everything waiting starts right away."),
+            Part::Button("Upgrade to Team", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ],
+        install_may_send: false,
+    },
+    billing!(
+        "billing_email_changed",
+        "Billing email for CoderHelm changed",
+        [TEAM, optional("actor", Kind::Line(80))],
+        [
+            Part::Para("Invoices and billing emails for {team} now go to a new billing email address. Its owner gets this email too."),
+            Part::Para("Changed by {actor}."),
+            Part::Para("If this wasn't you or someone you know, contact support."),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "invoice_copy",
+        "Invoice {invoice} from CoderHelm",
+        [TEAM, p("invoice", Kind::Line(40)), p("amount", Kind::Line(20)), optional("period", Kind::Line(60)),
+         p("status", Kind::Line(40)), LINK],
+        [
+            Part::Para("Here is invoice {invoice} for {team}, as asked."),
+            Part::Facts(&[("Amount", "{amount}"), ("Period", "{period}"), ("Status", "{status}")]),
+            Part::Button("Download invoice", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "relay_free_started",
+        "CoderHelm's relay is free until {day} for {address}",
+        [p("address", Kind::Line(120)), p("day", Kind::Line(20)), p("date", Kind::Line(40)), LINK],
+        [
+            Part::Para("The self-hosted install {address} started using CoderHelm's relay. It's free until {date}."),
+            Part::Para("After that, the relay is $19 a month per install plus tax, or included when the team that pays for it is on Team."),
+            Part::Button("Set up billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "relay_billing_needed",
+        "Set up billing for CoderHelm's relay by {day}",
+        [p("address", Kind::Line(120)), p("day", Kind::Line(20)), p("date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Free month ends {day}"),
+            Part::Para("Without it, GitHub events, tokens and email through CoderHelm stop for {address} on {date}. Everything else keeps working."),
+            Part::Button("Set up billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "relay_stopped",
+        "CoderHelm's relay stopped for {address}",
+        [p("address", Kind::Line(120)), optional("address_until", Kind::Line(40)), LINK],
+        [
+            Part::Status("bad", "Relay stopped"),
+            Part::Para("Billing for CoderHelm's relay isn't set up, so these parts stopped for {address}. Everything else on the install keeps working, and each part can move to your own:"),
+            Part::Facts(&[
+                ("GitHub events and tokens", "Use your own GitHub App: Settings, System, Hybrid"),
+                ("Jira", "Your own Jira app, or a plain Jira webhook"),
+                ("Notion, Confluence, Google Drive", "Register your own app for each"),
+                ("Email", "Send through your own Amazon SES: Settings, System, Emails"),
+                ("Your CoderHelm address", "Works until {address_until}; then use your own domain or the CloudFront address"),
+            ]),
+            Part::Button("Set up billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "relay_linked",
+        "{address}'s relay is paid by {team}",
+        [TEAM, p("address", Kind::Line(120)), p("how", Kind::OneOf(&["included", "paid"])), LINK, PREFS],
+        [
+            Part::Case("how", &[
+                ("included", &[Part::Para("CoderHelm's relay for the self-hosted install {address} is included with {team}'s Team plan. Nothing more to pay.")]),
+                ("paid", &[Part::Para("{team} now pays for CoderHelm's relay for the self-hosted install {address}: $19 a month plus tax.")]),
+            ]),
+            Part::Para("To stop, choose Stop paying for this install on the Billing page."),
+            Part::Button("See billing", "link"),
+            WHY_BILLING,
+            FOOTER_PREFS,
+        ]
+    ),
+    billing!(
+        "relay_payment_warning",
+        "Payment problem for CoderHelm's relay on {address}",
+        [TEAM, p("address", Kind::Line(120)), p("date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Payment problem"),
+            Part::Para("{team}'s Team payment didn't go through. The relay keeps working for {address} until {date}; after that it stops unless the invoice is paid."),
+            Part::Para("Ask whoever manages billing for {team} on CoderHelm to pay it. Nothing else on the install changes."),
+            Part::Button("See relay billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "vat_id_unverified",
+        "Your VAT number couldn't be verified",
+        [TEAM, p("vat", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Check your VAT number"),
+            Part::Para("The tax authority couldn't verify {vat} for {team}. Update it so invoices stay correct."),
+            Part::Button("Update tax ID", "link"),
+            WHY_BILLING,
+        ]
+    ),
+    billing!(
+        "free_waiting_runs",
+        "Runs still waiting from last month",
+        [TEAM, LINK],
+        [
+            Part::Para("Runs assigned last month waited more than 7 days on {team}'s Free plan limit, so they didn't start by themselves when the month turned."),
+            Part::Para("Start or cancel each from its run page. Nothing is lost."),
+            Part::Button("Review waiting runs", "link"),
+            WHY_ASSIGNED,
+        ]
+    ),
+    billing!(
+        "relay_restored",
+        "CoderHelm's relay is back for {address}",
+        [p("address", Kind::Line(120)), optional("held", Kind::Line(200))],
+        [
+            Part::Para("Billing is set up, so GitHub events, tokens and email through CoderHelm work again for {address}."),
+            Part::Para("{held}"),
+            WHY_INSTALL,
+        ]
+    ),
 ];
 
 pub fn get(id: &str) -> Option<&'static Template> {
@@ -2196,9 +2736,10 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
             }
             Part::Button(label, name) => {
                 let link = v.get(name);
-                if link.is_empty() {
+                if link.is_empty() || !complete(label, v) {
                     continue;
                 }
+                let label = &fill(label, v, false);
                 out.text.push(format!("{label}: {link}"));
                 // One primary button; the rest are plain links under it.
                 if out.buttons == 0 {
@@ -2239,6 +2780,20 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                 if complete(w, v) {
                     out.why.push(fill(w, v, false));
                 }
+            }
+            Part::Status(tone, label) => {
+                if !complete(label, v) {
+                    continue;
+                }
+                let tone = match *tone {
+                    "bad" => Tone::Bad,
+                    "wait" => Tone::Wait,
+                    _ => Tone::Info,
+                };
+                out.html.push_str(&format!(
+                    r#"<p style="margin:0 0 16px;font-size:12px;line-height:18px">{}</p>"#,
+                    chip_html(&fill(label, v, false), tone)
+                ));
             }
         }
     }
@@ -2599,7 +3154,12 @@ mod tests {
                     out.push((list.fine.to_string(), false));
                 }
                 Part::Quote(_, n) => out.push((n.to_string(), false)),
-                Part::Button(_, n) | Part::FooterLink(_, n) => out.push((n.to_string(), true)),
+                Part::Button(label, n) => {
+                    text(label, out);
+                    out.push((n.to_string(), true));
+                }
+                Part::FooterLink(_, n) => out.push((n.to_string(), true)),
+                Part::Status(_, label) => text(label, out),
                 Part::Case(n, cases) => {
                     out.push((n.to_string(), false));
                     for (_, inner) in *cases {
