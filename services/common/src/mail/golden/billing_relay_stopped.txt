@@ -6,11 +6,11 @@ CoderHelm's relay stopped for acme-prod
 
 Billing for CoderHelm's relay isn't set up, so these parts stopped for acme-prod. Everything else on the install keeps working, and each part can move to your own:
 
-GitHub events and tokens: Use your own GitHub App: Settings, System, Hybrid
+GitHub: Events and tokens: use your own GitHub App in Settings, System, Hybrid
 Jira: Your own Jira app, or a plain Jira webhook
-Notion, Confluence, Google Drive: Register your own app for each
-Email: Send through your own Amazon SES: Settings, System, Emails
-Your CoderHelm address: Works until Feb 9, 2027; then use your own domain or the CloudFront address
+Sign-ins: Notion, Confluence and Google Drive: register your own app for each
+Email: Send through your own Amazon SES in Settings, System, Emails
+Address: Your CoderHelm address works until Feb 9, 2027; then use your own domain or the CloudFront address
 
 Set up billing: https://app.coderhelm.com/relay/billing/?install=inst_example
 
