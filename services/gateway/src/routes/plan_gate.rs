@@ -117,10 +117,13 @@ async fn comment(
     title: &str,
     summary: &str,
 ) -> bool {
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/issues/{}/comments",
-        m.repo_owner, m.repo_name, m.pr_number
-    );
+    let Some(url) = comments_url(&m.repo_owner, &m.repo_name, m.pr_number) else {
+        warn!(
+            pr = m.pr_number,
+            "Free plan skip comment not posted: not a repository name"
+        );
+        return false;
+    };
     let body = json!({"body": format!("**{title}**\n\n{summary}")});
     match state
         .http
@@ -142,6 +145,37 @@ async fn comment(
             false
         }
     }
+}
+
+/// Whether `part` can be a GitHub owner or repository name (letters,
+/// digits, `-`, `_` and `.`, never `.` or `..` alone).
+fn repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 100
+        && part != "."
+        && part != ".."
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The pull request's comments on GitHub's API: the host is fixed and each
+/// part is checked and set as one path segment. `None` for anything that
+/// isn't a repository name.
+fn comments_url(owner: &str, repo: &str, pr: u64) -> Option<url::Url> {
+    if !repo_part(owner) || !repo_part(repo) || pr == 0 {
+        return None;
+    }
+    let mut url = url::Url::parse("https://api.github.com").ok()?;
+    url.path_segments_mut().ok()?.extend([
+        "repos",
+        owner,
+        repo,
+        "issues",
+        &pr.to_string(),
+        "comments",
+    ]);
+    Some(url)
 }
 
 /// The 13.3 refusal for a gate's wait, as the API answers it.
@@ -295,6 +329,24 @@ mod tests {
             77
         );
         assert_eq!(account_of_event(&json!({})), 0);
+    }
+
+    #[test]
+    fn comment_urls_take_only_repository_names() {
+        assert_eq!(
+            comments_url("acme", "web.app", 12).unwrap().as_str(),
+            "https://api.github.com/repos/acme/web.app/issues/12/comments"
+        );
+        for (o, r) in [
+            ("acme", ".."),
+            ("ac/me", "web"),
+            ("acme", "web?x=1"),
+            ("", "web"),
+            ("acme", "a@b"),
+        ] {
+            assert!(comments_url(o, r, 1).is_none(), "{o}/{r}");
+        }
+        assert!(comments_url("acme", "web", 0).is_none());
     }
 
     #[test]
