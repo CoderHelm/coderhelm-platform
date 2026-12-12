@@ -43,9 +43,25 @@ pub fn billing_pause(item: &Item) -> Option<Pause> {
         .filter(Pause::billing_wait)
 }
 
+/// Whether a team's settings item holds a model key (the plain or the
+/// sealed field). On Bedrock the install's own role calls the model: a team
+/// needs no key, so it always has one.
+pub fn key_present(item: Option<&Item>, bedrock: bool) -> bool {
+    bedrock
+        || item.is_some_and(|i| {
+            ["api_key", "api_key_sealed"]
+                .iter()
+                .any(|k| !s(i, k).trim().is_empty())
+        })
+}
+
 /// Whether the team has a model key saved (either the plain or the sealed
-/// field). A read that fails answers yes: our own fault never holds work.
+/// field), or needs none (Bedrock). A read that fails answers yes: our own
+/// fault never holds work.
 pub async fn has_model_key(state: &WorkerState, team_id: &str) -> bool {
+    if key_present(None, common::model_provider::is_bedrock()) {
+        return true;
+    }
     let r = state
         .dynamo
         .get_item()
@@ -56,11 +72,7 @@ pub async fn has_model_key(state: &WorkerState, team_id: &str) -> bool {
         .send()
         .await;
     match r {
-        Ok(out) => out.item().is_some_and(|i| {
-            ["api_key", "api_key_sealed"]
-                .iter()
-                .any(|k| !s(i, k).trim().is_empty())
-        }),
+        Ok(out) => key_present(out.item(), false),
         Err(e) => {
             warn!(team_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Model key not read; the run goes on");
             true
@@ -148,6 +160,12 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, items: Option<Vec<Ite
                     _ if ent.limits.runs.is_none() => "the team's plan allowed runs again",
                     _ => "the month turned and the Free plan's runs started again",
                 };
+                // A woken run starts as a continuation, past the start
+                // gate: it is counted here, once (its marker), and stays
+                // waiting if the plan has no room for it after all.
+                if gate::run_gate(team_id, id).await.is_some() {
+                    continue;
+                }
                 if super::token_room::resume_in_place(state, item, what).await {
                     started += 1;
                 }
@@ -270,6 +288,28 @@ mod tests {
         assert_eq!(m.dedup_key, "plan_wake#a1b2c3d");
         let body = super::super::review_sweep::review_job_body(&m);
         assert!(body.contains("\"type\":\"review\""), "{body}");
+    }
+
+    #[test]
+    fn bedrock_teams_never_wait_for_a_key() {
+        assert!(key_present(None, true));
+        assert!(!key_present(None, false));
+        let empty: Item = HashMap::from([("api_key".into(), attr_s(" "))]);
+        assert!(!key_present(Some(&empty), false));
+        let sealed: Item = HashMap::from([("api_key_sealed".into(), attr_s("c2VhbGVk"))]);
+        assert!(key_present(Some(&sealed), false));
+    }
+
+    #[test]
+    fn a_woken_run_is_counted_before_it_resumes() {
+        let src = include_str!("plan_wake.rs");
+        let body = &src[src.find("pub async fn wake_team").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let gate_at = body
+            .find("gate::run_gate(team_id, id)")
+            .expect("wake counts the run");
+        let resume_at = body.find("resume_in_place(state, item, what)").unwrap();
+        assert!(gate_at < resume_at, "counted before it resumes");
     }
 
     #[test]

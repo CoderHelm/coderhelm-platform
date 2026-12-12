@@ -453,6 +453,14 @@ fn any_messages_url_or_sdk_counts_as_a_call() {
 /// Files whose spawned tasks call no model, and what they do instead.
 const SPAWNS_WITHOUT_A_CALL: &[(&str, &str)] = &[
     (
+        "services/common/src/billing/counter.rs",
+        "counts a finished build's seconds",
+    ),
+    (
+        "services/common/src/billing/gate.rs",
+        "counts a run or review and records a GitHub account link",
+    ),
+    (
         "services/common/src/model_stream.rs",
         "writes a dropped call's record",
     ),

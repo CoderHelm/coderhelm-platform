@@ -565,3 +565,193 @@ fn fair_use_is_past_the_flags_numbers() {
     assert!(past_fair_use(1000, 0, &f));
     assert!(past_fair_use(0, 5000, &f));
 }
+
+/// Never answers (a DynamoDB call that hangs).
+struct Hanging;
+
+#[async_trait::async_trait]
+impl crate::billing::PlanCounter for Hanging {
+    async fn take(
+        &self,
+        _: &str,
+        _: crate::billing::entitlements::CountKind,
+        _: &str,
+        _: Option<u64>,
+    ) -> Result<crate::billing::entitlements::Taken, String> {
+        std::future::pending().await
+    }
+}
+
+/// Panics if the team's usage is read.
+struct NoUsageReads;
+
+#[async_trait::async_trait]
+impl crate::billing::usage::UsageReader for NoUsageReads {
+    async fn month_item(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<std::collections::HashMap<String, u64>, String> {
+        panic!("usage read while billing isn't enforced")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hanging_count_never_holds_a_run_up() {
+    let m = table(TEAM, Some(State::Free), false, true).await;
+    let u = MemoryPlanCounter::new();
+    for enforced in [true, false] {
+        let src = GateSources {
+            enforced,
+            table: &m,
+            usage: &u,
+            counter: Some(&Hanging),
+        };
+        let started = tokio::time::Instant::now();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_gate_with(&src, TEAM, "run-1", now()),
+        )
+        .await
+        .expect("the gate answers within its own bound");
+        assert!(r.0.is_none(), "slow is go (enforced: {enforced})");
+        assert!(started.elapsed() <= HOT_PATH + std::time::Duration::from_millis(10));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_reads_never_hold_a_run_up() {
+    let c = MemoryPlanCounter::new();
+    let src = GateSources {
+        enforced: true,
+        table: &HangingTable,
+        usage: &c,
+        counter: Some(&c),
+    };
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_gate_with(&src, TEAM, "run-1", now()),
+    )
+    .await
+    .expect("bounded");
+    assert!(r.0.is_none());
+}
+
+#[tokio::test]
+async fn not_enforced_counts_without_reading_the_team() {
+    let m = Memory::new();
+    m.panic_on_read();
+    let c = MemoryPlanCounter::new();
+    let src = GateSources {
+        enforced: false,
+        table: &m,
+        usage: &NoUsageReads,
+        counter: Some(&c),
+    };
+    for i in 0..30 {
+        let (pause, ent) = run_gate_with(&src, TEAM, &format!("run-{i}"), now()).await;
+        assert!(pause.is_none() && ent.is_none());
+    }
+    // Woken again: the same marker, counted once.
+    run_gate_with(&src, TEAM, "run-0", now()).await;
+    assert_eq!(c.count(TEAM, "2026-12", RUNS_FIELD), 30);
+}
+
+#[tokio::test]
+async fn a_woken_run_is_counted_once_and_waits_when_there_is_no_room() {
+    let m = table(TEAM, Some(State::Free), false, true).await;
+    let c = MemoryPlanCounter::new();
+    c.set(TEAM, "2026-12", RUNS_FIELD, 24);
+    let src = GateSources {
+        enforced: true,
+        table: &m,
+        usage: &c,
+        counter: Some(&c),
+    };
+    assert!(run_gate_with(&src, TEAM, "woken-a", now())
+        .await
+        .0
+        .is_none());
+    assert!(
+        run_gate_with(&src, TEAM, "woken-a", now())
+            .await
+            .0
+            .is_none(),
+        "counted before"
+    );
+    assert_eq!(c.count(TEAM, "2026-12", RUNS_FIELD), 25);
+    let (p, _) = run_gate_with(&src, TEAM, "woken-b", now()).await;
+    assert_eq!(
+        p.map(|p| p.kind),
+        Some(PauseKind::PlanLimit),
+        "stays waiting"
+    );
+}
+
+/// Every read hangs.
+struct HangingTable;
+
+#[async_trait::async_trait]
+impl crate::billing::store::Table for HangingTable {
+    async fn get(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<crate::billing::store::Item>, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn put(
+        &self,
+        _: crate::billing::store::Item,
+        _: Cond,
+    ) -> Result<(), crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn query(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<crate::billing::store::Item>, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn query_gsi1(
+        &self,
+        _: &str,
+    ) -> Result<Vec<crate::billing::store::Item>, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn scan_sk(
+        &self,
+        _: &str,
+    ) -> Result<Vec<crate::billing::store::Item>, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn remove_map_key(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn delete(&self, _: &str, _: &str) -> Result<(), crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn claim_map_key(
+        &self,
+        _: &crate::billing::store::MapKey<'_>,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+    async fn unclaim_map_key(
+        &self,
+        _: &crate::billing::store::MapKey<'_>,
+        _: &str,
+    ) -> Result<(), crate::billing::store::StoreError> {
+        std::future::pending().await
+    }
+}

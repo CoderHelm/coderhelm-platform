@@ -26,34 +26,145 @@ pub fn hosted() -> bool {
     !super::self_hosted() && super::runtime().is_some()
 }
 
+/// How long a gate or a count may hold up the work it is asked about. Past
+/// it the answer is "go": billing never slows or stops work by its own
+/// slowness.
+pub const HOT_PATH: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `fut` within [`HOT_PATH`], else `fallback` (logged).
+pub async fn bounded<T, F: std::future::Future<Output = T>>(what: &str, fallback: T, fut: F) -> T {
+    match tokio::time::timeout(HOT_PATH, fut).await {
+        Ok(v) => v,
+        Err(_) => {
+            tracing::warn!(
+                metric = "billing.gate.timeout",
+                what,
+                "billing gate took too long; work goes on"
+            );
+            fallback
+        }
+    }
+}
+
 /// The team's entitlements when limits are being enforced on it (hosted,
 /// enforced, Free and not internal); `None` otherwise, and then the caller
-/// does exactly what it did before billing.
+/// does exactly what it did before billing. While billing isn't enforced
+/// the team's rows aren't read at all.
 pub async fn enforcing(team: &str) -> Option<Entitlements> {
-    if !hosted() {
+    if !hosted() || !enforced_here().await {
         return None;
     }
-    let e = entitlements(team).await;
+    let e = bounded("entitlements", None, async {
+        Some(entitlements(team).await)
+    })
+    .await?;
     (e.enforced && !e.limits.is_unlimited()).then_some(e)
 }
 
 /// Whether billing is enforced on this deployment at all (hosted and
-/// `BILLING_FLAGS.enforced`), whatever the team's plan.
+/// `BILLING_FLAGS.enforced`), whatever the team's plan. A slow read is
+/// "not enforced".
 pub async fn enforced_here() -> bool {
     match super::runtime() {
-        Some(rt) if !super::self_hosted() => super::entitlements::flags(&rt.table).await.enforced,
+        Some(rt) if !super::self_hosted() => {
+            bounded("flags", false, async {
+                super::entitlements::flags(&rt.table).await.enforced
+            })
+            .await
+        }
         _ => false,
     }
 }
 
+/// What a gate needs, explicit (tests) or the running deployment's.
+pub struct GateSources<'a> {
+    pub enforced: bool,
+    pub table: &'a dyn super::store::Table,
+    pub usage: &'a dyn super::usage::UsageReader,
+    pub counter: Option<&'a dyn super::PlanCounter>,
+}
+
+/// Counts one start without reading the team's rows (billing not
+/// enforced: nothing can wait), within [`HOT_PATH`].
+pub async fn count_only(
+    counter: &dyn super::PlanCounter,
+    team: &str,
+    kind: super::entitlements::CountKind,
+    marker: &str,
+) {
+    let r = bounded("count", Ok(super::entitlements::Taken::Counted), async {
+        counter.take(team, kind, marker, None).await
+    })
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(metric = "billing.count.error", team_id = %team, error = %e, "plan count failed; work goes on");
+    }
+}
+
+/// A new run's gate from explicit sources: `None` starts it. Not enforced:
+/// only the count (no entitlement read). Enforced: the entitlements and the
+/// counting transaction, all within [`HOT_PATH`] (slow is "go").
+pub async fn run_gate_with(
+    src: &GateSources<'_>,
+    team: &str,
+    run_id: &str,
+    now: DateTime<Utc>,
+) -> (Option<Pause>, Option<Entitlements>) {
+    if !src.enforced {
+        if let Some(c) = src.counter {
+            let marker = super::entitlements::run_marker(&super::usage::month_of(now), run_id);
+            count_only(c, team, super::entitlements::CountKind::Run, &marker).await;
+        }
+        return (None, None);
+    }
+    bounded("run gate", (None, None), async {
+        let e = super::entitlements::entitlements_with(
+            &super::entitlements::Sources {
+                table: src.table,
+                usage: src.usage,
+                self_hosted: false,
+            },
+            team,
+            now,
+        )
+        .await;
+        let gate = e.can_start_run_with(src.counter, run_id).await;
+        (run_pause(&e, gate), Some(e))
+    })
+    .await
+}
+
 /// A new run's gate: counts it once (by its marker) and answers the pause
-/// when the Free plan's runs are used up. `None`: it starts.
+/// when the Free plan's runs are used up. `None`: it starts. While billing
+/// isn't enforced the count is sent off on its own and nothing is read.
 pub async fn run_gate(team: &str, run_id: &str) -> Option<Pause> {
     if !hosted() {
         return None;
     }
-    let e = entitlements(team).await;
-    let gate = e.can_start_run(run_id).await;
+    let rt = super::runtime()?;
+    if !enforced_here().await {
+        if let Some(c) = rt.counter() {
+            let (team, marker) = (
+                team.to_string(),
+                super::entitlements::run_marker(&super::usage::month_of(Utc::now()), run_id),
+            );
+            tokio::spawn(async move {
+                count_only(
+                    c.as_ref(),
+                    &team,
+                    super::entitlements::CountKind::Run,
+                    &marker,
+                )
+                .await;
+            });
+        }
+        return None;
+    }
+    let e = bounded("entitlements", None, async {
+        Some(entitlements(team).await)
+    })
+    .await?;
+    let gate = bounded("run count", Gate::Go, e.can_start_run(run_id)).await;
     if !e.limits.is_unlimited() {
         warn_near_limit(&e, LimitKind::Runs, &gate).await;
     } else if e.enforced {
@@ -108,13 +219,41 @@ pub fn build_pause(e: &Entitlements) -> Option<Pause> {
 
 /// A review's gate: a pull request reviewed this month goes on without
 /// counting; a new one counts, or waits when the Free plan's reviews are
-/// used up.
+/// used up. While billing isn't enforced the count is sent off on its own
+/// and nothing is read; enforced, slow is "go".
 pub async fn review_gate(team: &str, repo: &str, pr: u64) -> Gate {
     if !hosted() {
         return Gate::Go;
     }
-    let e = entitlements(team).await;
-    let gate = e.can_review(repo, pr).await;
+    let Some(rt) = super::runtime() else {
+        return Gate::Go;
+    };
+    if !enforced_here().await {
+        if let Some(c) = rt.counter() {
+            let (team, marker) = (
+                team.to_string(),
+                super::entitlements::review_marker(&super::usage::month_of(Utc::now()), repo, pr),
+            );
+            tokio::spawn(async move {
+                count_only(
+                    c.as_ref(),
+                    &team,
+                    super::entitlements::CountKind::Review,
+                    &marker,
+                )
+                .await;
+            });
+        }
+        return Gate::Go;
+    }
+    let Some(e) = bounded("entitlements", None, async {
+        Some(entitlements(team).await)
+    })
+    .await
+    else {
+        return Gate::Go;
+    };
+    let gate = bounded("review count", Gate::Go, e.can_review(repo, pr)).await;
     if !e.limits.is_unlimited() {
         warn_near_limit(&e, LimitKind::Reviews, &gate).await;
         if let Gate::Wait { resets_at, .. } = &gate {
@@ -408,10 +547,20 @@ pub async fn note_account(team: &str, account: u64) {
     if account == 0 || !hosted() || super::counter::seen_link(team, account) {
         return;
     }
+    // Off the event's path: the write runs on its own, within HOT_PATH.
     if let Some(rt) = super::runtime() {
-        if let Err(e) = super::counter::link_account(rt.table.as_ref(), team, account).await {
-            tracing::warn!(team_id = %team, error = %e, "GitHub account link not recorded");
-        }
+        let team = team.to_string();
+        tokio::spawn(async move {
+            let r = bounded(
+                "account link",
+                Ok(()),
+                super::counter::link_account(rt.table.as_ref(), &team, account),
+            )
+            .await;
+            if let Err(e) = r {
+                tracing::warn!(team_id = %team, error = %e, "GitHub account link not recorded");
+            }
+        });
     }
 }
 

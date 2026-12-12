@@ -88,6 +88,25 @@ pub fn repos_to_pause(repos: &[RepoUse], keep: &[RepoId], limit: usize) -> Vec<R
         .collect()
 }
 
+/// The billing table's item where the cancel dialog keeps the team's choice.
+pub const CANCEL_KEEP_SK: &str = "CANCELKEEP";
+
+/// The repositories the team chose to keep on in the cancel dialog (none
+/// when it didn't choose, or the item can't be read).
+pub async fn kept_at_cancel(table: &dyn super::store::Table, team: &str) -> Vec<RepoId> {
+    table
+        .get(team, CANCEL_KEEP_SK)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|i| i.get("repos").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .filter(|r| !r.trim().is_empty())
+        .collect()
+}
+
 impl DynamoPlanSide {
     async fn repos(&self, team: &str) -> Result<Vec<RepoUse>, String> {
         let mut out = Vec::new();
@@ -150,6 +169,16 @@ impl PlanSide for DynamoPlanSide {
     }
 
     async fn pause_repos(&self, team: &str, keep: Vec<RepoId>) -> Result<(), String> {
+        // None passed (the reconciler's downgrade): the ones chosen in the
+        // cancel dialog, when the team chose.
+        let keep = if keep.is_empty() {
+            match super::runtime() {
+                Some(rt) => kept_at_cancel(rt.table.as_ref(), team).await,
+                None => keep,
+            }
+        } else {
+            keep
+        };
         let repos = self.repos(team).await?;
         let off = repos_to_pause(&repos, &keep, self.free_repos().await);
         let now = Utc::now().to_rfc3339();
@@ -409,6 +438,32 @@ mod tests {
             vec!["acme/web"]
         );
         assert!(repos_to_pause(&repos[..2], &[], 2).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_keeps_what_the_cancel_dialog_chose() {
+        use crate::billing::store::{Cond, Memory, Table};
+        let t = Memory::new();
+        assert!(
+            kept_at_cancel(&t, "TEAM#a").await.is_empty(),
+            "nothing chosen"
+        );
+        let item = serde_json::json!({
+            "pk": "TEAM#a", "sk": CANCEL_KEEP_SK,
+            "repos": ["acme/web", "acme/infra"], "relay_installs": []
+        });
+        t.put(item.as_object().cloned().unwrap(), Cond::Any)
+            .await
+            .unwrap();
+        let keep = kept_at_cancel(&t, "TEAM#a").await;
+        assert_eq!(keep, vec!["acme/web", "acme/infra"]);
+        let repos = vec![
+            r("acme/web", true, "2026-12-01T00:00:00Z"),
+            r("acme/api", true, "2026-12-09T00:00:00Z"),
+            r("acme/infra", true, "2026-12-05T00:00:00Z"),
+        ];
+        // The most recent (acme/api) goes off: the team chose the others.
+        assert_eq!(repos_to_pause(&repos, &keep, 2), vec!["acme/api"]);
     }
 
     #[test]

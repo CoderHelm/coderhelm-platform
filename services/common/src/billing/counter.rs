@@ -342,9 +342,19 @@ pub async fn count_build(build_id: &str, started: Option<i64>, ended: Option<i64
         (Some(a), Some(b)) if b > a => (b - a) as u64,
         _ => return,
     };
-    if let Err(e) = c.add_build_seconds(&team, build_id, secs).await {
-        tracing::warn!(team_id = %team, build_id, error = %e, "build minutes not counted");
-    }
+    // Off the build's path: the count runs on its own, within HOT_PATH.
+    let (c, build_id) = (c.clone(), build_id.to_string());
+    tokio::spawn(async move {
+        let r = super::gate::bounded(
+            "build count",
+            Ok(()),
+            c.add_build_seconds(&team, &build_id, secs),
+        )
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(team_id = %team, build_id, error = %e, "build minutes not counted");
+        }
+    });
 }
 
 /// A build's once-only marker in `COUNTED#<team>`.
