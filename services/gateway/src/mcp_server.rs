@@ -36,6 +36,7 @@ use crate::mcp_oauth::{
 };
 use crate::models::Claims;
 use crate::permissions::{self, Access, Capability, Holder};
+use crate::routes::foryou_turns;
 use crate::routes::roles::{self, AuditEntry};
 use crate::AppState;
 
@@ -457,7 +458,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "for_you",
         title: "For you",
-        description: "The signed-in person's own page: what waits on them (questions to answer, reviews to give, their pull requests), their open sprint with how well each ticket fits CoderHelm, and CoderHelm's suggestions for them. Each ticket's details are one ticket_details call away (its key).",
+        description: "What the signed-in person should do next, in the order their For you page shows it. `next` is the one thing to do first, with why it is first and its action (a tool to call, such as for_you_give or for_you_nudge, or a link). Then the page's groups, one line per row with its action: Yours now (questions to answer, work that stopped, their own pull requests, reviews, security findings, with three or more findings as one row), Waiting on others (with for_you_nudge where a nudge can be sent) and With CoderHelm. Each thing appears once. Also the counts, the sentence under the page's title, and the folded sections (their sprint, reviews they could pick up, older and snoozed) in a line each. Each ticket's details are one ticket_details call away (its key).",
         write: false,
         handlers: &["foryou::get_for_you"],
         schema: || obj(json!({}), &[]),
@@ -1142,35 +1143,316 @@ fn details_line(key: &str) -> String {
     format!("Its description, acceptance criteria, comments, links, pull requests and runs: ticket_details with key {key}.")
 }
 
-/// Each ticket on a For you answer (anything with a Jira key and a title)
-/// gets the line that says its details are one call away.
-fn point_at_details(v: &mut Value) {
-    match v {
-        Value::Object(o) => {
-            let key = o
-                .get("key")
-                .and_then(Value::as_str)
-                .filter(|k| crate::routes::chat_work_tickets::valid_key(k))
-                .map(str::to_string);
-            if let Some(k) = key.filter(|_| o.contains_key("title")) {
-                o.insert("details".into(), json!(details_line(&k)));
-            }
-            for (_, x) in o.iter_mut() {
-                point_at_details(x);
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(point_at_details),
-        _ => {}
-    }
-}
-
 async fn for_you(api: &McpApi, c: &McpCaller) -> ToolResult {
     let mut v = call(api, c, Method::GET, "/api/foryou", None)
         .await
         .map_err(from_call)?;
-    point_at_details(&mut v);
-    v["ticket_details"] = json!("Every ticket's details are one call away: ticket_details with its key. How CoderHelm would do one is made only when asked: ticket_approach.");
-    Ok(v)
+    let now = chrono::Utc::now().timestamp_millis();
+    // The page orders itself; an answer kept from before it did gets the
+    // same order here, from the same code.
+    if !foryou_turns::has_order(&v) {
+        foryou_turns::attach(&mut v, now);
+    }
+    Ok(for_you_compact(&v, now))
+}
+
+/// A link on CoderHelm's dashboard made whole; a GitHub or Jira link as it is.
+fn whole_url(href: &str) -> String {
+    if href.starts_with('/') {
+        link(href)
+    } else {
+        href.to_string()
+    }
+}
+
+/// How long something has waited, in words.
+fn waited_words(since: &str, now: i64) -> String {
+    let Some(t) = chrono::DateTime::parse_from_rfc3339(since)
+        .ok()
+        .map(|d| d.timestamp_millis())
+    else {
+        return String::new();
+    };
+    let days = (now - t).max(0) / 86_400_000;
+    match days {
+        0 => "since today".into(),
+        1 => "for 1 day".into(),
+        n => format!("for {n} days"),
+    }
+}
+
+/// What to do about a row of the page: the tool that does it here, or the
+/// link the page's button opens.
+fn for_you_action(item: &Value) -> Value {
+    let on_it = item["on_it"].is_object();
+    let action = &item["action"];
+    let label = action["label"].as_str().unwrap_or("");
+    let ticket = item["ticket"].as_str().unwrap_or("");
+    if !on_it
+        && item["kind"] == "sprint_risk"
+        && !ticket.is_empty()
+        && label.to_ascii_lowercase().contains("give")
+    {
+        return json!({ "label": label, "tool": "for_you_give", "args": { "key": ticket } });
+    }
+    let (label, href) = if on_it {
+        (
+            "Open their fix",
+            item["on_it"]["href"].as_str().unwrap_or(""),
+        )
+    } else {
+        (label, action["href"].as_str().unwrap_or(""))
+    };
+    let href = if href.is_empty() {
+        item["href"].as_str().unwrap_or("")
+    } else {
+        href
+    };
+    if href.is_empty() {
+        return Value::Null;
+    }
+    json!({ "label": if label.is_empty() { "Open" } else { label }, "url": whole_url(href) })
+}
+
+/// An action in a few words: `for_you_give key=ACME-3`, or the link.
+fn action_words(a: &Value) -> String {
+    if let Some(tool) = a["tool"].as_str() {
+        let args: Vec<String> = a["args"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{k}={}",
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return format!(
+            "{}: {tool} {}",
+            a["label"].as_str().unwrap_or("Do it"),
+            args.join(" ")
+        );
+    }
+    match (a["label"].as_str(), a["url"].as_str()) {
+        (Some(l), Some(u)) => format!("{l}: {u}"),
+        _ => String::new(),
+    }
+}
+
+/// One row of the page in one line.
+fn need_line(item: &Value, more: usize, group: &str, now: i64) -> String {
+    let s = |k: &str| item[k].as_str().unwrap_or("");
+    let mut head = format!("{}: {}", group, s("title"));
+    let place: Vec<String> = [
+        s("label").to_string(),
+        s("where").to_string(),
+        waited_words(s("since"), now),
+    ]
+    .into_iter()
+    .filter(|x| !x.is_empty())
+    .collect();
+    if !place.is_empty() {
+        head.push_str(&format!(" ({})", place.join(", ")));
+    }
+    if more > 0 {
+        head.push_str(&format!(", and {more} like it"));
+    }
+    let act = action_words(&for_you_action(item));
+    if act.is_empty() {
+        head
+    } else {
+        format!("{head}. {act}")
+    }
+}
+
+/// The For you page as an app reads it: the one thing to do next with why
+/// and how, each group's rows one line each, the counts, and the folded
+/// sections in a line each. The order is the page's own (`foryou_turns`).
+pub fn for_you_compact(v: &Value, now: i64) -> Value {
+    let next = &v["next"];
+    let next_out = if next.is_object() {
+        let item = &next["item"];
+        let more = next["more"].as_array().map(Vec::len).unwrap_or(0);
+        json!({
+            "what": need_line(item, more, next["group_title"].as_str().unwrap_or(""), now),
+            "why": next["why"],
+            "detail": item["why"],
+            "action": for_you_action(item),
+            "ticket": item["ticket"],
+            "run_id": item["run_id"],
+        })
+    } else {
+        Value::Null
+    };
+    let mut groups = Vec::new();
+    for g in v["groups"].as_array().into_iter().flatten() {
+        let mut lines: Vec<String> = Vec::new();
+        match g["key"].as_str().unwrap_or("") {
+            "yours" => {
+                for r in g["items"].as_array().into_iter().flatten() {
+                    let more = r["more"].as_array().map(Vec::len).unwrap_or(0);
+                    lines.push(need_line(
+                        &r["item"],
+                        more,
+                        r["group_title"].as_str().unwrap_or(""),
+                        now,
+                    ));
+                }
+                for b in g["bundles"].as_array().into_iter().flatten() {
+                    let since = waited_words(b["since"].as_str().unwrap_or(""), now);
+                    lines.push(format!(
+                        "{}{}. {}: {}",
+                        b["title"].as_str().unwrap_or(""),
+                        if since.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (the oldest waiting {since})")
+                        },
+                        b["action"]["label"].as_str().unwrap_or("Open"),
+                        whole_url(b["action"]["href"].as_str().unwrap_or("/security")),
+                    ));
+                }
+            }
+            "waiting" => {
+                for s in g["summaries"].as_array().into_iter().flatten() {
+                    lines.push(format!(
+                        "{} See them: {}",
+                        s["text"].as_str().unwrap_or(""),
+                        whole_url(s["href"].as_str().unwrap_or(""))
+                    ));
+                }
+                for w in g["items"].as_array().into_iter().flatten() {
+                    let next = &w["next"];
+                    let who = match (next["who"].as_str(), next["turn"].as_str()) {
+                        (Some(x), _) if !x.is_empty() => format!("@{x}"),
+                        (_, Some("coderhelm")) => "CoderHelm".into(),
+                        (_, Some("machines")) => "checks".into(),
+                        _ => "someone".into(),
+                    };
+                    let sent = &w["nudge"]["sent"];
+                    let to = if w["nudge"].is_object() {
+                        &w["nudge"]["to"]
+                    } else {
+                        &next["who"]
+                    };
+                    let act = if sent.is_object() {
+                        format!(
+                            "Nudged @{} already (one a day).",
+                            sent["to"].as_str().unwrap_or("")
+                        )
+                    } else if to.as_str().is_some_and(|t| !t.is_empty()) && w["pr"].is_object() {
+                        format!(
+                            "Nudge @{}: for_you_nudge pr_url={}",
+                            to.as_str().unwrap_or(""),
+                            w["href"].as_str().unwrap_or("")
+                        )
+                    } else {
+                        format!("Open: {}", w["href"].as_str().unwrap_or(""))
+                    };
+                    let waited = waited_words(w["since"].as_str().unwrap_or(""), now);
+                    lines.push(format!(
+                        "{} ({}) on {who}, {}{}. {act}",
+                        w["title"].as_str().unwrap_or(""),
+                        w["where"].as_str().unwrap_or(""),
+                        next["what"].as_str().unwrap_or(""),
+                        if waited.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {waited}")
+                        },
+                    ));
+                }
+            }
+            _ => {
+                for at in g["items"].as_array().into_iter().flatten() {
+                    if at["kind"] == "run" {
+                        let w = &at["work"];
+                        let now_words = w["waiting_for"]["what"]
+                            .as_str()
+                            .map(|x| format!("Waiting for {x}"))
+                            .or_else(|| {
+                                w["stage_label"]
+                                    .as_str()
+                                    .filter(|x| !x.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| w["stage"].as_str().unwrap_or("").to_string());
+                        let place: Vec<&str> = [
+                            w["ticket"].as_str().unwrap_or(""),
+                            w["repo"].as_str().unwrap_or(""),
+                        ]
+                        .into_iter()
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                        lines.push(format!(
+                            "{} ({}): {now_words}. Open the run: {}",
+                            w["title"].as_str().unwrap_or(""),
+                            place.join(" \u{b7} "),
+                            whole_url(w["href"].as_str().unwrap_or("")),
+                        ));
+                    } else {
+                        let w = &at["item"];
+                        lines.push(format!(
+                            "{} ({}): {}. Open: {}",
+                            w["title"].as_str().unwrap_or(""),
+                            w["where"].as_str().unwrap_or(""),
+                            w["next"]["what"]
+                                .as_str()
+                                .filter(|x| !x.is_empty())
+                                .unwrap_or("CoderHelm has it"),
+                            w["href"].as_str().unwrap_or(""),
+                        ));
+                    }
+                }
+            }
+        }
+        groups.push(json!({ "title": g["title"], "count": g["count"], "lines": lines }));
+    }
+    let folded: Vec<String> = v["folded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let line = format!(
+                "{}: {}",
+                f["title"].as_str().unwrap_or(""),
+                f["summary"].as_str().unwrap_or("")
+            );
+            if f["key"] == "sprint" && f["count"].as_u64().unwrap_or(0) > 0 {
+                format!("{line}. Give one with for_you_give")
+            } else {
+                line
+            }
+        })
+        .collect();
+    // The tickets CoderHelm suggests taking, so a give is one call away.
+    let can_give: Vec<String> = v["suggestions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["kind"] == "give")
+        .filter_map(|s| {
+            s["target"]
+                .as_str()?
+                .strip_prefix("ticket:")
+                .map(|k| format!("for_you_give key={k}"))
+        })
+        .collect();
+    json!({
+        "status": v["counts"]["status"],
+        "next": next_out,
+        "groups": groups,
+        "counts": { "needs": v["counts"]["needs"], "waiting": v["counts"]["waiting"], "working": v["counts"]["working"] },
+        "folded": folded,
+        "can_give": can_give,
+        "page": link("/foryou"),
+        "ticket_details": "A ticket's details are one call away: ticket_details with its key. How CoderHelm would do one is made only when asked: ticket_approach.",
+    })
 }
 
 async fn ticket_details(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
@@ -2203,6 +2485,97 @@ mod tests {
                 "{h} has no tool"
             );
         }
+    }
+
+    #[test]
+    fn for_you_answers_the_next_thing_with_its_why_and_action_then_one_line_a_row() {
+        // Invented: a paused run, a review, a pull request waiting on @mara,
+        // a sprint ticket at risk CoderHelm could take, a run at work.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-03-02T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut page = json!({
+            "needs": {
+                "fix": [{ "key": "risk:ACME-4", "kind": "sprint_risk", "label": "At risk", "where": "ACME-4", "title": "Show the order total", "why": "", "since": "2026-02-27T12:00:00Z", "ticket": "ACME-4", "action": { "label": "Give to CoderHelm", "href": "/foryou" } }],
+                "reviews": [{ "key": "pr:acme/web#7", "kind": "review", "label": "Review", "where": "acme/web#7", "title": "Add a cache", "why": "", "since": "2026-03-01T12:00:00Z", "pr": { "repo": "acme/web", "number": 7 }, "action": { "label": "Review", "href": "https://github.com/acme/web/pull/7" } }],
+                "suggested_reviews": [], "returned": [], "asks": []
+            },
+            "working": [
+                { "run_id": "r1", "ticket": "ACME-1", "repo": "acme/web", "title": "Rename the coupon tables", "waiting_on_you": true, "pr": null, "href": "/runs/detail?id=r1" },
+                { "run_id": "r2", "ticket": "ACME-2", "repo": "acme/api", "title": "Speed up search", "stage": "coding", "stage_label": "Coding", "waiting_on_you": false, "pr": null, "href": "/runs/detail?id=r2" }
+            ],
+            "waiting": [{ "key": "pr:acme/web#9", "where": "acme/web#9", "title": "Retry webhooks", "next": { "who": "mara", "what": "review", "turn": "reviewer" }, "since": "2026-02-28T12:00:00Z", "href": "https://github.com/acme/web/pull/9", "pr": { "repo": "acme/web", "number": 9 }, "nudge": { "to": "mara", "sent": null } }],
+            "later": [],
+            "sprint": { "state": "ok", "meta": null, "tickets": [{ "key": "ACME-4", "title": "Show the order total", "status_category": "new" }] },
+            "suggestions": [{ "key": "give:ACME-4", "kind": "give", "target": "ticket:ACME-4" }],
+        });
+        foryou_turns::attach(&mut page, now);
+        let out = for_you_compact(&page, now);
+        assert_eq!(
+            out["status"],
+            "3 things need you \u{b7} 1 waits on others \u{b7} 1 with CoderHelm."
+        );
+        // The paused run is first, with why and how.
+        assert_eq!(
+            out["next"]["why"],
+            "First because CoderHelm has stopped until you answer"
+        );
+        assert!(out["next"]["what"]
+            .as_str()
+            .unwrap()
+            .starts_with("Answer CoderHelm: Rename the coupon tables"));
+        assert!(out["next"]["action"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/foryou/answer?run=r1"));
+        let groups = out["groups"].as_array().unwrap();
+        let titles: Vec<&str> = groups
+            .iter()
+            .map(|g| g["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Yours now", "Waiting on others", "With CoderHelm"]);
+        let yours = groups[0]["lines"].as_array().unwrap();
+        assert_eq!(yours.len(), 2);
+        assert!(
+            yours[0]
+                .as_str()
+                .unwrap()
+                .starts_with("Get things moving again: Show the order total"),
+            "{yours:?}"
+        );
+        assert!(
+            yours[0]
+                .as_str()
+                .unwrap()
+                .ends_with("Give to CoderHelm: for_you_give key=ACME-4"),
+            "{yours:?}"
+        );
+        assert!(yours[1]
+            .as_str()
+            .unwrap()
+            .contains("Review: https://github.com/acme/web/pull/7"));
+        let waiting = groups[1]["lines"][0].as_str().unwrap();
+        assert!(
+            waiting.contains("on @mara, review, for 2 days"),
+            "{waiting}"
+        );
+        assert!(
+            waiting.ends_with("for_you_nudge pr_url=https://github.com/acme/web/pull/9"),
+            "{waiting}"
+        );
+        assert!(groups[2]["lines"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Speed up search (ACME-2 \u{b7} acme/api): Coding."));
+        assert_eq!(
+            out["counts"],
+            json!({ "needs": 3, "waiting": 1, "working": 1 })
+        );
+        assert_eq!(
+            out["folded"][0],
+            "Your sprint: 1 open \u{b7} CoderHelm can take 1. Give one with for_you_give"
+        );
+        assert_eq!(out["can_give"], json!(["for_you_give key=ACME-4"]));
     }
 
     #[test]
