@@ -754,12 +754,57 @@ pub async fn rearm(
     Ok(RearmOutcome::NotStopped)
 }
 
-/// The PR was merged or closed while a person's stop held (no loop runs to
-/// notice it): record that, so the dashboard doesn't show it stopped forever.
-/// The stop itself is kept, so a reopened PR is still stopped. Only touches
-/// a stopped record.
+// ─── A pull request that closed, and the sync with GitHub ───────────────────
+
+/// The chain id a closed pull request's record holds: no tick carries it, so
+/// every chain still running on the record reads itself superseded and
+/// stops, and only a new arming (a reopened pull request's next review)
+/// starts again.
+pub const CLOSED_CHAIN: &str = "closed";
+
+/// Pure: what a closed pull request's gate records, from GitHub's pull
+/// request (a `pull_request` event's or a read of it): `None` while it is
+/// open (or the answer names no state), else whether it merged and who
+/// merged it. A merge by anyone records `merged` (by hand, by the merge
+/// queue or by the gate), so the dashboard never says "closed without
+/// merging" of a merged pull request.
+pub fn closed_outcome(pr: &serde_json::Value) -> Option<(bool, String)> {
+    match pr["state"].as_str() {
+        Some("closed") => {}
+        _ => return None,
+    }
+    let merged = pr["merged"].as_bool() == Some(true) || pr["merged_at"].as_str().is_some();
+    let by = if merged {
+        pr["merged_by"]["login"].as_str().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    Some((merged, by))
+}
+
+/// The update [`finish_closed`] makes.
+pub const CLOSED_UPDATE: &str = "SET #st = :st, updated_at = :t, chain_id = :closed, \
+     merged_by = :by, closed_at = :now REMOVE waiting_since";
+
+/// Pure: the condition [`finish_closed`] writes under. Only an existing
+/// record (a pull request the gate never armed on gets none), and a merged
+/// one is never turned back into closed.
+pub fn closed_condition(merged: bool) -> &'static str {
+    if merged {
+        "attribute_exists(sk)"
+    } else {
+        "attribute_exists(sk) AND #st <> :merged"
+    }
+}
+
+/// The pull request merged or closed: its gate record says so, whatever it
+/// waited on (CI, approvals, a stop, a conflict). A merge by a person or the
+/// merge queue sends no event the gate itself waits for, so without this a
+/// gate that was waiting stayed "waiting" (and "auto-merge armed") until the
+/// record expired. Every chain still running on the record is superseded
+/// ([`CLOSED_CHAIN`]). A stop is kept as it was. True when written.
 #[allow(clippy::too_many_arguments)]
-pub async fn finish_stopped(
+pub async fn finish_closed(
     dynamo: &DynamoClient,
     table: &str,
     team_id: &str,
@@ -767,24 +812,250 @@ pub async fn finish_stopped(
     repo: &str,
     pr: u64,
     merged: bool,
-) -> Result<(), BoxError> {
-    let res = dynamo
+    merged_by: &str,
+) -> Result<bool, BoxError> {
+    if pr == 0 || owner.is_empty() || repo.is_empty() {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now();
+    let mut req = dynamo
         .update_item()
         .table_name(table)
         .key("pk", s(team_id))
         .key("sk", s(&record_sk(owner, repo, pr)))
-        .update_expression("SET #st = :st, updated_at = :t")
-        .condition_expression("attribute_exists(stopped_by)")
+        .update_expression(CLOSED_UPDATE)
+        .condition_expression(closed_condition(merged))
         .expression_attribute_names("#st", "state")
         .expression_attribute_values(":st", s(if merged { STATE_MERGED } else { STATE_CLOSED }))
-        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await;
-    match res {
+        .expression_attribute_values(":t", s(&now.to_rfc3339()))
+        .expression_attribute_values(":closed", s(CLOSED_CHAIN))
+        .expression_attribute_values(":by", s(merged_by))
+        .expression_attribute_values(":now", n(now.timestamp()));
+    if !merged {
+        req = req.expression_attribute_values(":merged", s(STATE_MERGED));
+    }
+    match req.send().await {
+        Ok(_) => Ok(true),
+        Err(e) if conditional_failed(&e) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The sync looks only at a gate nothing has touched for this long: a live
+/// chain polls on its own well inside it ([`LIVE_CHAIN_SECS`]).
+pub const SYNC_IDLE_SECS: i64 = 5 * 60;
+/// One gate is read from GitHub at most once in this long.
+pub const SYNC_EVERY_SECS: i64 = 9 * 60;
+/// Most gates one sweep reads (least recently synced first); the rest wait
+/// for the next sweep.
+pub const SYNC_MAX_LOOKS: usize = 120;
+/// The team's record of its last sync (`at`, epoch seconds): when the
+/// reviewer page's waiting list was last read against GitHub.
+pub const SYNC_SK: &str = "MERGEGATESYNC";
+
+/// Pure: does the sync read this gate's pull request from GitHub? Every gate
+/// not finished (a stop and a conflict too: their pull request can merge),
+/// idle for [`SYNC_IDLE_SECS`], and not read in the last
+/// [`SYNC_EVERY_SECS`].
+pub fn sync_looks(record_state: &str, idle_secs: i64, synced_at: Option<i64>, now: i64) -> bool {
+    !is_final(record_state)
+        && idle_secs >= SYNC_IDLE_SECS
+        && synced_at.is_none_or(|t| now - t >= SYNC_EVERY_SECS)
+}
+
+/// The head's checks as the sync last read them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiNow {
+    /// Names still running, and names that failed.
+    pub pending: Vec<String>,
+    pub failing: Vec<String>,
+}
+
+impl CiNow {
+    /// "failing", "running" or "green".
+    pub fn state(&self) -> &'static str {
+        if !self.failing.is_empty() {
+            "failing"
+        } else if !self.pending.is_empty() {
+            "running"
+        } else {
+            "green"
+        }
+    }
+
+    /// The checklist line it stands for, worded as the gate's status
+    /// comment words it (`CI failing: build, e2e`).
+    pub fn line(&self) -> ChecklistLine {
+        match self.state() {
+            "failing" => ChecklistLine {
+                mark: "blocked",
+                text: format!("CI failing: {}", self.failing.join(", ")),
+            },
+            "running" => ChecklistLine {
+                mark: "waiting",
+                text: format!("CI running: {}", self.pending.join(", ")),
+            },
+            _ => ChecklistLine {
+                mark: "done",
+                text: "CI green".to_string(),
+            },
+        }
+    }
+}
+
+/// Pure: the checklist the dashboard shows. The gate's own (from its status
+/// comment) as it is, except its CI line when the sync read the same head's
+/// checks after the gate last wrote: then that line is what GitHub says now
+/// (a check that was running or failing and passed since, with no event
+/// that woke the gate).
+pub fn checklist_now(
+    status_body: &str,
+    gate_head: &str,
+    gate_written_at: i64,
+    ci: Option<(&str, i64, &CiNow)>,
+) -> Vec<ChecklistLine> {
+    let mut lines = checklist(status_body);
+    let Some((ci_head, read_at, now)) = ci else {
+        return lines;
+    };
+    if ci_head != gate_head || ci_head.is_empty() || read_at < gate_written_at {
+        return lines;
+    }
+    let fresh = now.line();
+    match lines.iter_mut().find(|l| l.text.starts_with("CI ")) {
+        Some(l) => *l = fresh,
+        None => lines.push(fresh),
+    }
+    lines
+}
+
+/// Pure: what the gate's own checklist says of CI ("failing", "running",
+/// "green"), or "" when it has no CI line.
+pub fn gate_ci_state(status_body: &str) -> &'static str {
+    match checklist(status_body)
+        .iter()
+        .find(|l| l.text.starts_with("CI "))
+        .map(|l| l.mark)
+    {
+        Some("blocked") => "failing",
+        Some("waiting") => "running",
+        Some("done") => "green",
+        _ => "",
+    }
+}
+
+/// Pure: should the sync wake the gate because CI on its head moved since
+/// the gate last looked (a check event it never got)? Only a gate that
+/// waits on CI, and only when its own CI line says something else.
+pub fn sync_wakes(record_state: &str, gate_ci: &str, now: &CiNow) -> bool {
+    wakes_on_ci(record_state) && !gate_ci.is_empty() && gate_ci != now.state()
+}
+
+/// Claim of the sync's one wake for a head and a CI state.
+pub fn sync_claim_sk(owner: &str, repo: &str, pr: u64, head: &str, ci: &str) -> String {
+    format!("MERGEGATESYNCWAKE#{owner}/{repo}#{pr:06}#{head}#{ci}")
+}
+
+/// Pure: the sync's last CI read on a gate record (`ci_head`, `ci_read_at`,
+/// `ci_pending`, `ci_failing`), if any.
+pub fn ci_now(item: &HashMap<String, AttributeValue>) -> Option<(String, i64, CiNow)> {
+    let head = item.get("ci_head").and_then(|v| v.as_s().ok())?.clone();
+    let at = item
+        .get("ci_read_at")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())?;
+    let list = |k: &str| -> Vec<String> {
+        item.get(k)
+            .and_then(|v| v.as_l().ok())
+            .map(|l| l.iter().filter_map(|v| v.as_s().ok().cloned()).collect())
+            .unwrap_or_default()
+    };
+    Some((
+        head,
+        at,
+        CiNow {
+            pending: list("ci_pending"),
+            failing: list("ci_failing"),
+        },
+    ))
+}
+
+/// The sync read this gate's pull request (open) at `now`: write when, and
+/// the head's checks when they were read. Never touches the gate's own
+/// state, chain or `updated_at`, so it never makes a gate look busy.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_synced(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    now: i64,
+    ci: Option<(&str, &CiNow)>,
+) -> Result<(), BoxError> {
+    let list = |v: &[String]| AttributeValue::L(v.iter().map(|x| s(x)).collect());
+    let mut req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(team_id))
+        .key("sk", s(&record_sk(owner, repo, pr)))
+        .condition_expression("attribute_exists(sk)")
+        .expression_attribute_values(":now", n(now));
+    req = match ci {
+        Some((head, c)) => req
+            .update_expression(
+                "SET synced_at = :now, ci_head = :h, ci_read_at = :now, \
+                 ci_pending = :p, ci_failing = :f",
+            )
+            .expression_attribute_values(":h", s(head))
+            .expression_attribute_values(":p", list(&c.pending))
+            .expression_attribute_values(":f", list(&c.failing)),
+        None => req.update_expression("SET synced_at = :now"),
+    };
+    match req.send().await {
         Ok(_) => Ok(()),
         Err(e) if conditional_failed(&e) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// When the team's gates were last read against GitHub (epoch seconds), and
+/// how many that sync read and found closed.
+pub async fn mark_team_synced(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    now: i64,
+    looked: usize,
+    closed: usize,
+) -> Result<(), BoxError> {
+    dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(team_id))
+        .key("sk", s(SYNC_SK))
+        .update_expression("SET #at = :at, looked = :l, closed = :c")
+        .expression_attribute_names("#at", "at")
+        .expression_attribute_values(":at", n(now))
+        .expression_attribute_values(":l", n(looked as i64))
+        .expression_attribute_values(":c", n(closed as i64))
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// When the team's gates were last read against GitHub (`None`: never).
+pub async fn team_synced_at(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+) -> Result<Option<i64>, BoxError> {
+    Ok(read(dynamo, table, team_id, SYNC_SK)
+        .await?
+        .get("at")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok()))
 }
 
 /// CoderHelm's own latest verdict (`APPROVE` / `REQUEST_CHANGES`) recorded
