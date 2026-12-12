@@ -83,6 +83,14 @@ fn mail() -> Option<Arc<dyn MailSide>> {
         .clone()
 }
 
+/// The billing emails (task 5) are the mail part.
+#[async_trait::async_trait]
+impl MailSide for super::mail::BillingMail {
+    async fn send(&self, template: Template, team: &str, key: &str) -> Result<(), String> {
+        super::mail::BillingMail::send(self, template, team, key).await
+    }
+}
+
 /// Every part, behind the one trait the outbox drains through.
 pub struct ComposedEffects {
     pub plan: Arc<dyn PlanSide>,
@@ -171,6 +179,12 @@ mod tests {
         async fn send(&self, template: Template, team: &str, key: &str) -> Result<(), String> {
             self.push(format!("send:{}:{team}:{key}", template.as_str()))
         }
+    }
+
+    #[test]
+    fn the_billing_emails_are_a_mail_part() {
+        fn is_mail_side<T: MailSide>() {}
+        is_mail_side::<crate::billing::mail::BillingMail>();
     }
 
     // One test owns the process-wide slots, so the two halves run in order.

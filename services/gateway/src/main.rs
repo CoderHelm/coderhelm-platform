@@ -131,6 +131,16 @@ async fn main() -> Result<(), Error> {
                 settings_table: config.settings_table_name.clone(),
             }),
         )));
+        // The billing emails (rendered on the hosted deployment only).
+        common::billing::compose::set_mail(Arc::new(common::billing::mail::BillingMail {
+            dynamo: dynamo.clone(),
+            ses: ses.clone(),
+            main_table: config.table_name.clone(),
+            users_table: config.users_table_name.clone(),
+            settings_table: config.settings_table_name.clone(),
+            from: config.ses_from_address.clone(),
+            install_admins: None,
+        }));
     }
     // A hosted team's model key is sealed with the secrets key.
     common::model_key_seal::set_kms(kms.clone(), &config.secrets_key_id);
