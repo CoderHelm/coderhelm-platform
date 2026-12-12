@@ -1036,6 +1036,10 @@ pub struct Ctx<'a> {
     pub e2e: E2e,
     /// Tries GitHub refused so far.
     pub attempt: u32,
+    /// The run's own completion decides (`resume::mark_pr_ready`): the run
+    /// ends right after, so no fix round runs on its own review's findings
+    /// (`own_review::run_ended`).
+    pub finishing: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -1059,6 +1063,7 @@ impl<'a> Ctx<'a> {
             proven: false,
             e2e: E2e::None,
             attempt: 0,
+            finishing: false,
         }
     }
 }
@@ -1797,6 +1802,23 @@ async fn fix_own_findings(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
     if !wants_own_round(f) {
         return;
     }
+    // A run that ended runs no round: its own review's findings never hold
+    // its pull request a draft. They become review notes and its reviewer
+    // and the people on it decide. A finished run's pull request once stayed
+    // a draft for hours on "CoderHelm is fixing 1 finding" while no round
+    // ran, each sweep sending the run back to a review that never came.
+    let status = if run_id.is_empty() {
+        String::new()
+    } else {
+        run_hold(ctx.state, ctx.team_id, run_id)
+            .await
+            .map(|(s, _)| s)
+            .unwrap_or_default()
+    };
+    if super::own_review::run_ended(&status, ctx.finishing) {
+        settle_own_as_notes(ctx, run_id, f).await;
+        return;
+    }
     let items = super::own_review::listed(&f.body);
     match super::resume::queue_own_review_round(
         ctx.state,
@@ -1816,16 +1838,17 @@ async fn fix_own_findings(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
             info!(pr = ctx.pr, run_id, why = %why, "No fix round for the own review's findings this moment; the next look takes them");
             f.own_fixing = true;
         }
-        // CoderHelm's own limit: never deferred and never a person's hold.
-        // The draft waits on CoderHelm (alerted), never marked ready over it.
+        // CoderHelm's own limit (alerted): no round runs, so nothing is
+        // promised. Never a person's hold and never a wait on a round that
+        // won't come: the findings are review notes and its reviewer decides.
         super::resume::OwnRound::Own(lines) => {
             info!(
                 pr = ctx.pr,
                 run_id,
                 open = lines.len(),
-                "CoderHelm's own limit on its review's findings: the draft stays CoderHelm's wait"
+                "CoderHelm's own limit on its review's findings: listed as review notes"
             );
-            f.own_fixing = true;
+            settle_own_as_notes(ctx, run_id, f).await;
         }
         super::resume::OwnRound::Defer(lines) => {
             let lines = lines.into_lines();
@@ -1860,6 +1883,51 @@ async fn fix_own_findings(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
             }
         }
     }
+}
+
+/// CoderHelm's own open review findings on a run that ended, or that its
+/// own rounds can't finish: moved from "Open review findings" (which holds
+/// the draft) to "Review notes" (which holds nothing), saved on the pull
+/// request and said on the run. Nothing is promised and nothing waits on a
+/// round. When the description can't be saved, the facts are left as they
+/// were and the next decision tries again.
+async fn settle_own_as_notes(ctx: &Ctx<'_>, run_id: &str, f: &mut Facts) {
+    let items = super::own_review::listed(&f.body);
+    let body = super::own_review::settle_as_notes(&f.body, super::own_review::ENDED_WHY);
+    if body == f.body {
+        return;
+    }
+    match crate::passes::description::save(ctx.github, ctx.owner, ctx.repo, ctx.pr, &body).await {
+        Ok(_) => {
+            info!(
+                pr = ctx.pr,
+                run_id,
+                notes = items.len(),
+                "Own review findings of an ended run listed as review notes"
+            );
+            if !run_id.is_empty() {
+                super::add_progress_note(ctx.state, ctx.team_id, run_id, &ended_note(items.len()))
+                    .await;
+            }
+            f.body = body;
+        }
+        Err(e) => {
+            warn!(pr = ctx.pr, run_id, error = %e, "Could not list the own review's findings as review notes; the next decision tries again")
+        }
+    }
+}
+
+/// What the run says when its own review's findings become review notes.
+pub fn ended_note(n: usize) -> String {
+    let what = if n == 1 {
+        "1 finding from CoderHelm's review is".to_string()
+    } else {
+        format!("{n} findings from CoderHelm's review are")
+    };
+    format!(
+        "{what} listed on the pull request as review notes: {}.",
+        super::own_review::ENDED_WHY
+    )
 }
 
 /// Whether the decision needs the repository's CI on the head: CoderHelm's

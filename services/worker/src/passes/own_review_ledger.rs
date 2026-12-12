@@ -482,6 +482,32 @@ impl Ledger {
         });
     }
 
+    /// The round's change was refused because it undoes an earlier review
+    /// fix (`round_agree::UNDO_MARK`): two reviews asked for opposite
+    /// changes. The findings it took are kept open for the people on the
+    /// pull request ([`Settled::KeptOpen`]), never another round that flips
+    /// the code back. Returns how many were.
+    pub fn keep_undoing_open(&mut self) -> usize {
+        let taken: Vec<String> = self
+            .last
+            .as_ref()
+            .map(|l| l.taken.clone())
+            .unwrap_or_default();
+        let mut n = 0;
+        for t in self
+            .findings
+            .iter_mut()
+            .filter(|t| t.settled.is_none())
+            .filter(|t| taken.iter().any(|x| same_finding(x, &t.item)))
+        {
+            t.settled = Some(Settled::KeptOpen {
+                why: UNDO_WHY.to_string(),
+            });
+            n += 1;
+        }
+        n
+    }
+
     /// The round ended: what it met and its own account.
     pub fn end_round(&mut self, blocked: Vec<Blocker>, account: &str) {
         let last = self.last.get_or_insert_with(LastRound::default);
@@ -1010,6 +1036,10 @@ pub fn typed_settle(
     lines.extend(kept.iter().map(|(i, why)| kept_line(i, why)));
     Ok(lines)
 }
+
+/// Why a finding whose fix would undo an earlier review fix is kept open.
+pub const UNDO_WHY: &str = "fixing it would undo an earlier review fix: two reviews asked for \
+     opposite changes, so the people on the pull request decide";
 
 /// The pull request's line for a finding kept open ([`Settled::KeptOpen`]).
 pub fn kept_line(item: &str, why: &str) -> String {
