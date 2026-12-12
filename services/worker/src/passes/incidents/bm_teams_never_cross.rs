@@ -409,6 +409,7 @@ const CACHES: &[(&str, &str)] = &[
         "team id from the signed-in claims: one slot per team holds only that team's own map",
     ),
     ("common/src/billing/entitlements.rs::C", "team id; holds only that team's own plan, limits and usage"),
+    ("gateway/src/routes/billing/ctx.rs::CACHE", "Stripe Price id; holds only the public price of a plan, the same for every team"),
     ("worker/src/passes/run_guard.rs::REENTRY", "run id (a ULID)"),
     ("worker/src/passes/stop_gate.rs::DIAGNOSES", "run id (a ULID)"),
 ];
