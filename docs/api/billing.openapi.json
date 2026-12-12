@@ -1413,6 +1413,14 @@
         "properties": {
           "interval": {
             "$ref": "#/components/schemas/Interval"
+          },
+          "expected_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Monthly to annual (charged now): the preview's `today`, checked\nagainst Stripe's before anything changes (409 `total_changed`)."
           }
         }
       },

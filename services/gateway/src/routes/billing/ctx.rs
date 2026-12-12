@@ -187,6 +187,29 @@ impl Directory for LiveDirectory {
         Ok(out)
     }
 
+    async fn repos(&self, team: &str) -> Vec<String> {
+        let r = self
+            .state
+            .dynamo
+            .query()
+            .table_name(&self.state.config.repos_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
+            .expression_attribute_values(
+                ":pk",
+                aws_sdk_dynamodb::types::AttributeValue::S(team.into()),
+            )
+            .expression_attribute_values(
+                ":prefix",
+                aws_sdk_dynamodb::types::AttributeValue::S("REPO#".into()),
+            )
+            .send()
+            .await;
+        match r {
+            Ok(out) => out.items().iter().map(|i| attr(i, "sk")).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     async fn active_repos(&self, team: &str) -> u64 {
         let r = self
             .state
@@ -231,14 +254,14 @@ impl Directory for LiveDirectory {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
         if !r.status().is_success() {
             return Err(format!("file answered {}", r.status()));
         }
         r.bytes()
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.without_url().to_string())
     }
 
     async fn put_private(

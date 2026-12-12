@@ -848,7 +848,13 @@ impl Routes for BillingRoutes {
 
     async fn change_interval(&self, s: &Scenario, i: &str) -> Value {
         let ctx = route_ctx(s);
-        let out = answer(routes::team::interval(&ctx, &owner(s), &key(), interval(i)).await);
+        // The total the preview showed, as the dashboard sends it.
+        let expected = routes::team::interval_preview(&ctx, &owner(s), interval(i))
+            .await
+            .ok()
+            .map(|p| p.today);
+        let out =
+            answer(routes::team::interval(&ctx, &owner(s), &key(), interval(i), expected).await);
         s.settle().await;
         out
     }

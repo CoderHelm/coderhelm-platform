@@ -452,10 +452,28 @@ pub async fn preview(
             .add("customer_details[tax_ids][0][type]", t.kind.clone())
             .add("customer_details[tax_ids][0][value]", t.value.clone());
     }
-    let key = IdemKey::client("preview", &caller.team, "preview", &p);
-    let c = ctx.stripe.team(&row)?;
-    let v: Value = c.post("/v1/invoices/create_preview", p, key).await?;
+    // The team's own customer when it has one: its balance, tax ids and
+    // exemption shape the total, as they will on the real invoice.
+    if let Some(cus) = row.stripe_customer_id.as_deref() {
+        p = p.add("customer", cus);
+    }
+    let v = create_preview(ctx, &row, p).await?;
     Ok(preview_from(&v, then_for(ctx, req.interval).await?))
+}
+
+/// `invoices.create_preview`, with no idempotency key: a preview is a read,
+/// and a key would replay an old answer for a day.
+async fn create_preview(ctx: &Ctx, row: &BillingRow, p: Params) -> Result<Value, ApiError> {
+    ctx.stripe.team(row)?;
+    Ok(ctx
+        .stripe
+        .call(crate::billing::stripe::Request {
+            method: crate::billing::stripe::Method::Post,
+            path: "/v1/invoices/create_preview".into(),
+            params: p,
+            idempotency_key: None,
+        })
+        .await?)
 }
 
 // ── Customer ────────────────────────────────────────────────────────────────
@@ -751,25 +769,55 @@ pub async fn subscribe(
         return Err(vat_required());
     }
     let attempts = note_attempt(ctx, team).await?;
-    take_lease(ctx, team, caller).await?;
-    let out = subscribe_leased(ctx, caller, client_key, &req, &country, attempts, clock).await;
-    if out.is_err() {
-        release_lease(ctx, team, caller).await;
+    take_lease(ctx, team, caller, client_key).await?;
+    let attempt = Attempt {
+        client_key,
+        country: &country,
+        attempts,
+        clock,
+    };
+    let mut stripe_has_it = false;
+    let out = subscribe_leased(ctx, caller, &req, attempt, &mut stripe_has_it).await;
+    // Once Stripe holds a live attempt, the lease stays until the attempt
+    // ends (T2, T3, an abandon or 30 minutes): never a second subscription.
+    if out.is_err() && !stripe_has_it {
+        release_lease(ctx, team, Some(client_key)).await;
     }
     out
+}
+
+/// What one subscribe attempt carries.
+struct Attempt<'a> {
+    client_key: &'a str,
+    country: &'a str,
+    attempts: Vec<String>,
+    clock: Option<&'a str>,
+}
+
+fn total_changed(due: i64) -> ApiError {
+    ApiError::new(
+        409,
+        "total_changed",
+        format!(
+            "The total changed to ${}.{:02} because of your address. Check it and pay again.",
+            due / 100,
+            due % 100
+        ),
+    )
+    .with(json!({ "total": due }))
 }
 
 async fn subscribe_leased(
     ctx: &Ctx,
     caller: &Caller,
-    client_key: &str,
     req: &SubscribeRequest,
-    country: &str,
-    attempts: Vec<String>,
-    clock: Option<&str>,
+    attempt: Attempt<'_>,
+    stripe_has_it: &mut bool,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
-    let row = ensure_customer(ctx, team, clock).await?;
+    let client_key = attempt.client_key;
+    let attempts = attempt.attempts;
+    let row = ensure_customer(ctx, team, attempt.clock).await?;
     set_details(
         ctx,
         &row,
@@ -782,7 +830,7 @@ async fn subscribe_leased(
     if let Some(t) = req.tax_id.as_ref() {
         add_tax_id(ctx, &row, client_key, t).await?;
     }
-    if needs_vat(country) {
+    if needs_vat(attempt.country) {
         if let Err(e) = vat_gate(ctx, &row).await {
             reconcile(ctx, team, "subscribe").await?;
             return Err(e);
@@ -791,7 +839,6 @@ async fn subscribe_leased(
     let c = ctx.stripe.team(&row)?;
     let cus = row.stripe_customer_id.clone().unwrap_or_default();
     let fingerprint = checkout_fingerprint(req);
-    let saved_card = req.payment_method.is_some();
     if let Some(pm) = req.payment_method.as_deref() {
         let cards = c.list_payment_methods(&cus).await?;
         if !cards.iter().any(|p| p.id == pm) {
@@ -826,6 +873,7 @@ async fn subscribe_leased(
         let sub: Value = c
             .post(&format!("/v1/subscriptions/{sub_id}"), p, key)
             .await?;
+        *stripe_has_it = true;
         reconcile(ctx, team, "subscribe").await?;
         effects(ctx, team, vec![audit("subscribe_started", client_key)]).await;
         let answer = if sub.get("pending_update").is_some_and(|v| !v.is_null()) {
@@ -834,13 +882,15 @@ async fn subscribe_leased(
                 kind: "payment".into(),
             }
         } else {
+            release_lease(ctx, team, Some(client_key)).await;
             SubscribeResponse::Active
         };
-        release_lease(ctx, team, caller).await;
         return ok(serde_json::to_value(answer).unwrap_or_default());
     }
 
-    // A pending attempt: reused when nothing changed, else canceled (12.1b).
+    // The attempt Stripe already holds: reused when nothing changed,
+    // canceled when it is still incomplete, and a refusal when it is live
+    // (an earlier request went through: never a second subscription).
     let prior = ctx.table.get(team, CHECKOUT_SK).await?;
     let prior_sub = prior
         .as_ref()
@@ -854,33 +904,43 @@ async fn subscribe_leased(
         .map(str::to_string);
     if let Some(sid) = prior_sub.as_deref() {
         let p = Params::new().expand(&["latest_invoice.confirmation_secret"]);
-        let old: Value = ctx
+        let old: Value = match ctx
             .stripe
             .get::<Value>(&format!("/v1/subscriptions/{sid}"), p)
             .await
-            .unwrap_or(Value::Null);
-        if s(&old, "/status").as_deref() == Some("incomplete") {
-            if prior_print.as_deref() == Some(fingerprint.as_str()) {
-                write_checkout(ctx, team, json!({"attempts": attempts})).await;
-                reconcile(ctx, team, "subscribe").await?;
-                return ok(serde_json::to_value(answer_for(&old, saved_card)).unwrap_or_default());
+        {
+            Ok(v) => v,
+            Err(e) if e.is_not_found() => Value::Null,
+            Err(e) => return Err(e.into()),
+        };
+        match s(&old, "/status").as_deref() {
+            None | Some("canceled" | "incomplete_expired") => {}
+            Some("incomplete") => {
+                if prior_print.as_deref() == Some(fingerprint.as_str())
+                    && req.payment_method.is_none()
+                {
+                    *stripe_has_it = true;
+                    write_checkout(ctx, team, json!({"attempts": attempts})).await;
+                    reconcile(ctx, team, "subscribe").await?;
+                    return ok(serde_json::to_value(answer_for(&old, false)).unwrap_or_default());
+                }
+                c.cancel_subscription(sid).await?;
             }
-            c.cancel_subscription(sid).await?;
+            Some(_) => {
+                *stripe_has_it = true;
+                reconcile(ctx, team, "subscribe").await?;
+                return Err(ApiError::wrong_state("This team is already on Team."));
+            }
         }
     }
 
-    let mut p = Params::new()
+    // Always an incomplete subscription first: its total is checked before
+    // any card is charged, a saved card included.
+    let p = Params::new()
         .add("customer", cus.clone())
         .add("items[0][price]", ctx.team_price(req.interval))
         .add("collection_method", "charge_automatically")
-        .add(
-            "payment_behavior",
-            if saved_card {
-                "allow_incomplete"
-            } else {
-                "default_incomplete"
-            },
-        )
+        .add("payment_behavior", "default_incomplete")
         .add(
             "payment_settings[save_default_payment_method]",
             "on_subscription",
@@ -890,55 +950,74 @@ async fn subscribe_leased(
         .add("billing_mode[type]", "flexible")
         .add("metadata[team_id]", team)
         .expand(&["latest_invoice.confirmation_secret"]);
-    if let Some(pm) = req.payment_method.as_deref() {
-        p = p.add("default_payment_method", pm);
-    }
-    let key = IdemKey::client("subscribe", team, client_key, &p);
+    // The key covers what the subscription's params don't (address, card,
+    // total): an attempt canceled for a new total is never replayed.
+    let scope = format!("{client_key}:{fingerprint}:{}", req.expected_total);
+    let key = IdemKey::client("subscribe", team, &scope, &p);
     let sub: Value = c.post("/v1/subscriptions", p, key).await?;
+    *stripe_has_it = true;
     let sub_id = s(&sub, "/id").unwrap_or_default();
-    let due = n(&sub, "/latest_invoice/amount_due");
-    if due != req.expected_total && s(&sub, "/status").as_deref() == Some("incomplete") {
-        // Nothing charged: the incomplete attempt goes, the person checks
-        // the new total (12.1).
-        c.cancel_subscription(&sub_id).await?;
-        write_checkout(
-            ctx,
-            team,
-            json!({"attempts": attempts, "subscription_id": Value::Null}),
-        )
-        .await;
-        reconcile(ctx, team, "subscribe").await?;
-        return Err(ApiError::new(
-            409,
-            "total_changed",
-            format!(
-                "The total changed to ${}.{:02} because of your address. Check it and pay again.",
-                due / 100,
-                due % 100
-            ),
-        )
-        .with(json!({ "total": due })));
-    }
+    let invoice_id = s(&sub, "/latest_invoice/id").unwrap_or_default();
     write_checkout(
         ctx,
         team,
         json!({
             "attempts": attempts,
             "subscription_id": sub_id,
-            "invoice_id": s(&sub, "/latest_invoice/id"),
+            "invoice_id": invoice_id,
             "fingerprint": fingerprint,
             "interval": req.interval,
             "by": caller.sub,
         }),
     )
     .await;
+    let due = n(&sub, "/latest_invoice/amount_due");
+    if due != req.expected_total && s(&sub, "/status").as_deref() == Some("incomplete") {
+        // Nothing charged: the incomplete attempt goes, the person checks
+        // the new total (12.1).
+        c.cancel_subscription(&sub_id).await?;
+        *stripe_has_it = false;
+        write_checkout(
+            ctx,
+            team,
+            json!({"subscription_id": Value::Null, "invoice_id": Value::Null}),
+        )
+        .await;
+        reconcile(ctx, team, "subscribe").await?;
+        return Err(total_changed(due));
+    }
+    let mut answer = answer_for(&sub, false);
+    if let Some(pm) = req.payment_method.as_deref() {
+        // The total is right: charge the saved card now.
+        let p = Params::new().add("invoice", invoice_id.clone());
+        let key = IdemKey::client("subscribe_pay", team, client_key, &p);
+        match c.pay_invoice(&invoice_id, Some(pm), key).await {
+            Ok(_) => answer = SubscribeResponse::Active,
+            Err(e) if e.code() == Some("invoice_already_paid") => {
+                answer = SubscribeResponse::Active
+            }
+            Err(e) if e.code() == Some("invoice_payment_intent_requires_action") => {
+                answer = SubscribeResponse::RequiresAction {
+                    client_secret: client_secret(&sub).unwrap_or_default(),
+                };
+            }
+            Err(e) => {
+                // Declined: nothing was charged, the attempt stays
+                // incomplete and the next one replaces it.
+                if matches!(e, StripeError::Api { .. }) {
+                    *stripe_has_it = false;
+                }
+                reconcile(ctx, team, "subscribe").await?;
+                return Err(e.into());
+            }
+        }
+    }
     // The row names the subscription before Stripe's events about it are
     // reconciled; the reconciler finds it through the customer meanwhile.
     reconcile(ctx, team, "subscribe").await?;
     effects(ctx, team, vec![audit("subscribe_started", &sub_id)]).await;
-    let answer = answer_for(&sub, saved_card);
     if answer == SubscribeResponse::Active {
-        release_lease(ctx, team, caller).await;
+        release_lease(ctx, team, Some(client_key)).await;
     }
     ok(serde_json::to_value(answer).unwrap_or_default())
 }
@@ -950,7 +1029,7 @@ pub async fn confirm(ctx: &Ctx, caller: &Caller) -> Result<Reply, ApiError> {
     reconcile(ctx, team, "subscribe_confirm").await?;
     let after = ctx.row(team).await?;
     if after.state != State::CheckoutPending {
-        release_lease(ctx, team, caller).await;
+        release_lease(ctx, team, None).await;
     }
     if before.state != after.state && after.state.plan() == Plan::Team {
         effects(
@@ -1018,7 +1097,7 @@ pub async fn abandon(ctx: &Ctx, caller: &Caller) -> Result<Reply, ApiError> {
     )
     .await;
     reconcile(ctx, team, "subscribe_abandon").await?;
-    release_lease(ctx, team, caller).await;
+    release_lease(ctx, team, None).await;
     ok(summary_value(ctx, caller).await?)
 }
 
@@ -1259,13 +1338,35 @@ pub async fn pay_invoice(
     manage_only(&row)?;
     let inv = own_invoice(ctx, &row, id, &[]).await?;
     if s(&inv, "/status").as_deref() != Some("open") {
+        // A paused team whose payment went through but whose new period
+        // didn't start (a failure in between): start it now, once nothing
+        // is left open, so paused time is never billed.
+        if row.state == State::Restricted && s(&inv, "/status").as_deref() == Some("paid") {
+            let open = match row.stripe_subscription_id.as_deref() {
+                Some(sub) => ctx.stripe.team(&row)?.list_invoices(sub, "open").await?,
+                None => Vec::new(),
+            };
+            if open.is_empty() {
+                take_lease(ctx, team, caller, client_key).await?;
+                let out = reanchor(ctx, &row, client_key).await;
+                release_lease(ctx, team, Some(client_key)).await;
+                out?;
+                reconcile(ctx, team, "invoice_pay").await?;
+                let answer = PayResponse {
+                    status: PayStatus::Paid,
+                    client_secret: None,
+                    message_key: None,
+                };
+                return ok(serde_json::to_value(answer).unwrap_or_default());
+            }
+        }
         return Err(ApiError::wrong_state(
             "This invoice isn't waiting for payment.",
         ));
     }
-    take_lease(ctx, team, caller).await?;
+    take_lease(ctx, team, caller, client_key).await?;
     let out = pay_leased(ctx, &row, client_key, id, pm).await;
-    release_lease(ctx, team, caller).await;
+    release_lease(ctx, team, Some(client_key)).await;
     let answer = out?;
     reconcile(ctx, team, "invoice_pay").await?;
     if answer.status == PayStatus::Paid {
@@ -1366,12 +1467,7 @@ pub async fn restore_preview(ctx: &Ctx, caller: &Caller) -> Result<Value, ApiErr
         .add("subscription", sub)
         .add("subscription_details[billing_cycle_anchor]", "now")
         .add("subscription_details[proration_behavior]", "none");
-    let key = IdemKey::client("restore_preview", &row.team_id, "restore_preview", &p);
-    let next: Value = ctx
-        .stripe
-        .team(&row)?
-        .post("/v1/invoices/create_preview", p, key)
-        .await?;
+    let next = create_preview(ctx, &row, p).await?;
     let a = n(&inv, "/amount_due");
     let b = n(&next, "/amount_due");
     Ok(json!({
@@ -1750,7 +1846,8 @@ pub async fn archive(ctx: &Ctx, caller: &Caller) -> Result<Value, ApiError> {
                 );
                 match ctx.dir.fetch(&url).await {
                     Ok(bytes) => files.push((name, bytes)),
-                    Err(e) => tracing::warn!(error = %e, "invoice file not fetched"),
+                    // The error can name the file's address: never logged.
+                    Err(_) => tracing::warn!("invoice file not fetched"),
                 }
             }
         }
@@ -1921,6 +2018,79 @@ fn feedback(reason: Option<&str>) -> Option<&'static str> {
     })
 }
 
+/// The cancel dialog's relay installs: only this team's own (its relay
+/// index), each once.
+async fn own_installs(
+    ctx: &Ctx,
+    team: &str,
+    asked: Option<&[String]>,
+) -> Result<Vec<String>, ApiError> {
+    let asked = asked.unwrap_or_default();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = format!("{}{team}", crate::billing::types::RELAY_TEAM_INDEX_PREFIX);
+    let own: std::collections::BTreeSet<String> = ctx
+        .table
+        .query_gsi1(&key)
+        .await?
+        .into_iter()
+        .filter_map(|i| i.get("pk").and_then(Value::as_str).map(str::to_string))
+        .map(|pk| pk.trim_start_matches("HYBRID#").to_string())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for i in asked {
+        let i = i.trim().trim_start_matches("HYBRID#").to_string();
+        if !own.contains(&i) {
+            return Err(ApiError::new(
+                422,
+                "unknown_install",
+                "One of those installs doesn't use this team's billing.",
+            ));
+        }
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
+/// The repositories the cancel dialog keeps on: this team's own, each once,
+/// no more than Free allows.
+async fn own_repos(
+    ctx: &Ctx,
+    team: &str,
+    asked: Option<&[String]>,
+) -> Result<Vec<String>, ApiError> {
+    let asked = asked.unwrap_or_default();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own = ctx.dir.repos(team).await;
+    let mut out: Vec<String> = Vec::new();
+    for r in asked {
+        if !own.contains(r) {
+            return Err(ApiError::new(
+                422,
+                "unknown_repo",
+                "One of those repositories isn't this team's.",
+            ));
+        }
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    let limit = ctx.flags().await.free_repos as usize;
+    if out.len() > limit {
+        return Err(ApiError::new(
+            422,
+            "too_many_repos",
+            format!("The Free plan keeps {limit} repositories on. Choose {limit}."),
+        ));
+    }
+    Ok(out)
+}
+
 /// The current step of a schedule as form params under `phases[0]`.
 fn current_step(sched: &crate::billing::stripe::Schedule, mut p: Params) -> Params {
     if let Some(step) = sched.phases.first() {
@@ -1989,7 +2159,8 @@ pub async fn cancel(
     }
     let sub_id = row.stripe_subscription_id.clone().unwrap_or_default();
     let c = ctx.stripe.team(&row)?;
-    let keep_relay: Vec<String> = req.keep_relay_installs.clone().unwrap_or_default();
+    let keep_relay = own_installs(ctx, team, req.keep_relay_installs.as_deref()).await?;
+    let keep_repos = own_repos(ctx, team, req.keep_repos.as_deref()).await?;
     let existing = c.retrieve_subscription(&sub_id).await?;
     let has_schedule = existing.schedule.is_some();
     if !keep_relay.is_empty() {
@@ -2049,7 +2220,7 @@ pub async fn cancel(
         r.cancel_comment = comment.as_ref().map(|c| c.chars().take(500).collect());
     })
     .await?;
-    let keep = json!({"pk": team, "sk": CANCEL_KEEP_SK, "repos": req.keep_repos.clone().unwrap_or_default(), "relay_installs": keep_relay});
+    let keep = json!({"pk": team, "sk": CANCEL_KEEP_SK, "repos": keep_repos, "relay_installs": keep_relay});
     if let Value::Object(item) = keep {
         ctx.table.put(item, Cond::Any).await?;
     }
@@ -2105,6 +2276,7 @@ pub async fn interval(
     caller: &Caller,
     client_key: &str,
     to: Interval,
+    expected_total: Option<i64>,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
     let row = ctx.row(team).await?;
@@ -2119,9 +2291,24 @@ pub async fn interval(
             "The plan is already billed that way.",
         ));
     }
-    take_lease(ctx, team, caller).await?;
+    // Monthly to annual charges now: the total the person saw is checked
+    // against Stripe's before anything is changed.
+    if to == Interval::Year && row.interval != Some(Interval::Year) {
+        let Some(expected) = expected_total else {
+            return Err(ApiError::new(
+                422,
+                "expected_total_required",
+                "Send the total from the preview with the switch.",
+            ));
+        };
+        let preview = interval_preview(ctx, caller, to).await?;
+        if preview.today != expected {
+            return Err(total_changed(preview.today));
+        }
+    }
+    take_lease(ctx, team, caller, client_key).await?;
     let out = interval_leased(ctx, &row, client_key, to).await;
-    release_lease(ctx, team, caller).await;
+    release_lease(ctx, team, Some(client_key)).await;
     let extra = out?;
     reconcile(ctx, team, "interval").await?;
     let action = if to == Interval::Year {
@@ -2165,6 +2352,11 @@ async fn interval_leased(
             IdemKey::fixed(format!("release:{team}:{}", sched.id())),
         )
         .await?;
+    }
+    if to == Interval::Year && row.interval == Some(Interval::Year) {
+        // Undo of a scheduled move to monthly: releasing the schedule was
+        // it. Never a new annual charge on an annual plan.
+        return Ok(None);
     }
     if to == Interval::Year {
         let mut p = Params::new()
@@ -2256,12 +2448,7 @@ pub async fn interval_preview(
         .add("subscription_details[items][0][price]", ctx.team_price(to))
         .add("subscription_details[proration_behavior]", "always_invoice")
         .add("subscription_details[billing_cycle_anchor]", "now");
-    let key = IdemKey::client("interval_preview", &row.team_id, "interval_preview", &p);
-    let v: Value = ctx
-        .stripe
-        .team(&row)?
-        .post("/v1/invoices/create_preview", p, key)
-        .await?;
+    let v = create_preview(ctx, &row, p).await?;
     Ok(preview_from(&v, then))
 }
 

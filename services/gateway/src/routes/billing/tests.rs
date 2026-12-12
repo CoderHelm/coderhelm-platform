@@ -56,6 +56,10 @@ struct Sim {
     pay_error: Mutex<Option<Value>>,
     /// Every call answers 500 (Stripe down).
     down: std::sync::atomic::AtomicBool,
+    /// `(method, path, n)`: the next `n` such calls answer 500.
+    fail: Mutex<Vec<(SMethod, String, usize)>>,
+    /// Each call's path and idempotency key.
+    keys: Mutex<Vec<(String, Option<String>)>>,
 }
 
 fn param(req: &SRequest, k: &str) -> Option<String> {
@@ -102,6 +106,8 @@ impl Sim {
             index_before_subscription: Mutex::new(None),
             pay_error: Mutex::new(None),
             down: std::sync::atomic::AtomicBool::new(false),
+            fail: Mutex::new(Vec::new()),
+            keys: Mutex::new(Vec::new()),
         })
     }
 
@@ -178,7 +184,24 @@ impl Transport for Sim {
             .lock()
             .unwrap()
             .push((req.method, req.path.clone(), req.params.0.clone()));
-        if self.down.load(Ordering::SeqCst) {
+        self.keys
+            .lock()
+            .unwrap()
+            .push((req.path.clone(), req.idempotency_key.clone()));
+        let failing = {
+            let mut f = self.fail.lock().unwrap();
+            match f
+                .iter_mut()
+                .find(|(m, p, n)| *m == req.method && *p == req.path && *n > 0)
+            {
+                Some(entry) => {
+                    entry.2 -= 1;
+                    true
+                }
+                None => false,
+            }
+        };
+        if failing || self.down.load(Ordering::SeqCst) {
             return Ok(SResponse {
                 status: 500,
                 body: json!({"error": {"type": "api_error"}}),
@@ -355,7 +378,33 @@ impl Transport for Sim {
                         should_retry: None,
                     });
                 }
-                return self.fake.send(key, req).await;
+                let out = self.fake.send(key, req).await;
+                // A paid first invoice makes its subscription active.
+                let inv_id = segs[1];
+                if let Some(mut inv) = self.fake.object(inv_id) {
+                    if inv["status"] == "paid" {
+                        inv["amount_paid"] = inv["amount_due"].clone();
+                        self.fake.put(inv.clone());
+                    }
+                    if let Some(sid) = inv
+                        .pointer("/parent/subscription_details/subscription")
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(mut sub) = self.fake.object(sid) {
+                            if sub["status"] == "incomplete" {
+                                sub["status"] = json!("active");
+                            }
+                            if sub.pointer("/latest_invoice/id").and_then(Value::as_str)
+                                == Some(inv_id)
+                            {
+                                sub["latest_invoice"]["status"] = json!("paid");
+                                sub["latest_invoice"]["amount_paid"] = inv["amount_due"].clone();
+                            }
+                            self.fake.put(sub);
+                        }
+                    }
+                }
+                return out;
             }
             (SMethod::Post, ["subscription_schedules"]) => {
                 let sub_id = param(req, "from_subscription").unwrap_or_default();
@@ -375,7 +424,35 @@ impl Transport for Sim {
                 if let Some(e) = param(req, "end_behavior") {
                     s["end_behavior"] = json!(e);
                 }
+                // The steps as sent; the subscription carries the schedule.
+                let mut phases: Vec<Value> = Vec::new();
+                for (k, v) in &req.params.0 {
+                    if let Some(rest) = k.strip_prefix("phases[") {
+                        let n: usize = rest
+                            .split(']')
+                            .next()
+                            .and_then(|x| x.parse().ok())
+                            .unwrap_or(0);
+                        while phases.len() <= n {
+                            phases.push(json!({"items": []}));
+                        }
+                        if k.ends_with("[price]") {
+                            if let Some(items) = phases[n]["items"].as_array_mut() {
+                                items.push(json!({"price": v}));
+                            }
+                        }
+                    }
+                }
+                if !phases.is_empty() {
+                    s["phases"] = json!(phases);
+                }
                 self.fake.put(s.clone());
+                if let Some(sid) = s["subscription"].as_str() {
+                    if let Some(mut sub) = self.fake.object(sid) {
+                        sub["schedule"] = s.clone();
+                        self.fake.put(sub);
+                    }
+                }
                 s
             }
             (SMethod::Post, ["subscription_schedules", id, "release"]) => {
@@ -433,6 +510,11 @@ impl Directory for Dir {
                 manages: false,
             },
         ])
+    }
+    async fn repos(&self, _team: &str) -> Vec<String> {
+        ["REPO#acme/web", "REPO#acme/api", "REPO#acme/docs"]
+            .map(String::from)
+            .to_vec()
     }
     async fn active_repos(&self, _team: &str) -> u64 {
         3
@@ -502,6 +584,21 @@ impl World {
             .put(item, common::billing::store::Cond::Any)
             .await
             .unwrap();
+    }
+
+    /// Relay installs whose billing team is this one.
+    async fn relay_installs(&self, ids: &[&str]) {
+        for id in ids {
+            let item = json!({"pk": format!("HYBRID#{id}"), "sk": "RELAYBILL", "state": "paid",
+                "billing_team": TEAM, "gsi1pk": format!("RELAYTEAM#{TEAM}"), "gsi1sk": "RELAYBILL", "version": 1});
+            self.table
+                .put(
+                    item.as_object().unwrap().clone(),
+                    common::billing::store::Cond::Any,
+                )
+                .await
+                .unwrap();
+        }
     }
 
     /// A paying team: customer, card, an active monthly subscription.
@@ -1386,7 +1483,8 @@ async fn subscribe_writes_the_row_and_the_customer_index_before_stripe_needs_the
         .unwrap();
     assert!(s.checkout_pending.is_some());
     // The same attempt again reuses the incomplete subscription (12.1 b).
-    let again = super::team::subscribe(&w.ctx, &caller("owner"), "k2", sub_req(9900, None), None)
+    // The same request again (its own Idempotency-Key): the lease is its.
+    let again = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
         .await
         .unwrap();
     assert_eq!(again.body["client_secret"], r.body["client_secret"]);
@@ -1530,9 +1628,9 @@ async fn five_attempts_in_ten_minutes_then_429() {
         let mut req = sub_req(9900, None);
         // A new address each time: a new attempt, not a reuse.
         req.address.line1 = Some(format!("{i} Main St"));
-        let _ = super::team::subscribe(&w.ctx, &caller("owner"), &format!("k{i}"), req, None).await;
+        let _ = super::team::subscribe(&w.ctx, &caller("owner"), "k", req, None).await;
     }
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k9", sub_req(9900, None), None)
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
         .await
         .unwrap_err();
     assert_eq!((e.status, e.code), (429, "too_many_attempts"));
@@ -1725,6 +1823,7 @@ async fn cancel_at_period_end_keeps_the_choices_and_resume_undoes_it() {
 async fn cancel_keeping_relay_installs_is_a_schedule_step() {
     let w = world();
     w.paying(BState::Active).await;
+    w.relay_installs(&["inst1", "inst2"]).await;
     let req = common::billing::api::CancelRequest {
         keep_relay_installs: Some(vec!["inst1".into(), "inst2".into()]),
         ..Default::default()
@@ -1753,9 +1852,18 @@ async fn cancel_keeping_relay_installs_is_a_schedule_step() {
 async fn monthly_to_annual_now_and_annual_to_monthly_at_the_term_end() {
     let w = world();
     let (_, sub) = w.paying(BState::Active).await;
-    super::team::interval(&w.ctx, &caller("owner"), "k", Interval::Year)
+    let preview = super::team::interval_preview(&w.ctx, &caller("owner"), Interval::Year)
         .await
         .unwrap();
+    super::team::interval(
+        &w.ctx,
+        &caller("owner"),
+        "k",
+        Interval::Year,
+        Some(preview.today),
+    )
+    .await
+    .unwrap();
     let call = w
         .sim
         .writes()
@@ -1773,7 +1881,7 @@ async fn monthly_to_annual_now_and_annual_to_monthly_at_the_term_end() {
     }
     assert_eq!(w.row(TEAM).await.interval, Some(Interval::Year));
     assert!(w.row(TEAM).await.checkout_lock.is_none());
-    super::team::interval(&w.ctx, &caller("owner"), "k2", Interval::Month)
+    super::team::interval(&w.ctx, &caller("owner"), "k2", Interval::Month, None)
         .await
         .unwrap();
     let step = w
@@ -1908,6 +2016,19 @@ fn money_actions_need_a_fresh_second_factor() {
     let no_mfa = SignInProof::new(false, "password");
     assert!(fresh_second_factor(&c, Some(&no_mfa), now).is_err());
     assert!(fresh_second_factor(&c, None, now).is_err());
+    // Every staff action that changes anything: only the list and the
+    // reconcile (which changes nothing by itself) go without.
+    for (_, _, h) in crate::routes::billing_admin::ROUTES {
+        let free = matches!(
+            *h,
+            "billing_admin::list_teams" | "billing_admin::reconcile_team"
+        );
+        assert_eq!(
+            crate::routes::billing_admin::STEP_UP.contains(h),
+            !free,
+            "{h}"
+        );
+    }
     for h in crate::routes::billing_admin::STEP_UP {
         let name = h.trim_start_matches("billing_admin::");
         let src = include_str!("../billing_admin.rs");
@@ -2114,4 +2235,355 @@ async fn the_config_and_status_reads() {
             .await
             .is_err()
     );
+}
+
+// ── Review fixes ────────────────────────────────────────────────────────────
+
+/// One admin, two tabs: two Idempotency-Keys are two attempts; the second
+/// is refused and Stripe holds one subscription.
+#[tokio::test]
+async fn two_tabs_of_one_admin_make_one_subscription() {
+    let w = world();
+    let owner = caller("owner");
+    let a = super::team::subscribe(&w.ctx, &owner, "tab-a", sub_req(9900, None), None);
+    let b = super::team::subscribe(&w.ctx, &owner, "tab-b", sub_req(9900, None), None);
+    let (a, b) = tokio::join!(a, b);
+    let busy = [&a, &b]
+        .iter()
+        .filter(|r| r.as_ref().is_err_and(|e| e.code == "checkout_in_progress"))
+        .count();
+    assert_eq!(busy, 1, "{a:?} {b:?}");
+    assert_eq!(w.sim.count(SMethod::Post, "/v1/subscriptions"), 1);
+}
+
+/// Stripe made the subscription, then a later step failed: the lease
+/// stays with that request, another is refused, and the same request
+/// again reuses the attempt.
+#[tokio::test]
+async fn a_failure_after_stripe_made_the_subscription_keeps_the_lease() {
+    let w = world();
+    // The reconcile after the create lists the customer's subscriptions.
+    w.sim
+        .fail
+        .lock()
+        .unwrap()
+        .push((SMethod::Get, "/v1/subscriptions".into(), 3));
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 503, "{e:?}");
+    assert_eq!(w.row(TEAM).await.checkout_lock.as_deref(), Some("k"));
+    let other = super::team::subscribe(
+        &w.ctx,
+        &caller("admin"),
+        "k-other",
+        sub_req(9900, None),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(other.code, "checkout_in_progress");
+    let again = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
+        .await
+        .unwrap();
+    assert_eq!(again.body["status"], "requires_confirmation");
+    assert_eq!(w.sim.count(SMethod::Post, "/v1/subscriptions"), 1);
+}
+
+/// The attempt Stripe holds is live already (an earlier request went
+/// through): refused, never a second subscription.
+#[tokio::test]
+async fn a_live_attempt_on_record_refuses_a_new_subscription() {
+    let w = world();
+    w.paying(BState::Active).await;
+    // The row hasn't caught up yet (a race with the first request).
+    let mut row = w.row(TEAM).await;
+    row.state = BState::Free;
+    row.plan = common::billing::Plan::Free;
+    row.version += 1;
+    w.put_row(row).await;
+    let before = w.sim.count(SMethod::Post, "/v1/subscriptions");
+    let e = super::team::subscribe(
+        &w.ctx,
+        &caller("owner"),
+        "k-late",
+        sub_req(9900, Some("pm_TEST_VISA")),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "wrong_state");
+    assert_eq!(w.sim.count(SMethod::Post, "/v1/subscriptions"), before);
+}
+
+/// A saved card is charged only after the total is checked: a New York
+/// address changes it, so nothing is paid.
+#[tokio::test]
+async fn a_saved_card_is_never_charged_a_changed_total() {
+    let w = world();
+    let cus = super::team::ensure_customer(&w.ctx, TEAM, None)
+        .await
+        .unwrap()
+        .stripe_customer_id
+        .unwrap();
+    w.sim.fake.put(
+        json!({"id": "pm_TEST_VISA", "object": "payment_method", "customer": cus,
+        "card": {"brand": "visa", "last4": "4242"}}),
+    );
+    let mut req = sub_req(9900, Some("pm_TEST_VISA"));
+    req.address = address("NY", "US");
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "total_changed");
+    assert!(!w
+        .sim
+        .calls()
+        .iter()
+        .any(|c| c.1.starts_with("/v1/invoices/") && c.1.ends_with("/pay")));
+    // Every subscription starts incomplete, a saved card or not.
+    let create = w
+        .sim
+        .calls()
+        .into_iter()
+        .find(|c| c.0 == SMethod::Post && c.1 == "/v1/subscriptions")
+        .unwrap();
+    assert!(create
+        .2
+        .contains(&("payment_behavior".into(), "default_incomplete".into())));
+    assert!(!create.2.iter().any(|(k, _)| k == "default_payment_method"));
+}
+
+/// The preview prices the team's own customer when it has one, and no
+/// preview carries an idempotency key (Stripe would replay an old answer).
+#[tokio::test]
+async fn previews_use_the_customer_and_no_idempotency_key() {
+    let w = world();
+    let (cus, _) = w.paying(BState::Active).await;
+    let req = common::billing::api::PreviewRequest {
+        interval: Interval::Month,
+        address: Some(address("CA", "US")),
+        tax_id: None,
+    };
+    super::team::preview(&w.ctx, &caller("owner"), &req)
+        .await
+        .unwrap();
+    super::team::interval_preview(&w.ctx, &caller("owner"), Interval::Year)
+        .await
+        .unwrap();
+    let previews: Vec<_> = w
+        .sim
+        .keys
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/v1/invoices/create_preview")
+        .cloned()
+        .collect();
+    assert_eq!(previews.len(), 2);
+    assert!(previews.iter().all(|(_, k)| k.is_none()), "{previews:?}");
+    let first = w
+        .sim
+        .calls()
+        .into_iter()
+        .find(|c| c.1 == "/v1/invoices/create_preview")
+        .unwrap();
+    assert!(first.2.contains(&("customer".into(), cus)));
+}
+
+/// Monthly to annual checks the total the person saw before charging.
+#[tokio::test]
+async fn monthly_to_annual_refuses_a_total_the_person_didnt_see() {
+    let w = world();
+    let (_, sub) = w.paying(BState::Active).await;
+    let e = super::team::interval(&w.ctx, &caller("owner"), "k", Interval::Year, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "expected_total_required");
+    let e = super::team::interval(&w.ctx, &caller("owner"), "k", Interval::Year, Some(1))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "total_changed");
+    assert!(!w
+        .sim
+        .writes()
+        .iter()
+        .any(|c| c.1 == format!("/v1/subscriptions/{sub}")
+            && c.2.iter().any(|(k, _)| k == "billing_cycle_anchor")));
+}
+
+/// Annual with a move to monthly scheduled, then "annual" again: the
+/// schedule goes, and nothing is billed again.
+#[tokio::test]
+async fn undoing_a_scheduled_move_to_monthly_bills_nothing() {
+    let w = world();
+    let (_, sub) = w.paying(BState::Active).await;
+    let preview = super::team::interval_preview(&w.ctx, &caller("owner"), Interval::Year)
+        .await
+        .unwrap();
+    super::team::interval(
+        &w.ctx,
+        &caller("owner"),
+        "k1",
+        Interval::Year,
+        Some(preview.today),
+    )
+    .await
+    .unwrap();
+    super::team::interval(&w.ctx, &caller("owner"), "k2", Interval::Month, None)
+        .await
+        .unwrap();
+    let row = w.row(TEAM).await;
+    assert_eq!(
+        (row.interval, row.scheduled_interval),
+        (Some(Interval::Year), Some(Interval::Month))
+    );
+    let anchors = |w: &World| {
+        w.sim
+            .writes()
+            .iter()
+            .filter(|c| {
+                c.1 == format!("/v1/subscriptions/{sub}")
+                    && c.2.iter().any(|(k, _)| k == "billing_cycle_anchor")
+            })
+            .count()
+    };
+    let before = anchors(&w);
+    super::team::interval(&w.ctx, &caller("owner"), "k3", Interval::Year, None)
+        .await
+        .unwrap();
+    assert_eq!(anchors(&w), before, "an annual plan was billed again");
+    assert!(w.sim.calls().iter().any(|c| c.1.ends_with("/release")));
+    assert_eq!(w.row(TEAM).await.scheduled_interval, None);
+}
+
+/// Paying a paused team's invoice, then a failure before the new period
+/// started: the retry starts it instead of answering 409.
+#[tokio::test]
+async fn a_restore_interrupted_after_the_payment_finishes_on_retry() {
+    let w = world();
+    let (_, sub) = w.paying(BState::Restricted).await;
+    let open = w.row(TEAM).await.open_invoice_id.unwrap();
+    w.sim
+        .fail
+        .lock()
+        .unwrap()
+        .push((SMethod::Post, format!("/v1/subscriptions/{sub}"), 3));
+    let e = super::team::pay_invoice(&w.ctx, &caller("owner"), "k1", &open, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 503);
+    assert_eq!(w.sim.fake.object(&open).unwrap()["status"], "paid");
+    let r = super::team::pay_invoice(&w.ctx, &caller("owner"), "k2", &open, None)
+        .await
+        .unwrap();
+    assert_eq!(r.body["status"], "paid");
+    assert!(w
+        .sim
+        .writes()
+        .iter()
+        .any(|c| c.1 == format!("/v1/subscriptions/{sub}")
+            && c.2.contains(&("billing_cycle_anchor".into(), "now".into()))));
+}
+
+/// Restore from a payment only for a Free team whose subscription ended.
+#[tokio::test]
+async fn restore_from_payment_refuses_a_team_with_a_live_subscription() {
+    use crate::routes::billing_admin as s;
+    let w = world();
+    let (cus, sub) = w.paying(BState::Restricted).await;
+    let paid = w.sim.invoice(&cus, &sub, TEAM, 9900, 0, true);
+    let before = w.sim.count(SMethod::Post, "/v1/subscriptions");
+    let e = s::staff_restore_from_payment(
+        &w.ctx,
+        TEAM,
+        "staff@example.com",
+        "k",
+        &s::InvoiceRef {
+            invoice_id: paid["id"].as_str().unwrap().into(),
+            reason: Some("Customer paid late".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "wrong_state");
+    assert_eq!(w.sim.count(SMethod::Post, "/v1/subscriptions"), before);
+    assert!(!w
+        .sim
+        .calls()
+        .iter()
+        .any(|c| c.1.ends_with("/balance_transactions")));
+}
+
+/// The cancel dialog keeps only the team's own installs and repositories,
+/// each once, and no more repositories than Free allows.
+#[tokio::test]
+async fn cancel_keeps_only_the_teams_own_installs_and_repositories() {
+    let w = world();
+    w.paying(BState::Active).await;
+    w.relay_installs(&["inst1"]).await;
+    let ask = |installs: Vec<&str>, repos: Vec<&str>| common::billing::api::CancelRequest {
+        keep_relay_installs: Some(installs.into_iter().map(String::from).collect()),
+        keep_repos: Some(repos.into_iter().map(String::from).collect()),
+        ..Default::default()
+    };
+    let e = super::team::cancel(
+        &w.ctx,
+        &caller("owner"),
+        "k1",
+        &ask(vec!["inst-of-another-team"], vec![]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "unknown_install");
+    let e = super::team::cancel(
+        &w.ctx,
+        &caller("owner"),
+        "k2",
+        &ask(vec![], vec!["REPO#globex/site"]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "unknown_repo");
+    let e = super::team::cancel(
+        &w.ctx,
+        &caller("owner"),
+        "k3",
+        &ask(
+            vec![],
+            vec!["REPO#acme/web", "REPO#acme/api", "REPO#acme/docs"],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "too_many_repos");
+    super::team::cancel(
+        &w.ctx,
+        &caller("owner"),
+        "k4",
+        &ask(
+            vec!["inst1", "HYBRID#inst1"],
+            vec!["REPO#acme/web", "REPO#acme/web"],
+        ),
+    )
+    .await
+    .unwrap();
+    let keep = w.table.item(TEAM, super::team::CANCEL_KEEP_SK).unwrap();
+    assert_eq!(keep["relay_installs"], json!(["inst1"]));
+    assert_eq!(keep["repos"], json!(["REPO#acme/web"]));
+    assert_eq!(
+        w.table.item(TEAM, super::ctx::RELAY_KEEP_SK).unwrap()["installs"],
+        json!(["inst1"])
+    );
+}
+
+/// An invoice file's address never reaches a log line.
+#[test]
+fn the_archive_never_logs_a_file_address() {
+    let team = include_str!("../../../../common/src/billing/routes/team.rs");
+    let i = team.find("invoice file not fetched").unwrap();
+    let line = &team[team[..i].rfind('\n').unwrap()..i];
+    assert!(!line.contains("%e"), "{line}");
+    let live = include_str!("ctx.rs");
+    assert!(live.matches("without_url()").count() >= 2);
 }

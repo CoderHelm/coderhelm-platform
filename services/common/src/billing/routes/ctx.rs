@@ -40,6 +40,8 @@ pub trait Directory: Send + Sync {
     async fn members(&self, team: &str) -> Result<Vec<Member>, String>;
     /// Repositories switched on.
     async fn active_repos(&self, team: &str) -> u64;
+    /// The team's repositories, by the id the repos table keys them with.
+    async fn repos(&self, team: &str) -> Vec<String>;
     /// Downloads a file (an invoice PDF).
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
     /// Writes a private object under the billing prefix.
@@ -63,6 +65,9 @@ impl Directory for NoDirectory {
     }
     async fn active_repos(&self, _team: &str) -> u64 {
         0
+    }
+    async fn repos(&self, _team: &str) -> Vec<String> {
+        Vec::new()
     }
     async fn fetch(&self, _url: &str) -> Result<Vec<u8>, String> {
         Err("no files here".into())
@@ -393,14 +398,24 @@ fn lease_live(row: &BillingRow, now: DateTime<Utc>) -> bool {
             .is_some_and(|u| u > now)
 }
 
-/// Takes (or renews) the lease for `caller`. Another person's live lease:
-/// 409 `checkout_in_progress` naming them. Returns the row as written.
-pub async fn take_lease(ctx: &Ctx, team: &str, caller: &Caller) -> Result<BillingRow, ApiError> {
+/// Takes the lease for one attempt: its holder is the request's
+/// `Idempotency-Key`, so two tabs of the same person are two attempts and
+/// the second gets 409 `checkout_in_progress`. Only the same key renews it.
+/// Returns the row as written.
+pub async fn take_lease(
+    ctx: &Ctx,
+    team: &str,
+    caller: &Caller,
+    key: &str,
+) -> Result<BillingRow, ApiError> {
+    if key.is_empty() {
+        return Err(idempotency_key(None).err().unwrap_or_else(ApiError::stale));
+    }
     for _ in 0..3 {
         let existing = store::get_row(ctx.table.as_ref(), team).await?;
         let mut row = existing.clone().unwrap_or_else(|| BillingRow::free(team));
         let now = ctx.now();
-        if lease_live(&row, now) && row.checkout_lock.as_deref() != Some(caller.sub.as_str()) {
+        if lease_live(&row, now) && row.checkout_lock.as_deref() != Some(key) {
             let by = row
                 .checkout_lock_by
                 .clone()
@@ -413,7 +428,7 @@ pub async fn take_lease(ctx: &Ctx, team: &str, caller: &Caller) -> Result<Billin
             .with(json!({ "by": by })));
         }
         let old = existing.as_ref().map(|r| r.version).unwrap_or(0);
-        row.checkout_lock = Some(caller.sub.clone());
+        row.checkout_lock = Some(key.to_string());
         row.checkout_lock_by = Some(caller.name.clone());
         row.checkout_lock_until = Some(fmt(now + chrono::Duration::minutes(LEASE_MINUTES)));
         row.version = old + 1;
@@ -428,13 +443,16 @@ pub async fn take_lease(ctx: &Ctx, team: &str, caller: &Caller) -> Result<Billin
     Err(ApiError::stale())
 }
 
-/// Lets the lease go when it is this caller's (after the attempt ends).
-pub async fn release_lease(ctx: &Ctx, team: &str, caller: &Caller) {
+/// Lets the lease go once its attempt ended: only the holder's own key
+/// (`Some`), or whoever holds it (`None`, after a confirm or an abandon).
+/// Never while a first payment is pending.
+pub async fn release_lease(ctx: &Ctx, team: &str, holder: Option<&str>) {
     for _ in 0..3 {
         let Ok(Some(mut row)) = store::get_row(ctx.table.as_ref(), team).await else {
             return;
         };
-        if row.checkout_lock.as_deref() != Some(caller.sub.as_str())
+        if row.checkout_lock.is_none()
+            || holder.is_some_and(|k| row.checkout_lock.as_deref() != Some(k))
             || row.state == crate::billing::State::CheckoutPending
         {
             return;

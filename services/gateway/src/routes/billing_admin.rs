@@ -314,11 +314,13 @@ pub async fn reissue(
 pub async fn install_state(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    proof: Option<Extension<SignInProof>>,
     Path(install): Path<String>,
     headers: HeaderMap,
     Json(req): Json<InstallStateRequest>,
 ) -> Response {
     let (staff, c) = staff_ctx!(state, claims);
+    step_up_or!(claims, proof);
     let body = serde_json::to_value(&req).unwrap_or_default();
     let scope = format!("HYBRID#{}", install.trim_start_matches("HYBRID#"));
     ctx::mutate(
@@ -363,11 +365,13 @@ pub async fn tax_exempt(
 pub async fn tax_hold_override(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    proof: Option<Extension<SignInProof>>,
     Path(raw): Path<String>,
     headers: HeaderMap,
     Json(req): Json<HoldOverrideRequest>,
 ) -> Response {
     let (staff, c) = staff_ctx!(state, claims);
+    step_up_or!(claims, proof);
     let team = team_or!(raw);
     let body = serde_json::to_value(&req).unwrap_or_default();
     ctx::mutate(
@@ -480,4 +484,6 @@ pub const STEP_UP: &[&str] = &[
     "billing_admin::reissue",
     "billing_admin::tax_exempt",
     "billing_admin::restore_from_payment",
+    "billing_admin::install_state",
+    "billing_admin::tax_hold_override",
 ];

@@ -581,7 +581,7 @@ pub async fn change_interval(
     let caller = manager_or!(claims);
     let key = client_key(&headers);
     let body = serde_json::to_value(&req).unwrap_or_default();
-    let work = team::interval(&ctx, &caller, &key, req.interval);
+    let work = team::interval(&ctx, &caller, &key, req.interval, req.expected_total);
     run(&ctx, &caller, &headers, "interval", body, work).await
 }
 

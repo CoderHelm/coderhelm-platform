@@ -770,11 +770,17 @@ pub async fn staff_restore_from_payment(
     if row.internal {
         return Err(ApiError::internal_team());
     }
-    if matches!(
-        row.state,
-        BState::Active | BState::Canceling | BState::PastDue
-    ) {
-        return Err(ApiError::wrong_state("This team is on Team already."));
+    // Only a Free team whose subscription is over: never a second live
+    // subscription beside one that is restricted, pending or past due.
+    let sub_over = row.stripe_subscription_id.is_none()
+        || matches!(
+            row.subscription_status.as_deref(),
+            None | Some("canceled" | "incomplete_expired")
+        );
+    if row.state != BState::Free || !sub_over {
+        return Err(ApiError::wrong_state(
+            "Only a team on Free whose subscription has ended can be restored from a payment.",
+        ));
     }
     let tc = c.stripe.team(&row)?;
     let cus = row.stripe_customer_id.clone().unwrap_or_default();
