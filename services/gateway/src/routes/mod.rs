@@ -71,6 +71,7 @@ pub mod give_start;
 pub mod graph;
 pub mod hybrid;
 pub mod hybrid_admin;
+pub mod hybrid_billing;
 pub mod hybrid_email;
 pub mod hybrid_install;
 pub mod hybrid_jira;

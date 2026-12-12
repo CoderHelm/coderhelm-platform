@@ -1188,6 +1188,11 @@ impl Waited {
 
 /// The line a run's page shows while GitHub can't be reached.
 pub(crate) fn unreachable_line(why: &str, pr: u64) -> String {
+    // CoderHelm's relay held for billing: its own line, not "can't be
+    // reached".
+    if why == common::hybrid::client::RELAY_UNPAID_MESSAGE {
+        return common::hybrid::client::RELAY_UNPAID_WAITING.to_string();
+    }
     let why = why.trim().trim_end_matches('.');
     if pr > 0 {
         format!(

@@ -310,6 +310,34 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/system/hybrid/settings",
             put(routes::hybrid_install::put_settings),
         )
+        // Relay billing on the install (routes::hybrid_billing): the hosted
+        // status kept here, and the link to app.coderhelm.com.
+        .route(
+            "/system/hybrid/billing",
+            get(routes::hybrid_billing::install_status),
+        )
+        .route(
+            "/system/hybrid/billing/link",
+            post(routes::hybrid_billing::install_link),
+        )
+        // Relay billing on the hosted side: the link page and paying for an
+        // install (people who manage billing on the paying team).
+        .route(
+            "/relay/link/:token",
+            get(routes::hybrid_billing::link_view).post(routes::hybrid_billing::link_confirm),
+        )
+        .route(
+            "/relay/subscribe",
+            post(routes::hybrid_billing::relay_subscribe),
+        )
+        .route(
+            "/relay/subscribe/confirm",
+            post(routes::hybrid_billing::relay_confirm),
+        )
+        .route(
+            "/relay/installs/:install",
+            delete(routes::hybrid_billing::relay_remove),
+        )
         // Outbound webhooks: the team's endpoints and their deliveries (admins
         // and API keys with the webhooks scope).
         .route("/webhooks/event-types", get(routes::webhooks::event_types))
@@ -2175,6 +2203,13 @@ fn hybrid_routes() -> Router<Arc<AppState>> {
             put(routes::hybrid::set_link_repos).delete(routes::hybrid::delete_link),
         )
         .route("/github/token", post(routes::hybrid::github_token))
+        // Relay billing: the install's status and its link to the team that
+        // pays (routes::hybrid_billing). Never refused.
+        .route("/billing/status", get(routes::hybrid_billing::status))
+        .route(
+            "/billing/link-start",
+            post(routes::hybrid_billing::link_start),
+        )
         // GitHub sign-in on an install through CoderHelm's GitHub App: this
         // side carries the trip, the install decides who signs in
         // (common::hybrid::github_sign_in).

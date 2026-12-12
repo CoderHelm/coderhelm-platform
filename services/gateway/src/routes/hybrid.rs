@@ -344,6 +344,23 @@ pub(crate) async fn signed(
             broker::BrokerRefusal::Revoked.message(),
         ));
     }
+    // The release the call says it runs (relay billing reads it for the
+    // calls the install doesn't make itself: forwards).
+    let mut install = install;
+    if let Some(v) = super::hybrid_billing::version_to_store(headers, &install.version) {
+        let _ = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", s(&relay::install_pk(&install.id)))
+            .key("sk", s("INSTALL"))
+            .update_expression("SET version = :v")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_values(":v", s(&v))
+            .send()
+            .await;
+        install.version = v;
+    }
     Ok(install)
 }
 
@@ -605,6 +622,16 @@ pub async fn unregister(
         unlink(&state, &install.id, l.installation_id).await;
     }
     super::hybrid_jira::unlink_all(&state, &install.id).await;
+    // Leaving hybrid ends the relay (spec 8.6): the install's row records
+    // the end; a team paying for it stops from its Billing page.
+    if let Some(rt) = common::billing::runtime() {
+        let _ = common::billing::relay::install_left(
+            rt.table.as_ref(),
+            &install.id,
+            chrono::Utc::now(),
+        )
+        .await;
+    }
     install.status = "removed".into();
     install.integrations.clear();
     save_install(&state, &install).await?;
@@ -706,6 +733,8 @@ pub async fn claim_name(
             "Verify the install first: CoderHelm checks it answers on its CloudFront address.",
         ));
     }
+    // A new name is a billed part of the relay (spec 8.5).
+    super::hybrid_billing::gate(&state, &headers, &install).await?;
     let name = names::validate_name(body_json(&body)["name"].as_str().unwrap_or(""))
         .map_err(|p| fail(StatusCode::BAD_REQUEST, p.code(), p.message()))?;
     if install.name == name {
@@ -2414,6 +2443,8 @@ pub async fn github_token(
     body: Bytes,
 ) -> Reply {
     let install = signed(&state, &headers, &method, &uri, &body).await?;
+    // A token is a billed part of the relay (spec 8.5).
+    super::hybrid_billing::gate(&state, &headers, &install).await?;
     let ask: broker::TokenAsk = serde_json::from_slice(&body).map_err(|_| {
         fail(
             StatusCode::BAD_REQUEST,
@@ -2654,6 +2685,17 @@ pub async fn relay_github(
     if event_type == "installation" && action == "deleted" {
         unlink(state, &install_id, installation_id).await;
     }
+    // The event relay is a billed part (spec 8.5): an install whose relay
+    // is stopped gets nothing forwarded; the record says why.
+    if !super::hybrid_billing::forward_allowed(state, &install).await {
+        d.finish(
+            Status::Failed,
+            "CoderHelm's relay isn't paid for this install",
+            "relay_unpaid",
+        );
+        deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
+        return Some(StatusCode::OK);
+    }
     let delivery_id = if gh_delivery.is_empty() {
         d.id.clone()
     } else {
@@ -2778,6 +2820,15 @@ pub async fn relay_jira(
             return Some(StatusCode::NOT_FOUND);
         }
     };
+    if !super::hybrid_billing::forward_allowed(state, &install).await {
+        d.finish(
+            Status::Failed,
+            "CoderHelm's relay isn't paid for this install",
+            "relay_unpaid",
+        );
+        deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
+        return Some(StatusCode::OK);
+    }
     let id = d.id.clone();
     forward_and_record(state, master, &install, d, "jira", path_event, &id, body).await;
     Some(StatusCode::OK)
@@ -3501,6 +3552,14 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, body: Bytes) -> Rep
         .ok_or_else(|| token_error("invalid_client", "Unknown or turned off install."))?;
     let (kind, handle) = match g("grant_type").as_str() {
         "authorization_code" => {
+            // A new sign-in through CoderHelm's apps is a billed part of
+            // the relay (spec 8.5); refreshing one the install holds isn't.
+            if !super::hybrid_billing::forward_allowed(&state, &install).await {
+                return Err((
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(common::billing::relay::unpaid_body(&install.id, "")),
+                ));
+            }
             let c = take_state(&state, &format!("HYBRIDCODE#{}", g("code")))
                 .await
                 .ok_or_else(|| token_error("invalid_grant", "The code was used or expired."))?;

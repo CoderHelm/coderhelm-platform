@@ -92,6 +92,20 @@ impl CallError {
         matches!(self.code.as_str(), UNAVAILABLE | UNREACHABLE)
     }
 
+    /// CoderHelm's relay isn't paid for this install ([`RELAY_UNPAID`]):
+    /// neither an outage nor a refusal of the work. It is "held": a run
+    /// parks on it like an outage, and it is asked again at the refusal's
+    /// pace (someone has to set up billing or switch to their own app).
+    pub fn is_held(&self) -> bool {
+        self.code == RELAY_UNPAID
+    }
+
+    /// A run waits on this error at its step instead of ending: an outage,
+    /// or the relay held for billing.
+    pub fn parks(&self) -> bool {
+        self.is_outage() || self.is_held()
+    }
+
     /// Seconds from `now` (epoch) until the client asks again, while it
     /// holds this error. `None` when nothing holds it or the time has come.
     pub fn retry_in(&self, now: i64) -> Option<u64> {
@@ -100,6 +114,25 @@ impl CallError {
             .map(|at| (at - now) as u64)
     }
 }
+
+/// CoderHelm's relay is paused for this install until its billing is set
+/// up (HTTP 402, signed). Sent only to releases that send their version
+/// ([`VERSION_HEADER`]) at or above the hosted side's minimum.
+pub const RELAY_UNPAID: &str = "relay_unpaid";
+
+/// The header that tells the hosted side which release makes the call, so
+/// it knows this install reads [`RELAY_UNPAID`] as held.
+pub const VERSION_HEADER: &str = "x-coderhelm-version";
+
+/// What a run says when it waited for the relay as long as an outage may
+/// last and goes to a person (the held error's own message).
+pub const RELAY_UNPAID_MESSAGE: &str = "This run waited a week for CoderHelm's relay. Set up \
+relay billing (Settings, System, Hybrid) or switch to your own GitHub App, then Retry.";
+
+/// The line a run's page shows while it waits on the unpaid relay.
+pub const RELAY_UNPAID_WAITING: &str = "Waiting: CoderHelm's relay isn't paid for this install. \
+An install admin can set up relay billing in Settings, System, Hybrid, or switch to your own \
+GitHub App; the run goes on by itself from where it stopped.";
 
 /// CoderHelm's servers never answered (no connection, a timeout): an outage
 /// like [`UNAVAILABLE`].
@@ -114,6 +147,14 @@ pub const UNREACHABLE: &str = "broker_unreachable";
 /// handed to every caller, and healthy runs ended on it.
 pub fn answer_error(status: u16, v: &Value) -> CallError {
     if let Some(code) = v["code"].as_str().filter(|c| !c.is_empty()) {
+        if code == RELAY_UNPAID {
+            return CallError {
+                status: Some(status),
+                code: code.to_string(),
+                message: RELAY_UNPAID_MESSAGE.to_string(),
+                retry_at: None,
+            };
+        }
         return CallError {
             status: Some(status),
             code: code.to_string(),
@@ -171,6 +212,9 @@ pub async fn call(
         .header(sign::SIGNATURE_HEADER, sig)
         .header(hosted_sig::REQUEST_ID_HEADER, &request_id)
         .header("user-agent", "coderhelm-selfhost");
+    if let Some(v) = crate::release_use::running_version() {
+        req = req.header(VERSION_HEADER, v);
+    }
     if body.is_some() {
         req = req.header("content-type", "application/json").body(bytes);
     }
@@ -889,5 +933,32 @@ mod tests {
         assert!(github_via_broker(""));
         assert!(!github_via_broker("-----BEGIN RSA PRIVATE KEY-----"));
         set_credentials(None);
+    }
+}
+
+#[cfg(test)]
+mod relay_unpaid_tests {
+    use super::*;
+
+    #[test]
+    fn an_unpaid_relay_is_held_not_an_outage_and_not_a_refusal_that_ends_work() {
+        let e = answer_error(
+            402,
+            &serde_json::json!({"code": "relay_unpaid", "error": "paused", "since": "2026-12-01T00:00:00Z"}),
+        );
+        assert!(e.is_held());
+        assert!(e.parks());
+        assert!(!e.is_outage());
+        assert_eq!(e.status, Some(402));
+        assert_eq!(e.message, RELAY_UNPAID_MESSAGE);
+        // Asked again at the refusal's pace: 5 minutes doubling to an hour.
+        assert_eq!(retry_after_secs(&e, 1), 300);
+        assert_eq!(retry_after_secs(&e, 2), 600);
+        assert_eq!(retry_after_secs(&e, 9), 3600);
+        // A plain refusal neither parks nor holds.
+        let refusal = answer_error(403, &serde_json::json!({"code": "revoked", "error": "no"}));
+        assert!(!refusal.parks() && !refusal.is_held());
+        // An outage parks as before.
+        assert!(answer_error(502, &serde_json::Value::Null).parks());
     }
 }
