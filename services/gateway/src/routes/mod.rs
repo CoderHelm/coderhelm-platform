@@ -108,6 +108,7 @@ pub mod open_signup;
 mod page_reads_tests;
 pub mod paging;
 pub mod plan_chat_tools;
+pub mod plan_gate;
 pub mod plans;
 pub mod plugin_pkgs;
 pub mod plugins;

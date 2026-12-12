@@ -478,6 +478,9 @@ async fn route(
         }
     };
     d.target = team_id.clone();
+    // Which GitHub account the team uses, for the hosted Free plan's
+    // counters (hosted only; once per instance).
+    super::plan_gate::note_account(&team_id, payload).await;
     let team_id = team_id.as_str();
     let delivery_id = d.external_id.clone();
     let r = dispatch(
@@ -5111,6 +5114,12 @@ pub(crate) async fn send_review_job(
     head: &str,
     delay_secs: i32,
 ) -> Result<StatusCode, StatusCode> {
+    // The hosted Free plan decides first, before anything shows on the
+    // commit (always "go" on a self-hosted install and until billing is
+    // enforced).
+    if super::plan_gate::review_skipped(state, &message, head).await {
+        return Ok(StatusCode::OK);
+    }
     if let Some(mut ack) = message.ack.take() {
         acknowledge(
             state,
@@ -5182,7 +5191,7 @@ const REVIEW_CHECK_BUDGET_SECS: u64 = 6;
 
 /// The head of the job's PR; empty when it can't be read (no check then, the
 /// worker opens one when it has the head).
-async fn pr_head(state: &AppState, token: &str, m: &ReviewMessage) -> String {
+pub(crate) async fn pr_head(state: &AppState, token: &str, m: &ReviewMessage) -> String {
     let url = format!(
         "https://api.github.com/repos/{}/{}/pulls/{}",
         m.repo_owner, m.repo_name, m.pr_number
@@ -5283,7 +5292,7 @@ impl<'a> ReviewCheckSpot<'a> {
 /// The check-run calls with the installation's token (a hybrid install's
 /// comes from CoderHelm's broker, as every other GitHub call's does). `None`
 /// when no token could be had: the review goes on without its check.
-async fn review_check_calls(
+pub(crate) async fn review_check_calls(
     state: &AppState,
     installation_id: u64,
 ) -> Option<common::review_check::TokenCalls<'_>> {

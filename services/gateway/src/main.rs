@@ -118,6 +118,20 @@ async fn main() -> Result<(), Error> {
         reqwest::Client::new(),
     )
     .await;
+    // The Free plan's counters and the plan's side of billing transitions
+    // (hosted only; a self-hosted install installs neither).
+    common::billing::counter::install(dynamo.clone(), &config.analytics_table_name);
+    if !common::billing::self_hosted() {
+        common::billing::set_effects(Arc::new(common::billing::compose::ComposedEffects::new(
+            Arc::new(common::billing::plan_effects::DynamoPlanSide {
+                dynamo: dynamo.clone(),
+                sqs: sqs.clone(),
+                queue_url: config.ticket_queue_url.clone(),
+                repos_table: config.repos_table_name.clone(),
+                settings_table: config.settings_table_name.clone(),
+            }),
+        )));
+    }
     // A model call whose usage can't be written waits on the tickets queue.
     common::usage::set_fallback(Arc::new(common::usage::SqsFallback {
         sqs: sqs.clone(),

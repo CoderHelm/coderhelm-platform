@@ -341,6 +341,7 @@ fn the_events_table_is_only_reached_through_run_events() {
 /// Every process-wide map or cache, and what keeps one team out of
 /// another's entries. A new one fails until it is listed with its key.
 const CACHES: &[(&str, &str)] = &[
+    ("common/src/billing/counter.rs::SEEN", "team id plus GitHub account id; only whether that pair's link was written"),
     ("common/src/agent_policy/registry.rs::REGISTERED", "tool registrations by provider; no team data"),
     ("common/src/github_grants.rs::KNOWN", "installation id"),
     ("worker/src/agent/reach.rs::CACHE", "team id; holds that team's own installation token and repository list"),

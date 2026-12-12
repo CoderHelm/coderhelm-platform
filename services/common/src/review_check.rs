@@ -402,6 +402,38 @@ async fn open_on_head<C: CheckCalls + ?Sized>(api: &C, t: &Target<'_>) -> Option
     }
 }
 
+/// The body of a finished neutral check on `head`: a review that didn't
+/// run (the hosted Free plan's limit). Neutral satisfies a required check,
+/// so it never blocks a merge.
+pub fn neutral_body(head: &str, title: &str, summary: &str, details_url: &str) -> Value {
+    json!({
+        "name": CHECK_NAME,
+        "head_sha": head,
+        "status": "completed",
+        "conclusion": "neutral",
+        "details_url": details_url,
+        "output": {"title": title, "summary": summary},
+    })
+}
+
+/// Puts a finished neutral check on `t.head`. `Err` with GitHub's words when
+/// it refused (no checks:write: [`is_refusal`]) or failed.
+pub async fn neutral<C: CheckCalls + ?Sized>(
+    api: &C,
+    t: &Target<'_>,
+    title: &str,
+    summary: &str,
+    details_url: &str,
+) -> Result<(), String> {
+    api.create(
+        t.owner,
+        t.repo,
+        &neutral_body(t.head, title, summary, details_url),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// What [`queue`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Queued {

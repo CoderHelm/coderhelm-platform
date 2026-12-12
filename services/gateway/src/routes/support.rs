@@ -174,6 +174,51 @@ pub struct Ticket {
     /// support (common::support_relay). None on the hosted side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coderhelm: Option<common::support_relay::Delivery>,
+    /// Staff only, on the hosted deployment: the team's plan, read from the
+    /// queue copy (spec 18.1). Never on a customer's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<QueuePlan>,
+}
+
+/// The plan chip and reply target a staff reader sees on a ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuePlan {
+    /// The chip: Team, "Team, annual", Free, Internal, "Past due", Paused
+    /// or Disputed.
+    pub label: String,
+    /// Team and internal teams: first in the queue, a reply within 1
+    /// business day (3 for the rest).
+    pub paid: bool,
+    /// When the first reply is due (RFC 3339, UTC).
+    pub reply_due_by: String,
+}
+
+impl QueuePlan {
+    fn of(label: &str, paid: bool, created_at: &str) -> QueuePlan {
+        let due = chrono::DateTime::parse_from_rfc3339(created_at)
+            .map(|t| {
+                common::billing::plan_effects::reply_due(t.with_timezone(&chrono::Utc), paid)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            })
+            .unwrap_or_default();
+        QueuePlan {
+            label: label.to_string(),
+            paid,
+            reply_due_by: due,
+        }
+    }
+}
+
+/// The plan a queue item carries as attributes (`plan`, `paid`), when it
+/// carries one.
+fn plan_of(item: &HashMap<String, AttributeValue>, created_at: &str) -> Option<QueuePlan> {
+    let label = item.get("plan").and_then(|v| v.as_s().ok())?;
+    let paid = item
+        .get("paid")
+        .and_then(|v| v.as_bool().ok())
+        .copied()
+        .unwrap_or(false);
+    Some(QueuePlan::of(label, paid, created_at))
 }
 
 /// Someone on a ticket besides the person who filed it.
@@ -1023,6 +1068,23 @@ fn data_of<T: for<'de> Deserialize<'de>>(item: &HashMap<String, AttributeValue>)
         .and_then(|d| serde_json::from_str(d).ok())
 }
 
+/// The ticket as staff read it: with the team's plan on the hosted
+/// deployment (the staff email's subject leads with it).
+pub async fn staff_copy(t: &Ticket) -> Ticket {
+    let mut t = t.clone();
+    if let Some(p) = common::billing::plan_effects::support_plan(&t.team_id).await {
+        t.plan = Some(QueuePlan::of(p.label, p.paid, &t.created_at));
+    }
+    t
+}
+
+/// A queue copy with its plan, when it carries one.
+fn queue_ticket(item: &HashMap<String, AttributeValue>) -> Option<Ticket> {
+    let mut t: Ticket = data_of(item)?;
+    t.plan = plan_of(item, &t.created_at);
+    Some(t)
+}
+
 impl DynamoStore<'_> {
     fn put(&self, pk: &str, sk: &str, t: &Ticket, data: &str) -> Result<Put, String> {
         Put::builder()
@@ -1073,9 +1135,23 @@ impl DynamoStore<'_> {
 
 impl Store for DynamoStore<'_> {
     async fn save(&self, t: &Ticket) -> Result<(), String> {
+        let mut t = t.clone();
+        t.plan = None;
+        let t = &t;
         let data = serde_json::to_string(t).map_err(|e| e.to_string())?;
         let team = self.put(&t.team_id, &format!("{META_PREFIX}{}", t.id), t, &data)?;
-        let queue = self.put(QUEUE_PK, &t.id, t, &data)?;
+        let mut queue = self.put(QUEUE_PK, &t.id, t, &data)?;
+        // The team's plan for staff (hosted only; nothing elsewhere).
+        if let Some(p) = common::billing::plan_effects::support_plan(&t.team_id).await {
+            let mut item = queue.item().clone();
+            item.insert("plan".into(), s(p.label));
+            item.insert("paid".into(), AttributeValue::Bool(p.paid));
+            queue = Put::builder()
+                .table_name(self.table)
+                .set_item(Some(item))
+                .build()
+                .map_err(|e| e.to_string())?;
+        }
         self.dynamo
             .transact_write_items()
             .transact_items(TransactWriteItem::builder().put(team).build())
@@ -1106,7 +1182,7 @@ impl Store for DynamoStore<'_> {
 
     async fn list_queue(&self) -> Result<Vec<Ticket>, String> {
         let items = self.query_all(QUEUE_PK, "").await?;
-        Ok(items.iter().filter_map(data_of).collect())
+        Ok(items.iter().filter_map(queue_ticket).collect())
     }
 
     async fn queue_entry(&self, id: &str) -> Result<Option<Ticket>, String> {
@@ -1119,7 +1195,7 @@ impl Store for DynamoStore<'_> {
             .send()
             .await
             .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))?;
-        Ok(r.item().and_then(data_of))
+        Ok(r.item().and_then(queue_ticket))
     }
 
     async fn append(&self, team_id: &str, ticket_id: &str, m: &Message) -> Result<(), String> {
@@ -1324,6 +1400,7 @@ pub async fn create<S: Store, L: ItemLookup, M: Members>(
         last_snippet: String::new(),
         last_author_name: String::new(),
         coderhelm: None,
+        plan: None,
     };
     let first = Message {
         id: new_id(),
@@ -1528,7 +1605,26 @@ fn require_admin(caller: &Caller) -> Result<(), Fail> {
 pub async fn admin_list<S: Store>(store: &S, caller: &Caller) -> Result<Vec<Ticket>, Fail> {
     require_admin(caller)?;
     let v = store.list_queue().await.map_err(Fail::Internal)?;
-    Ok(by_recent(v))
+    Ok(queue_order(v))
+}
+
+/// The staff queue's order (spec 18.2): open first, then paid before
+/// Free, then oldest first. Tickets without a plan (a deployment without
+/// billing) keep the newest-activity order.
+pub fn queue_order(v: Vec<Ticket>) -> Vec<Ticket> {
+    if v.iter().all(|t| t.plan.is_none()) {
+        return by_recent(v);
+    }
+    let mut v = v;
+    v.sort_by(|a, b| {
+        let open = |t: &Ticket| t.status != Status::Open;
+        let free = |t: &Ticket| !t.plan.as_ref().is_some_and(|p| p.paid);
+        open(a)
+            .cmp(&open(b))
+            .then(free(a).cmp(&free(b)))
+            .then(a.created_at.cmp(&b.created_at))
+    });
+    v
 }
 
 /// Any team's ticket and thread, for platform admins.
@@ -1682,6 +1778,7 @@ pub fn customer_view(thread: Vec<Message>) -> Vec<Message> {
 /// A ticket as the customer sees it: the browser string is for support only.
 pub fn customer_ticket(mut t: Ticket) -> Ticket {
     t.context.user_agent = String::new();
+    t.plan = None;
     if t.last_actor == "support" && !t.last_snippet.is_empty() {
         t.last_author_name = "CoderHelm support".into();
     }
@@ -1847,7 +1944,10 @@ pub fn mail_new_ticket(inbox: &str, t: &Ticket, body: &str) -> Mail {
     } else {
         &t.team_name
     };
-    let subject = format!("[Support] {team}: {}", t.subject);
+    let subject = match &t.plan {
+        Some(p) => format!("[{}] New ticket from {team}: {}", p.label, t.subject),
+        None => format!("[Support] {team}: {}", t.subject),
+    };
     let lines = context_lines(t);
     let link = admin_link(&t.id);
     let mut text = format!("New ticket: {}\n\n", t.subject);
@@ -2612,7 +2712,11 @@ pub async fn create_handler(
         .map_err(Fail::reply)?;
     info!(team = %caller.team_id, ticket = %ticket.id, people = ticket.participants.len(), "support ticket opened");
     if copy_to_inbox() {
-        send(&state, mail_new_ticket(&inbox(), &ticket, &first.body)).await;
+        send(
+            &state,
+            mail_new_ticket(&inbox(), &staff_copy(&ticket).await, &first.body),
+        )
+        .await;
     }
     if common::public_urls::self_hosted() {
         super::hybrid_support::ticket_opened(&state, &ticket, &first).await;
@@ -2800,7 +2904,11 @@ pub async fn move_handler(
         .detail(format!("ticket {}", ticket.id)),
     )
     .await;
-    send(&state, mail_new_ticket(&inbox(), &ticket, &first.body)).await;
+    send(
+        &state,
+        mail_new_ticket(&inbox(), &staff_copy(&ticket).await, &first.body),
+    )
+    .await;
     let outside: Vec<String> = ticket
         .participants
         .iter()
@@ -3189,6 +3297,7 @@ pub async fn intake_ticket<S: Store>(
         last_snippet: String::new(),
         last_author_name: String::new(),
         coderhelm: None,
+        plan: None,
     };
     let first = Message {
         id: t.message_id.clone(),
