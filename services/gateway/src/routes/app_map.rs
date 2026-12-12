@@ -24,7 +24,7 @@
 //! - `GET` and `PUT /api/app-map/settings`: how often pushes rebuild the
 //!   map (after a quiet spell, at most every few hours), what a rebuild
 //!   cost this week and how often it ran, and the App map's daily limit
-//!   (set on the Token limit page). Admins and owners.
+//!   (set on the Token limits page). Admins and owners.
 
 use std::sync::Arc;
 

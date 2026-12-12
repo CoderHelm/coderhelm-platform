@@ -39,7 +39,7 @@ This repository is the engine: a Rust gateway and worker on AWS Lambda, the AWS 
 - **Releases.** Tags a release after merges and writes release notes, published to the GitHub release, Confluence or email; with auto merge on, it checks the deploy and reports only new failures.
 - **Security fixes and stale pull requests.** Dependency advisories checked for reachability in your code, with tiers, deadlines and daily limits; stale pull requests warned and closed, off by default.
 - **Chat, knowledge, App map and MCP.** Chat reads the code and cites paths and lines; the App map is a plain-English map of how a team's repositories fit together; knowledge syncs from Notion, Confluence, Google Drive, Sanity, GitHub, websites and files, and can be used from Amazon Bedrock; CoderHelm is also an MCP server for Claude, Cursor and VS Code.
-- **Team controls.** Agent permissions (allow, ask or deny), custom roles, monthly token limits, usage and audit records, a public REST API with team API keys and signed outbound webhooks.
+- **Team controls.** Agent approvals (allow, ask or deny), custom roles, monthly token limits, usage and audit records, a public REST API with team API keys and signed outbound webhooks.
 
 Each of these has a page in the [docs](https://docs.coderhelm.com).
 

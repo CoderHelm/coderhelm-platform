@@ -124,7 +124,7 @@ impl Stop {
             }
             Stop::TimedOut { approval } => format!(
                 "Stopped: nobody answered the request to {} in time. Nothing was done. Approve it \
-                 (or add a rule) on the Agent permissions page, then retry the run.",
+                 (or add a rule) on the Agent approvals page, then retry the run.",
                 lower_first(&approval.headline())
             ),
         }

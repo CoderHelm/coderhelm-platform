@@ -382,7 +382,7 @@ pub fn feature_case() -> Case {
         ],
         collapsed: vec![
             // Waiting on a named event, with who approves and where.
-            "Deploy the production Admin. CoderHelm does this once \"Deploy the staging Admin after merge\" is done and a team admin has approved it on the Agent permissions page.",
+            "Deploy the production Admin. CoderHelm does this once \"Deploy the staging Admin after merge\" is done and a team admin has approved it on the Agent approvals page.",
             // What CoderHelm could check, it checked and reports.
             "- Checked: the content query returns exactly one item, n = 400, it does.",
             "- Checked: the tests the change names",

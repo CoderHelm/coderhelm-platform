@@ -21,9 +21,9 @@ All the settings below are optional keys in your deployment's secret, `coderhelm
 
 ## Sanity: signing in, with nothing to set up
 
-Sanity sources connect by signing in with a Sanity account, through Sanity's official remote MCP server at `https://mcp.sanity.io`, the same sign-in **Connected apps** uses for agents. The server supports dynamic client registration, so CoderHelm registers itself the first time someone signs in: there is no OAuth app to create and no key to add, on any install.
+Sanity sources connect by signing in with a Sanity account, through Sanity's official remote MCP server at `https://mcp.sanity.io`, the same sign-in an MCP server in **Settings, Integrations** uses for agents. The server supports dynamic client registration, so CoderHelm registers itself the first time someone signs in: there is no OAuth app to create and no key to add, on any install.
 
-- **Whose sign-in.** A source records the member who connected it and syncs with their sign-in, and its page says so ("Synced with Ada's Sanity sign-in"). Someone already signed in to Sanity on Connected apps is reused without signing in again. Otherwise the sign-in runs in a small window and hands back to the add flow.
+- **Whose sign-in.** A source records the member who connected it and syncs with their sign-in, and its page says so ("Synced with Ada's Sanity sign-in"). Someone already signed in to Sanity's MCP server in Settings, Integrations is reused without signing in again. Otherwise the sign-in runs in a small window and hands back to the add flow.
 - **What it reads.** Only the server's read tools: `list_projects`, `list_datasets`, `query_documents` (GROQ, published perspective, drafts and release versions left out) and `whoami` (for "Connected as"). Nothing is created, changed or published.
 - **Where the token goes.** The sign-in's token is for the MCP server only. CoderHelm sends it to `mcp.sanity.io` and nowhere else (not to `api.sanity.io`). It is sealed with your KMS key for one team, one connection and one person, and renewed before it expires.
 - **Staying up to date.** A sign-in brings no webhook, so these sources are checked every 15 minutes, and each check asks only for documents whose `_updatedAt` is after the newest one seen (a document's `_rev` decides whether it is read again). Every 6 hours, and whenever the selection changes, a full listing also finds deleted documents.
@@ -189,7 +189,7 @@ Any search tool your team already runs behind an MCP server can be connected in 
 - **The tools.** CoderHelm calls the server's search tool (`search`, `knowledge_base_retrieve`, `retrieve`, `get_context` and similar names are found by themselves, or pick one) and, for results without text, its fetch tool (`fetch` or similar). Nothing else is called, and a tool the server marks as destructive is never picked.
 - **Check on save.** One test search runs before anything is saved. When it fails, the dialog says why in one sentence (not signed in, no search tool, an answer it couldn't read, the server's own error, unreachable) and what to do.
 - **Who it searches as.** A server the team shares is searched with the team's connection. A server that signs each person in is searched with the asking person's own sign-in, so they only get what the tool lets them see; agent runs search it as the person who started them, and runs nobody started skip it.
-- **Nothing new in AWS.** It uses the Connected apps sign-in and tokens (sealed with your KMS key) and needs no permission change. If you restrict outbound traffic, allow the server's address.
+- **Nothing new in AWS.** It uses the MCP server's sign-in and tokens (sealed with your KMS key) and needs no permission change. If you restrict outbound traffic, allow the server's address.
 
 ## Importing an existing knowledge base
 

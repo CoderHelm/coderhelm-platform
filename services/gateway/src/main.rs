@@ -945,7 +945,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/usage/watch",
             axum::routing::put(routes::usage_where::put_watch),
         )
-        // The Token limit page's daily limits: the team's, each feature's,
+        // The Token limits page's daily limits: the team's, each feature's,
         // features turned off
         .route(
             "/usage/daily-limits",

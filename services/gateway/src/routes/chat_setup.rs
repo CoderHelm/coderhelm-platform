@@ -144,7 +144,7 @@ pub const FEATURES: &[Feature] = &[
     },
     Feature {
         name: "Team controls",
-        does: "Agent permissions (allow, ask or deny each action), custom roles, monthly token limits, usage and audit records, and an API and MCP server for the team's own AI tools.",
+        does: "Agent approvals (allow, ask or deny each action), custom roles, monthly token limits, usage and audit records, and an API and MCP server for the team's own AI tools.",
         helps: "engineering leaders, admins",
         ask: "What can CoderHelm's agents do without asking us?",
     },

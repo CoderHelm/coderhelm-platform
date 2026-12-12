@@ -476,7 +476,7 @@ mod tests {
     fn a_token_limit_refusal_waits_as_a_typed_pause() {
         for reason in [
             "Monthly new tokens limit reached (40.3M of 40M). New model calls are stopped until \
-             the month turns or an admin raises the limit in Settings, Token Limit.",
+             the month turns or an admin raises the limit in Settings, Token limits.",
             "Monthly token limit exceeded (5 / 4 tokens). Increase your limit in Settings under Token Limit.",
         ] {
             let u = update("R1", &RunFailure { cause: Cause::Error(reason), ..Default::default() }, "now");

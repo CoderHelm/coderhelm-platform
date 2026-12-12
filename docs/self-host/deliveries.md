@@ -4,7 +4,7 @@ description: Every event that comes in and every message that goes out, what hap
 order: 12.5
 ---
 
-**Settings, Deliveries** (admins) lists every delivery your CoderHelm handles, newest first, in hosted, self-hosted and hybrid setups alike:
+**Settings, Webhooks, Deliveries** (admins) lists every delivery your CoderHelm handles, newest first, in hosted, self-hosted and hybrid setups alike:
 
 | Source | What's recorded |
 |---|---|

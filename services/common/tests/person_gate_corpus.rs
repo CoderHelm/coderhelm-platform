@@ -109,7 +109,7 @@ fn corpus() -> Vec<Case> {
         },
         // An approval the team requires.
         Case {
-            why_not: "a team admin approves it on the Agent permissions page: the team's agent permission policy needs approval",
+            why_not: "a team admin approves it on the Agent approvals page: the team's agent permission policy needs approval",
             ..case(Step, "Deploy the production admin app", Human)
         },
     ]

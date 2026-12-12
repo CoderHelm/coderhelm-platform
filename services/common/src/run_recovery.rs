@@ -1223,7 +1223,7 @@ mod tests {
     fn a_token_limit_refusal_is_a_pause() {
         for reason in [
             "Monthly new tokens limit reached (40.3M of 40M). New model calls are stopped until \
-             the month turns or an admin raises the limit in Settings, Token Limit.",
+             the month turns or an admin raises the limit in Settings, Token limits.",
             "Implement failed: Monthly cache write tokens limit reached (8.8M of 8M). New model \
              calls are stopped.",
             "Monthly token limit exceeded (5 / 4 tokens). Increase your limit in Settings under \

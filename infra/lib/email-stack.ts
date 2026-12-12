@@ -375,7 +375,7 @@ const TOKEN_SPEND_HTML = EMAIL_WRAPPER(`
   <h1 style="color:#f59e0b;font-size:20px;margin:0 0 16px">{{headline}}</h1>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">{{detail}}</p>
   <p style="color:#ccc;font-size:15px;line-height:1.6;margin:0 0 16px">
-    Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
+    Where tokens went, on the Token limits page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
   </p>
   <a href="__APP_URL__/settings/budget" style="display:inline-block;background:#fff;color:#000;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:600;margin-top:8px">See where tokens went</a>
 `);
@@ -384,7 +384,7 @@ const TOKEN_SPEND_TEXT = `{{headline}}
 
 {{detail}}
 
-Where tokens went, on the Token limit page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
+Where tokens went, on the Token limits page, lists the runs and pull requests behind it. An admin can set the feature's daily limit there, or resume it for the day.
 
 See where tokens went: __APP_URL__/settings/budget`;
 

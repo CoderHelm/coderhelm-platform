@@ -63,7 +63,7 @@ fn tag_step(status: Status) -> Step {
     s.status = status;
     if status == Status::Approval {
         s.approval_id = "card-1".into();
-        s.detail = "approval card `card-1` on the Agent permissions page".into();
+        s.detail = "approval card `card-1` on the Agent approvals page".into();
     }
     s
 }

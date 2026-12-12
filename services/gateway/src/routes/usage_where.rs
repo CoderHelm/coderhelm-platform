@@ -4,7 +4,7 @@
 //! (set, clear, resume). The rows are read and added up by
 //! `common::spend_view`; who spent is given its real name and link here.
 //!
-//! `GET /api/usage/daily-limits` and `PUT` are the Token limit page's daily
+//! `GET /api/usage/daily-limits` and `PUT` are the Token limits page's daily
 //! limits: the team's own on every feature's automatic work together, each
 //! feature's own (or the default), features turned off, and today's spend
 //! against each. They live in the one place the check before each model
@@ -655,7 +655,7 @@ async fn audit(state: &AppState, claims: &Claims, detail: String) -> Result<(), 
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-// ── The Token limit page's daily limits ────────────────────────────────────
+// ── The Token limits page's daily limits ────────────────────────────────────
 
 /// GET /api/usage/daily-limits: the team's daily limit, each feature's, the
 /// features turned off and the work never paused, with today's spend

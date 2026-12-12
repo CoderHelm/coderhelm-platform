@@ -5701,7 +5701,7 @@ fn attr_n(val: impl std::fmt::Display) -> aws_sdk_dynamodb::types::AttributeValu
 pub fn limit_reason(hit: &common::token_limits::LimitUse) -> String {
     use common::token_limits::{short_tokens, LimitKind};
     let settings = format!(
-        "[Token limit settings]({}/settings/budget)",
+        "[Token limits]({}/settings/budget)",
         common::public_urls::app_url_from_env()
     );
     match hit.kind {

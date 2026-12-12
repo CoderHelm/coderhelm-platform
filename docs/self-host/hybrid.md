@@ -146,7 +146,7 @@ From then on CoderHelm checks each event of that site first, exactly as it does 
 
 The **Jira app relay** above is the other way round: a Jira site whose own Jira app is set up with your install's id, without a hosted team.
 
-The Setup checks show the link as `hybrid_jira` (in Settings, Setup and the install guide's `/api/setup/status`): `no_link` (todo) until it is linked, `syncing` (wait) while your install fetches the proxy settings, `ok` once linked. Linking needs an install admin, so `/api/setup/status` keeps reporting this one check (its code only) after someone has signed up, while Link through CoderHelm is on.
+The Setup checks show the link as `hybrid_jira` (in Settings, This install, Install checks and the install guide's `/api/setup/status`): `no_link` (todo) until it is linked, `syncing` (wait) while your install fetches the proxy settings, `ok` once linked. Linking needs an install admin, so `/api/setup/status` keeps reporting this one check (its code only) after someone has signed up, while Link through CoderHelm is on.
 
 ## Other apps
 
