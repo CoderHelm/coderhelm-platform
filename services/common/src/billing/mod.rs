@@ -30,6 +30,7 @@ pub mod mail;
 pub mod notices;
 pub mod plan_effects;
 pub mod reconcile;
+pub mod routes;
 pub mod store;
 pub mod stripe;
 pub mod sweep;

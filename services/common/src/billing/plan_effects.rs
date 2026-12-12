@@ -88,11 +88,14 @@ pub fn repos_to_pause(repos: &[RepoUse], keep: &[RepoId], limit: usize) -> Vec<R
         .collect()
 }
 
-/// The billing table's item where the cancel dialog keeps the team's choice.
-pub const CANCEL_KEEP_SK: &str = "CANCELKEEP";
+/// The billing table's item where the cancel dialog keeps the team's choice
+/// (written by the billing API).
+pub use super::routes::team::CANCEL_KEEP_SK;
 
 /// The repositories the team chose to keep on in the cancel dialog (none
-/// when it didn't choose, or the item can't be read).
+/// when it didn't choose, or the item can't be read). The billing API keeps
+/// them by the repos table's key (`REPO#owner/name`); the result is
+/// `owner/name`, as the downgrade compares.
 pub async fn kept_at_cancel(table: &dyn super::store::Table, team: &str) -> Vec<RepoId> {
     table
         .get(team, CANCEL_KEEP_SK)
@@ -102,8 +105,14 @@ pub async fn kept_at_cancel(table: &dyn super::store::Table, team: &str) -> Vec<
         .and_then(|i| i.get("repos").and_then(|v| v.as_array()).cloned())
         .unwrap_or_default()
         .iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .filter(|r| !r.trim().is_empty())
+        .filter_map(|v| v.as_str())
+        .map(|r| {
+            r.trim()
+                .strip_prefix("REPO#")
+                .unwrap_or(r.trim())
+                .to_string()
+        })
+        .filter(|r| !r.is_empty())
         .collect()
 }
 
@@ -450,7 +459,7 @@ mod tests {
         );
         let item = serde_json::json!({
             "pk": "TEAM#a", "sk": CANCEL_KEEP_SK,
-            "repos": ["acme/web", "acme/infra"], "relay_installs": []
+            "repos": ["REPO#acme/web", "REPO#acme/infra"], "relay_installs": []
         });
         t.put(item.as_object().cloned().unwrap(), Cond::Any)
             .await

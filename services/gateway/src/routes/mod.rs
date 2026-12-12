@@ -12,6 +12,7 @@ mod atlassian_link_flows;
 pub mod auth;
 pub mod banners;
 pub mod billing;
+pub mod billing_admin;
 pub mod brain;
 pub mod chat_agent;
 pub mod chat_code;

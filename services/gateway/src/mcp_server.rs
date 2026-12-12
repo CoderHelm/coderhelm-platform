@@ -155,6 +155,12 @@ pub fn decide(
     handler: Option<&str>,
 ) -> Result<&'static str, Refusal> {
     let handler = handler.ok_or(Refusal::NotForApps)?;
+    // A connected app never manages billing, whatever its scopes or tools.
+    if permissions::handler_capability(handler)
+        .is_some_and(|c| permissions::NEVER_FOR_KEYS_OR_APPS.contains(&c.key))
+    {
+        return Err(Refusal::NotForApps);
+    }
     if !tool_handlers.contains(&handler) {
         return Err(Refusal::NotForApps);
     }
