@@ -188,6 +188,22 @@ impl crate::billing::store::Table for FailingTable {
     async fn delete(&self, _: &str, _: &str) -> Result<(), StoreError> {
         Err(StoreError::Other("throttled".into()))
     }
+    async fn claim_map_key(
+        &self,
+        _: &crate::billing::store::MapKey<'_>,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Other("throttled".into()))
+    }
+    async fn unclaim_map_key(
+        &self,
+        _: &crate::billing::store::MapKey<'_>,
+        _: &str,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Other("throttled".into()))
+    }
 }
 
 #[tokio::test]

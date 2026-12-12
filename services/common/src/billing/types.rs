@@ -169,6 +169,11 @@ pub struct PendingEffect {
     /// Run order: the row version that queued it, then its place.
     #[serde(default)]
     pub seq: u64,
+    /// The drain running it now (a claim; see `Table::claim_map_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
 }
 
 impl PendingEffect {

@@ -197,6 +197,8 @@ impl Effect {
             key: key.to_string(),
             added_at: now.to_string(),
             seq: 0,
+            claimed_by: None,
+            claimed_at: None,
         }
     }
 

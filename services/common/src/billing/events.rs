@@ -17,6 +17,11 @@ use super::webhook::BillingEventMessage;
 /// (12.22): `sk=<due at>#<team>#<invoice>`.
 pub const REFUND_DUE_PK: &str = "REFUNDDUE";
 
+/// The refund-due row of one invoice: `<team>#<invoice>`.
+pub fn refund_due_sk(team: &str, invoice: &str) -> String {
+    format!("{team}#{invoice}")
+}
+
 async fn set_status(rec: &Reconciler, event: &str, status: EventStatus, error: Option<String>) {
     let key = format!("{EVENT_PK_PREFIX}{event}");
     if let Ok(Some(mut item)) = rec.table.get(&key, EVENT_SK).await {
@@ -250,9 +255,11 @@ async fn invoice_effects(
                     inv.id.clone(),
                 ));
                 let due = rec.clock.now() + chrono::Duration::hours(24);
+                // One row per invoice: a retried event finds it and adds none.
                 let item = json!({
                     "pk": REFUND_DUE_PK,
-                    "sk": format!("{}#{}#{}", due.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), row.team_id, inv.id),
+                    "sk": refund_due_sk(&row.team_id, &inv.id),
+                    "due_at": due.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     "team_id": row.team_id,
                     "invoice_id": inv.id,
                     "amount": inv.amount_paid,

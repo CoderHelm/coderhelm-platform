@@ -958,6 +958,14 @@ export class ApiStack extends cdk.Stack {
       integration: lambdaIntegration,
     });
 
+    // Stripe's billing events (verified by the Stripe-Signature header; the
+    // gateway answers 404 on a self-hosted install).
+    httpApi.addRoutes({
+      path: "/webhooks/stripe",
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: lambdaIntegration,
+    });
+
     // Knowledge sources: providers (Sanity, Notion) say pages changed. Each
     // request is verified by its signature before a sync starts.
     httpApi.addRoutes({

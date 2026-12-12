@@ -800,8 +800,9 @@ async fn a_crash_while_removing_an_effect_does_not_send_twice() {
         w.stripe_now("sub_active", "invoice_first_paid");
         w.rec.reconcile(TEAM, &Reason::new("x")).await.unwrap();
         w.table.fail_next_writes(failing);
-        let _ = w.rec.drain(TEAM).await;
-        w.rec.drain(TEAM).await.unwrap();
+        for _ in 0..12 {
+            let _ = w.rec.drain(TEAM).await;
+        }
         w.rec.drain(TEAM).await.unwrap();
         assert_eq!(
             w.sent(),
@@ -997,4 +998,256 @@ impl ClockExt for FixedClock {
     fn now_dt(&self) -> chrono::DateTime<chrono::Utc> {
         *self.0.lock().unwrap()
     }
+}
+
+// ── Review fixes ────────────────────────────────────────────────────────────
+
+/// A drain that read the outbox before another drain ran it never runs a
+/// stale effect: a paying team's repositories stay on.
+#[tokio::test]
+async fn a_stale_drain_never_runs_an_old_pause_after_a_resume() {
+    let w = World::new(State::PastDue).await;
+    w.stripe_now("sub_unpaid", "invoice_renewal_open");
+    w.rec
+        .reconcile(TEAM, &Reason::new("job:day14"))
+        .await
+        .unwrap();
+    // Drain A reads the outbox (holding PauseRepos) and stalls.
+    let stale = w.row().await;
+    assert!(stale
+        .pending_effects
+        .values()
+        .any(|p| p.kind.starts_with("pause_repos")));
+    // The team pays: a reconcile queues ResumeRepos; drain B runs both.
+    w.stripe_now("sub_active", "invoice_renewal_paid");
+    w.rec
+        .reconcile(TEAM, &Reason::new("webhook:paid"))
+        .await
+        .unwrap();
+    w.rec.drain(TEAM).await.unwrap();
+    // Drain A wakes up with its old read.
+    w.rec.drain_snapshot(TEAM, &stale).await.unwrap();
+    let repo_calls: Vec<String> =
+        w.fx.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("pause_repos") || c.starts_with("resume_repos"))
+            .collect();
+    assert_eq!(
+        repo_calls.last().map(|c| c.starts_with("resume_repos")),
+        Some(true),
+        "{repo_calls:?}"
+    );
+    assert_eq!(
+        repo_calls
+            .iter()
+            .filter(|c| c.starts_with("pause_repos"))
+            .count(),
+        1,
+        "{repo_calls:?}"
+    );
+    assert_eq!(w.row().await.state, State::Active);
+}
+
+/// Two drains at once run each effect once.
+#[tokio::test]
+async fn two_drains_at_once_run_each_effect_once() {
+    let w = World::new(State::CheckoutPending).await;
+    w.stripe_now("sub_active", "invoice_first_paid");
+    w.rec.reconcile(TEAM, &Reason::new("x")).await.unwrap();
+    let snap = w.row().await;
+    let (a, b) = tokio::join!(
+        w.rec.drain_snapshot(TEAM, &snap),
+        w.rec.drain_snapshot(TEAM, &snap)
+    );
+    assert_eq!(a.unwrap().ran + b.unwrap().ran, snap.pending_effects.len());
+    assert_eq!(
+        w.fx.calls()
+            .iter()
+            .filter(|c| c.starts_with("wake:"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_retried_paid_after_cancel_event_queues_one_refund_with_an_amount() {
+    let w = World::new(State::Free).await;
+    w.stripe_now("sub_canceled", "invoice_renewal_paid");
+    let e = fixture!("invoice_paid_renewal");
+    w.deliver(&e).await;
+    let m = w.queue.take().pop().unwrap();
+    // The worker handles the same message three times (SQS retries).
+    for _ in 0..3 {
+        events::handle(&w.rec, &m).await.unwrap();
+        let mut again = m.clone();
+        again.attempt += 1;
+        events::handle(&w.rec, &again).await.unwrap();
+    }
+    let rows = w.table.query(events::REFUND_DUE_PK, "").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sk"], json!("TEAM#acme#in_TEST_0002"));
+    w.clock.set("2026-12-12T12:00:01Z");
+    assert_eq!(sweep::run(&w.rec).await.refunds, 1);
+    let note = w
+        .fake
+        .writes()
+        .into_iter()
+        .find(|c| c.path == "/v1/credit_notes")
+        .expect("a credit note");
+    assert!(
+        note.params.0.contains(&("amount".into(), "9900".into())),
+        "{:?}",
+        note.params
+    );
+    assert!(note
+        .params
+        .0
+        .contains(&("refund_amount".into(), "9900".into())));
+}
+
+#[tokio::test]
+async fn the_fake_refuses_a_credit_note_without_an_amount_or_lines() {
+    let w = World::new(State::Free).await;
+    let row = w.row().await;
+    let c = w.rec.stripe.team(&row).unwrap();
+    let r = c
+        .create_credit_note(
+            super::stripe::Params::new()
+                .add("invoice", "in_TEST_0002")
+                .add("refund_amount", "9900"),
+            super::stripe::IdemKey::fixed("k"),
+        )
+        .await;
+    assert!(
+        matches!(r, Err(super::stripe::StripeError::Api { status: 400, .. })),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_invoice_already_credited_is_not_refunded_again() {
+    let w = World::new(State::Free).await;
+    w.stripe_now("sub_canceled", "invoice_renewal_paid");
+    w.deliver_and_work(&fixture!("invoice_paid_renewal")).await;
+    // Staff credited it by hand in the meantime.
+    let mut inv = world("invoice_renewal_paid");
+    inv["post_payment_credit_notes_amount"] = json!(9900);
+    w.fake.put(inv);
+    w.clock.set("2026-12-12T12:00:01Z");
+    assert_eq!(sweep::run(&w.rec).await.refunds, 0);
+    assert!(!w.fake.writes().iter().any(|c| c.path == "/v1/credit_notes"));
+    assert!(w
+        .table
+        .query(events::REFUND_DUE_PK, "")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_team_restored_from_the_payment_is_not_refunded() {
+    let w = World::new(State::Free).await;
+    w.stripe_now("sub_canceled", "invoice_renewal_paid");
+    w.deliver_and_work(&fixture!("invoice_paid_renewal")).await;
+    // Staff restore Team: a new live subscription, the team is active.
+    w.stripe_now("sub_active", "invoice_first_paid");
+    let mut row = w.row().await;
+    row.state = State::Active;
+    row.plan = super::types::Plan::Team;
+    store::put_row(w.table.as_ref(), &row, row.version)
+        .await
+        .unwrap();
+    w.clock.set("2026-12-12T12:00:01Z");
+    assert_eq!(sweep::run(&w.rec).await.refunds, 0);
+    assert!(!w.fake.writes().iter().any(|c| c.path == "/v1/credit_notes"));
+    assert!(w
+        .fx
+        .calls()
+        .iter()
+        .any(|c| c.ends_with("|paid_after_cancel_team_restored")));
+}
+
+/// An event naming a team whose row isn't written yet is retried by Stripe,
+/// not dropped.
+#[tokio::test]
+async fn an_event_for_a_team_not_yet_written_is_retryable() {
+    let w = World::new(State::Active).await;
+    let mut e = fixture!("customer_subscription_created");
+    e["data"]["object"]["metadata"]["team_id"] = json!("TEAM#globex");
+    e["data"]["object"]["customer"] = json!("cus_TEST_GLOBEX");
+    let a = w.deliver(&e).await;
+    assert_eq!(a.status, 500, "{a:?}");
+    assert_eq!(w.marker(&e)["status"], json!(EventStatus::Failed));
+    // The row lands (task 1b writes it before creating the customer).
+    let mut row = BillingRow::free("TEAM#globex");
+    row.stripe_customer_id = Some("cus_TEST_GLOBEX".into());
+    row.version = 1;
+    w.table.put(row_to_item(&row), Cond::Any).await.unwrap();
+    let a = w.deliver(&e).await;
+    assert_eq!(a.outcome, "queued");
+    assert_eq!(w.queue.take().last().unwrap().team_id, "TEAM#globex");
+}
+
+/// A worker fast enough to finish before the webhook writes `queued`.
+struct FastWorker(Arc<Memory>);
+
+#[async_trait::async_trait]
+impl super::webhook::EventQueue for FastWorker {
+    async fn enqueue(&self, msg: &super::webhook::BillingEventMessage) -> Result<(), String> {
+        let key = format!("{EVENT_PK_PREFIX}{}", msg.event_id);
+        let mut item = self.0.item(&key, EVENT_SK).unwrap();
+        item.insert("status".into(), json!(EventStatus::Done));
+        self.0.put(item, Cond::Any).await.map_err(|e| e.to_string())
+    }
+}
+
+#[tokio::test]
+async fn the_webhook_never_sets_a_done_marker_back_to_queued() {
+    let mut w = World::new(State::Active).await;
+    w.intake.queue = Arc::new(FastWorker(w.table.clone()));
+    let e = fixture!("invoice_paid");
+    assert_eq!(w.deliver(&e).await.status, 200);
+    assert_eq!(w.marker(&e)["status"], json!(EventStatus::Done));
+}
+
+#[tokio::test]
+async fn a_send_cut_off_by_a_crash_goes_out_on_a_later_drain() {
+    let w = World::new(State::CheckoutPending).await;
+    w.stripe_now("sub_active", "invoice_first_paid");
+    w.rec.reconcile(TEAM, &Reason::new("x")).await.unwrap();
+    // A drain claimed the email's notice and died before sending.
+    let now = w.clock.now_dt();
+    assert!(super::notices::claim(
+        w.table.as_ref(),
+        TEAM,
+        "subscription_started",
+        "in_TEST_0001",
+        now
+    )
+    .await
+    .unwrap());
+    let d = w.rec.drain(TEAM).await.unwrap();
+    assert!(w.sent().is_empty(), "the claim is still fresh");
+    assert_eq!(d.failed, 1, "the email stays queued");
+    // Twenty minutes on, the next drain takes the stale claim over.
+    w.clock.set("2026-12-11T12:20:00Z");
+    w.rec.drain(TEAM).await.unwrap();
+    assert_eq!(w.sent(), vec!["subscription_started"]);
+    assert!(w.row().await.pending_effects.is_empty());
+    // And never again.
+    w.clock.set("2026-12-12T12:20:00Z");
+    super::events::add_effects(
+        &w.rec,
+        TEAM,
+        vec![(
+            super::effects::Effect::Send {
+                template: super::effects::Template::SubscriptionStarted,
+            },
+            "in_TEST_0001".into(),
+        )],
+    )
+    .await
+    .unwrap();
+    w.rec.drain(TEAM).await.unwrap();
+    assert_eq!(w.sent(), vec!["subscription_started"]);
 }

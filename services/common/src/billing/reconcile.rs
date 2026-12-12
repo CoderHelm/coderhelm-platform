@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use super::derive::{self, PriceIds, Snapshot, Transition};
 use super::effects::{BillingEffects, Effect};
 use super::notices;
-use super::store::{self, StoreError, Table};
+use super::store::{self, MapKey, StoreError, Table};
 use super::stripe::{Client, IdemKey, Invoice, StripeError, Subscription, TeamClient};
 use super::types::{BillingRow, State, RELAY_TEAM_INDEX_PREFIX};
 
@@ -116,6 +116,9 @@ pub struct Reconciler {
     pub effects: Arc<dyn BillingEffects>,
     pub clock: Arc<dyn Clock>,
 }
+
+/// A drain's claim on an effect older than this is a crashed drain's.
+pub const CLAIM_STALE_MINUTES: i64 = 15;
 
 /// What a drain did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -332,12 +335,45 @@ impl Reconciler {
         let Some(row) = store::get_row(self.table.as_ref(), team).await? else {
             return Ok(Drained::default());
         };
+        self.drain_snapshot(team, &row).await
+    }
+
+    /// Runs the effects of a row as read at some point. Each is claimed on
+    /// the stored row before it runs, so an effect another drain already
+    /// ran (and removed) or is running now is skipped: a stale read can
+    /// never run an old `PauseRepos` after a newer `ResumeRepos`.
+    pub async fn drain_snapshot(
+        &self,
+        team: &str,
+        row: &BillingRow,
+    ) -> Result<Drained, ReconcileError> {
         let mut pending: Vec<_> = row.pending_effects.iter().collect();
         pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then(a.0.cmp(b.0)));
         let mut out = Drained::default();
+        let token = ulid::Ulid::new().to_string();
         for (id, p) in pending {
+            let now = self.clock.now();
+            let stale = now - chrono::Duration::minutes(CLAIM_STALE_MINUTES);
+            let fmt = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let claimed = self
+                .table
+                .claim_map_key(
+                    &MapKey {
+                        pk: team,
+                        sk: super::types::BILLING_SK,
+                        map: "pending_effects",
+                        key: id,
+                    },
+                    &token,
+                    &fmt(now),
+                    &fmt(stale),
+                )
+                .await?;
+            if !claimed {
+                continue;
+            }
             let ok = match Effect::parse(p) {
-                Some(e) => self.run(team, &row, &e, &p.key).await,
+                Some(e) => self.run(team, row, &e, &p.key).await,
                 None => {
                     tracing::warn!(team_id = %team, kind = %p.kind, "unknown billing effect dropped");
                     Ok(())
@@ -354,13 +390,39 @@ impl Reconciler {
                     {
                         Ok(_) => out.ran += 1,
                         Err(e) => {
+                            // Free it for the next drain (running it again is
+                            // safe; an email's notice is already `sent`).
                             tracing::warn!(team_id = %team, error = %e, "billing effect ran but stays queued");
+                            let _ = self
+                                .table
+                                .unclaim_map_key(
+                                    &MapKey {
+                                        pk: team,
+                                        sk: super::types::BILLING_SK,
+                                        map: "pending_effects",
+                                        key: id,
+                                    },
+                                    &token,
+                                )
+                                .await;
                             out.failed += 1;
                         }
                     }
                 }
                 Err(e) => {
                     tracing::warn!(team_id = %team, kind = %p.kind, error = %e, "billing effect failed; kept for the next drain");
+                    let _ = self
+                        .table
+                        .unclaim_map_key(
+                            &MapKey {
+                                pk: team,
+                                sk: super::types::BILLING_SK,
+                                map: "pending_effects",
+                                key: id,
+                            },
+                            &token,
+                        )
+                        .await;
                     out.failed += 1;
                 }
             }
@@ -392,17 +454,27 @@ impl Reconciler {
                 Ok(())
             }
             Effect::Send { template } => {
-                let now = self.now_str();
+                let now = self.clock.now();
                 let t = template.as_str();
-                let claimed = notices::claim(self.table.as_ref(), team, t, key, &now)
+                match notices::claim_state(self.table.as_ref(), team, t, key, now)
                     .await
-                    .map_err(|e| e.to_string())?;
-                if !claimed {
-                    return Ok(());
+                    .map_err(|e| e.to_string())?
+                {
+                    notices::Claim::Claimed => {}
+                    notices::Claim::Sent => return Ok(()),
+                    // Another drain is sending it, or died doing so: keep
+                    // the effect; a later drain sends it once the claim is
+                    // stale, or finds it sent.
+                    notices::Claim::InFlight => return Err("email send in flight".into()),
                 }
                 if let Err(e) = fx.send(*template, team, key).await {
                     let _ = notices::release(self.table.as_ref(), team, t, key).await;
                     return Err(e);
+                }
+                // It went. A failed `sent` mark leaves the claim to go stale,
+                // but the effect is done: never send it again from here.
+                if let Err(e) = notices::mark_sent(self.table.as_ref(), team, t, key, now).await {
+                    tracing::warn!(team_id = %team, error = %e, "billing email sent; its marker wasn't updated");
                 }
                 Ok(())
             }

@@ -43,6 +43,15 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+/// One entry of a map attribute: `map[key]` on the item `pk`/`sk`.
+#[derive(Debug, Clone, Copy)]
+pub struct MapKey<'a> {
+    pub pk: &'a str,
+    pub sk: &'a str,
+    pub map: &'a str,
+    pub key: &'a str,
+}
+
 #[async_trait::async_trait]
 pub trait Table: Send + Sync {
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StoreError>;
@@ -64,6 +73,18 @@ pub trait Table: Send + Sync {
         key: &str,
     ) -> Result<bool, StoreError>;
     async fn delete(&self, pk: &str, sk: &str) -> Result<(), StoreError>;
+    /// Claims `map[key]` for `token` (setting `claimed_by` and `claimed_at`,
+    /// adding 1 to `version`) when it exists and is unclaimed or its claim
+    /// is older than `stale_before`. `Ok(false)`: gone, or someone else's.
+    async fn claim_map_key(
+        &self,
+        at: &MapKey<'_>,
+        token: &str,
+        now: &str,
+        stale_before: &str,
+    ) -> Result<bool, StoreError>;
+    /// Drops this token's claim on `map[key]` (the effect failed).
+    async fn unclaim_map_key(&self, at: &MapKey<'_>, token: &str) -> Result<(), StoreError>;
 }
 
 fn key_of(item: &Item) -> Result<(String, String), StoreError> {
@@ -226,6 +247,68 @@ impl Table for Memory {
     async fn delete(&self, pk: &str, sk: &str) -> Result<(), StoreError> {
         self.write()?;
         self.lock().remove(&(pk.to_string(), sk.to_string()));
+        Ok(())
+    }
+
+    async fn claim_map_key(
+        &self,
+        at: &MapKey<'_>,
+        token: &str,
+        now: &str,
+        stale_before: &str,
+    ) -> Result<bool, StoreError> {
+        let MapKey { pk, sk, map, key } = *at;
+        self.write()?;
+        let mut items = self.lock();
+        let Some(item) = items.get_mut(&(pk.to_string(), sk.to_string())) else {
+            return Ok(false);
+        };
+        let Some(entry) = item
+            .get_mut(map)
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut(key))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(false);
+        };
+        let free = match entry.get("claimed_at").and_then(Value::as_str) {
+            None => true,
+            Some(at) => at < stale_before,
+        };
+        if !free {
+            return Ok(false);
+        }
+        entry.insert("claimed_by".into(), Value::String(token.into()));
+        entry.insert("claimed_at".into(), Value::String(now.into()));
+        let v = item.get("version").and_then(Value::as_u64).unwrap_or(0);
+        item.insert("version".into(), Value::from(v + 1));
+        Ok(true)
+    }
+
+    async fn unclaim_map_key(&self, at: &MapKey<'_>, token: &str) -> Result<(), StoreError> {
+        let MapKey { pk, sk, map, key } = *at;
+        self.write()?;
+        let mut items = self.lock();
+        let Some(item) = items.get_mut(&(pk.to_string(), sk.to_string())) else {
+            return Ok(());
+        };
+        let mut changed = false;
+        if let Some(entry) = item
+            .get_mut(map)
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut(key))
+            .and_then(Value::as_object_mut)
+        {
+            if entry.get("claimed_by").and_then(Value::as_str) == Some(token) {
+                entry.remove("claimed_by");
+                entry.remove("claimed_at");
+                changed = true;
+            }
+        }
+        if changed {
+            let v = item.get("version").and_then(Value::as_u64).unwrap_or(0);
+            item.insert("version".into(), Value::from(v + 1));
+        }
         Ok(())
     }
 }
@@ -447,6 +530,72 @@ impl Table for Dynamo {
             Ok(_) => Ok(true),
             Err(e) => match err(e) {
                 StoreError::Conflict => Ok(false),
+                other => Err(other),
+            },
+        }
+    }
+
+    async fn claim_map_key(
+        &self,
+        at: &MapKey<'_>,
+        token: &str,
+        now: &str,
+        stale_before: &str,
+    ) -> Result<bool, StoreError> {
+        let MapKey { pk, sk, map, key } = *at;
+        let r = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(pk.into()))
+            .key("sk", AttributeValue::S(sk.into()))
+            .update_expression("SET #m.#k.#cb = :t, #m.#k.#ca = :n ADD #v :one")
+            .condition_expression(
+                "attribute_exists(#m.#k) AND (attribute_not_exists(#m.#k.#ca) OR #m.#k.#ca < :stale)",
+            )
+            .expression_attribute_names("#m", map)
+            .expression_attribute_names("#k", key)
+            .expression_attribute_names("#cb", "claimed_by")
+            .expression_attribute_names("#ca", "claimed_at")
+            .expression_attribute_names("#v", "version")
+            .expression_attribute_values(":t", AttributeValue::S(token.into()))
+            .expression_attribute_values(":n", AttributeValue::S(now.into()))
+            .expression_attribute_values(":stale", AttributeValue::S(stale_before.into()))
+            .expression_attribute_values(":one", AttributeValue::N("1".into()))
+            .send()
+            .await;
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) => match err(e) {
+                StoreError::Conflict => Ok(false),
+                other => Err(other),
+            },
+        }
+    }
+
+    async fn unclaim_map_key(&self, at: &MapKey<'_>, token: &str) -> Result<(), StoreError> {
+        let MapKey { pk, sk, map, key } = *at;
+        let r = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(pk.into()))
+            .key("sk", AttributeValue::S(sk.into()))
+            .update_expression("REMOVE #m.#k.#cb, #m.#k.#ca ADD #v :one")
+            .condition_expression("#m.#k.#cb = :t")
+            .expression_attribute_names("#m", map)
+            .expression_attribute_names("#k", key)
+            .expression_attribute_names("#cb", "claimed_by")
+            .expression_attribute_names("#ca", "claimed_at")
+            .expression_attribute_names("#v", "version")
+            .expression_attribute_values(":t", AttributeValue::S(token.into()))
+            .expression_attribute_values(":one", AttributeValue::N("1".into()))
+            .send()
+            .await;
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) => match err(e) {
+                StoreError::Conflict => Ok(()),
                 other => Err(other),
             },
         }

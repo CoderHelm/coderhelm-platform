@@ -267,6 +267,9 @@ pub struct Invoice {
     pub payments: Option<List<InvoicePayment>>,
     #[serde(default)]
     pub invoice_pdf: Option<String>,
+    /// Credit notes issued after payment (refunds included).
+    #[serde(default)]
+    pub post_payment_credit_notes_amount: i64,
 }
 
 impl Invoice {
@@ -1343,8 +1346,26 @@ impl Fake {
                 }
             }
             (Method::Post, ["credit_notes"]) => {
+                // Stripe refuses a credit note with neither an amount nor lines.
+                let amount = param("amount").and_then(|a| a.parse::<i64>().ok());
+                let has_lines = req.params.0.iter().any(|(k, _)| k.starts_with("lines["));
+                if amount.is_none() && !has_lines {
+                    return Response {
+                        status: 400,
+                        body: serde_json::json!({"error": {"type": "invalid_request_error", "code": "parameter_missing", "param": "amount"}}),
+                        should_retry: None,
+                    };
+                }
+                let amount = amount.unwrap_or(0);
                 let id = format!("cn_TEST_{:04}", self.calls().len());
-                let note = serde_json::json!({"id": id, "object": "credit_note", "invoice": param("invoice"), "amount": 0});
+                let invoice = param("invoice").unwrap_or_default();
+                if let Some(inv) = self.lock_objects().get_mut(&invoice) {
+                    let before = inv["post_payment_credit_notes_amount"]
+                        .as_i64()
+                        .unwrap_or(0);
+                    inv["post_payment_credit_notes_amount"] = serde_json::json!(before + amount);
+                }
+                let note = serde_json::json!({"id": id, "object": "credit_note", "invoice": invoice, "amount": amount});
                 self.put(note.clone());
                 Self::ok(note)
             }

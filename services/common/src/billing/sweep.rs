@@ -161,7 +161,8 @@ async fn refunds_due(rec: &Reconciler, now: DateTime<Utc>, report: &mut SweepRep
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if sk.split('#').next().unwrap_or_default() > now_s.as_str() {
+        let due = i.get("due_at").and_then(Value::as_str).unwrap_or_default();
+        if due.is_empty() || due > now_s.as_str() {
             continue;
         }
         let team = i
@@ -179,12 +180,37 @@ async fn refunds_due(rec: &Reconciler, now: DateTime<Utc>, report: &mut SweepRep
             report.errors += 1;
             continue;
         };
+        // The team is on Team again (staff restored it from this payment,
+        // 12.22): no automatic refund; staff hear of it and decide.
+        if matches!(row.state, State::Active | State::Canceling | State::PastDue) {
+            let _ = rec
+                .effects
+                .staff_alert(&team, "paid_after_cancel_team_restored", &invoice)
+                .await;
+            let _ = rec.table.delete(REFUND_DUE_PK, &sk).await;
+            continue;
+        }
         let Ok(c) = rec.stripe.team(&row) else {
             let _ = rec.table.delete(REFUND_DUE_PK, &sk).await;
             continue;
         };
+        // Already credited (an earlier sweep's note, or staff by hand): done.
+        match c.retrieve_invoice(&invoice).await {
+            Ok(inv) if inv.post_payment_credit_notes_amount >= amount && amount > 0 => {
+                let _ = rec.table.delete(REFUND_DUE_PK, &sk).await;
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        }
+        // A credit note needs `amount` (or lines); `refund_amount` sends it
+        // back to the card.
         let params = Params::new()
             .add("invoice", invoice.clone())
+            .add("amount", amount.to_string())
             .add("refund_amount", amount.to_string())
             .add("reason", "order_change")
             .add("memo", "Refunded: paid after the plan ended");
