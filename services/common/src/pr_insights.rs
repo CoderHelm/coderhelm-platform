@@ -884,7 +884,7 @@ pub fn coderhelm_unreviewed(hist: &[&History], now: i64) -> Option<Insight> {
                 hist,
                 now,
                 "Closed, nobody reviewed",
-                |h| unreviewed_close(h),
+                unreviewed_close,
                 |h| h.closed_at,
             ),
         ),
