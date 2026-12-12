@@ -109,8 +109,10 @@ pub fn set(config: Option<BillingConfig>) {
     let mut g = CONFIG.write().unwrap_or_else(|e| e.into_inner());
     let mode_before = g.as_ref().and_then(|l| l.config.as_ref().map(|c| c.mode));
     if mode_now != mode_before {
+        // Fixed strings only: nothing read from the secret reaches a log.
         match mode_now {
-            Some(m) => tracing::info!("billing mode: {}", m.as_str()),
+            Some(StripeMode::Test) => tracing::info!("billing mode: test"),
+            Some(StripeMode::Live) => tracing::info!("billing mode: live"),
             None => tracing::info!("billing mode: off"),
         }
     }
