@@ -128,6 +128,9 @@ pub mod alert_budget;
 /// Dockerfile base images: their package lists matched against OSV's
 /// distribution data, fixed by pinning the same tag to a newer digest.
 pub mod base_images;
+/// Billing on the hosted deployment: plans, the Stripe state machine, the
+/// reconciler and its outbox, entitlements. Never limits a self-hosted install.
+pub mod billing;
 pub mod browser_suite;
 pub mod connected_access;
 /// The repository's deploy label as a verification gate: its workflow's

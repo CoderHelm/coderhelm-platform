@@ -610,18 +610,30 @@ export class DatabaseStack extends cdk.Stack {
     new cdk.CfnOutput(this, "InfraTableName", {
       value: this.infraTable.tableName,
     });
-    // Retained temporarily — CF export still referenced by previously deployed stacks.
-    // Safe to remove after one successful deploy cycle.
+    // Billing (hosted): the billing row per team, Stripe event markers,
+    // once-only notices, invoice cache, relay billing rows. Created on every
+    // install and empty on a self-hosted one. `ttl` expires markers and
+    // notices; `gsi1` finds a team from its Stripe customer
+    // (`STRIPECUS#<id>`) and the installs a team pays for (`RELAYTEAM#<id>`).
     this.billingTable = new dynamodb.TableV2(this, "BillingTable", {
       tableName: `${props.cfg.prefix}-billing-data`,
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
       sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
       billing: dynamodb.Billing.onDemand(),
+      encryption: dynamodb.TableEncryptionV2.customerManagedKey(
+        this.encryptionKey
+      ),
       pointInTimeRecoverySpecification: {
         pointInTimeRecoveryEnabled: true,
       },
       deletionProtection: isProd,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
+      timeToLiveAttribute: "ttl",
+    });
+    this.billingTable.addGlobalSecondaryIndex({
+      indexName: "gsi1",
+      partitionKey: { name: "gsi1pk", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "gsi1sk", type: dynamodb.AttributeType.STRING },
     });
     new cdk.CfnOutput(this, "BillingTableName", {
       value: this.billingTable.tableName,

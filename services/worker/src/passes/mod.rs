@@ -1401,6 +1401,8 @@ pub mod aws_permissions;
 pub mod base_change;
 pub mod base_images;
 pub mod bedrock_sync;
+pub mod billing_events;
+pub mod billing_sweep;
 mod branch_update;
 /// A run waiting for another change to merge (`common::change_wait`).
 pub mod change_wait;

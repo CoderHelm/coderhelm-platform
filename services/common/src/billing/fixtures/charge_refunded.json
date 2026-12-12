@@ -1,0 +1,18 @@
+{
+  "id": "evt_TEST_0025",
+  "object": "event",
+  "type": "charge.refunded",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "ch_TEST_0001",
+      "object": "charge",
+      "customer": "cus_TEST_ACME",
+      "amount": 9900,
+      "amount_refunded": 9900,
+      "refunded": true
+    }
+  }
+}

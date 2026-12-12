@@ -24,6 +24,8 @@ use serde::Serialize;
 pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "ticket",
     "relay_retry",
+    "billing_event",
+    "billing_sweep",
     "webhook_emit",
     "webhook_send",
     "tool_proposals",

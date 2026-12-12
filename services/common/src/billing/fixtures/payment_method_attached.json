@@ -1,0 +1,22 @@
+{
+  "id": "evt_TEST_0017",
+  "object": "event",
+  "type": "payment_method.attached",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "pm_TEST_VISA",
+      "object": "payment_method",
+      "customer": "cus_TEST_ACME",
+      "card": {
+        "brand": "visa",
+        "last4": "4242",
+        "exp_month": 1,
+        "exp_year": 2028,
+        "wallet": null
+      }
+    }
+  }
+}
