@@ -1598,6 +1598,7 @@ pub mod second_reading;
 pub mod ticket_approach;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod map_use;
+pub mod plan_wake;
 #[cfg(test)]
 mod review_stamp;
 pub mod review_sweep;
@@ -2542,6 +2543,20 @@ async fn run_passes(
                     msg.base_branch = ps.base_branch.clone();
                 }
             }
+        }
+    }
+
+    // The hosted plan's gate (only while billing is enforced): a new run
+    // waits, its continuation kept, when the team has no model key, or its
+    // Free plan's build minutes or runs are used up. It goes on by itself
+    // (`plan_wake`). The run is counted here, once, when it starts.
+    if !msg.same_run() {
+        if let Some(p) = plan_wake::start_gate(state, msg, run_id).await {
+            info!(run_id, team_id = %msg.team_id, line = %p.line, "Run waits on the plan");
+            let duration = start.elapsed().as_secs();
+            let needs = common::run_recovery::paused(p);
+            token_room::pause(state, msg, run_id, &needs, usage, duration).await;
+            return Ok(());
         }
     }
 

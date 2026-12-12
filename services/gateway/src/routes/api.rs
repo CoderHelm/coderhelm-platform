@@ -1310,6 +1310,8 @@ fn run_pause(p: common::token_room::Pause) -> RunPause {
             common::token_room::PauseKind::TokenLimit => "token_limit",
             common::token_room::PauseKind::TokenRoom => "token_room",
             common::token_room::PauseKind::DailyLimit => "daily_limit",
+            common::token_room::PauseKind::PlanLimit => "plan_limit",
+            common::token_room::PauseKind::NoModelKey => "no_model_key",
         }
         .to_string(),
         limit: p.limit,
@@ -4982,18 +4984,66 @@ pub async fn set_repo_role(
     Ok(StatusCode::OK)
 }
 
+/// Whether the team's repository `repo` is on now.
+/// `None` when it can't be read.
+async fn repo_is_on(state: &AppState, team: &str, repo: &str) -> Option<bool> {
+    let out = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.repos_table_name)
+        .key("pk", attr_s(team))
+        .key("sk", attr_s(&format!("REPO#{repo}")))
+        .send()
+        .await
+        .ok()?;
+    Some(
+        out.item()
+            .and_then(|i| i.get("enabled").and_then(|v| v.as_bool().ok()).copied())
+            .unwrap_or(false),
+    )
+}
+
+/// Whether the Free plan's repository limit is asked about this switch: only
+/// for a repository known to be off. One that is on stays on, and a read
+/// that failed lets the switch go on (our fault never refuses).
+fn repo_limit_applies(this_on: Option<bool>) -> bool {
+    this_on == Some(false)
+}
+
+/// A person's switch, on or off: `paused_by` goes, so a later move to Team
+/// (`resume_repos`) never undoes what the person chose.
+pub(crate) const REPO_ON_UPDATE: &str = "SET enabled = :e, ticket_source = :ts, repo_name = :rn, \
+     onboard_status = :os, updated_at = :ua REMOVE paused_by";
+pub(crate) const REPO_OFF_UPDATE: &str = "SET enabled = :e, updated_at = :ua REMOVE paused_by";
+
 /// POST /api/repos/:owner/:name — update repo config.
 pub async fn update_repo(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path((owner, name)): axum::extract::Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     claims.require_role(3)?; // admin+
     let repo = format!("{owner}/{name}");
     validate_repo_name(&repo)?;
     let enabled = body["enabled"].as_bool().unwrap_or(true);
     let now = chrono::Utc::now().to_rfc3339();
+
+    // The hosted Free plan's repositories (only while billing is enforced;
+    // a repository already on stays on).
+    if enabled
+        && common::billing::gate::enforcing(&claims.team_id)
+            .await
+            .is_some()
+    {
+        let on = super::plan_gate::active_repos(&state, &claims.team_id).await;
+        let this_on = repo_is_on(&state, &claims.team_id, &repo).await;
+        if repo_limit_applies(this_on) {
+            if let Some(refused) = super::plan_gate::repo_refusal(&claims.team_id, on).await {
+                return Ok(refused);
+            }
+        }
+    }
 
     if enabled {
         state
@@ -5002,9 +5052,7 @@ pub async fn update_repo(
             .table_name(&state.config.repos_table_name)
             .key("pk", attr_s(&claims.team_id))
             .key("sk", attr_s(&format!("REPO#{repo}")))
-            .update_expression(
-                "SET enabled = :e, ticket_source = :ts, repo_name = :rn, onboard_status = :os, updated_at = :ua",
-            )
+            .update_expression(REPO_ON_UPDATE)
             .expression_attribute_values(":e", AttributeValue::Bool(true))
             .expression_attribute_values(":ts", attr_s("github"))
             .expression_attribute_values(":rn", attr_s(&repo))
@@ -5023,7 +5071,7 @@ pub async fn update_repo(
             .table_name(&state.config.repos_table_name)
             .key("pk", attr_s(&claims.team_id))
             .key("sk", attr_s(&format!("REPO#{repo}")))
-            .update_expression("SET enabled = :e, updated_at = :ua")
+            .update_expression(REPO_OFF_UPDATE)
             .expression_attribute_values(":e", AttributeValue::Bool(false))
             .expression_attribute_values(":ua", attr_s(&now))
             .send()
@@ -5198,7 +5246,7 @@ pub async fn update_repo(
         }
     }
 
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
 }
 
 /// DELETE /api/repos/:owner/:name — remove a repo from this team.
@@ -7030,6 +7078,16 @@ pub async fn update_model_provider(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    // Runs that waited for a key start within a minute (hosted, while
+    // billing is enforced: no run waits on a key otherwise).
+    if common::billing::gate::enforced_here().await {
+        if let Some(rt) = common::billing::runtime() {
+            if let Err(e) = rt.effects().wake_plan_waiters(&claims.team_id).await {
+                warn!(team_id = %claims.team_id, error = %e, "Runs waiting for a key not woken; the sweep will");
+            }
+        }
+    }
+
     Ok(Json(json!({ "status": "ok", "provider": "anthropic" })))
 }
 
@@ -8341,5 +8399,24 @@ mod forge_register_tests {
         let got = register(state, registration(TEAM, SECRET)).await;
         assert_eq!(got, Ok(StatusCode::NO_CONTENT));
         assert_eq!(saved(&store).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod repo_switch_tests {
+    use super::*;
+
+    #[test]
+    fn a_repository_that_cant_be_read_is_never_refused() {
+        assert!(!repo_limit_applies(None), "our own read failure fails open");
+        assert!(!repo_limit_applies(Some(true)), "on stays on");
+        assert!(repo_limit_applies(Some(false)));
+    }
+
+    #[test]
+    fn a_persons_switch_clears_the_plans_mark() {
+        let mark = format!("REMOVE {}", common::billing::plan_effects::PAUSED_BY);
+        assert!(REPO_ON_UPDATE.ends_with(&mark), "{REPO_ON_UPDATE}");
+        assert!(REPO_OFF_UPDATE.ends_with(&mark), "{REPO_OFF_UPDATE}");
     }
 }

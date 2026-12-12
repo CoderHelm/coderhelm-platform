@@ -37,7 +37,17 @@ pub async fn link_installation(
     let installation_id = body.installation_id;
 
     // Verify the installation belongs to this GitHub App by calling the GitHub API
-    let (org_login, _account_id) = verify_installation(&state, installation_id).await?;
+    let (org_login, account_id) = verify_installation(&state, installation_id).await?;
+    // One Free team per GitHub account (hosted, while billing is enforced).
+    if super::plan_gate::installation_refusal(&claims.team_id, account_id)
+        .await
+        .is_some()
+    {
+        return Ok(Json(json!({
+            "error": common::billing::gate::FREE_INSTALLATION_TAKEN,
+            "code": "free_installation_taken",
+        })));
+    }
 
     let owner = super::github_webhook::resolve_team_by_installation(&state, installation_id).await;
     match link_decision(owner.as_deref(), &claims.team_id) {

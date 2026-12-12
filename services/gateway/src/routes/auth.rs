@@ -2534,6 +2534,16 @@ pub(crate) async fn github_sign_in_with_token(
         let mut linked = 0usize;
         for (inst_id, org) in linkable {
             let owner = super::github_webhook::resolve_team_by_installation(state, *inst_id).await;
+            // One Free team per GitHub account (hosted, while billing is
+            // enforced): the installation stays with the team that has it.
+            if super::plan_gate::link_refused(state, &claims.team_id, *inst_id).await {
+                warn!(
+                    installation_id = inst_id,
+                    team_id = %claims.team_id,
+                    "GitHub account already on the Free plan in another team; not linking it here"
+                );
+                continue;
+            }
             if !may_link_installation(owner.as_deref(), &claims.team_id) {
                 warn!(
                     installation_id = inst_id,
@@ -2953,7 +2963,14 @@ pub(crate) async fn github_sign_in_with_token(
         Some(_) if reader_team.is_some() => None,
         Some(&(inst_id, _)) => {
             let owner = super::github_webhook::resolve_team_by_installation(state, inst_id).await;
-            if may_link_installation(owner.as_deref(), &team_id) {
+            if super::plan_gate::link_refused(state, &team_id, inst_id).await {
+                warn!(
+                    installation_id = inst_id,
+                    team_id = %team_id,
+                    "GitHub account already on the Free plan in another team; not linking it here"
+                );
+                None
+            } else if may_link_installation(owner.as_deref(), &team_id) {
                 Some(inst_id)
             } else {
                 warn!(
