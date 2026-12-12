@@ -1,0 +1,17 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Card for CoderHelm changed
+
+Card for CoderHelm changed
+
+The card for Acme's plan is now Visa ending 4242.
+
+Changed by Dana Lee.
+
+If this wasn't you or someone you know, contact support.
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

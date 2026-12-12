@@ -1,0 +1,16 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Your CoderHelm Team plan renews on Jan 12
+
+Your CoderHelm Team plan renews on Jan 12
+
+Acme's annual Team plan renews on Jan 12, 2027 for $948.00 plus tax, charged to Visa ending 4242.
+
+To change or cancel, do it before then. Nothing to do if it should renew.
+
+Review billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

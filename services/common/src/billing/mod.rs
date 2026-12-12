@@ -23,6 +23,7 @@ pub mod derive;
 pub mod effects;
 pub mod entitlements;
 pub mod events;
+pub mod mail;
 pub mod notices;
 pub mod reconcile;
 pub mod store;

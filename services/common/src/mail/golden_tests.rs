@@ -495,7 +495,12 @@ fn every_relayed_email_matches_its_golden_file() {
             "{name}: HTML changed (UPDATE_GOLDEN=1 to accept)"
         );
     }
-    for t in TEMPLATES {
+    // Billing emails are never relayed; their goldens are written by
+    // `billing::mail`'s tests (`golden/billing_*`).
+    for t in TEMPLATES
+        .iter()
+        .filter(|t| crate::billing::Template::parse(t.id).is_none())
+    {
         assert!(seen.contains(t.id), "{} has no golden case", t.id);
     }
 }

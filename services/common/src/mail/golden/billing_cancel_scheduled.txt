@@ -1,0 +1,16 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Team ends on Jan 12
+
+Team ends on Jan 12
+
+Acme keeps Team until Jan 12, 2027, then moves to the Free plan. Nothing is deleted.
+
+Changed your mind? Keep Team any time before then.
+
+Keep Team: https://app.coderhelm.com/settings/billing/?keep=1
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

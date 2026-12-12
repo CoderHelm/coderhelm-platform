@@ -1,0 +1,13 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Set up billing for CoderHelm's relay by Jan 10
+
+Set up billing for CoderHelm's relay by Jan 10
+
+Without it, GitHub events, tokens and email through CoderHelm stop for acme-prod on Jan 10, 2027. Everything else keeps working.
+
+Set up billing: https://app.coderhelm.com/relay/billing/?install=inst_example
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

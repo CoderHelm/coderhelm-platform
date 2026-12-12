@@ -1,0 +1,13 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: CoderHelm's relay is back for acme-prod
+
+CoderHelm's relay is back for acme-prod
+
+Billing is set up, so GitHub events, tokens and email through CoderHelm work again for acme-prod.
+
+Events held for it in the last 24 hours were forwarded.
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

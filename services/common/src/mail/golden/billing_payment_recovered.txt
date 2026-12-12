@@ -1,0 +1,17 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Thanks, payment received
+
+Thanks, payment received
+
+Team is running normally for Acme.
+
+Paid: $107.79
+Card: Visa ending 4242
+Invoice: CH-0042-0007
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.
