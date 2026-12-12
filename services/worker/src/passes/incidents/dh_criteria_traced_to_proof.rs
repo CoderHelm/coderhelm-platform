@@ -137,8 +137,8 @@ fn each_criterion_is_traced_and_the_unproven_one_is_open() {
     assert!(body.contains("proven both ways"));
     assert!(body.contains("| none | no test |"));
     let fold = body
-        .find(common::pr_body::EVIDENCE)
-        .expect("the checks fold");
+        .find(common::pr_body::REVIEW_NOTES)
+        .expect("the one fold, with the checks");
     assert!(body.find("Acceptance criteria, traced").unwrap() > fold);
     // Built again from the same facts, the same table: nothing piles up.
     let again =

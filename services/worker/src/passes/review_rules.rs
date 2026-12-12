@@ -389,6 +389,90 @@ pub fn diff_check_findings(
     out
 }
 
+/// The review's findings, with no model, for data hidden in the wrong
+/// place (`common::source_rules`): a filter on one page of fetched results
+/// and a record the ticket names hidden by a pattern or its shape block,
+/// as verified defects with the failing input; a website filter for a data
+/// problem `plan` (the planner's findings) puts upstream is a note.
+/// `files` are path, status and patch; `ticket` the ticket's words.
+pub fn source_findings(
+    files: &[(String, String, String)],
+    ticket: &str,
+    plan: &str,
+) -> Vec<Finding> {
+    use common::source_rules as sr;
+    let found = sr::check(files, ticket, plan);
+    let mut out = Vec::new();
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for (hits, title, rule, body, input) in [
+        (
+            &found.page_filters,
+            sr::PAGE_FILTER_TITLE,
+            sr::PAGE_FILTER_RULE,
+            "This filters a page of results the API already paginated: a page with a hidden item shows fewer rows than its size, and the total and the page count still include it. Hide it in the query (a WHERE clause or an API parameter) or upstream in the sync, so counts and pages stay right.",
+            "a page of ten results from the API with one hidden item: the page shows nine, and the total still counts ten",
+        ),
+        (
+            &found.pattern_hides,
+            sr::PATTERN_HIDE_TITLE,
+            sr::BY_ID_RULE,
+            "The ticket names the record to hide, and this hides it by a guess (a name pattern or the shape of its schedule) that also matches real records. Hide it by its stable ID, in the sync that brings it in, with a comment naming the record.",
+            "a real record with the same shape or a matching name (a class with no sessions yet, an item whose name contains the word) is hidden too",
+        ),
+    ] {
+        for h in hits {
+            if seen.iter().any(|(p, t)| *p == h.path && *t == title) {
+                continue;
+            }
+            seen.push((h.path.clone(), title));
+            let mut f = Finding {
+                file: h.path.clone(),
+                severity: "blocking".into(),
+                category: "data".into(),
+                title: title.to_string(),
+                body: format!("{body} The line: `{}`.", h.line.replace('`', "'")),
+                evidence: Some("verified-defect".into()),
+                failing_input: Some(input.to_string()),
+                caused_by_diff: Some(true),
+                ..Default::default()
+            };
+            require(&mut f, rule, &format!("`{}` adds `{}`", h.path, h.line));
+            out.push(f);
+        }
+    }
+    for h in &found.upstream {
+        if seen.iter().any(|(p, _)| *p == h.path) {
+            continue;
+        }
+        seen.push((h.path.clone(), sr::UPSTREAM_NOTE_TITLE));
+        let mut f = Finding {
+            file: h.path.clone(),
+            severity: "low".into(),
+            category: "data".into(),
+            title: sr::UPSTREAM_NOTE_TITLE.to_string(),
+            body: format!(
+                "The plan puts this data problem upstream (in the sync or import that brings the data in), and this filters it in the website instead. The fix belongs at the source, by the record's ID; the website filters only what the ticket asks about how the website shows things. The line: `{}`.",
+                h.line.replace('`', "'")
+            ),
+            evidence: Some("verified-defect".into()),
+            caused_by_diff: Some(true),
+            optional: Some(true),
+            ..Default::default()
+        };
+        super::review_policy::demote(
+            &mut f,
+            "A note, not a block: the website filter works; the plan says where the fix belongs.",
+        );
+        out.push(f);
+    }
+    for f in out.iter_mut() {
+        if let Some((_, _, patch)) = files.iter().find(|(p, _, _)| *p == f.file) {
+            f.line = anchor_line(patch, &f.body);
+        }
+    }
+    out
+}
+
 /// The review's finding for app code that throws, asserts or exits when
 /// CMS content is missing (`common::content_gap::content_throws`): one per
 /// file, a verified defect the fix round makes tolerant.
@@ -448,6 +532,18 @@ pub const CHECKS_STARTED: &[(&str, &str)] = &[
     (
         "A build or page that fails when CMS content is missing",
         "2026-11-24T18:00:00Z",
+    ),
+    (
+        common::source_rules::PAGE_FILTER_TITLE,
+        "2026-12-11T22:00:00Z",
+    ),
+    (
+        common::source_rules::PATTERN_HIDE_TITLE,
+        "2026-12-11T22:00:00Z",
+    ),
+    (
+        common::source_rules::UPSTREAM_NOTE_TITLE,
+        "2026-12-11T22:00:00Z",
     ),
 ];
 

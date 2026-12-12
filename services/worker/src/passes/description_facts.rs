@@ -770,7 +770,17 @@ pub fn shape_for(
     facts.open = open;
     // The risk's reason, from the checked text, when the diff gave none.
     if let Some(r) = facts.risk.as_mut().filter(|r| r.why.is_empty()) {
-        let said = one_line(&section(&checked, &["risk"]).join(" "));
+        let mut said = one_line(&section(&checked, &["risk"]).join(" "));
+        // The written sections past the lead are the run page's once laid
+        // out (`pr_layout`): the lead's own Risk line keeps its reason.
+        if said.is_empty() {
+            said = body
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("**Risk:** "))
+                .and_then(|r| r.split_once(". "))
+                .map(|(_, why)| why.to_string())
+                .unwrap_or_default();
+        }
         let said = said
             .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '*')
             .trim_start_matches("**Low**")
@@ -998,12 +1008,9 @@ mod tests {
             seen.contains("How to check: `cargo test -p export`."),
             "{seen}"
         );
-        for below in ["Source ticket: HARBOR-57", "the retry loop"] {
-            assert!(
-                s.body.contains(below) && !seen.contains(below),
-                "{below}: {}",
-                s.body
-            );
+        // The ticket line and the walkthrough are the run page's.
+        for gone in ["Source ticket: HARBOR-57", "the retry loop"] {
+            assert!(!s.body.contains(gone), "{gone}: {}", s.body);
         }
         assert_eq!(common::pr_layout::rubric(&s.body, &s.facts), vec![]);
         // Shaping what was shaped changes nothing.

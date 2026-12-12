@@ -420,6 +420,14 @@ pub fn body_holds_on(body: &str, ci_green: bool) -> Vec<Reason> {
             "Each item there says why it was deferred; CoderHelm finishes it on this branch when a comment asks, or the section goes if the work isn't needed.",
         ));
     }
+    // A change the plan puts in another connected repository has no pull
+    // request: the work is not finished (`common::plan_repos::missing_prs`).
+    if let Some(first) = common::plan_repos::elsewhere_lines(body).first() {
+        out.push(Reason::new(
+            first.clone(),
+            "The run page says why that pull request isn't open yet. Once it is, or the change isn't needed, the line comes out and this pull request is offered for review.",
+        ));
+    }
     // A check that would once have stopped the pull request (carried-over
     // commits, missing registrations, a migration that can't be released
     // safely, redirects): a named, checked problem.

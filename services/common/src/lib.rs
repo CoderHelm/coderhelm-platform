@@ -351,6 +351,8 @@ pub mod run_prs;
 /// Scope decided once at plan time, held in every round and in the
 /// description.
 pub mod scope_ledger;
+/// How CoderHelm fixes data: at its source, by ID, never after a page came back.
+pub mod source_rules;
 /// A pull request never ships a placeholder in place of what its ticket
 /// asks for: the diff check before it is offered for review.
 pub mod stub_check;

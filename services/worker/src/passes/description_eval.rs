@@ -910,9 +910,15 @@ pub fn failures(case: &Case, out: &Shaped) -> Vec<String> {
             why.push(format!("not in sight: {s}"));
         }
     }
+    // Below the lead, a description keeps only its one short fold: what
+    // else was collapsed is on the run page. A dependency update keeps its
+    // list of every update, so its collapsed lines must all be there.
+    let keeps_below = out.body.contains(common::pr_body::LABEL_START);
     for c in &case.collapsed {
         if !out.body.contains(c) {
-            why.push(format!("missing: {c}"));
+            if keeps_below {
+                why.push(format!("missing: {c}"));
+            }
         } else if seen.contains(c) {
             why.push(format!("in sight, belongs below: {c}"));
         }

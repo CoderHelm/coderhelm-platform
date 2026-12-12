@@ -4297,6 +4297,19 @@ async fn run_once(
             findings.retain(|x| x.title != f.title || x.file != f.file);
             findings.push(f);
         }
+        // Data hidden in the wrong place: a filter on one page of fetched
+        // results, a record the ticket names hidden by a pattern instead of
+        // its ID, a website filter for a problem the plan puts upstream
+        // (`common::source_rules`).
+        for f in super::review_rules::source_findings(
+            &diff_files(&compare),
+            &format!("{ticket_context}\n{pr_body}"),
+            &plan_context,
+        ) {
+            info!(pr = msg.pr_number, file = %f.file, title = %f.title, blocks = f.note_only.is_none(), "Data hidden in the wrong place");
+            findings.retain(|x| x.title != f.title || x.file != f.file);
+            findings.push(f);
+        }
         // Each acceptance line the reviewer calls unmet: a block by rule
         // with the diff line that shows it, a note without.
         let acceptance = super::review_acceptance::findings_for(

@@ -139,6 +139,11 @@ pub enum Section {
     /// the very top (see `ready::status_section`): a finished run never
     /// leaves its pull request a draft without saying why here.
     DraftStatus,
+    /// A change the plan puts in another connected repository that has no
+    /// pull request, at the very top: "Not finished: <repo> still needs
+    /// <change>", and the pull request stays a draft while it is there
+    /// (`common::plan_repos::missing_prs`).
+    Elsewhere,
     /// What a reviewer reads first: where to look, how to roll back, and
     /// each verification claim with the recorded check result it rests on
     /// (see `reviewer_guide`). Written from records, never by the writer.
@@ -149,7 +154,7 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 13] = [
+    const ALL: [Section; 14] = [
         Section::Links,
         Section::Mirrors,
         Section::MergeOrder,
@@ -161,6 +166,7 @@ impl Section {
         Section::OpenFindings,
         Section::Objections,
         Section::DraftStatus,
+        Section::Elsewhere,
         Section::ReviewerGuide,
         Section::CiNotes,
     ];
@@ -188,6 +194,10 @@ impl Section {
             Section::OpenFindings => (super::own_review::START, super::own_review::END),
             Section::Objections => (OBJECTIONS_START, OBJECTIONS_END),
             Section::DraftStatus => (super::ready::STATUS_START, super::ready::STATUS_END),
+            Section::Elsewhere => (
+                common::plan_repos::ELSEWHERE_START,
+                common::plan_repos::ELSEWHERE_END,
+            ),
             Section::ReviewerGuide => (super::reviewer_guide::START, super::reviewer_guide::END),
             Section::CiNotes => (common::flaky_checks::START, common::flaky_checks::END),
         }
@@ -228,6 +238,7 @@ pub struct Owned {
     pub open_findings: String,
     pub objections: String,
     pub draft_status: String,
+    pub elsewhere: String,
     pub reviewer_guide: String,
     pub ci_notes: String,
 }
@@ -246,6 +257,7 @@ impl Owned {
             Section::OpenFindings => &mut self.open_findings,
             Section::Objections => &mut self.objections,
             Section::DraftStatus => &mut self.draft_status,
+            Section::Elsewhere => &mut self.elsewhere,
             Section::ReviewerGuide => &mut self.reviewer_guide,
             Section::CiNotes => &mut self.ci_notes,
         }
@@ -439,6 +451,16 @@ pub fn assemble(rest: &str, owned: &Owned) -> String {
             draft_status.to_string()
         } else {
             format!("{draft_status}\n\n{body}")
+        };
+    }
+    // A planned change in another repository with no pull request: the
+    // first line of all.
+    let elsewhere = owned.elsewhere.trim();
+    if !elsewhere.is_empty() {
+        body = if body.is_empty() {
+            elsewhere.to_string()
+        } else {
+            format!("{elsewhere}\n\n{body}")
         };
     }
     format!("{body}{footer}")
@@ -1243,6 +1265,7 @@ mod tests {
             open_findings: String::new(),
             objections: String::new(),
             draft_status: String::new(),
+            elsewhere: String::new(),
             links: String::new(),
             reviewer_guide: String::new(),
             ci_notes: String::new(),

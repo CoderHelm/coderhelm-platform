@@ -68,7 +68,7 @@ fn the_reviewer_never_asks_for_what_the_write_guard_refuses() {
     let old = "export const a = {\n    one: 1,\n      two: 2\n}\n";
     let new = "export const a = {\n  one: 1,\n  two: 2,\n};\n";
     assert!(matches!(
-        guard.shape("web/src/pages/orders/list.tsx", old, new, true),
+        guard.shape("web/src/pages/orders/list.tsx", None, old, new),
         Shaped::Refused(m) if m.contains("only reformats")
     ));
     let f = formatting();
