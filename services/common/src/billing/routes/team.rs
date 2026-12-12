@@ -8,18 +8,18 @@
 //! the lease, the cancel reason, the tax hold override and their own items
 //! (`CHECKOUT`, `CANCELKEEP`, `IDEM#`, `SENDCOUNT#`).
 
-use chrono::Duration;
-use common::billing::api::{
+use crate::billing::api::{
     CardView, CheckoutPending, ConfigResponse, InvoiceList, InvoiceRow, Line, Manager, MessageKey,
     NextCharge, OpenInvoice, PayIntentResponse, PayResponse, PayStatus, PreviewResponse, PriceView,
     Prices, RelayInstallView, StatusResponse, StripeHealth, SubscribeRequest, SubscribeResponse,
     Summary, TaxIdInput, Then, UsageCounts, UsageLimits, UsageResponse,
 };
-use common::billing::effects::{Effect, Template};
-use common::billing::reconcile::Reason;
-use common::billing::store::Cond;
-use common::billing::stripe::{IdemKey, Params, StripeError};
-use common::billing::types::{Address, BillingRow, Interval, Plan, RelayBillRow, State};
+use crate::billing::effects::{Effect, Template};
+use crate::billing::reconcile::Reason;
+use crate::billing::store::Cond;
+use crate::billing::stripe::{IdemKey, Params, StripeError};
+use crate::billing::types::{Address, BillingRow, Interval, Plan, RelayBillRow, State};
+use chrono::Duration;
 use serde_json::{json, Value};
 
 use super::ctx::{
@@ -62,7 +62,7 @@ async fn reconcile(ctx: &Ctx, team: &str, route: &str) -> Result<(), ApiError> {
 /// Audit entries and emails for a route, through the team's outbox.
 pub async fn effects(ctx: &Ctx, team: &str, list: Vec<(Effect, String)>) {
     let rec = ctx.reconciler();
-    if common::billing::events::add_effects(&rec, team, list)
+    if crate::billing::events::add_effects(&rec, team, list)
         .await
         .is_ok()
     {
@@ -89,7 +89,7 @@ fn manage_only(row: &BillingRow) -> Result<(), ApiError> {
 // ── Reads ───────────────────────────────────────────────────────────────────
 
 pub async fn config(ctx: &Ctx) -> Result<ConfigResponse, ApiError> {
-    let view = |p: Result<common::billing::stripe::Price, ApiError>, fallback: Interval| match p {
+    let view = |p: Result<crate::billing::stripe::Price, ApiError>, fallback: Interval| match p {
         Ok(p) => PriceView {
             amount: p.unit_amount.unwrap_or(0),
             interval: p
@@ -148,7 +148,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
     let restricted_until = row
         .restricted_at
         .as_deref()
-        .and_then(common::billing::derive::parse_time)
+        .and_then(crate::billing::derive::parse_time)
         .map(|t| fmt(t + Duration::days(flags.unpaid_days)));
     let next_charge = match (row.state, row.interval, row.current_period_end.as_ref()) {
         (State::Active, Some(i), Some(at)) => match ctx.price(ctx.team_price(i)).await {
@@ -163,7 +163,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
     let lease_by = row
         .checkout_lock_until
         .as_deref()
-        .and_then(common::billing::derive::parse_time)
+        .and_then(crate::billing::derive::parse_time)
         .filter(|u| *u > now)
         .and(row.checkout_lock.as_deref())
         .filter(|by| *by != caller.sub)
@@ -208,7 +208,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
     out.tax_ids = Some(
         row.tax_ids
             .iter()
-            .map(|t| common::billing::api::TaxIdView {
+            .map(|t| crate::billing::api::TaxIdView {
                 kind: t.kind.clone(),
                 value_masked: t.value_masked.clone(),
                 verification: t.verification.clone(),
@@ -231,7 +231,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
             }),
         });
     }
-    let relay_key = format!("{}{team}", common::billing::types::RELAY_TEAM_INDEX_PREFIX);
+    let relay_key = format!("{}{team}", crate::billing::types::RELAY_TEAM_INDEX_PREFIX);
     let installs = ctx.table.query_gsi1(&relay_key).await.unwrap_or_default();
     out.relay_installs = Some(
         installs
@@ -270,7 +270,7 @@ pub async fn usage(
 ) -> Result<UsageResponse, ApiError> {
     let team = caller.team.as_str();
     let now = ctx.now();
-    let this_month = common::billing::usage::month_of(now);
+    let this_month = crate::billing::usage::month_of(now);
     let month = match month {
         Some(m) if m.len() == 7 && m.as_bytes()[4] == b'-' => m.to_string(),
         Some(_) => return Err(ApiError::bad_request("month is YYYY-MM")),
@@ -278,8 +278,8 @@ pub async fn usage(
     };
     let item = ctx.usage.month_item(team, &month).await.unwrap_or_default();
     let get = |k: &str| item.get(k).copied().unwrap_or(0);
-    let ent = common::billing::entitlements::entitlements_with(
-        &common::billing::entitlements::Sources {
+    let ent = crate::billing::entitlements::entitlements_with(
+        &crate::billing::entitlements::Sources {
             table: ctx.table.as_ref(),
             usage: ctx.usage.as_ref(),
             self_hosted: false,
@@ -289,12 +289,12 @@ pub async fn usage(
     )
     .await;
     let resets_at = if month == this_month {
-        fmt(common::billing::usage::resets_at(now))
+        fmt(crate::billing::usage::resets_at(now))
     } else {
         chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
             .ok()
             .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|d| fmt(common::billing::usage::resets_at(d.and_utc())))
+            .map(|d| fmt(crate::billing::usage::resets_at(d.and_utc())))
             .unwrap_or_default()
     };
     Ok(UsageResponse {
@@ -308,12 +308,12 @@ pub async fn usage(
             build_minutes: ent.limits.build_minutes.filter(|_| caller.manages),
         },
         used: UsageCounts {
-            runs: get(common::billing::usage::RUNS_FIELD),
-            reviews: get(common::billing::usage::REVIEWS_FIELD),
+            runs: get(crate::billing::usage::RUNS_FIELD),
+            reviews: get(crate::billing::usage::REVIEWS_FIELD),
             repos: ctx.dir.active_repos(team).await,
             build_minutes: caller
                 .manages
-                .then(|| get(common::billing::usage::BUILD_SECONDS_FIELD).div_ceil(60)),
+                .then(|| get(crate::billing::usage::BUILD_SECONDS_FIELD).div_ceil(60)),
         },
         runs_by_kind: Default::default(),
         waiting: Default::default(),
@@ -434,7 +434,7 @@ async fn then_for(ctx: &Ctx, interval: Interval) -> Result<Then, ApiError> {
 pub async fn preview(
     ctx: &Ctx,
     caller: &Caller,
-    req: &common::billing::api::PreviewRequest,
+    req: &crate::billing::api::PreviewRequest,
 ) -> Result<PreviewResponse, ApiError> {
     let row = ctx.row(&caller.team).await?;
     manage_only(&row)?;
@@ -465,7 +465,11 @@ pub async fn preview(
 /// customer is created with fixed params under `cus:<team>`, and its id goes
 /// on the row (the `gsi1` customer index) before any other call that can
 /// make an event (tax ids, cards, subscriptions).
-pub async fn ensure_customer(ctx: &Ctx, team: &str) -> Result<BillingRow, ApiError> {
+pub async fn ensure_customer(
+    ctx: &Ctx,
+    team: &str,
+    clock: Option<&str>,
+) -> Result<BillingRow, ApiError> {
     let row = ctx.row(team).await?;
     manage_only(&row)?;
     if row.stripe_customer_id.is_some() {
@@ -482,7 +486,10 @@ pub async fn ensure_customer(ctx: &Ctx, team: &str) -> Result<BillingRow, ApiErr
         .add("metadata[stripe_mode]", ctx.mode.as_str())
         .add("preferred_locales[0]", "en");
     let customer = c
-        .create_customer(p, IdemKey::fixed(format!("cus:{team}")))
+        .create_customer(
+            crate::billing::config::with_test_clock(p, clock),
+            IdemKey::fixed(format!("cus:{team}")),
+        )
         .await?;
     let id = customer.id.clone();
     let mode = ctx.mode;
@@ -665,7 +672,7 @@ async fn note_attempt(ctx: &Ctx, team: &str) -> Result<Vec<String>, ApiError> {
             a.iter()
                 .filter_map(Value::as_str)
                 .filter(|t| {
-                    common::billing::derive::parse_time(t)
+                    crate::billing::derive::parse_time(t)
                         .is_some_and(|t| now - t < Duration::minutes(10))
                 })
                 .map(str::to_string)
@@ -707,6 +714,7 @@ pub async fn subscribe(
     caller: &Caller,
     client_key: &str,
     req: SubscribeRequest,
+    clock: Option<&str>,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
     let row = ctx.row(team).await?;
@@ -744,7 +752,7 @@ pub async fn subscribe(
     }
     let attempts = note_attempt(ctx, team).await?;
     take_lease(ctx, team, caller).await?;
-    let out = subscribe_leased(ctx, caller, client_key, &req, &country, attempts).await;
+    let out = subscribe_leased(ctx, caller, client_key, &req, &country, attempts, clock).await;
     if out.is_err() {
         release_lease(ctx, team, caller).await;
     }
@@ -758,9 +766,10 @@ async fn subscribe_leased(
     req: &SubscribeRequest,
     country: &str,
     attempts: Vec<String>,
+    clock: Option<&str>,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
-    let row = ensure_customer(ctx, team).await?;
+    let row = ensure_customer(ctx, team, clock).await?;
     set_details(
         ctx,
         &row,
@@ -1016,7 +1025,7 @@ pub async fn abandon(ctx: &Ctx, caller: &Caller) -> Result<Reply, ApiError> {
 // ── Cards (12.2, 12.3) ──────────────────────────────────────────────────────
 
 pub async fn card_setup(ctx: &Ctx, caller: &Caller, client_key: &str) -> Result<Reply, ApiError> {
-    let row = ensure_customer(ctx, &caller.team).await?;
+    let row = ensure_customer(ctx, &caller.team, None).await?;
     let cus = row.stripe_customer_id.clone().unwrap_or_default();
     let p = Params::new()
         .add("customer", cus)
@@ -1072,7 +1081,7 @@ async fn pay_open(
                 status,
                 ..
             }) if status == 402 || code.as_deref() == Some("card_declined") => {
-                out["payment_error"] = json!({"message_key": common::billing::decline::message_key(code.as_deref(), decline_code.as_deref())});
+                out["payment_error"] = json!({"message_key": crate::billing::decline::message_key(code.as_deref(), decline_code.as_deref())});
                 all = false;
                 break;
             }
@@ -1093,7 +1102,7 @@ async fn reanchor(ctx: &Ctx, row: &BillingRow, client_key: &str) -> Result<(), A
     let since = row
         .restricted_at
         .as_deref()
-        .and_then(common::billing::derive::parse_time)
+        .and_then(crate::billing::derive::parse_time)
         .map(|t| t.timestamp())
         .unwrap_or(0);
     for d in c.list_invoices(sub, "draft").await? {
@@ -1214,7 +1223,8 @@ pub async fn card_remove(ctx: &Ctx, caller: &Caller) -> Result<Reply, ApiError> 
 
 // ── Invoices ────────────────────────────────────────────────────────────────
 
-async fn own_invoice(
+/// The team's own invoice (404 for another customer's).
+pub async fn own_invoice(
     ctx: &Ctx,
     row: &BillingRow,
     id: &str,
@@ -1305,7 +1315,7 @@ async fn pay_leased(
             status: PayStatus::Failed,
             client_secret: None,
             message_key: Some(
-                common::billing::decline::message_key(code.as_deref(), decline_code.as_deref())
+                crate::billing::decline::message_key(code.as_deref(), decline_code.as_deref())
                     .to_string(),
             ),
         },
@@ -1388,7 +1398,7 @@ fn invoice_row(v: &Value) -> InvoiceRow {
     let ts = |p: &str| {
         v.pointer(p)
             .and_then(Value::as_i64)
-            .map(common::billing::derive::rfc3339)
+            .map(crate::billing::derive::rfc3339)
     };
     let total = n(v, "/total");
     InvoiceRow {
@@ -1438,7 +1448,7 @@ pub async fn invoices(
         && cached.iter().all(|i| {
             s(i, "/cached_at")
                 .as_deref()
-                .and_then(common::billing::derive::parse_time)
+                .and_then(crate::billing::derive::parse_time)
                 .is_some_and(|t| now - t < Duration::minutes(10))
         });
     if cursor.is_none() && fresh && cached.iter().all(|i| i.get("raw").is_some()) {
@@ -1467,7 +1477,7 @@ pub async fn invoices(
         let created = v.get("created").and_then(Value::as_i64).unwrap_or(0);
         let item = json!({
             "pk": team,
-            "sk": format!("INVOICE#{}#{}", common::billing::derive::rfc3339(created), s(v, "/id").unwrap_or_default()),
+            "sk": format!("INVOICE#{}#{}", crate::billing::derive::rfc3339(created), s(v, "/id").unwrap_or_default()),
             "id": s(v, "/id"),
             "number": s(v, "/number"),
             "status": s(v, "/status"),
@@ -1475,7 +1485,7 @@ pub async fn invoices(
             "amount_paid": n(v, "/amount_paid"),
             "total": n(v, "/total"),
             "currency": s(v, "/currency"),
-            "next_attempt_at": v.get("next_payment_attempt").and_then(Value::as_i64).map(common::billing::derive::rfc3339),
+            "next_attempt_at": v.get("next_payment_attempt").and_then(Value::as_i64).map(crate::billing::derive::rfc3339),
             "hosted_pdf_url": s(v, "/invoice_pdf"),
             "refunded_amount": n(v, "/post_payment_credit_notes_amount"),
             "raw": invoice_raw(v),
@@ -1536,7 +1546,7 @@ pub async fn invoice(ctx: &Ctx, caller: &Caller, id: &str) -> Result<Value, ApiE
     let ts = |x: &Value, p: &str| {
         x.pointer(p)
             .and_then(Value::as_i64)
-            .map(common::billing::derive::rfc3339)
+            .map(crate::billing::derive::rfc3339)
     };
     let lines: Vec<Value> = v
         .pointer("/lines/data")
@@ -1610,7 +1620,7 @@ pub async fn invoice(ctx: &Ctx, caller: &Caller, id: &str) -> Result<Value, ApiE
         .pointer("/last_finalization_error")
         .filter(|e| !e.is_null())
     {
-        attempts.push(json!({"at": ts(&v, "/status_transitions/finalized_at"), "message_key": common::billing::decline::message_key(s(e, "/code").as_deref(), s(e, "/decline_code").as_deref())}));
+        attempts.push(json!({"at": ts(&v, "/status_transitions/finalized_at"), "message_key": crate::billing::decline::message_key(s(e, "/code").as_deref(), s(e, "/decline_code").as_deref())}));
     }
     let mut out = serde_json::to_value(invoice_row(&v)).unwrap_or_default();
     if let Value::Object(m) = &mut out {
@@ -1801,7 +1811,7 @@ pub async fn details(
     ctx: &Ctx,
     caller: &Caller,
     client_key: &str,
-    req: &common::billing::api::DetailsRequest,
+    req: &crate::billing::api::DetailsRequest,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
     if let Some(a) = req.address.as_ref() {
@@ -1875,7 +1885,7 @@ pub async fn add_tax(
             "Enter the tax ID and its type.",
         ));
     }
-    let row = ensure_customer(ctx, &caller.team).await?;
+    let row = ensure_customer(ctx, &caller.team, None).await?;
     add_tax_id(ctx, &row, client_key, t).await?;
     reconcile(ctx, &caller.team, "tax_ids").await?;
     effects(ctx, &caller.team, vec![audit("tax_id_added", client_key)]).await;
@@ -1912,7 +1922,7 @@ fn feedback(reason: Option<&str>) -> Option<&'static str> {
 }
 
 /// The current step of a schedule as form params under `phases[0]`.
-fn current_step(sched: &common::billing::stripe::Schedule, mut p: Params) -> Params {
+fn current_step(sched: &crate::billing::stripe::Schedule, mut p: Params) -> Params {
     if let Some(step) = sched.phases.first() {
         for (i, item) in step.items.iter().enumerate() {
             let price = match item.price.as_ref() {
@@ -1940,7 +1950,7 @@ async fn schedule_for(
     ctx: &Ctx,
     row: &BillingRow,
     client_key: &str,
-) -> Result<common::billing::stripe::Schedule, ApiError> {
+) -> Result<crate::billing::stripe::Schedule, ApiError> {
     let c = ctx.stripe.team(row)?;
     let sub_id = row.stripe_subscription_id.clone().unwrap_or_default();
     let sub = c.retrieve_subscription(&sub_id).await?;
@@ -1956,7 +1966,7 @@ pub async fn cancel(
     ctx: &Ctx,
     caller: &Caller,
     client_key: &str,
-    req: &common::billing::api::CancelRequest,
+    req: &crate::billing::api::CancelRequest,
 ) -> Result<Reply, ApiError> {
     let team = caller.team.as_str();
     let row = ctx.row(team).await?;
@@ -2319,34 +2329,4 @@ pub async fn stop(ctx: &Ctx, caller: &Caller) -> Result<Reply, ApiError> {
     reconcile(ctx, team, "stop").await?;
     effects(ctx, team, vec![audit("team_to_free", "stop")]).await;
     ok(summary_value(ctx, caller).await?)
-}
-
-/// `POST /refund-request`: a support ticket with the invoice named.
-pub async fn refund_request(
-    ctx: &Ctx,
-    caller: &Caller,
-    claims: &crate::models::Claims,
-    req: &common::billing::api::RefundRequest,
-) -> Result<Reply, ApiError> {
-    let row = ctx.row(&caller.team).await?;
-    manage_only(&row)?;
-    let inv = own_invoice(ctx, &row, &req.invoice_id, &[]).await?;
-    let number = s(&inv, "/number").unwrap_or_else(|| req.invoice_id.clone());
-    let body = format!(
-        "Refund request for invoice {number}.\n\n{}",
-        req.message.trim()
-    );
-    let ticket = ctx
-        .dir
-        .open_ticket(claims, &format!("Refund request: invoice {number}"), &body)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "refund request ticket not opened");
-            ApiError::new(
-                503,
-                "ticket_unavailable",
-                "The support ticket couldn't be opened. Try again in a minute.",
-            )
-        })?;
-    ok(json!({ "ticket_id": ticket }))
 }

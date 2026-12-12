@@ -25,6 +25,7 @@ pub mod entitlements;
 pub mod events;
 pub mod notices;
 pub mod reconcile;
+pub mod routes;
 pub mod store;
 pub mod stripe;
 pub mod sweep;

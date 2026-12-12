@@ -10,11 +10,11 @@
 //! billing). Mutations need `Idempotency-Key` and `If-Match` ([`ctx::mutate`]).
 
 pub mod ctx;
-pub mod error;
 #[cfg(test)]
 pub mod openapi;
-pub mod team;
 pub mod webhook;
+
+pub use common::billing::routes::{error, team};
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +38,30 @@ use self::ctx::{Caller, Reply};
 use self::error::ApiError;
 use crate::models::Claims;
 use crate::AppState;
+use axum::http::StatusCode;
+
+/// Billing's error and reply types as HTTP answers (they live in `common`,
+/// which has no web framework).
+pub trait IntoResp {
+    fn into_response(self) -> Response;
+}
+
+impl IntoResp for ApiError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, Json(self.body())).into_response()
+    }
+}
+
+impl IntoResp for Reply {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::OK);
+        if status == StatusCode::NO_CONTENT {
+            return status.into_response();
+        }
+        (status, Json(self.body)).into_response()
+    }
+}
 
 macro_rules! ctx_or {
     ($state:expr) => {
@@ -57,14 +81,12 @@ fn respond<T: serde::Serialize>(r: Result<T, ApiError>) -> Response {
 
 /// The caller, refused unless they manage billing.
 fn manager(claims: &Claims) -> Result<Caller, ApiError> {
-    let caller = Caller::from_claims(claims);
+    let caller = ctx::caller(claims);
     caller.must_manage()?;
     Ok(caller)
 }
 
-fn client_key(headers: &HeaderMap) -> String {
-    ctx::idempotency_key(headers).unwrap_or_default()
-}
+use self::ctx::client_key;
 
 async fn run(
     ctx: &ctx::Ctx,
@@ -99,7 +121,7 @@ pub async fn get_summary(
     Extension(claims): Extension<Claims>,
 ) -> Response {
     let ctx = ctx_or!(state);
-    respond(team::summary(&ctx, &Caller::from_claims(&claims)).await)
+    respond(team::summary(&ctx, &ctx::caller(&claims)).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +139,7 @@ pub async fn get_usage(
     Query(q): Query<UsageQuery>,
 ) -> Response {
     let ctx = ctx_or!(state);
-    respond(team::usage(&ctx, &Caller::from_claims(&claims), q.month.as_deref()).await)
+    respond(team::usage(&ctx, &ctx::caller(&claims), q.month.as_deref()).await)
 }
 
 /// Whether our payment provider answers.
@@ -180,7 +202,8 @@ pub async fn subscribe(
     let caller = manager_or!(claims);
     let key = client_key(&headers);
     let body = serde_json::to_value(&req).unwrap_or_default();
-    let work = team::subscribe(&ctx, &caller, &key, req);
+    let clock = ctx::test_clock(&ctx, &headers).await;
+    let work = team::subscribe(&ctx, &caller, &key, req, clock.as_deref());
     run(&ctx, &caller, &headers, "subscribe", body, work).await
 }
 
@@ -638,8 +661,44 @@ pub async fn refund_request(
     }
     let caller = manager_or!(claims);
     let body = serde_json::to_value(&req).unwrap_or_default();
-    let work = team::refund_request(&ctx, &caller, &claims, &req);
+    let work = refund_ticket(&state, &ctx, &caller, &claims, &req);
     run(&ctx, &caller, &headers, "refund_request", body, work).await
+}
+
+/// `POST /refund-request`: a support ticket with the invoice named.
+async fn refund_ticket(
+    state: &Arc<AppState>,
+    ctx: &ctx::Ctx,
+    caller: &Caller,
+    claims: &Claims,
+    req: &RefundRequest,
+) -> Result<Reply, ApiError> {
+    let row = ctx.row(&caller.team).await?;
+    if row.internal {
+        return Err(ApiError::internal_team());
+    }
+    let inv = team::own_invoice(ctx, &row, &req.invoice_id, &[]).await?;
+    let number = inv
+        .get("number")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| req.invoice_id.clone());
+    let body = format!(
+        "Refund request for invoice {number}.\n\n{}",
+        req.message.trim()
+    );
+    let subject = format!("Refund request: invoice {number}");
+    let ticket = ctx::open_ticket(state, claims, &subject, &body)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "refund request ticket not opened");
+            ApiError::new(
+                503,
+                "ticket_unavailable",
+                "The support ticket couldn't be opened. Try again in a minute.",
+            )
+        })?;
+    ctx::ok(json!({ "ticket_id": ticket }))
 }
 
 /// Every team billing route: `(method, path under /api, handler)`. The

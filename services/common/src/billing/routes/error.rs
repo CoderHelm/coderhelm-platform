@@ -1,10 +1,7 @@
 //! The billing API's errors: `{code, message}` with the codes of spec 13.3
 //! (and a few of the routes' own), never Stripe's text.
 
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use common::billing::stripe::StripeError;
+use crate::billing::stripe::StripeError;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,8 +112,7 @@ impl From<StripeError> for ApiError {
             } => {
                 let code_s = code.as_deref();
                 if *status == 402 || code_s == Some("card_declined") {
-                    let key =
-                        common::billing::decline::message_key(code_s, decline_code.as_deref());
+                    let key = crate::billing::decline::message_key(code_s, decline_code.as_deref());
                     return ApiError::new(402, "payment_failed", "The payment didn't go through.")
                         .with(json!({ "message_key": key }));
                 }
@@ -140,18 +136,18 @@ impl From<StripeError> for ApiError {
     }
 }
 
-impl From<common::billing::store::StoreError> for ApiError {
-    fn from(e: common::billing::store::StoreError) -> Self {
+impl From<crate::billing::store::StoreError> for ApiError {
+    fn from(e: crate::billing::store::StoreError) -> Self {
         match e {
-            common::billing::store::StoreError::Conflict => ApiError::stale(),
+            crate::billing::store::StoreError::Conflict => ApiError::stale(),
             other => ApiError::store(other),
         }
     }
 }
 
-impl From<common::billing::reconcile::ReconcileError> for ApiError {
-    fn from(e: common::billing::reconcile::ReconcileError) -> Self {
-        use common::billing::reconcile::ReconcileError as R;
+impl From<crate::billing::reconcile::ReconcileError> for ApiError {
+    fn from(e: crate::billing::reconcile::ReconcileError) -> Self {
+        use crate::billing::reconcile::ReconcileError as R;
         match e {
             R::Stripe(s) => s.into(),
             R::Contended => ApiError::stale(),
@@ -169,12 +165,5 @@ impl ApiError {
             }
         }
         v
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(self.body())).into_response()
     }
 }

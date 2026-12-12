@@ -410,7 +410,6 @@ impl Sleep for NoSleep {
 
 #[derive(Default)]
 struct Dir {
-    tickets: Mutex<Vec<(String, String)>>,
     objects: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -437,18 +436,6 @@ impl Directory for Dir {
     }
     async fn active_repos(&self, _team: &str) -> u64 {
         3
-    }
-    async fn open_ticket(
-        &self,
-        claims: &Claims,
-        subject: &str,
-        _body: &str,
-    ) -> Result<String, String> {
-        self.tickets
-            .lock()
-            .unwrap()
-            .push((claims.team_id.clone(), subject.to_string()));
-        Ok("TICKET_TEST_1".into())
     }
     async fn fetch(&self, _url: &str) -> Result<Vec<u8>, String> {
         Ok(b"%PDF-1.4 invented".to_vec())
@@ -520,7 +507,9 @@ impl World {
     /// A paying team: customer, card, an active monthly subscription.
     async fn paying(&self, state: BState) -> (String, String) {
         let caller = caller("owner");
-        let cus = super::team::ensure_customer(&self.ctx, TEAM).await.unwrap();
+        let cus = super::team::ensure_customer(&self.ctx, TEAM, None)
+            .await
+            .unwrap();
         let cus = cus.stripe_customer_id.unwrap();
         self.sim.fake.put(
             json!({"id": "pm_TEST_VISA", "object": "payment_method", "customer": cus,
@@ -536,6 +525,7 @@ impl World {
             &caller,
             "k-paying",
             sub_req(9900, Some("pm_TEST_VISA")),
+            None,
         )
         .await
         .unwrap();
@@ -613,7 +603,7 @@ fn claims(team: &str, role: &str) -> Claims {
 }
 
 fn caller(role: &str) -> super::ctx::Caller {
-    super::ctx::Caller::from_claims(&claims(TEAM, role))
+    super::ctx::caller(&claims(TEAM, role))
 }
 
 /// The kinds of caller 23.3 names.
@@ -1305,7 +1295,7 @@ async fn a_disputed_team_cannot_subscribe() {
     row.state = BState::Disputed;
     row.version = 3;
     w.put_row(row).await;
-    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None)).await;
+    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None).await;
     assert_eq!(r.unwrap_err().code, "dispute_block");
     assert!(w.sim.calls().is_empty());
 }
@@ -1331,8 +1321,8 @@ async fn cancel_while_past_due_is_409_and_stop_ends_it_now() {
 async fn two_admins_subscribing_at_once_make_one_subscription() {
     let w = world();
     let (owner, admin) = (caller("owner"), caller("admin"));
-    let a = super::team::subscribe(&w.ctx, &owner, "ka", sub_req(9900, None));
-    let b = super::team::subscribe(&w.ctx, &admin, "kb", sub_req(9900, None));
+    let a = super::team::subscribe(&w.ctx, &owner, "ka", sub_req(9900, None), None);
+    let b = super::team::subscribe(&w.ctx, &admin, "kb", sub_req(9900, None), None);
     let (a, b) = tokio::join!(a, b);
     let results = [a, b];
     let ok = results.iter().filter(|r| r.is_ok()).count();
@@ -1357,7 +1347,7 @@ async fn two_admins_subscribing_at_once_make_one_subscription() {
 #[tokio::test]
 async fn subscribe_writes_the_row_and_the_customer_index_before_stripe_needs_them() {
     let w = world();
-    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None))
+    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
         .await
         .unwrap();
     assert_eq!(r.body["status"], "requires_confirmation");
@@ -1396,7 +1386,7 @@ async fn subscribe_writes_the_row_and_the_customer_index_before_stripe_needs_the
         .unwrap();
     assert!(s.checkout_pending.is_some());
     // The same attempt again reuses the incomplete subscription (12.1 b).
-    let again = super::team::subscribe(&w.ctx, &caller("owner"), "k2", sub_req(9900, None))
+    let again = super::team::subscribe(&w.ctx, &caller("owner"), "k2", sub_req(9900, None), None)
         .await
         .unwrap();
     assert_eq!(again.body["client_secret"], r.body["client_secret"]);
@@ -1437,7 +1427,7 @@ async fn a_new_total_is_409_total_changed_and_nothing_is_kept() {
     let w = world();
     let mut req = sub_req(9900, None);
     req.address = address("NY", "US");
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req)
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req, None)
         .await
         .unwrap_err();
     assert_eq!((e.status, e.code), (409, "total_changed"));
@@ -1473,7 +1463,7 @@ async fn eu_needs_a_verified_vat_id_and_held_countries_wait_for_staff() {
     let w = world();
     let mut req = sub_req(9900, None);
     req.address = address("", "DE");
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k1", req.clone())
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k1", req.clone(), None)
         .await
         .unwrap_err();
     assert_eq!(e.code, "vat_required");
@@ -1481,7 +1471,7 @@ async fn eu_needs_a_verified_vat_id_and_held_countries_wait_for_staff() {
         kind: "eu_vat".into(),
         value: "DE000PENDING".into(),
     });
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k2", req.clone())
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k2", req.clone(), None)
         .await
         .unwrap_err();
     assert_eq!(e.code, "vat_pending");
@@ -1490,7 +1480,7 @@ async fn eu_needs_a_verified_vat_id_and_held_countries_wait_for_staff() {
         kind: "eu_vat".into(),
         value: "DE123456789".into(),
     });
-    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k3", req)
+    let r = super::team::subscribe(&w.ctx, &caller("owner"), "k3", req, None)
         .await
         .unwrap();
     assert_eq!(r.body["status"], "requires_confirmation");
@@ -1498,7 +1488,7 @@ async fn eu_needs_a_verified_vat_id_and_held_countries_wait_for_staff() {
     let w = world();
     let mut req = sub_req(9900, None);
     req.address = address("CDMX", "MX");
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req.clone())
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req.clone(), None)
         .await
         .unwrap_err();
     assert_eq!((e.status, e.code), (422, "country_held"));
@@ -1514,9 +1504,11 @@ async fn eu_needs_a_verified_vat_id_and_held_countries_wait_for_staff() {
     )
     .await
     .unwrap();
-    assert!(super::team::subscribe(&w.ctx, &caller("owner"), "k4", req)
-        .await
-        .is_ok());
+    assert!(
+        super::team::subscribe(&w.ctx, &caller("owner"), "k4", req, None)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1524,7 +1516,7 @@ async fn an_incomplete_address_is_refused_before_stripe() {
     let w = world();
     let mut req = sub_req(9900, None);
     req.address.postal_code = None;
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req)
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k", req, None)
         .await
         .unwrap_err();
     assert_eq!(e.code, "address_incomplete");
@@ -1538,9 +1530,9 @@ async fn five_attempts_in_ten_minutes_then_429() {
         let mut req = sub_req(9900, None);
         // A new address each time: a new attempt, not a reuse.
         req.address.line1 = Some(format!("{i} Main St"));
-        let _ = super::team::subscribe(&w.ctx, &caller("owner"), &format!("k{i}"), req).await;
+        let _ = super::team::subscribe(&w.ctx, &caller("owner"), &format!("k{i}"), req, None).await;
     }
-    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k9", sub_req(9900, None))
+    let e = super::team::subscribe(&w.ctx, &caller("owner"), "k9", sub_req(9900, None), None)
         .await
         .unwrap_err();
     assert_eq!((e.status, e.code), (429, "too_many_attempts"));
@@ -1549,7 +1541,7 @@ async fn five_attempts_in_ten_minutes_then_429() {
 #[tokio::test]
 async fn start_again_cancels_a_pending_attempt_unless_the_payment_is_going_through() {
     let w = world();
-    super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None))
+    super::team::subscribe(&w.ctx, &caller("owner"), "k", sub_req(9900, None), None)
         .await
         .unwrap();
     let sub = w.row(TEAM).await.stripe_subscription_id.unwrap();
@@ -1661,8 +1653,10 @@ async fn another_teams_invoice_is_not_found() {
     let w = world();
     let (cus, sub) = w.paying(BState::Active).await;
     let inv = w.sim.invoice(&cus, &sub, TEAM, 9900, 0, false);
-    let other = super::ctx::Caller::from_claims(&claims(OTHER, "owner"));
-    super::team::ensure_customer(&w.ctx, OTHER).await.unwrap();
+    let other = super::ctx::caller(&claims(OTHER, "owner"));
+    super::team::ensure_customer(&w.ctx, OTHER, None)
+        .await
+        .unwrap();
     let id = inv["id"].as_str().unwrap();
     for e in [
         super::team::pay_intent(&w.ctx, &other, id)
@@ -1852,18 +1846,6 @@ async fn the_invoice_list_and_the_archive() {
         .unwrap();
     assert!(a["url"].as_str().unwrap().contains("/archive/"));
     assert_eq!(w.dir.objects.lock().unwrap().len(), 1);
-    let r = super::team::refund_request(
-        &w.ctx,
-        &caller("owner"),
-        &claims(TEAM, "owner"),
-        &common::billing::api::RefundRequest {
-            invoice_id: list.invoices[0].id.clone(),
-            message: "Charged twice".into(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(r.body["ticket_id"], "TICKET_TEST_1");
 }
 
 #[test]
