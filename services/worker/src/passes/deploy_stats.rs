@@ -294,6 +294,14 @@ pub trait Source: Send + Sync {
     fn requests(&self) -> usize;
 }
 
+/// Pure: whether a run's workflow `path` names a file in the repository.
+/// GitHub's own workflows (CodeQL default setup, Dependabot updates, Pages)
+/// run under a `dynamic/...` path with no file behind it: there is nothing
+/// to read, so it isn't asked (it answered 404 every time).
+pub fn has_workflow_file(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with("dynamic/")
+}
+
 /// What the worker knows about one repository while it reads its deploys.
 pub struct RepoReads<S: Source> {
     pub src: S,
@@ -331,7 +339,7 @@ impl<S: Source> RepoReads<S> {
     }
 
     async fn jobs_of(&mut self, path: &str) -> Result<Option<Vec<JobDef>>, GhError> {
-        if path.is_empty() {
+        if !has_workflow_file(path) {
             return Ok(None);
         }
         if let Some(j) = self.workflows.get(path) {
@@ -733,7 +741,13 @@ async fn workflow_jobs(
             if rate_limited(&*e).is_some() {
                 return Err(e);
             }
-            warn!(path, error = %e, "Deploys: could not read a workflow file");
+            if crate::clients::github::is_not_found(&*e) {
+                // Deleted or renamed since the run: an answer, kept for the
+                // hour like any other.
+                info!(path, "Deploys: a run's workflow file is no longer there");
+            } else {
+                warn!(path, error = %e, "Deploys: could not read a workflow file");
+            }
             let _ = state
                 .dynamo
                 .put_item()
@@ -2087,6 +2101,27 @@ mod tests {
         person["triggering_actor"] = json!({"login": "someone", "type": "User"});
         assert_eq!(r.record(&person).await.unwrap(), 0);
         assert_eq!(f.workflow_reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// GitHub's own workflows (CodeQL default setup) run under a
+    /// `dynamic/...` path with no file behind it: never asked for, so no
+    /// 404 is read and logged on every run.
+    #[tokio::test]
+    async fn a_dynamic_workflow_has_no_file_to_read() {
+        let f = Fake::default();
+        let mut r = reads(&f);
+        let run = bot_run(
+            7,
+            "push",
+            "main",
+            "CodeQL",
+            "dynamic/github-code-scanning/codeql",
+        );
+        r.record(&run).await.unwrap();
+        assert_eq!(f.workflow_reads.load(Ordering::SeqCst), 0);
+        assert!(!has_workflow_file("dynamic/github-code-scanning/codeql"));
+        assert!(!has_workflow_file(""));
+        assert!(has_workflow_file(".github/workflows/deploy.yml"));
     }
 
     #[tokio::test]

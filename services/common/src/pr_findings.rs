@@ -228,7 +228,10 @@ pub async fn update(
     now: i64,
     f: impl Fn(&mut PrFindings) -> bool,
 ) -> Result<bool, Err> {
-    for _ in 0..4 {
+    for attempt in 0..crate::pr_ci::WRITE_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(crate::pr_ci::contention_wait(attempt - 1)).await;
+        }
         let got = dynamo
             .get_item()
             .table_name(table)

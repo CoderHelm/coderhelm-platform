@@ -61,8 +61,10 @@ pub const PART_SECS: u64 = 300;
 /// A part isn't started with less time than this left in its invocation.
 pub const MIN_START_SECS: u64 = 90;
 
-/// Invocations one try of a review may take before it counts as a failure
-/// (each is a fresh [`BUDGET_SECS`]).
+/// Invocations in a row that finish no part before one try of a review
+/// counts as a failure (each is a fresh [`BUDGET_SECS`]). A step that
+/// finished a part is progress and never counts: a review of many parts
+/// goes on for as many steps as its parts take ([`Checkpoint::step_on`]).
 pub const MAX_STEPS: u32 = 8;
 
 /// Tool steps the lighter pass has (the full pass has the reviewer's own).
@@ -751,6 +753,13 @@ pub struct Checkpoint {
     /// Invocations this try of the review has run in, this one included.
     #[serde(default)]
     pub steps: u32,
+    /// Parts done when the last step ended, so the next step knows whether
+    /// it finished any.
+    #[serde(default)]
+    pub done_before: u32,
+    /// Steps in a row that finished no part.
+    #[serde(default)]
+    pub idle_steps: u32,
 }
 
 /// What a review job does next with its parts.
@@ -771,6 +780,8 @@ impl Checkpoint {
             head_sha: head_sha.to_string(),
             parts,
             steps: 1,
+            done_before: 0,
+            idle_steps: 0,
         }
     }
 
@@ -985,13 +996,37 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// The most invocations one try may take whatever it finishes: every
+    /// part read twice over, and [`MAX_STEPS`] more.
+    pub fn most_steps(&self) -> u32 {
+        MAX_STEPS + 2 * self.parts.len() as u32
+    }
+
     /// The checkpoint the next invocation starts from, or why this try of
-    /// the review has taken too many.
+    /// the review has taken too many. A step that finished a part is
+    /// progress: only [`MAX_STEPS`] in a row that finished none end the try
+    /// (a review of many parts read a few a step used to end at step
+    /// [`MAX_STEPS`] with most of its parts unread, still making progress,
+    /// and was retried as a failure).
     pub fn step_on(mut self) -> Result<Checkpoint, String> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        let done = self.done() as u32;
+        if done > self.done_before {
+            self.idle_steps = 0;
+        } else {
+            self.idle_steps += 1;
+        }
+        self.done_before = done;
+        if self.idle_steps >= MAX_STEPS {
             return Err(format!(
-                "the review didn't finish in {MAX_STEPS} steps of {BUDGET_SECS}s each"
+                "the review read no new part in {MAX_STEPS} steps of {BUDGET_SECS}s each"
+            ));
+        }
+        if self.steps > self.most_steps() {
+            return Err(format!(
+                "the review didn't finish its {} parts in {} steps of {BUDGET_SECS}s each",
+                self.total(),
+                self.most_steps()
             ));
         }
         Ok(self)
@@ -1155,6 +1190,7 @@ pub fn resume_or_plan(carried: Option<&Checkpoint>, head: &str, files: &[Changed
             let mut ck = Checkpoint::new(head, plan(files));
             if let Some(p) = prev.filter(|p| p.head_sha == head) {
                 ck.steps = p.steps.max(1);
+                ck.idle_steps = p.idle_steps;
             }
             ck
         }
@@ -1249,6 +1285,41 @@ mod tests {
             additions: adds,
             deletions: 0,
         }
+    }
+
+    /// A review of many parts that finishes two parts a step keeps going
+    /// until every part is read: steps that make progress never end the try
+    /// (it used to fail at step [`MAX_STEPS`] with parts left, be retried,
+    /// and end with no verdict). Steps that finish nothing still do.
+    #[test]
+    fn a_review_that_keeps_finishing_parts_is_never_cut_off() {
+        let files: Vec<Changed> = (0..60)
+            .map(|i| file(&format!("src/m{i}.rs"), 900))
+            .collect();
+        let mut c = Checkpoint::new("h", plan(&files));
+        let total = c.total();
+        assert!(total > MAX_STEPS as usize * 2, "{total} parts");
+        let mut i = 0;
+        while let Some(next) = c.next() {
+            c.finish(next, vec![]);
+            if let Some(n) = c.next() {
+                c.finish(n, vec![]);
+            }
+            i += 1;
+            if c.next().is_some() {
+                c = c.step_on().unwrap_or_else(|e| panic!("step {i}: {e}"));
+            }
+        }
+        assert_eq!(c.done(), total);
+        assert!(c.steps > MAX_STEPS);
+        // No progress: the try ends after MAX_STEPS steps in a row.
+        let mut stuck = Checkpoint::new("h", plan(&files));
+        stuck.finish(0, vec![]);
+        stuck = stuck.step_on().unwrap();
+        for _ in 1..MAX_STEPS {
+            stuck = stuck.step_on().unwrap();
+        }
+        assert!(stuck.step_on().unwrap_err().contains("no new part"));
     }
 
     #[test]

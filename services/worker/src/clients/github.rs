@@ -471,6 +471,39 @@ impl std::error::Error for GitHubPaused {}
 /// run tries again.
 pub const OUTAGE_WAIT_SECS: u64 = 60;
 
+/// Waits before each resend of a request GitHub failed for a moment (a 5xx
+/// or no answer): two more tries within about four seconds, well inside a
+/// pass's budget. Short in tests.
+#[cfg(not(test))]
+const TRANSIENT_RETRY_MS: [u64; 2] = [1_000, 3_000];
+#[cfg(test)]
+const TRANSIENT_RETRY_MS: [u64; 2] = [10, 20];
+
+/// Pure: a status GitHub answers for a moment it can't serve (its 5xx);
+/// rate limits (403, 429) have their own wait and are never resent here.
+fn transient_status(status: u16) -> bool {
+    (500..=599).contains(&status)
+}
+
+/// Pure: whether a request may be sent again after a 5xx or no answer
+/// without doing its work twice: reads (GET, HEAD), edits that set a value
+/// (PATCH: the same body lands the same), and GraphQL queries (a POST to
+/// `/graphql` whose document isn't a mutation). Creating things (POST),
+/// merging (PUT) and deleting are never resent.
+pub fn retries_safely(method: &str, path: &str, body: &[u8]) -> bool {
+    match method {
+        "GET" | "HEAD" | "PATCH" => true,
+        "POST" if path.ends_with("/graphql") => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["query"].as_str().map(str::to_string))
+            .is_some_and(|q| {
+                let q = q.trim_start();
+                !q.starts_with("mutation") && !q.contains("mutation ") && !q.contains("mutation{")
+            }),
+        _ => false,
+    }
+}
+
 /// Whether a request to `url` went to GitHub's API.
 fn is_github_url(url: &str) -> bool {
     url.starts_with(API_BASE) || url.contains("://api.github.com/")
@@ -722,6 +755,19 @@ fn status_error_message(status: reqwest::StatusCode, url: &str, body: &str) -> S
         format!("HTTP status {kind} error ({status}) for url ({url})")
     } else {
         format!("HTTP status {kind} error ({status}) for url ({url}): {body}")
+    }
+}
+
+/// Pure: what a read of a branch says about its protection. GitHub answers
+/// 404 for a branch that isn't there: a deleted branch protects nothing, so
+/// that is an answer (false), never an error the caller must guess from.
+fn protected_of(
+    read: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    match read {
+        Ok(b) => Ok(b["protected"].as_bool().unwrap_or(false)),
+        Err(e) if is_not_found(&*e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -1742,7 +1788,43 @@ impl GitHubClient {
                 why,
             )));
         }
-        let resp = match req.send().await {
+        // A read (or an edit that lands the same however often it is sent)
+        // that met a 5xx or no answer is sent again a moment later: GitHub's
+        // 502s and dropped connections mostly pass within seconds. Only the
+        // last failure reaches the caller, and only it marks GitHub outside.
+        let again_ok = built.as_ref().is_some_and(|r| {
+            let body = r.body().and_then(|b| b.as_bytes()).unwrap_or_default();
+            retries_safely(r.method().as_str(), r.url().path(), body)
+        });
+        let mut req = req;
+        let mut tries = 0usize;
+        let sent = loop {
+            let spare = if again_ok && tries < TRANSIENT_RETRY_MS.len() {
+                req.try_clone()
+            } else {
+                None
+            };
+            let out = req.send().await;
+            let Some(next) = spare else {
+                break out;
+            };
+            let transient = match &out {
+                Ok(r) => transient_status(r.status().as_u16()),
+                Err(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
+            };
+            if !transient {
+                break out;
+            }
+            tracing::debug!(
+                try_number = tries + 1,
+                status = out.as_ref().ok().map(|r| r.status().as_u16()),
+                "GitHub failed for a moment; sending again"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(TRANSIENT_RETRY_MS[tries])).await;
+            tries += 1;
+            req = next;
+        };
+        let resp = match sent {
             Ok(r) => r,
             Err(e) => {
                 // GitHub not answering at all is a moment it can't be used.
@@ -3321,20 +3403,21 @@ impl GitHubClient {
     }
 
     /// Whether the branch is protected (classic branch protection).
-    /// Readable with metadata access.
+    /// Readable with metadata access. A branch that isn't there (deleted
+    /// after its pull request merged) protects nothing: false, not an error.
     pub async fn branch_is_protected(
         &self,
         owner: &str,
         repo: &str,
         branch: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let b = self
-            .get(&format!(
+        protected_of(
+            self.get(&format!(
                 "{API_BASE}/repos/{owner}/{repo}/branches/{}",
                 urlencoding::encode(branch)
             ))
-            .await?;
-        Ok(b["protected"].as_bool().unwrap_or(false))
+            .await,
+        )
     }
 
     /// The branch protection's force push setting: `Some(true)` when force
@@ -7886,6 +7969,21 @@ mod body_limit_tests {
         s
     }
 
+    /// A stacked branch deleted after its pull request merged reads 404
+    /// "Branch not found": it protects nothing, so the stack pass reads it
+    /// as unprotected instead of warning that protection couldn't be read.
+    #[test]
+    fn a_branch_that_is_gone_is_not_protected() {
+        let gone: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> =
+            Err("HTTP status client error (404 Not Found) for url (https://api.github.com/repos/acme/web/branches/feature-x): {\"message\":\"Branch not found\"}".into());
+        assert!(!protected_of(gone).unwrap());
+        assert!(protected_of(Ok(json!({"protected": true}))).unwrap());
+        assert!(!protected_of(Ok(json!({"protected": false}))).unwrap());
+        let failed: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> =
+            Err("HTTP status server error (502 Bad Gateway) for url (https://api.github.com/repos/acme/web/branches/main)".into());
+        assert!(protected_of(failed).is_err());
+    }
+
     /// A client whose token is already cached: no app key needed.
     fn client() -> GitHubClient {
         let c = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
@@ -7895,6 +7993,113 @@ mod body_limit_tests {
             permissions: Default::default(),
         });
         c
+    }
+
+    /// A server that answers each request with the next status of
+    /// `statuses` (the last one again once they run out), counting requests.
+    async fn answering(
+        statuses: Vec<u16>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 1 << 16];
+                let _ = sock.read(&mut buf).await;
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let status = statuses[n.min(statuses.len() - 1)];
+                let body = if status == 200 {
+                    "{\"ok\":true}"
+                } else {
+                    "{\"message\":\"Server Error\"}"
+                };
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    /// GitHub's 502 for a moment (a pull request sync's search, a review
+    /// check's listing, a status comment's edit) is sent again and the
+    /// caller gets the answer, with no warning for the blip; a call that
+    /// creates something is never sent twice.
+    #[tokio::test]
+    async fn a_moment_of_github_failing_is_sent_again() {
+        use std::sync::atomic::Ordering;
+        let (base, count) = answering(vec![502, 200]).await;
+        let got = client()
+            .get(&format!("{base}/repos/o/r/rules/branches/main"))
+            .await
+            .unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        let (base, count) = answering(vec![502, 503, 200]).await;
+        let got = client()
+            .patch(
+                &format!("{base}/repos/o/r/issues/comments/1"),
+                &json!({"body": "x"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // Spent: the last failure is the caller's, after three tries.
+        let (base, count) = answering(vec![502]).await;
+        let e = client()
+            .get(&format!("{base}/repos/o/r/pulls/1"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("502"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // A create is sent once whatever GitHub answered.
+        let (base, count) = answering(vec![502, 200]).await;
+        assert!(client()
+            .post(
+                &format!("{base}/repos/o/r/issues/1/comments"),
+                &json!({"body": "x"})
+            )
+            .await
+            .is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_requests_that_land_the_same_twice_are_sent_again() {
+        assert!(retries_safely("GET", "/repos/o/r/pulls", b""));
+        assert!(retries_safely(
+            "PATCH",
+            "/repos/o/r/issues/comments/1",
+            b"{}"
+        ));
+        assert!(retries_safely(
+            "POST",
+            "/graphql",
+            br#"{"query":"query($q: String!) { search(query: $q) { issueCount } }"}"#
+        ));
+        assert!(!retries_safely(
+            "POST",
+            "/graphql",
+            br#"{"query":"mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }"}"#
+        ));
+        assert!(!retries_safely("POST", "/repos/o/r/pulls", b"{}"));
+        assert!(!retries_safely("PUT", "/repos/o/r/pulls/1/merge", b"{}"));
+        assert!(!retries_safely(
+            "DELETE",
+            "/repos/o/r/git/refs/heads/x",
+            b""
+        ));
     }
 
     /// A server that keeps each request's body and answers `{"number": 7}`.

@@ -1285,11 +1285,14 @@ pub async fn run(state: &WorkerState, msg: HealthCheckMessage) -> Result<(), Box
         }
         Next::Post(verdict) => {
             if let Verdict::StillRunning(running) = &verdict {
-                error!(
+                // A job GitHub left running for hours (a stuck CodeQL or
+                // deploy run) is the repository's, and the pull request is
+                // told below: an outcome, not CoderHelm failing.
+                warn!(
                     pr = msg.pr_number,
                     sha = %msg.merge_sha,
                     running = ?running.iter().map(|j| (&j.name, &j.url, &j.started_at)).collect::<Vec<_>>(),
-                    "Health check: SAFETY CEILING reached with the deploy still running"
+                    "Health check: a job still running at the safety ceiling; the pull request is told"
                 );
             }
             // Each failure is judged before anything is said: what was red
