@@ -519,6 +519,17 @@ pub fn build_allowlist(
     Some(list.join(","))
 }
 
+/// Counts a finished build's seconds for the team whose work ran it (the
+/// hosted Free plan's build minutes, `common::billing::counter::metered`).
+async fn meter_build(build: &aws_sdk_codebuild::types::Build) {
+    common::billing::counter::count_build(
+        build.id().unwrap_or(""),
+        build.start_time().map(|t| t.secs()),
+        build.end_time().map(|t| t.secs()),
+    )
+    .await;
+}
+
 /// Whether a check command runs one of the repository's generators.
 pub fn runs_generator(checks_cmd: &str, generator_cmds: &[String]) -> bool {
     generator_cmds
@@ -906,6 +917,7 @@ impl<'a> SandboxClient<'a> {
             let build = builds.builds().first().ok_or("no build record")?;
             let status = build.build_status();
             if !matches!(status, Some(StatusType::InProgress)) {
+                meter_build(build).await;
                 let (group, stream) = build
                     .logs()
                     .and_then(|l| Some((l.group_name()?.to_string(), l.stream_name()?.to_string())))
@@ -1214,6 +1226,7 @@ impl<'a> SandboxClient<'a> {
                 return Ok(CodegenOutcome::not_run(CODEGEN_TIMED_OUT));
             }
             if !matches!(status, Some(StatusType::InProgress)) {
+                meter_build(build).await;
                 let (group, stream) = build
                     .logs()
                     .and_then(|l| Some((l.group_name()?.to_string(), l.stream_name()?.to_string())))
@@ -1331,6 +1344,7 @@ impl<'a> SandboxClient<'a> {
             let status = build.build_status();
             let done = !matches!(status, Some(StatusType::InProgress));
             if done {
+                meter_build(build).await;
                 // Pull log location before we lose the borrow.
                 let (group, stream) = build
                     .logs()

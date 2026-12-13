@@ -80,6 +80,30 @@ async fn main() -> Result<(), Error> {
         reqwest::Client::new(),
     )
     .await;
+    // The Free plan's counters and the plan's side of billing transitions
+    // (hosted only; a self-hosted install installs neither).
+    common::billing::counter::install(dynamo.clone(), &config.analytics_table_name);
+    if !common::billing::self_hosted() {
+        common::billing::set_effects(Arc::new(common::billing::compose::ComposedEffects::new(
+            Arc::new(common::billing::plan_effects::DynamoPlanSide {
+                dynamo: dynamo.clone(),
+                sqs: sqs.clone(),
+                queue_url: config.ticket_queue_url.clone(),
+                repos_table: config.repos_table_name.clone(),
+                settings_table: config.settings_table_name.clone(),
+            }),
+        )));
+        // The billing emails (rendered on the hosted deployment only).
+        common::billing::compose::set_mail(Arc::new(common::billing::mail::BillingMail {
+            dynamo: dynamo.clone(),
+            ses: ses.clone(),
+            main_table: config.table_name.clone(),
+            users_table: config.users_table_name.clone(),
+            settings_table: config.settings_table_name.clone(),
+            from: config.ses_from_address.clone(),
+            install_admins: None,
+        }));
+    }
     // A hosted team's model key is sealed with the secrets key.
     common::model_key_seal::set_kms(kms.clone(), &config.secrets_key_id);
     // A model call whose usage can't be written waits on the tickets queue.
@@ -429,11 +453,13 @@ async fn handle_message(state: Arc<WorkerState>, message: models::WorkerMessage)
         }
     }
     let label = github_caller(&message);
-    github_budget::scoped(
+    // Sandbox builds are metered for the team whose work runs them (the
+    // Free plan's build minutes; hosted only).
+    let work = github_budget::scoped(
         label,
         Box::pin(handle_message_inner(Arc::clone(&state), message)),
-    )
-    .await;
+    );
+    common::billing::counter::metered(team.clone(), work).await;
     github_budget::scoped(
         common::github_budget::caller::DESCRIPTION,
         passes::description::reconcile_moved(&state, team.as_deref()),
@@ -1212,6 +1238,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             if let Err(e) = passes::billing_events::run(&state, msg).await {
                 error!("Billing event failed: {e}");
             }
+        }
+        models::WorkerMessage::PlanWake(msg) => {
+            let started = passes::plan_wake::wake_team(&state, &msg.team_id, None).await;
+            info!(team_id = %msg.team_id, started, "Plan wake");
         }
         models::WorkerMessage::BillingSweep => match passes::billing_sweep::run().await {
             Some(r) => info!(
