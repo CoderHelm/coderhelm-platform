@@ -229,7 +229,7 @@ async fn a_rise_names_the_upstream_from_the_code_with_the_numbers() {
 fn the_analyzer_folds_bursts_and_says_it_plainly() {
     let analyzer = include_str!("../../../../../lambda/log-analyzer/handler.py");
     for call in [
-        "evidence = triage.collapse(attribution.build_evidence(batches, scrub_secrets))",
+        "evidence = triage.collapse(attribution.build_evidence(problem_rows(batches), scrub_secrets))",
         "evidence, known = count_known(",
         "elif not triage.take_model_call(aws_insights_table, team_id):",
     ] {
