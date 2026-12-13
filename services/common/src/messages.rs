@@ -115,6 +115,11 @@ pub enum WorkerMessage {
     /// `common::billing::sweep`).
     #[serde(rename = "billing_sweep")]
     BillingSweep,
+    /// The team's work waiting on the Free plan may start: it moved to Team,
+    /// a model key was saved, or the month turned
+    /// (`common::billing::plan_effects`, `worker::passes::plan_wake`).
+    #[serde(rename = "plan_wake")]
+    PlanWake(PlanWakeMessage),
     /// An event for the team's webhook endpoints (`crate::webhooks`), put on
     /// the webhooks queue by `emit_event` wherever the work happened.
     #[serde(rename = "webhook_emit")]
@@ -593,6 +598,7 @@ impl WorkerMessage {
             WorkerMessage::RelayRetry(_)
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
+            | WorkerMessage::PlanWake(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::GraphIndex(_)
@@ -671,6 +677,7 @@ impl WorkerMessage {
             | WorkerMessage::RelayRetry(_)
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
+            | WorkerMessage::PlanWake(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::TagSweep(_)
@@ -1195,6 +1202,12 @@ pub struct FollowedDeploy {
     pub superseded_run_id: u64,
     pub run_id: u64,
     pub head_sha: String,
+}
+
+/// Wakes one team's work waiting on the Free plan.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanWakeMessage {
+    pub team_id: String,
 }
 
 /// A label-triggered code-review job for an existing PR. Keyed by (pr_number,

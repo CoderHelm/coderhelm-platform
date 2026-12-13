@@ -79,8 +79,9 @@ pub fn pause_of(item: &Item) -> Option<Pause> {
 }
 
 /// Whether the run waits on the token limit (`token_room::waits_on_limit`).
+/// A wait on the hosted plan or a model key is the plan's (`plan_wake`).
 pub fn is_token_wait(item: &Item) -> bool {
-    tr::waits_on_limit(item)
+    tr::waits_on_limit(item) && !pause_of(item).is_some_and(|p| p.billing_wait())
 }
 
 /// One run's record as the estimate reads it.
