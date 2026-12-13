@@ -446,6 +446,22 @@ pub fn blocked_by_main(rec: &PrRecord, main: &MainCi) -> bool {
 
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
+/// How many times a record's read, change and write is tried while other
+/// writers keep changing it under the version check. A burst of webhook
+/// events for one repository (each check of a CI run starting and ending)
+/// lands within the same second; every try that loses waits
+/// [`contention_pause`] first, so the writers spread out and each one lands.
+pub const WRITE_TRIES: u32 = 12;
+
+/// The wait before try `attempt + 1` of a write that lost to another
+/// writer: a random part of 20 ms doubled per loss, up to 640 ms. Random so
+/// writers that lost together don't come back together.
+pub fn contention_wait(attempt: u32) -> std::time::Duration {
+    use rand::Rng;
+    let cap = 20u64 << attempt.min(5);
+    std::time::Duration::from_millis(rand::rng().random_range(cap / 2..=cap))
+}
+
 /// Read, change and write one repository's record under a version check;
 /// two events at once never lose each other's change.
 pub async fn update(
@@ -455,7 +471,10 @@ pub async fn update(
     repo: &str,
     f: impl Fn(&mut MainCi) -> bool,
 ) -> Result<bool, Err> {
-    for _ in 0..4 {
+    for attempt in 0..WRITE_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(contention_wait(attempt - 1)).await;
+        }
         let got = dynamo
             .get_item()
             .table_name(table)

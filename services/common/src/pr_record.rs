@@ -2494,6 +2494,19 @@ pub struct FirstRead {
 pub const NO_REPOSITORIES: &str = "no repositories to read";
 /// The first read's ending when CoderHelm can't reach the team's GitHub.
 pub const NOT_CONNECTED: &str = "GitHub is not connected";
+/// The first read's ending when GitHub refuses the search for want of the
+/// app's permission in every organization: a setting a person changes.
+pub const NO_PERMISSION: &str =
+    "GitHub refused to list pull requests: give the CoderHelm app read access to pull requests";
+
+/// Pure: GitHub refused for want of the app's permission ("Resource not
+/// accessible by integration", or a 403 that isn't a rate limit): an answer
+/// a person acts on, not a failure to retry or warn about.
+pub fn is_refusal(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("resource not accessible by integration")
+        || (error.contains("(403 Forbidden)") && !lower.contains("rate limit"))
+}
 
 impl FirstRead {
     /// A read that ended with nothing to read: done, so the page says why
@@ -2878,6 +2891,25 @@ pub fn event_prs(event_type: &str, payload: &Value) -> Option<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole search refused for the app's permissions (every field
+    /// "Resource not accessible by integration") is a state a person fixes,
+    /// told apart from GitHub failing or a rate limit.
+    #[test]
+    fn a_refused_search_is_a_permission_not_a_failure() {
+        assert!(is_refusal(
+            "Resource not accessible by integration; Resource not accessible by integration"
+        ));
+        assert!(is_refusal(
+            "HTTP status client error (403 Forbidden) for url (https://api.github.com/graphql)"
+        ));
+        assert!(!is_refusal(
+            "HTTP status client error (403 Forbidden) for url (u): API rate limit exceeded"
+        ));
+        assert!(!is_refusal(
+            "HTTP status server error (502 Bad Gateway) for url (https://api.github.com/graphql)"
+        ));
+    }
     use serde_json::json;
 
     const NOW: i64 = 1_800_000_000;
