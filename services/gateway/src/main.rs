@@ -1980,6 +1980,14 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::billing_admin::list_teams),
         )
         .route(
+            "/admin/billing/teams/:team",
+            get(routes::billing_admin::get_team),
+        )
+        .route(
+            "/admin/billing/installs",
+            get(routes::billing_admin::list_installs),
+        )
+        .route(
             "/admin/billing/teams/:team/internal",
             post(routes::billing_admin::set_internal),
         )

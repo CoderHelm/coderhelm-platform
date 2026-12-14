@@ -40,6 +40,18 @@ pub const BILLING_PATH: &str = "/settings/billing";
 /// Where an admin connects the team's model provider.
 pub const MODELS_PATH: &str = "/settings/models";
 
+/// How long a run waits when the model provider stayed busy past the
+/// call's own retries.
+pub const PROVIDER_BUSY_MINS: i64 = 15;
+/// How many times one run resumes from a provider wait (refused or busy)
+/// before the next refusal fails it with the provider's words.
+pub const PROVIDER_RESUMES_MAX: u32 = 3;
+/// The run's count of those resumes (a number on the run item).
+pub const FIELD_PROVIDER_RESUMES: &str = "provider_resumes";
+
+/// The longest provider message a pause keeps (one line).
+pub const PROVIDER_MESSAGE_CHARS: usize = 200;
+
 /// A Free plan limit's names in a [`PauseKind::PlanLimit`] pause.
 pub const PLAN_RUNS: &str = "runs";
 pub const PLAN_BUILD_MINUTES: &str = "build minutes";
@@ -77,6 +89,16 @@ pub enum PauseKind {
     /// It starts by itself within a minute of a key being saved. Only ever
     /// written while billing is enforced.
     NoModelKey,
+    /// The team's model provider refused its key (revoked, out of credit,
+    /// billing): the run goes on by itself once a check call works again
+    /// (every 15 minutes, and right away when a key is saved). `limit`
+    /// holds the provider's own words, one line. Only ever written while
+    /// billing is enforced.
+    ProviderRefused,
+    /// The team's model provider stayed overloaded or rate limited past the
+    /// call's own retries: the run goes on by itself at `resumes_at`. Only
+    /// ever written while billing is enforced.
+    ProviderBusy,
 }
 
 /// A run waiting on the token limit, typed (kept in the run's
@@ -108,6 +130,10 @@ pub struct Pause {
     /// Where an admin raises the limit.
     #[serde(default)]
     pub settings_path: String,
+    /// For [`PauseKind::ProviderRefused`]: the model whose call was
+    /// refused, which the check call asks (empty: the primary model).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -214,6 +240,18 @@ pub fn utc_label(t: DateTime<Utc>) -> String {
     t.format("%b %-d, %H:%M UTC").to_string()
 }
 
+/// `s` as a sentence: ends with a full stop unless it already ends one.
+fn end_sentence(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        "it didn't say why.".to_string()
+    } else if s.ends_with(['.', '!', '?']) {
+        s.to_string()
+    } else {
+        format!("{s}.")
+    }
+}
+
 /// "this month's token limit" (the new tokens limit, or the old single
 /// one), else "this month's cache read tokens limit".
 fn limit_phrase(limit: &str) -> String {
@@ -237,6 +275,7 @@ impl Pause {
             resumes_at: month_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -262,6 +301,7 @@ impl Pause {
             resumes_at: day_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -286,6 +326,7 @@ impl Pause {
             resumes_at: month_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -322,6 +363,7 @@ impl Pause {
             resumes_at: resets_at.to_string(),
             line: String::new(),
             settings_path: BILLING_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -339,6 +381,52 @@ impl Pause {
             resumes_at: String::new(),
             line: String::new(),
             settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
+        }
+        .with_line()
+    }
+
+    /// The wait of a run the team's model provider refused, with what the
+    /// provider said (one line).
+    pub fn provider_refused(message: &str) -> Pause {
+        let one_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        Pause {
+            kind: PauseKind::ProviderRefused,
+            limit: crate::truncate_str(&one_line, PROVIDER_MESSAGE_CHARS).to_string(),
+            used: 0,
+            max: 0,
+            room: 0,
+            need: 0,
+            in_progress: true,
+            resumes_at: String::new(),
+            line: String::new(),
+            settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
+        }
+        .with_line()
+    }
+
+    /// The refused pause, naming the model whose call was refused.
+    pub fn for_model(mut self, model: &str) -> Pause {
+        self.model = model.trim().to_string();
+        self
+    }
+
+    /// The wait of a run the model provider kept busy, until
+    /// [`PROVIDER_BUSY_MINS`] after `now`.
+    pub fn provider_busy(now: DateTime<Utc>) -> Pause {
+        Pause {
+            kind: PauseKind::ProviderBusy,
+            limit: "model provider".to_string(),
+            used: 0,
+            max: 0,
+            room: 0,
+            need: 0,
+            in_progress: true,
+            resumes_at: (now + Duration::minutes(PROVIDER_BUSY_MINS)).to_rfc3339(),
+            line: String::new(),
+            settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -346,7 +434,13 @@ impl Pause {
     /// Whether the pause is a hosted plan's or provider's, which the token
     /// limit's wake leaves alone (`common::billing::gate` wakes them).
     pub fn billing_wait(&self) -> bool {
-        matches!(self.kind, PauseKind::PlanLimit | PauseKind::NoModelKey)
+        matches!(
+            self.kind,
+            PauseKind::PlanLimit
+                | PauseKind::NoModelKey
+                | PauseKind::ProviderRefused
+                | PauseKind::ProviderBusy
+        )
     }
 
     /// Whether the run had started: it goes first when woken.
@@ -422,6 +516,16 @@ impl Pause {
                  runs on your own Anthropic API key; this run starts by itself within a minute of \
                  a key being saved."
                 .to_string(),
+            PauseKind::ProviderRefused => format!(
+                "Waiting: your Anthropic account refused CoderHelm's calls: {} This run goes on \
+                 by itself from where it stopped when the key works again (checked every 15 \
+                 minutes, and right away when a key is saved in Settings, AI models).",
+                end_sentence(&self.limit)
+            ),
+            PauseKind::ProviderBusy => format!(
+                "Waiting: Anthropic is overloaded or rate limiting this key. This run goes on by \
+                 itself from where it stopped on {when}."
+            ),
         }
     }
 
@@ -726,6 +830,40 @@ pub fn kind_of_label(limits: &TokenLimits, label: &str) -> Option<LimitKind> {
 mod tests {
     use super::*;
     use crate::token_limits::Limit;
+
+    #[test]
+    fn a_provider_wait_says_what_the_provider_said_and_goes_on_by_itself() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let r = Pause::provider_refused("Your credit balance is too low\n to access the API");
+        assert_eq!(r.kind, PauseKind::ProviderRefused);
+        assert_eq!(r.limit, "Your credit balance is too low to access the API");
+        assert!(r.line.contains(
+            "your Anthropic account refused CoderHelm's calls: Your credit balance is too low to \
+             access the API. This run goes on by itself"
+        ), "{}", r.line);
+        assert!(r.billing_wait() && r.mid_run() && r.resumes().is_none());
+        assert_eq!(r.settings_path, MODELS_PATH);
+        let quiet = Pause::provider_refused("  ");
+        assert!(
+            quiet.line.contains("calls: it didn't say why."),
+            "{}",
+            quiet.line
+        );
+        let b = Pause::provider_busy(now);
+        assert_eq!(b.kind, PauseKind::ProviderBusy);
+        assert_eq!(
+            b.resumes(),
+            Some(now + Duration::minutes(PROVIDER_BUSY_MINS))
+        );
+        assert!(b.line.contains("Dec 12, 10:15 UTC"), "{}", b.line);
+        assert!(b.billing_wait());
+        // Stored and read back, the kind keeps its name.
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["kind"], "provider_refused");
+        assert_eq!(serde_json::to_value(&b).unwrap()["kind"], "provider_busy");
+    }
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)

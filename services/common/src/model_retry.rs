@@ -79,6 +79,9 @@ pub struct ModelCallError {
     pub message: String,
 }
 
+/// How [`ModelCallError::for_model`] names the model in the words.
+pub const MODEL_TAG: &str = " [model ";
+
 /// The kind of a model call failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelErrorKind {
@@ -118,6 +121,17 @@ impl ModelCallError {
             | ModelErrorKind::LimitReached
             | ModelErrorKind::EarnedBudget => false,
         }
+    }
+
+    /// The same failure, naming the model the call asked ("... [model
+    /// <id>]" at the end of its words), so a refusal can say which model
+    /// the key couldn't use (`provider_wait::model_of`).
+    pub fn for_model(mut self, model: &str) -> Self {
+        let model = model.trim();
+        if !model.is_empty() && !self.message.contains(MODEL_TAG) {
+            self.message = format!("{}{MODEL_TAG}{model}]", self.message);
+        }
+        self
     }
 
     /// The HTTP status, when the API answered.

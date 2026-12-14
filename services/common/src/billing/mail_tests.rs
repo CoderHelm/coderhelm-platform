@@ -152,6 +152,7 @@ fn red_only_for_what_went_wrong_amber_for_what_waits() {
         T::DisputeOpened,
         T::FreeLimitReached,
         T::RelayStopped,
+        T::ModelKeyRefused,
     ];
     let wait = [
         T::PaymentFailed,
@@ -200,6 +201,17 @@ fn the_examples_say_what_the_spec_says() {
         .starts_with("CoderHelm's relay is free until Jan 10 for acme-prod"));
     assert!(txt(Template::DisputeOpened)
         .contains("Your bank told us you disputed a $40.00 charge from CoderHelm."));
+    let key = txt(Template::ModelKeyRefused);
+    assert!(key.starts_with("Anthropic refused CoderHelm's calls for Acme"));
+    assert!(key.contains("Your credit balance is too low to access the Anthropic API."));
+    assert!(key.contains("Runs are paused and resume by themselves when it works again."));
+    assert_eq!(provider_message_of("2026-12-12"), "");
+    let mut quiet = example(Template::ModelKeyRefused);
+    quiet.key = "2026-12-12".into();
+    assert!(render(Template::ModelKeyRefused, &quiet)
+        .unwrap()
+        .text
+        .contains("It didn't say why."));
 }
 
 #[test]
@@ -301,6 +313,9 @@ fn recipients_per_role_for_every_template() {
     ];
     let roles: BTreeSet<String> = ["fin".to_string()].into();
     for t in Template::ALL {
+        if about_model_key(t) {
+            continue;
+        }
         let to = recipients(t, &members, Some("ap@example.com"), &roles);
         let has = |e: &str| to.iter().any(|x| x == e);
         assert!(has("ap@example.com"), "{t:?}: billing email");
@@ -320,6 +335,58 @@ fn recipients_per_role_for_every_template() {
             has("quiet@example.com"),
             !can_turn_off(t),
             "{t:?}: turned off"
+        );
+    }
+}
+
+#[test]
+fn a_refused_model_key_goes_to_who_can_fix_the_key() {
+    let members = vec![
+        m("owner@example.com", "owner", true),
+        m("admin@example.com", "admin", false),
+        m("billing@example.com", "billing", false),
+        m("finance@example.com", "custom:fin", false),
+        m("member@example.com", "member", false),
+    ];
+    let roles: BTreeSet<String> = ["fin".to_string()].into();
+    let to = recipients(
+        Template::ModelKeyRefused,
+        &members,
+        Some("ap@example.com"),
+        &roles,
+    );
+    // Owners and admins (who can change the key), even with billing
+    // emails turned off; never the invoice address or billing-only roles.
+    assert_eq!(to, vec!["owner@example.com", "admin@example.com"]);
+    assert!(!can_turn_off(Template::ModelKeyRefused));
+}
+
+#[test]
+fn the_billing_emails_switch_covers_receipts_and_plan_changes_only() {
+    use Template as T;
+    let off: Vec<Template> = Template::ALL
+        .into_iter()
+        .filter(|t| can_turn_off(*t))
+        .collect();
+    assert_eq!(
+        off,
+        vec![
+            T::SubscriptionStarted,
+            T::PaymentReceipt,
+            T::CancelScheduled,
+            T::CancelUndone,
+            T::SubscriptionEnded,
+            T::PlanChanged,
+            T::RelayLinked,
+        ]
+    );
+    // Only those carry the "Choose billing emails" link.
+    for t in Template::ALL {
+        let text = render(t, &example(t)).unwrap().text;
+        assert_eq!(
+            text.contains("Choose billing emails"),
+            can_turn_off(t),
+            "{t:?}"
         );
     }
 }

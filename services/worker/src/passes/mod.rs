@@ -12081,6 +12081,24 @@ async fn end_with(
     }
     let delta = usage.unrecorded();
 
+    // The team's model provider refused its key or stayed busy (hosted,
+    // while billing is enforced): the run pauses with the provider's words
+    // and goes on by itself (`plan_wake`), never failing on the team's own
+    // Anthropic account.
+    let provider_wait = match &cause {
+        common::run_fail::Cause::Error(e) => {
+            plan_wake::provider_pause(state, &msg.team_id, run_id, e).await
+        }
+        _ => None,
+    };
+    let cause = match &provider_wait {
+        Some(needs) => common::run_fail::Cause::NeedsYou {
+            reason: cause.reason(),
+            needs,
+        },
+        None => cause,
+    };
+
     // The one failed-status write: reason, and the pass the record names.
     // A tooling failure (the run's own environment) also records its kind
     // and the exact command and error, for the run page.

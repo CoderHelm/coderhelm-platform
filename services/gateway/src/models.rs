@@ -379,7 +379,7 @@ pub struct Team {
     pub created_at: String,
 }
 
-/// Notification preferences (stored in main table: pk=TEAM#<id>, sk=NOTIFICATIONS#<user_id>)
+/// Notification preferences (stored in the settings table: pk=TEAM#<id>, sk=NOTIFICATIONS#<user_id>)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NotificationPrefs {
     pub email_run_complete: bool,
@@ -388,6 +388,12 @@ pub struct NotificationPrefs {
     /// Token usage emails at 80% and 100% of the monthly limit. The worker reads
     /// this exact field name before sending them.
     pub email_token_warning: bool,
+    /// "Billing emails" (spec 17.1): receipts and plan changes. Off leaves
+    /// out only the billing emails that can be turned off
+    /// (`common::billing::mail::can_turn_off`); failed payments, restriction,
+    /// disputes and card expiry still go. `common::billing::mail` reads this
+    /// exact field name.
+    pub email_billing: bool,
 }
 
 impl Default for NotificationPrefs {
@@ -397,6 +403,7 @@ impl Default for NotificationPrefs {
             email_run_failed: true,
             email_weekly_summary: true,
             email_token_warning: true,
+            email_billing: true,
         }
     }
 }
@@ -418,6 +425,7 @@ impl NotificationPrefs {
             email_run_failed: flag("email_run_failed"),
             email_weekly_summary: flag("email_weekly_summary"),
             email_token_warning: flag("email_token_warning"),
+            email_billing: flag("email_billing"),
         }
     }
 
@@ -431,6 +439,7 @@ impl NotificationPrefs {
             email_run_failed: pick("email_run_failed", self.email_run_failed),
             email_weekly_summary: pick("email_weekly_summary", self.email_weekly_summary),
             email_token_warning: pick("email_token_warning", self.email_token_warning),
+            email_billing: pick("email_billing", self.email_billing),
         }
     }
 }
@@ -483,6 +492,31 @@ mod tests {
         assert!(on.email_token_warning);
         let json = serde_json::to_value(&on).unwrap();
         assert_eq!(json["email_token_warning"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn billing_emails_default_on_and_turn_off_alone() {
+        use aws_sdk_dynamodb::types::AttributeValue;
+        // Nothing stored: billing emails are on (what the mail reads too).
+        assert!(NotificationPrefs::default().email_billing);
+        assert!(NotificationPrefs::from_item(&std::collections::HashMap::new()).email_billing);
+        // Turning them off changes nothing else, and the save carries it.
+        let off = NotificationPrefs::default()
+            .merged_with(&serde_json::json!({ "email_billing": false }));
+        assert!(!off.email_billing);
+        assert!(off.email_run_failed && off.email_token_warning);
+        assert_eq!(
+            serde_json::to_value(&off).unwrap()["email_billing"],
+            serde_json::json!(false)
+        );
+        // Stored off, then a body that doesn't name it: still off.
+        let item = std::collections::HashMap::from([(
+            "email_billing".to_string(),
+            AttributeValue::Bool(false),
+        )]);
+        let kept = NotificationPrefs::from_item(&item)
+            .merged_with(&serde_json::json!({ "email_run_failed": false }));
+        assert!(!kept.email_billing);
     }
 
     #[test]

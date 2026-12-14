@@ -11,6 +11,12 @@
 //!   the month's turn only runs that waited a week or less and pull requests
 //!   pushed to in the last week.
 //!
+//! - [`provider_pause`]: a run whose model provider refused the team's key
+//!   (revoked, out of credit) or stayed busy pauses instead of failing
+//!   (spec 6.4), and [`wake_team`] starts it again: a busy wait when its
+//!   time comes, a refused key's once one check call works (the 15-minute
+//!   sweep, and a key saved).
+//!
 //! Nothing here acts on a self-hosted install, or on hosted while billing
 //! isn't enforced: no gate pauses anything then, and nothing waits on it.
 
@@ -144,7 +150,7 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, items: Option<Vec<Ite
     };
     let waiters: Vec<Waiter> = items.iter().filter_map(waiter_of).collect();
     let now = chrono::Utc::now();
-    let mut started = 0;
+    let mut started = wake_provider_waits(state, team_id, &items, &waiters, now).await;
     if !waiters.is_empty() {
         let needs_key = waiters
             .iter()
@@ -188,6 +194,216 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, items: Option<Vec<Ite
     }
     wake_reviews(state, &ent).await;
     started
+}
+
+/// Waiting on the team's model provider: one check call when a refused
+/// key's run waits, then the runs [`gate::provider_wakes`] starts, each
+/// resumed in place (they were counted when they started).
+async fn wake_provider_waits(
+    state: &WorkerState,
+    team_id: &str,
+    items: &[Item],
+    waiters: &[Waiter],
+    now: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    use common::token_room::PauseKind;
+    let refused = waiters
+        .iter()
+        .any(|w| w.pause.kind == PauseKind::ProviderRefused);
+    let busy = waiters
+        .iter()
+        .any(|w| w.pause.kind == PauseKind::ProviderBusy);
+    if !refused && !busy {
+        return 0;
+    }
+    // One check call per model a run was refused on (the primary as ""),
+    // never more than a few a sweep.
+    let mut works = Vec::new();
+    if refused {
+        for model in refused_models(waiters) {
+            if key_works(state, team_id, &model).await {
+                works.push(model);
+            }
+        }
+    }
+    let mut started = 0;
+    for id in gate::provider_wakes(waiters, &works, now) {
+        let Some(item) = items.iter().find(|i| s(i, "run_id") == id) else {
+            continue;
+        };
+        let what = match billing_pause(item).map(|p| p.kind) {
+            Some(PauseKind::ProviderRefused) => "the team's model key worked again",
+            _ => "the model provider answered again",
+        };
+        if super::token_room::resume_in_place(state, item, what).await {
+            count_provider_resume(state, item).await;
+            started += 1;
+        }
+    }
+    if started > 0 {
+        info!(
+            team_id,
+            started, "Runs waiting on the model provider resumed"
+        );
+    }
+    started
+}
+
+/// How long the check call of a refused key may take.
+const KEY_CHECK_SECS: u64 = 30;
+/// The most models one sweep checks a refused key on.
+const KEY_CHECK_MODELS: usize = 3;
+
+/// The models the waiting runs were refused on, each once, oldest wait
+/// first ("" is the primary model), at most [`KEY_CHECK_MODELS`].
+fn refused_models(waiters: &[Waiter]) -> Vec<String> {
+    use common::token_room::PauseKind;
+    let mut sorted: Vec<&Waiter> = waiters
+        .iter()
+        .filter(|w| w.pause.kind == PauseKind::ProviderRefused)
+        .collect();
+    sorted.sort_by(|a, b| a.since.cmp(&b.since));
+    let mut out: Vec<String> = Vec::new();
+    for w in sorted {
+        if !out.contains(&w.pause.model) {
+            out.push(w.pause.model.clone());
+        }
+    }
+    out.truncate(KEY_CHECK_MODELS);
+    out
+}
+
+/// Adds one to the run's count of resumes from a provider wait
+/// ([`common::token_room::FIELD_PROVIDER_RESUMES`]).
+async fn count_provider_resume(state: &WorkerState, item: &Item) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(s(item, "team_id")))
+        .key("run_id", attr_s(s(item, "run_id")))
+        .update_expression("ADD #c :one")
+        .expression_attribute_names("#c", common::token_room::FIELD_PROVIDER_RESUMES)
+        .expression_attribute_values(
+            ":one",
+            aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+        )
+        .send()
+        .await
+    {
+        warn!(error = %e, "Could not count the run's provider resume");
+    }
+}
+
+/// The run's count of resumes from a provider wait (0 when unread).
+async fn provider_resumes(state: &WorkerState, team_id: &str, run_id: &str) -> u32 {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#c")
+        .expression_attribute_names("#c", common::token_room::FIELD_PROVIDER_RESUMES)
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .and_then(|i| {
+            i.get(common::token_room::FIELD_PROVIDER_RESUMES)
+                .and_then(|v| v.as_n().ok())
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Whether a run that resumed `resumes` times from provider waits pauses
+/// again; past [`common::token_room::PROVIDER_RESUMES_MAX`] it fails with
+/// the provider's words instead.
+fn pauses_again(resumes: u32) -> bool {
+    resumes < common::token_room::PROVIDER_RESUMES_MAX
+}
+
+/// One check call with the team's key on `model` (its primary model when
+/// empty; one token out, metered to the team like any call): whether the
+/// provider answers now. Anything else (no key, a refusal, no answer in
+/// time) is "not yet".
+pub async fn key_works(state: &WorkerState, team_id: &str, model: &str) -> bool {
+    let check = async {
+        let provider = crate::agent::provider::ModelProvider::load_for_team(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team_id,
+        )
+        .await
+        .ok()?;
+        let mut usage = crate::models::TokenUsage::default();
+        let model = if model.is_empty() {
+            provider.primary_model_id()
+        } else {
+            model
+        };
+        crate::agent::anthropic::probe(&provider.client(), model, &mut usage)
+            .await
+            .map_err(|e| info!(team_id, error = %e, "Model key still refused"))
+            .ok()
+    };
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(KEY_CHECK_SECS), check).await,
+        Ok(Some(()))
+    )
+}
+
+/// The pause for a run whose model call the team's provider refused or
+/// kept busy (`common::provider_wait`), on hosted while billing is
+/// enforced; `None` otherwise (the error ends the run as before), and once
+/// the run has resumed from these waits
+/// [`common::token_room::PROVIDER_RESUMES_MAX`] times. A refused key also
+/// emails the people who can change it, once a day.
+pub async fn provider_pause(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    error: &str,
+) -> Option<common::run_recovery::NeedsYou> {
+    if !gate::hosted() {
+        return None;
+    }
+    let trouble = common::provider_wait::read(error)?;
+    if !gate::enforced_here().await {
+        return None;
+    }
+    // Resumed from these waits enough times: the run fails with the
+    // provider's words instead of waiting again.
+    let resumes = provider_resumes(state, team_id, run_id).await;
+    if !pauses_again(resumes) {
+        info!(
+            team_id,
+            run_id, resumes, "Provider waits used up; the run fails"
+        );
+        return None;
+    }
+    let now = chrono::Utc::now();
+    let pause = match trouble {
+        common::provider_wait::Trouble::Busy => Pause::provider_busy(now),
+        common::provider_wait::Trouble::Refused(said) => {
+            // Off the run's path: the email never holds up the pause.
+            let day = now.format("%Y-%m-%d").to_string();
+            let (team, key) = (team_id.to_string(), format!("{day}|{said}"));
+            tokio::spawn(async move {
+                gate::notify_once_as(
+                    &team,
+                    common::billing::Template::ModelKeyRefused,
+                    &day,
+                    &key,
+                )
+                .await;
+            });
+            Pause::provider_refused(&said)
+                .for_model(&common::provider_wait::model_of(error).unwrap_or_default())
+        }
+    };
+    Some(common::run_recovery::paused(pause))
 }
 
 /// Sends the team's skipped pull requests to review again, while the
@@ -310,6 +526,120 @@ mod tests {
             .expect("wake counts the run");
         let resume_at = body.find("resume_in_place(state, item, what)").unwrap();
         assert!(gate_at < resume_at, "counted before it resumes");
+    }
+
+    #[tokio::test]
+    async fn a_provider_refusal_changes_nothing_while_billing_is_off() {
+        // No billing runtime (self-hosted, or before it loads): the run
+        // ends as it did before this pause existed.
+        let credit =
+            r#"Anthropic API error (400): {"error":{"message":"Your credit balance is too low."}}"#;
+        assert!(common::provider_wait::read(credit).is_some());
+        assert!(!gate::hosted(), "no billing runtime in tests");
+    }
+
+    #[test]
+    fn a_failed_run_reads_its_provider_before_it_is_written() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("\nasync fn end_with(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let read = body
+            .find("plan_wake::provider_pause(state, &msg.team_id, run_id, e)")
+            .expect("end_with reads the provider's refusal");
+        let write = body.find("common::run_fail::update(").unwrap();
+        assert!(read < write, "the pause decides the write");
+        // The pause keeps the run's continuation for its wake.
+        assert!(body.contains("needs.pause.is_some()"));
+    }
+
+    #[test]
+    fn a_run_pauses_on_its_provider_three_times_then_fails() {
+        assert!(pauses_again(0));
+        assert!(pauses_again(2));
+        assert!(!pauses_again(3));
+        assert!(!pauses_again(9));
+        // The count is read before the pause, and added on each resume.
+        let src = include_str!("plan_wake.rs");
+        let pause = &src[src.find("pub async fn provider_pause(").unwrap()..];
+        let read = pause
+            .find("provider_resumes(state, team_id, run_id)")
+            .unwrap();
+        let made = pause.find("Pause::provider_busy(now)").unwrap();
+        assert!(read < made);
+        let wake = &src[src.find("async fn wake_provider_waits(").unwrap()..];
+        let wake = &wake[..wake.find("\n}\n").unwrap()];
+        assert!(wake.contains("count_provider_resume(state, item)"));
+    }
+
+    #[test]
+    fn a_refused_key_is_checked_on_the_model_it_was_refused_on() {
+        let w = |id: &str, since: &str, p: Pause| Waiter {
+            run_id: id.into(),
+            since: since.into(),
+            pause: p,
+        };
+        let waiters = vec![
+            w(
+                "b",
+                "2026-12-12T09:10:00Z",
+                Pause::provider_refused("x").for_model("claude-opus-4-8"),
+            ),
+            w("a", "2026-12-12T09:00:00Z", Pause::provider_refused("x")),
+            w(
+                "c",
+                "2026-12-12T09:20:00Z",
+                Pause::provider_refused("x").for_model("claude-opus-4-8"),
+            ),
+            w(
+                "d",
+                "2026-12-12T09:30:00Z",
+                Pause::provider_busy(chrono::Utc::now()),
+            ),
+        ];
+        assert_eq!(
+            refused_models(&waiters),
+            vec![String::new(), "claude-opus-4-8".to_string()]
+        );
+        // The refusal's words name the model, and the pause keeps it.
+        let e = common::model_retry::ModelCallError::new(
+            common::model_retry::ModelErrorKind::Status(403),
+            "permission_error: no access",
+        )
+        .for_model("claude-opus-4-8")
+        .to_string();
+        assert_eq!(
+            common::provider_wait::model_of(&e).as_deref(),
+            Some("claude-opus-4-8")
+        );
+        let src = include_str!("plan_wake.rs");
+        assert!(
+            src.contains(".for_model(&common::provider_wait::model_of(error).unwrap_or_default())")
+        );
+    }
+
+    #[test]
+    fn provider_waits_are_the_plans_to_wake() {
+        let wait = |p: Pause| -> Item {
+            let w = WaitingOn {
+                action: p.line.clone(),
+                pause: Some(p),
+                ..Default::default()
+            };
+            HashMap::from([
+                ("run_id".into(), attr_s("r1")),
+                ("status".into(), attr_s("needs_input")),
+                (common::run_wait::FIELD_WAITING_ON.into(), w.to_attr()),
+            ])
+        };
+        let refused = wait(Pause::provider_refused("invalid x-api-key"));
+        assert!(billing_pause(&refused).is_some());
+        assert!(waiter_of(&refused).is_some());
+        let busy = wait(Pause::provider_busy(chrono::Utc::now()));
+        assert!(billing_pause(&busy).is_some());
+        // The 15-minute sweep reads it (a typed pause) and hands it to the
+        // plan's wake; the token limit's wake never takes it.
+        assert!(common::token_room::waits_on_limit(&busy));
+        assert!(!super::super::token_room::is_token_wait(&busy));
     }
 
     #[test]

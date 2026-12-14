@@ -86,6 +86,46 @@ async fn a_team_without_a_row_is_free() {
     assert_eq!(e.limits.runs, Some(25));
 }
 
+/// A GitHub account's counts this month, under the billing table's
+/// account item.
+async fn account_used(m: &Memory, account: u64, runs: u64, build_secs: u64) {
+    use crate::billing::counter::{account_pk, account_usage_sk, link_account};
+    link_account(m, TEAM, account).await.unwrap();
+    m.put(
+        json!({"pk": account_pk(account), "sk": account_usage_sk("2026-12"),
+               RUNS_FIELD: runs, BUILD_SECONDS_FIELD: build_secs})
+        .as_object()
+        .cloned()
+        .unwrap(),
+        crate::billing::store::Cond::Any,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_free_team_meets_its_github_accounts_counts() {
+    // A fresh team whose GitHub account used the month under another team.
+    let m = table(None, false, true).await;
+    account_used(&m, 41, 25, 1_000 * 60).await;
+    let u = MemoryUsage::default();
+    u.set(TEAM, "2026-12", RUNS_FIELD, 1);
+    let e = ent(&m, &u).await;
+    assert_eq!((e.usage.runs, e.usage.build_minutes), (25, 1_000));
+    assert!(!e.can_start_run_with(None, "run-2").await.is_go());
+    assert!(!e.can_build().is_go());
+    // Not enforced: the team's own counts, nothing more is read.
+    let off = table(None, false, false).await;
+    account_used(&off, 41, 25, 0).await;
+    assert_eq!(ent(&off, &u).await.usage.runs, 1);
+    // Team: unlimited, its own counts.
+    let team = table(Some(State::Active), false, true).await;
+    account_used(&team, 41, 25, 0).await;
+    let e = ent(&team, &u).await;
+    assert_eq!(e.usage.runs, 1);
+    assert!(e.can_build().is_go());
+}
+
 #[tokio::test]
 async fn internal_is_unlimited_and_labelled() {
     let m = table(Some(State::Internal), true, true).await;

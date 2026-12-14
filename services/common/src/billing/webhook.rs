@@ -226,6 +226,11 @@ fn answer(status: u16, outcome: &'static str) -> Answer {
     Answer { status, outcome }
 }
 
+/// The `gsi1` key a team's Stripe event markers are listed under.
+pub fn event_index_key(team: &str) -> String {
+    format!("EVTTEAM#{team}")
+}
+
 fn marker_key(id: &str) -> String {
     format!("{EVENT_PK_PREFIX}{id}")
 }
@@ -328,6 +333,13 @@ impl Intake {
         item.insert("status".into(), json!(status));
         if let Some(t) = team {
             item.insert("team_id".into(), json!(t));
+            // The team's events, newest last, for the staff page (one
+            // bounded index read instead of a scan; the markers' TTL keeps
+            // it to 35 days).
+            item.insert("gsi1pk".into(), json!(event_index_key(t)));
+            if let Some(at) = item.get("received_at").cloned() {
+                item.insert("gsi1sk".into(), at);
+            }
         }
         if let Some(e) = error {
             item.insert("error".into(), json!(e));

@@ -123,6 +123,70 @@ pub fn from_item(item: &HashMap<String, u64>, now: DateTime<Utc>) -> MonthUsage 
     }
 }
 
+/// Field by field, the larger of two analytics-style items.
+pub fn max_item(mut a: HashMap<String, u64>, b: &HashMap<String, u64>) -> HashMap<String, u64> {
+    for (k, v) in b {
+        let e = a.entry(k.clone()).or_insert(0);
+        *e = (*e).max(*v);
+    }
+    a
+}
+
+/// The gate fields of each GitHub account linked to `team`
+/// (`GHACCT#<id>` / `USAGE#<month>` in the billing table, which the gate's
+/// transaction adds to with the team's own), field by field the largest.
+pub async fn accounts_item(
+    table: &dyn super::store::Table,
+    team: &str,
+    month: &str,
+) -> Result<HashMap<String, u64>, String> {
+    let mut out = HashMap::new();
+    for a in super::counter::linked_accounts(table, team).await? {
+        let item = table
+            .get(
+                &super::counter::account_pk(a),
+                &super::counter::account_usage_sk(month),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let fields: HashMap<String, u64> = [RUNS_FIELD, REVIEWS_FIELD, BUILD_SECONDS_FIELD]
+            .iter()
+            .filter_map(|f| Some((f.to_string(), item.get(*f)?.as_u64()?)))
+            .collect();
+        out = max_item(out, &fields);
+    }
+    Ok(out)
+}
+
+/// A Free team's usage for its limits (7.3): the larger of the team's own
+/// count and each linked GitHub account's, so a fresh team on the same
+/// account, or a reinstall, doesn't start the month again. The account
+/// reads are bounded and fail open (the team's own count stands).
+pub async fn month_usage_free_with(
+    reader: &dyn UsageReader,
+    table: &dyn super::store::Table,
+    team: &str,
+    now: DateTime<Utc>,
+) -> Result<MonthUsage, String> {
+    let month = month_of(now);
+    let own = reader.month_item(team, &month).await?;
+    let accounts = super::gate::bounded(
+        "account usage",
+        Err("timed out".to_string()),
+        accounts_item(table, team, &month),
+    )
+    .await;
+    let item = match accounts {
+        Ok(a) => max_item(own, &a),
+        Err(e) => {
+            tracing::warn!(metric = "billing.usage.read_error", team_id = %team, error = %e, "GitHub account usage not read; the team's own counts");
+            own
+        }
+    };
+    Ok(from_item(&item, now))
+}
+
 /// `month_usage(team)` with an explicit reader and clock.
 pub async fn month_usage_with(
     reader: &dyn UsageReader,
@@ -133,8 +197,10 @@ pub async fn month_usage_with(
     Ok(from_item(&item, now))
 }
 
-/// This month's plan usage of `team`, from the gate fields only. Zero on a
-/// self-hosted install or before billing is set up (nothing is read).
+/// This month's plan usage of `team`, from the gate fields only: on the
+/// Free plan, the larger of the team's and its linked GitHub accounts'
+/// counts (what the Free gate holds it to). Zero on a self-hosted install
+/// or before billing is set up (nothing is read).
 pub async fn month_usage(team: &str) -> MonthUsage {
     let now = Utc::now();
     let empty = from_item(&HashMap::new(), now);
@@ -144,7 +210,17 @@ pub async fn month_usage(team: &str) -> MonthUsage {
     let Some(rt) = super::runtime() else {
         return empty;
     };
-    match month_usage_with(rt.usage.as_ref(), team, now).await {
+    let free = match super::store::get_row(rt.table.as_ref(), team).await {
+        Ok(Some(r)) => r.state.plan() == super::Plan::Free && !r.internal,
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let read = if free {
+        month_usage_free_with(rt.usage.as_ref(), rt.table.as_ref(), team, now).await
+    } else {
+        month_usage_with(rt.usage.as_ref(), team, now).await
+    };
+    match read {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!(metric = "billing.usage.read_error", error = %e, "plan usage not read");
@@ -175,6 +251,65 @@ mod tests {
         );
         // Another zone's evening is already the next UTC month.
         assert_eq!(month_of(t("2026-12-31T19:00:00-05:00")), "2027-01");
+    }
+
+    #[tokio::test]
+    async fn a_free_team_reads_the_larger_of_its_own_and_its_accounts_counts() {
+        use crate::billing::counter::{account_pk, account_usage_sk, link_account};
+        use crate::billing::store::{Cond, Memory, Table};
+        let now = t("2026-12-11T10:00:00Z");
+        let m = MemoryUsage::default();
+        m.set("TEAM#fresh", "2026-12", RUNS_FIELD, 3);
+        m.set("TEAM#fresh", "2026-12", REVIEWS_FIELD, 40);
+        let table = Memory::new();
+        // The team's GitHub account counted 25 runs this month under an
+        // earlier team, and 10 reviews; another account 30 build minutes.
+        link_account(&table, "TEAM#fresh", 77).await.unwrap();
+        link_account(&table, "TEAM#fresh", 78).await.unwrap();
+        let put = |pk: String, f: serde_json::Value| {
+            let mut item = serde_json::json!({"pk": pk, "sk": account_usage_sk("2026-12")});
+            item.as_object_mut()
+                .unwrap()
+                .extend(f.as_object().unwrap().clone());
+            item.as_object().unwrap().clone()
+        };
+        table
+            .put(
+                put(
+                    account_pk(77),
+                    serde_json::json!({RUNS_FIELD: 25, REVIEWS_FIELD: 10}),
+                ),
+                Cond::Any,
+            )
+            .await
+            .unwrap();
+        table
+            .put(
+                put(
+                    account_pk(78),
+                    serde_json::json!({BUILD_SECONDS_FIELD: 1800}),
+                ),
+                Cond::Any,
+            )
+            .await
+            .unwrap();
+        // Last month's count on the account doesn't carry over.
+        let mut old = put(account_pk(77), serde_json::json!({RUNS_FIELD: 99}));
+        old.insert("sk".into(), account_usage_sk("2026-11").into());
+        table.put(old, Cond::Any).await.unwrap();
+
+        let u = month_usage_free_with(&m, &table, "TEAM#fresh", now)
+            .await
+            .unwrap();
+        assert_eq!((u.runs, u.reviews, u.build_minutes), (25, 40, 30));
+        // The team's own count alone is what an unlimited plan's meter reads.
+        let own = month_usage_with(&m, "TEAM#fresh", now).await.unwrap();
+        assert_eq!((own.runs, own.reviews, own.build_minutes), (3, 40, 0));
+        // No linked account: the team's own count.
+        let alone = month_usage_free_with(&m, &table, "TEAM#other", now)
+            .await
+            .unwrap();
+        assert_eq!(alone.runs, 0);
     }
 
     #[tokio::test]

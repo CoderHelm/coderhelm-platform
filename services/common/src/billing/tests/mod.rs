@@ -1251,3 +1251,19 @@ async fn a_send_cut_off_by_a_crash_goes_out_on_a_later_drain() {
     w.rec.drain(TEAM).await.unwrap();
     assert_eq!(w.sent(), vec!["subscription_started"]);
 }
+
+#[tokio::test]
+async fn a_teams_event_markers_are_listed_under_its_index() {
+    let w = World::new(State::CheckoutPending).await;
+    w.stripe_now("sub_active", "invoice_first_paid");
+    w.deliver_and_work(&fixture!("invoice_paid")).await;
+    let m = w.marker(&fixture!("invoice_paid"));
+    assert_eq!(m["gsi1pk"], json!(super::webhook::event_index_key(TEAM)));
+    assert_eq!(m["gsi1sk"], m["received_at"]);
+    let listed = w
+        .table
+        .query_gsi1(&super::webhook::event_index_key(TEAM))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+}

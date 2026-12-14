@@ -291,11 +291,20 @@ pub async fn entitlements_with(src: &Sources<'_>, team: &str, now: DateTime<Utc>
         Some(r) => (r.state, r.state.plan(), r.internal),
         None => (State::Free, Plan::Free, false),
     };
-    let usage = match usage::month_usage_with(src.usage, team, now).await {
+    let free_limits = flags.enforced && plan == Plan::Free && !internal;
+    // Held to Free limits: the larger of the team's and its GitHub
+    // accounts' counts (7.3). Otherwise the team's own (nothing more is
+    // read while billing isn't enforced).
+    let read = if free_limits {
+        usage::month_usage_free_with(src.usage, src.table, team, now).await
+    } else {
+        usage::month_usage_with(src.usage, team, now).await
+    };
+    let usage = match read {
         Ok(u) => u,
         Err(e) => return read_error(team, now, &e),
     };
-    let limits = if flags.enforced && plan == Plan::Free && !internal {
+    let limits = if free_limits {
         Limits::free(&flags)
     } else {
         Limits::unlimited()
