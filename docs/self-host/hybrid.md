@@ -13,7 +13,7 @@ A **hybrid** install runs entirely in your AWS account, like any self-hosted Cod
 | **CoderHelm's Jira app**, through the event relay | setting up your own Jira app | link your Jira site once; its events arrive at your install, without the app's secret |
 | **CoderHelm's integration apps** (Atlassian's Confluence sign-in, Notion, Google Drive, Figma, and any CoderHelm adds later) | registering an app with each provider | sign in with one click, as on coderhelm.com |
 
-Each part is a separate choice, at install time (the [install guide](/self-host/install/)) or later in **Settings, System, Hybrid**. **Fully private** (your own domain or the AWS address, your own GitHub App and apps) sends nothing to CoderHelm and needs no registration.
+Each part is a separate choice, at install time (the [install guide](/self-host/install/)) or later in **Settings, System, Hybrid**. **Fully private** (your own domain or the AWS address, your own GitHub App and apps) sends no GitHub, Jira, app or email traffic to CoderHelm and needs no registration. The only things any self-hosted install sends CoderHelm are its progress while it installs (kept 14 days) and a support ticket when someone opens one ([Support tickets](#support-tickets)).
 
 On a hybrid install, **Other apps** is one choice for the whole install: **Use CoderHelm's apps (easiest)**, the default, or **Fully private** ([Other apps](#other-apps)). That only decides which app a sign-in goes through: nothing reaches your install or CoderHelm until someone connects a tool.
 
@@ -23,8 +23,8 @@ Your code, runs, plans, reviews, memory, knowledge and secrets stay in your AWS 
 
 | Part | What passes through CoderHelm | What CoderHelm keeps |
 |---|---|---|
-| CoderHelm address | nothing: visitors go straight to your CloudFront | the name, your CloudFront address and the two DNS records (the certificate itself is in your account) |
-| GitHub App relay | each event's payload, in transit: CoderHelm checks GitHub's signature and forwards it re-signed | the payload only while a forward is retried (at most 24 hours, then deleted); delivery records (ids, event types, status, timings) for 14 days |
+| A CoderHelm address (`yourname.coderhelm.com`) | none of your traffic: visitors go straight to your CloudFront, never through CoderHelm | only the name, your CloudFront address and the two DNS record values. The certificate and its private key stay in your AWS account |
+| GitHub App relay | each event's payload, in transit: CoderHelm checks GitHub's signature and forwards it re-signed. Payloads are GitHub's own: titles, comments and, for a review comment, the few lines of code it is on | the payload only while a forward is retried (at most 24 hours, then deleted); delivery records (ids, event types, status, timings) for 14 days |
 | Token broker | the short-lived installation token it mints for your install (scoped to the repositories you chose, never more than the app's permissions) | no tokens; a record of each mint for 14 days |
 | Jira app relay | each issue event, in transit, unchanged | as for GitHub. The Forge app's secret is checked by your install, so CoderHelm can't make an event up |
 | Jira site link | each event of the linked site (the Jira app's and a plain Jira webhook's), in transit, without the app's secret; your install's calls to the site's Jira app (comments, tickets, release notes), in transit, through CoderHelm's Jira proxy | as for GitHub; the link itself (which team's site, who linked it, when). The site's Jira app secret and links stay with CoderHelm |
@@ -46,7 +46,7 @@ Help and **Get help with this run** on a self-hosted install open a ticket with 
 - **Answers.** Your install asks CoderHelm for support's answers every few minutes (an outbound call; nothing needs to reach your install), adds them to the ticket and emails the people on it from your install, with links to your install.
 - **Your own inbox.** A copy goes to your own support address too when `SUPPORT_INBOX` is set.
 
-The install guide page itself (docs.coderhelm.com) counts anonymous page views with Google Analytics: the page's address without anything after `?` or `#`, the step reached by name, and the host of a link you open. Nothing you type, including the name you check, and nothing about your install is sent to Google. Your install sends nothing to Google Analytics.
+The install guide page itself (docs.coderhelm.com) asks before it uses analytics cookies. Only if you accept does it count page views with Google Analytics: the page's address without anything after `?` or `#`, the step reached by name, and the host of a link you open. Nothing you type, including the name you check, and nothing about your install is sent to Google. Your install sends nothing to Google Analytics.
 
 How the pieces are protected:
 
