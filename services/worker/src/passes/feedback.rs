@@ -760,7 +760,9 @@ Rules:
 - Use GitHub markdown (backticks for code, triple-backtick for blocks)
 - Keep replies SHORT — 1-2 sentences max. Just say what you did, not what was wrong or why. Example: "Fixed — reformatted to multi-line with trailing comma." Do NOT list every file or explain every change in detail."#,
         pr_number = msg.pr_number,
-        comments = formatted,
+        // Anyone who can comment wrote it: fenced as data, never read as
+        // the agent's instructions.
+        comments = common::untrusted::review_comments(&formatted),
         ci_failures = ci_failure_block,
     );
     // What people answered on the ticket is settled for this round too, and

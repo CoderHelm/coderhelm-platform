@@ -508,6 +508,7 @@ pub mod ticket_comments;
 /// What a person answered on the ticket is a decision in every run on it; a
 /// description never lists an answered item as pending.
 pub mod ticket_decisions;
+pub mod ticket_lock;
 /// Where one ticket stands, worked out one way for every page.
 pub mod ticket_stage;
 /// A ticket's comments as CoderHelm read them, and whether its work is done.
@@ -524,6 +525,7 @@ pub mod tool_health;
 pub mod tool_registry;
 /// Signed links that turn off one email for one person, without signing in.
 pub mod unsubscribe;
+pub mod untrusted;
 /// Model usage accounting: every model call is counted here, once.
 pub mod usage;
 pub mod web_domains;

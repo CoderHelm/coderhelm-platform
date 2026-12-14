@@ -18,49 +18,30 @@ fn attr_s(val: &str) -> aws_sdk_dynamodb::types::AttributeValue {
     aws_sdk_dynamodb::types::AttributeValue::S(val.to_string())
 }
 
-/// Try to acquire a ticket-level lock to prevent duplicate concurrent runs.
-/// Returns true if acquired, false if already held by another run.
-/// Fails open on unexpected DDB errors (logs warning and allows through).
-async fn acquire_ticket_lock(state: &AppState, team_id: &str, ticket_id: &str) -> bool {
-    use aws_sdk_dynamodb::types::AttributeValue;
-
-    let sk = format!("TICKET_LOCK#{ticket_id}");
-    let now = chrono::Utc::now();
-    let locked_until = (now + chrono::Duration::minutes(15)).to_rfc3339();
-    let now_str = now.to_rfc3339();
-
-    let result = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.teams_table_name)
-        .item("team_id", AttributeValue::S(team_id.to_string()))
-        .item("sk", AttributeValue::S(sk))
-        .item("locked_by", AttributeValue::S("gateway".to_string()))
-        .item("locked_until", AttributeValue::S(locked_until))
-        .item("created_at", AttributeValue::S(now_str.clone()))
-        .condition_expression("attribute_not_exists(sk) OR locked_until < :now")
-        .expression_attribute_values(":now", AttributeValue::S(now_str))
-        .send()
-        .await;
-
-    match result {
-        Ok(_) => true,
-        Err(e) => {
-            // Display for a service error is only "service error"; use the typed error.
-            if e.as_service_error()
-                .is_some_and(|s| s.is_conditional_check_failed_exception())
-            {
-                info!(
-                    team_id,
-                    ticket_id, "Ticket lock held — skipping duplicate enqueue"
-                );
-                false
-            } else {
-                warn!(team_id, ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Ticket lock check failed — allowing through");
-                true
-            }
-        }
+/// Takes the ticket lock before a run is queued, so one ticket never has
+/// two runs starting at once. Fails closed: a DynamoDB error is tried
+/// again, and one that stays is [`common::ticket_lock::Lock::Unavailable`]
+/// (the event is answered 503 so it is sent again), never a pass.
+async fn acquire_ticket_lock(
+    state: &AppState,
+    team_id: &str,
+    ticket_id: &str,
+) -> common::ticket_lock::Lock {
+    let lock = common::ticket_lock::acquire_in_dynamo(
+        &state.dynamo,
+        &state.config.teams_table_name,
+        team_id,
+        ticket_id,
+        "gateway",
+    )
+    .await;
+    if lock == common::ticket_lock::Lock::Held {
+        info!(
+            team_id,
+            ticket_id, "Ticket lock held — skipping duplicate enqueue"
+        );
     }
+    lock
 }
 
 /// The body of a Jira webhook, as Jira sends it. Only the fields CoderHelm
@@ -938,19 +919,46 @@ async fn process_jira_payload(
     let image_attachments = upload_image_attachments(state, team_id, ticket_key, payload).await;
 
     // Acquire ticket lock to prevent duplicate concurrent runs
-    if !acquire_ticket_lock(state, team_id, ticket_key).await {
-        log_jira_event(
-            state,
-            started,
-            team_id,
-            event_type,
-            ticket_key,
-            &title,
-            "lock_held",
-            None,
-        )
-        .await;
-        return Ok(StatusCode::OK);
+    match acquire_ticket_lock(state, team_id, ticket_key).await {
+        common::ticket_lock::Lock::Acquired => {}
+        common::ticket_lock::Lock::Held => {
+            log_jira_event(
+                state,
+                started,
+                team_id,
+                event_type,
+                ticket_key,
+                &title,
+                "lock_held",
+                None,
+            )
+            .await;
+            return Ok(StatusCode::OK);
+        }
+        // The lock couldn't be read: no run starts, and the event's dedup
+        // mark goes so the event sent again is taken.
+        common::ticket_lock::Lock::Unavailable(_) => {
+            let _ = state
+                .dynamo
+                .delete_item()
+                .table_name(&state.config.jira_events_table_name)
+                .key("team_id", attr_s(team_id))
+                .key("event_id", attr_s(&dedup_key))
+                .send()
+                .await;
+            log_jira_event(
+                state,
+                started,
+                team_id,
+                event_type,
+                ticket_key,
+                &title,
+                "lock_unavailable",
+                None,
+            )
+            .await;
+            return Ok(StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     // What people already wrote on the ticket (the app sends its comments

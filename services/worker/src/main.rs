@@ -585,6 +585,13 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 }
                 let reason = common::run_fail::error_text(err);
                 error!(run_id, error = %reason, "Feedback run failed");
+                // The push gate stopped a write that holds a secret: the run
+                // waits on a person, never a round left unfinished.
+                if passes::push_stop::wait_on_person(&state, &team_id, &run_id, &reason, "feedback")
+                    .await
+                {
+                    return;
+                }
                 // The run's pull request is open: a feedback round that
                 // failed leaves it so, said plainly, with Resume. Not failed.
                 if passes::round::end_unfinished(
@@ -750,6 +757,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 // here: with its pull request open, the run says the round
                 // didn't finish instead of waiting for the sweep to fail it.
                 let reason = common::run_fail::error_text(&*e);
+                if passes::push_stop::wait_on_person(&state, &team_id, &run_id, &reason, "resume")
+                    .await
+                {
+                    return;
+                }
                 passes::round::end_unfinished(
                     &state,
                     &team_id,

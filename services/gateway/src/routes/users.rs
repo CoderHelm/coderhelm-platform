@@ -1429,6 +1429,31 @@ pub async fn remove_user(
 
     info!(user_id = %sk, team_id = %claims.team_id, "User removed");
 
+    // Their own app connections and keys end with them: revoked now, never
+    // left to fail only because the member record is gone.
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ended = crate::member_access::end_for_member(
+        &crate::mcp_oauth::store(&state),
+        &crate::api_keys::store(&state),
+        &crate::knowledge_keys::store(&state),
+        &claims.team_id,
+        &sk,
+        &claims.display_name(),
+        &at,
+    )
+    .await;
+    info!(
+        user_id = %sk,
+        team_id = %claims.team_id,
+        connections = ended.connections,
+        api_keys = ended.api_keys,
+        knowledge_keys = ended.knowledge_keys,
+        "Removed member's credentials revoked"
+    );
+    for e in &ended.errors {
+        tracing::error!(user_id = %sk, team_id = %claims.team_id, error = %e, "A removed member's credential not revoked");
+    }
+
     // Off every plugin's approvers, unless another record of theirs stays.
     let email = s(target, "email");
     if !email.is_empty()

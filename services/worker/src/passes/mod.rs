@@ -1537,6 +1537,7 @@ pub mod preview;
 mod proof;
 pub(crate) mod proof_routes;
 mod push_checks;
+pub mod push_stop;
 pub mod quarantine;
 pub mod quarantine_work;
 /// Whether a finished run's pull request leaves draft, decided in one place.
@@ -2066,6 +2067,9 @@ pub async fn orchestrate_ticket(
                         && stop_pr::opens_pr(last_pass)
                         && e.downcast_ref::<stack::Refused>().is_none()
                         && crate::agent::policy::claim_stop(&run_id).is_none()
+                        // A push the gate stopped for a secret opens nothing:
+                        // a person looks at the line first.
+                        && common::push_gate::outgoing::stopped_in(&err_msg).is_none()
                     {
                         let why = needs_you
                             .as_ref()
@@ -12369,48 +12373,27 @@ pub(crate) fn usage_adds(
     ]
 }
 
-/// Release a ticket-level lock after a run completes (any terminal state).
 /// Takes the ticket lock the gateway takes before it starts a run (same
-/// record), so a run started from the worker can't run twice. Fails open on
-/// an unexpected DynamoDB error, like the gateway.
+/// record), so a run started from the worker can't run twice. Fails
+/// closed: a DynamoDB error is tried again, and one that stays never lets
+/// the run start (`common::ticket_lock`).
 pub(crate) async fn acquire_ticket_lock(
     state: &WorkerState,
     team_id: &str,
     ticket_id: &str,
 ) -> bool {
-    let sk = format!("TICKET_LOCK#{ticket_id}");
-    let now = chrono::Utc::now();
-    let now_str = now.to_rfc3339();
-    let result = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.teams_table_name)
-        .item("team_id", attr_s(team_id))
-        .item("sk", attr_s(&sk))
-        .item("locked_by", attr_s("worker"))
-        .item(
-            "locked_until",
-            attr_s(&(now + chrono::Duration::minutes(15)).to_rfc3339()),
-        )
-        .item("created_at", attr_s(&now_str))
-        .condition_expression("attribute_not_exists(sk) OR locked_until < :now")
-        .expression_attribute_values(":now", attr_s(&now_str))
-        .send()
-        .await;
-    match result {
-        Ok(_) => true,
-        Err(e) => {
-            let held = e
-                .as_service_error()
-                .is_some_and(|s| s.is_conditional_check_failed_exception());
-            if !held {
-                warn!(team_id, ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Ticket lock check failed — allowing through");
-            }
-            !held
-        }
-    }
+    common::ticket_lock::acquire_in_dynamo(
+        &state.dynamo,
+        &state.config.teams_table_name,
+        team_id,
+        ticket_id,
+        "worker",
+    )
+    .await
+    .acquired()
 }
 
+/// Release a ticket-level lock after a run completes (any terminal state).
 pub(crate) async fn release_ticket_lock(state: &WorkerState, team_id: &str, ticket_id: &str) {
     let sk = format!("TICKET_LOCK#{ticket_id}");
     let _ = state
