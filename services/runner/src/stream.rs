@@ -663,6 +663,15 @@ impl Parser {
                     .unwrap_or_default();
                 let is_error = v["is_error"].as_bool().unwrap_or(false);
                 let all = format!("{text} {errors}");
+                // `api_error` names the failure class (`no_credential` when
+                // the CoderHelm folder is signed out).
+                let api_error = v["api_error"].as_str().unwrap_or("");
+                if matches!(
+                    api_error,
+                    "no_credential" | "authentication_failed" | "oauth_org_not_allowed"
+                ) {
+                    self.auth_failed = true;
+                }
                 let hit_limit = is_error && all.contains("hit your") && all.contains("limit");
                 if hit_limit && self.limit_rejected.is_none() {
                     self.limit_rejected = Some(String::new());

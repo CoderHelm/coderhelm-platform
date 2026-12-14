@@ -755,6 +755,13 @@ mod tests {
             r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"authentication_failed"}"#,
         ]);
         assert_eq!(natural_end(&auth, false, "").code, "R-CLAUDE-SIGNED-OUT");
+        let out = feed(&[
+            r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error":"no_credential","result":"Not logged in · Please run /login","usage":{}}"#,
+        ]);
+        assert_eq!(
+            natural_end(&out, false, "").readiness,
+            Some(Readiness::ClaudeSignedOut)
+        );
         let none = feed(&[]);
         assert_eq!(
             natural_end(&none, false, "Error: sandbox required but unavailable").code,
