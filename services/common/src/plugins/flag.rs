@@ -20,6 +20,30 @@ pub const SETTINGS_SK: &str = "SETTINGS#PLUGINS";
 pub struct Flags {
     #[serde(default)]
     pub plugins: bool,
+    /// Runs on people's own machines (`crate::local_runs`). Off by default;
+    /// a platform admin turns it on for a team (the internal test install
+    /// first).
+    #[serde(default)]
+    pub local_runs: bool,
+}
+
+/// True when the team's `local_runs` flag is on. A read failure is off.
+pub async fn local_runs_enabled(kv: &dyn Kv, team: &str) -> bool {
+    matches!(get_as::<Flags>(kv, team, FLAGS_SK).await, Ok(Some((f, _))) if f.local_runs)
+}
+
+/// Sets the `local_runs` flag (platform admins only; the gateway checks).
+pub async fn set_local_runs(kv: &dyn Kv, team: &str, on: bool) -> Result<Flags, Refusal> {
+    let mut f = get_as::<Flags>(kv, team, FLAGS_SK)
+        .await
+        .map_err(store_err)?
+        .map(|(f, _)| f)
+        .unwrap_or_default();
+    f.local_runs = on;
+    put_as(kv, team, FLAGS_SK, &f, Expect::Any)
+        .await
+        .map_err(store_err)?;
+    Ok(f)
 }
 
 /// True when the team's `plugins` flag is on. A read failure is off.

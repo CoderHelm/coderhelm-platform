@@ -226,4 +226,12 @@ pub struct PersonState {
     pub slots: u32,
     /// Pause on battery below 20%.
     pub pause_on_low_battery: bool,
+    /// Ask the person (a notification) before claiming each offer; no
+    /// answer before the offer expires leaves it to the fallback.
+    #[serde(default)]
+    pub ask_before_start: bool,
+    /// Commands the person allowed on this machine that the team permits
+    /// (the runner still drops anything on its hard-deny list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_commands: Vec<crate::machines::AllowedCommand>,
 }

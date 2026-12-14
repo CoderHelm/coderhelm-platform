@@ -27,6 +27,12 @@ pub struct WeeklySummaryTestMessage {
 pub enum WorkerMessage {
     #[serde(rename = "ticket")]
     Ticket(TicketMessage),
+    /// A local run's round was uploaded and taken by the gate: rebuild,
+    /// check and push it (`crate::local_runs::LandMessage`).
+    LocalLand(crate::local_runs::LandMessage),
+    /// A local run's wait, lease or move to the cloud
+    /// (`crate::local_runs::TickMessage`), self-scheduled.
+    LocalTick(crate::local_runs::TickMessage),
     #[serde(rename = "tool_proposals")]
     ToolProposals(ToolProposalsMessage),
     #[serde(rename = "hidden_suggest")]

@@ -1977,7 +1977,7 @@ pub fn tools_list() -> Value {
 /// The person behind a connection (or a knowledge key's maker), from their
 /// member record now. `None` when they are no longer an active member of
 /// its team.
-async fn member_claims(
+pub(crate) async fn member_claims(
     state: &AppState,
     team_id: &str,
     user_id: &str,

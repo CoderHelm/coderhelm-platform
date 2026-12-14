@@ -909,7 +909,7 @@ pub async fn release_stale_installation_links(
     })))
 }
 
-/// PUT /api/admin/teams/:team_id/flags { plugins } — turns a team's
+/// PUT /api/admin/teams/:team_id/flags { plugins?, local_runs? } — turns a team's
 /// feature flags on or off (platform admins only).
 pub async fn set_team_flags(
     State(state): State<Arc<AppState>>,
@@ -921,15 +921,40 @@ pub async fn set_team_flags(
         warn!(email = %claims.email, "Team flags refused: not a platform admin");
         return Err(StatusCode::FORBIDDEN);
     }
-    let Some(on) = body["plugins"].as_bool() else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
     if team_id.is_empty() || team_id.len() > 128 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let kv = common::plugins::kv::Dynamo {
         client: state.dynamo.clone(),
         table: state.config.settings_table_name.clone(),
+    };
+    // `{local_runs}`: runs on people's own machines, off by default.
+    if let Some(on) = body["local_runs"].as_bool() {
+        let flags = common::plugins::flag::set_local_runs(&kv, &team_id, on)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Couldn't set team flags");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        common::plugins::audit::record(
+            &kv,
+            &team_id,
+            common::plugins::audit::Event::new(
+                &claims.email,
+                common::plugins::audit::ActorKind::Person,
+                common::plugins::audit::action::FLAG_SET,
+                "ok",
+            )
+            .detail(format!("local_runs {}", if on { "on" } else { "off" })),
+        )
+        .await;
+        info!(team_id, local_runs = on, by = %claims.email, "Team local runs flag set");
+        if body.get("plugins").is_none() {
+            return Ok(Json(json!({ "team_id": team_id, "flags": flags })));
+        }
+    }
+    let Some(on) = body["plugins"].as_bool() else {
+        return Err(StatusCode::BAD_REQUEST);
     };
     let flags = common::plugins::flag::set(&kv, &team_id, on)
         .await
