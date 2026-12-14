@@ -366,11 +366,12 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::channel();
         let path = socket_path("run_9");
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
         let h = serve(
             &path,
             Bridge {
-                nonce: "n-123".into(),
-                token: Arc::new(Mutex::new("run-token".into())),
+                nonce: nonce.clone(),
+                token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
                 seen: tx,
             },
@@ -396,7 +397,7 @@ mod tests {
         assert!(got.is_empty());
         // The right nonce gets answers.
         let mut good = UnixStream::connect(&path).unwrap();
-        writeln!(good, "n-123").unwrap();
+        writeln!(good, "{nonce}").unwrap();
         writeln!(
             good,
             "{}",

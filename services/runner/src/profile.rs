@@ -633,10 +633,11 @@ mod tests {
     #[test]
     fn the_mcp_config_names_only_coderhelm() {
         let p = profile(&[], false);
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
         let m = p.mcp_config(
             Path::new("/usr/local/bin/coderhelm"),
             "run_1",
-            "n1",
+            &nonce,
             Path::new("/Users/priya/.coderhelm/run/run_1/mcp.sock"),
         );
         let servers = m["mcpServers"].as_object().unwrap();
@@ -649,7 +650,7 @@ mod tests {
                 "--run",
                 "run_1",
                 "--nonce",
-                "n1",
+                nonce.as_str(),
                 "--socket",
                 "/Users/priya/.coderhelm/run/run_1/mcp.sock"
             ]

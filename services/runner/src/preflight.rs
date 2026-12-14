@@ -62,16 +62,39 @@ pub fn disk_free_mb(p: &Path) -> u64 {
     }
 }
 
-fn run_text(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
+/// A probe's stdout when it succeeds within 10 seconds (a probe never
+/// holds up a poll or setup; one that hangs is killed).
+pub fn run_text(cmd: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut child = Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let text = reader.join().ok()?;
+    status.success().then_some(text)
 }
 
 /// FileVault on macOS; a LUKS (dm-crypt) root on Linux.

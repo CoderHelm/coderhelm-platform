@@ -254,7 +254,10 @@ pub(crate) mod testenv {
         // writes them at the same time.
         std::env::set_var("CODERHELM_HOME", &dir);
         std::env::set_var("CODERHELM_KEYSTORE", "file");
-        std::env::set_var("CODERHELM_KEYSTORE_KEY", "test-key-not-secret");
+        std::env::set_var(
+            "CODERHELM_KEYSTORE_KEY",
+            hex::encode(rand::random::<[u8; 16]>()),
+        );
         Home { dir, _g: g }
     }
 }

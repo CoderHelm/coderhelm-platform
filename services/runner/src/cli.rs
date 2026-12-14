@@ -13,7 +13,7 @@ use crate::{claude, daemon, home, keystore, log, preflight, unit, update, wipe};
 pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
-  coderhelm setup [--server URL] [--proxy URL] [--ca PATH]
+  coderhelm setup [--server URL] [--proxy URL] [--ca PATH] [--yes]
   coderhelm status
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
@@ -24,6 +24,14 @@ pub const HELP: &str =
   coderhelm diagnose [--save-only]
   coderhelm uninstall
 ";
+
+/// Whether a person can answer: stdin is a terminal and `--yes` wasn't
+/// given. Otherwise every question takes its default.
+pub fn interactive(args: &[String]) -> bool {
+    // SAFETY: isatty on a standard descriptor has no preconditions.
+    let tty = unsafe { libc::isatty(0) == 1 };
+    tty && !args.iter().any(|a| a == "--yes" || a == "-y")
+}
 
 fn ask(prompt: &str) -> String {
     print!("{prompt}");
@@ -159,7 +167,7 @@ fn kind_words(a: &claude::Auth) -> String {
     }
 }
 
-fn claude_setup() -> Result<claude::Auth, String> {
+fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
     let bin = claude::bin().ok_or_else(|| {
         format!(
             "{} Install it: {}",
@@ -185,6 +193,12 @@ fn claude_setup() -> Result<claude::Auth, String> {
         );
     }
     let mut a = claude::auth_status(&bin, Some(&home::claude_dir()));
+    if !a.signed_in && !interactive {
+        return Err(format!(
+            "{} Run: coderhelm claude-login",
+            Readiness::ClaudeSignedOut.line()
+        ));
+    }
     if !a.signed_in {
         println!("CoderHelm runs use their own Claude settings folder, so your hooks, plugins");
         println!("and history stay yours. Sign in once for it. Press Enter.");
@@ -206,6 +220,7 @@ fn claude_setup() -> Result<claude::Auth, String> {
 }
 
 pub fn setup(args: &[String]) -> i32 {
+    let interactive = interactive(args);
     home::ensure().ok();
     let mut cfg = home::Config::load();
     if let Some(s) = flag(args, "--server") {
@@ -246,7 +261,7 @@ pub fn setup(args: &[String]) -> i32 {
     } else {
         println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
     }
-    if let Err(e) = claude_setup() {
+    if let Err(e) = claude_setup(interactive) {
         eprintln!("{e}");
         return 1;
     }
@@ -273,14 +288,17 @@ pub fn setup(args: &[String]) -> i32 {
         .unwrap_or_default();
     if !suggested.is_empty() {
         let mut on: Vec<bool> = suggested.iter().enumerate().map(|(i, _)| i < 3).collect();
-        loop {
+        // Without a terminal (or with --yes), the server's top picks stand.
+        let mut asking = interactive;
+        while asking {
             println!("\nRun tickets for these repos? (type numbers to change, Enter to confirm)");
             for (i, r) in suggested.iter().enumerate() {
                 println!(" {:>2}. [{}] {r}", i + 1, if on[i] { "x" } else { " " });
             }
             let a = ask("> ");
             if a.is_empty() {
-                break;
+                asking = false;
+                continue;
             }
             for n in a
                 .split(|c: char| !c.is_ascii_digit())
@@ -462,7 +480,10 @@ pub fn fix() -> i32 {
     }
     for code in &p.readiness {
         println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
-        if preflight::fix_is_safe(*code) && ask("Run it now? [y/N] ").eq_ignore_ascii_case("y") {
+        if preflight::fix_is_safe(*code)
+            && interactive(&[])
+            && ask("Run it now? [y/N] ").eq_ignore_ascii_case("y")
+        {
             match code {
                 Readiness::ClaudeSignedOut | Readiness::ClaudePlanNotAllowed => {
                     claude_login();
