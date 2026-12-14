@@ -1,0 +1,355 @@
+#!/bin/sh
+# Tests for scripts/runner/install.sh, with no network: curl, cosign, uname
+# and id are stubs on a PATH that holds only the tools the script needs, and
+# GitHub is a folder of fake answers and release files.
+#
+#   sh scripts/runner/test_install.sh
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT="$HERE/install.sh"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/coderhelm-install-test.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAILED=0
+COMMIT=1111111111111111111111111111111111111111
+TAGOBJ=2222222222222222222222222222222222222222
+
+ok() {
+  PASS=$((PASS + 1))
+  printf 'ok   %s\n' "$1"
+}
+bad() {
+  FAILED=$((FAILED + 1))
+  printf 'FAIL %s\n' "$1"
+  [ -f "$CASE/out" ] && sed 's/^/     | /' "$CASE/out"
+  return 0
+}
+
+# A PATH with the real tools the script uses and nothing else (no cosign).
+TOOLS="$WORK/tools"
+mkdir -p "$TOOLS"
+for t in sh sed grep awk tar gzip mktemp rm mkdir chmod cp mv cat head tail sort tr cut sha256sum shasum perl env dirname ls; do
+  p=$(command -v "$t" 2>/dev/null || true)
+  case "$p" in /*) ln -s "$p" "$TOOLS/$t" ;; esac
+done
+
+STUBS="$WORK/stubs"
+mkdir -p "$STUBS"
+cat > "$STUBS/curl" <<'EOF'
+#!/bin/sh
+# Answers from $FAKE: the API under api/, release files under dl/<tag>/.
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -H | --proto | --proto-redir | --retry | --retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+echo "$url" >> "$FAKE/curl.log"
+case "$url" in
+  https://api.github.com/repos/CoderHelm/coderhelm-platform/git/matching-refs/tags/runner-v) f="$FAKE/api/matching.json" ;;
+  https://api.github.com/repos/CoderHelm/coderhelm-platform/releases/tags/*) f="$FAKE/dl/${url##*/}/SHA256SUMS" ;;
+  https://api.github.com/repos/CoderHelm/coderhelm-platform/git/ref/tags/*) f="$FAKE/api/ref-${url##*/}.json" ;;
+  https://api.github.com/repos/CoderHelm/coderhelm-platform/git/tags/*) f="$FAKE/api/tag-${url##*/}.json" ;;
+  https://github.com/CoderHelm/coderhelm-platform/releases/download/*)
+    rest=${url#https://github.com/CoderHelm/coderhelm-platform/releases/download/}
+    f="$FAKE/dl/$rest" ;;
+  *) echo "curl: (6) no such host in this test: $url" >&2; exit 6 ;;
+esac
+[ -f "$f" ] || { echo "curl: (22) 404 $url" >&2; exit 22; }
+if [ -n "$out" ]; then cat "$f" > "$out"; else cat "$f"; fi
+EOF
+cat > "$STUBS/cosign" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$FAKE/cosign.args"
+exit "${COSIGN_RC:-0}"
+EOF
+cat > "$STUBS/uname" <<'EOF'
+#!/bin/sh
+case "$1" in -s) echo "$FAKE_OS" ;; -m) echo "$FAKE_ARCH" ;; *) echo "$FAKE_OS" ;; esac
+EOF
+cat > "$STUBS/id" <<'EOF'
+#!/bin/sh
+echo "${FAKE_UID:-501}"
+EOF
+cat > "$STUBS/sysctl" <<'EOF'
+#!/bin/sh
+echo "${FAKE_TRANSLATED:-0}"
+EOF
+chmod +x "$STUBS"/*
+
+hash_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d ' ' -f 1; else shasum -a 256 "$1" | cut -d ' ' -f 1; fi
+}
+
+# A fake release runner-v$1 with an archive for every platform.
+release() {
+  v=$1
+  d="$FAKE/dl/runner-v$v"
+  mkdir -p "$d" "$FAKE/api"
+  : > "$d/SHA256SUMS"
+  for t in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64; do
+    b="$WORK/build-$v-$t"
+    mkdir -p "$b"
+    # shellcheck disable=SC2016 # the fake runner's own script
+    printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "coderhelm %s"; exit 0; fi\necho "$@" > "$HOME/setup.args"\n' "$v" > "$b/coderhelm"
+    chmod 0755 "$b/coderhelm"
+    tar -czf "$d/coderhelm-$t.tar.gz" -C "$b" coderhelm
+    printf '%s  %s\n' "$(hash_of "$d/coderhelm-$t.tar.gz")" "coderhelm-$t.tar.gz" >> "$d/SHA256SUMS"
+  done
+  echo '{"cert":"fake"}' > "$d/SHA256SUMS.sigstore.json"
+  # An annotated tag, as GitHub's API pretty-prints it.
+  cat > "$FAKE/api/ref-runner-v$v.json" <<EOF
+{
+  "ref": "refs/tags/runner-v$v",
+  "object": {
+    "sha": "$TAGOBJ",
+    "type": "tag",
+    "url": "https://api.github.com/repos/CoderHelm/coderhelm-platform/git/tags/$TAGOBJ"
+  }
+}
+EOF
+  cat > "$FAKE/api/tag-$TAGOBJ.json" <<EOF
+{
+  "tag": "runner-v$v",
+  "object": {
+    "sha": "$COMMIT",
+    "type": "commit"
+  }
+}
+EOF
+}
+
+# A fresh case: its own HOME, TMPDIR and fake GitHub.
+new_case() {
+  CASE="$WORK/case-$1"
+  OS=Darwin ARCH=arm64 UID_=501 COSIGN_RC=0
+  mkdir -p "$CASE/home" "$CASE/tmp" "$CASE/fake"
+  FAKE="$CASE/fake"
+  mkdir -p "$FAKE/api"
+  # Tags as GitHub lists them; runner-v1.11.0 has no release (its build
+  # failed), runner-v2.0.0-rc.1 is a pre-release, v9.9.9 is the self-host product.
+  {
+    printf '['
+    for t in runner-v1.11.0 runner-v1.10.0 runner-v1.9.3 runner-v1.3.0 runner-v1.2.0 runner-v2.0.0-rc.1; do
+      printf '\n  {\n    "ref": "refs/tags/%s",\n    "object": {\n      "sha": "%s",\n      "type": "tag"\n    }\n  },' "$t" "$TAGOBJ"
+    done
+    printf '\n  {\n    "ref": "refs/tags/runner-v9.9.9-x",\n    "object": {\n      "sha": "%s",\n      "type": "tag"\n    }\n  }\n]\n' "$TAGOBJ"
+  } > "$FAKE/api/matching.json"
+  for v in 1.2.0 1.3.0 1.9.3 1.10.0; do release "$v"; done
+  : > "$FAKE/curl.log"
+}
+
+# Runs install.sh in the current case; leaves its exit code in $RC.
+run() {
+  set +e
+  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="$STUBS:$TOOLS" SHELL=/bin/zsh FAKE="$FAKE" \
+    FAKE_OS="${OS:-Darwin}" FAKE_ARCH="${ARCH:-arm64}" FAKE_UID="${UID_:-501}" COSIGN_RC="${COSIGN_RC:-0}" \
+    sh "$SCRIPT" "$@" > "$CASE/out" 2>&1 < /dev/null
+  RC=$?
+  set -e
+}
+
+installed() {
+  "$CASE/home/.coderhelm/bin/coderhelm" --version 2>/dev/null | sed 's/coderhelm //'
+}
+
+# ── Which archive each machine gets ──────────────────────────────────
+for pair in Darwin:arm64:macos-arm64 Darwin:x86_64:macos-x86_64 Linux:x86_64:linux-x86_64 Linux:aarch64:linux-aarch64 Linux:arm64:linux-aarch64; do
+  new_case "map-$pair"
+  OS=${pair%%:*}; rest=${pair#*:}; ARCH=${rest%%:*}; want=${rest#*:}
+  run --version 1.2.0 --no-setup
+  if [ "$RC" = 0 ] && grep -q "/coderhelm-$want.tar.gz\$" "$FAKE/curl.log" && [ "$(installed)" = 1.2.0 ]; then
+    ok "$OS $ARCH installs coderhelm-$want"
+  else
+    bad "$OS $ARCH installs coderhelm-$want"
+  fi
+done
+
+for os in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0 Windows_NT; do
+  new_case "win-$os"
+  OS=$os; run --no-setup
+  if [ "$RC" != 0 ] && grep -q WSL2 "$CASE/out" && ! grep -q releases/download "$FAKE/curl.log"; then
+    ok "native Windows ($os) is refused with the WSL2 hint"
+  else
+    bad "native Windows ($os) is refused with the WSL2 hint"
+  fi
+done
+
+new_case freebsd
+OS=FreeBSD; run --no-setup
+if [ "$RC" != 0 ] && grep -q "macOS or Linux" "$CASE/out"; then ok "another OS is refused"; else bad "another OS is refused"; fi
+
+new_case i686
+ARCH=i686; run --no-setup
+if [ "$RC" != 0 ] && grep -q "arm64 or x86_64" "$CASE/out"; then ok "another processor is refused"; else bad "another processor is refused"; fi
+
+# ── The signature and the checksum ───────────────────────────────────
+new_case identity
+run --version 1.2.0 --no-setup
+expected="verify-blob
+--bundle
+$CASE/tmp/X/SHA256SUMS.sigstore.json
+--certificate-identity
+https://github.com/CoderHelm/coderhelm-platform/.github/workflows/runner-release.yml@refs/tags/runner-v1.2.0
+--certificate-oidc-issuer
+https://token.actions.githubusercontent.com
+--certificate-github-workflow-repository
+CoderHelm/coderhelm-platform
+--certificate-github-workflow-ref
+refs/tags/runner-v1.2.0
+--certificate-github-workflow-sha
+$COMMIT
+$CASE/tmp/X/SHA256SUMS"
+got=$(sed "s#$CASE/tmp/coderhelm-install\.[A-Za-z0-9]*#$CASE/tmp/X#" "$FAKE/cosign.args" 2>/dev/null || true)
+if [ "$RC" = 0 ] && [ "$got" = "$expected" ]; then
+  ok "cosign checks the exact workflow, tag, issuer and the tag's commit"
+else
+  bad "cosign checks the exact workflow, tag, issuer and the tag's commit"
+  printf '%s\n' "$got" | sed 's/^/     got | /'
+fi
+if [ -z "$(ls -A "$CASE/tmp")" ]; then ok "the temporary folder is removed"; else bad "the temporary folder is removed"; fi
+if grep -v -e '^https://api\.github\.com/repos/CoderHelm/coderhelm-platform/' -e '^https://github\.com/CoderHelm/coderhelm-platform/releases/download/' "$FAKE/curl.log" | grep -q .; then
+  bad "downloads come only from this repository's GitHub releases"
+else
+  ok "downloads come only from this repository's GitHub releases"
+fi
+# shellcheck disable=SC2012 # one known file name
+mode=$(ls -l "$CASE/home/.coderhelm/bin/coderhelm" | cut -c1-10)
+if [ "$mode" = "-rwxr-xr-x" ]; then ok "the runner is installed 0755"; else bad "the runner is installed 0755 (got $mode)"; fi
+
+new_case mismatch
+d="$FAKE/dl/runner-v1.2.0"
+sed "s/^[0-9a-f]*  coderhelm-macos-arm64/$(printf '%064d' 0)  coderhelm-macos-arm64/" "$d/SHA256SUMS" > "$d/S" && mv "$d/S" "$d/SHA256SUMS"
+run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "doesn't match its signed checksum" "$CASE/out" && [ ! -e "$CASE/home/.coderhelm/bin/coderhelm" ]; then
+  ok "a checksum mismatch is refused and nothing is installed"
+else
+  bad "a checksum mismatch is refused and nothing is installed"
+fi
+
+new_case unlisted
+d="$FAKE/dl/runner-v1.2.0"
+grep -v macos-arm64 "$d/SHA256SUMS" > "$d/S" && mv "$d/S" "$d/SHA256SUMS"
+run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "lists no coderhelm-macos-arm64" "$CASE/out" && [ ! -e "$CASE/home/.coderhelm/bin/coderhelm" ]; then
+  ok "an archive missing from SHA256SUMS is refused"
+else
+  bad "an archive missing from SHA256SUMS is refused"
+fi
+
+new_case badsig
+COSIGN_RC=1; run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "isn't CoderHelm's runner release workflow" "$CASE/out" && [ ! -e "$CASE/home/.coderhelm/bin/coderhelm" ]; then
+  ok "a signature cosign refuses is refused"
+else
+  bad "a signature cosign refuses is refused"
+fi
+
+new_case nocosign
+mv "$STUBS/cosign" "$WORK/cosign.off"
+run --version 1.2.0 --no-setup
+mv "$WORK/cosign.off" "$STUBS/cosign"
+if [ "$RC" != 0 ] && grep -q "brew install cosign" "$CASE/out" && grep -q "not installing an unverified runner" "$CASE/out" \
+  && ! grep -q releases/download "$FAKE/curl.log" && [ ! -e "$CASE/home/.coderhelm/bin/coderhelm" ]; then
+  ok "no cosign: it says how to get it and installs nothing"
+else
+  bad "no cosign: it says how to get it and installs nothing"
+fi
+
+new_case lightweight
+cat > "$FAKE/api/ref-runner-v1.2.0.json" <<EOF
+{"ref":"refs/tags/runner-v1.2.0","object":{"sha":"$COMMIT","type":"commit"}}
+EOF
+run --version 1.2.0 --no-setup
+if [ "$RC" = 0 ] && grep -qx "$COMMIT" "$FAKE/cosign.args"; then ok "a tag that names its commit directly is read too"; else bad "a tag that names its commit directly is read too"; fi
+
+# ── Who runs it, and which version ───────────────────────────────────
+new_case root
+UID_=0; run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "not root" "$CASE/out" && [ ! -s "$FAKE/curl.log" ]; then ok "root is refused before any download"; else bad "root is refused before any download"; fi
+
+new_case latest
+run --no-setup
+if [ "$RC" = 0 ] && [ "$(installed)" = 1.10.0 ]; then
+  ok "the newest stable runner release is picked (1.10.0 above 1.9.3; not a tag with no release, nor an rc)"
+else
+  bad "the newest stable runner release is picked (1.10.0 above 1.9.3; not a tag with no release, nor an rc)"
+fi
+
+new_case downgrade
+run --version 1.3.0 --no-setup
+run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "newer than 1.2.0" "$CASE/out" && [ "$(installed)" = 1.3.0 ]; then
+  ok "a newer installed runner is never replaced with an older one"
+else
+  bad "a newer installed runner is never replaced with an older one"
+fi
+
+new_case upgrade
+run --version 1.2.0 --no-setup
+run --version 1.3.0 --no-setup
+prev=$("$CASE/home/.coderhelm/bin/coderhelm.previous" --version 2>/dev/null || true)
+if [ "$RC" = 0 ] && [ "$(installed)" = 1.3.0 ] && [ "$prev" = "coderhelm 1.2.0" ]; then
+  ok "an upgrade keeps the previous runner for one rollback"
+else
+  bad "an upgrade keeps the previous runner for one rollback"
+fi
+
+new_case same
+run --version 1.2.0 --no-setup
+: > "$FAKE/curl.log"
+run --version 1.2.0 --no-setup
+if [ "$RC" = 0 ] && grep -q "already installed" "$CASE/out" && [ ! -s "$FAKE/curl.log" ]; then
+  ok "the same version again downloads nothing"
+else
+  bad "the same version again downloads nothing"
+fi
+
+new_case wrongbinary
+d="$FAKE/dl/runner-v1.2.0"
+cp "$FAKE/dl/runner-v1.3.0/coderhelm-macos-arm64.tar.gz" "$d/coderhelm-macos-arm64.tar.gz"
+grep -v macos-arm64 "$d/SHA256SUMS" > "$d/S"
+printf '%s  coderhelm-macos-arm64.tar.gz\n' "$(hash_of "$d/coderhelm-macos-arm64.tar.gz")" >> "$d/S"
+mv "$d/S" "$d/SHA256SUMS"
+run --version 1.2.0 --no-setup
+if [ "$RC" != 0 ] && grep -q "says it is 1.3.0, not 1.2.0" "$CASE/out"; then ok "a binary that names another version is refused"; else bad "a binary that names another version is refused"; fi
+
+# ── Options ──────────────────────────────────────────────────────────
+new_case server
+run --version 1.2.0 --no-setup --server https://coderhelm.larkspur.dev/
+if [ "$RC" = 0 ] && grep -q "coderhelm setup --server https://coderhelm.larkspur.dev\$" "$CASE/out"; then
+  ok "--server is passed on to setup"
+else
+  bad "--server is passed on to setup"
+fi
+
+new_case badserver
+run --version 1.2.0 --server http://coderhelm.larkspur.dev
+if [ "$RC" != 0 ] && grep -q "starting with https://" "$CASE/out" && [ ! -s "$FAKE/curl.log" ]; then ok "a server that isn't https:// is refused"; else bad "a server that isn't https:// is refused"; fi
+
+new_case badversion
+run --version '1.2.0;rm -rf x' --no-setup
+if [ "$RC" != 0 ] && grep -q "must be X.Y.Z" "$CASE/out"; then ok "a version that isn't X.Y.Z is refused"; else bad "a version that isn't X.Y.Z is refused"; fi
+
+new_case pathhint
+run --version 1.2.0 --no-setup
+# shellcheck disable=SC2016 # the hint's literal text
+if grep -q 'export PATH="$HOME/.coderhelm/bin:$PATH"' "$CASE/out" && grep -q '\$HOME/.zshrc' "$CASE/out"; then ok "a PATH hint for the person's shell"; else bad "a PATH hint for the person's shell"; fi
+
+# With a terminal, setup runs on it; with none (CI), it is named instead.
+new_case setup
+run --version 1.2.0
+if [ "$RC" = 0 ] && { grep -qx setup "$CASE/home/setup.args" 2>/dev/null || grep -q "Connect this machine with: coderhelm setup" "$CASE/out"; }; then
+  ok "setup runs after the install, or is named when there is no terminal"
+else
+  bad "setup runs after the install, or is named when there is no terminal"
+fi
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
+[ "$FAILED" = 0 ]
