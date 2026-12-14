@@ -34,6 +34,11 @@
 //!   [`hold_no_logs`]): when CI's job log can't be read, the fixer is given
 //!   the repository's own commands to reproduce the failure locally, and a
 //!   sentence that blames the missing log is replaced.
+//! - **Nothing guarded, no secret** ([`outgoing`]): every write to GitHub
+//!   is refused for a CI workflow, CODEOWNERS or a git hook, and stopped
+//!   when the lines it adds hold a credential.
+
+pub mod outgoing;
 
 use std::collections::BTreeMap;
 

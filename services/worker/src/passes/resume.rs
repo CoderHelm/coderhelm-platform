@@ -3286,7 +3286,10 @@ pub async fn run(
         let review_context = if review_feedback.is_empty() {
             String::new()
         } else {
-            format!("\n\nPR review comments (also address if relevant):\n{review_feedback}")
+            format!(
+                "\n\nPR review comments (also address if relevant):\n{}",
+                common::untrusted::review_comments(&review_feedback)
+            )
         };
         // A check red on the base too is left alone, except an end-to-end
         // one: its failing test is compared with the base below.
@@ -4314,7 +4317,7 @@ pub async fn run(
         } else {
             format!(
                 "{repo_instructions}\n\n## Reviewer feedback\nThe following feedback was left on the PR. Address these comments:\n\n{}",
-                review_feedback
+                common::untrusted::review_comments(&review_feedback)
             )
         };
         info!(
