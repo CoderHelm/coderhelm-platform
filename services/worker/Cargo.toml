@@ -60,6 +60,7 @@ jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # Logging
 tracing = "0.1"

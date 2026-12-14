@@ -209,6 +209,19 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             json!({"person": "Priya Raman", "link": format!("{APP}/settings/local-runs/team")}),
             Some("Acme"),
         ),
+        (
+            "local_digest",
+            "local_digest",
+            json!({
+                "team": "Larkspur", "total": 2,
+                "link": format!("{APP}/local-runs/"),
+                "settings": format!("{APP}/local-runs/notifications/"),
+                "unsubscribe": format!("{APP}/email/unsubscribe?t=test"),
+                "item1_title": "SHOP-412: pull request ready", "item1_link": format!("{APP}/runs/run-1"),
+                "item2_title": "SHOP-415: moved to CoderHelm's cloud", "item2_link": format!("{APP}/runs/run-2"),
+            }),
+            Some("Acme"),
+        ),
         // What an install older than the summary's items still sends.
         (
             "weekly_summary_legacy",
