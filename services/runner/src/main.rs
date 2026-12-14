@@ -33,7 +33,7 @@ fn main() {
                     .cloned()
                     .unwrap_or_default()
             };
-            mcp::child(&get("--run"), &get("--nonce"))
+            mcp::child(&get("--run"), &get("--nonce"), &get("--socket"))
         }
         "--version" | "version" => {
             println!("coderhelm {}", coderhelm_runner::home::VERSION);

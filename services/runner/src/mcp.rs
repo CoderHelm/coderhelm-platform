@@ -260,8 +260,20 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
 
 /// The stdio child: connects, sends the nonce, then pipes lines both ways
 /// until either side closes.
-pub fn child(run_id: &str, nonce: &str) -> i32 {
-    let path = socket_path(run_id);
+/// The socket the child connects to: the `--socket` the daemon wrote into
+/// the MCP config (an absolute path to an `mcp.sock`), or the default for
+/// the run under this process's own root.
+pub fn child_socket(run_id: &str, socket: &str) -> PathBuf {
+    let p = Path::new(socket);
+    if p.is_absolute() && p.file_name().is_some_and(|n| n == "mcp.sock") {
+        p.to_path_buf()
+    } else {
+        socket_path(run_id)
+    }
+}
+
+pub fn child(run_id: &str, nonce: &str, socket: &str) -> i32 {
+    let path = child_socket(run_id, socket);
     let Ok(stream) = UnixStream::connect(&path) else {
         eprintln!("coderhelm mcp: the runner isn't serving this run");
         return 1;
@@ -328,6 +340,20 @@ mod tests {
         let listed =
             filter_tools(json!({"result":{"tools":[{"name":"report_step"},{"name":"start_run"}]}}));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_child_uses_the_socket_it_was_given() {
+        let _h = home::testenv::home("sock");
+        let given = "/Users/priya/custom-root/run/run_9/mcp.sock";
+        assert_eq!(child_socket("run_9", given), PathBuf::from(given));
+        // Anything else falls back to the default under this root.
+        assert_eq!(child_socket("run_9", ""), socket_path("run_9"));
+        assert_eq!(
+            child_socket("run_9", "relative/mcp.sock"),
+            socket_path("run_9")
+        );
+        assert_eq!(child_socket("run_9", "/etc/passwd"), socket_path("run_9"));
     }
 
     #[test]

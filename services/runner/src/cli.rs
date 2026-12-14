@@ -58,6 +58,10 @@ fn os_user() -> String {
 }
 
 fn open_browser(url: &str) {
+    // Headless machines and tests: the link is already printed.
+    if std::env::var_os("CODERHELM_NO_BROWSER").is_some() {
+        return;
+    }
     let cmd = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
