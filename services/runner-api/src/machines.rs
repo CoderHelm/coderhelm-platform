@@ -84,6 +84,8 @@ pub enum Executor {
 pub enum LocalState {
     /// Planned on the server, waiting for its turn on the machine.
     Queued,
+    /// Held for the assignee's yes (they ask before each start).
+    AwaitingStart,
     /// Offered to the machine; not claimed yet.
     Offered,
     /// No ready machine: the cloud takes over at `fallback_at`.
@@ -375,6 +377,9 @@ pub struct LocalForYouRun {
     /// Waiting for an offline machine: when the cloud takes it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fallback_at: String,
+    /// Held for the person's yes (Start on the dashboard).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_start: bool,
 }
 
 /// Where a pool stands against the other.

@@ -1540,6 +1540,14 @@ pub struct TicketMessage {
     /// that picks the answers up). A continuation keeps its own id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_run_id: Option<String>,
+    /// The ticket's assignee as a member's user id, when the tracker's
+    /// account is linked to one (local runs route to their machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_id: Option<String>,
+    /// A one-off choice of where this ticket runs ("local" | "cloud" |
+    /// "wait_for_machine"), made on Give to CoderHelm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_override: Option<String>,
     /// The source ticket, when this ticket is a follow-up CoderHelm filed
     /// (`followup_tickets`): a run on it files no follow-ups of its own.
     /// Empty when it is known to be one but not from where.
@@ -1676,6 +1684,8 @@ impl Default for TicketMessage {
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
+            assignee_id: None,
+            route_override: None,
             followup_of: None,
             after_merge: false,
             merged_note: None,

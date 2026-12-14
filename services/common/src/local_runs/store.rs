@@ -1053,6 +1053,7 @@ pub fn state_str(s: LocalState) -> &'static str {
     match serde_json::to_value(s) {
         Ok(serde_json::Value::String(v)) => match v.as_str() {
             "queued" => "queued",
+            "awaiting_start" => "awaiting_start",
             "offered" => "offered",
             "waiting_for_machine" => "waiting_for_machine",
             "running" => "running",
@@ -1101,6 +1102,24 @@ pub struct Enrol {
     pub device_id: String,
 }
 
+/// The gate's accepted commits, kept in the bucket for the landing (a
+/// final upload, `upload-<id>`) or for whoever goes on (`checkpoint`, named
+/// by the run's `local_checkpoint`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Accepted {
+    pub base_sha: String,
+    pub repo: String,
+    pub installation_id: u64,
+    pub person_id: String,
+    pub commits: Vec<AcceptedCommit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AcceptedCommit {
+    pub message: String,
+    pub files: Vec<runner_api::upload::FileChange>,
+}
+
 /// A round waiting for, offered to, or held by one of a person's machines.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Work {
@@ -1124,6 +1143,10 @@ pub struct Work {
     /// (then `hold_until`).
     pub fallback_at: i64,
     pub hold_until: i64,
+    /// The person pressed Start on the dashboard (they ask before each
+    /// start): offers carry `approved`.
+    #[serde(default)]
+    pub start_approved: bool,
 }
 
 impl Work {

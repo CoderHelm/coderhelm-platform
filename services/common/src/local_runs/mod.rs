@@ -13,6 +13,7 @@
 pub mod fix_router;
 pub mod gate;
 pub mod lease;
+pub mod notify;
 pub mod route;
 pub mod store;
 
