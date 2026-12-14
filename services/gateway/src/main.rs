@@ -146,6 +146,11 @@ async fn main() -> Result<(), Error> {
             common::billing::compose::set_relay(Arc::new(common::billing::relay::RelayBilling {
                 table: rt.table.clone(),
             }));
+            // Held relay events go on once an install's relay is back.
+            common::billing::relay::set_replay(Arc::new(common::billing::relay::QueueReplay {
+                sqs: sqs.clone(),
+                queue_url: config.ticket_queue_url.clone(),
+            }));
         }
     }
     // A hosted team's model key is sealed with the secrets key.
@@ -357,6 +362,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/relay/link/:token",
             get(routes::hybrid_billing::link_view).post(routes::hybrid_billing::link_confirm),
+        )
+        .route(
+            "/relay/preview",
+            post(routes::hybrid_billing::relay_preview),
         )
         .route(
             "/relay/subscribe",

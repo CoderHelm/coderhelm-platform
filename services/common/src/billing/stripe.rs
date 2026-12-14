@@ -164,6 +164,32 @@ pub struct SchedulePhase {
     pub end_date: Option<i64>,
     #[serde(default, deserialize_with = "null_default")]
     pub items: Vec<SchedulePhaseItem>,
+    /// Kept when the steps are written again (a rewrite without them would
+    /// drop the step's coupon).
+    #[serde(default, deserialize_with = "null_default")]
+    pub discounts: Vec<PhaseDiscount>,
+    #[serde(default)]
+    pub automatic_tax: Option<PhaseAutomaticTax>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// One discount of a schedule step: a coupon, a discount or a promotion
+/// code (each an id, or the object when expanded).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseDiscount {
+    #[serde(default)]
+    pub coupon: Option<Value>,
+    #[serde(default)]
+    pub discount: Option<Value>,
+    #[serde(default)]
+    pub promotion_code: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseAutomaticTax {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -941,6 +967,16 @@ impl TeamClient<'_> {
                 "latest_invoice.payments.data.payment.payment_intent",
                 "schedule",
             ]),
+        )
+        .await
+    }
+
+    /// The subscription as JSON with its latest invoice and that invoice's
+    /// confirmation secret (what a client confirms a payment with).
+    pub async fn subscription_invoice(&self, id: &str) -> Result<Value, StripeError> {
+        self.get(
+            &format!("/v1/subscriptions/{id}"),
+            Params::new().expand(&["latest_invoice.confirmation_secret"]),
         )
         .await
     }

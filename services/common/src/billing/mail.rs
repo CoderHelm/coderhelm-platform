@@ -318,7 +318,14 @@ pub fn about_install(t: Template) -> bool {
             | T::RelayLinked
             | T::RelayPaymentWarning
             | T::RelayRestored
+            | T::RelayAddressEnding
+            | T::RelayAddressReleasing
     )
+}
+
+/// The date an address email is about, from its key (`<install>:<time>`).
+fn key_date(key: &str) -> Option<DateTime<Utc>> {
+    parse(key.split_once(':').map(|(_, d)| d))
 }
 
 /// The template's parameters from what was read; `None` when something it
@@ -580,6 +587,12 @@ pub fn params(t: Template, ctx: &Ctx) -> Option<Map<String, Value>> {
         T::RelayPaymentWarning => {
             put("address", address);
             put("date", date(restore_by(ctx)?));
+            put("link", relay_link);
+        }
+        T::RelayAddressEnding | T::RelayAddressReleasing => {
+            let when = key_date(&ctx.key)?;
+            put("address", address);
+            put("date", date(when));
             put("link", relay_link);
         }
         T::RelayRestored => {
@@ -1021,11 +1034,20 @@ impl BillingMail {
     /// the outbox doesn't retry what can never go; `Err` only when a send
     /// failed and a retry may work.
     pub async fn send(&self, t: Template, team: &str, key: &str) -> Result<(), String> {
+        match self.send_to_someone(t, team, key).await {
+            Ok(false) if needs_a_reader(t) => Err(super::effects::NO_RECIPIENTS.into()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::send`]: `Ok(true)` when it went to at least one person.
+    async fn send_to_someone(&self, t: Template, team: &str, key: &str) -> Result<bool, String> {
         if super::self_hosted() || self.from.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(rt) = super::runtime() else {
-            return Ok(());
+            return Ok(false);
         };
         let flags = super::store::get_flags(rt.table.as_ref())
             .await
@@ -1041,17 +1063,17 @@ impl BillingMail {
             }
         };
         if row.internal {
-            return Ok(());
+            return Ok(false);
         }
         // Before go-live only staff can check out; customers get nothing.
         if !flags.enforced && (unpaid_install || row.stripe_customer_id.is_none()) {
             tracing::info!(team_id = %team, template = t.as_str(), "billing email held: billing isn't live");
-            return Ok(());
+            return Ok(false);
         }
         let ctx = self.gather(&rt, t, team, key, row, flags).await;
         let Some(email) = render(t, &ctx) else {
             tracing::warn!(team_id = %team, template = t.as_str(), "billing email skipped: its facts are missing");
-            return Ok(());
+            return Ok(false);
         };
         let to = if unpaid_install {
             match &self.install_admins {
@@ -1065,7 +1087,7 @@ impl BillingMail {
         };
         if to.is_empty() {
             tracing::warn!(team_id = %team, template = t.as_str(), "billing email has no recipients");
-            return Ok(());
+            return Ok(false);
         }
         let mut failed = 0;
         for addr in &to {
@@ -1079,8 +1101,19 @@ impl BillingMail {
         if failed == to.len() {
             return Err("every billing email send failed".into());
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// An email something waits on being read (an install's address is held or
+/// released a week after it went): when it reaches nobody, the send says
+/// [`super::effects::NO_RECIPIENTS`] instead of `Ok`, so the step never
+/// happens unannounced.
+pub fn needs_a_reader(t: Template) -> bool {
+    matches!(
+        t,
+        Template::RelayAddressEnding | Template::RelayAddressReleasing
+    )
 }
 
 /// The invented team every golden and test uses.
@@ -1122,6 +1155,8 @@ pub(crate) fn example(t: Template) -> Ctx {
     let app = crate::public_urls::stage_app_url("prod");
     let key = match t {
         Template::FreeLimitNear | Template::FreeLimitReached => "2026-12#runs",
+        Template::RelayAddressEnding => "inst_example:2027-02-09T00:00:00Z",
+        Template::RelayAddressReleasing => "inst_example:2027-04-10T00:00:00Z",
         Template::ModelKeyRefused => {
             "2026-12-12|Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
         }

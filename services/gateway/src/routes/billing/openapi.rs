@@ -51,6 +51,7 @@ integers in cents, USD. Errors are `{code, message}`."
         super::unschedule_interval,
         super::stop,
         super::refund_request,
+        crate::routes::hybrid_billing::relay_preview,
         crate::routes::billing_admin::list_teams,
         crate::routes::billing_admin::get_team,
         crate::routes::billing_admin::list_installs,
@@ -62,6 +63,8 @@ integers in cents, USD. Errors are `{code, message}`."
         common::billing::api::RelayLinkView,
         common::billing::api::RelayLinkRequest,
         common::billing::api::RelaySubscribeRequest,
+        common::billing::api::RelayPreviewRequest,
+        common::billing::api::RelayPreviewResponse,
     )),
     tags(
         (name = "Billing", description = "The team's plan, card, invoices and details."),
@@ -124,8 +127,11 @@ mod tests {
                 }
             }
         }
+        // The relay checkout's preview is the dashboard's too.
+        let relay_preview = [("POST", "/relay/preview", "hybrid_billing::relay_preview")];
         let routes: std::collections::BTreeSet<(String, String)> = super::super::ROUTES
             .iter()
+            .chain(relay_preview.iter())
             .chain(
                 crate::routes::billing_admin::ROUTES
                     .iter()
@@ -147,5 +153,6 @@ mod tests {
         // The public document never lists them.
         let public = crate::openapi::document_json();
         assert!(!public.contains("/api/billing/"));
+        assert!(!public.contains("/api/relay/preview"));
     }
 }

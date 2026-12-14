@@ -147,6 +147,52 @@ pub async fn forward_allowed(state: &AppState, install: &Install) -> bool {
     decide_within(state, install, understands).await == Decision::Serve
 }
 
+/// Whether a live event for this install is held instead of forwarded:
+/// its relay doesn't serve it, or events held earlier still wait (they go
+/// first, in the order they came, so this one waits behind them and the
+/// replay is asked again). Before go-live nothing past the flags is read.
+pub async fn holds_events(state: &AppState, install: &Install) -> bool {
+    if !forward_allowed(state, install).await {
+        return true;
+    }
+    let waiting = tokio::time::timeout(GATE_BUDGET, held_waiting(state, &install.id))
+        .await
+        .unwrap_or(false);
+    if waiting {
+        relay::request_replay(&install.id).await;
+    }
+    waiting
+}
+
+/// Whether the install has held events waiting (one key read, at most one
+/// item), while billing is enforced.
+async fn held_waiting(state: &AppState, install_id: &str) -> bool {
+    let Some(t) = table() else {
+        return false;
+    };
+    if billing::self_hosted() || !flags_cached(t.as_ref()).await.enforced {
+        return false;
+    }
+    state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+        .expression_attribute_values(
+            ":pk",
+            AttributeValue::S(common::hybrid::relay::install_pk(install_id)),
+        )
+        .expression_attribute_values(
+            ":p",
+            AttributeValue::S(common::hybrid::relay::HELD_PREFIX.into()),
+        )
+        .limit(1)
+        .send()
+        .await
+        .map(|r| r.count() > 0)
+        .unwrap_or(false)
+}
+
 /// How long the gate may take on a billed call (token, forward, email):
 /// past it the call is served. Billing never slows or stops the relay for
 /// our own store's sake.
@@ -687,6 +733,39 @@ fn billing_caller(claims: &Claims) -> Result<billing_routes::ctx::Caller, Respon
         return Err(forbidden().into_response());
     }
     Ok(caller)
+}
+
+/// The exact total of adding an install today, tax included, so the relay
+/// checkout shows it before anyone pays. A read: no mutation headers, no
+/// idempotency key; `billing.manage` on the session's team.
+#[utoipa::path(post, path = "/api/relay/preview", tag = "Billing",
+    request_body = common::billing::api::RelayPreviewRequest,
+    responses(
+        (status = 200, body = common::billing::api::RelayPreviewResponse),
+        (status = 403, body = common::billing::api::ErrorBody),
+        (status = 404, body = common::billing::api::ErrorBody),
+        (status = 409, body = common::billing::api::ErrorBody),
+    ))]
+pub async fn relay_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<common::billing::api::RelayPreviewRequest>,
+) -> Response {
+    let ctx = match super::billing::ctx::ctx(&state).await {
+        Ok(c) => c,
+        Err(e) => return super::billing::IntoResp::into_response(e),
+    };
+    if claims.require_role(2).is_err() {
+        return forbidden().into_response();
+    }
+    let caller = match billing_caller(&claims) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match billing_routes::relay::preview(&ctx, &caller, &body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => super::billing::IntoResp::into_response(e),
+    }
 }
 
 /// POST /api/relay/subscribe (15.2, 12.10).

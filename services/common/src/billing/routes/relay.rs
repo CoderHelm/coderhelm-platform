@@ -12,10 +12,12 @@ use super::team::{
     add_tax_id, audit, check_address, effects, ensure_customer, manage_only, needs_vat,
     note_attempt, reconcile, set_details, vat_gate, vat_required,
 };
-use crate::billing::api::RelaySubscribeRequest;
+use crate::billing::api::{
+    PreviewResponse, RelayPreviewRequest, RelayPreviewResponse, RelaySubscribeRequest, Then,
+};
 use crate::billing::relay::{self, RelayBill, RelayCharge, StopPaying};
 use crate::billing::stripe::{IdemKey, Params, StripeError};
-use crate::billing::types::{RelayState, State};
+use crate::billing::types::{Interval, RelayState, State};
 
 /// The install, when the caller's team is the one linked to pay for it.
 async fn linked(ctx: &Ctx, team: &str, install: &str) -> Result<RelayBill, ApiError> {
@@ -42,6 +44,166 @@ fn install_body(row: Option<&RelayBill>, ctx: &Ctx) -> serde_json::Value {
         }),
         None => serde_json::Value::Null,
     }
+}
+
+/// The Stripe preview params for adding one install: on the team's live
+/// subscription, the relay item one more (or a new one), prorated and
+/// charged now as the subscribe does; with none, a relay-only subscription.
+/// The team's customer when it has one, else the address and tax id given.
+pub fn preview_params(
+    row: &crate::billing::types::BillingRow,
+    relay_price: &str,
+    req: &RelayPreviewRequest,
+) -> Params {
+    let mut p = Params::new().add("automatic_tax[enabled]", "true");
+    let live = row.stripe_subscription_id.as_deref().filter(|_| {
+        !matches!(
+            row.subscription_status.as_deref(),
+            Some("canceled" | "incomplete_expired") | None
+        )
+    });
+    match (live, row.relay_item_id.as_deref()) {
+        (Some(sub), Some(item)) => {
+            p = p
+                .add("subscription", sub)
+                .add("subscription_details[items][0][id]", item)
+                .add(
+                    "subscription_details[items][0][quantity]",
+                    (row.relay_quantity + 1).to_string(),
+                )
+                .add("subscription_details[proration_behavior]", "always_invoice");
+        }
+        (Some(sub), None) => {
+            p = p
+                .add("subscription", sub)
+                .add("subscription_details[items][0][price]", relay_price)
+                .add("subscription_details[items][0][quantity]", "1")
+                .add("subscription_details[proration_behavior]", "always_invoice");
+        }
+        (None, _) => {
+            p = p
+                .add("subscription_details[items][0][price]", relay_price)
+                .add("subscription_details[items][0][quantity]", "1");
+        }
+    }
+    if let Some(cus) = row.stripe_customer_id.as_deref() {
+        p = p.add("customer", cus);
+    } else {
+        if let Some(a) = req.address.as_ref() {
+            p = super::team::address_params(p, "customer_details[address]", a);
+        }
+        if let Some(t) = req.tax_id.as_ref() {
+            p = p
+                .add("customer_details[tax_ids][0][type]", t.kind.clone())
+                .add("customer_details[tax_ids][0][value]", t.value.clone());
+        }
+    }
+    p
+}
+
+/// The team's live subscription's schedule, when it has one (expanded).
+async fn live_schedule(
+    ctx: &Ctx,
+    row: &crate::billing::types::BillingRow,
+) -> Result<Option<crate::billing::stripe::Schedule>, ApiError> {
+    let Some(sub) = row.stripe_subscription_id.as_deref().filter(|_| {
+        !matches!(
+            row.subscription_status.as_deref(),
+            Some("canceled" | "incomplete_expired") | None
+        )
+    }) else {
+        return Ok(None);
+    };
+    let c = ctx.stripe.team(row)?;
+    Ok(c.retrieve_subscription(sub)
+        .await?
+        .schedule
+        .and_then(|s| s.object().cloned()))
+}
+
+/// `POST /api/relay/preview`: the exact total of adding this install today,
+/// tax included (`invoices.create_preview`, no idempotency key: a read), so
+/// the relay checkout shows it before the person pays. A team whose plan
+/// includes the relay, and an internal team, get `included` with no Stripe
+/// call.
+pub async fn preview(
+    ctx: &Ctx,
+    caller: &Caller,
+    req: &RelayPreviewRequest,
+) -> Result<RelayPreviewResponse, ApiError> {
+    caller.must_manage()?;
+    let team = caller.team.as_str();
+    let install_row = linked(ctx, team, &req.install_id).await?;
+    if let Some(why) = relay::subscribe_refusal(&install_row, ctx.now()) {
+        return Err(ApiError::new(409, "relay_already_paid", why));
+    }
+    let row = ctx.row(team).await?;
+    let relay_price = ctx.relay_price(req.interval).to_string();
+    let then_amount = || async {
+        ctx.price(&relay_price)
+            .await
+            .map(|p| p.unit_amount.unwrap_or(0))
+    };
+    if row.internal || relay::team_includes(row.state) {
+        return Ok(RelayPreviewResponse {
+            included: true,
+            preview: PreviewResponse {
+                subtotal: 0,
+                tax: 0,
+                total: 0,
+                tax_note: None,
+                lines: vec![],
+                today: 0,
+                then: Then {
+                    amount: 0,
+                    every: req.interval,
+                },
+            },
+        });
+    }
+    manage_only(&row)?;
+    // A schedule holds the subscription's steps (12.0): the subscribe adds
+    // the install to every step, at the interval of the step it is in, so
+    // the preview shows that same change.
+    if let Some(sched) = live_schedule(ctx, &row).await? {
+        let prices = relay_prices(ctx);
+        let yearly = relay::schedule_yearly(&sched, prices, ctx.now().timestamp());
+        let (interval, price) = if yearly {
+            (Interval::Year, prices.relay_year)
+        } else {
+            (Interval::Month, prices.relay_month)
+        };
+        let Some(p) = relay::schedule_preview_params(&sched, prices, 1) else {
+            return Err(ApiError::new(
+                409,
+                "schedule_pending",
+                "This team's plan has a change waiting for the end of its period. Add the relay after it, or ask support.",
+            ));
+        };
+        let p = p.add(
+            "customer",
+            row.stripe_customer_id.clone().unwrap_or_default(),
+        );
+        let v = super::team::create_preview(ctx, &row, p).await?;
+        let then = Then {
+            amount: ctx.price(price).await?.unit_amount.unwrap_or(0),
+            every: interval,
+        };
+        return Ok(RelayPreviewResponse {
+            included: false,
+            preview: super::team::preview_from(&v, then),
+        });
+    }
+    let p = preview_params(&row, &relay_price, req);
+    let v = super::team::create_preview(ctx, &row, p).await?;
+    let then = Then {
+        amount: then_amount().await?,
+        every: req.interval,
+    };
+    Ok(RelayPreviewResponse {
+        included: false,
+        preview: super::team::preview_from(&v, then),
+    })
 }
 
 /// `POST /api/relay/subscribe`: like `/api/billing/subscribe`, for one
@@ -107,6 +269,14 @@ pub async fn subscribe(
     ok(out)
 }
 
+fn relay_prices(ctx: &Ctx) -> relay::RelayPrices<'_> {
+    relay::RelayPrices {
+        relay_month: &ctx.prices.relay_month,
+        relay_year: &ctx.prices.relay_year,
+        team_year: &ctx.prices.team_year,
+    }
+}
+
 async fn subscribe_leased(
     ctx: &Ctx,
     caller: &Caller,
@@ -149,6 +319,33 @@ async fn subscribe_leased(
         client_key,
     )
     .await;
+    // A schedule holds the subscription's later steps (12.0): the install
+    // is added to every step instead, charged now.
+    let charged = match charged {
+        Err(StripeError::Decode(m)) if m == "schedule_pending" => {
+            let sub = row.stripe_subscription_id.clone().unwrap_or_default();
+            match relay::change_on_schedule(
+                &c,
+                team,
+                &sub,
+                relay_prices(ctx),
+                &req.install_id,
+                1,
+                client_key,
+                relay::ScheduleCharge {
+                    expected_total: Some(req.expected_total),
+                    payment_method,
+                },
+            )
+            .await
+            {
+                Ok(Some(charge)) => Ok(charge),
+                Ok(None) => Err(StripeError::Decode("schedule_pending".into())),
+                Err(e) => Err(e),
+            }
+        }
+        other => other,
+    };
     match charged {
         Err(StripeError::Decode(m)) if m == "schedule_pending" => Err(ApiError::new(
             409,
@@ -227,11 +424,36 @@ async fn remove_leased(
         let c = ctx.stripe.team(&row)?;
         if let Some(sub) = row.stripe_subscription_id.as_deref() {
             if c.retrieve_subscription(sub).await?.schedule.is_some() {
-                return Err(ApiError::new(
-                    409,
-                    "schedule_pending",
-                    "This team's plan has a change waiting for the end of its period. Stop the relay after it, or ask support.",
-                ));
+                // A schedule holds the later steps (12.0): one install fewer
+                // in every step, no credit; the install stays paid to the
+                // period's end like any removal.
+                if relay::change_on_schedule(
+                    &c,
+                    team,
+                    sub,
+                    relay_prices(ctx),
+                    install,
+                    -1,
+                    client_key,
+                    relay::ScheduleCharge::default(),
+                )
+                .await?
+                .is_none()
+                {
+                    return Err(ApiError::new(
+                        409,
+                        "schedule_pending",
+                        "This team's plan has a change waiting for the end of its period. Stop the relay after it, or ask support.",
+                    ));
+                }
+                let period_end = row.current_period_end.clone();
+                return Ok(relay::stop_paying(
+                    ctx.table.as_ref(),
+                    install,
+                    period_end.as_deref(),
+                    ctx.now(),
+                )
+                .await?);
             }
         }
         match &change {

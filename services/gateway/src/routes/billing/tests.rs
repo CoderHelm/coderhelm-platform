@@ -2682,6 +2682,119 @@ mod relay_routes {
     }
 }
 
+// ── The relay checkout's preview ────────────────────────────────────────────
+
+async fn relay_link(w: &World, install: &str) {
+    common::billing::relay::link_to_team(
+        w.table.as_ref(),
+        &common::billing::NoEffects,
+        install,
+        TEAM,
+        "USER#owner-1",
+        false,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+}
+
+fn relay_preview_req(install: &str) -> common::billing::api::RelayPreviewRequest {
+    common::billing::api::RelayPreviewRequest {
+        install_id: install.into(),
+        interval: Interval::Month,
+        address: Some(address("CA", "US")),
+        tax_id: None,
+    }
+}
+
+#[tokio::test]
+async fn the_relay_preview_shows_the_total_with_tax_before_anyone_pays() {
+    let w = world();
+    relay_link(&w, "inst_TEST_PREVIEW").await;
+    let p = common::billing::routes::relay::preview(
+        &w.ctx,
+        &caller("owner"),
+        &relay_preview_req("inst_TEST_PREVIEW"),
+    )
+    .await
+    .unwrap();
+    assert!(!p.included);
+    assert_eq!(p.preview.subtotal, 1900);
+    assert_eq!(p.preview.total, p.preview.subtotal + p.preview.tax);
+    assert_eq!(p.preview.today, p.preview.total);
+    assert_eq!(p.preview.then.amount, 1900);
+    // A read: one create_preview, never an idempotency key, never a write
+    // that charges.
+    let keys: Vec<_> = w
+        .sim
+        .keys
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/v1/invoices/create_preview")
+        .cloned()
+        .collect();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].1.is_none());
+    let call = w
+        .sim
+        .calls()
+        .into_iter()
+        .find(|c| c.1 == "/v1/invoices/create_preview")
+        .unwrap();
+    assert!(call.2.contains(&(
+        "subscription_details[items][0][price]".into(),
+        "price_TEST_RELAY_MONTH".into()
+    )));
+    assert!(!w
+        .sim
+        .writes()
+        .iter()
+        .any(|c| c.1.starts_with("/v1/subscriptions")));
+}
+
+#[tokio::test]
+async fn the_relay_preview_never_asks_stripe_for_an_internal_team_or_an_unlinked_install() {
+    let w = world();
+    relay_link(&w, "inst_TEST_INTERNAL").await;
+    let mut row = BillingRow::free(TEAM);
+    row.internal = true;
+    row.state = BState::Internal;
+    w.table
+        .put(store::row_to_item(&row), store::Cond::Any)
+        .await
+        .unwrap();
+    let before = w.sim.calls().len();
+    let p = common::billing::routes::relay::preview(
+        &w.ctx,
+        &caller("owner"),
+        &relay_preview_req("inst_TEST_INTERNAL"),
+    )
+    .await
+    .unwrap();
+    assert!(p.included);
+    assert_eq!(p.preview.total, 0);
+    // Not this team's install: 404, nothing read from Stripe.
+    let e = common::billing::routes::relay::preview(
+        &w.ctx,
+        &caller("owner"),
+        &relay_preview_req("inst_TEST_ELSEWHERE"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "link_first");
+    // A member can't ask.
+    let e = common::billing::routes::relay::preview(
+        &w.ctx,
+        &caller("member"),
+        &relay_preview_req("inst_TEST_INTERNAL"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, 403);
+    assert_eq!(w.sim.calls().len(), before);
+}
+
 #[tokio::test]
 async fn staff_reads_show_a_team_from_our_rows_and_never_ask_stripe() {
     use crate::routes::billing_admin as s;

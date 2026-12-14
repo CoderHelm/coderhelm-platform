@@ -1202,6 +1202,67 @@
         }
       }
     },
+    "/api/relay/preview": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "summary": "The exact total of adding an install today, tax included, so the relay\ncheckout shows it before anyone pays. A read: no mutation headers, no\nidempotency key; `billing.manage` on the session's team.",
+        "operationId": "relay_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RelayPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayPreviewResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/billing/teams": {
       "get": {
         "tags": [
@@ -2110,6 +2171,61 @@
           }
         }
       },
+      "RelayPreviewRequest": {
+        "type": "object",
+        "description": "`POST /api/relay/subscribe`\n`POST /api/relay/preview`: the relay subscribe body without the payment\n(`expected_total`, the billing name and email may be sent and are not\nread).",
+        "required": [
+          "install_id",
+          "interval"
+        ],
+        "properties": {
+          "install_id": {
+            "type": "string"
+          },
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          },
+          "address": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ]
+          },
+          "tax_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaxIdInput"
+              }
+            ]
+          }
+        }
+      },
+      "RelayPreviewResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PreviewResponse"
+          },
+          {
+            "type": "object",
+            "required": [
+              "included"
+            ],
+            "properties": {
+              "included": {
+                "type": "boolean"
+              }
+            }
+          }
+        ],
+        "description": "`POST /api/relay/preview`: what adding the install costs today, tax\nincluded, and after. `included`: the team's plan includes it (nothing to\npay, no Stripe call)."
+      },
       "RelayState": {
         "type": "string",
         "description": "An install's relay billing state (8.5). Task 3 owns the flows; the\nreconciler moves the installs of a team when the team's state changes.",
@@ -2160,7 +2276,6 @@
       },
       "RelaySubscribeRequest": {
         "type": "object",
-        "description": "`POST /api/relay/subscribe`",
         "required": [
           "install_id",
           "interval",

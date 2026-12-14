@@ -462,6 +462,29 @@ pub struct RelayLinkRequest {
 }
 
 /// `POST /api/relay/subscribe`
+/// `POST /api/relay/preview`: the relay subscribe body without the payment
+/// (`expected_total`, the billing name and email may be sent and are not
+/// read).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RelayPreviewRequest {
+    pub install_id: String,
+    pub interval: Interval,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_id: Option<TaxIdInput>,
+}
+
+/// `POST /api/relay/preview`: what adding the install costs today, tax
+/// included, and after. `included`: the team's plan includes it (nothing to
+/// pay, no Stripe call).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RelayPreviewResponse {
+    pub included: bool,
+    #[serde(flatten)]
+    pub preview: PreviewResponse,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct RelaySubscribeRequest {
     pub install_id: String,

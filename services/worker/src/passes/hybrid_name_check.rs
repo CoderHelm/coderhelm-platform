@@ -468,6 +468,165 @@ struct Zone {
     listed: Vec<ZoneRecord>,
 }
 
+/// Where the name's install stands on relay billing (8.5): its address is
+/// kept, held on the holding page, or released; the email due a week
+/// before each step goes from here. Anything unread keeps the address.
+async fn relay_stage(
+    state: &WorkerState,
+    install_id: &str,
+) -> common::billing::relay::AddressStage {
+    use common::billing::relay;
+    let Some(rt) = common::billing::runtime() else {
+        return relay::AddressStage::Keep;
+    };
+    let table = rt.table.as_ref();
+    let enforced = common::billing::store::get_flags(table)
+        .await
+        .map(|f| f.enforced)
+        .unwrap_or(false);
+    if !enforced {
+        return relay::AddressStage::Keep;
+    }
+    let Ok(Some(row)) = relay::get(table, install_id).await else {
+        return relay::AddressStage::Keep;
+    };
+    let now = chrono::Utc::now();
+    // An install too old to show why its address is held is never held or
+    // released (and gets no email about it).
+    let understands =
+        relay::understands_relay_billing(install_version(state, install_id).await.as_deref());
+    let facts = relay::address_notices(table, rt.effects().as_ref(), &row, now, understands).await;
+    relay::address_stage(Some(&row), true, now, &facts)
+}
+
+/// The release the install last reported (`version` on its `INSTALL`
+/// item); `None` when unread.
+async fn install_version(state: &WorkerState, install_id: &str) -> Option<String> {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(&relay::install_pk(install_id)))
+        .key("sk", s("INSTALL"))
+        .projection_expression("version")
+        .send()
+        .await
+        .ok()?;
+    r.item()?
+        .get("version")
+        .and_then(|v| v.as_s().ok())
+        .filter(|v| !v.is_empty())
+        .cloned()
+}
+
+/// Whether a parked name was parked for an unpaid relay.
+fn held_for_relay(c: &Claim) -> bool {
+    c.history.parked && c.parked_code == name_check::ParkReason::RelayUnpaid.code()
+}
+
+/// An unpaid install's address past its 30 days: the holding page, kept
+/// there until billing is set up (no proof brings it back meanwhile).
+async fn hold_unpaid(state: &WorkerState, z: &Zone, c: &Claim) -> Result<&'static str, Error> {
+    if held_for_relay(c) {
+        return Ok("held");
+    }
+    let records = name_check::sort_records(
+        &c.name,
+        &z.name,
+        &c.records,
+        c.pending,
+        "",
+        &z.fallback,
+        &z.listed,
+    );
+    let plan = name_check::plan_park(&c.name, &z.name, &records, &z.listed);
+    let delete: Vec<&ResourceRecordSet> = plan.delete.iter().map(|i| &z.raw[*i]).collect();
+    change_zone(
+        state,
+        &z.id,
+        &z.name,
+        &c.name,
+        &delete,
+        plan.add_fallback.then_some(z.fallback.as_str()),
+        None,
+    )
+    .await?;
+    let d = name_check::Decision {
+        history: name_check::History {
+            parked: true,
+            ..c.history
+        },
+        park: Some(name_check::ParkReason::RelayUnpaid),
+        restore: false,
+        state: "parked",
+    };
+    let kept = name_check::stored_after_park(&c.records);
+    save(
+        state,
+        c,
+        &d,
+        Some((&kept, name_check::ParkReason::RelayUnpaid)),
+    )
+    .await?;
+    warn!(name = %c.name, install = %c.install_id, "hybrid_name_held_relay_unpaid");
+    audit(
+        state,
+        &c.install_id,
+        "name_parked",
+        json!({ "name": c.name, "reason": name_check::ParkReason::RelayUnpaid.code() }),
+    )
+    .await;
+    Ok("held")
+}
+
+/// An unpaid install's address 60 days after its holding page: the name is
+/// released. Its reservation goes (only while it is still this install's)
+/// and the install's record forgets it; the zone's records under the name
+/// are removed as orphans in the same run.
+async fn release_unpaid(state: &WorkerState, c: &Claim) -> Result<&'static str, Error> {
+    let table = &state.config.settings_table_name;
+    let gone = state
+        .dynamo
+        .delete_item()
+        .table_name(table)
+        .key("pk", s(&format!("HYBRIDNAME#{}", c.name)))
+        .key("sk", s("NAME"))
+        .condition_expression("install_id = :i")
+        .expression_attribute_values(":i", s(&c.install_id))
+        .send()
+        .await;
+    if let Err(e) = gone {
+        if e.as_service_error()
+            .is_some_and(|x| x.is_conditional_check_failed_exception())
+        {
+            return Ok("ok");
+        }
+        return Err(e.into());
+    }
+    common::settings_index::remove(&state.dynamo, table, name_check::NAME_INDEX, &c.name).await;
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", s(&relay::install_pk(&c.install_id)))
+        .key("sk", s("INSTALL"))
+        .update_expression("REMOVE #n")
+        .condition_expression("#n = :n")
+        .expression_attribute_names("#n", "name")
+        .expression_attribute_values(":n", s(&c.name))
+        .send()
+        .await;
+    warn!(name = %c.name, install = %c.install_id, "hybrid_name_released_relay_unpaid");
+    audit(
+        state,
+        &c.install_id,
+        "release_name",
+        json!({ "name": c.name, "reason": "relay_unpaid" }),
+    )
+    .await;
+    Ok("released")
+}
+
 /// Checks one claimed name. Returns its state for the run's summary.
 async fn check_one(
     state: &WorkerState,
@@ -475,6 +634,11 @@ async fn check_one(
     z: &Zone,
     c: &Claim,
 ) -> Result<&'static str, Error> {
+    match relay_stage(state, &c.install_id).await {
+        common::billing::relay::AddressStage::Release => return release_unpaid(state, c).await,
+        common::billing::relay::AddressStage::Hold => return hold_unpaid(state, z, c).await,
+        common::billing::relay::AddressStage::Keep => {}
+    }
     let (zone_id, zone, fallback) = (z.id.as_str(), z.name.as_str(), z.fallback.as_str());
     let (raw, listed) = (&z.raw, &z.listed);
     let cloudfront = install_cloudfront(state, &c.install_id, &c.name).await?;
@@ -608,8 +772,13 @@ pub async fn run(state: &WorkerState) -> Result<(), Error> {
     };
     let (zone_id, zone, fallback, raw, listed) = (&z.id, &z.name, &z.fallback, &z.raw, &z.listed);
     let mut summary: std::collections::BTreeMap<&str, u32> = Default::default();
+    let mut released: HashSet<&str> = HashSet::new();
     for c in &all {
         match check_one(state, master, &z, c).await {
+            Ok("released") => {
+                released.insert(c.name.as_str());
+                *summary.entry("released").or_default() += 1
+            }
             Ok(st) => *summary.entry(st).or_default() += 1,
             Err(e) => {
                 *summary.entry("error").or_default() += 1;
@@ -619,7 +788,12 @@ pub async fn run(state: &WorkerState) -> Result<(), Error> {
     }
 
     // Records under no claimed name.
-    let claimed: HashSet<&str> = all.iter().map(|c| c.name.as_str()).collect();
+    // A name released this run is no one's: its records go now.
+    let claimed: HashSet<&str> = all
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|n| !released.contains(n))
+        .collect();
     let is_claimed = |n: &str| claimed.contains(n);
     for i in name_check::orphans(zone, &is_claimed, fallback, listed) {
         let r = &listed[i];
@@ -651,6 +825,38 @@ pub async fn run(state: &WorkerState) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unpaid_address_is_held_or_released_before_any_proof() {
+        let src = include_str!("hybrid_name_check.rs");
+        let body = &src[src.find("async fn check_one(").unwrap()..];
+        let stage = body
+            .find("relay_stage(state, &c.install_id)")
+            .expect("asks the relay first");
+        let proof = body.find("prove(master").unwrap();
+        assert!(stage < proof, "a held name is never proven back");
+        // Released names are no one's: their records go as orphans.
+        assert!(src.contains(".filter(|n| !released.contains(n))"));
+    }
+
+    #[test]
+    fn a_held_name_is_known_by_its_reason() {
+        let mut c = Claim {
+            name: "acme".into(),
+            install_id: "ins_a".into(),
+            records: vec![],
+            pending: true,
+            history: History {
+                parked: true,
+                ..History::default()
+            },
+            parked_code: "relay_unpaid".into(),
+            parked_at: String::new(),
+        };
+        assert!(held_for_relay(&c));
+        c.parked_code = "origin_gone".into();
+        assert!(!held_for_relay(&c));
+    }
 
     const MASTER: &str = "hosted-master-key-for-tests";
 

@@ -178,7 +178,9 @@ fn only_billed_parts_call_the_gate() {
         let end = rest[1..]
             .find("\npub async fn ")
             .map_or(rest.len(), |e| e + 1);
-        rest[..end].contains("hybrid_billing::gate(") || rest[..end].contains("forward_allowed(")
+        rest[..end].contains("hybrid_billing::gate(")
+            || rest[..end].contains("forward_allowed(")
+            || rest[..end].contains("holds_events(")
     };
     for f in [
         "pub async fn github_token(",
@@ -234,4 +236,30 @@ async fn a_slow_gate_serves_the_call() {
         Decision::Refuse { since: "x".into() }
     );
     assert!(GATE_BUDGET <= std::time::Duration::from_millis(300));
+}
+
+/// A live event never overtakes held ones: both event paths ask
+/// `holds_events` (the gate, then whether held events still wait), and a
+/// wait asks the replay again.
+#[test]
+fn live_events_wait_behind_held_ones() {
+    let hybrid = include_str!("hybrid.rs");
+    assert_eq!(
+        hybrid
+            .matches("hybrid_billing::holds_events(state, &install)")
+            .count(),
+        2
+    );
+    let src = include_str!("hybrid_billing.rs");
+    let f = &src[src.find("pub async fn holds_events(").unwrap()..];
+    let f = &f[..f.find("\n}\n").unwrap()];
+    let gate = f.find("forward_allowed(state, install)").unwrap();
+    let waiting = f.find("held_waiting(state, &install.id)").unwrap();
+    assert!(gate < waiting);
+    assert!(f.contains("relay::request_replay(&install.id)"));
+    // One bounded read, only while enforced.
+    let h = &src[src.find("async fn held_waiting(").unwrap()..];
+    let h = &h[..h.find("\n}\n").unwrap()];
+    assert!(h.contains(".limit(1)"));
+    assert!(h.contains(".enforced"));
 }

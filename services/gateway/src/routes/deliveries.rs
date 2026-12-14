@@ -535,6 +535,7 @@ mod tests {
             ("gateway/src/routes/hybrid_jira.rs", 1, "relay forward: attempts with their times"),
             ("gateway/src/routes/deliveries.rs", 2, "alert and Jira log rows: untimed, carrying the time their log kept"),
             ("worker/src/passes/email_events.rs", 1, "a bounce since the event's arrival"),
+            ("worker/src/passes/relay_retry.rs", 1, "replay(): a held event whose record is gone: an attempt with its time"),
         ];
         let services = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = std::collections::BTreeMap::new();

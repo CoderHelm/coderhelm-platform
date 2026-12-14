@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: The CoderHelm address for acme-prod is released on Apr 10, 2027
+
+The CoderHelm address for acme-prod is released on Apr 10, 2027
+
+CoderHelm's relay for acme-prod has been unpaid for 90 days, so its CoderHelm address is released on Apr 10, 2027. After that, someone else can claim the name.
+
+Set up billing before then to keep it. The install itself keeps working at its CloudFront address, and on your own domain.
+
+Set up billing: https://app.coderhelm.com/relay/billing/?install=inst_example
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

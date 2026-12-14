@@ -57,12 +57,17 @@ pub enum Template {
     VatIdUnverified,
     FreeWaitingRuns,
     RelayRestored,
+    /// A week before an unpaid install's CoderHelm address shows the
+    /// holding page (8.5).
+    RelayAddressEnding,
+    /// A week before that address is released.
+    RelayAddressReleasing,
     /// The team's model provider refused its key (spec 6.4).
     ModelKeyRefused,
 }
 
 impl Template {
-    pub const ALL: [Template; 32] = [
+    pub const ALL: [Template; 34] = [
         Template::SubscriptionStarted,
         Template::PaymentReceipt,
         Template::AnnualRenewalUpcoming,
@@ -94,6 +99,8 @@ impl Template {
         Template::VatIdUnverified,
         Template::FreeWaitingRuns,
         Template::RelayRestored,
+        Template::RelayAddressEnding,
+        Template::RelayAddressReleasing,
         Template::ModelKeyRefused,
     ];
 
@@ -113,7 +120,7 @@ impl Template {
     }
 }
 
-const TEMPLATE_NAMES: [&str; 32] = [
+const TEMPLATE_NAMES: [&str; 34] = [
     "subscription_started",
     "payment_receipt",
     "annual_renewal_upcoming",
@@ -145,6 +152,8 @@ const TEMPLATE_NAMES: [&str; 32] = [
     "vat_id_unverified",
     "free_waiting_runs",
     "relay_restored",
+    "relay_address_ending",
+    "relay_address_releasing",
     "model_key_refused",
 ];
 
@@ -260,6 +269,10 @@ pub trait BillingEffects: Send + Sync {
         Ok(())
     }
 }
+
+/// What [`BillingEffects::send`] answers for an email that must be read
+/// ([`super::mail::needs_a_reader`]) and reached nobody.
+pub const NO_RECIPIENTS: &str = "no recipients";
 
 /// Does nothing: billing's default until the owning tasks land.
 pub struct NoEffects;

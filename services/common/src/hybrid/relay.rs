@@ -317,6 +317,81 @@ pub fn apply(d: &mut Delivery, a: Attempt) -> Next {
     }
 }
 
+// ── Events held while the relay isn't paid (spec 8.5) ────────────────────
+
+/// The sort-key prefix of an event held for an install whose relay isn't
+/// paid: `HYBRID#<install>` / `RELAYHELD#<received at>#<delivery id>`, so
+/// a query reads them oldest first.
+pub const HELD_PREFIX: &str = "RELAYHELD#";
+
+/// How long a held event waits for the relay to be paid again.
+pub const HOLD_HOURS: i64 = 24;
+
+/// A held event's sort key.
+pub fn held_sk(received_at: &str, delivery_id: &str) -> String {
+    format!("{HELD_PREFIX}{received_at}#{delivery_id}")
+}
+
+/// One event held for an install, as its item keeps it (the body is in the
+/// data bucket at [`payload_key`] of `delivery_id`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Held {
+    /// The relay's delivery record.
+    pub delivery_id: String,
+    /// The id the install refuses replays by (GitHub's delivery id).
+    pub relay_delivery_id: String,
+    /// `github` or `jira`.
+    pub source: String,
+    pub event: String,
+    /// When it arrived (RFC 3339): the order it is replayed in.
+    pub held_at: String,
+}
+
+impl Held {
+    pub fn sk(&self) -> String {
+        held_sk(&self.held_at, &self.delivery_id)
+    }
+}
+
+/// The held events of one install split for a replay: the ones to send, in
+/// the order they arrived, and the ones held past [`HOLD_HOURS`] (dropped).
+pub fn replay_order(
+    mut held: Vec<Held>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<Held>, Vec<Held>) {
+    held.sort_by(|a, b| {
+        a.held_at
+            .cmp(&b.held_at)
+            .then(a.delivery_id.cmp(&b.delivery_id))
+    });
+    let cutoff = now - chrono::Duration::hours(HOLD_HOURS);
+    held.into_iter().partition(|h| {
+        chrono::DateTime::parse_from_rfc3339(&h.held_at)
+            .map(|t| t.with_timezone(&chrono::Utc) > cutoff)
+            .unwrap_or(false)
+    })
+}
+
+/// A held event's record while it waits: pending, saying why.
+pub fn mark_held(d: &mut Delivery) {
+    d.finish(
+        Status::Pending,
+        "Held for up to 24 hours: CoderHelm's relay isn't paid for this install",
+        "relay_unpaid",
+    );
+    d.next_retry_at = None;
+}
+
+/// A held event that waited its 24 hours: dropped, saying why.
+pub fn mark_dropped(d: &mut Delivery) {
+    d.finish(
+        Status::Failed,
+        "Held 24 hours and dropped: CoderHelm's relay wasn't paid for this install",
+        "relay_unpaid",
+    );
+    d.next_retry_at = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +603,58 @@ mod redirect_tests {
         .await;
         assert_eq!(a.code, Some(400));
         assert!(a.error.chars().count() <= 200);
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn h(id: &str, at: &str) -> Held {
+        Held {
+            delivery_id: id.into(),
+            relay_delivery_id: format!("gh-{id}"),
+            source: "github".into(),
+            event: "push".into(),
+            held_at: at.into(),
+        }
+    }
+
+    #[test]
+    fn held_events_replay_in_the_order_they_came_and_only_within_a_day() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let (send, dropped) = replay_order(
+            vec![
+                h("c", "2026-12-13T11:00:00.000Z"),
+                h("a", "2026-12-12T13:00:00.000Z"),
+                h("old", "2026-12-12T11:59:59.000Z"),
+                h("b", "2026-12-13T09:00:00.000Z"),
+            ],
+            now,
+        );
+        let ids: Vec<&str> = send.iter().map(|h| h.delivery_id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(dropped, vec![h("old", "2026-12-12T11:59:59.000Z")]);
+        // The sort key reads them oldest first too.
+        assert!(send[0].sk() < send[1].sk() && send[1].sk() < send[2].sk());
+        assert!(send[0].sk().starts_with(HELD_PREFIX));
+    }
+
+    #[test]
+    fn a_held_record_waits_and_a_dropped_one_says_why() {
+        let mut d = Delivery::new(
+            crate::deliveries::Direction::Outbound,
+            "relay",
+            "push",
+            "i1",
+        );
+        mark_held(&mut d);
+        assert_eq!(d.status, Status::Pending);
+        assert_eq!(d.reason, "relay_unpaid");
+        mark_dropped(&mut d);
+        assert_eq!(d.status, Status::Failed);
+        assert_eq!(d.reason, "relay_unpaid");
     }
 }

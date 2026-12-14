@@ -2685,22 +2685,28 @@ pub async fn relay_github(
     if event_type == "installation" && action == "deleted" {
         unlink(state, &install_id, installation_id).await;
     }
-    // The event relay is a billed part (spec 8.5): an install whose relay
-    // is stopped gets nothing forwarded; the record says why.
-    if !super::hybrid_billing::forward_allowed(state, &install).await {
-        d.finish(
-            Status::Failed,
-            "CoderHelm's relay isn't paid for this install",
-            "relay_unpaid",
-        );
-        deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
-        return Some(StatusCode::OK);
-    }
     let delivery_id = if gh_delivery.is_empty() {
         d.id.clone()
     } else {
         gh_delivery
     };
+    // The event relay is a billed part (spec 8.5): an install whose relay
+    // is stopped gets nothing forwarded now. The event is held for 24
+    // hours and forwarded, in order, once the relay is paid again; while
+    // earlier events still wait, a new one waits behind them.
+    if super::hybrid_billing::holds_events(state, &install).await {
+        hold_unpaid(
+            state,
+            &install.id,
+            d,
+            "github",
+            event_type,
+            &delivery_id,
+            body,
+        )
+        .await;
+        return Some(StatusCode::OK);
+    }
     forward_and_record(
         state,
         master,
@@ -2714,6 +2720,64 @@ pub async fn relay_github(
     .await;
     // GitHub hears 200 either way: the relay owns the retries now.
     Some(StatusCode::OK)
+}
+
+/// Holds an event for an install whose relay isn't paid (spec 8.5): its
+/// body in the data bucket (the bucket's lifecycle removes it after two
+/// days), a `RELAYHELD#` item in arrival order for the replay
+/// (`worker::passes::relay_retry::replay`, sent when the relay is paid
+/// again), and the delivery recorded as held. A body that can't be kept is
+/// recorded as dropped, never forwarded.
+pub(crate) async fn hold_unpaid(
+    state: &AppState,
+    install_id: &str,
+    mut d: Delivery,
+    source: &str,
+    event: &str,
+    relay_delivery_id: &str,
+    body: &[u8],
+) {
+    let table = &state.config.settings_table_name;
+    let pk = relay::install_pk(install_id);
+    let held = relay::Held {
+        delivery_id: d.id.clone(),
+        relay_delivery_id: relay_delivery_id.to_string(),
+        source: source.to_string(),
+        event: event.to_string(),
+        held_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let stored = state
+        .s3
+        .put_object()
+        .bucket(&state.config.bucket_name)
+        .key(relay::payload_key(&d.id))
+        .body(body.to_vec().into())
+        .send()
+        .await
+        .is_ok();
+    let expires = chrono::Utc::now().timestamp() + (relay::HOLD_HOURS + 24) * 3600;
+    let indexed = stored
+        && state
+            .dynamo
+            .put_item()
+            .table_name(table)
+            .item("pk", s(&pk))
+            .item("sk", s(&held.sk()))
+            .item("delivery_id", s(&held.delivery_id))
+            .item("relay_delivery_id", s(&held.relay_delivery_id))
+            .item("source", s(&held.source))
+            .item("event", s(&held.event))
+            .item("held_at", s(&held.held_at))
+            .item("ttl", AttributeValue::N(expires.to_string()))
+            .send()
+            .await
+            .is_ok();
+    if indexed {
+        relay::mark_held(&mut d);
+    } else {
+        relay::mark_dropped(&mut d);
+    }
+    deliveries::record(&state.dynamo, table, &pk, &d).await;
 }
 
 /// Forwards one event to a linked install now. When that fails, the body is
@@ -2820,13 +2884,9 @@ pub async fn relay_jira(
             return Some(StatusCode::NOT_FOUND);
         }
     };
-    if !super::hybrid_billing::forward_allowed(state, &install).await {
-        d.finish(
-            Status::Failed,
-            "CoderHelm's relay isn't paid for this install",
-            "relay_unpaid",
-        );
-        deliveries::record(&state.dynamo, &state.config.settings_table_name, &pk, &d).await;
+    if super::hybrid_billing::holds_events(state, &install).await {
+        let id = d.id.clone();
+        hold_unpaid(state, &install.id, d, "jira", path_event, &id, body).await;
         return Some(StatusCode::OK);
     }
     let id = d.id.clone();

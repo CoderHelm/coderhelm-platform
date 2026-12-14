@@ -863,3 +863,759 @@ fn the_release_is_never_lowered_and_the_gate_reads_the_newer() {
     ));
     assert!(!understands_either(None, "v0.8.100"));
 }
+
+fn prices() -> RelayPrices<'static> {
+    RelayPrices {
+        relay_month: "price_TEST_RELAY_MONTH",
+        relay_year: "price_TEST_RELAY_YEAR",
+        team_year: "price_TEST_TEAM_YEAR",
+    }
+}
+
+/// Annual Team with one install, moving to monthly at the term's end (two
+/// steps, 12.9).
+fn annual_to_monthly(relay_qty: Option<u64>) -> crate::billing::stripe::Schedule {
+    let mut first = vec![json!({"price": "price_TEST_TEAM_YEAR", "quantity": 1})];
+    let mut then = vec![json!({"price": {"id": "price_TEST_TEAM_MONTH"}, "quantity": 1})];
+    if let Some(q) = relay_qty {
+        first.push(json!({"price": "price_TEST_RELAY_YEAR", "quantity": q}));
+        then.push(json!({"price": "price_TEST_RELAY_MONTH", "quantity": q}));
+    }
+    serde_json::from_value(json!({
+        "id": "sub_sched_TEST_1",
+        "status": "active",
+        "end_behavior": "release",
+        "phases": [
+            {"start_date": 1_797_033_600i64, "end_date": 1_828_569_600i64, "items": first},
+            {"start_date": 1_828_569_600i64, "end_date": 1_831_248_000i64, "items": then},
+        ],
+    }))
+    .unwrap()
+}
+
+fn param<'a>(p: &'a Params, k: &str) -> Option<&'a str> {
+    p.0.iter().find(|(a, _)| a == k).map(|(_, b)| b.as_str())
+}
+
+#[test]
+fn a_schedule_takes_one_more_install_in_every_step_at_its_own_interval() {
+    // No relay yet: the annual step gets the annual relay, the monthly
+    // step the monthly one; both steps' dates and the ending stay.
+    let p = schedule_relay_params(&annual_to_monthly(None), prices(), 1, "always_invoice").unwrap();
+    assert_eq!(
+        param(&p, "phases[0][items][1][price]"),
+        Some("price_TEST_RELAY_YEAR")
+    );
+    assert_eq!(param(&p, "phases[0][items][1][quantity]"), Some("1"));
+    assert_eq!(
+        param(&p, "phases[1][items][0][price]"),
+        Some("price_TEST_TEAM_MONTH")
+    );
+    assert_eq!(
+        param(&p, "phases[1][items][1][price]"),
+        Some("price_TEST_RELAY_MONTH")
+    );
+    assert_eq!(param(&p, "phases[0][start_date]"), Some("1797033600"));
+    assert_eq!(param(&p, "phases[1][end_date]"), Some("1831248000"));
+    assert_eq!(param(&p, "end_behavior"), Some("release"));
+    assert_eq!(param(&p, "proration_behavior"), Some("always_invoice"));
+    // Two already: three in each step.
+    let p =
+        schedule_relay_params(&annual_to_monthly(Some(2)), prices(), 1, "always_invoice").unwrap();
+    assert_eq!(param(&p, "phases[0][items][1][quantity]"), Some("3"));
+    assert_eq!(param(&p, "phases[1][items][1][quantity]"), Some("3"));
+}
+
+#[test]
+fn a_schedule_gives_up_one_install_without_credit_and_never_an_empty_step() {
+    let p = schedule_relay_params(&annual_to_monthly(Some(2)), prices(), -1, "none").unwrap();
+    assert_eq!(param(&p, "phases[0][items][1][quantity]"), Some("1"));
+    assert_eq!(param(&p, "proration_behavior"), Some("none"));
+    // The last install: its relay item leaves each step, Team stays.
+    let p = schedule_relay_params(&annual_to_monthly(Some(1)), prices(), -1, "none").unwrap();
+    assert_eq!(param(&p, "phases[0][items][1][price]"), None);
+    assert_eq!(
+        param(&p, "phases[1][items][0][price]"),
+        Some("price_TEST_TEAM_MONTH")
+    );
+    // A cancel that keeps one install: its relay-only step would be empty.
+    let mut keep = annual_to_monthly(Some(1));
+    keep.phases[1]
+        .items
+        .retain(|i| i.price.as_ref().and_then(Value::as_str) == Some("price_TEST_RELAY_MONTH"));
+    assert!(schedule_relay_params(&keep, prices(), -1, "none").is_none());
+}
+
+/// The subscription with its schedule (expanded), its last invoice
+/// `in_TEST_OLD`, and the schedule's own metadata.
+fn sub_with_schedule(sched_meta: Value) -> Value {
+    let mut sched = serde_json::to_value(annual_to_monthly(Some(1))).unwrap();
+    sched["metadata"] = sched_meta;
+    json!({"id": "sub_TEST_ACME", "object": "subscription", "status": "active",
+        "customer": "cus_TEST_ACME", "metadata": {"installs": "i0"},
+        "latest_invoice": "in_TEST_OLD", "schedule": sched})
+}
+
+fn step_invoice(status: &str, total: i64) -> Value {
+    json!({"id": "sub_TEST_ACME", "status": "active",
+        "latest_invoice": {"id": "in_TEST_STEP", "status": status, "total": total,
+            "amount_due": total, "confirmation_secret": {"client_secret": "pi_TEST_secret"}}})
+}
+
+#[tokio::test]
+async fn adding_an_install_while_a_schedule_waits_edits_its_steps() {
+    let fake = Arc::new(Fake::new());
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(sub_with_schedule(json!({}))),
+    );
+    fake.script(
+        "/v1/invoices/create_preview",
+        ok(json!({"id": "upcoming", "amount_due": 1900})),
+    );
+    fake.script(
+        "/v1/subscription_schedules/sub_sched_TEST_1",
+        ok(serde_json::to_value(annual_to_monthly(Some(2))).unwrap()),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(json!({"id": "sub_TEST_ACME"})),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(step_invoice("paid", 1900)),
+    );
+    let client = Client::new(fake.clone(), test_key());
+    let team = team_row(State::Active, Some("active"), 1, true);
+    let c = client.team(&team).unwrap();
+    let charge = ScheduleCharge {
+        expected_total: Some(1900),
+        payment_method: None,
+    };
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, Some(RelayCharge::Paid));
+    let w = fake.writes();
+    assert_eq!(
+        w.len(),
+        3,
+        "the preview, the schedule, then the installs list"
+    );
+    assert_eq!(w[0].path, "/v1/invoices/create_preview");
+    assert_eq!(param(&w[0].params, "schedule"), Some("sub_sched_TEST_1"));
+    assert_eq!(
+        param(
+            &w[0].params,
+            "schedule_details[phases][0][items][1][quantity]"
+        ),
+        Some("2")
+    );
+    assert_eq!(w[1].path, "/v1/subscription_schedules/sub_sched_TEST_1");
+    assert_eq!(
+        param(&w[1].params, "phases[0][items][1][quantity]"),
+        Some("2")
+    );
+    assert_eq!(
+        param(&w[1].params, "phases[1][items][1][quantity]"),
+        Some("2")
+    );
+    // The change carries its own mark, in the same update.
+    assert_eq!(
+        param(&w[1].params, "metadata[relay_change]"),
+        Some(change_mark("relay_add_step", "i1", "key-9").as_str())
+    );
+    assert_eq!(param(&w[2].params, "metadata[installs]"), Some("i0,i1"));
+    assert!(w.iter().all(|w| w.idempotency_key.is_some()));
+}
+
+#[tokio::test]
+async fn a_retry_after_the_schedule_changed_never_adds_or_charges_again() {
+    // The first try changed the schedule, then failed on the installs list.
+    let mark = change_mark("relay_add_step", "i1", "key-9");
+    let fake = Arc::new(Fake::new());
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(sub_with_schedule(json!({"relay_change": mark}))),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(json!({"id": "sub_TEST_ACME"})),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(step_invoice("paid", 1900)),
+    );
+    let client = Client::new(fake.clone(), test_key());
+    let team = team_row(State::Active, Some("active"), 1, true);
+    let c = client.team(&team).unwrap();
+    let charge = ScheduleCharge {
+        expected_total: Some(1900),
+        payment_method: None,
+    };
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, Some(RelayCharge::Paid));
+    let w = fake.writes();
+    assert_eq!(w.len(), 1, "only the installs list: {w:?}");
+    assert_eq!(param(&w[0].params, "metadata[installs]"), Some("i0,i1"));
+}
+
+#[tokio::test]
+async fn a_schedule_change_whose_total_differs_charges_nothing() {
+    let fake = Arc::new(Fake::new());
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(sub_with_schedule(json!({}))),
+    );
+    fake.script(
+        "/v1/invoices/create_preview",
+        ok(json!({"id": "upcoming", "amount_due": 2300})),
+    );
+    let client = Client::new(fake.clone(), test_key());
+    let team = team_row(State::Active, Some("active"), 1, true);
+    let c = client.team(&team).unwrap();
+    let charge = ScheduleCharge {
+        expected_total: Some(1900),
+        payment_method: None,
+    };
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done, Some(RelayCharge::TotalChanged { total: 2300 }));
+    let w = fake.writes();
+    assert_eq!(w.len(), 1, "only the preview");
+    assert_eq!(w[0].path, "/v1/invoices/create_preview");
+}
+
+#[tokio::test]
+async fn a_schedule_change_invoice_is_paid_with_the_card_or_confirmed() {
+    let run = |pay: Result<Response, String>, pm: Option<&'static str>| async move {
+        let fake = Arc::new(Fake::new());
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(sub_with_schedule(json!({}))),
+        );
+        fake.script(
+            "/v1/invoices/create_preview",
+            ok(json!({"id": "upcoming", "amount_due": 1900})),
+        );
+        fake.script(
+            "/v1/subscription_schedules/sub_sched_TEST_1",
+            ok(serde_json::to_value(annual_to_monthly(Some(2))).unwrap()),
+        );
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(json!({"id": "sub_TEST_ACME"})),
+        );
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(step_invoice("open", 1900)),
+        );
+        fake.script("/v1/invoices/in_TEST_STEP/pay", pay);
+        let client = Client::new(fake.clone(), test_key());
+        let team = team_row(State::Active, Some("active"), 1, true);
+        let c = client.team(&team).unwrap();
+        let charge = ScheduleCharge {
+            expected_total: Some(1900),
+            payment_method: pm,
+        };
+        let r = change_on_schedule(
+            &c,
+            "TEAM#acme",
+            "sub_TEST_ACME",
+            prices(),
+            "i1",
+            1,
+            "key-9",
+            charge,
+        )
+        .await;
+        let paid_with = fake
+            .writes()
+            .iter()
+            .find(|w| w.path == "/v1/invoices/in_TEST_STEP/pay")
+            .and_then(|w| param(&w.params, "payment_method").map(str::to_string));
+        (r, paid_with)
+    };
+    let stripe_err = |code: &str| {
+        Ok(Response {
+            status: 402,
+            body: json!({"error": {"type": "card_error", "code": code}}),
+            should_retry: None,
+        })
+    };
+    // The saved card pays it.
+    let (r, with) = run(
+        ok(json!({"id": "in_TEST_STEP", "status": "paid"})),
+        Some("pm_TEST_SAVED"),
+    )
+    .await;
+    assert_eq!(r.unwrap(), Some(RelayCharge::Paid));
+    assert_eq!(with.as_deref(), Some("pm_TEST_SAVED"));
+    // 3DS: the client confirms.
+    let (r, _) = run(
+        stripe_err("invoice_payment_intent_requires_action"),
+        Some("pm_TEST_SAVED"),
+    )
+    .await;
+    assert_eq!(
+        r.unwrap(),
+        Some(RelayCharge::Confirm {
+            client_secret: "pi_TEST_secret".into()
+        })
+    );
+    // A decline is the error, never "paid".
+    let (r, _) = run(stripe_err("card_declined"), Some("pm_TEST_SAVED")).await;
+    assert_eq!(r.unwrap_err().code(), Some("card_declined"));
+    // No saved card: the client confirms the open invoice.
+    let (r, with) = run(ok(json!({})), None).await;
+    assert!(matches!(r.unwrap(), Some(RelayCharge::Confirm { .. })));
+    assert_eq!(with, None);
+}
+
+#[test]
+fn a_schedule_rewrite_keeps_each_steps_discounts_tax_and_metadata() {
+    let mut sched = serde_json::to_value(annual_to_monthly(Some(1))).unwrap();
+    sched["phases"][0]["discounts"] = json!([
+        {"coupon": "TEST_COUPON", "discount": null, "promotion_code": null},
+        {"coupon": null, "discount": {"id": "di_TEST_1"}, "promotion_code": null}
+    ]);
+    sched["phases"][0]["automatic_tax"] = json!({"enabled": true});
+    sched["phases"][0]["metadata"] = json!({"team_id": "TEAM#acme"});
+    sched["phases"][1]["automatic_tax"] = json!({"enabled": true});
+    let sched: crate::billing::stripe::Schedule = serde_json::from_value(sched).unwrap();
+    let p = schedule_relay_params(&sched, prices(), 1, "always_invoice").unwrap();
+    assert_eq!(
+        param(&p, "phases[0][discounts][0][coupon]"),
+        Some("TEST_COUPON")
+    );
+    assert_eq!(
+        param(&p, "phases[0][discounts][1][discount]"),
+        Some("di_TEST_1")
+    );
+    assert_eq!(param(&p, "phases[0][automatic_tax][enabled]"), Some("true"));
+    assert_eq!(param(&p, "phases[1][automatic_tax][enabled]"), Some("true"));
+    assert_eq!(param(&p, "phases[0][metadata][team_id]"), Some("TEAM#acme"));
+    assert_eq!(param(&p, "phases[1][discounts][0][coupon]"), None);
+    // The preview asks the same change.
+    let pp = schedule_preview_params(&sched, prices(), 1).unwrap();
+    assert_eq!(
+        param(&pp, "schedule_details[phases][0][discounts][0][coupon]"),
+        Some("TEST_COUPON")
+    );
+    assert_eq!(
+        param(&pp, "schedule_details[phases][0][automatic_tax][enabled]"),
+        Some("true")
+    );
+    assert_eq!(
+        param(&pp, "schedule_details[proration_behavior]"),
+        Some("always_invoice")
+    );
+}
+
+#[test]
+fn the_step_running_now_sets_the_relay_interval() {
+    let sched = annual_to_monthly(None);
+    // In the annual step: yearly; in the monthly one after it: monthly.
+    assert!(schedule_yearly(&sched, prices(), 1_800_000_000));
+    assert!(!schedule_yearly(&sched, prices(), 1_830_000_000));
+}
+
+#[test]
+fn a_relay_only_subscription_is_canceled_on_day_44_only() {
+    let now = at(T0);
+    let relay_only = team_row(State::Free, Some("past_due"), 1, false);
+    let since = Some(now - Duration::days(RELAY_UNPAID_DAYS));
+    assert!(super::relay_only(&relay_only));
+    assert!(relay_only_cancel_due(&relay_only, since, now));
+    // A day short, or never seen unpaid: not yet.
+    assert!(!relay_only_cancel_due(
+        &relay_only,
+        Some(now - Duration::days(43)),
+        now
+    ));
+    assert!(!relay_only_cancel_due(&relay_only, None, now));
+    // Paid again, or a Team team (its own day 44 is the team's).
+    assert!(!relay_only_cancel_due(
+        &team_row(State::Free, Some("active"), 1, false),
+        since,
+        now
+    ));
+    assert!(!relay_only_cancel_due(
+        &team_row(State::Restricted, Some("past_due"), 1, true),
+        since,
+        now
+    ));
+    // Already canceled: nothing left to cancel.
+    assert!(!relay_only_cancel_due(
+        &team_row(State::Free, Some("canceled"), 1, false),
+        since,
+        now
+    ));
+}
+
+#[tokio::test]
+async fn a_relay_only_team_is_unpaid_since_its_first_past_due_install() {
+    let t = Memory::new();
+    let now = at(T0);
+    for (id, since) in [("a", 10), ("b", 20)] {
+        let mut r = RelayBill::new(id, R::PastDue);
+        r.billing_team = Some("TEAM#acme".into());
+        r.past_due_since = Some(fmt(now - Duration::days(since)));
+        put(&t, &mut r, now).await.unwrap();
+    }
+    assert_eq!(
+        unpaid_since(&t, "TEAM#acme").await,
+        Some(now - Duration::days(20))
+    );
+    assert_eq!(unpaid_since(&t, "TEAM#other").await, None);
+}
+
+#[test]
+fn the_daily_sweep_cancels_relay_only_subscriptions_only_when_enforced() {
+    let src = include_str!("../sweep.rs");
+    let at = src.find("relay_only_cancel_due(").expect("the sweep asks");
+    let before = &src[..at];
+    assert!(before
+        .rfind("flags.enforced && super::relay::relay_only(&row)")
+        .is_some());
+    assert!(src[at..].contains("cancel_unpaid(rec, &row, now)"));
+}
+
+/// Facts for an install that understands relay billing and whose emails
+/// went `ending`/`releasing` days after the relay stopped.
+fn facts_at(stopped: DateTime<Utc>, ending: Option<i64>, releasing: Option<i64>) -> AddressFacts {
+    AddressFacts {
+        understands: true,
+        ending_sent: ending.map(|d| stopped + Duration::days(d)),
+        releasing_sent: releasing.map(|d| stopped + Duration::days(d)),
+    }
+}
+
+#[test]
+fn an_unpaid_address_holds_after_30_days_and_is_released_after_60_more() {
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let day = |n: i64| stopped + Duration::days(n);
+    // Both emails went on time (a week before each step).
+    let f = facts_at(stopped, Some(23), Some(83));
+    // Before go-live nothing moves, whatever the dates.
+    assert_eq!(
+        address_stage(Some(&row), false, day(200), &f),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(29), &f),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(30), &f),
+        AddressStage::Hold
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(89), &f),
+        AddressStage::Hold
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(90), &f),
+        AddressStage::Release
+    );
+    // The row's own address date wins.
+    row.address_until = Some(fmt(day(40)));
+    let f40 = facts_at(stopped, Some(33), Some(93));
+    assert_eq!(
+        address_stage(Some(&row), true, day(35), &f40),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(40), &f40),
+        AddressStage::Hold
+    );
+    // No row, a working relay, and grandfathered installs: always kept.
+    assert_eq!(address_stage(None, true, day(200), &f), AddressStage::Keep);
+    for s in [R::Paid, R::Included, R::Grandfathered, R::PastDue] {
+        let mut r = RelayBill::new("i1", s);
+        r.stopped_at = Some(fmt(stopped));
+        assert_eq!(
+            address_stage(Some(&r), true, day(200), &f),
+            AddressStage::Keep,
+            "{s:?}"
+        );
+    }
+    // A free month that ran out stopped the relay that day.
+    let mut free = RelayBill::new("i2", R::FreeMonth);
+    free.free_until = Some(fmt(stopped));
+    assert_eq!(stopped_since(&free, day(1)), Some(stopped));
+    assert_eq!(
+        address_stage(Some(&free), true, day(31), &f),
+        AddressStage::Hold
+    );
+}
+
+#[test]
+fn an_install_too_old_for_relay_billing_keeps_its_address() {
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let mut f = facts_at(stopped, Some(23), Some(83));
+    f.understands = false;
+    for d in [30, 90, 400] {
+        assert_eq!(
+            address_stage(Some(&row), true, stopped + Duration::days(d), &f),
+            AddressStage::Keep
+        );
+        assert_eq!(
+            address_notice(&row, true, stopped + Duration::days(d), &f),
+            None
+        );
+    }
+}
+
+#[test]
+fn an_address_step_waits_a_full_week_after_its_email_went() {
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let day = |n: i64| stopped + Duration::days(n);
+    // No email went: never held, never released.
+    let none = facts_at(stopped, None, None);
+    assert_eq!(
+        address_stage(Some(&row), true, day(200), &none),
+        AddressStage::Keep
+    );
+    // The ending email went late (day 40): held from day 47, not before.
+    let late = facts_at(stopped, Some(40), None);
+    assert_eq!(
+        address_stage(Some(&row), true, day(46), &late),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(47), &late),
+        AddressStage::Hold
+    );
+    // Past day 90 but the release email never went: still held.
+    assert_eq!(
+        address_stage(Some(&row), true, day(120), &late),
+        AddressStage::Hold
+    );
+    // It went on day 100: released from day 107.
+    let rel = facts_at(stopped, Some(40), Some(100));
+    assert_eq!(
+        address_stage(Some(&row), true, day(106), &rel),
+        AddressStage::Hold
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(107), &rel),
+        AddressStage::Release
+    );
+}
+
+#[test]
+fn the_address_emails_go_a_week_before_each_step() {
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let day = |n: i64| stopped + Duration::days(n);
+    let none = facts_at(stopped, None, None);
+    assert_eq!(address_notice(&row, true, day(22), &none), None);
+    let (t, key) = address_notice(&row, true, day(23), &none).unwrap();
+    assert_eq!(t, Template::RelayAddressEnding);
+    assert_eq!(key, fmt(day(30)));
+    // Still due when it couldn't go on time (the holding page waits).
+    let (t, _) = address_notice(&row, true, day(50), &none).unwrap();
+    assert_eq!(t, Template::RelayAddressEnding);
+    let ended = facts_at(stopped, Some(23), None);
+    assert_eq!(address_notice(&row, true, day(30), &ended), None);
+    let (t, key) = address_notice(&row, true, day(83), &ended).unwrap();
+    assert_eq!(t, Template::RelayAddressReleasing);
+    assert_eq!(key, fmt(day(90)));
+    assert_eq!(
+        address_notice(&row, true, day(90), &facts_at(stopped, Some(23), Some(83))),
+        None
+    );
+    // Not before go-live, and never for a grandfathered install.
+    assert_eq!(address_notice(&row, false, day(23), &none), None);
+    let mut gf = row.clone();
+    gf.state = R::Grandfathered;
+    assert_eq!(address_notice(&gf, true, day(23), &none), None);
+}
+
+/// Effects whose emails reach nobody, recording staff alerts.
+#[derive(Default)]
+struct NoOneToEmail(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl BillingEffects for NoOneToEmail {
+    async fn wake_plan_waiters(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn pause_repos(
+        &self,
+        _: &str,
+        _: Vec<crate::billing::effects::RepoId>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume_repos(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn relay_state(&self, _: &str, _: R) -> Result<(), String> {
+        Ok(())
+    }
+    async fn send(&self, _: Template, _: &str, _: &str) -> Result<(), String> {
+        Err(crate::billing::effects::NO_RECIPIENTS.into())
+    }
+    async fn refresh_support_queue(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn staff_alert(&self, team: &str, name: &str, _: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("{team}|{name}"));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_address_email_nobody_gets_keeps_the_address_and_alerts_staff_once() {
+    let t = table_with(true).await;
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let fx = NoOneToEmail::default();
+    for d in [23, 24, 40, 200] {
+        let now = stopped + Duration::days(d);
+        let f = address_notices(&t, &fx, &row, now, true).await;
+        assert_eq!(f.ending_sent, None, "never marked sent");
+        assert_eq!(address_stage(Some(&row), true, now, &f), AddressStage::Keep);
+    }
+    assert_eq!(
+        *fx.0.lock().unwrap(),
+        vec![format!("HYBRID#i1|{ADDRESS_NO_ONE_ALERT}")]
+    );
+}
+
+#[tokio::test]
+async fn a_sent_address_email_holds_the_address_a_week_later() {
+    use crate::billing::effects::Recording;
+    let t = table_with(true).await;
+    let stopped = at(T0);
+    let mut row = RelayBill::new("i1", R::Stopped);
+    row.stopped_at = Some(fmt(stopped));
+    let fx = Recording::new();
+    // Too old: no email, kept.
+    let old = address_notices(&t, &fx, &row, stopped + Duration::days(23), false).await;
+    assert!(fx.sent().is_empty());
+    assert_eq!(old.ending_sent, None);
+    // The email goes on day 23 and is read back as sent.
+    let f = address_notices(&t, &fx, &row, stopped + Duration::days(23), true).await;
+    assert_eq!(fx.sent(), vec!["relay_address_ending"]);
+    assert!(f.ending_sent.is_some());
+}
+
+struct Replays(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl ReplaySide for Replays {
+    async fn replay(&self, install: &str) {
+        self.0.lock().unwrap().push(install.to_string());
+    }
+}
+
+#[tokio::test]
+async fn a_relay_paid_again_asks_for_its_held_events() {
+    let asked = Arc::new(Replays(std::sync::Mutex::new(Vec::new())));
+    set_replay(asked.clone());
+    let t = Memory::new();
+    let now = at(T0);
+    let mut row = RelayBill::new("held-1", R::Stopped);
+    row.stopped_at = Some(T0.into());
+    put(&t, &mut row, now).await.unwrap();
+    set_state(&t, &NoEffects, "held-1", R::Paid, now)
+        .await
+        .unwrap();
+    // Another install's move that gives nothing back asks nothing.
+    let mut other = RelayBill::new("held-2", R::Paid);
+    put(&t, &mut other, now).await.unwrap();
+    set_state(&t, &NoEffects, "held-2", R::Grace, now)
+        .await
+        .unwrap();
+    let got = asked.0.lock().unwrap().clone();
+    assert!(got.contains(&"held-1".to_string()), "{got:?}");
+    assert!(!got.contains(&"held-2".to_string()), "{got:?}");
+    assert!(restores(R::Stopped, R::Included));
+    assert!(!restores(R::Stopped, R::Stopped));
+    assert!(!restores(R::Paid, R::Included));
+}
+
+#[test]
+fn the_relay_preview_prices_one_more_install_the_way_the_charge_will() {
+    let req = crate::billing::api::RelayPreviewRequest {
+        install_id: "i1".into(),
+        interval: Interval::Month,
+        address: None,
+        tax_id: None,
+    };
+    let has = |p: &Params, k: &str, v: &str| p.0.iter().any(|(a, b)| a == k && b == v);
+    // On the team's subscription with two installs: three, prorated now,
+    // on the team's own customer.
+    let p = crate::billing::routes::relay::preview_params(
+        &team_row(State::Free, Some("active"), 2, false),
+        "price_TEST_RELAY_MONTH",
+        &req,
+    );
+    assert!(has(&p, "subscription", "sub_TEST_ACME"));
+    assert!(has(
+        &p,
+        "subscription_details[items][0][id]",
+        "si_TEST_RELAY"
+    ));
+    assert!(has(&p, "subscription_details[items][0][quantity]", "3"));
+    assert!(has(
+        &p,
+        "subscription_details[proration_behavior]",
+        "always_invoice"
+    ));
+    assert!(has(&p, "customer", "cus_TEST_ACME"));
+    assert!(has(&p, "automatic_tax[enabled]", "true"));
+    // No subscription yet: a relay-only one.
+    let p = crate::billing::routes::relay::preview_params(
+        &team_row(State::Free, None, 0, false),
+        "price_TEST_RELAY_MONTH",
+        &req,
+    );
+    assert!(!p.0.iter().any(|(k, _)| k == "subscription"));
+    assert!(has(
+        &p,
+        "subscription_details[items][0][price]",
+        "price_TEST_RELAY_MONTH"
+    ));
+}

@@ -189,3 +189,48 @@ async fn schedules_decode_and_accept_our_params() {
         .await
         .expect("release");
 }
+
+/// A schedule rewrite (adding an install to every step) keeps each step's
+/// discounts and automatic tax, and Stripe's API accepts those params.
+#[tokio::test]
+async fn schedule_rewrites_keep_discounts_and_tax() {
+    use common::billing::relay::{schedule_preview_params, schedule_relay_params, RelayPrices};
+    let prices = RelayPrices {
+        relay_month: "price_TEST_RELAY_MONTH",
+        relay_year: "price_TEST_RELAY_YEAR",
+        team_year: "price_TEST_TEAM_YEAR",
+    };
+    let sched: common::billing::stripe::Schedule = serde_json::from_value(serde_json::json!({
+        "id": "sub_sched_TEST_1",
+        "end_behavior": "release",
+        "phases": [{
+            "start_date": 1_797_033_600i64, "end_date": 1_828_569_600i64,
+            "items": [{"price": "price_TEST_TEAM_YEAR", "quantity": 1}],
+            "discounts": [{"coupon": "TEST_COUPON"}],
+            "automatic_tax": {"enabled": true}
+        }]
+    }))
+    .unwrap();
+    let p = schedule_relay_params(&sched, prices, 1, "always_invoice").unwrap();
+    let has = |p: &Params, k: &str, v: &str| p.0.iter().any(|(a, b)| a == k && b == v);
+    assert!(has(&p, "phases[0][discounts][0][coupon]", "TEST_COUPON"));
+    assert!(has(&p, "phases[0][automatic_tax][enabled]", "true"));
+    let pp = schedule_preview_params(&sched, prices, 1).unwrap();
+    assert!(has(
+        &pp,
+        "schedule_details[phases][0][discounts][0][coupon]",
+        "TEST_COUPON"
+    ));
+    assert!(has(
+        &pp,
+        "schedule_details[phases][0][automatic_tax][enabled]",
+        "true"
+    ));
+    // Against Stripe's API shape, when the mock runs.
+    let c = mock_or_skip!();
+    let r = row();
+    let t = c.team(&r).expect("team client");
+    t.update_schedule("sub_sched_TEST_1", p, key("sched-up"))
+        .await
+        .expect("the rewrite's params are accepted");
+}

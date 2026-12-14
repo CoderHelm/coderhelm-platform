@@ -106,6 +106,10 @@ pub enum WorkerMessage {
     /// again (self-scheduled with SQS delay, about 24 hours of backoff).
     #[serde(rename = "relay_retry")]
     RelayRetry(RelayRetryMessage),
+    /// Hosted side of hybrid: an install's relay is paid again, so the
+    /// events held for it (up to 24 hours) are forwarded, in order.
+    #[serde(rename = "relay_replay")]
+    RelayReplay(RelayReplayMessage),
     /// A verified Stripe event for one team (`common::billing::webhook`):
     /// the worker reconciles the team from Stripe and runs the outbox
     /// (`common::billing::events`).
@@ -596,6 +600,7 @@ impl WorkerMessage {
             // Records, deliveries and sweeps. They call no model today; one
             // that starts to is counted here by name, never as unnamed.
             WorkerMessage::RelayRetry(_)
+            | WorkerMessage::RelayReplay(_)
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
             | WorkerMessage::PlanWake(_)
@@ -675,6 +680,7 @@ impl WorkerMessage {
             | WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
             | WorkerMessage::RelayRetry(_)
+            | WorkerMessage::RelayReplay(_)
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
             | WorkerMessage::PlanWake(_)
@@ -1126,6 +1132,12 @@ pub struct WebhookSendMessage {
     /// Unix seconds: not before this.
     #[serde(default)]
     pub due_at: i64,
+}
+
+/// The held events of an install to forward, oldest first (hosted side).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct RelayReplayMessage {
+    pub install_id: String,
 }
 
 /// A relay forward to try again (hosted side of hybrid).
