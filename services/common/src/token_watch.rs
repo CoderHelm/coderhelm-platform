@@ -110,14 +110,18 @@ pub fn automatic_usd(spent: &BTreeMap<String, Spend>) -> f64 {
 }
 
 /// The words a refused call gives when a daily limit holds it. Runs read
-/// them back ([`read_refusal`]) to wait instead of failing.
-pub fn refusal_text(who: &str, limit_usd: f64) -> String {
+/// them back ([`read_refusal`]) to wait instead of failing. People read them
+/// too (a run's pause, the App map's hold), so the amount is not said: limits
+/// in dollars are shown only on Settings, Budget.
+pub fn refusal_text(who: &str, _limit_usd: f64) -> String {
     format!(
-        "{who} reached its daily limit (${limit_usd:.2}) and its automatic work is paused until \
-         00:00 UTC, when it starts again by itself. An admin can resume it or change the limit on \
-         the Token limits page."
+        "{who}{HELD} until 00:00 UTC, when it starts again by itself. An admin can resume it or \
+         change the limit on Settings, Budget."
     )
 }
+
+/// The words after who in [`refusal_text`].
+const HELD: &str = " reached its daily limit and its automatic work is paused";
 
 /// The words a refused call gives for a feature a team turned off.
 pub fn off_text(who: &str) -> String {
@@ -132,12 +136,31 @@ pub fn off_text(who: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DayRefusal {
     pub who: String,
+    /// The amount, only in the older words that said it.
     pub limit_usd: Option<f64>,
+    /// Turned off by an admin, not held by a limit.
+    pub off: bool,
 }
 
 /// The daily limit's refusal in `text`, wherever it sits (a pass error, a
 /// run's stored words).
 pub fn read_refusal(text: &str) -> Option<DayRefusal> {
+    let who_before = |i: usize| {
+        text[..i]
+            .rsplit([':', '.', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    if let Some(i) = text.find(HELD) {
+        return Some(DayRefusal {
+            who: who_before(i),
+            limit_usd: None,
+            off: false,
+        });
+    }
+    // The older words, which said the amount.
     const AT: &str = " reached its daily limit ($";
     if let Some(i) = text.find(AT) {
         let who = text[..i]
@@ -152,6 +175,7 @@ pub fn read_refusal(text: &str) -> Option<DayRefusal> {
             return Some(DayRefusal {
                 who,
                 limit_usd: Some(usd),
+                off: false,
             });
         }
     }
@@ -166,6 +190,7 @@ pub fn read_refusal(text: &str) -> Option<DayRefusal> {
     Some(DayRefusal {
         who,
         limit_usd: None,
+        off: true,
     })
 }
 
@@ -234,6 +259,9 @@ pub fn day_flagged(day_usd: f64, day_median: f64) -> bool {
 pub struct Spend {
     pub usd: f64,
     pub calls: u64,
+    /// New input plus output tokens: what a notice says (dollars are on
+    /// Settings, Budget).
+    pub tokens: u64,
 }
 
 /// A row's per-feature spend.
@@ -252,6 +280,9 @@ pub fn by_feature(item: Option<&Item>) -> BTreeMap<String, Spend> {
         match field {
             "cost_usd" => out.entry(f.to_string()).or_default().usd = n,
             "calls" => out.entry(f.to_string()).or_default().calls = n as u64,
+            "tokens_in" | "tokens_out" => {
+                out.entry(f.to_string()).or_default().tokens += n.max(0.0) as u64
+            }
             _ => {}
         }
     }
@@ -623,6 +654,8 @@ pub struct Flag {
     pub why: Why,
     pub feature: String,
     pub usd: f64,
+    /// New input plus output tokens of the same window as `usd`.
+    pub tokens: u64,
     pub baseline: f64,
     pub ceiling: f64,
     /// The top spenders of the hour (the last hour's row; for a day, the
@@ -670,30 +703,34 @@ pub fn evaluate(i: &Inputs, day: &str) -> Vec<Flag> {
         let ceiling = ceiling_usd(i.settings.ceilings.get(f).copied(), median_day);
         let today = i.today.get(f).map(|s| s.usd).unwrap_or(0.0);
         let hour = i.last_hour.get(f).map(|s| s.usd).unwrap_or(0.0);
+        let today_tokens = i.today.get(f).map(|s| s.tokens).unwrap_or(0);
+        let hour_tokens = i.last_hour.get(f).map(|s| s.tokens).unwrap_or(0);
         let same: Vec<f64> = i
             .past_same_hour
             .iter()
             .map(|d| d.get(f).map(|s| s.usd).unwrap_or(0.0))
             .collect();
-        let mut push = |why, usd, baseline, top: &BTreeMap<String, Vec<(String, f64, u64)>>| {
-            out.push(Flag {
-                why,
-                feature: f.clone(),
-                usd,
-                baseline,
-                ceiling,
-                top: top.get(f).cloned().unwrap_or_default(),
-            })
-        };
+        let mut push =
+            |why, usd, tokens, baseline, top: &BTreeMap<String, Vec<(String, f64, u64)>>| {
+                out.push(Flag {
+                    why,
+                    feature: f.clone(),
+                    usd,
+                    tokens,
+                    baseline,
+                    ceiling,
+                    top: top.get(f).cloned().unwrap_or_default(),
+                })
+            };
         let counted = i.settings.counted(f, &day, today, ceiling);
         if pausable(f) && !i.settings.off.contains(f.as_str()) && counted >= ceiling {
-            push(Why::Ceiling, today, median_day, &i.day_top);
+            push(Why::Ceiling, today, today_tokens, median_day, &i.day_top);
         } else if day_flagged(today, median_day) {
-            push(Why::Day, today, median_day, &i.day_top);
+            push(Why::Day, today, today_tokens, median_day, &i.day_top);
         }
         let base = hour_baseline(&same, median_day);
         if hour_flagged(hour, base) {
-            push(Why::Hour, hour, base, &i.hour_top);
+            push(Why::Hour, hour, hour_tokens, base, &i.hour_top);
         }
     }
     // The team's own daily limit, on every feature's automatic work together.
@@ -704,6 +741,12 @@ pub fn evaluate(i: &Inputs, day: &str) -> Vec<Flag> {
                 why: Why::Ceiling,
                 feature: TEAM.to_string(),
                 usd: automatic,
+                tokens: i
+                    .today
+                    .iter()
+                    .filter(|(f, _)| pausable(f))
+                    .map(|(_, s)| s.tokens)
+                    .sum(),
                 baseline: 0.0,
                 ceiling: limit,
                 top: Vec::new(),
@@ -729,25 +772,40 @@ pub fn notice_sk(f: &Flag, hour: &str, day: &str) -> String {
     }
 }
 
-/// The words of a notice: the headline (the feature and the dollars) and the
-/// detail (the usual, and who spent).
+/// How many times the usual a window was: "6", "2.5".
+fn times(usd: f64, baseline: f64) -> Option<String> {
+    (baseline > 0.0 && usd.is_finite()).then(|| {
+        let x = usd / baseline;
+        if x >= 10.0 {
+            format!("{x:.0}")
+        } else {
+            format!("{x:.1}").trim_end_matches(".0").to_string()
+        }
+    })
+}
+
+/// The words of a notice: the headline (the feature and its tokens) and the
+/// detail (against the usual, and who used them). Never dollars: the
+/// amounts in dollars are on Settings, Budget, where the notice links.
 pub fn notice_text(f: &Flag) -> (String, String) {
     let name = who(&f.feature);
+    let used = crate::token_limits::tokens_text(f.tokens);
+    let usual = |what: &str| match times(f.usd, f.baseline) {
+        Some(x) => format!("about {x} times a usual {what}"),
+        None => format!("far more than a usual {what}"),
+    };
     let (head, window) = match f.why {
         Why::Hour => (
-            format!("{name} spent ${:.2} in the last hour", f.usd),
-            format!("a usual hour is ${:.2}", f.baseline),
+            format!("{name} used {used} in the last hour"),
+            usual("hour"),
         ),
         Why::Day => (
-            format!("{name} has spent ${:.2} today", f.usd),
-            format!("a usual day is ${:.2} (14 day median)", f.baseline),
+            format!("{name} has used {used} today"),
+            format!("{} (14 day median)", usual("day")),
         ),
         Why::Ceiling => (
-            format!(
-                "{name} reached its daily limit of ${:.0} (spent ${:.2}) and is paused",
-                f.ceiling, f.usd
-            ),
-            "its automatic work waits until 00:00 UTC, or until an admin resumes it or changes the limit".into(),
+            format!("{name} reached its daily limit and is paused ({used} today)"),
+            "its automatic work waits until 00:00 UTC, or until an admin resumes it or changes the limit on Settings, Budget".into(),
         ),
     };
     let who = if f.top.is_empty() {
@@ -756,7 +814,7 @@ pub fn notice_text(f: &Flag) -> (String, String) {
         let list: Vec<String> = f
             .top
             .iter()
-            .map(|(s, usd, calls)| format!("{} ${usd:.2} ({calls} calls)", subject_label(s)))
+            .map(|(s, _, calls)| format!("{} ({calls} calls)", subject_label(s)))
             .collect();
         format!("Most of it: {}.", list.join("; "))
     };
@@ -1221,7 +1279,14 @@ mod tests {
     fn spend(pairs: &[(&str, f64)]) -> BTreeMap<String, Spend> {
         pairs
             .iter()
-            .map(|(f, u)| (f.to_string(), Spend { usd: *u, calls: 10 }))
+            .map(|(f, u)| {
+                let s = Spend {
+                    usd: *u,
+                    calls: 10,
+                    tokens: (*u * 100_000.0) as u64,
+                };
+                (f.to_string(), s)
+            })
             .collect()
     }
 
@@ -1286,7 +1351,11 @@ mod tests {
         assert!(s.team_refusal("2026-12-09", 45.0).is_none());
         assert_eq!(s.team_room_usd("2026-12-09", 45.0), Some(5.0));
         let why = s.team_refusal("2026-12-09", 50.0).unwrap();
-        assert!(why.contains("daily limit ($50.00)"), "{why}");
+        assert!(
+            why.contains("The team's automatic work reached its daily limit and"),
+            "{why}"
+        );
+        assert!(!why.contains('$'), "{why}");
         // The next day starts again from nothing.
         assert!(s.team_refusal("2026-12-10", 0.0).is_none());
         // A resume gives the team one more day's limit from there.
@@ -1365,17 +1434,20 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.who, "Ticket runs");
-        assert_eq!(r.limit_usd, Some(25.0));
+        assert!(!r.off);
+        // The amount is not said to people: dollars are on Settings, Budget.
+        assert!(!refusal_text("Ticket runs", 25.0).contains('$'));
         let team = read_refusal(&refusal_text(&who(TEAM), 1200.5)).unwrap();
         assert_eq!(team.who, "The team's automatic work");
-        assert_eq!(team.limit_usd, Some(1200.5));
+        assert!(!team.off);
         let off = read_refusal(&off_text("PR reviews")).unwrap();
+        assert!(off.off);
         assert_eq!(off.limit_usd, None);
         // The older wording, and a monthly refusal, which is not a daily one.
-        assert!(read_refusal(
-            "App map reached its daily limit ($40) and its automatic work is paused"
-        )
-        .is_some());
+        let old =
+            read_refusal("App map reached its daily limit ($40) and its automatic work is paused")
+                .unwrap();
+        assert_eq!((old.limit_usd, old.off), (Some(40.0), false));
         assert!(read_refusal("Monthly new tokens limit reached (40.3M of 40M).").is_none());
     }
 
@@ -1440,8 +1512,16 @@ mod tests {
             .any(|f| f.why == Why::Hour && f.feature == "review"));
         let hour = flags.iter().find(|f| f.why == Why::Hour).unwrap();
         let (head, detail) = notice_text(hour);
-        assert!(head.contains("PR reviews spent $12.00"), "{head}");
-        assert!(detail.contains("pull request acme_web_7 $9.00"), "{detail}");
+        assert_eq!(head, "PR reviews used 1.2M tokens in the last hour");
+        assert!(detail.contains("about "), "{detail}");
+        assert!(
+            detail.contains("pull request acme_web_7 (12 calls)"),
+            "{detail}"
+        );
+        assert!(
+            !head.contains('$') && !detail.contains('$'),
+            "{head} {detail}"
+        );
     }
 
     #[test]

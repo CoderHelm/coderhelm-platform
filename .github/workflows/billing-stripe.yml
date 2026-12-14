@@ -1,0 +1,202 @@
+name: Billing Stripe
+
+# The billing checks that talk to Stripe-shaped servers (spec 19.4, 23.6):
+#
+# - stripe-mock: the billing client's requests and Stripe's response shapes,
+#   against the stripe-mock container (no account, no secrets).
+# - Stripe test clocks: the clock suite on the separate CI-only Stripe test
+#   account (secrets STRIPE_TEST_SECRET_KEY and STRIPE_TEST_PUBLISHABLE_KEY,
+#   never the hosted deployment's keys). Without the secret the job says so
+#   and passes. A live key is refused by the suite before any call.
+# - Nightly on main: both, plus the leak check over the whole tree with the
+#   name denylist (secret BILLING_DENYLIST_SHA256). A red nightly opens an
+#   issue, and the next billing pull request fails its "Billing nightly
+#   gate" until a nightly passes again.
+#
+# Pull requests run this only when they touch billing paths. In the merge
+# queue every job reports skipped (the pull request's run already decided).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - services/common/src/billing/**
+      - services/common/tests/stripe_*.rs
+      - services/common/tests/stripe_clock/**
+      - services/gateway/src/routes/billing/**
+      - services/worker/src/passes/billing_*.rs
+      - scripts/billing_*.py
+      - .github/workflows/billing-stripe.yml
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  stripe-mock:
+    name: Billing (stripe-mock)
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      stripe-mock:
+        # stripe/stripe-mock v0.207.0, by digest.
+        image: stripe/stripe-mock@sha256:aa542a16527a73c5f81a10d3654fa7a1dd5cb46b51606f8c0c05cf7e8b814484
+        ports:
+          - 12111:12111
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: billing-stripe
+          cache-on-failure: true
+      - name: Client against stripe-mock
+        env:
+          STRIPE_MOCK_URL: http://127.0.0.1:12111
+        run: cargo test -p common --test stripe_mock
+
+  stripe-clock:
+    name: Billing (Stripe test clocks)
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # One run at a time on the CI account: `stripe listen` forwards every
+    # event of the account to every listener.
+    concurrency:
+      group: billing-stripe-ci-account
+      cancel-in-progress: false
+    env:
+      HAS_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY != '' }}
+      BILLING_WEBHOOK_PORT: "18080"
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - name: No CI Stripe account
+        if: env.HAS_KEY != 'true'
+        working-directory: .
+        run: echo "::notice::STRIPE_TEST_SECRET_KEY is not set (the CI-only Stripe test account); the clock suite is skipped."
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: env.HAS_KEY == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - if: env.HAS_KEY == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: billing-stripe
+          cache-on-failure: true
+      - name: Stripe CLI
+        if: env.HAS_KEY == 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: 1.56.3
+          SHA256: ecb0dd0bcd62c66e57e8a6f5124ff0fad2400b1bb046566eadff5d6280369a42
+        run: |
+          curl -fsSL -o stripe.tgz "https://github.com/stripe/stripe-cli/releases/download/v${VERSION}/stripe_${VERSION}_linux_x86_64.tar.gz"
+          echo "${SHA256}  stripe.tgz" | sha256sum -c -
+          tar -xzf stripe.tgz stripe
+          echo "$PWD" >> "$GITHUB_PATH"
+      # The Prices by lookup key, created once on the CI account; the script
+      # prints their ids, which stay out of the log.
+      - name: CI account prices
+        if: env.HAS_KEY == 'true'
+        working-directory: .
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+        run: |
+          set +x
+          python3 scripts/billing_stripe_setup.py > /dev/null
+      - name: Forward the account's events
+        if: env.HAS_KEY == 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          STRIPE_API_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+        run: |
+          set +x
+          secret=$(stripe listen --print-secret)
+          echo "::add-mask::${secret}"
+          echo "STRIPE_FORWARD_SECRET=${secret}" >> "$GITHUB_ENV"
+          # The listener's log names Stripe objects: kept on the runner.
+          nohup stripe listen --forward-to "http://127.0.0.1:${BILLING_WEBHOOK_PORT}/webhooks/stripe" \
+            > stripe-listen.log 2>&1 &
+          for _ in $(seq 1 30); do
+            grep -q "Ready!" stripe-listen.log && exit 0
+            sleep 1
+          done
+          echo "stripe listen did not start"
+          exit 1
+      - name: Clock suite
+        if: env.HAS_KEY == 'true'
+        env:
+          STRIPE_TEST_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+        run: |
+          set +x
+          cargo test -p common --test stripe_clock -- --test-threads=1
+
+  # A pull request touching billing fails while main's newest nightly is red.
+  nightly-gate:
+    name: Billing nightly gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: The newest nightly on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          last=$(gh run list -R "$REPO" --workflow billing-stripe.yml --branch main \
+            --event schedule --status completed --limit 1 --json conclusion -q '.[0].conclusion // "none"')
+          echo "newest nightly: ${last}"
+          if [ "$last" = "failure" ]; then
+            echo "::error::The newest nightly billing run on main failed; fix it before merging billing changes."
+            exit 1
+          fi
+
+  leaks-nightly:
+    name: Leak check (whole tree)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keys, ids and listed names
+        env:
+          BILLING_DENYLIST_SHA256: ${{ secrets.BILLING_DENYLIST_SHA256 }}
+        run: python3 .github/scripts/secret_literals.py
+
+  nightly-issue:
+    name: Report a red nightly
+    needs: [stripe-mock, stripe-clock, leaks-nightly]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create -R "$REPO" --title "Nightly billing checks failed" \
+            --body "The nightly billing run on main failed: ${RUN_URL}. Billing pull requests fail their nightly gate until a nightly passes."

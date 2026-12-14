@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::billing::compose::RelaySide;
 use crate::billing::store::{row_to_item, Memory};
 use crate::billing::stripe::{test_key, Client, Fake, Method, Response};
 use crate::billing::types::{BillingFlags, BillingRow, Interval, RelayState as R, State};
@@ -248,7 +249,7 @@ async fn the_row_is_indexed_under_its_paying_team() {
         !item.contains_key("gsi1pk"),
         "no team yet: not in the index"
     );
-    link_to_team(&t, "i1", "TEAM#acme", "USER#dana", true, now)
+    link_to_team(&t, &NoEffects, "i1", "TEAM#acme", "USER#dana", true, now)
         .await
         .unwrap();
     let item = t.item("HYBRID#i1", "RELAYBILL").unwrap();
@@ -269,7 +270,7 @@ async fn the_row_is_indexed_under_its_paying_team() {
 async fn team_moves_take_the_relay_along() {
     let t = Memory::new();
     let now = at(T0);
-    link_to_team(&t, "i1", "TEAM#acme", "USER#dana", true, now)
+    link_to_team(&t, &NoEffects, "i1", "TEAM#acme", "USER#dana", true, now)
         .await
         .unwrap();
     let fx = RelayBilling {
@@ -279,14 +280,20 @@ async fn team_moves_take_the_relay_along() {
     fx.relay_state("i1", R::PastDue).await.unwrap();
 
     // Restricted: still working.
-    set_state(&t, "i1", R::PastDue, now).await.unwrap();
+    set_state(&t, &NoEffects, "i1", R::PastDue, now)
+        .await
+        .unwrap();
     let row = get(&t, "i1").await.unwrap().unwrap();
     assert_eq!(row.state, R::PastDue);
     assert!(relay_allowed(effective_state(&row, now)));
     // Paid again: included.
-    set_state(&t, "i1", R::Included, now).await.unwrap();
+    set_state(&t, &NoEffects, "i1", R::Included, now)
+        .await
+        .unwrap();
     // Team ends: 30 days of grace, then stopped.
-    set_state(&t, "i1", R::Grace, now).await.unwrap();
+    set_state(&t, &NoEffects, "i1", R::Grace, now)
+        .await
+        .unwrap();
     let row = get(&t, "i1").await.unwrap().unwrap();
     assert_eq!(row.state, R::Grace);
     assert_eq!(row.grace_until.as_deref(), Some("2027-01-11T10:00:00Z"));
@@ -299,15 +306,19 @@ async fn kept_installs_stay_paid_when_team_ends() {
     let t = Memory::new();
     let now = at(T0);
     for i in ["i1", "i2"] {
-        link_to_team(&t, i, "TEAM#acme", "USER#dana", true, now)
+        link_to_team(&t, &NoEffects, i, "TEAM#acme", "USER#dana", true, now)
             .await
             .unwrap();
     }
     mark_kept(&t, "TEAM#acme", &["i1".into()], now)
         .await
         .unwrap();
-    set_state(&t, "i1", R::Grace, now).await.unwrap();
-    set_state(&t, "i2", R::Grace, now).await.unwrap();
+    set_state(&t, &NoEffects, "i1", R::Grace, now)
+        .await
+        .unwrap();
+    set_state(&t, &NoEffects, "i2", R::Grace, now)
+        .await
+        .unwrap();
     assert_eq!(get(&t, "i1").await.unwrap().unwrap().state, R::Paid);
     assert_eq!(get(&t, "i2").await.unwrap().unwrap().state, R::Grace);
 }
@@ -320,7 +331,7 @@ async fn grandfathered_installs_never_move() {
     row.billing_team = Some("TEAM#acme".into());
     t.put(row.to_item(), Cond::Absent).await.unwrap();
     for s in [R::PastDue, R::Grace, R::Stopped, R::Included] {
-        set_state(&t, "i1", s, now).await.unwrap();
+        set_state(&t, &NoEffects, "i1", s, now).await.unwrap();
         assert_eq!(
             get(&t, "i1").await.unwrap().unwrap().state,
             R::Grandfathered
@@ -480,14 +491,14 @@ async fn the_sweep_writes_down_time_and_follows_relay_only_subscriptions() {
     )
     .await
     .unwrap();
-    let r = sweep(&t, now).await;
+    let r = sweep(&t, &NoEffects, now).await;
     assert_eq!(r.errors, 0);
     assert_eq!(get(&t, "free").await.unwrap().unwrap().state, R::Stopped);
     let p = get(&t, "paid").await.unwrap().unwrap();
     assert_eq!(p.state, R::PastDue);
     assert!(relay_allowed(effective_state(&p, now)));
     // 44 days unpaid: grace.
-    sweep(&t, now + Duration::days(RELAY_UNPAID_DAYS)).await;
+    sweep(&t, &NoEffects, now + Duration::days(RELAY_UNPAID_DAYS)).await;
     assert_eq!(get(&t, "paid").await.unwrap().unwrap().state, R::Grace);
 }
 
@@ -495,7 +506,7 @@ async fn the_sweep_writes_down_time_and_follows_relay_only_subscriptions() {
 async fn a_relay_checkout_settles_once_the_item_is_paid() {
     let t = Memory::new();
     let now = at(T0);
-    link_to_team(&t, "i1", "TEAM#acme", "USER#dana", false, now)
+    link_to_team(&t, &NoEffects, "i1", "TEAM#acme", "USER#dana", false, now)
         .await
         .unwrap();
     t.put(
@@ -504,7 +515,10 @@ async fn a_relay_checkout_settles_once_the_item_is_paid() {
     )
     .await
     .unwrap();
-    let r = settle_checkout(&t, "i1", now).await.unwrap().unwrap();
+    let r = settle_checkout(&t, &NoEffects, "i1", now)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(r.checkout_pending);
     t.put(
         row_to_item(&team_row(State::Free, Some("active"), 1, false)),
@@ -512,7 +526,10 @@ async fn a_relay_checkout_settles_once_the_item_is_paid() {
     )
     .await
     .unwrap();
-    let r = settle_checkout(&t, "i1", now).await.unwrap().unwrap();
+    let r = settle_checkout(&t, &NoEffects, "i1", now)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(r.state, R::Paid);
     assert!(!r.checkout_pending);
 }
@@ -557,6 +574,7 @@ async fn adding_an_install_to_an_existing_relay_subscription_is_charged_now() {
         Interval::Month,
         "i1",
         None,
+        None,
         "key-1",
     )
     .await
@@ -595,6 +613,7 @@ async fn a_relay_only_subscription_checks_the_total_first() {
         Interval::Month,
         "i1",
         Some(1900),
+        None,
         "key-2",
     )
     .await
@@ -623,6 +642,7 @@ async fn a_relay_only_subscription_checks_the_total_first() {
         Interval::Month,
         "i1",
         Some(2069),
+        None,
         "key-3",
     )
     .await
@@ -658,4 +678,52 @@ fn status_names_the_team_only_once_linked_and_dates_the_address() {
     linked.billing_team = Some("TEAM#acme".into());
     let s = status_view("i1", Some(&linked), Some("Acme"), now);
     assert_eq!(s.billing_team_name.as_deref(), Some("Acme"));
+}
+
+#[tokio::test]
+async fn relay_emails_go_once_to_the_install_admins_and_only_once_enforced() {
+    use crate::billing::effects::Recording;
+    use crate::billing::types::{FLAGS_PK, FLAGS_SK};
+    let now = at(T0);
+    let run = |enforced: bool| async move {
+        let t = Memory::new();
+        let mut flags = serde_json::to_value(BillingFlags {
+            enforced,
+            ..BillingFlags::default()
+        })
+        .unwrap();
+        flags["pk"] = json!(FLAGS_PK);
+        flags["sk"] = json!(FLAGS_SK);
+        t.put(flags.as_object().unwrap().clone(), Cond::Any)
+            .await
+            .unwrap();
+        on_billed_call(
+            &t,
+            "i1",
+            "d1.cloudfront.net",
+            &[],
+            &BillingFlags::default(),
+            now,
+        )
+        .await
+        .unwrap();
+        let fx = Recording::new();
+        sweep(&t, &fx, now + Duration::days(24)).await;
+        sweep(&t, &fx, now + Duration::days(25)).await;
+        sweep(&t, &fx, now + Duration::days(31)).await;
+        sweep(&t, &fx, now + Duration::days(32)).await;
+        fx.calls()
+            .into_iter()
+            .filter_map(|c| c.strip_prefix("send:").map(str::to_string))
+            .map(|c| c.split('|').take(2).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        run(true).await,
+        vec![
+            "relay_billing_needed|HYBRID#i1".to_string(),
+            "relay_stopped|HYBRID#i1".to_string()
+        ]
+    );
+    assert!(run(false).await.is_empty(), "nothing before go-live");
 }

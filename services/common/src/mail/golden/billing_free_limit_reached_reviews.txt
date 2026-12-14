@@ -1,0 +1,16 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Acme reached the Free plan's 100 reviews
+
+Acme reached the Free plan's 100 reviews
+
+New pull requests aren't reviewed until Jan 1, 2027 (00:00 UTC). Each gets a neutral "Review skipped" check, which never blocks a merge.
+
+On Team, everything waiting starts right away.
+
+Upgrade to Team: https://app.coderhelm.com/settings/billing/upgrade/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

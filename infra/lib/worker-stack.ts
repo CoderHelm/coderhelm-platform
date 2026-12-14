@@ -248,6 +248,18 @@ export class WorkerStack extends cdk.Stack {
         },
       }),
     );
+    // A hosted team's model key saved before sealing is sealed on its first
+    // read (services/common/src/model_key_seal.rs). Only that purpose; keys
+    // are far under KMS's direct 4 KB, so no data key is needed.
+    this.workerFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["kms:Encrypt"],
+        resources: [props.secretsKey.keyArn],
+        conditions: {
+          StringEquals: { "kms:EncryptionContext:purpose": "model_key" },
+        },
+      }),
+    );
     props.infraTable.grantReadWriteData(this.workerFunction);
     props.billingTable.grantReadWriteData(this.workerFunction);
     props.tracesTable.grantReadWriteData(this.workerFunction);

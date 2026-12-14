@@ -17,15 +17,21 @@
 //! anyone before then.
 
 pub mod api;
+pub mod compose;
 pub mod config;
+pub mod counter;
 pub mod decline;
 pub mod derive;
 pub mod effects;
 pub mod entitlements;
 pub mod events;
+pub mod gate;
+pub mod mail;
 pub mod notices;
+pub mod plan_effects;
 pub mod reconcile;
 pub mod relay;
+pub mod routes;
 pub mod store;
 pub mod stripe;
 pub mod sweep;

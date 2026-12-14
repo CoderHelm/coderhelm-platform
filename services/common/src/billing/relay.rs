@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use super::api::RelayStatus;
 use super::derive::parse_time;
-use super::effects::Template;
+use super::effects::{BillingEffects, NoEffects, Template};
 use super::notices;
 use super::store::{self, Cond, Item, StoreError, Table};
 use super::stripe::{IdemKey, Params, StripeError};
@@ -578,6 +578,7 @@ pub fn apply(row: &mut RelayBill, state: RelayState, now: DateTime<Utc>) -> bool
 /// (`relay_stopped`, `relay_restored`).
 pub async fn set_state(
     t: &dyn Table,
+    fx: &dyn BillingEffects,
     install: &str,
     state: RelayState,
     now: DateTime<Utc>,
@@ -589,7 +590,7 @@ pub async fn set_state(
     })
     .await?;
     if let (Some(from), Some(row)) = (from, row.as_ref()) {
-        notify_move(t, row, from, now).await;
+        notify_move(t, fx, row, from, now).await;
     }
     Ok(row)
 }
@@ -600,9 +601,15 @@ pub struct RelayBilling {
     pub table: Arc<dyn Table>,
 }
 
-impl RelayBilling {
-    pub async fn relay_state(&self, install: &str, state: RelayState) -> Result<(), String> {
-        set_state(self.table.as_ref(), install, state, Utc::now())
+#[async_trait::async_trait]
+impl super::compose::RelaySide for RelayBilling {
+    async fn relay_state(&self, install: &str, state: RelayState) -> Result<(), String> {
+        // The emails a move sends go through the running deployment's
+        // effects (none in a process without billing).
+        let fx: Arc<dyn BillingEffects> = super::runtime()
+            .map(|rt| rt.effects())
+            .unwrap_or_else(|| Arc::new(NoEffects));
+        set_state(self.table.as_ref(), fx.as_ref(), install, state, Utc::now())
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -655,10 +662,13 @@ pub fn email_to(row: &RelayBill) -> String {
 
 /// Sends one relay email once (its `NOTICE#` marker under the recipient),
 /// only once billing is enforced. Never fails the caller.
-pub async fn notify(t: &dyn Table, row: &RelayBill, template: Template, key: &str) {
-    let Some(rt) = super::runtime() else {
-        return;
-    };
+pub async fn notify(
+    t: &dyn Table,
+    fx: &dyn BillingEffects,
+    row: &RelayBill,
+    template: Template,
+    key: &str,
+) {
     if !store::get_flags(t).await.unwrap_or_default().enforced {
         return;
     }
@@ -669,7 +679,7 @@ pub async fn notify(t: &dyn Table, row: &RelayBill, template: Template, key: &st
         Ok(notices::Claim::Claimed) => {}
         _ => return,
     }
-    match rt.effects().send(template, &to, &key).await {
+    match fx.send(template, &to, &key).await {
         Ok(()) => {
             let _ = notices::mark_sent(t, &to, template.as_str(), &key, now).await;
         }
@@ -680,16 +690,22 @@ pub async fn notify(t: &dyn Table, row: &RelayBill, template: Template, key: &st
     }
 }
 
-async fn notify_move(t: &dyn Table, row: &RelayBill, from: RelayState, now: DateTime<Utc>) {
+async fn notify_move(
+    t: &dyn Table,
+    fx: &dyn BillingEffects,
+    row: &RelayBill,
+    from: RelayState,
+    now: DateTime<Utc>,
+) {
     let to = row.state;
     if from == to {
         return;
     }
     let stamp = row.updated_at.clone().unwrap_or_else(|| fmt(now));
     if to == RelayState::Stopped {
-        notify(t, row, Template::RelayStopped, &stamp).await;
+        notify(t, fx, row, Template::RelayStopped, &stamp).await;
     } else if from == RelayState::Stopped && matches!(to, RelayState::Paid | RelayState::Included) {
-        notify(t, row, Template::RelayRestored, &stamp).await;
+        notify(t, fx, row, Template::RelayRestored, &stamp).await;
     }
 }
 
@@ -843,6 +859,7 @@ pub fn team_includes(state: State) -> bool {
 /// records the team for a relay checkout about to start (`checkout_pending`).
 pub async fn link_to_team(
     t: &dyn Table,
+    fx: &dyn BillingEffects,
     install: &str,
     team: &str,
     by: &str,
@@ -875,9 +892,9 @@ pub async fn link_to_team(
     .await?
     .ok_or(StoreError::Other("relay row vanished".into()))?;
     if let Some(from) = from {
-        notify_move(t, &row, from, now).await;
+        notify_move(t, fx, &row, from, now).await;
     }
-    notify(t, &row, Template::RelayLinked, &fmt(now)).await;
+    notify(t, fx, &row, Template::RelayLinked, &fmt(now)).await;
     Ok(row)
 }
 
@@ -893,6 +910,7 @@ pub fn checkout_paid(team: &BillingRow) -> bool {
 /// Settles pending checkouts of one install against its team's row.
 pub async fn settle_checkout(
     t: &dyn Table,
+    fx: &dyn BillingEffects,
     install: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<RelayBill>, StoreError> {
@@ -909,10 +927,10 @@ pub async fn settle_checkout(
         return Ok(Some(row));
     };
     if team_includes(team_row.state) {
-        return set_state(t, install, RelayState::Included, now).await;
+        return set_state(t, fx, install, RelayState::Included, now).await;
     }
     if checkout_paid(&team_row) {
-        return set_state(t, install, RelayState::Paid, now).await;
+        return set_state(t, fx, install, RelayState::Paid, now).await;
     }
     Ok(Some(row))
 }
@@ -958,6 +976,7 @@ pub async fn charge_install(
     interval: Interval,
     install: &str,
     expected_total: Option<i64>,
+    payment_method: Option<&str>,
     client_key: &str,
 ) -> Result<RelayCharge, StripeError> {
     let team_id = team.team_id.clone();
@@ -1042,6 +1061,24 @@ pub async fn charge_install(
             }
             return Ok(RelayCharge::TotalChanged { total: due });
         }
+    }
+    // A saved card: the total is right, so it is charged now.
+    if let (Some(pm), Some(invoice)) = (
+        payment_method,
+        v.pointer("/latest_invoice/id").and_then(Value::as_str),
+    ) {
+        let p = Params::new().add("invoice", invoice);
+        let key = IdemKey::client("relay_subscribe_pay", &team_id, client_key, &p);
+        return match c.pay_invoice(invoice, Some(pm), key).await {
+            Ok(_) => Ok(RelayCharge::Paid),
+            Err(e) if e.code() == Some("invoice_already_paid") => Ok(RelayCharge::Paid),
+            Err(e) if e.code() == Some("invoice_payment_intent_requires_action") => {
+                Ok(RelayCharge::Confirm {
+                    client_secret: secret_of(&v).unwrap_or_default(),
+                })
+            }
+            Err(e) => Err(e),
+        };
     }
     let status = v.get("status").and_then(Value::as_str).unwrap_or_default();
     Ok(match (status, secret_of(&v)) {
@@ -1147,7 +1184,7 @@ pub struct RelaySweep {
 /// 23 of the free month, settles pending checkouts, and follows relay-only
 /// subscriptions (a Free team paying for installs): unpaid moves its
 /// installs to `past_due`, canceled to grace.
-pub async fn sweep(t: &dyn Table, now: DateTime<Utc>) -> RelaySweep {
+pub async fn sweep(t: &dyn Table, fx: &dyn BillingEffects, now: DateTime<Utc>) -> RelaySweep {
     let mut out = RelaySweep::default();
     let items = match t.scan_sk(RELAYBILL_SK).await {
         Ok(i) => i,
@@ -1175,6 +1212,7 @@ pub async fn sweep(t: &dyn Table, now: DateTime<Utc>) -> RelaySweep {
             {
                 notify(
                     t,
+                    fx,
                     &row,
                     Template::RelayBillingNeeded,
                     row.free_until.as_deref().unwrap_or(""),
@@ -1184,7 +1222,7 @@ pub async fn sweep(t: &dyn Table, now: DateTime<Utc>) -> RelaySweep {
         }
         let mut target = effective_state(&row, now);
         if row.checkout_pending {
-            if settle_checkout(t, &install, now).await.is_err() {
+            if settle_checkout(t, fx, &install, now).await.is_err() {
                 out.errors += 1;
             }
             continue;
@@ -1233,7 +1271,7 @@ pub async fn sweep(t: &dyn Table, now: DateTime<Utc>) -> RelaySweep {
                     })
                     .await
                 }
-                _ => set_state(t, &install, target, now).await,
+                _ => set_state(t, fx, &install, target, now).await,
             };
             if r.is_ok() {
                 out.moved += 1;

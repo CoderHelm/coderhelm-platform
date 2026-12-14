@@ -248,7 +248,7 @@ pub fn settings_view(
         .rev()
         .take(10)
         .map(
-            |b| json!({ "started": b.started, "ended": b.ended, "state": b.state, "usd": b.usd() }),
+            |b| json!({ "started": b.started, "ended": b.ended, "state": b.state, "tokens": b.tokens }),
         )
         .collect();
     json!({
@@ -256,8 +256,8 @@ pub fn settings_view(
         "defaults": { "quiet_minutes": d.quiet_minutes, "every_hours": d.every_hours },
         "week": {
             "builds": builds,
-            "each_usd": (each * 100.0).round() / 100.0,
-            "total_usd": (total * 100.0).round() / 100.0,
+            "each_tokens": each,
+            "total_tokens": total,
         },
         "recent": recent,
         "held": if s.held_until > now { s.held.clone() } else { String::new() },

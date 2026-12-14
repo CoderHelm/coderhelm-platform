@@ -219,7 +219,9 @@ pub enum Step {
     More,
 }
 
-/// The agent loop, held to `budget_usd` of model spend and `deadline`. The
+/// The agent loop, held to `budget_tokens` of model tokens (new input plus
+/// output) and `deadline`; it returns the tokens it used, counted the same
+/// way, and their dollar cost for the team's records. The
 /// conversation (`convo`, Messages API `{role, content}` entries) is the
 /// run's own: a step appends to it, and the next step goes on from it.
 #[async_trait::async_trait]
@@ -231,7 +233,7 @@ pub trait Agent: Send + Sync {
         system: &str,
         tools: &[ToolDef],
         exec: &dyn ToolExec,
-        budget_usd: f64,
+        budget_tokens: u64,
         deadline: Instant,
         convo: &mut Vec<Value>,
     ) -> Result<(Step, u64, f64), String>;
@@ -553,8 +555,7 @@ pub fn tools(s: &Schedule, granted: &[Granted]) -> Vec<ToolDef> {
             &format!(
                 "One read-only Athena query (SELECT, WITH, SHOW or DESCRIBE) through the team's \
                  AWS reader role, in workgroup {}. Queries run one at a time; this run may scan \
-                 {} GB in all. Returns rows as tab-separated lines and a 'Scanned N GB (about \
-                 $X)' line.",
+                 {} GB in all. Returns rows as tab-separated lines and a 'Scanned N GB' line.",
                 a.workgroup, a.max_gb
             ),
             json!({"type":"object","properties":{
@@ -1135,11 +1136,7 @@ impl Exec<'_> {
             Ok(r) => {
                 *self.athena_bytes.lock().unwrap() += r.scanned_bytes;
                 let gb = r.scanned_bytes as f64 / 1e9;
-                Ok(format!(
-                    "{}\nScanned {gb:.2} GB (about ${:.2})",
-                    r.text,
-                    gb * 5.0 / 1000.0
-                ))
+                Ok(format!("{}\nScanned {gb:.2} GB", r.text))
             }
             Err(AwsError::Access(e)) => {
                 self.aws_refusal(ATHENA_TOOL, &grant.account, &e).await;
@@ -1815,6 +1812,14 @@ async fn resume(deps: &Deps<'_>, msg: &SkillRunMessage) -> Option<RunEntry> {
     Some(step(deps, team, saved, skill, step_end, deadline).await)
 }
 
+/// Why a run stopped at its model budget.
+fn budget_used(s: &Schedule) -> String {
+    format!(
+        "The run used its model budget ({}) before it finished.",
+        crate::token_limits::tokens_text(s.budget.max_tokens)
+    )
+}
+
 /// One worker step of the agent: it ends the run, or saves it and sends the
 /// next step.
 async fn step(
@@ -1840,14 +1845,11 @@ async fn step(
         finish(deps, team, &s, &mut e, &why).await;
         return e;
     }
-    let left_usd = s.budget.max_usd - e.cost_usd;
-    if left_usd <= 0.0 {
+    let left_tokens = s.budget.max_tokens.saturating_sub(e.tokens);
+    if left_tokens == 0 {
         stop_sessions(deps, &sessions).await;
         e.status = "failed".into();
-        let why = format!(
-            "The run used its model budget (${:.2}) before it finished.",
-            s.budget.max_usd
-        );
+        let why = budget_used(&s);
         e.summary = why.clone();
         finish(deps, team, &s, &mut e, &why).await;
         return e;
@@ -1878,7 +1880,7 @@ async fn step(
             &saved.system,
             &tools(&s, &saved.granted),
             &exec,
-            left_usd,
+            left_tokens,
             deadline,
             &mut convo,
         )
@@ -1897,11 +1899,8 @@ async fn step(
         Err(why) => {
             stop_sessions(deps, &sessions).await;
             e.status = "failed".into();
-            let why = if why.contains("model spend") {
-                format!(
-                    "The run used its model budget (${:.2}) before it finished.",
-                    s.budget.max_usd
-                )
+            let why = if why.contains("model spend") || why.contains("model tokens") {
+                budget_used(&s)
             } else {
                 format!("The agent stopped: {}", first_line(&why))
             };

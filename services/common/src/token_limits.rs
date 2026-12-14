@@ -265,6 +265,17 @@ pub async fn load_month_usage(
     Ok(UsageTotals::from_item(out.item()))
 }
 
+/// "1.5M tokens", "840K tokens", "1 token": how model use reads to a person
+/// everywhere but Settings, Budget (which keeps dollars). The dashboard's
+/// `tokenCount` says the same.
+pub fn tokens_text(n: u64) -> String {
+    if n == 1 {
+        "1 token".into()
+    } else {
+        format!("{} tokens", short_tokens(n))
+    }
+}
+
 /// "1.5M", "250K", "900": short token counts for messages.
 pub fn short_tokens(n: u64) -> String {
     if n >= 1_000_000 {
@@ -514,6 +525,16 @@ impl crate::usage::LimitCheck for DynamoLimitCheck {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn model_use_reads_as_tokens() {
+        assert_eq!(tokens_text(1), "1 token");
+        assert_eq!(tokens_text(900), "900 tokens");
+        assert_eq!(tokens_text(840_000), "840K tokens");
+        assert_eq!(tokens_text(1_200_000), "1.2M tokens");
+        assert_eq!(tokens_text(3_000_000), "3M tokens");
+    }
+
     use super::*;
 
     fn item(fields: &[(&str, AttributeValue)]) -> Item {

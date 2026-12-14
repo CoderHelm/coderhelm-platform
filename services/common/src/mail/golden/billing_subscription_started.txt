@@ -1,0 +1,18 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: You're on CoderHelm Team
+
+You're on CoderHelm Team
+
+Acme is on Team from today: unlimited repositories, runs and reviews. We charged $107.79 to Visa ending 4242.
+
+Plan: Team, monthly
+Next charge: $99.00 plus tax on Jan 12, 2027
+Invoice: CH-0042-0007
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

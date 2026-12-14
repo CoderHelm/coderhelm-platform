@@ -160,20 +160,22 @@ fn a_rebuild_redoes_only_the_repositories_that_moved() {
 }
 
 #[test]
-fn what_each_rebuild_cost_is_kept_for_the_week() {
+fn what_each_rebuild_used_is_kept_for_the_week() {
     let now = 10 * 86_400;
     let mut st = am::queue_next(None, now - 2 * HOUR, "b1").unwrap();
     st.state = "building".into();
-    st = am::add_spend(Some(&st), "b1", 1.25).unwrap();
-    st = am::add_spend(Some(&st), "b1", 0.5).unwrap();
+    st = am::add_spend(Some(&st), "b1", 1.25, 300_000).unwrap();
+    st = am::add_spend(Some(&st), "b1", 0.5, 120_000).unwrap();
     // Another build's spend never lands on this one.
-    assert!(am::add_spend(Some(&st), "b9", 3.0).is_none());
+    assert!(am::add_spend(Some(&st), "b9", 3.0, 9_000).is_none());
     st = am::finished(Some(&st), "b1", 3, "", now - HOUR).unwrap();
     assert_eq!(st.history.len(), 1);
     assert_eq!(st.history[0].usd(), 1.75);
-    assert_eq!(st.spent_micros, 0);
+    assert_eq!(st.history[0].tokens, 420_000);
+    assert_eq!((st.spent_micros, st.spent_tokens), (0, 0));
+    // The week is told in tokens: dollars stay on Settings, Budget.
     let (builds, each, total) = am::week_of(&st.history, now);
-    assert_eq!((builds, each, total), (1, 1.75, 1.75));
+    assert_eq!((builds, each, total), (1, 420_000, 420_000));
     // A week later it has left the week.
     assert_eq!(am::week_of(&st.history, now + 8 * 86_400).0, 0);
 }
@@ -220,7 +222,16 @@ impl LimitCheck for Check {
 fn spend(pairs: &[(&str, f64)]) -> BTreeMap<String, Spend> {
     pairs
         .iter()
-        .map(|(f, u)| (f.to_string(), Spend { usd: *u, calls: 10 }))
+        .map(|(f, u)| {
+            (
+                f.to_string(),
+                Spend {
+                    usd: *u,
+                    calls: 10,
+                    tokens: 0,
+                },
+            )
+        })
         .collect()
 }
 

@@ -1,0 +1,13 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: CoderHelm Team pauses in 2 days
+
+CoderHelm Team pauses in 2 days
+
+Unless the $107.79 invoice is paid by Dec 26, 2026, Acme moves to the Free plan's limits. Nothing is deleted.
+
+Pay now: https://app.coderhelm.com/settings/billing/?pay=in_TEST_0007
+
+--
+You get this because you manage billing for Acme on CoderHelm, or you're one of its admins.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

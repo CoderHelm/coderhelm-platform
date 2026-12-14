@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Your bank wants to confirm a CoderHelm payment
+
+Your bank wants to confirm a CoderHelm payment
+
+Confirm the $107.79 payment so Team keeps running for Acme.
+
+Banks ask for this now and then. It takes a moment in your bank's app or with a code they send you.
+
+Confirm payment: https://app.coderhelm.com/settings/billing/?confirm=in_TEST_0007
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

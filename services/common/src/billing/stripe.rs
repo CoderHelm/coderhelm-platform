@@ -31,6 +31,16 @@ const API_BASE: &str = "https://api.stripe.com";
 
 // ── Objects (only the fields billing reads) ────────────────────────────────
 
+/// A field Stripe may send as `null` (its "nullable" fields: metadata,
+/// amounts of some objects): read as the type's default, as a missing one is.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// A field Stripe returns as an id, or as the object when expanded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -66,13 +76,13 @@ macro_rules! has_id {
 pub struct List<T> {
     #[serde(default = "Vec::new")]
     pub data: Vec<T>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recurring {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub interval: String,
 }
 
@@ -81,7 +91,7 @@ pub struct Price {
     pub id: String,
     #[serde(default)]
     pub unit_amount: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub currency: String,
     #[serde(default)]
     pub recurring: Option<Recurring>,
@@ -113,18 +123,18 @@ pub struct PendingUpdate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub customer: String,
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub created: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub cancel_at_period_end: bool,
     #[serde(default)]
     pub cancel_at: Option<i64>,
     #[serde(default)]
     pub canceled_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub items: List<SubscriptionItem>,
     #[serde(default)]
     pub latest_invoice: Option<Expandable<Invoice>>,
@@ -134,7 +144,7 @@ pub struct Subscription {
     pub pending_update: Option<PendingUpdate>,
     #[serde(default)]
     pub pause_collection: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -152,22 +162,22 @@ pub struct SchedulePhase {
     pub start_date: Option<i64>,
     #[serde(default)]
     pub end_date: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub items: Vec<SchedulePhaseItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Schedule {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(default)]
     pub end_behavior: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub phases: Vec<SchedulePhase>,
     #[serde(default)]
     pub subscription: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -187,7 +197,7 @@ pub struct StatusTransitions {
 pub struct SubscriptionDetails {
     #[serde(default)]
     pub subscription: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -208,7 +218,7 @@ pub struct PaymentError {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PaymentIntent {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub status: String,
     #[serde(default)]
     pub last_payment_error: Option<PaymentError>,
@@ -226,7 +236,7 @@ pub struct InvoicePayment {
     pub payment: Option<InvoicePaymentRef>,
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub created: i64,
 }
 
@@ -241,25 +251,25 @@ pub struct Invoice {
     pub number: Option<String>,
     #[serde(default)]
     pub billing_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount_due: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount_paid: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub total: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub currency: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub attempt_count: u64,
     #[serde(default)]
     pub next_payment_attempt: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub created: i64,
     #[serde(default)]
     pub period_start: Option<i64>,
     #[serde(default)]
     pub period_end: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub status_transitions: StatusTransitions,
     #[serde(default)]
     pub parent: Option<InvoiceParent>,
@@ -268,7 +278,7 @@ pub struct Invoice {
     #[serde(default)]
     pub invoice_pdf: Option<String>,
     /// Credit notes issued after payment (refunds included).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub post_payment_credit_notes_amount: i64,
 }
 
@@ -316,13 +326,13 @@ pub struct Wallet {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Card {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub brand: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub last4: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub exp_month: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub exp_year: u32,
     #[serde(default)]
     pub wallet: Option<Wallet>,
@@ -345,7 +355,7 @@ pub struct InvoiceSettings {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaxIdVerification {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub status: String,
 }
 
@@ -354,7 +364,7 @@ pub struct TaxId {
     pub id: String,
     #[serde(rename = "type", default)]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub value: String,
     #[serde(default)]
     pub country: Option<String>,
@@ -387,13 +397,13 @@ pub struct Customer {
     pub name: Option<String>,
     #[serde(default)]
     pub address: Option<StripeAddress>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub invoice_settings: InvoiceSettings,
     #[serde(default)]
     pub tax_ids: Option<List<TaxId>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub metadata: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub deleted: bool,
 }
 
@@ -402,11 +412,11 @@ pub struct Charge {
     pub id: String,
     #[serde(default)]
     pub customer: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount_refunded: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub refunded: bool,
 }
 
@@ -415,9 +425,9 @@ pub struct Dispute {
     pub id: String,
     #[serde(default)]
     pub charge: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub status: String,
 }
 
@@ -426,7 +436,7 @@ pub struct CreditNote {
     pub id: String,
     #[serde(default)]
     pub invoice: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub amount: i64,
 }
 
@@ -1419,6 +1429,30 @@ pub fn test_key() -> SecretKey {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn nullable_fields_sent_as_null_read_as_defaults() {
+        // Stripe sends nullable fields as null (stripe-mock showed it:
+        // `parent.subscription_details.metadata`, amounts, metadata).
+        let inv: Invoice = serde_json::from_value(serde_json::json!({
+            "id": "in_TEST_0001",
+            "amount_due": null,
+            "currency": null,
+            "status_transitions": null,
+            "parent": {"subscription_details": {"metadata": null, "subscription": "sub_TEST_ACME"}},
+        }))
+        .expect("decodes");
+        assert_eq!(inv.amount_due, 0);
+        assert!(inv
+            .parent
+            .and_then(|p| p.subscription_details)
+            .is_some_and(|d| d.metadata.is_empty()));
+        let c: Customer = serde_json::from_value(serde_json::json!({
+            "id": "cus_TEST_ACME", "metadata": null, "invoice_settings": null, "deleted": null,
+        }))
+        .expect("decodes");
+        assert!(c.metadata.is_empty() && !c.deleted);
+    }
 
     struct NoSleep(AtomicUsize);
     #[async_trait::async_trait]

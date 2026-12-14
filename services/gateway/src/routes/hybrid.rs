@@ -3829,6 +3829,30 @@ pub async fn admin_revoke(
     Ok(Json(install.view()))
 }
 
+/// GET /hybrid/billing/status (signed): the install's relay billing
+/// (`routes::hybrid_billing::status`). Never refused.
+pub async fn billing_status(
+    state: State<Arc<AppState>>,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    super::hybrid_billing::status(state, method, uri, headers, body).await
+}
+
+/// POST /hybrid/billing/link-start (signed): a one-hour link and its code
+/// (`routes::hybrid_billing::link_start`).
+pub async fn billing_link_start(
+    state: State<Arc<AppState>>,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    super::hybrid_billing::link_start(state, method, uri, headers, body).await
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -952,14 +952,14 @@ pub async fn run(state: &WorkerState, msg: AppMapMessage) {
     let call = common::usage::with_spend_tally(tally.clone(), step(state, msg, &build, st.turn));
     let result = common::usage::with_feature(common::usage::feature::APP_MAP, call).await;
     // What the step's model calls cost goes on the build, for the App
-    // map's settings (what a rebuild costs).
-    let spent = tally.usd();
-    if spent > 0.0 {
+    // map's settings (the tokens a rebuild uses).
+    let (spent, tokens) = (tally.usd(), tally.tokens());
+    if spent > 0.0 || tokens > 0 {
         let _ = am::update_status(
             &state.dynamo,
             &state.config.settings_table_name,
             &team_id,
-            |cur| am::add_spend(cur, &build, spent),
+            |cur| am::add_spend(cur, &build, spent, tokens),
         )
         .await;
     }

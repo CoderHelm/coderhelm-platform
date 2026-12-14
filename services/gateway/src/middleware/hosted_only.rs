@@ -18,7 +18,9 @@ pub fn hosted_only(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     let admin = path == "/admin" || path.starts_with("/admin/");
     let kept = path == "/admin/sign-in-apps" || path.starts_with("/admin/sign-in-apps/");
-    admin && !kept
+    // Billing is the hosted service's: a self-hosted install has none.
+    let billing = path == "/billing" || path.starts_with("/billing/");
+    (admin && !kept) || billing
 }
 
 /// Answers 404 for the hosted-only paths on a self-hosted install.
@@ -49,6 +51,10 @@ mod tests {
             "/admin/hybrid/summary",
             "/admin/installations/1/release-stale",
             "/admin/",
+            "/admin/billing/teams",
+            "/billing/summary",
+            "/billing/invoices/in_TEST_0001/pay",
+            "/billing",
         ] {
             assert!(hosted_only(p), "{p}");
         }
@@ -59,6 +65,7 @@ mod tests {
             "/support/tickets",
             "/settings/sign-in",
             "/administrators",
+            "/billing-help",
         ] {
             assert!(!hosted_only(p), "{p}");
         }

@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Your card for CoderHelm expires soon
+
+Your card for CoderHelm expires soon
+
+Visa ending 4242 expires at the end of January 2027.
+
+The next charge for Acme is on Jan 12, 2027. Update the card before then so Team keeps running.
+
+Update card: https://app.coderhelm.com/settings/billing/?card=update
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

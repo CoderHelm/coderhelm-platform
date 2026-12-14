@@ -78,6 +78,8 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 md5 = "0.7"
 futures = "0.3"
+# billing: every invoice PDF in one archive
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # mcp_server: a tool call runs through the API router (ServiceExt::oneshot)
 tower = { version = "0.5", features = ["util"] }
 tokio-stream = "0.1"

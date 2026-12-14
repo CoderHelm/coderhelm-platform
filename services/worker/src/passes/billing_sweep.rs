@@ -11,7 +11,9 @@ pub async fn run() -> Option<common::billing::sweep::SweepReport> {
     // The relay's part (task 3): free months and grace that ended, the
     // day-23 reminder, relay checkouts settled, relay-only subscriptions
     // followed.
-    let relay = common::billing::relay::sweep(rec.table.as_ref(), rec.clock.now()).await;
+    let relay =
+        common::billing::relay::sweep(rec.table.as_ref(), rec.effects.as_ref(), rec.clock.now())
+            .await;
     tracing::info!(
         rows = relay.rows,
         moved = relay.moved,

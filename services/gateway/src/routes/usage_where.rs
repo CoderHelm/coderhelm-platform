@@ -823,6 +823,7 @@ mod tests {
                     tw::Spend {
                         usd: *usd,
                         calls: *calls,
+                        tokens: 0,
                     },
                 )
             })

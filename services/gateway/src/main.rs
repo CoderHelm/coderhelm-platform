@@ -118,6 +118,38 @@ async fn main() -> Result<(), Error> {
         reqwest::Client::new(),
     )
     .await;
+    // The Free plan's counters and the plan's side of billing transitions
+    // (hosted only; a self-hosted install installs neither).
+    common::billing::counter::install(dynamo.clone(), &config.analytics_table_name);
+    if !common::billing::self_hosted() {
+        common::billing::set_effects(Arc::new(common::billing::compose::ComposedEffects::new(
+            Arc::new(common::billing::plan_effects::DynamoPlanSide {
+                dynamo: dynamo.clone(),
+                sqs: sqs.clone(),
+                queue_url: config.ticket_queue_url.clone(),
+                repos_table: config.repos_table_name.clone(),
+                settings_table: config.settings_table_name.clone(),
+            }),
+        )));
+        // The billing emails (rendered on the hosted deployment only).
+        common::billing::compose::set_mail(Arc::new(common::billing::mail::BillingMail {
+            dynamo: dynamo.clone(),
+            ses: ses.clone(),
+            main_table: config.table_name.clone(),
+            users_table: config.users_table_name.clone(),
+            settings_table: config.settings_table_name.clone(),
+            from: config.ses_from_address.clone(),
+            install_admins: None,
+        }));
+        // The relay's side: a team's installs move with it (task 3).
+        if let Some(rt) = common::billing::runtime() {
+            common::billing::compose::set_relay(Arc::new(common::billing::relay::RelayBilling {
+                table: rt.table.clone(),
+            }));
+        }
+    }
+    // A hosted team's model key is sealed with the secrets key.
+    common::model_key_seal::set_kms(kms.clone(), &config.secrets_key_id);
     // A model call whose usage can't be written waits on the tickets queue.
     common::usage::set_fallback(Arc::new(common::usage::SqsFallback {
         sqs: sqs.clone(),
@@ -314,11 +346,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         // status kept here, and the link to app.coderhelm.com.
         .route(
             "/system/hybrid/billing",
-            get(routes::hybrid_billing::install_status),
+            get(routes::hybrid_install::relay_billing),
         )
         .route(
             "/system/hybrid/billing/link",
-            post(routes::hybrid_billing::install_link),
+            post(routes::hybrid_install::relay_billing_link),
         )
         // Relay billing on the hosted side: the link page and paying for an
         // install (people who manage billing on the paying team).
@@ -874,6 +906,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/settings/two-attempts",
             get(routes::learning::get_attempts_setting).put(routes::learning::put_attempts_setting),
+        )
+        .route(
+            "/settings/second-reading",
+            get(routes::learning::get_second_reading).put(routes::learning::put_second_reading),
         )
         .route("/releases", get(routes::reviewer::list_releases))
         .route("/releases/send", post(routes::reviewer::send_release))
@@ -1866,6 +1902,118 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/memories/:memory_id",
             delete(routes::memory::delete_memory).put(routes::memory::update_memory),
         )
+        // Billing (hosted only; spec 15.1): billing.view reads, the rest
+        // billing.manage (permissions::CAPABILITIES).
+        .route("/billing/config", get(routes::billing::get_config))
+        .route("/billing/summary", get(routes::billing::get_summary))
+        .route("/billing/usage", get(routes::billing::get_usage))
+        .route("/billing/status", get(routes::billing::get_status))
+        .route("/billing/preview", post(routes::billing::preview))
+        .route("/billing/subscribe", post(routes::billing::subscribe))
+        .route(
+            "/billing/subscribe/confirm",
+            post(routes::billing::subscribe_confirm),
+        )
+        .route(
+            "/billing/subscribe/abandon",
+            post(routes::billing::subscribe_abandon),
+        )
+        .route("/billing/card/setup", post(routes::billing::card_setup))
+        .route("/billing/card/default", post(routes::billing::card_default))
+        .route("/billing/card", delete(routes::billing::card_remove))
+        .route("/billing/invoices", get(routes::billing::list_invoices))
+        .route(
+            "/billing/invoices/archive",
+            post(routes::billing::invoices_archive),
+        )
+        .route("/billing/invoices/:id", get(routes::billing::get_invoice))
+        .route(
+            "/billing/invoices/:id/pay",
+            post(routes::billing::invoice_pay),
+        )
+        .route(
+            "/billing/invoices/:id/pay-intent",
+            post(routes::billing::invoice_pay_intent),
+        )
+        .route(
+            "/billing/invoices/:id/send",
+            post(routes::billing::invoice_send),
+        )
+        .route(
+            "/billing/restore/preview",
+            post(routes::billing::restore_preview),
+        )
+        .route("/billing/details", put(routes::billing::put_details))
+        .route("/billing/tax-ids", post(routes::billing::add_tax_id))
+        .route(
+            "/billing/tax-ids/:id",
+            delete(routes::billing::remove_tax_id),
+        )
+        .route("/billing/cancel", post(routes::billing::cancel))
+        .route("/billing/resume", post(routes::billing::resume))
+        .route("/billing/interval", post(routes::billing::change_interval))
+        .route(
+            "/billing/interval/preview",
+            post(routes::billing::interval_preview),
+        )
+        .route(
+            "/billing/interval/scheduled",
+            delete(routes::billing::unschedule_interval),
+        )
+        .route("/billing/stop", post(routes::billing::stop))
+        .route(
+            "/billing/refund-request",
+            post(routes::billing::refund_request),
+        )
+        // Staff billing tools (platform admins; spec 15.3).
+        .route(
+            "/admin/billing/teams",
+            get(routes::billing_admin::list_teams),
+        )
+        .route(
+            "/admin/billing/teams/:team/internal",
+            post(routes::billing_admin::set_internal),
+        )
+        .route(
+            "/admin/billing/teams/:team/refund",
+            post(routes::billing_admin::refund),
+        )
+        .route(
+            "/admin/billing/teams/:team/cancel-now",
+            post(routes::billing_admin::cancel_now),
+        )
+        .route(
+            "/admin/billing/teams/:team/coupon",
+            post(routes::billing_admin::coupon),
+        )
+        .route(
+            "/admin/billing/teams/:team/clear-dispute",
+            post(routes::billing_admin::clear_dispute),
+        )
+        .route(
+            "/admin/billing/teams/:team/reconcile",
+            post(routes::billing_admin::reconcile_team),
+        )
+        .route(
+            "/admin/billing/teams/:team/reissue",
+            post(routes::billing_admin::reissue),
+        )
+        .route(
+            "/admin/billing/installs/:install",
+            post(routes::billing_admin::install_state),
+        )
+        .route(
+            "/admin/billing/teams/:team/tax-exempt",
+            post(routes::billing_admin::tax_exempt),
+        )
+        .route(
+            "/admin/billing/teams/:team/tax-hold-override",
+            post(routes::billing_admin::tax_hold_override),
+        )
+        .route(
+            "/admin/billing/teams/:team/restore-from-payment",
+            post(routes::billing_admin::restore_from_payment),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::auth::require_auth,
@@ -2205,10 +2353,10 @@ fn hybrid_routes() -> Router<Arc<AppState>> {
         .route("/github/token", post(routes::hybrid::github_token))
         // Relay billing: the install's status and its link to the team that
         // pays (routes::hybrid_billing). Never refused.
-        .route("/billing/status", get(routes::hybrid_billing::status))
+        .route("/billing/status", get(routes::hybrid::billing_status))
         .route(
             "/billing/link-start",
-            post(routes::hybrid_billing::link_start),
+            post(routes::hybrid::billing_link_start),
         )
         // GitHub sign-in on an install through CoderHelm's GitHub App: this
         // side carries the trip, the install decides who signs in

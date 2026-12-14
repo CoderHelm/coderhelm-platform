@@ -757,7 +757,7 @@ mod tests {
         assert!(v["error"]
             .as_str()
             .unwrap()
-            .starts_with("Ticket approaches reached its daily limit ($5.00)"));
+            .starts_with("Ticket approaches reached its daily limit and"));
         assert!(common::token_watch::pausable(
             common::usage::feature::APPROACH
         ));

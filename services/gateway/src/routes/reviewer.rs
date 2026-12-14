@@ -1308,6 +1308,10 @@ pub struct ReviewSession {
     /// from before it was kept.
     #[schema(example = 0.84)]
     pub cost_usd: Option<f64>,
+    /// New input plus output tokens of the review's model calls: what the
+    /// session page shows. Null on sessions from before they were kept.
+    #[schema(example = 84000)]
+    pub tokens: Option<u64>,
     /// This session read one part of a large pull request and the review
     /// goes on in a new session; the verdict comes with the last part.
     #[schema(example = false)]
@@ -1428,6 +1432,7 @@ fn session_of(
         review_sk: common::review_session::review_sk_of(item),
         verification: verification_of(item),
         cost_usd: common::review_session::cost_usd_of(item),
+        tokens: common::review_session::tokens_of(item),
         goes_on: common::review_session::goes_on_of(item),
     })
 }
@@ -1889,6 +1894,7 @@ mod tests {
         // Older sessions: null, never missing, and not a part.
         assert!(old["verification"].is_null());
         assert!(old["cost_usd"].is_null());
+        assert!(old["tokens"].is_null());
         assert_eq!(old["goes_on"], false);
 
         let mut it = session_item("t", "done", 2_000);
@@ -1908,6 +1914,7 @@ mod tests {
             }),
         );
         it.insert(rs::COST_MICRO_USD.into(), attr_n(840_000));
+        it.insert(rs::TOKENS.into(), attr_n(84_000));
         it.insert(rs::GOES_ON.into(), AttributeValue::Bool(true));
         let s = serde_json::to_value(session_of(&it, "t", 9_999).unwrap()).unwrap();
         assert_eq!(s["verification"]["outcome"], "incomplete");
@@ -1921,6 +1928,7 @@ mod tests {
             "e2e/a.spec.ts: runs against a preview"
         );
         assert_eq!(s["cost_usd"], 0.84);
+        assert_eq!(s["tokens"], 84_000);
         assert_eq!(s["goes_on"], true);
     }
 

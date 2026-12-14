@@ -30,7 +30,7 @@ pub const JUDGED_PREFIX: &str = "REWARDJUDGED#";
 pub const AUDIT_PREFIX: &str = "REWARDAUDIT#";
 pub const PROPOSAL_PREFIX: &str = "REWARDPROPOSAL#";
 type RowKey = (String, String, String, String);
-type RowAcc = (Stats, u64, u64, u64, f64, u64);
+type RowAcc = (Stats, u64, u64, u64, f64, u64, Plain);
 type ArmCounters = BTreeMap<(String, String), BTreeMap<String, (u64, f64)>>;
 
 pub const RESCORE_SK: &str = "REWARDRESCORE#v1";
@@ -69,8 +69,42 @@ pub fn stat_sk(agent: &str, work: &str, strategy: &str, repo: &str) -> String {
     format!("{STAT_PREFIX}{agent}#{work}#{strategy}#{repo}")
 }
 
+/// Plain counts of a strategy's results, for people: how many settled, how
+/// many of those landed well (merged and stayed, a finding acted on, an
+/// answer used), and the tokens its results used. The allocator reads
+/// [`Stats`]; the page reads these.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Plain {
+    pub settled: u64,
+    pub kept: u64,
+    /// Tokens of the results (settled or provisional) whose tokens are known.
+    pub tokens: u64,
+    pub tokens_n: u64,
+}
+
+impl Plain {
+    pub fn plus(&self, o: &Plain) -> Plain {
+        Plain {
+            settled: self.settled + o.settled,
+            kept: self.kept + o.kept,
+            tokens: self.tokens + o.tokens,
+            tokens_n: self.tokens_n + o.tokens_n,
+        }
+    }
+
+    /// The share of settled results that landed well; `None` with none.
+    pub fn kept_rate(&self) -> Option<f64> {
+        (self.settled > 0).then(|| self.kept as f64 / self.settled as f64)
+    }
+
+    /// Tokens one result used, on average; `None` when none is known.
+    pub fn tokens_per_result(&self) -> Option<f64> {
+        (self.tokens_n > 0).then(|| self.tokens as f64 / self.tokens_n as f64)
+    }
+}
+
 /// One strategy's record in one repository for one kind of work.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatRow {
     pub agent: String,
     pub work: String,
@@ -87,6 +121,8 @@ pub struct StatRow {
     /// (cached reads included), not from a list price alone.
     pub good_usd: f64,
     pub good_tokens: u64,
+    /// The same results counted plainly (see [`Plain`]).
+    pub plain: Plain,
 }
 
 impl StatRow {
@@ -119,6 +155,10 @@ impl StatRow {
             ("tok_max".into(), n(self.tok_max as f64)),
             ("good_usd".into(), n(self.good_usd)),
             ("good_tokens".into(), n(self.good_tokens as f64)),
+            ("settled_n".into(), n(self.plain.settled as f64)),
+            ("kept_n".into(), n(self.plain.kept as f64)),
+            ("tokens_sum".into(), n(self.plain.tokens as f64)),
+            ("tokens_n".into(), n(self.plain.tokens_n as f64)),
             ("updated_at".into(), s(at)),
         ])
     }
@@ -143,6 +183,12 @@ impl StatRow {
             tok_max: gf(i, "tok_max") as u64,
             good_usd: gf(i, "good_usd"),
             good_tokens: gf(i, "good_tokens") as u64,
+            plain: Plain {
+                settled: gf(i, "settled_n") as u64,
+                kept: gf(i, "kept_n") as u64,
+                tokens: gf(i, "tokens_sum") as u64,
+                tokens_n: gf(i, "tokens_n") as u64,
+            },
         }
     }
 }
@@ -166,9 +212,19 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
                 r.strategy.clone(),
                 r.repo.clone(),
             ))
-            .or_insert((Stats::default(), 0, u64::MAX, 0, 0.0, 0));
+            .or_insert((Stats::default(), 0, u64::MAX, 0, 0.0, 0, Plain::default()));
         slot.0
             .add(r.settlement.value, r.settlement.cost_usd, provisional);
+        if !provisional {
+            slot.6.settled += 1;
+            if r.settlement.value > 0.0 {
+                slot.6.kept += 1;
+            }
+        }
+        if r.settlement.tokens > 0 {
+            slot.6.tokens += r.settlement.tokens;
+            slot.6.tokens_n += 1;
+        }
         // Only settled units with value say what a good result used.
         if !provisional && r.settlement.value > 0.0 && r.settlement.tokens > 0 {
             slot.1 += 1;
@@ -180,7 +236,7 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
     }
     m.into_iter()
         .map(
-            |((agent, work, strategy, repo), (stats, good, lo, hi, usd, toks))| StatRow {
+            |((agent, work, strategy, repo), (stats, good, lo, hi, usd, toks, plain))| StatRow {
                 agent,
                 work,
                 strategy,
@@ -191,6 +247,7 @@ pub fn rows_from(results: &[super::ledger::UnitResult]) -> Vec<StatRow> {
                 tok_max: hi,
                 good_usd: usd,
                 good_tokens: toks,
+                plain,
             },
         )
         .collect()
@@ -820,8 +877,10 @@ pub struct BoardInput<'a> {
     pub why: &'a BTreeMap<String, String>,
 }
 
-/// One agent's board: each strategy's budget factor, value per dollar,
-/// settled and provisional counts, and why it moved.
+/// One agent's board: each strategy's budget factor, how much of its work
+/// was kept and the tokens a result used, settled and provisional counts,
+/// and why it moved. The allocator's own ratio of value to cost is not on
+/// it: people read the two numbers.
 /// The chance a strategy's value per dollar beats the rest's, once it has
 /// [`earned::MIN_TRIAL`] results and there is a rest to compare with.
 pub fn chance_better(strategy: &Stats, rest: &Stats) -> Option<f64> {
@@ -861,7 +920,11 @@ pub fn board(i: &BoardInput) -> Value {
                 .fold(Stats::default(), |a, r| a.plus(&r.stats));
             let rest = rest_of(&cands, &st.key);
             let factor = earned::multiplier(&all, &rest, i.frozen);
-            let est = all.estimate();
+            let plain = i
+                .rows
+                .iter()
+                .filter(|r| r.agent == i.agent && r.strategy == st.key)
+                .fold(Plain::default(), |a, r| a.plus(&r.plain));
             let settled = (all.n - all.provisional).max(0.0);
             let retired = i.retired.contains(&st.key);
             let chance = chance_better(&all, &rest);
@@ -871,13 +934,16 @@ pub fn board(i: &BoardInput) -> Value {
                 "proposed": st.proposed,
                 "retired": i.retired.contains(&st.key),
                 "pinned": i.pinned == Some(st.key.as_str()),
+                "dimension": if st.dimension == "model" { "model" } else { "way" },
                 "factor": factor,
-                "per_dollar": est.map(|e| e.mean),
-                "spread": est.map(|e| e.sd),
                 "settled": settled,
                 "provisional": all.provisional,
                 "tries": i.pulls.get(&st.key).copied().unwrap_or(0),
-                "dollars": all.cost,
+                "kept": plain.kept,
+                "kept_of": plain.settled,
+                "kept_rate": plain.kept_rate(),
+                "tokens": plain.tokens,
+                "tokens_per_result": plain.tokens_per_result().map(f64::round),
                 "under_sampled": all.n < earned::MIN_TRIAL,
                 "why": i.why.get(&st.key).cloned().unwrap_or_default(),
                 // For people: how likely it beats the others, and that said

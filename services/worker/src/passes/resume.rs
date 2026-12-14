@@ -8018,20 +8018,17 @@ async fn stop_rounds_at_budget(
     if spent < budget {
         return;
     }
-    let why = format!(
-        "the run reached its review budget: ${spent:.2} spent, the budget is ${budget:.2} ({})",
-        match usual {
-            Some(u) => format!(
-                "{:.0} times the team's usual run of ${u:.2}, at least ${:.0}",
-                ledger::ROUND_BUDGET_TIMES_USUAL,
-                ledger::ROUND_BUDGET_FLOOR_USD
-            ),
-            None => format!(
-                "${:.0} until the team has settled runs to measure",
-                ledger::ROUND_BUDGET_FLOOR_USD
-            ),
-        }
-    );
+    // Said without dollars (those are on Settings, Budget): the budget as
+    // a multiple of the team's usual run, or the floor before there is one.
+    let why = match usual {
+        Some(_) => format!(
+            "the run reached its review budget ({:.0} times what the team's usual run uses)",
+            ledger::ROUND_BUDGET_TIMES_USUAL
+        ),
+        None => "the run reached its review budget (the starting one, until the team has \
+                 settled runs to measure)"
+            .to_string(),
+    };
     if l.stop_at_budget(open, &why) {
         info!(
             run_id,

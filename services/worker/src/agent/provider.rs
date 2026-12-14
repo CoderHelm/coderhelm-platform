@@ -69,10 +69,10 @@ impl ModelProvider {
             None => return Err("No model provider configured. Please set up your Anthropic API key in Settings under Model Provider.".into()),
         };
 
-        let api_key = item
-            .get("api_key")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
+        // The sealed copy on hosted (sealing a plain key in place the first
+        // time); the plain field elsewhere.
+        let api_key = common::model_key_seal::read_item(dynamo, settings_table, team_id, item)
+            .await
             .unwrap_or_default();
 
         if api_key.is_empty() && !bedrock {

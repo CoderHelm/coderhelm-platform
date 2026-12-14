@@ -342,6 +342,10 @@ pub struct CancelRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct IntervalRequest {
     pub interval: Interval,
+    /// Monthly to annual (charged now): the preview's `today`, checked
+    /// against Stripe's before anything changes (409 `total_changed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_total: Option<i64>,
 }
 
 /// `POST /api/billing/refund-request`

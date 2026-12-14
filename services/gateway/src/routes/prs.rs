@@ -206,6 +206,7 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
                 h.run_outcome = outcome.to_string();
                 h.stop_reason = reason;
                 h.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+                h.tokens = common::pr_runs::tokens_of_runs(&facts);
             }
         }
     }

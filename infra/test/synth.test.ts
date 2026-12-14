@@ -1268,6 +1268,20 @@ test("sealing: the gateway and the worker may make data keys for envelopes, host
   }
 });
 
+// A hosted team's model key saved before sealing is sealed on its first read
+// by the worker (services/common/src/model_key_seal.rs): Encrypt only, and
+// only under that purpose.
+test("sealing: the worker may seal a model key and nothing else under that grant", () => {
+  const kmsStatements = (t: Template) =>
+    ([...Object.values(t.findResources("AWS::IAM::Policy")), ...Object.values(t.findResources("AWS::IAM::ManagedPolicy"))] as any[]).flatMap((p) => plainStatements(p.Properties.PolicyDocument.Statement) as any[]).filter((s) => ([] as string[]).concat(s.Action).some((a) => a.startsWith("kms:")));
+  const t = synth(loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "654654210434" }), zoneContext("654654210434", "us-east-1", "coderhelm.com"));
+  const worker = kmsStatements(t["coderhelm-prod-worker"]);
+  const seal = worker.find((s) => JSON.stringify(s.Condition ?? {}).includes("model_key"));
+  assert.ok(seal, "the worker seals model keys");
+  assert.deepEqual([].concat(seal.Action), ["kms:Encrypt"]);
+  assert.deepEqual(seal.Condition, { StringEquals: { "kms:EncryptionContext:purpose": "model_key" } });
+});
+
 test("Chat's lookups can read what they look up from the streaming function", () => {
   const s = synth(selfHost())["coderhelm-prod-streaming"];
   // A large role's statements spill into a managed "overflow" policy.

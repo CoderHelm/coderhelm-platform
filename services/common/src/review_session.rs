@@ -662,10 +662,24 @@ pub fn micro_usd(usd: f64) -> Option<i64> {
     (micro.is_finite() && micro >= 1.0).then_some(micro.min(9e15) as i64)
 }
 
-/// Add `usd` of model spend to `job`'s session.
-pub async fn add_cost(dynamo: &DynamoClient, table: &str, team_id: &str, job: &str, usd: f64) {
-    let Some(micro) = micro_usd(usd) else { return };
-    let update = "ADD #cost_micro_usd :c SET #updated_at = :at";
+/// Attribute holding the new input plus output tokens of the job's model
+/// calls: what the session page shows (dollars stay on Settings, Budget).
+pub const TOKENS: &str = "tokens";
+
+/// Add `usd` of model spend and `tokens` to `job`'s session.
+pub async fn add_cost(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    job: &str,
+    usd: f64,
+    tokens: u64,
+) {
+    let micro = micro_usd(usd).unwrap_or(0);
+    if micro == 0 && tokens == 0 {
+        return;
+    }
+    let update = "ADD #cost_micro_usd :c, #tokens :k SET #updated_at = :at";
     let req = dynamo
         .update_item()
         .table_name(table)
@@ -674,6 +688,7 @@ pub async fn add_cost(dynamo: &DynamoClient, table: &str, team_id: &str, job: &s
         .update_expression(update)
         .condition_expression(EXISTS)
         .expression_attribute_values(":c", n(micro))
+        .expression_attribute_values(":k", n(tokens.min(i64::MAX as u64) as i64))
         .expression_attribute_values(":at", s(&chrono::Utc::now().to_rfc3339()));
     log_unless_missing(named(req, update).send().await.err(), job, "cost");
 }
@@ -685,6 +700,15 @@ pub fn cost_usd_of(item: &HashMap<String, AttributeValue>) -> Option<f64> {
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<i64>().ok())
         .map(|m| m.max(0) as f64 / 1e6)
+}
+
+/// Pure: the session's new input plus output tokens; `None` on sessions
+/// from before they were kept.
+pub fn tokens_of(item: &HashMap<String, AttributeValue>) -> Option<u64> {
+    item.get(TOKENS)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<i64>().ok())
+        .map(|t| t.max(0) as u64)
 }
 
 /// Attribute set on a session whose job read one part of a large pull
@@ -831,6 +855,9 @@ mod tests {
         let item = HashMap::from([(COST_MICRO_USD.to_string(), n(840_000))]);
         assert_eq!(cost_usd_of(&item), Some(0.84));
         assert_eq!(cost_usd_of(&HashMap::new()), None);
+        let item = HashMap::from([(TOKENS.to_string(), n(84_000))]);
+        assert_eq!(tokens_of(&item), Some(84_000));
+        assert_eq!(tokens_of(&HashMap::new()), None);
     }
 
     #[test]
@@ -844,16 +871,15 @@ mod tests {
     fn the_new_updates_name_every_placeholder() {
         for expr in [
             "SET #verification = :v, #updated_at = :at",
-            "ADD #cost_micro_usd :c SET #updated_at = :at",
             "SET #goes_on = :t, #updated_at = :at",
         ] {
             let names = placeholders(expr);
             assert!(names.len() == 2, "{expr}: {names:?}");
         }
-        assert_eq!(
-            placeholders("ADD #cost_micro_usd :c SET #updated_at = :at")[0],
-            COST_MICRO_USD
-        );
+        let cost = placeholders("ADD #cost_micro_usd :c, #tokens :k SET #updated_at = :at");
+        assert_eq!(cost.len(), 3, "{cost:?}");
+        assert_eq!(cost[0], COST_MICRO_USD);
+        assert_eq!(cost[1], TOKENS);
     }
 
     #[test]

@@ -28,18 +28,19 @@ use axum::{
     body::Bytes,
     extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::Utc;
+use common::billing::routes as billing_routes;
 use common::billing::{
     self,
     api::{
         RelayInstallInfo, RelayLinkRequest, RelayLinkView, RelaySubscribeRequest, RelayTeamChoice,
     },
-    relay::{self, CodeCheck, Decision, RelayBill, RelayCharge, StopPaying},
+    relay::{self, CodeCheck, Decision},
     store::{self, Table},
-    stripe::{IdemKey, Params},
-    types::{BillingRow, Interval, Plan, RelayState, State as BillState},
+    types::{BillingRow, Plan, RelayState},
     Template,
 };
 use common::hybrid::{client, names};
@@ -81,16 +82,15 @@ fn store_err(e: impl std::fmt::Display) -> Fail {
     )
 }
 
-fn stripe_down() -> Fail {
-    fail(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "stripe_unavailable",
-        "We couldn't reach our payment provider. Nothing changed. Try again in a minute.",
-    )
-}
-
 fn table() -> Option<Arc<dyn Table>> {
     billing::runtime().map(|rt| rt.table.clone())
+}
+
+/// The running deployment's billing effects (relay emails go through them).
+fn effects() -> Arc<dyn billing::BillingEffects> {
+    billing::runtime()
+        .map(|rt| rt.effects())
+        .unwrap_or_else(|| Arc::new(billing::NoEffects))
 }
 
 /// The install's address as people know it: its CoderHelm name, else its
@@ -167,6 +167,7 @@ async fn decide_for(state: &AppState, install: &Install, understands: bool) -> D
             if made && row.state == RelayState::FreeMonth {
                 relay::notify(
                     t.as_ref(),
+                    effects().as_ref(),
                     &row,
                     Template::RelayFreeStarted,
                     row.free_until.as_deref().unwrap_or(""),
@@ -214,7 +215,7 @@ pub async fn status(
     let install = hybrid::signed(&state, &headers, &method, &uri, &body).await?;
     let now = Utc::now();
     let row = match table() {
-        Some(t) => relay::settle_checkout(t.as_ref(), &install.id, now)
+        Some(t) => relay::settle_checkout(t.as_ref(), effects().as_ref(), &install.id, now)
             .await
             .map_err(store_err)?,
         None => None,
@@ -475,6 +476,9 @@ pub async fn link_confirm(
     Path(token): Path<String>,
     Json(req): Json<RelayLinkRequest>,
 ) -> Reply {
+    // Billing managers only (`billing.manage`, checked again on the chosen
+    // team below).
+    claims.require_role(2).map_err(|_| forbidden())?;
     let t = hosted_only(&state)?;
     let limited = |_| {
         fail(
@@ -562,9 +566,17 @@ pub async fn link_confirm(
     }
     let team = team_row(t.as_ref(), &req.team_id).await?;
     let included = relay::team_includes(team.state);
-    let row = relay::link_to_team(t.as_ref(), &id, &req.team_id, &claims.sub, included, now)
-        .await
-        .map_err(store_err)?;
+    let row = relay::link_to_team(
+        t.as_ref(),
+        effects().as_ref(),
+        &id,
+        &req.team_id,
+        &claims.sub,
+        included,
+        now,
+    )
+    .await
+    .map_err(store_err)?;
     hybrid::audit(
         &state,
         &id,
@@ -581,352 +593,139 @@ pub async fn link_confirm(
 }
 
 // ── Hosted: paying and stopping ──────────────────────────────────────────
+//
+// What these do is `common::billing::routes::relay` (the clock suite calls
+// it too); here: the session, the permission and the mutation headers
+// (`Idempotency-Key`, `If-Match`), as the team billing routes have them.
 
-async fn manager(state: &AppState, claims: &Claims) -> Result<(), Fail> {
-    if !session_may_pay(claims) {
-        return Err(forbidden());
+/// `POST /api/relay/subscribe`'s body: 15.2's request, and a saved card
+/// when the team has one.
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct RelaySubscribeBody {
+    #[serde(flatten)]
+    pub req: RelaySubscribeRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method: Option<String>,
+}
+
+fn billing_caller(claims: &Claims) -> Result<billing_routes::ctx::Caller, Response> {
+    let caller = super::billing::ctx::caller(claims);
+    if caller.must_manage().is_err() {
+        return Err(forbidden().into_response());
     }
-    let ok = match &claims.custom {
-        Some(h) => h.holds("billing.manage"),
-        None => match role_on(state, &claims.team_id, &claims.sub).await {
-            Some((role, custom)) => may_manage(&role, custom.as_deref()),
-            None => may_manage(&claims.role, None),
-        },
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(forbidden())
-    }
+    Ok(caller)
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, Fail> {
-    headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|k| !k.is_empty() && k.len() <= 100)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            fail(
-                StatusCode::BAD_REQUEST,
-                "idempotency_key_missing",
-                "Send an Idempotency-Key header.",
-            )
-        })
-}
-
-/// The install, when this team is the one linked to pay for it.
-async fn linked_install(t: &dyn Table, install: &str, team: &str) -> Result<RelayBill, Fail> {
-    relay::get(t, install)
-        .await
-        .map_err(store_err)?
-        .filter(|r| r.billing_team.as_deref() == Some(team))
-        .ok_or_else(|| {
-            fail(
-                StatusCode::NOT_FOUND,
-                "link_first",
-                "Link this install to the team first, from the install's Hybrid settings.",
-            )
-        })
-}
-
-/// Takes the billing row's checkout lease (12.1: one checkout, interval
-/// change, relay subscribe or invoice payment at a time).
-async fn take_lease(t: &dyn Table, team: &str, claims: &Claims) -> Result<BillingRow, Fail> {
-    for _ in 0..3 {
-        let row = team_row(t, team).await?;
-        let now = Utc::now();
-        let live = row
-            .checkout_lock_until
-            .as_deref()
-            .and_then(billing::derive::parse_time)
-            .is_some_and(|u| u > now);
-        if live && row.checkout_lock_by.as_deref() != Some(claims.email.as_str()) {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "code": "checkout_in_progress",
-                    "error": "Someone on this team is upgrading right now.",
-                    "by": row.checkout_lock_by,
-                })),
-            ));
-        }
-        let mut next = row.clone();
-        next.checkout_lock = Some(ulid::Ulid::new().to_string());
-        next.checkout_lock_until = Some(
-            (now + chrono::Duration::minutes(30))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        );
-        next.checkout_lock_by = Some(claims.email.clone());
-        next.version = row.version + 1;
-        match store::put_row(t, &next, row.version).await {
-            Ok(()) => return Ok(next),
-            Err(store::StoreError::Conflict) => continue,
-            Err(e) => return Err(store_err(e)),
-        }
-    }
-    Err(fail(
-        StatusCode::CONFLICT,
-        "stale",
-        "Billing changed a moment ago. Here's the latest.",
-    ))
-}
-
-async fn release_lease(t: &dyn Table, team: &str) {
-    for _ in 0..3 {
-        let Ok(Some(row)) = store::get_row(t, team).await else {
-            return;
-        };
-        if row.checkout_lock.is_none() {
-            return;
-        }
-        let mut next = row.clone();
-        next.checkout_lock = None;
-        next.checkout_lock_until = None;
-        next.checkout_lock_by = None;
-        next.version = row.version + 1;
-        if store::put_row(t, &next, row.version).await.is_ok() {
-            return;
-        }
-    }
-}
-
-/// POST /api/relay/subscribe `{install_id, interval, expected_total,
-/// billing_name, billing_email, address, tax_id?}` (15.2, 12.10). Answers
-/// like `/api/billing/subscribe`: `{status: "active"}`, `{status:
-/// "requires_confirmation", client_secret, kind: "payment"}`, or 409
-/// `total_changed` with `{total}`.
+/// POST /api/relay/subscribe (15.2, 12.10).
 pub async fn relay_subscribe(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
-    Json(req): Json<RelaySubscribeRequest>,
-) -> Reply {
-    let t = hosted_only(&state)?;
-    manager(&state, &claims).await?;
-    let client_key = idempotency_key(&headers)?;
-    let team = claims.team_id.clone();
-    let now = Utc::now();
-    linked_install(t.as_ref(), &req.install_id, &team).await?;
-    let row = team_row(t.as_ref(), &team).await?;
-    if row.internal || relay::team_includes(row.state) {
-        relay::set_state(t.as_ref(), &req.install_id, RelayState::Included, now)
-            .await
-            .map_err(store_err)?;
-        return Ok(Json(json!({ "status": "active" })));
+    Json(body): Json<RelaySubscribeBody>,
+) -> Response {
+    let ctx = match super::billing::ctx::ctx(&state).await {
+        Ok(c) => c,
+        Err(e) => return super::billing::IntoResp::into_response(e),
+    };
+    if claims.require_role(2).is_err() {
+        return forbidden().into_response();
     }
-    match row.state {
-        BillState::Disputed => {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "dispute_block",
-                "This team's billing needs a word with support before it can change.",
-            ))
-        }
-        BillState::Restricted => {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "team_paused",
-                "Pay the team's open invoice first; then add the relay.",
-            ))
-        }
-        _ => {}
-    }
-    let rt = billing::runtime().ok_or_else(not_found)?;
-    let stripe = rt.stripe().ok_or_else(not_found)?;
-    let prices = billing::config::current()
-        .ok_or_else(not_found)?
-        .prices
-        .clone();
-    rate_limit::allow_shared(&state, "relay-subscribe", &team, 5, 600)
-        .await
-        .map_err(|_| {
-            fail(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "Too many tries. Wait 10 minutes or use another card.",
-            )
-        })?;
-    let mut leased = take_lease(t.as_ref(), &team, &claims).await?;
-    let out = async {
-        // The customer, made once per team (`cus:<team>`).
-        if leased.stripe_customer_id.is_none() {
-            let c = stripe.team(&leased).map_err(|_| stripe_down())?;
-            let mut p = Params::new()
-                .add("name", req.billing_name.clone())
-                .add("email", req.billing_email.clone())
-                .add("metadata[team_id]", team.clone())
-                .add("preferred_locales[0]", "en");
-            if let Some(m) = stripe.mode() {
-                p = p.add("metadata[stripe_mode]", serde_json::to_value(m).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default());
-            }
-            for (k, v) in [
-                ("line1", &req.address.line1),
-                ("line2", &req.address.line2),
-                ("city", &req.address.city),
-                ("state", &req.address.state),
-                ("postal_code", &req.address.postal_code),
-                ("country", &req.address.country),
-            ] {
-                if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
-                    p = p.add(format!("address[{k}]"), v.clone());
-                }
-            }
-            let cus = c
-                .create_customer(p, IdemKey::fixed(format!("cus:{team}")))
-                .await
-                .map_err(|_| stripe_down())?;
-            let mut next = leased.clone();
-            next.stripe_customer_id = Some(cus.id.clone());
-            next.stripe_mode = stripe.mode();
-            next.billing_email = Some(req.billing_email.clone());
-            next.billing_name = Some(req.billing_name.clone());
-            next.version = leased.version + 1;
-            store::put_row(t.as_ref(), &next, leased.version)
-                .await
-                .map_err(store_err)?;
-            leased = next;
-        }
-        let customer = leased.stripe_customer_id.clone().unwrap_or_default();
-        let price = match req.interval {
-            Interval::Month => prices.relay_month.clone(),
-            Interval::Year => prices.relay_year.clone(),
-        };
-        let c = stripe.team(&leased).map_err(|_| stripe_down())?;
-        let charged = relay::charge_install(
-            &c,
-            &leased,
-            &customer,
-            &price,
-            req.interval,
-            &req.install_id,
-            Some(req.expected_total),
-            &client_key,
-        )
-        .await;
-        match charged {
-            Err(e) if e.to_string().contains("schedule_pending") => Err(fail(
-                StatusCode::CONFLICT,
-                "schedule_pending",
-                "This team's plan has a change waiting for the end of its period. Add the relay after it, or ask support.",
-            )),
-            Err(_) => Err(stripe_down()),
-            Ok(RelayCharge::TotalChanged { total }) => Err((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "code": "total_changed",
-                    "error": "The total changed because of your address. Check it and pay again.",
-                    "total": total,
-                })),
-            )),
-            Ok(RelayCharge::Confirm { client_secret }) => Ok(json!({
-                "status": "requires_confirmation",
-                "client_secret": client_secret,
-                "kind": "payment",
-            })),
-            Ok(RelayCharge::Paid) => Ok(json!({ "status": "active" })),
-        }
-    }
-    .await;
-    release_lease(t.as_ref(), &team).await;
-    let out = out?;
-    // The UI never waits for the webhook (12.20).
-    let _ = billing::reconcile(&team, "api:relay_subscribe").await;
-    let _ = relay::settle_checkout(t.as_ref(), &req.install_id, Utc::now()).await;
-    Ok(Json(out))
+    let caller = match billing_caller(&claims) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let key = super::billing::ctx::client_key(&headers);
+    let value = serde_json::to_value(&body).unwrap_or_default();
+    let clock = super::billing::ctx::test_clock(&ctx, &headers).await;
+    let work = billing_routes::relay::subscribe(
+        &ctx,
+        &caller,
+        &key,
+        &body.req,
+        body.payment_method.as_deref(),
+        clock.as_deref(),
+    );
+    super::billing::ctx::mutate(
+        &ctx,
+        &caller.team,
+        &headers,
+        "relay_subscribe",
+        &value,
+        true,
+        work,
+    )
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct InstallBody {
     pub install_id: String,
 }
 
 /// POST /api/relay/subscribe/confirm `{install_id}`: after the client
-/// confirmed the payment; reconciles and answers the install's relay.
+/// confirmed the payment.
 pub async fn relay_confirm(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
-    Json(req): Json<InstallBody>,
-) -> Reply {
-    let t = hosted_only(&state)?;
-    manager(&state, &claims).await?;
-    linked_install(t.as_ref(), &req.install_id, &claims.team_id).await?;
-    let _ = billing::reconcile(&claims.team_id, "api:relay_confirm").await;
-    let row = relay::settle_checkout(t.as_ref(), &req.install_id, Utc::now())
-        .await
-        .map_err(store_err)?;
-    Ok(Json(install_view(row.as_ref(), Utc::now())))
-}
-
-fn install_view(row: Option<&RelayBill>, now: chrono::DateTime<Utc>) -> Value {
-    match row {
-        Some(r) => json!({
-            "install_id": r.install(),
-            "state": relay::effective_state(r, now),
-            "paid_until": r.paid_until,
-            "grace_until": r.grace_until,
-            "checkout_pending": r.checkout_pending,
-        }),
-        None => Value::Null,
+    headers: HeaderMap,
+    Json(body): Json<InstallBody>,
+) -> Response {
+    let ctx = match super::billing::ctx::ctx(&state).await {
+        Ok(c) => c,
+        Err(e) => return super::billing::IntoResp::into_response(e),
+    };
+    if claims.require_role(2).is_err() {
+        return forbidden().into_response();
     }
+    let caller = match billing_caller(&claims) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let value = serde_json::to_value(&body).unwrap_or_default();
+    let work = billing_routes::relay::confirm(&ctx, &caller, &body.install_id);
+    super::billing::ctx::mutate(
+        &ctx,
+        &caller.team,
+        &headers,
+        "relay_confirm",
+        &value,
+        true,
+        work,
+    )
+    .await
 }
 
-/// DELETE /api/relay/installs/{install}: stop paying for an install (8.6,
-/// 12.10). Paid: the relay item's quantity drops now with no proration and
-/// the install stays paid to the end of the period, then 30 days of grace.
-/// Included: 30 days of grace from now.
+/// DELETE /api/relay/installs/{install}: stop paying for an install.
 pub async fn relay_remove(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
     Path(install): Path<String>,
-) -> Reply {
-    let t = hosted_only(&state)?;
-    manager(&state, &claims).await?;
-    let client_key = idempotency_key(&headers)?;
-    let team = claims.team_id.clone();
-    let row = linked_install(t.as_ref(), &install, &team).await?;
-    let team_row = team_row(t.as_ref(), &team).await?;
-    let change = relay::stop_paying_change(&team_row, &row);
-    if change != StopPaying::Nothing {
-        let rt = billing::runtime().ok_or_else(not_found)?;
-        let stripe = rt.stripe().ok_or_else(not_found)?;
-        let c = stripe.team(&team_row).map_err(|_| stripe_down())?;
-        let r = match &change {
-            StopPaying::Quantity { item, quantity: 0 } => c
-                .delete_subscription_item(item, Params::new().add("proration_behavior", "none"))
-                .await
-                .map(|_| ()),
-            StopPaying::Quantity { item, quantity } => {
-                let p = Params::new()
-                    .add("quantity", quantity.to_string())
-                    .add("proration_behavior", "none");
-                let key = IdemKey::client("relay_remove", &team, &client_key, &p);
-                c.update_subscription_item(item, p, key).await.map(|_| ())
-            }
-            StopPaying::CancelAtPeriodEnd { subscription } => {
-                let p = Params::new().add("cancel_at_period_end", "true");
-                let key = IdemKey::client("relay_remove", &team, &client_key, &p);
-                c.update_subscription(subscription, p, key)
-                    .await
-                    .map(|_| ())
-            }
-            StopPaying::Nothing => Ok(()),
-        };
-        r.map_err(|_| stripe_down())?;
+) -> Response {
+    let ctx = match super::billing::ctx::ctx(&state).await {
+        Ok(c) => c,
+        Err(e) => return super::billing::IntoResp::into_response(e),
+    };
+    if claims.require_role(2).is_err() {
+        return forbidden().into_response();
     }
-    let now = Utc::now();
-    let row = relay::stop_paying(
-        t.as_ref(),
-        &install,
-        team_row.current_period_end.as_deref(),
-        now,
+    let caller = match billing_caller(&claims) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let key = super::billing::ctx::client_key(&headers);
+    let value = json!({ "install_id": install });
+    let work = billing_routes::relay::remove(&ctx, &caller, &key, &install);
+    super::billing::ctx::mutate(
+        &ctx,
+        &caller.team,
+        &headers,
+        "relay_remove",
+        &value,
+        true,
+        work,
     )
     .await
-    .map_err(store_err)?;
-    let _ = billing::reconcile(&team, "api:relay_remove").await;
-    Ok(Json(install_view(row.as_ref(), now)))
 }
 
 // ── Install side ─────────────────────────────────────────────────────────

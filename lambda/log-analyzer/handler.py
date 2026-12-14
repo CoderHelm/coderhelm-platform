@@ -34,6 +34,7 @@ from botocore.exceptions import ClientError
 
 import attribution
 import fingerprint
+import levels
 import lifecycle
 import triage
 import usage
@@ -84,7 +85,9 @@ sqs_client = boto3.client("sqs")
 # Every query runs over many log groups at once, so each returns @log
 # (account:log group) and @logStream and is grouped by them: a count always
 # belongs to one log group (attribution.discovery_query). The filters only
-# choose which lines are worth reading.
+# choose which lines are worth reading. A query that picks lines by words
+# (`reads_level`) also reads each line's own level and shape first
+# (levels.py): normal output is never evidence, whatever words it has.
 INSIGHTS_QUERIES = [
     {
         "name": "lambda_errors",
@@ -92,8 +95,10 @@ INSIGHTS_QUERIES = [
         "log_group_pattern": "/aws/lambda/",
         "query": attribution.discovery_query([
             "filter @message like /(?i)(error|exception|timeout|task timed out|out of memory|runtime exited)/",
-            "filter @message not like /(?i)(info|debug|warn.*deprecat)/",
+            "filter @message not like /(?i)warn.*deprecat/",
+            *levels.QUERY_FILTERS,
         ]),
+        "reads_level": True,
     },
     {
         "name": "api_gateway_5xx",
@@ -109,7 +114,9 @@ INSIGHTS_QUERIES = [
         "log_group_pattern": "/ecs/",
         "query": attribution.discovery_query([
             "filter @message like /(?i)(oom|killed|signal|exit code [^0]|panic|fatal|segfault)/",
+            *levels.QUERY_FILTERS,
         ]),
+        "reads_level": True,
     },
     {
         "name": "general_errors",
@@ -120,7 +127,9 @@ INSIGHTS_QUERIES = [
             "filter @message not like /(?i)(healthcheck|ping|OPTIONS)/",
             # Filter out common bot/scanner noise before it reaches the LLM
             "filter @message not like /(?i)(Not found: \\/\\.env|Not found: \\/\\.git|Not found: \\/wp-|Not found: \\/admin|Not found: \\/phpMyAdmin|Not found: \\/\\.aws|Not found: \\/\\.DS_Store|Not found: \\/robots\\.txt|Not found: \\/favicon\\.ico|Not found: \\/sitemap)/",
+            *levels.QUERY_FILTERS,
         ]),
+        "reads_level": True,
     },
     {
         "name": "http_4xx_5xx",
@@ -345,12 +354,17 @@ def analyze_connection(conn, lookback_hours=None, only_groups=None, resolve=True
                         "description": query_def["description"],
                         "log_groups": batch,
                         "results": results,
+                        "reads_level": bool(query_def.get("reads_level")),
                     }
                 )
 
     # Every finding a sighting could be: open, acknowledged, being fixed,
     # ignored, or resolved recently (lifecycle.is_recent).
     existing = list_recent_findings(team_id, account_id)
+    # Findings made from normal output (before the analyzer read each line's
+    # own level) are closed now, not after a quiet period.
+    if resolve:
+        close_normal_output(team_id, existing)
 
     if not batches:
         record_connection_success(team_id, account_id)
@@ -367,7 +381,7 @@ def analyze_connection(conn, lookback_hours=None, only_groups=None, resolve=True
 
     # One entry per log group and error: lines that differ only by ids or
     # numbers are one entry, so a burst is one entry with a big count.
-    evidence = triage.collapse(attribution.build_evidence(batches, scrub_secrets))
+    evidence = triage.collapse(attribution.build_evidence(problem_rows(batches), scrub_secrets))
 
     seen_ids = set()
     new_recs = []
@@ -544,8 +558,18 @@ def attribute_recommendations(cw_logs, recommendations, evidence, start, end, ru
         )
         failed = failed or check_failed
         if not credited:
-            logger.info(f"Dropped '{str(rec.get('title', ''))[:60]}': no log group has '{literal[:40]}' lines")
+            logger.info(f"Dropped '{str(rec.get('title', ''))[:60]}': no log group has its lines")
             continue
+        # A group whose matching lines are all normal output (levels.py) is
+        # not where the error is, e.g. a job that logs the text at INFO.
+        kept = []
+        for g in credited:
+            why = levels.all_normal([s.get("message", "") for s in g.get("samples") or []])
+            if why:
+                logger.info(f"Not crediting {g['log_group']}: its matching lines are {why}")
+                continue
+            kept.append(g)
+        credited = kept
         for g in credited:
             candidates.append({
                 "id": f"f{i}-{g['log_group']}",
@@ -832,6 +856,91 @@ def list_recent_findings(team_id, account_id, now=None):
     return items
 
 
+def problem_rows(batches):
+    """The batches with the rows a word-picking query (`reads_level`) found
+    in normal output left out (levels.normal_output: written at INFO, aws-cli
+    transfer progress, a metrics record). The Insights filters already drop
+    most; this reads every row that is left, so a line the filters let
+    through is still judged by its own level."""
+    out, dropped = [], {}
+    for b in batches:
+        if not b.get("reads_level"):
+            out.append(b)
+            continue
+        rows = []
+        for row in b.get("results", []):
+            why = levels.normal_output(str(row.get("@message", "")))
+            if why:
+                group = attribution.split_log(row.get("@log"), tuple(b.get("log_groups", ())))[1]
+                dropped[(group, why)] = dropped.get((group, why), 0) + 1
+                continue
+            rows.append(row)
+        out.append({**b, "results": rows})
+    for (group, why), n in sorted(dropped.items()):
+        logger.info(f"Left out {n} row(s) of {group or 'a log group'}: {why}, not a problem")
+    return out
+
+
+def close_normal_output(team_id, existing, now=None):
+    """Resolve open findings whose own lines are normal output
+    (levels.all_normal over the samples kept on the finding, or its matched
+    text when it has none): they were made before the analyzer read a line's
+    own level, and are no error. Nothing else is touched. Returns how many
+    were resolved."""
+    now_iso = (now or datetime.now(timezone.utc)).isoformat()
+    closed = 0
+    for item in existing:
+        if item.get("status", "pending") != "pending" or item.get("merged_into"):
+            continue
+        lines = [s.get("message", "") for s in item.get("samples") or [] if isinstance(s, dict)]
+        lines = [l for l in lines if l] or [item.get("error_pattern") or ""]
+        why = levels.all_normal(lines)
+        if not why:
+            continue
+        reason = f"Resolved: not an error. Its lines are normal output ({why})"
+        if mark_resolved(team_id, item, reason, now_iso):
+            closed += 1
+    if closed:
+        logger.info(f"{team_id}: {closed} finding(s) made from normal output resolved")
+    return closed
+
+
+def mark_resolved(team_id, item, reason, now_iso, quiet_days=None):
+    """Resolve one open finding (only while it is still open) with its
+    reason, and tell the team's webhooks. True when it was resolved."""
+    sets = "SET #s = :s, resolved_at = :t, updated_at = :t, resolved_reason = :r"
+    values = {":s": "resolved", ":t": now_iso, ":pending": "pending", ":r": reason}
+    if quiet_days is not None:
+        sets += ", quiet_days = :q"
+        values[":q"] = quiet_days
+    try:
+        aws_insights_table.update_item(
+            Key={"pk": team_id, "sk": item["sk"]},
+            UpdateExpression=sets,
+            ConditionExpression="#s = :pending",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            logger.warning(f"Failed to resolve {item['sk']}: {e}")
+        return False
+    item["status"], item["resolved_at"], item["resolved_reason"] = "resolved", now_iso, reason
+    if quiet_days is not None:
+        item["quiet_days"] = quiet_days
+    emit_event(
+        team_id,
+        "log_finding.resolved",
+        finding_event_data(
+            item["rec_id"],
+            item.get("source_account_id", ""),
+            item,
+            resolved_at=now_iso.replace("+00:00", "Z"),
+        ),
+    )
+    return True
+
+
 def resolve_stale_recommendations(team_id, existing, seen_ids, now=None, skip_groups=()):
     """Mark open findings resolved when this run read their log group in full,
     didn't see them, and they have been quiet for their quiet period
@@ -849,32 +958,8 @@ def resolve_stale_recommendations(team_id, existing, seen_ids, now=None, skip_gr
     for item in stale:
         days, basis = lifecycle.quiet_period(item)
         reason = lifecycle.resolved_reason(item, days, basis)
-        try:
-            aws_insights_table.update_item(
-                Key={"pk": team_id, "sk": item["sk"]},
-                UpdateExpression="SET #s = :s, resolved_at = :t, updated_at = :t, resolved_reason = :r, quiet_days = :q",
-                ConditionExpression="#s = :pending",
-                ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={
-                    ":s": "resolved", ":t": now_iso, ":pending": "pending", ":r": reason, ":q": days,
-                },
-            )
+        if mark_resolved(team_id, item, reason, now_iso, quiet_days=days):
             resolved_count += 1
-            item["status"], item["resolved_at"] = "resolved", now_iso
-            item["resolved_reason"], item["quiet_days"] = reason, days
-            emit_event(
-                team_id,
-                "log_finding.resolved",
-                finding_event_data(
-                    item["rec_id"],
-                    item.get("source_account_id", ""),
-                    item,
-                    resolved_at=now_iso.replace("+00:00", "Z"),
-                ),
-            )
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                logger.warning(f"Failed to resolve {item['sk']}: {e}")
     for item in existing:
         # Seen this run: the sighting already wrote its quiet period.
         if item.get("rec_id") in stale_ids or item.get("rec_id") in seen_ids:

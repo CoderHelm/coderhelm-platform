@@ -535,7 +535,7 @@ impl Agent for SkillFollower {
         system: &str,
         tools: &[ToolDef],
         exec: &dyn ToolExec,
-        _: f64,
+        _: u64,
         _: Instant,
         convo: &mut Vec<Value>,
     ) -> Result<(Step, u64, f64), String> {
@@ -1111,4 +1111,78 @@ fn memory_keeps_the_newest_snapshots_of_each_folder() {
         ]),
         "reports/b.html"
     );
+}
+
+/// An agent that uses `per_step` tokens each step and goes on, and records
+/// the token budget each step was given; or, with `refuse`, fails its first
+/// step the way a model call refused at the run's allowance does.
+struct Spender {
+    per_step: u64,
+    refuse: Option<&'static str>,
+    given: Mutex<Vec<u64>>,
+}
+
+#[async_trait::async_trait]
+impl Agent for Spender {
+    async fn run(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[ToolDef],
+        _: &dyn ToolExec,
+        budget_tokens: u64,
+        _: Instant,
+        _: &mut Vec<Value>,
+    ) -> Result<(Step, u64, f64), String> {
+        self.given.lock().unwrap().push(budget_tokens);
+        if let Some(why) = self.refuse {
+            return Err(why.to_string());
+        }
+        Ok((Step::More, self.per_step, 0.01))
+    }
+}
+
+#[tokio::test]
+async fn a_run_stops_at_its_token_budget() {
+    let rig = Rig::new();
+    rig.schedule(|s| s.budget.max_tokens = 1_000).await;
+    rig.week(0);
+    let a = Spender {
+        per_step: 600,
+        refuse: None,
+        given: Mutex::new(Vec::new()),
+    };
+    let e = rig.run(&a, "manual").await.unwrap();
+    // Each step is given what is left: all of it, then what the first left.
+    assert_eq!(*a.given.lock().unwrap(), [1_000, 400]);
+    assert_eq!(e.status, "failed", "{e:?}");
+    assert_eq!(e.tokens, 1_200);
+    assert_eq!(
+        e.summary,
+        "The run used its model budget (1K tokens) before it finished."
+    );
+    assert!(!e.summary.contains('$'));
+}
+
+#[tokio::test]
+async fn a_call_refused_at_the_run_allowance_reads_as_the_token_budget() {
+    for refusal in [
+        "This run has used all the model tokens one run may",
+        "This run has used all the model spend one run may",
+    ] {
+        let rig = Rig::new();
+        rig.schedule(|_| {}).await;
+        rig.week(0);
+        let a = Spender {
+            per_step: 0,
+            refuse: Some(refusal),
+            given: Mutex::new(Vec::new()),
+        };
+        let e = rig.run(&a, "manual").await.unwrap();
+        assert_eq!(*a.given.lock().unwrap(), [sr::DEFAULT_BUDGET_TOKENS]);
+        assert_eq!(
+            e.summary, "The run used its model budget (1M tokens) before it finished.",
+            "{refusal}"
+        );
+    }
 }

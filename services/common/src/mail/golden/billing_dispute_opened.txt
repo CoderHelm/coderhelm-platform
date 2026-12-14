@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: A CoderHelm charge was disputed
+
+A CoderHelm charge was disputed
+
+Your bank told us you disputed a $40.00 charge from CoderHelm. While it's open, Acme is on the Free plan.
+
+If this was a mistake, reply to this email or open a support ticket and we'll sort it out with you. Nothing is deleted.
+
+Contact support: https://app.coderhelm.com/support/
+
+--
+You get this because you manage billing for Acme on CoderHelm, or you're one of its admins.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

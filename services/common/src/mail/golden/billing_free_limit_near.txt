@@ -1,0 +1,14 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Acme has used 20 of 25 runs this month
+
+Acme has used 20 of 25 runs this month
+
+Runs reset on Jan 1, 2027 (00:00 UTC). Team has no limits.
+
+Upgrade to Team: https://app.coderhelm.com/settings/billing/upgrade/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

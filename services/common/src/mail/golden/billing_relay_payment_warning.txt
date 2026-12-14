@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Payment problem for CoderHelm's relay on acme-prod
+
+Payment problem for CoderHelm's relay on acme-prod
+
+Acme's Team payment didn't go through. The relay keeps working for acme-prod until Jan 25, 2027; after that it stops unless the invoice is paid.
+
+Ask whoever manages billing for Acme on CoderHelm to pay it. Nothing else on the install changes.
+
+See relay billing: https://app.coderhelm.com/relay/billing/?install=inst_example
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

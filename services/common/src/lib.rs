@@ -36,6 +36,8 @@ pub mod memlock;
 pub mod model_access;
 pub mod model_caps;
 pub mod model_ids;
+/// A hosted team's model key, sealed with the deployment's secrets key.
+pub mod model_key_seal;
 /// Non-functional checklists a plan answers when its change reaches
 /// infrastructure, performance, data, security or observability.
 pub mod nfr_check;

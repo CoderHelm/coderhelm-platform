@@ -163,6 +163,7 @@ async fn reconcile_runs(
         row.run_outcome = outcome.to_string();
         row.stop_reason = reason;
         row.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+        row.tokens = common::pr_runs::tokens_of_runs(&facts);
         match common::pr_history::put(&state.dynamo, table, team, &row, now).await {
             Ok(()) => n += 1,
             Err(e) => warn!(team_id = %team, error = %e, "Run outcome not written"),

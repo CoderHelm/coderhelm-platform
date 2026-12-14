@@ -128,6 +128,69 @@ pub fn model_variants(agent: &str, allowed: &[String]) -> Vec<Strategy> {
     vec![mk(LIGHTER, "Lighter model"), mk(STRONGER, "Stronger model")]
 }
 
+/// The model strategies worth trying beside a step whose own route runs
+/// `route`: a model strategy that would run the route's own model is the
+/// standard way again and teaches nothing, so it is left out (every other
+/// experiment then gets its tries sooner). `None` keeps both.
+pub fn model_variants_beside(
+    agent: &str,
+    allowed: &[String],
+    route: Option<&str>,
+) -> Vec<Strategy> {
+    model_variants(agent, allowed)
+        .into_iter()
+        .filter(|s| match (route, resolve(&s.key, allowed)) {
+            (Some(r), Some(m)) => m != r,
+            _ => true,
+        })
+        .collect()
+}
+
+/// The model a step's own route gives `agent`'s `work` (`small`, `medium`,
+/// `complex`): what its standard way runs on. Mirrors the worker's provider
+/// (`review_model_id`, `implement_model_id`).
+pub fn route_model(agent: &str, t: &TeamModels, work: &str) -> String {
+    match agent {
+        AGENT_REVIEWER => {
+            if t.review_strongest {
+                t.heavy.clone()
+            } else {
+                MEASURED_LIGHT_MODEL.to_string()
+            }
+        }
+        AGENT_CODER | AGENT_FEEDBACK | AGENT_ALERT_FIX | AGENT_SECURITY_FIX => match work {
+            "small" => t.primary.clone(),
+            "complex" => t.heavy.clone(),
+            _ if t.heavy_chosen => t.heavy.clone(),
+            _ => MEASURED_LIGHT_MODEL.to_string(),
+        },
+        _ => t.primary.clone(),
+    }
+}
+
+/// The kinds of work a step is compared within, for the coder family.
+pub const WORK_KINDS: &[&str] = &["small", "medium", "complex"];
+
+/// A model id as people say it: `claude-sonnet-5-5` is "Sonnet 5.5",
+/// `claude-haiku-4-5-20251001` is "Haiku 4.5". An id of another shape is
+/// shown as it is.
+pub fn model_name(id: &str) -> String {
+    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let mut parts = rest.split('-');
+    let Some(family) = parts.next().filter(|f| !f.is_empty()) else {
+        return id.to_string();
+    };
+    let nums: Vec<&str> = parts
+        .take_while(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if nums.is_empty() || !id.starts_with("claude-") {
+        return id.to_string();
+    }
+    let mut f = family.to_string();
+    f[..1].make_ascii_uppercase();
+    format!("{f} {}", nums.join("."))
+}
+
 /// The model a strategy runs on, within `allowed`; `None` for a strategy
 /// that does not choose the model (the step's own route runs).
 pub fn resolve(strategy: &str, allowed: &[String]) -> Option<String> {
@@ -219,5 +282,50 @@ mod tests {
             assert!(model_variants(a, &["x".into(), "y".into()]).is_empty());
         }
         assert_eq!(resolve("standard", &allowed_models(AGENT_CODER, &t)), None);
+    }
+
+    #[test]
+    fn models_are_named_as_people_say_them() {
+        assert_eq!(model_name("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_name("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(model_name("claude-opus-4-8"), "Opus 4.8");
+        assert_eq!(model_name("mystery-9"), "mystery-9");
+    }
+
+    #[test]
+    fn a_model_strategy_that_is_the_route_again_is_not_tried() {
+        let t = TeamModels::default();
+        // The reviewer's own route is the measured lighter model: trying
+        // "the lighter model" would be the standard reviewer again.
+        let r = allowed_models(AGENT_REVIEWER, &t);
+        let route = route_model(AGENT_REVIEWER, &t, "");
+        assert_eq!(route, MEASURED_LIGHT_MODEL);
+        let v = model_variants_beside(AGENT_REVIEWER, &r, Some(route.as_str()));
+        assert_eq!(
+            v.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+            vec![STRONGER]
+        );
+        // The coder: small work runs on the primary model, complex on the
+        // heavy one; each keeps only the other model as its experiment.
+        let c = allowed_models(AGENT_CODER, &t);
+        let small = route_model(AGENT_CODER, &t, "small");
+        let big = route_model(AGENT_CODER, &t, "complex");
+        assert_eq!(
+            model_variants_beside(AGENT_CODER, &c, Some(small.as_str()))[0].key,
+            STRONGER
+        );
+        assert_eq!(
+            model_variants_beside(AGENT_CODER, &c, Some(big.as_str()))[0].key,
+            LIGHTER
+        );
+        // No route known: both stay.
+        assert_eq!(model_variants_beside(AGENT_CODER, &c, None).len(), 2);
+        // A team on the strongest review route has one model: nothing.
+        let strongest = TeamModels {
+            review_strongest: true,
+            ..Default::default()
+        };
+        assert_eq!(route_model(AGENT_REVIEWER, &strongest, ""), strongest.heavy);
     }
 }

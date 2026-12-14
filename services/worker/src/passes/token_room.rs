@@ -79,8 +79,9 @@ pub fn pause_of(item: &Item) -> Option<Pause> {
 }
 
 /// Whether the run waits on the token limit (`token_room::waits_on_limit`).
+/// A wait on the hosted plan or a model key is the plan's (`plan_wake`).
 pub fn is_token_wait(item: &Item) -> bool {
-    tr::waits_on_limit(item)
+    tr::waits_on_limit(item) && !pause_of(item).is_some_and(|p| p.billing_wait())
 }
 
 /// One run's record as the estimate reads it.
@@ -467,8 +468,7 @@ mod tests {
         assert_eq!(p.kind, PauseKind::DailyLimit);
         assert_eq!(p.resumes_at, "2026-12-11T00:00:00+00:00");
         assert!(
-            p.line
-                .contains("PR follow-ups reached its daily limit of $12.00"),
+            p.line.contains("PR follow-ups reached its daily limit. ") && !p.line.contains('$'),
             "{}",
             p.line
         );
