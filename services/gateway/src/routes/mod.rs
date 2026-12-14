@@ -153,6 +153,7 @@ pub mod support_access;
 pub mod system;
 pub mod system_models;
 pub mod team_jira;
+pub mod team_rules;
 pub mod telemetry;
 pub mod tests;
 pub mod tests_setup;

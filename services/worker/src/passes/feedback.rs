@@ -58,6 +58,11 @@ pub async fn run(
     // PRs per branch), otherwise reopen the original. Also strip the
     // "⚠️ Partial:" salvage marker — someone actively re-reviewing means the
     // work is being finished.
+    // A person's comment that states a general rule ("from now on ...",
+    // "we never ...") is proposed as a team rule: shown on the run and on
+    // For you to keep with one click, never kept by itself.
+    propose_rules(state, &msg).await;
+
     // A person saying the fix belongs outside the code (a setting in another
     // system) is a lesson for the team, not a request to change this code.
     // Checked first: it also holds when they closed the PR.
@@ -2037,6 +2042,77 @@ Rules:
     }
 
     Ok(())
+}
+
+/// The general rules a person's review comments on CoderHelm's pull request
+/// state ([`common::team_rules::from_review`]), each proposed once (its id
+/// comes from the comment) and only when the team keeps no rule saying the
+/// same. Automated feedback (CI, CoderHelm's own review) proposes nothing.
+async fn propose_rules(state: &WorkerState, msg: &FeedbackMessage) {
+    use common::team_rules as tr;
+    if msg.trigger_author.trim().is_empty() {
+        return;
+    }
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let pr_url = format!("https://github.com/{repo}/pull/{}", msg.pr_number);
+    let mut said: Vec<(u64, String, String)> = Vec::new();
+    if msg.review_id > 0 {
+        if let Some(t) = tr::from_review(&msg.review_body) {
+            said.push((
+                msg.review_id,
+                t,
+                format!("{pr_url}#pullrequestreview-{}", msg.review_id),
+            ));
+        }
+    }
+    for c in msg.comments.iter().filter(|c| !c.is_context) {
+        let Some(id) = c.comment_id else { continue };
+        if let Some(t) = tr::from_review(&c.body) {
+            said.push((id, t, format!("{pr_url}#discussion_r{id}")));
+        }
+    }
+    if said.is_empty() {
+        return;
+    }
+    let table = &state.config.settings_table_name;
+    let kept = match tr::load(&state.dynamo, table, &msg.team_id).await {
+        Ok(k) => k,
+        Err(e) => {
+            warn!(error = %e, "Stated rules not read; no rule proposed from the review");
+            return;
+        }
+    };
+    let team_repos = plan::fetch_team_repos(state, &msg.team_id).await;
+    let now = chrono::Utc::now().to_rfc3339();
+    for (comment, text, link) in said {
+        let repos = tr::review_scope(&text, &repo, &team_repos);
+        if tr::same_as(&text, &repos, &kept).is_some() {
+            continue;
+        }
+        let rule = tr::TeamRule {
+            id: tr::review_id(&repo, msg.pr_number, comment),
+            text,
+            repos,
+            status: tr::PROPOSED.into(),
+            source: tr::Source {
+                kind: tr::kind::REVIEW.into(),
+                by: msg.trigger_author.clone(),
+                place: format!("{repo}#{}", msg.pr_number),
+                link,
+                run_id: msg.run_id.clone(),
+            },
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            updated_by: String::new(),
+        };
+        match tr::put(&state.dynamo, table, &msg.team_id, &rule, true).await {
+            Ok(true) => {
+                info!(run_id = %msg.run_id, rule = %rule.id, "Proposed a team rule from a review comment")
+            }
+            Ok(false) => {}
+            Err(e) => warn!(error = %e, "Team rule proposal not saved"),
+        }
+    }
 }
 
 /// Feedback GitHub refused for a while (its rate limit, a 5xx, no answer) is

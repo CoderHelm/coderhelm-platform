@@ -569,7 +569,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "agent_settings",
-        label: "Edit instructions, rules, voice, agent context, workflow, git conventions and reviewer settings, and remove what the reviewer learned",
+        label: "Edit instructions, rules (and the rules people state in Chat, apps and reviews), voice, agent context, workflow, git conventions and reviewer settings, and remove what the reviewer learned",
 
         short_label: "Edit agent settings",
         min_role: "admin",
@@ -590,6 +590,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "prs_overview::put_settings",
             "stale_prs::put_keep_open",
             "review_lessons::delete_lesson",
+            "team_rules::add",
+            "team_rules::update",
+            "team_rules::remove",
         ],
     },
     Capability {

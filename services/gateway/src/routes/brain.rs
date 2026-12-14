@@ -374,6 +374,10 @@ pub struct Message {
     /// by the finished one (`Keeper`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
+    /// Standing rules the question stated, offered to keep as team rules
+    /// (`{items: [{text, repos}], can_keep}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Value>,
 }
 
 /// Where a thread's records are kept.
@@ -1852,6 +1856,9 @@ struct Run {
     /// The team has a built app map this question may read (read at the
     /// first map lookup).
     has_map: bool,
+    /// Standing rules the question states (`common::team_rules::from_chat`):
+    /// shown under the answer to keep with one confirm.
+    stated: Vec<common::team_rules::Proposal>,
 }
 
 impl Run {
@@ -3382,7 +3389,10 @@ pub async fn brain_stream(
             .as_deref()
             .is_some_and(|l| !l.trim().is_empty()),
         has_map,
+        stated: common::team_rules::from_chat(&question, &repo_names),
     };
+    // Who may keep them: the Instructions page's permission.
+    let can_keep_rules = holder.holds("agent_settings");
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(256);
     let user_id = claims.sub.clone();
@@ -3454,6 +3464,12 @@ pub async fn brain_stream(
         )
         .await;
         chat_answered("/api/brain/stream");
+        let rules_card = (!run.stated.is_empty()).then(
+            || json!({ "items": run.stated, "can_keep": can_keep_rules, "thread": thread.id }),
+        );
+        if let Some(card) = &rules_card {
+            sink.send("rules", card.clone()).await;
+        }
         // Keep the exchange: the finished answer replaces a pending one in
         // place.
         let bot_msg = Message {
@@ -3461,6 +3477,7 @@ pub async fn brain_stream(
             grounded: fin.grounded,
             used,
             map: kept_map(map),
+            rules: rules_card,
             ..keeper.answer_msg(&fin.text, false)
         };
         let saved = keeper.finish(&bot_msg).await;
@@ -3699,6 +3716,7 @@ async fn answer(
     let must_look = understood.must_look(&offered, question);
     let evidence = understood.evidence_first(&offered);
     notes.push_str(&run.run_note);
+    notes.push_str(&common::team_rules::chat_note(&run.stated));
     if !problems.is_empty() {
         notes.push_str(&format!(
             "\nAttached files that couldn't be read: {}\n",

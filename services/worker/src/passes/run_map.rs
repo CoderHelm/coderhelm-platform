@@ -251,6 +251,18 @@ impl RunMap {
         out
     }
 
+    /// For a ticket about records showing where they should not: the
+    /// repositories the map shows writing them, where the fix is planned
+    /// (`common::data_writer`). Empty for any other ticket.
+    pub fn data_writer_block(&self, title: &str, body: &str) -> String {
+        let block = self
+            .with(|l| common::data_writer::planner_block(title, body, Some(&l.graph), &self.repo));
+        if !block.is_empty() {
+            info!(repo = %self.repo, tokens = tokens(&block), "App map: where the ticket's data is written");
+        }
+        block
+    }
+
     /// What the map shows for one file of the work's repository: callers in
     /// other repositories, screens, journeys, outside services and cloud
     /// resources, each with its file:line. Empty when nothing elsewhere.
@@ -653,6 +665,47 @@ pub fn planned(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The planner of a run on the web repository is sent to the sync job
+    /// that writes the records the ticket says show wrongly, from the map's
+    /// data links (an invented map).
+    #[test]
+    fn the_planner_is_told_which_repository_writes_the_records() {
+        let graph = json!({
+            "coderhelm": { "repos": { "web": "acme/web", "sync": "acme/data-sync" } },
+            "nodes": [],
+            "files": [
+                { "p": "web/src/api/vendors.ts", "r": "web" },
+                { "p": "sync/jobs/load_vendors.py", "r": "sync" },
+                { "p": "sync/models/vendor.py", "r": "sync" }
+            ],
+            "links": [
+                { "a": "f:sync/jobs/load_vendors.py", "b": "f:sync/models/vendor.py", "k": "data",
+                  "labels": ["writes vendors"], "tables": ["vendors"],
+                  "evidence": [{ "file": "sync/jobs/load_vendors.py", "line": 42 }] },
+                { "a": "f:web/src/api/vendors.ts", "b": "f:sync/models/vendor.py", "k": "data",
+                  "labels": ["reads vendors"], "tables": ["vendors"] }
+            ]
+        });
+        let m = RunMap::of(graph, "acme/web").unwrap();
+        let block = m.data_writer_block(
+            "Inactive vendors still show on the vendors page",
+            "They should not show anywhere.",
+        );
+        assert!(
+            block
+                .contains("`vendors` is written by acme/data-sync at sync/jobs/load_vendors.py:42"),
+            "{block}"
+        );
+        assert!(
+            block.contains("the plan's tasks for the fix are in acme/data-sync"),
+            "{block}"
+        );
+        assert_eq!(
+            m.data_writer_block("Add a vendors export", "A CSV button."),
+            ""
+        );
+    }
 
     fn harbor() -> Value {
         let mut g: Value =

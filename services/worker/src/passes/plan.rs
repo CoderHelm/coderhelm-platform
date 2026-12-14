@@ -972,9 +972,23 @@ Then the ```fix_location.json block described above."#,
                 .flat_map(|(_, hits)| hits.iter())
                 .filter_map(|h| h.lines().next().map(|p| p.trim().to_string()))
                 .collect();
-            format!("{prompt}{}", m.planner_section(&likely))
+            format!(
+                "{prompt}{}{}",
+                m.planner_section(&likely),
+                m.data_writer_block(&msg.title, &msg.body)
+            )
         }
-        None => prompt,
+        // No map: a ticket about data shown wrongly still names no frontend
+        // filter in place of the writer (`common::data_writer`).
+        None => format!(
+            "{prompt}{}",
+            common::data_writer::planner_block(
+                &msg.title,
+                &msg.body,
+                None,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name)
+            )
+        ),
     };
     // The installation's contract index in short: what the likely files
     // expose to the team's other repositories and use from them (`xrepo`).
