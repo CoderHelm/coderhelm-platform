@@ -174,7 +174,13 @@ fn make_repo(root: &Path) -> String {
     std::fs::create_dir_all(&projects).unwrap();
     git(
         &projects,
-        &["clone", "-q", "--bare", seed.to_str().unwrap(), "checkout.git"],
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            "checkout.git",
+        ],
     );
     let bare = projects.join("checkout.git");
     // The runner fetches the base commit by its id.
@@ -320,7 +326,10 @@ async fn git_http(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{CLONE_TOKEN}"))
     );
-    match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         None => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -343,7 +352,10 @@ async fn git_http(
             .to_string()
     };
     let env = vec![
-        ("GIT_PROJECT_ROOT", gh.projects.to_string_lossy().to_string()),
+        (
+            "GIT_PROJECT_ROOT",
+            gh.projects.to_string_lossy().to_string(),
+        ),
         ("GIT_HTTP_EXPORT_ALL", "1".to_string()),
         ("REQUEST_METHOD", method.to_string()),
         ("PATH_INFO", format!("/{rest}")),
@@ -440,7 +452,8 @@ async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> 
     let method = req.method().clone();
     let r = next.run(req).await;
     let mut g = w.lock().unwrap();
-    g.lines.push(format!("{method} {path} {}", r.status().as_u16()));
+    g.lines
+        .push(format!("{method} {path} {}", r.status().as_u16()));
     if let Some(b) = bearer {
         if path == "/mcp" {
             g.run_tokens.insert(b);
@@ -574,7 +587,10 @@ impl World {
             .item("run_id", s_attr(&self.run_id))
             .item("status", s_attr("running"))
             .item("ticket_id", s_attr(TICKET))
-            .item("title", s_attr("Keep the postcode when the address form re-renders"))
+            .item(
+                "title",
+                s_attr("Keep the postcode when the address form re-renders"),
+            )
             .item("repo_owner", s_attr("larkspur"))
             .item("repo_name", s_attr("checkout"))
             .item("assignee_id", s_attr(USER))
@@ -661,7 +677,12 @@ impl World {
     /// The machine: a home, `git` mapped to the stand-in, the sandbox's
     /// helpers where the system has none (Linux CI), and the stub `claude`.
     fn machine(&self, edit: Edit) {
-        for d in [self.home(), self.out(), self.bin_dir(), self.scratch.0.join("tmp")] {
+        for d in [
+            self.home(),
+            self.out(),
+            self.bin_dir(),
+            self.scratch.0.join("tmp"),
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         let real_git = on_path("git").expect("git is installed");
@@ -670,7 +691,10 @@ impl World {
             &format!(
                 "#!/bin/sh\n# GitHub is the local stand-in for this test.\nexec {} -c {} \"$@\"\n",
                 sh_quote(&real_git.to_string_lossy()),
-                sh_quote(&format!("url.{}/git/.insteadOf=https://github.com/", self.gh.url)),
+                sh_quote(&format!(
+                    "url.{}/git/.insteadOf=https://github.com/",
+                    self.gh.url
+                )),
             ),
         );
         if cfg!(target_os = "linux") {
@@ -684,7 +708,10 @@ impl World {
             .join("../runner/tests/fixtures/run_success.jsonl");
         let recorded = std::fs::read_to_string(&fixture).expect("the recorded stream is there");
         for s in FIXTURE_SECRETS {
-            assert!(recorded.contains(s), "the recorded stream still carries {s}");
+            assert!(
+                recorded.contains(s),
+                "the recorded stream still carries {s}"
+            );
         }
         let workflow = match edit {
             Edit::Plan => "",
@@ -753,9 +780,10 @@ exit 0
 
     /// The real gateway router with a recorder in front, on a local port.
     async fn serve(mut self) -> World {
-        let app = crate::build_app(self.state.clone()).layer(
-            axum::middleware::from_fn_with_state(self.wire.clone(), record),
-        );
+        let app = crate::build_app(self.state.clone()).layer(axum::middleware::from_fn_with_state(
+            self.wire.clone(),
+            record,
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.server = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -767,10 +795,9 @@ exit 0
     /// The runner with the machine's environment and nothing else.
     fn runner(&self, args: &[&str]) -> Command {
         let mut c = Command::new(runner_bin());
-        let path = std::env::join_paths(
-            std::iter::once(self.bin_dir())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-        )
+        let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
         .unwrap();
         c.args(args)
             .env_clear()
@@ -832,7 +859,11 @@ exit 0
                     let id = line
                         .split("request=")
                         .nth(1)
-                        .map(|r| r.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or(""))
+                        .map(|r| {
+                            r.split(|c: char| !c.is_ascii_alphanumeric())
+                                .next()
+                                .unwrap_or("")
+                        })
                         .filter(|r| !r.is_empty())
                         .map(str::to_string);
                     said.push(line);
@@ -1011,7 +1042,9 @@ exit 0
             }
         }
         for f in files_under(&self.home().join(".coderhelm")) {
-            all.push_str(&String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()));
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&f).unwrap_or_default(),
+            ));
         }
         all
     }
@@ -1036,12 +1069,22 @@ exit 0
         let mut secrets: Vec<&str> = vec![CLONE_TOKEN, INSTALLATION_TOKEN];
         secrets.extend(wire.run_tokens.iter().map(String::as_str));
         secrets.extend(wire.runner_tokens.iter().map(String::as_str));
-        for (what, text) in [("environment", &env), ("arguments", &args), ("prompt", &prompt)] {
+        for (what, text) in [
+            ("environment", &env),
+            ("arguments", &args),
+            ("prompt", &prompt),
+        ] {
             for s in &secrets {
                 assert!(!text.contains(s), "Claude's {what} held a credential");
             }
-            assert!(!text.contains("eyJ"), "Claude's {what} held a token: {text}");
-            assert!(!text.contains("chr_"), "Claude's {what} held a refresh token");
+            assert!(
+                !text.contains("eyJ"),
+                "Claude's {what} held a token: {text}"
+            );
+            assert!(
+                !text.contains("chr_"),
+                "Claude's {what} held a refresh token"
+            );
         }
         for line in env.lines() {
             let key = line.split('=').next().unwrap_or("");
@@ -1080,8 +1123,8 @@ exit 0
             "the runner cloned with the clone token: {seen:?}"
         );
         assert!(
-            !seen.iter().any(|s| s.starts_with("git refused") || s.starts_with("refused")),
-            "a call carried the wrong token: {seen:?}"
+            !seen.iter().any(|s| s.starts_with("refused")),
+            "a GitHub API call carried the wrong token: {seen:?}"
         );
     }
 
@@ -1200,6 +1243,76 @@ fn position(states: &[String], s: &str) -> Option<usize> {
 
 // ── The cases ───────────────────────────────────────────────────────────
 
+/// The harness itself: git, mapped to the stand-in, clones and fetches the
+/// base commit over smart HTTP only with the clone token, as the runner's
+/// own git does (askpass answering git's prompt).
+#[test]
+fn the_git_stand_in_serves_the_repository_only_with_the_clone_token() {
+    let gh = github();
+    let dir = Scratch::new("git");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real_git = on_path("git").expect("git is installed");
+    write_exec(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\nexec {} -c {} \"$@\"\n",
+            sh_quote(&real_git.to_string_lossy()),
+            sh_quote(&format!(
+                "url.{}/git/.insteadOf=https://github.com/",
+                gh.url
+            )),
+        ),
+    );
+    let clone = |token: &str, to: &str| {
+        let pass = dir.0.join(format!("askpass-{to}"));
+        write_exec(
+            &pass,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  Username*) echo x-access-token ;;\n  *) echo {} ;;\nesac\n",
+                sh_quote(token)
+            ),
+        );
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        Command::new(bin.join("git"))
+            .args([
+                "-c",
+                "protocol.file.allow=never",
+                "clone",
+                "-q",
+                "--no-checkout",
+            ])
+            .arg(format!("https://github.com/{REPO}.git"))
+            .arg(dir.0.join(to))
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &dir.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", &pass)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let wrong = clone("not-the-clone-token", "wrong");
+    assert!(!wrong.status.success(), "a wrong token clones nothing");
+    let ok = clone(CLONE_TOKEN, "ok");
+    assert!(
+        ok.status.success(),
+        "the clone token clones: {}\n{:?}",
+        String::from_utf8_lossy(&ok.stderr),
+        gh.seen()
+    );
+    let head = git(&dir.0.join("ok"), &["rev-parse", "HEAD"]);
+    assert_eq!(head, gh.base_sha);
+    let tree = git(&dir.0.join("ok"), &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(tree.lines().any(|l| l == "src/address/Form.tsx"), "{tree}");
+}
+
 /// A round from enrolment to the landing message: claimed at epoch 1,
 /// progress from the recorded stream, the upload through the gate, a
 /// `LocalLand` naming the run, round 1 and epoch 1, and the finish.
@@ -1224,7 +1337,11 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     assert_eq!(rec.lease.epoch, 1, "one claim, epoch 1");
     assert_eq!(rec.round, 1);
     assert_eq!(rec.executor, Executor::Local);
-    assert_eq!(rec.state, Some(LocalState::Checking), "the finish set the state");
+    assert_eq!(
+        rec.state,
+        Some(LocalState::Checking),
+        "the finish set the state"
+    );
     assert_eq!(rec.base_sha, w.gh.base_sha);
     assert_eq!(rec.person, USER);
     assert!(!rec.device.is_empty());
@@ -1233,7 +1350,11 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     let events = w.tables().events(TEAM, &w.run_id, 1).await.unwrap();
     let got = kinds(&events);
     for k in ["started", "plan_task", "editing", "tests", "usage", "diff"] {
-        assert!(got.contains(k), "no {k} summary arrived: {got:?}\n{}", w.dump());
+        assert!(
+            got.contains(k),
+            "no {k} summary arrived: {got:?}\n{}",
+            w.dump()
+        );
     }
     let started = events
         .iter()
@@ -1257,11 +1378,10 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     assert_eq!(land.run_id, w.run_id);
     assert_eq!(land.round, 1);
     assert_eq!(land.epoch, 1);
-    let kept = w
-        .f
-        .store
-        .object("bucket", &land.upload_key)
-        .expect("the accepted commits are kept");
+    let kept =
+        w.f.store
+            .object("bucket", &land.upload_key)
+            .expect("the accepted commits are kept");
     let kept: Value = serde_json::from_slice(&kept.body).unwrap();
     let paths: BTreeSet<String> = kept["commits"]
         .as_array()
@@ -1282,10 +1402,9 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
 
     // The round is over on the server: no waiting work for Priya.
     assert!(
-        !w.f.store
-            .items("settings", TEAM)
-            .iter()
-            .any(|i| i["sk"].as_str().is_some_and(|s| s.starts_with("LOCAL_WORK#"))),
+        !w.f.store.items("settings", TEAM).iter().any(|i| i["sk"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("LOCAL_WORK#"))),
         "the waiting round is gone after the finish"
     );
 
@@ -1317,15 +1436,15 @@ async fn a_refused_path_refuses_the_upload_and_queues_nothing() {
         "a refused upload ends the round; the cloud goes on: {states:?}"
     );
     assert!(
-        rec.gate
-            .iter()
-            .any(|n| n.path == ".github/workflows/x.yml"),
+        rec.gate.iter().any(|n| n.path == ".github/workflows/x.yml"),
         "the gate named the workflow: {:?}",
         rec.gate
     );
     let sent = w.sent();
     assert!(
-        !sent.iter().any(|m| matches!(m, WorkerMessage::LocalLand(_))),
+        !sent
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(_))),
         "nothing was queued to land\n{}",
         w.dump()
     );
