@@ -508,7 +508,7 @@ impl World {
         super::tables(&self.state)
     }
 
-    /// The team, Priya, the flag, the policy, her settings, and a round
+    /// The team, Priya, the policy, her settings, and a round
     /// waiting for her machine, as the worker's hand-off leaves them.
     async fn seed(&self) {
         let s = &self.f.store;
@@ -544,13 +544,6 @@ impl World {
                 ("github_login", json!(LOGIN)),
             ],
         );
-        let kv = common::plugins::kv::Dynamo {
-            client: self.state.dynamo.clone(),
-            table: self.state.config.settings_table_name.clone(),
-        };
-        common::plugins::flag::set_local_runs(&kv, TEAM, true)
-            .await
-            .expect("the local_runs flag is set");
         let store = common::agent_policy::store::DynamoStore::new(
             self.state.dynamo.clone(),
             self.state.config.settings_table_name.clone(),
