@@ -981,7 +981,7 @@ mod continuation_tests {
     fn run_passes_src() -> &'static str {
         let src = include_str!("mod.rs");
         let start = src.find("\nasync fn run_passes(").unwrap();
-        let end = src.find("\npub(crate) async fn hand_off_at(").unwrap();
+        let end = src.find("\nasync fn hand_off_at(").unwrap();
         &src[start..end]
     }
 

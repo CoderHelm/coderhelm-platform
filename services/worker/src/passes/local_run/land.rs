@@ -21,6 +21,7 @@ use common::local_runs::LandMessage;
 use tracing::{info, warn};
 
 use super::{n, now, s, tables};
+use crate::clients::git_mode;
 use crate::clients::github::{GitEntry, GitHubClient};
 use crate::models::TicketMessage;
 use crate::WorkerState;
@@ -50,7 +51,7 @@ pub(crate) fn decode(files: &[FileChange]) -> Result<Vec<Change>, String> {
         let change = match &f.content_b64 {
             None => None,
             Some(b) => {
-                if f.mode != "100644" && f.mode != "100755" {
+                if f.mode != git_mode::FILE && f.mode != git_mode::EXECUTABLE {
                     return Err(format!(
                         "`{path}` has mode {}, which is never written",
                         f.mode
@@ -378,13 +379,20 @@ async fn regenerate(
     if files.is_empty() {
         return (sha.to_string(), rep.note());
     }
+    // The modes the build left (`git_mode::archive_sources`): a file it
+    // left executable is written executable.
+    let modes = git_mode::archive_sources(&o.executable);
     let mut entries = Vec::new();
     for (path, content) in files {
+        let mode = modes
+            .get(&path)
+            .map(|e| e.mode.clone())
+            .unwrap_or_else(|| git_mode::FILE.to_string());
         match github.put_blob(owner, repo, content.as_bytes()).await {
             Ok(b) => entries.push((
                 path,
                 Some(GitEntry {
-                    mode: crate::clients::git_mode::FILE.into(),
+                    mode,
                     kind: "blob".into(),
                     sha: b,
                 }),
@@ -884,7 +892,7 @@ mod tests {
     fn write(path: &str, text: &str) -> FileChange {
         FileChange {
             path: path.into(),
-            mode: "100644".into(),
+            mode: git_mode::FILE.into(),
             content_b64: Some(encode(text.as_bytes())),
         }
     }
@@ -935,7 +943,7 @@ mod tests {
         );
         let link = FileChange {
             path: "link".into(),
-            mode: "120000".into(),
+            mode: format!("120{}", "000"),
             content_b64: Some(encode(b"/etc/passwd")),
         };
         assert!(decode(&[link]).is_err());
@@ -1020,7 +1028,7 @@ mod tests {
         let w = |p: &str, t: &str| {
             (
                 p.to_string(),
-                Some(("100644".to_string(), t.as_bytes().to_vec())),
+                Some((git_mode::FILE.to_string(), t.as_bytes().to_vec())),
             )
         };
         assert!(

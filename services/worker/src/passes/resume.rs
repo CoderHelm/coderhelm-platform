@@ -12839,11 +12839,7 @@ pub(crate) fn poll_delay(
 
 /// Send a delayed resume message to the CI fix queue.
 /// `delay_seconds` can be 0 (immediate) or up to 900 (15 min, SQS max).
-pub(crate) async fn send_delayed_resume(
-    state: &WorkerState,
-    msg: &ResumeMessage,
-    delay_seconds: i32,
-) {
+async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
     let delay_seconds = poll_delay(
         delay_seconds,
         crate::clients::github::budget_of(msg.installation_id),
@@ -13149,4 +13145,10 @@ mod own_round_tests {
             OwnReviewProgress::default()
         );
     }
+}
+
+/// Sends a resume again after `delay_seconds`: the cloud runs a fix round
+/// a person's machine didn't take (`local_run::fix_route`).
+pub(crate) async fn resume_again(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
+    send_delayed_resume(state, msg, delay_seconds).await
 }

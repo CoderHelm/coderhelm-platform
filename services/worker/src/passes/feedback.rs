@@ -2236,7 +2236,7 @@ pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &Feedbac
 /// Returns `true` if the feedback was re-enqueued (or intentionally skipped for a
 /// cancelled run); `false` if it could not be deferred (misconfig / SQS error) so
 /// the caller can surface the loss instead of silently succeeding.
-pub(crate) async fn send_delayed_feedback(
+async fn send_delayed_feedback(
     state: &WorkerState,
     msg: &FeedbackMessage,
     delay_seconds: i32,
@@ -5085,4 +5085,15 @@ mod graph_tests {
         }
         assert!(system.contains("graph_callers"));
     }
+}
+
+/// Sends feedback again after `delay_seconds`: the cloud runs a round a
+/// person's machine didn't take, or the feedback waits for the machine's
+/// round (`local_run::fix_route`).
+pub(crate) async fn feedback_again(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    delay_seconds: i32,
+) -> bool {
+    send_delayed_feedback(state, msg, delay_seconds).await
 }
