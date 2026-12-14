@@ -304,10 +304,8 @@ pub fn check(e: &Event) -> Option<&'static str> {
                 return Some("a test framework is one short word");
             }
         }
-        Summary::Diff { hash, .. } => {
-            if !crate::upload::looks_like_hash(hash) {
-                return Some("a diff hash is sha256 hex");
-            }
+        Summary::Diff { hash, .. } if !crate::upload::looks_like_hash(hash) => {
+            return Some("a diff hash is sha256 hex");
         }
         _ => {}
     }

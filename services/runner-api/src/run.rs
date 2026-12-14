@@ -43,11 +43,12 @@ pub const QUESTIONS_MAX: usize = 8;
 pub const QUESTION_MAX: usize = 500;
 
 /// What a round is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RoundKind {
     /// The ticket's first coding round, from the server's plan.
+    #[default]
     Initial,
     /// CoderHelm's reviewer asked for changes.
     ReviewFix,

@@ -554,6 +554,14 @@ pub struct TeamPolicy {
     pub sandbox: Sandbox,
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
+    /// Runs on people's own machines (`crate::local_runs`). Off until an
+    /// admin turns it on, and the team's `local_runs` flag must be on too.
+    #[serde(default)]
+    pub local_runs: runner_api::policy::LocalRunsPolicy,
+    /// The local runs kill switch: every machine stops its Claude within
+    /// 30 seconds and takes nothing new; uploads are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_runs_pause: Option<Pause>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub updated_by: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -570,6 +578,8 @@ impl Default for TeamPolicy {
             pause: None,
             sandbox: Sandbox::default(),
             ask_timeout_secs: DEFAULT_ASK_TIMEOUT_SECS,
+            local_runs: Default::default(),
+            local_runs_pause: None,
             updated_by: String::new(),
             updated_at: String::new(),
         }

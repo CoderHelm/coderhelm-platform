@@ -58,6 +58,27 @@ pub enum Queue {
     Cap,
 }
 
+/// How a run is kept apart from the rest of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// Claude Code's own sandbox, under the locked profile.
+    #[default]
+    Sandbox,
+    /// A container with only the repository copy mounted. Not available in
+    /// version 1: a team that picks it keeps every run in the cloud until
+    /// runners can do it.
+    Container,
+}
+
+impl Isolation {
+    /// Runners can run under this now.
+    pub fn available(self) -> bool {
+        self == Isolation::Sandbox
+    }
+}
+
 /// The block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -124,6 +145,13 @@ pub struct LocalRunsPolicy {
     pub wall_minutes: u32,
     #[serde(default = "default_stall_minutes")]
     pub stall_minutes: u32,
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// Command shapes people may allow on their own machines (`docker
+    /// compose up *`). Empty: none. Never anything on the runner's
+    /// hard-deny list.
+    #[serde(default)]
+    pub allowable_commands: Vec<String>,
 }
 
 fn yes() -> bool {

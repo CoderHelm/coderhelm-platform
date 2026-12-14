@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 common = { path = "../common" }
+runner-api = { path = "../runner-api", features = ["openapi"] }
 # Lambda runtime
 lambda_http = "0.13"
 lambda_runtime = "1.5"

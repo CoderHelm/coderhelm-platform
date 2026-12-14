@@ -1,6 +1,8 @@
 //! What the dashboard reads and sets: the person's machines and settings,
 //! the admin's list, a run's local state, and the notices a machine shows.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::poll::RepoReadiness;
@@ -197,6 +199,48 @@ pub struct PersonSettings {
     /// Bumped on every save; a save that read an older one is refused.
     #[serde(default)]
     pub version: u64,
+    /// A notification asks before each start; no answer in 2 minutes and
+    /// the machine's offline choice decides.
+    #[serde(default)]
+    pub ask_before_start: bool,
+    /// Each machine's own choice when it is off (device id to choice); the
+    /// team's fallback when absent. Bounded by the team's longest hold.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machine_offline: BTreeMap<String, crate::policy::Fallback>,
+    /// Commands the person allows on each machine (device id to commands),
+    /// within the shapes the team permits. Off unless set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_commands: BTreeMap<String, Vec<AllowedCommand>>,
+    /// Which machine gets new tickets.
+    #[serde(default)]
+    pub preferred_machine: PreferredMachine,
+}
+
+/// A command shape a person allows on one machine, for one repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AllowedCommand {
+    /// A `Bash(...)` rule body, as `docker compose up *`.
+    pub shape: String,
+    /// `owner/name`.
+    pub repo: String,
+    /// Where it comes from, in a few words.
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub on: bool,
+}
+
+/// Which of the person's machines gets new tickets.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "pick", rename_all = "snake_case")]
+pub enum PreferredMachine {
+    /// The ready machine heard from last.
+    #[default]
+    LastUsed,
+    /// The first ready one of these.
+    InOrder { order: Vec<String> },
 }
 
 fn yes() -> bool {
@@ -240,6 +284,341 @@ pub struct Me {
     pub github_linked: bool,
     /// The one-line install command for this install.
     pub install_command: String,
+    /// The person's rounds waiting for or running on their machines, the
+    /// running one first.
+    #[serde(default)]
+    pub queue: Vec<QueueItem>,
+    /// Their last local runs.
+    #[serde(default)]
+    pub recent: Vec<RecentRun>,
+    /// The last 30 days, from server-observed outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+    /// The admin to ask while runs on machines are off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_name: String,
+    /// The person's email, for "Send me the link".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
+}
+
+/// One round in the person's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueItem {
+    pub run_id: String,
+    pub ticket_key: String,
+    pub title: String,
+    /// For the one running: its plan task and how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
+/// How a recent local run ended up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RecentOutcome {
+    PrOpen,
+    Merged,
+    Moved,
+    Closed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecentRun {
+    pub run_id: String,
+    pub ticket_key: String,
+    pub title: String,
+    pub outcome: RecentOutcome,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Stats {
+    pub runs_30d: u32,
+    pub merged_30d: u32,
+    /// Pull requests whose CI passed on the first try.
+    pub first_try: u32,
+}
+
+/// `GET /api/local-runs/foryou`: the person's local queue for For you.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LocalForYou {
+    /// On or waiting for the person's machines.
+    pub running: Vec<LocalForYouRun>,
+    /// Their tickets that went to the cloud (or another machine).
+    pub elsewhere: Vec<LocalForYouRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LocalForYouRun {
+    pub run_id: String,
+    pub ticket_key: String,
+    pub title: String,
+    pub task: u32,
+    pub of: u32,
+    /// The one line For you shows.
+    pub line: String,
+    pub executor: Executor,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_name: String,
+    /// Waiting for an offline machine: when the cloud takes it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_at: String,
+}
+
+/// Where a pool stands against the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PoolStatus {
+    Even,
+    Trying,
+    Ahead,
+    Behind,
+}
+
+/// One pool's outcomes over 30 days. Only server-observed outcomes count
+/// (merges, CI on GitHub, fix rounds, reverts); nothing a machine reports
+/// about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PoolStats {
+    pub runs: u32,
+    pub merged: u32,
+    pub first_try: u32,
+    /// Fix rounds per pull request, on average.
+    pub rounds: f64,
+    /// Median minutes from start to the pull request.
+    pub minutes_to_pr: u32,
+    pub reverted: u32,
+    /// Tokens per merged pull request on the team's budget; absent for the
+    /// local pool (each person's own plan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_merge: Option<u64>,
+    pub status: PoolStatus,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<u32>,
+    /// Runs whose work passed on the machine and on CoderHelm's check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pass: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MachinePool {
+    pub machine_name: String,
+    pub person_name: String,
+    pub runs: u32,
+    pub merged: u32,
+    pub first_try: u32,
+    pub rounds: u32,
+    pub reverted: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LearningFinding {
+    pub title: String,
+    pub body: String,
+}
+
+/// `GET /api/local-runs/learning`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LocalLearning {
+    pub cloud: PoolStats,
+    pub local: PoolStats,
+    pub by_machine: Vec<MachinePool>,
+    pub findings: Vec<LearningFinding>,
+}
+
+/// A moment a person may be told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Moment {
+    PlanReady,
+    NeedsAnswer,
+    Started,
+    PrReady,
+    Fixed,
+    Limit,
+    Failed,
+}
+
+impl Moment {
+    pub const ALL: [Moment; 7] = [
+        Moment::PlanReady,
+        Moment::NeedsAnswer,
+        Moment::Started,
+        Moment::PrReady,
+        Moment::Fixed,
+        Moment::Limit,
+        Moment::Failed,
+    ];
+
+    /// Someone is blocked on the person: shown in quiet hours when they let
+    /// urgent ones through.
+    pub fn urgent(self) -> bool {
+        matches!(
+            self,
+            Moment::PlanReady | Moment::NeedsAnswer | Moment::Limit
+        )
+    }
+}
+
+/// Where a person is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Desktop,
+    Push,
+    Email,
+    Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Quiet {
+    pub on: bool,
+    /// `HH:MM` in the person's time zone.
+    pub from: String,
+    pub to: String,
+    /// Urgent moments still come through.
+    pub urgent_through: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Digest {
+    pub on: bool,
+    /// `HH:MM` in the person's time zone.
+    pub at: String,
+}
+
+/// "When my machine is closed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Closed {
+    /// The cloud after the team's wait.
+    #[default]
+    Cloud,
+    /// Hold until the machine is back (bounded by `max_hold_hours`).
+    Hold,
+    /// Hold until `hold_until`, then the cloud.
+    HoldUntil,
+}
+
+/// `GET/PUT /api/local-runs/notifications`: a person's choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LocalNotify {
+    pub grid: BTreeMap<Moment, BTreeMap<Channel, bool>>,
+    pub quiet: Quiet,
+    pub digest: Digest,
+    pub closed: Closed,
+    /// `HH:MM` in the person's time zone, for `hold_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<String>,
+    /// The team's longest hold (read only; the team's policy sets it).
+    pub max_hold_hours: u32,
+    /// The person's IANA time zone (`Europe/Madrid`); UTC when absent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub time_zone: String,
+    /// Bumped on every save; send it back in `If-Match`.
+    #[serde(default)]
+    pub version: u64,
+}
+
+impl LocalNotify {
+    /// The defaults of the design (15.3): desktop for every moment, push for
+    /// the urgent ones, email for plan ready and questions, digest for the
+    /// rest; quiet 19:00 to 08:00 with urgent ones through; a digest at
+    /// 08:30; the cloud when the machine is closed.
+    pub fn defaults(max_hold_hours: u32) -> Self {
+        let grid = Moment::ALL
+            .iter()
+            .map(|m| {
+                let urgent = m.urgent();
+                (
+                    *m,
+                    BTreeMap::from([
+                        (Channel::Desktop, true),
+                        (Channel::Push, urgent),
+                        (
+                            Channel::Email,
+                            matches!(m, Moment::PlanReady | Moment::NeedsAnswer),
+                        ),
+                        (Channel::Digest, !urgent),
+                    ]),
+                )
+            })
+            .collect();
+        LocalNotify {
+            grid,
+            quiet: Quiet {
+                on: true,
+                from: "19:00".into(),
+                to: "08:00".into(),
+                urgent_through: true,
+            },
+            digest: Digest {
+                on: true,
+                at: "08:30".into(),
+            },
+            closed: Closed::Cloud,
+            hold_until: None,
+            max_hold_hours,
+            time_zone: String::new(),
+            version: 0,
+        }
+    }
+
+    /// The person wants `m` on `c`.
+    pub fn wants(&self, m: Moment, c: Channel) -> bool {
+        self.grid
+            .get(&m)
+            .and_then(|r| r.get(&c))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Why the choices can't be saved, or `None`.
+    pub fn invalid(&self) -> Option<&'static str> {
+        let hm = |v: &str| {
+            let mut it = v.split(':');
+            matches!(
+                (it.next().and_then(|h| h.parse::<u32>().ok()), it.next().and_then(|m| m.parse::<u32>().ok()), it.next()),
+                (Some(h), Some(m), None) if h < 24 && m < 60 && v.len() == 5
+            )
+        };
+        if !hm(&self.quiet.from) || !hm(&self.quiet.to) || !hm(&self.digest.at) {
+            return Some("Times are written as 19:00.");
+        }
+        if self.closed == Closed::HoldUntil && !self.hold_until.as_deref().is_some_and(hm) {
+            return Some("Say until when to hold, as 09:00.");
+        }
+        if self.time_zone.len() > 64 {
+            return Some("That time zone isn't one CoderHelm knows.");
+        }
+        None
+    }
 }
 
 /// `POST /api/local-runs/kill`.
