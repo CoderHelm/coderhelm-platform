@@ -57,6 +57,10 @@ pub struct CardView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TaxIdView {
+    /// Stripe's id for the tax id: what `DELETE /api/billing/tax-ids/{id}`
+    /// takes. Missing on rows written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub value_masked: String,

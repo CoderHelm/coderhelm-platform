@@ -344,6 +344,7 @@ fn mirror_customer(row: &mut BillingRow, c: &Customer) {
             .data
             .iter()
             .map(|t| TaxIdDisplay {
+                id: Some(t.id.clone()).filter(|id| !id.is_empty()),
                 kind: t.kind.clone(),
                 value_masked: mask(&t.value),
                 verification: t.verification.as_ref().map(|v| v.status.clone()),
