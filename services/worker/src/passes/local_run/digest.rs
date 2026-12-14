@@ -84,6 +84,116 @@ pub(crate) fn params(
     m.as_object().cloned().unwrap_or_default()
 }
 
+/// Sends one of the local-run emails (`template`) to the person, with a
+/// signed unsubscribe link for the local-run emails (one switch for the
+/// digest and the single moments). `params` gets the link. True when sent.
+pub(crate) async fn send_mail(
+    state: &WorkerState,
+    team: &str,
+    person: &str,
+    template: &'static str,
+    params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let table = &state.config.settings_table_name;
+    let Some(m) = super::member(state, team, person).await else {
+        return false;
+    };
+    if m.email.is_empty() || state.secrets.jwt_secret.is_empty() {
+        return false;
+    }
+    let token = common::unsubscribe::sign(
+        &state.secrets.jwt_secret,
+        team,
+        person,
+        UNSUBSCRIBE_PURPOSE,
+        Utc::now().timestamp() + common::unsubscribe::VALID_SECS,
+    );
+    let link = common::unsubscribe::url(&token);
+    let p = params(&link);
+    let Some(email) = common::mail::own_email(template, &p) else {
+        warn!(
+            team,
+            template, "Local runs: an email didn't pass its template's check"
+        );
+        return false;
+    };
+    let mail = common::mail::Mail {
+        kind: template.into(),
+        to: m.email.clone(),
+        template,
+        params: p,
+        ses: common::mail::SesBody::Simple {
+            subject: email.subject.clone(),
+            text: email.text.clone(),
+            html: Some(email.html.clone()),
+            headers: crate::passes::weekly_summary::unsubscribe_headers(&link)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        },
+    };
+    let clock = common::deliveries::Clock::start();
+    let sent = common::mail::send(&crate::clients::email::sender(state), &mail).await;
+    common::deliveries::record(
+        &state.dynamo,
+        table,
+        team,
+        &common::mail::delivery(template, &m.email, &sent, clock.ms()),
+    )
+    .await;
+    sent.is_ok()
+}
+
+/// The parameters of one moment's email.
+pub(crate) fn moment_params(
+    p: &Pending,
+    app: &str,
+    unsubscribe: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    use common::mail::templates::fit;
+    let m = serde_json::json!({
+        "ticket": fit(&p.ticket_key, 60),
+        "line": fit(&line(p), 200),
+        "link": format!("{app}{}", p.link),
+        "settings": format!("{app}/local-runs/notifications/"),
+        "unsubscribe": unsubscribe,
+    });
+    m.as_object().cloned().unwrap_or_default()
+}
+
+const MAILED_PREFIX: &str = "LOCAL_MAILED#";
+
+/// One email for a moment of a run, once per run and moment: the first
+/// claim of `LOCAL_MAILED#<run>#<moment>` sends it.
+pub(crate) async fn moment_email(state: &WorkerState, team: &str, p: &Pending) {
+    let moment = serde_json::to_value(p.moment)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let claimed = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(team))
+        .item("sk", s(&format!("{MAILED_PREFIX}{}#{moment}", p.run_id)))
+        .item(
+            "ttl",
+            aws_sdk_dynamodb::types::AttributeValue::N((p.at + 30 * 86_400).to_string()),
+        )
+        .condition_expression("attribute_not_exists(sk)")
+        .send()
+        .await
+        .is_ok();
+    if !claimed {
+        return;
+    }
+    let app = common::public_urls::app_url_from_env().trim_end_matches('/');
+    let _ = send_mail(state, team, &p.person_id, "local_moment", |unsubscribe| {
+        moment_params(p, app, unsubscribe)
+    })
+    .await;
+}
+
 /// The periodic tick: every team's pending digests.
 pub(crate) async fn sweep(state: &WorkerState) {
     let now = Utc::now();
@@ -166,55 +276,12 @@ async fn person_digest(state: &WorkerState, team: &str, person: &str, now: DateT
     if items.is_empty() {
         return false;
     }
-    let Some(m) = super::member(state, team, person).await else {
-        return false;
-    };
-    if m.email.is_empty() || state.secrets.jwt_secret.is_empty() {
-        return false;
-    }
-    let token = common::unsubscribe::sign(
-        &state.secrets.jwt_secret,
-        team,
-        person,
-        UNSUBSCRIBE_PURPOSE,
-        now.timestamp() + common::unsubscribe::VALID_SECS,
-    );
-    let link = common::unsubscribe::url(&token);
-    let app = common::public_urls::app_url_from_env();
-    let team_name = String::new();
-    let p = params(&team_name, &items, app.trim_end_matches('/'), &link);
-    let Some(email) = common::mail::own_email("local_digest", &p) else {
-        warn!(
-            team,
-            "Local runs: the digest didn't pass its template's check"
-        );
-        return false;
-    };
-    let mail = common::mail::Mail {
-        kind: "local_digest".into(),
-        to: m.email.clone(),
-        template: "local_digest",
-        params: p,
-        ses: common::mail::SesBody::Simple {
-            subject: email.subject.clone(),
-            text: email.text.clone(),
-            html: Some(email.html.clone()),
-            headers: crate::passes::weekly_summary::unsubscribe_headers(&link)
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect(),
-        },
-    };
-    let clock = common::deliveries::Clock::start();
-    let sent = common::mail::send(&crate::clients::email::sender(state), &mail).await;
-    common::deliveries::record(
-        &state.dynamo,
-        table,
-        team,
-        &common::mail::delivery("local_digest", &m.email, &sent, clock.ms()),
-    )
+    let app = common::public_urls::app_url_from_env().trim_end_matches('/');
+    let sent = send_mail(state, team, person, "local_digest", |unsubscribe| {
+        params("", &items, app, unsubscribe)
+    })
     .await;
-    if sent.is_err() {
+    if !sent {
         return false;
     }
     for item in &items {
@@ -284,6 +351,20 @@ mod tests {
         assert_eq!(p["total"], 7);
         assert_eq!(p["item1_link"], "https://helm.example.org/runs/run-1");
         assert!(p.contains_key("item5_title") && !p.contains_key("item6_title"));
+    }
+
+    #[test]
+    fn a_moment_email_names_the_ticket_and_a_fixed_line() {
+        let app = common::public_urls::app_url_from_env();
+        let app = app.trim_end_matches('/');
+        let p = moment_params(
+            &pending(Moment::Fixed, "fixed"),
+            app,
+            &format!("{app}/email/unsubscribe?t=x"),
+        );
+        assert_eq!(p["line"], "SHOP-412: a fix round landed");
+        assert_eq!(p["link"], format!("{app}/runs/run-1"));
+        assert!(common::mail::own_email("local_moment", &p).is_some());
     }
 
     #[test]

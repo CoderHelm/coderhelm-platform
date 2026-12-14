@@ -998,6 +998,30 @@ pub const TEMPLATES: &[Template] = &[
         install_may_send: true,
     },
     Template {
+        id: "local_moment",
+        subject: "news on a run from your machine",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[
+            p("ticket", Kind::Line(60)),
+            p("line", Kind::Line(200)),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+        ],
+        body: &[
+            Part::Preview("{line}"),
+            Part::Title("A run from your machine", "{ticket}"),
+            Part::Para("{line}."),
+            Part::Button("Open the run", "link"),
+            Part::Why("You get this because you chose email for this moment of runs on your machine."),
+            Part::FooterLink("Notification choices", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
         id: "token_spend",
         // The headline names the feature and the dollars in the body; a
         // subject names only values that cannot carry words.

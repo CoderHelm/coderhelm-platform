@@ -395,9 +395,29 @@ pub(crate) async fn notice(
                 )
                 .await
             }
-            // Email goes out with the run's own mail (the ticket and pull
-            // request notices); the digest carries the rest.
-            Channel::Email => Ok(()),
+            // One email per run and moment, for the moments the person
+            // chose email for.
+            Channel::Email => {
+                if matches!(moment, Moment::PrReady | Moment::Fixed | Moment::Failed) {
+                    digest::moment_email(
+                        state,
+                        team,
+                        &notify::Pending {
+                            id,
+                            person_id: person.to_string(),
+                            moment,
+                            channel: c,
+                            kind: kind.to_string(),
+                            ticket_key: ticket_key.to_string(),
+                            run_id: run_id.to_string(),
+                            link: link.clone(),
+                            at: now(),
+                        },
+                    )
+                    .await;
+                }
+                Ok(())
+            }
         };
         if let Err(e) = r {
             warn!(run_id, error = %e, "Local runs: a notice wasn't kept");

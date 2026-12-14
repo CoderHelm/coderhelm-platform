@@ -517,6 +517,55 @@ def plan_owed_wait(run, now):
     return now < updated + timedelta(minutes=MAX_PLAN_ORPHAN_MINUTES)
 
 
+# A run on a person's machine waits for that machine (`local_runs`): the
+# worker's own check (`LocalTick`) moves it to the cloud when the wait is
+# over, so this sweep leaves it alone while it legitimately waits.
+LOCAL_WAITING_STATES = (
+    "queued",
+    "offered",
+    "awaiting_start",
+    "waiting_for_machine",
+    "running",
+    "uploading",
+    "checking",
+    "limit",
+    "needs_answer",
+)
+# Past its fallback time or lease, the worker's check is given this long to
+# move the run before the sweep treats it as stuck.
+LOCAL_GRACE_SECONDS = 30 * 60
+# A run waiting on a person's answer or their Claude plan's reset is left
+# for at most this long without moving.
+LOCAL_PERSON_WAIT_HOURS = 72
+
+
+def _epoch(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def local_wait(run, now):
+    """True while a run on a person's machine legitimately waits: within its
+    fallback time or hold, or under a live lease (plus grace), or waiting
+    for its person's answer or plan reset."""
+    if run.get("executor") != "local":
+        return False
+    state = run.get("local_state") or ""
+    if state not in LOCAL_WAITING_STATES:
+        return False
+    ts = int(now.timestamp())
+    if _epoch(run.get("lease_until")) + LOCAL_GRACE_SECONDS >= ts:
+        return True
+    if _epoch(run.get("local_fallback_at")) + LOCAL_GRACE_SECONDS >= ts:
+        return True
+    if state in ("limit", "needs_answer", "awaiting_start"):
+        updated = _parse_time(run.get("updated_at") or run.get("created_at"))
+        return updated is not None and now < updated + timedelta(hours=LOCAL_PERSON_WAIT_HOURS)
+    return False
+
+
 def _million(n):
     """A token count in words: "4 million", or the number when it is not whole millions."""
     return f"{n // 1000000} million" if n % 1000000 == 0 else f"{n:,}"
@@ -773,6 +822,7 @@ def handler(event, context):
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
+            "executor, local_state, lease_until, local_fallback_at, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -802,6 +852,10 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if local_wait(item, now):
+                # A person's machine has it, or it waits for one: the
+                # worker's local-run check moves it when the wait is over.
                 continue
             if status == "running" and round_in_budget(item, now):
                 # Its fix round is still inside its own budget.

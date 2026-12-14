@@ -210,6 +210,17 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "local_moment",
+            "local_moment",
+            json!({
+                "ticket": "SHOP-412", "line": "SHOP-412: pull request ready",
+                "link": format!("{APP}/runs/run-1"),
+                "settings": format!("{APP}/local-runs/notifications/"),
+                "unsubscribe": format!("{APP}/email/unsubscribe?t=test"),
+            }),
+            Some("Acme"),
+        ),
+        (
             "local_digest",
             "local_digest",
             json!({

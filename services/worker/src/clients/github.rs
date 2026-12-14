@@ -3869,6 +3869,7 @@ impl GitHubClient {
     /// named (`(name, email)` each) and returns its sha: a round written on
     /// a person's machine keeps them as its author, with CoderHelm's App as
     /// the committer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn put_commit_as(
         &self,
         owner: &str,

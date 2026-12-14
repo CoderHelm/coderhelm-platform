@@ -1,0 +1,15 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: news on a run from your machine
+
+A run from your machine
+SHOP-412
+
+SHOP-412: pull request ready.
+
+Open the run: https://helm.example.org/runs/run-1
+
+--
+You get this because you chose email for this moment of runs on your machine.
+Notification choices: https://helm.example.org/local-runs/notifications/
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

@@ -79,6 +79,8 @@ pub fn kind_of(template: &str) -> &'static str {
         t if crate::billing::Template::parse(t).is_some() => "notices",
         "run_complete" | "run_failed" | "review" | "review_complete" | "plugin_approval"
         | "skill_run_result" | "support_update" | "update_notice" => "notices",
+        // Runs on people's machines: their moments and daily digest.
+        t if t.starts_with("local_") => "notices",
         t if t.starts_with("run_") || t.starts_with("review_") => "notices",
         _ => "other",
     }
