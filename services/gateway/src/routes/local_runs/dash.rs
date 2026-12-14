@@ -1375,6 +1375,155 @@ pub async fn run_start(
     }
 }
 
+// ── Rating ─────────────────────────────────────────────────────────────
+
+/// The reasons a rating may give.
+pub const RATING_REASONS: &[&str] = &[
+    "wrong_approach",
+    "missed_part",
+    "too_many_changes",
+    "broke_something",
+    "good",
+];
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct RatingBody {
+    pub good: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Why a rating can't be taken.
+pub fn rating_invalid(b: &RatingBody) -> Option<&'static str> {
+    if b.reasons.len() > 5
+        || b.reasons
+            .iter()
+            .any(|r| r.len() > 40 || !RATING_REASONS.contains(&r.as_str()))
+    {
+        return Some("Reasons are up to 5 of wrong_approach, missed_part, too_many_changes, broke_something, good.");
+    }
+    None
+}
+
+/// The rating's reward event: the local coder's pool, one per person and
+/// run (the first counts, as with any rating); the assignee's own rating
+/// of work their machine did counts at half (`value` 0.5, noted
+/// `self_rated`).
+pub fn rating_event(
+    team: &str,
+    run: &str,
+    person: &str,
+    good: bool,
+    self_rated: bool,
+    at: &str,
+) -> common::rewards::event::RewardEvent {
+    use common::rewards::event::{RewardEvent, RewardKind, AGENT_CODER};
+    let kind = if good {
+        RewardKind::RatingUp
+    } else {
+        RewardKind::RatingDown
+    };
+    let agent = common::local_runs::learning::pool(AGENT_CODER, true);
+    let mut e = RewardEvent::new(
+        team,
+        kind,
+        &agent,
+        at,
+        &format!("local_rating#{run}#{person}"),
+    )
+    .with_detail(if good {
+        "A person rated a run on a machine good"
+    } else {
+        "A person rated a run on a machine bad"
+    })
+    .with_source("dashboard:local_run_rating");
+    e.run_id = run.to_string();
+    if self_rated {
+        e = e.with_value(0.5);
+        e.notes.push("self_rated".into());
+    }
+    e
+}
+
+/// `POST /api/runs/{run_id}/local/rating`: a member rates a local run's
+/// work. One rating per person per run; a repeat overwrites the stored one.
+#[utoipa::path(post, path = "/api/runs/{run_id}/local/rating", tag = "Local runs",
+    params(("run_id" = String, Path)), request_body = RatingBody,
+    responses((status = 200, body = RunLocal), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody)))]
+pub async fn run_rating(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+    Json(body): Json<RatingBody>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if claims.api_key.is_some() || claims.support_view.is_some() {
+        return forbidden("Only a person rates a run.");
+    }
+    if let Some(why) = rating_invalid(&body) {
+        return invalid(why);
+    }
+    let team = claims.team_id.clone();
+    let item = match run_item(&state, &team, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let rec = RunRecord::from_item(&item);
+    if rec.executor != Executor::Local && rec.person.is_empty() {
+        return conflict("This run didn't run on a machine.");
+    }
+    let at = Utc::now().to_rfc3339();
+    let self_rated = assignee_of(&rec) == claims.sub || rec.person == claims.sub;
+    let saved = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(&team))
+        .item("sk", s(&format!("LOCAL_RATING#{run_id}#{}", claims.sub)))
+        .item("good", AttributeValue::Bool(body.good))
+        .item(
+            "reasons",
+            s(&serde_json::to_string(&body.reasons).unwrap_or_default()),
+        )
+        .item("self_rated", AttributeValue::Bool(self_rated))
+        .item("at", s(&at))
+        .send()
+        .await;
+    if let Err(e) = saved {
+        return unavailable(
+            "Rating not saved",
+            aws_sdk_dynamodb::error::DisplayErrorContext(&e),
+        );
+    }
+    let ev = rating_event(&team, &run_id, &claims.sub, body.good, self_rated, &at);
+    if let Err(e) =
+        common::rewards::store::Store::new(&state.dynamo, &state.config.settings_table_name)
+            .record(&ev)
+            .await
+    {
+        warn!(error = %e, "Local run rating not recorded for learning");
+    }
+    tables(&state)
+        .audit(
+            &team,
+            &claims.email,
+            action::RATED,
+            &run_id,
+            &format!(
+                "{}{}",
+                if body.good { "good" } else { "bad" },
+                if self_rated { " (self rated)" } else { "" }
+            ),
+        )
+        .await;
+    match run_view(&state, &claims, &team, &run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
 // ── For you ────────────────────────────────────────────────────────────
 
 fn line_of(state: Option<LocalState>, machine: &str, task_title: Option<&str>) -> String {
@@ -2068,6 +2217,57 @@ mod unit {
     use super::*;
 
     #[test]
+    fn ratings_score_the_local_coder_and_self_ratings_at_half() {
+        use common::rewards::event::RewardKind;
+        let e = rating_event(
+            "TEAM#larkspur",
+            "RUN1",
+            "USER#sam",
+            true,
+            false,
+            "2026-12-14T12:00:00Z",
+        );
+        assert_eq!(
+            (e.kind, e.agent.as_str()),
+            (Some(RewardKind::RatingUp), "coder@local")
+        );
+        assert_eq!(
+            common::rewards::score::shape(RewardKind::RatingUp, e.value),
+            1.0
+        );
+        let own = rating_event(
+            "TEAM#larkspur",
+            "RUN1",
+            "USER#priya",
+            false,
+            true,
+            "2026-12-14T12:00:00Z",
+        );
+        assert_eq!(own.kind, Some(RewardKind::RatingDown));
+        assert_eq!(
+            common::rewards::score::shape(RewardKind::RatingDown, own.value),
+            0.5
+        );
+        assert!(own.notes.iter().any(|n| n == "self_rated"));
+        assert_ne!(e.dedup, own.dedup, "one per person per run");
+        let bad = RatingBody {
+            good: false,
+            reasons: vec!["because".into()],
+        };
+        assert!(rating_invalid(&bad).is_some());
+        let many = RatingBody {
+            good: false,
+            reasons: vec!["missed_part".into(); 6],
+        };
+        assert!(rating_invalid(&many).is_some());
+        let ok = RatingBody {
+            good: false,
+            reasons: vec!["missed_part".into(), "broke_something".into()],
+        };
+        assert!(rating_invalid(&ok).is_none());
+    }
+
+    #[test]
     fn install_command_by_deployment() {
         assert_eq!(
             install_command_for(false, "https://api.example.org"),
@@ -2117,7 +2317,7 @@ mod unit {
         use runner_api::upload::FileChange;
         let f = |p: &str| FileChange {
             path: p.into(),
-            mode: "100644".into(),
+            mode: runner_api::upload::MODE_FILE.into(),
             content_b64: Some("eA==".into()),
         };
         let a = Accepted {

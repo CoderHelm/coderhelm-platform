@@ -71,6 +71,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
     ("POST", "/runs/:run_id/local/start", "dash::run_start"),
+    ("POST", "/runs/:run_id/local/rating", "dash::run_rating"),
     ("GET", "/local-runs/foryou", "dash::foryou"),
     ("GET", "/local-runs/learning", "dash::learning"),
     ("GET", "/local-runs/notifications", "dash::notifications"),

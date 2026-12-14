@@ -47,6 +47,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::dash::run_where,
         super::dash::run_held,
         super::dash::run_start,
+        super::dash::run_rating,
         super::dash::foryou,
         super::dash::learning,
         super::dash::notifications,
@@ -60,6 +61,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         runner_api::Report,
         super::dash::PauseBody,
         super::dash::HeldBody,
+        super::dash::RatingBody,
         super::dash::Sent,
     )),
     tags(

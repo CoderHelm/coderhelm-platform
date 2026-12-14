@@ -2108,6 +2108,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/local/start",
             post(routes::local_runs::dash::run_start),
         )
+        .route(
+            "/runs/:run_id/local/rating",
+            post(routes::local_runs::dash::run_rating),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::auth::require_auth,

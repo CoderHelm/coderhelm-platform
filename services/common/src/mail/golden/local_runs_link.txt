@@ -1,7 +1,7 @@
 From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
-Subject: Acme CoderHelm: set up CoderHelm on your computer
+Subject: Acme CoderHelm: set up runs on your computer
 
-Set up CoderHelm on your computer
+Set up runs on your computer
 
 You asked for the link to run your CoderHelm tickets on your own computer.
 

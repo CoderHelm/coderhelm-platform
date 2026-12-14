@@ -572,25 +572,24 @@ impl World {
 
         // The run record, routed to Priya's machine.
         let now = super::now();
-        self.state
-            .dynamo
-            .put_item()
-            .table_name(&self.state.config.runs_table_name)
-            .item("team_id", s_attr(TEAM))
-            .item("run_id", s_attr(&self.run_id))
-            .item("status", s_attr("running"))
-            .item("ticket_id", s_attr(TICKET))
-            .item(
-                "title",
-                s_attr("Keep the postcode when the address form re-renders"),
-            )
-            .item("repo_owner", s_attr("larkspur"))
-            .item("repo_name", s_attr("checkout"))
-            .item("assignee_id", s_attr(USER))
-            .item("created_at", s_attr(&super::rfc(now)))
-            .send()
-            .await
-            .expect("the run record is written");
+        // Seeded as the stand-in's own item (a test fixture, not a run start).
+        self.f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(self.run_id)),
+                ("status", json!("running")),
+                ("ticket_id", json!(TICKET)),
+                (
+                    "title",
+                    json!("Keep the postcode when the address form re-renders"),
+                ),
+                ("repo_owner", json!("larkspur")),
+                ("repo_name", json!("checkout")),
+                ("assignee_id", json!(USER)),
+                ("created_at", json!(super::rfc(now))),
+            ],
+        );
         t.set_route(
             TEAM,
             &self.run_id,

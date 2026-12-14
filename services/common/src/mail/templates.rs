@@ -603,7 +603,7 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "local_runs_link",
-        subject: "set up CoderHelm on your computer",
+        subject: "set up runs on your computer",
         subject_by: "",
         subjects: &[],
         own_subjects: &[],

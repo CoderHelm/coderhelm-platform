@@ -297,6 +297,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::run_where",
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
+            "local_runs::dash::run_rating",
         ],
     },
     Capability {

@@ -157,7 +157,7 @@ fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
         message: "Show the order total".into(),
         files: vec![FileChange {
             path: path.into(),
-            mode: "100644".into(),
+            mode: runner_api::upload::MODE_FILE.into(),
             content_b64: Some(encode(body.as_bytes())),
         }],
     }]
@@ -950,4 +950,67 @@ async fn a_held_round_starts_when_its_person_says_yes() {
         .iter()
         .any(|i| i.to_string().contains("local_run_start_approved"));
     assert!(audit);
+}
+
+#[tokio::test]
+async fn people_rate_a_local_run_once_each() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN5", "SHOP-416").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN5".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    let rate = |who: Claims, good: bool| {
+        let state = state.clone();
+        async move {
+            read(
+                dash::run_rating(
+                    State(state),
+                    Extension(who),
+                    Path("RUN5".into()),
+                    Json(dash::RatingBody {
+                        good,
+                        reasons: vec!["missed_part".into()],
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let (s, v) = rate(claims(SAM, "member", None), true).await;
+    assert_eq!(
+        (s, v["run_id"].as_str()),
+        (StatusCode::OK, Some("RUN5")),
+        "{v}"
+    );
+    rate(claims(SAM, "member", None), false).await;
+    let (s, _) = rate(claims(PRIYA, "member", Some("priya-raman")), false).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = rate(claims("USER#vik", "viewer", None), true).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let items = f.store.items("settings", TEAM);
+    let sam: Vec<&Value> = items
+        .iter()
+        .filter(|i| i["sk"] == "LOCAL_RATING#RUN5#USER#sam")
+        .collect();
+    assert_eq!(sam.len(), 1, "a repeat overwrites");
+    assert_eq!(sam[0]["good"], false);
+    let own = items
+        .iter()
+        .find(|i| i["sk"] == "LOCAL_RATING#RUN5#USER#priya")
+        .unwrap();
+    assert_eq!(own["self_rated"], true);
+    assert!(items
+        .iter()
+        .any(|i| i.to_string().contains("local_run_rated")));
 }

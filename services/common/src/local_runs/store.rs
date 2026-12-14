@@ -1037,6 +1037,7 @@ pub mod action {
     pub const WHERE_CHOSEN: &str = "local_run_where";
     pub const HELD_DECIDED: &str = "local_run_held_files";
     pub const RUNNER_REPORT: &str = "runner_report";
+    pub const RATED: &str = "local_run_rated";
 }
 
 fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(

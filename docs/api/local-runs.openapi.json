@@ -1113,6 +1113,67 @@
         }
       }
     },
+    "/api/runs/{run_id}/local/rating": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/rating`: a member rates a local run's\nwork. One rating per person per run; a repeat overwrites the stored one.",
+        "operationId": "run_rating",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RatingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/foryou": {
       "get": {
         "tags": [
@@ -3407,6 +3468,23 @@
           "urgent_through": {
             "type": "boolean",
             "description": "Urgent moments still come through."
+          }
+        }
+      },
+      "RatingBody": {
+        "type": "object",
+        "required": [
+          "good"
+        ],
+        "properties": {
+          "good": {
+            "type": "boolean"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
