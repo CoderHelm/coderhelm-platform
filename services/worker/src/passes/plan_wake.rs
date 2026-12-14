@@ -465,8 +465,9 @@ mod tests {
         let busy = wait(Pause::provider_busy(chrono::Utc::now()));
         assert!(billing_pause(&busy).is_some());
         // The 15-minute sweep reads it (a typed pause) and hands it to the
-        // plan's wake before the token limit's.
-        assert!(super::super::token_room::is_token_wait(&busy));
+        // plan's wake; the token limit's wake never takes it.
+        assert!(common::token_room::waits_on_limit(&busy));
+        assert!(!super::super::token_room::is_token_wait(&busy));
     }
 
     #[test]
