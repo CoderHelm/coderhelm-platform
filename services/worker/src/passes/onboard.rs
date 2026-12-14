@@ -573,26 +573,7 @@ fn fallback_global_context(repo_names: &[String]) -> String {
 }
 
 pub(crate) async fn load_instructions(state: &WorkerState, team_id: &str, sk: &str) -> String {
-    match state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", AttributeValue::S(team_id.to_string()))
-        .key("sk", AttributeValue::S(sk.to_string()))
-        .send()
-        .await
-    {
-        Ok(output) => output
-            .item()
-            .and_then(|item| item.get("content"))
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default(),
-        Err(e) => {
-            warn!(error = %e, "Failed to load instructions");
-            String::new()
-        }
-    }
+    super::load_saved_content(state, team_id, sk).await
 }
 
 async fn set_onboard_status(

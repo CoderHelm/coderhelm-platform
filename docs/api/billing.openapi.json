@@ -3134,6 +3134,13 @@
           "value_masked"
         ],
         "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stripe's id for the tax id: what `DELETE /api/billing/tax-ids/{id}`\ntakes. Missing on rows written before it was kept."
+          },
           "type": {
             "type": "string"
           },

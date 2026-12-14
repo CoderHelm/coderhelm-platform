@@ -134,6 +134,9 @@ pub struct DefaultPm {
 /// A tax id as shown: type and a masked value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TaxIdDisplay {
+    /// Stripe's id for the tax id, for `DELETE /api/billing/tax-ids/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub value_masked: String,
