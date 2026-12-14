@@ -111,6 +111,9 @@ pub struct Offer {
     /// `owner/name`.
     pub repo: String,
     pub expires_at: String,
+    /// The person pressed Start on the dashboard: claim without asking.
+    #[serde(default)]
+    pub approved: bool,
 }
 
 /// What the server says about one held run.
