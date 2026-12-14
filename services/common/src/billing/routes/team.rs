@@ -210,6 +210,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
         row.tax_ids
             .iter()
             .map(|t| crate::billing::api::TaxIdView {
+                id: t.id.clone(),
                 kind: t.kind.clone(),
                 value_masked: t.value_masked.clone(),
                 verification: t.verification.clone(),

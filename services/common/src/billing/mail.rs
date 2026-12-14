@@ -1081,6 +1081,7 @@ pub(crate) fn example(t: Template) -> Ctx {
         at: "2026-12-12T09:00:00Z".into(),
     });
     row.tax_ids = vec![TaxIdDisplay {
+        id: None,
         kind: "eu_vat".into(),
         value_masked: "DE•••••6789".into(),
         verification: Some("unverified".into()),
