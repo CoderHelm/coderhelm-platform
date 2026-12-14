@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does this pull request change anything the Rust jobs build, lint or test?
 
-CI's "Rust (clippy)" and "Rust (tests)" jobs run on every pull request (the
+CI's "Rust (clippy)" and "Rust (tests, <leg>)" jobs run on every pull request (the
 required "Rust (workspace)" check waits on both) but skip their steps when
 the answer is no, so a pull request that only moves a pin
 (selfhost/versions.json) finishes them in seconds instead of most of an hour.
