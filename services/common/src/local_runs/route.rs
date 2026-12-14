@@ -69,7 +69,6 @@ pub enum Override {
 /// Everything the decision reads.
 #[derive(Debug, Clone, Default)]
 pub struct Input<'a> {
-    pub flag_on: bool,
     pub kill_switch: bool,
     pub policy: Option<&'a LocalRunsPolicy>,
     /// `owner/name`.
@@ -150,7 +149,7 @@ pub fn decide(i: &Input<'_>) -> Decision {
         return Decision::cloud(RouteReason::OverrideCloud);
     }
     let policy = match i.policy {
-        Some(p) if i.flag_on && p.on() && !i.kill_switch => p,
+        Some(p) if p.on() && !i.kill_switch => p,
         _ => return Decision::cloud(RouteReason::LocalRunsOff),
     };
     if !policy.isolation.available() {
@@ -296,7 +295,6 @@ mod tests {
         machines: &'a [Machine],
     ) -> Input<'a> {
         Input {
-            flag_on: true,
             policy: Some(p),
             repo: "Larkspur/Checkout",
             assignee_name: "Priya Raman",
@@ -323,7 +321,7 @@ mod tests {
         let (p, s) = (policy(), settings());
         let ms = [machine("d", 5)];
         let mut i = input(&p, &s, &ms);
-        i.flag_on = false;
+        i.policy = None;
         assert_eq!(decide(&i).reason, RouteReason::LocalRunsOff);
         let mut i = input(&p, &s, &ms);
         i.kill_switch = true;

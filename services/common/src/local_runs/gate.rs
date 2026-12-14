@@ -419,7 +419,7 @@ pub fn drop_files(
                 t.iter()
                     .filter(|(p, _)| !drop.contains(*p))
                     .map(|(p, e)| (p.clone(), e.clone()))
-                    .collect(),
+                    .collect::<BTreeMap<String, Entry>>(),
             )
         })
         .filter(|(_, t)| !t.is_empty())

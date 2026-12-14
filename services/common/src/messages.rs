@@ -594,7 +594,9 @@ impl WorkerMessage {
             WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::AgentResumeSweep
-            | WorkerMessage::SelfHealSweep => f::RUN,
+            | WorkerMessage::SelfHealSweep
+            | WorkerMessage::LocalLand(_)
+            | WorkerMessage::LocalTick(_) => f::RUN,
             // A pull request after it opened: bringing its base in, writing
             // its description again, its merge, its release and the check
             // after it.
@@ -666,6 +668,8 @@ impl WorkerMessage {
                 .map(|r| (t.team_id.as_str(), r)),
             WorkerMessage::Feedback(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::Resume(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::LocalLand(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::LocalTick(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::ToolProposals(_)
             | WorkerMessage::HiddenSuggest(_)
             | WorkerMessage::Onboard(_)

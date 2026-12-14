@@ -260,8 +260,6 @@ impl Default for PersonSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TeamSide {
-    /// The team's `local_runs` feature flag (platform admins).
-    pub flag_on: bool,
     /// The policy's mode is not `off`.
     pub policy_on: bool,
     /// The kill switch.
