@@ -1793,6 +1793,28 @@ pub async fn save_notifications(
     }
 }
 
+/// The person's daily digest off (the digest email's unsubscribe link):
+/// their choices with `digest.on` false, the version moved on.
+pub async fn digest_off(state: &AppState, team: &str, person: &str) -> Result<(), String> {
+    let pol = super::team_policy(state, team).await?;
+    let mut n = notify_of(state, team, person, pol.local_runs.max_hold_hours).await;
+    n.digest.on = false;
+    n.version += 1;
+    let data = serde_json::to_string(&n).map_err(|e| e.to_string())?;
+    state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(team))
+        .item("sk", s(&format!("{}{person}", nt::NOTIFY_PREFIX)))
+        .item("data", s(&data))
+        .item("version", AttributeValue::N(n.version.to_string()))
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
 // ── Mail: the setup link, asking an admin ──────────────────────────────
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]

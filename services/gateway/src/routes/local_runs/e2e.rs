@@ -690,6 +690,19 @@ impl World {
                 )),
             ),
         );
+        // The toolchains the runner's readiness check asks for: answered
+        // here, so the test never runs (or installs) the machine's own.
+        for (tool, says) in [
+            ("node", "v20.11.0"),
+            ("python3", "Python 3.12.1"),
+            ("go", "go version go1.22.0 linux/amd64"),
+            ("cargo", "cargo 1.83.0"),
+        ] {
+            write_exec(
+                &self.bin_dir().join(tool),
+                &format!("#!/bin/sh\necho '{says}'\n"),
+            );
+        }
         if cfg!(target_os = "linux") {
             for tool in ["bwrap", "socat"] {
                 if on_path(tool).is_none() {
