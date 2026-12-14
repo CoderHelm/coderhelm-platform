@@ -218,7 +218,10 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 30
         run: |
-          usage() { echo "$(date -u +%T) disk free $(df -h --output=avail / | tail -1 | tr -d ' '), memory used $(free -m | awk '/^Mem/{print $3 " of " $2 " MB"}')"; }
+          usage() {
+            echo "$(date -u +%T) disk free $(df -h --output=avail / | tail -1 | tr -d ' '), memory used $(free -m | awk '/^Mem/{print $3 " of " $2 " MB"}'), swap used $(free -m | awk '/^Swap/{print $3 " of " $2 " MB"}')"
+            ps -C rustc -o rss=,args= --sort=-rss | head -5 | awk '{n="?"; t=""; for (i = 2; i <= NF; i++) { if ($i == "--crate-name") n = $(i+1); if ($i == "--test") t = " (tests)" } printf "  rustc %s%s %d MB\n", n, t, $1/1024 }'
+          }
           usage
           (while sleep 60; do usage; done) &
           cargo test --workspace --no-run
