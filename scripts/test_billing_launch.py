@@ -118,6 +118,29 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(len(audits), 1)
         self.assertEqual(audits[0]["counts"]["teams_marked_internal"], 2)
 
+    def test_every_install_registered_before_launch_is_grandfathered_whatever_its_row(self):
+        main, billing, settings, users = world()
+        settings.items[("HYBRID#inst-c", "INSTALL")] = {
+            "pk": "HYBRID#inst-c", "sk": "INSTALL", "created_at": "2026-12-11T18:30:00Z"}
+        # Rows a billed call or staff wrote before the launch ran.
+        billing.items[("HYBRID#inst-a", "RELAYBILL")] = {
+            "pk": "HYBRID#inst-a", "sk": "RELAYBILL", "state": "stopped", "version": 4,
+            "first_part_at": "2026-12-01T00:00:00Z"}
+        billing.items[("HYBRID#inst-b", "RELAYBILL")] = {
+            "pk": "HYBRID#inst-b", "sk": "RELAYBILL", "state": "free_month", "version": 1}
+        c = bl.run(main, billing, settings, users, LAUNCH, apply=True, now=NOW)
+        self.assertEqual(c["installs_moved_to_grandfathered"], 2)
+        a = billing.items[("HYBRID#inst-a", "RELAYBILL")]
+        self.assertEqual((a["state"], a["version"], a["first_part_at"]),
+                         ("grandfathered", 5, "2026-12-01T00:00:00Z"))
+        self.assertEqual(billing.items[("HYBRID#inst-b", "RELAYBILL")]["state"], "grandfathered")
+        # Registered after the launch: no free relay.
+        self.assertNotIn(("HYBRID#inst-c", "RELAYBILL"), billing.items)
+        # A second run changes nothing.
+        c = bl.run(main, billing, settings, users, LAUNCH, apply=True, now=NOW)
+        self.assertEqual(c["installs_moved_to_grandfathered"], 0)
+        self.assertEqual(c["installs_with_a_relay_row"], 2)
+
     def test_a_second_run_changes_nothing(self):
         main, billing, settings, users = world()
         bl.run(main, billing, settings, users, LAUNCH, apply=True, now=NOW)

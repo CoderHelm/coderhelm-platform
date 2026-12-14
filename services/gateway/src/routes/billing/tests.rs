@@ -2596,3 +2596,83 @@ fn the_archive_never_logs_a_file_address() {
     let live = include_str!("ctx.rs");
     assert!(live.matches("without_url()").count() >= 2);
 }
+
+// ── Relay routes (task 3): review findings ─────────────────────────────────
+
+mod relay_routes {
+    use super::*;
+    use common::billing::api::RelaySubscribeRequest;
+    use common::billing::relay::{self, RelayBill};
+    use common::billing::routes::relay as routes;
+    use common::billing::types::{Address, RelayState};
+
+    async fn install(w: &World, id: &str, state: RelayState) {
+        let mut row = RelayBill::new(id, state);
+        row.billing_team = Some(TEAM.into());
+        w.table
+            .put(row.to_item(), common::billing::store::Cond::Any)
+            .await
+            .unwrap();
+    }
+
+    fn req(id: &str) -> RelaySubscribeRequest {
+        RelaySubscribeRequest {
+            install_id: id.into(),
+            interval: Interval::Month,
+            expected_total: 1900,
+            billing_name: "Acme".into(),
+            billing_email: "billing@example.com".into(),
+            address: Address {
+                line1: Some("1 Main St".into()),
+                line2: None,
+                city: Some("Springfield".into()),
+                state: Some("CA".into()),
+                postal_code: Some("90001".into()),
+                country: Some("US".into()),
+            },
+            tax_id: None,
+        }
+    }
+
+    /// A second subscribe for an install already paid, included, owed or
+    /// grandfathered is refused before any Stripe call: never a second
+    /// charge.
+    #[tokio::test]
+    async fn subscribe_refuses_an_install_already_paid_or_free_for_good() {
+        for state in [
+            RelayState::Paid,
+            RelayState::Included,
+            RelayState::PastDue,
+            RelayState::Grandfathered,
+        ] {
+            let w = world();
+            install(&w, "i1", state).await;
+            let before = w.sim.calls().len();
+            let e = routes::subscribe(&w.ctx, &caller("owner"), "key-1", &req("i1"), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!((e.status, e.code), (409, "relay_already_paid"), "{state:?}");
+            assert_eq!(w.sim.calls().len(), before, "no Stripe call for {state:?}");
+        }
+    }
+
+    /// Two removes at once would both read the same quantity: a remove
+    /// takes the checkout lease, so one held by another request refuses it.
+    #[tokio::test]
+    async fn remove_takes_the_checkout_lease() {
+        let w = world();
+        install(&w, "i1", RelayState::Paid).await;
+        let mut row = w.row(TEAM).await;
+        row.checkout_lock = Some("another-request".into());
+        row.checkout_lock_by = Some("Sam Ortiz".into());
+        row.checkout_lock_until = Some("2026-12-12T15:20:00Z".into());
+        row.version = 3;
+        w.put_row(row).await;
+        let e = routes::remove(&w.ctx, &caller("owner"), "key-2", "i1")
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (409, "checkout_in_progress"));
+        let r = relay::get(w.table.as_ref(), "i1").await.unwrap().unwrap();
+        assert_eq!(r.state, RelayState::Paid, "nothing changed");
+    }
+}

@@ -152,7 +152,7 @@ pub(crate) fn unreachable(
     installation_id: u64,
     now: i64,
 ) -> Option<common::hybrid::client::CallError> {
-    broker_hold(err, installation_id, now).filter(|c| c.is_outage())
+    broker_hold(err, installation_id, now).filter(|c| c.parks())
 }
 
 /// Asks for the installation's token as a step would: `Some` while the
@@ -169,7 +169,7 @@ pub(crate) async fn unreachable_now(
     common::hybrid::client::github_token(&state.http, installation_id)
         .await
         .err()
-        .filter(|e| e.is_outage())
+        .filter(|e| e.parks())
 }
 
 /// What the run does after [`recover`].
@@ -645,7 +645,7 @@ pub async fn after_error(
         mark: &mark,
         now: &now,
         not_before_secs: retry_not_before(hold.as_ref(), clock.timestamp()),
-        unreachable: hold.as_ref().is_some_and(|h| h.is_outage()),
+        unreachable: hold.as_ref().is_some_and(|h| h.parks()),
     };
     match recover(&github, &store, &c, &at).await {
         Recovered::NeedsYou(n) => AfterError::NeedsYou(n),

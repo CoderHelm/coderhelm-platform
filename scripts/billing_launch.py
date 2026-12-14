@@ -108,14 +108,23 @@ def teams_before(main_table, launch_at):
     return out
 
 
-def installs(settings_table):
+def installs(settings_table, launch_at):
+    """Installs registered before the launch (`HYBRID#<id>` / `INSTALL`). An
+    install without a readable `created_at` existed before billing: included."""
     items = scan_all(
         settings_table,
         FilterExpression="begins_with(pk, :p) AND sk = :s",
         ExpressionAttributeValues={":p": "HYBRID#", ":s": "INSTALL"},
-        ProjectionExpression="pk, sk",
+        ProjectionExpression="pk, sk, created_at",
     )
-    return [i["pk"] for i in items if i.get("sk") == "INSTALL"]
+    out = []
+    for i in items:
+        if i.get("sk") != "INSTALL":
+            continue
+        created = parse_time(i.get("created_at"))
+        if created is None or created < launch_at:
+            out.append(i["pk"])
+    return out
 
 
 def billing_role_records(users_table):
@@ -140,6 +149,7 @@ def run(main_table, billing_table, settings_table, users_table, launch_at, apply
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     counts = {"teams_marked_internal": 0, "teams_with_a_billing_row": 0,
               "installs_grandfathered": 0, "installs_with_a_relay_row": 0,
+              "installs_moved_to_grandfathered": 0,
               "billing_role_records": billing_role_records(users_table)}
     for team in teams_before(main_table, launch_at):
         row = {
@@ -153,14 +163,35 @@ def run(main_table, billing_table, settings_table, users_table, launch_at, apply
         else:
             written = not exists(billing_table, team, "BILLING")
         counts["teams_marked_internal" if written else "teams_with_a_billing_row"] += 1
-    for install in installs(settings_table):
+    for install in installs(settings_table, launch_at):
         row = {"pk": install, "sk": "RELAYBILL", "state": "grandfathered",
                "version": 1, "grandfathered_at": stamp}
         if apply:
             written = put_if_absent(billing_table, row)
         else:
             written = not exists(billing_table, install, "RELAYBILL")
-        counts["installs_grandfathered" if written else "installs_with_a_relay_row"] += 1
+        if written:
+            counts["installs_grandfathered"] += 1
+            continue
+        # A relay row from before the launch (a billed call, staff): every
+        # install registered before the launch is grandfathered whatever it
+        # says, keeping its other fields.
+        existing = billing_table.get_item(
+            Key={"pk": install, "sk": "RELAYBILL"}, ConsistentRead=True
+        ).get("Item") or {}
+        if existing.get("state") == "grandfathered":
+            counts["installs_with_a_relay_row"] += 1
+            continue
+        if apply:
+            moved = dict(existing)
+            moved.update({
+                "state": "grandfathered",
+                "grandfathered_at": stamp,
+                "version": int(existing.get("version") or 0) + 1,
+                "updated_at": stamp,
+            })
+            billing_table.put_item(Item=moved)
+        counts["installs_moved_to_grandfathered"] += 1
     if apply:
         billing_table.put_item(Item={
             "pk": "STAFFAUDIT", "sk": ulid(now), "kind": "billing.launch",
@@ -176,6 +207,7 @@ LABELS = [
     ("teams_with_a_billing_row", "teams that already had a billing row"),
     ("installs_grandfathered", "installs grandfathered"),
     ("installs_with_a_relay_row", "installs that already had a relay row"),
+    ("installs_moved_to_grandfathered", "installs moved to grandfathered"),
     ("billing_role_records", "billing-role records"),
 ]
 

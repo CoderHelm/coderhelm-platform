@@ -103,6 +103,12 @@ async fn main() -> Result<(), Error> {
             from: config.ses_from_address.clone(),
             install_admins: None,
         }));
+        // The relay's side: a team's installs move with it (task 3).
+        if let Some(rt) = common::billing::runtime() {
+            common::billing::compose::set_relay(Arc::new(common::billing::relay::RelayBilling {
+                table: rt.table.clone(),
+            }));
+        }
     }
     // A hosted team's model key is sealed with the secrets key.
     common::model_key_seal::set_kms(kms.clone(), &config.secrets_key_id);

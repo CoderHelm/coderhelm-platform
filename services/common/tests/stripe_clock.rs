@@ -14,15 +14,15 @@
 //! H-01 and H-02 prove the harness and the core (task 1a) against real
 //! Stripe; they create the subscription on Stripe directly. TC-01 to TC-20
 //! create it through the billing routes (`common::billing::routes`, what
-//! the gateway's handlers run). The four relay rows stay `#[ignore]`d until
-//! the relay routes (task 3) are merged.
+//! the gateway's handlers run), the relay rows included.
 
 #[path = "stripe_clock/harness.rs"]
 #[macro_use]
 mod harness;
 
 use chrono::Duration;
-use common::billing::types::Interval;
+use common::billing::store;
+use common::billing::types::{Interval, RelayState};
 use common::billing::State;
 use harness::{first_of_next_month, routes, Card, Scenario};
 
@@ -352,23 +352,43 @@ async fn tc11_annual_to_monthly_scheduled() {
     s.finish().await;
 }
 
-/// TC-12: relay quantity +1 mid-month (prorated now), -1 at period end.
+/// TC-12: relay quantity +1 mid-month (prorated now), -1 with no proration;
+/// the removed install stays paid to the period end, then grace (a Free team
+/// paying for its installs: a team on Team includes them with no charge).
 #[tokio::test]
-#[ignore = "pending: needs POST /api/relay/subscribe and DELETE /api/relay/installs (tasks 1b and 3)"]
 async fn tc12_relay_quantity() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
     let s = Scenario::start(ci, "TC-12", start).await;
     let r = routes();
-    r.subscribe(&s, "month", Card::Visa).await;
+    let first = r.relay_add(&s, "ci-install-a").await;
+    assert_eq!(first["status"], "active", "{first}");
     s.advance_to(start + Duration::days(15)).await;
-    r.relay_add(&s, "ci-install-a").await;
-    s.settle().await;
-    assert_eq!(s.row().await.relay_quantity, 1);
-    r.relay_remove(&s, "ci-install-a").await;
-    assert_eq!(s.row().await.relay_quantity, 1, "kept until period end");
+    let second = r.relay_add(&s, "ci-install-a2").await;
+    assert_eq!(second["status"], "active", "{second}");
+    assert_eq!(s.row().await.relay_quantity, 2);
+    r.relay_remove(&s, "ci-install-a2").await;
+    assert_eq!(s.row().await.relay_quantity, 1, "lowered now, no credit");
+    let removed = common::billing::relay::get(s.table.as_ref(), "ci-install-a2")
+        .await
+        .expect("read")
+        .expect("a row");
+    assert_eq!(
+        common::billing::relay::effective_state(&removed, s.reconciler().clock.now()),
+        RelayState::Ended,
+        "paid until the period end"
+    );
     s.advance_to(start + Duration::days(32)).await;
-    assert_eq!(s.row().await.relay_quantity, 0);
+    s.sweep().await;
+    let removed = common::billing::relay::get(s.table.as_ref(), "ci-install-a2")
+        .await
+        .expect("read")
+        .expect("a row");
+    assert_eq!(
+        common::billing::relay::effective_state(&removed, s.reconciler().clock.now()),
+        RelayState::Stopped
+    );
+    assert_eq!(s.row().await.relay_quantity, 1, "the other install renews");
     s.finish().await;
 }
 
@@ -433,25 +453,47 @@ async fn tc15_dispute() {
 }
 
 /// TC-16: the relay's free month: at 23 days `relay_billing_needed`, at 30
-/// `stopped`.
+/// `stopped` (to the install's admins: no team pays for it yet).
 #[tokio::test]
-#[ignore = "pending: needs the relay rows and routes (tasks 1b and 3)"]
 async fn tc16_relay_free_month() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
     let s = Scenario::start(ci, "TC-16", start).await;
-    routes().relay_add(&s, "ci-install-b").await;
+    let flags = store::get_flags(s.table.as_ref()).await.expect("flags");
+    // The install's first billed call.
+    let (row, made) = common::billing::relay::on_billed_call(
+        s.table.as_ref(),
+        "ci-install-b",
+        "d-ci-install-b.cloudfront.net",
+        &[],
+        &flags,
+        start,
+    )
+    .await
+    .expect("the relay row");
+    assert!(made);
+    assert_eq!(row.state, RelayState::FreeMonth);
+    let to_admins = |t: &str| {
+        s.calls()
+            .iter()
+            .filter(|c| c.starts_with(&format!("send:{t}|HYBRID#ci-install-b|")))
+            .count()
+    };
     s.advance_to(start + Duration::days(23) + Duration::hours(7))
         .await;
     s.sweep().await;
-    assert_eq!(s.sent_count("relay_billing_needed"), 1);
+    assert_eq!(to_admins("relay_billing_needed"), 1);
+    s.sweep().await;
+    assert_eq!(to_admins("relay_billing_needed"), 1, "once");
     s.advance_to(start + Duration::days(30) + Duration::hours(7))
         .await;
     s.sweep().await;
-    assert!(s
-        .calls()
-        .iter()
-        .any(|c| c.starts_with("relay:") && c.contains("Stopped")));
+    let row = common::billing::relay::get(s.table.as_ref(), "ci-install-b")
+        .await
+        .expect("read")
+        .expect("a row");
+    assert_eq!(row.state, RelayState::Stopped);
+    assert_eq!(to_admins("relay_stopped"), 1);
     s.finish().await;
 }
 
@@ -475,7 +517,6 @@ async fn tc17_scheduled_change_then_cancel() {
 /// TC-18: cancel keeping two relay installs: the next invoice is two relay
 /// months plus tax, relay only.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/cancel and the relay routes (tasks 1b and 3)"]
 async fn tc18_cancel_keeping_relay() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();
@@ -497,7 +538,6 @@ async fn tc18_cancel_keeping_relay() {
 /// removed and credited on the Team invoice; a declined attempt leaves the
 /// relay untouched and the pending update expires after 23 hours.
 #[tokio::test]
-#[ignore = "pending: needs POST /api/billing/subscribe and the relay routes (tasks 1b and 3)"]
 async fn tc19_relay_payer_upgrades() {
     let ci = ci_or_skip!();
     let start = first_of_next_month();

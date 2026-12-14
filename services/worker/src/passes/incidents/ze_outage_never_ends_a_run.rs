@@ -231,7 +231,7 @@ impl Run {
         // A parked run looks before any step starts.
         if self.msg.github_wait.looks > 0 {
             if let Err(e) = broker.token(self.installation, self.now).await {
-                if e.is_outage() {
+                if e.parks() {
                     self.looks += 1;
                     self.park(&e.message);
                     return;
@@ -265,7 +265,7 @@ impl Run {
             mark: &mark,
             now: "2030-03-04T10:00:00Z",
             not_before_secs: recover::retry_not_before(hold.as_ref(), self.now),
-            unreachable: hold.as_ref().is_some_and(|h| h.is_outage()),
+            unreachable: hold.as_ref().is_some_and(|h| h.parks()),
         };
         let mut needs_you = None;
         match recover::recover(&self.host, &self.store, &c, &at).await {
@@ -806,7 +806,7 @@ fn the_pipeline_takes_these_decisions_at_these_places() {
     let after = fn_src(recover, "\npub async fn after_error(");
     assert!(after.contains("super::run_guard::NextStep::Retry,"));
     assert!(after.contains("not_before_secs: retry_not_before(hold.as_ref(), clock.timestamp()),"));
-    assert!(after.contains("unreachable: hold.as_ref().is_some_and(|h| h.is_outage()),"));
+    assert!(after.contains("unreachable: hold.as_ref().is_some_and(|h| h.parks()),"));
     let cont = fn_src(src, "\nasync fn try_auto_continue(");
     assert!(cont.contains("run_guard::on_continuation(state, &msg.team_id, run_id, &scope, step)"));
 }
@@ -883,4 +883,33 @@ fn a_retry_waits_for_the_broker_and_the_guard_never_counts_it() {
         (owed.stale, owed.after_work),
         (before.stale, before.after_work)
     );
+}
+
+/// Relay billing (task 3): an install whose CoderHelm relay isn't paid gets
+/// 402 `relay_unpaid` from the broker. That is "held": the run parks at its
+/// step like an outage (never ended, never a person's step while it waits)
+/// and the broker is asked again at the refusal's pace.
+#[test]
+fn an_unpaid_relay_parks_the_run_like_an_outage() {
+    let now = T0;
+    let held = CallError {
+        retry_at: Some(now + 300),
+        ..client::answer_error(
+            402,
+            &serde_json::json!({"code": "relay_unpaid", "error": "paused"}),
+        )
+    };
+    assert!(held.is_held() && !held.is_outage());
+    let boxed: BoxError = Box::new(held.clone());
+    assert_eq!(
+        recover::unreachable(&*boxed, 9_200_004, now).map(|e| e.code),
+        Some("relay_unpaid".to_string())
+    );
+    assert_eq!(recover::retry_not_before(Some(&held), now), 305);
+    // Refusal pace: 5 minutes first, up to an hour.
+    assert_eq!(client::retry_after_secs(&held, 1), 300);
+    assert_eq!(client::retry_after_secs(&held, 8), 3600);
+    // The run page's line says why it waits.
+    let line = crate::passes::run_guard::unreachable_line(&held.message, 0);
+    assert!(line.contains("relay isn't paid"), "{line}");
 }

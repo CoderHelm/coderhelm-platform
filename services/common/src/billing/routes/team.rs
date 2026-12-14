@@ -52,7 +52,7 @@ fn n(v: &Value, ptr: &str) -> i64 {
     v.pointer(ptr).and_then(Value::as_i64).unwrap_or(0)
 }
 
-async fn reconcile(ctx: &Ctx, team: &str, route: &str) -> Result<(), ApiError> {
+pub(crate) async fn reconcile(ctx: &Ctx, team: &str, route: &str) -> Result<(), ApiError> {
     ctx.reconciler()
         .reconcile_and_drain(team, &Reason::new(format!("api:{route}")))
         .await?;
@@ -70,7 +70,7 @@ pub async fn effects(ctx: &Ctx, team: &str, list: Vec<(Effect, String)>) {
     }
 }
 
-fn audit(action: &str, key: &str) -> (Effect, String) {
+pub(crate) fn audit(action: &str, key: &str) -> (Effect, String) {
     (
         Effect::Audit {
             action: action.into(),
@@ -79,7 +79,7 @@ fn audit(action: &str, key: &str) -> (Effect, String) {
     )
 }
 
-fn manage_only(row: &BillingRow) -> Result<(), ApiError> {
+pub(crate) fn manage_only(row: &BillingRow) -> Result<(), ApiError> {
     if row.internal {
         return Err(ApiError::internal_team());
     }
@@ -521,7 +521,7 @@ pub async fn ensure_customer(
     .await
 }
 
-async fn set_details(
+pub(crate) async fn set_details(
     ctx: &Ctx,
     row: &BillingRow,
     client_key: &str,
@@ -562,7 +562,7 @@ fn same_tax_value(a: &str, b: &str) -> bool {
 
 /// Adds a tax id unless the customer has it; 422 `tax_id_invalid` when
 /// Stripe refuses its shape.
-async fn add_tax_id(
+pub(crate) async fn add_tax_id(
     ctx: &Ctx,
     row: &BillingRow,
     client_key: &str,
@@ -596,7 +596,7 @@ async fn add_tax_id(
 }
 
 /// EU and UK: a verified VAT id, or checkout stops here (10.7).
-async fn vat_gate(ctx: &Ctx, row: &BillingRow) -> Result<(), ApiError> {
+pub(crate) async fn vat_gate(ctx: &Ctx, row: &BillingRow) -> Result<(), ApiError> {
     let Some(cus) = row.stripe_customer_id.as_deref() else {
         return Err(vat_required());
     };
@@ -636,7 +636,7 @@ async fn vat_gate(ctx: &Ctx, row: &BillingRow) -> Result<(), ApiError> {
     }
 }
 
-fn vat_required() -> ApiError {
+pub(crate) fn vat_required() -> ApiError {
     ApiError::new(
         422,
         "vat_required",
@@ -680,7 +680,7 @@ fn answer_for(sub: &Value, saved_card: bool) -> SubscribeResponse {
 }
 
 /// Counts this attempt; 429 past five in ten minutes (card testing).
-async fn note_attempt(ctx: &Ctx, team: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) async fn note_attempt(ctx: &Ctx, team: &str) -> Result<Vec<String>, ApiError> {
     let now = ctx.now();
     let item = ctx.table.get(team, CHECKOUT_SK).await?;
     let mut attempts: Vec<String> = item
@@ -2267,6 +2267,8 @@ pub async fn resume(ctx: &Ctx, caller: &Caller, client_key: &str) -> Result<Repl
     .await?;
     let _ = ctx.table.delete(team, CANCEL_KEEP_SK).await;
     let _ = ctx.table.delete(team, RELAY_KEEP_SK).await;
+    // Undo: no install is kept apart from the team any more.
+    let _ = crate::billing::relay::mark_kept(ctx.table.as_ref(), team, &[], ctx.now()).await;
     reconcile(ctx, team, "resume").await?;
     effects(ctx, team, vec![audit("cancel_undone", client_key)]).await;
     ok(summary_value(ctx, caller).await?)
