@@ -3098,6 +3098,13 @@
           "value_masked"
         ],
         "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stripe's id for the tax id, for `DELETE /api/billing/tax-ids/{id}`."
+          },
           "type": {
             "type": "string"
           },
