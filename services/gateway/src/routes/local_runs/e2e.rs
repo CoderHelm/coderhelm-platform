@@ -64,7 +64,7 @@ const TICKET: &str = "SHOP-412";
 const INSTALLATION: u64 = 4242;
 /// What the gateway hands the runner as the clone token
 /// (`CODERHELM_TEST_CLONE_TOKEN`); the git stand-in takes only this.
-const CLONE_TOKEN: &str = "e2e-clone-token-larkspur";
+pub(super) const CLONE_TOKEN: &str = "e2e-clone-token-larkspur";
 /// The installation token the gateway's GitHub calls carry in tests
 /// (`CODERHELM_TEST_INSTALLATION_TOKEN`); the API stand-in takes only this.
 const INSTALLATION_TOKEN: &str = "e2e-installation-token-larkspur";
@@ -191,7 +191,7 @@ fn make_repo(root: &Path) -> String {
 
 // ── GitHub's stand-in: the REST calls the gateway makes, and git ─────────
 
-struct GitHub {
+pub(super) struct GitHub {
     url: String,
     /// `GIT_PROJECT_ROOT`.
     projects: PathBuf,
@@ -214,7 +214,7 @@ static GITHUB: OnceLock<Arc<GitHub>> = OnceLock::new();
 /// The one stand-in for the whole test process (the gateway finds it
 /// through process-wide variables), on its own runtime so it outlives
 /// each test's.
-fn github() -> Arc<GitHub> {
+pub(super) fn github() -> Arc<GitHub> {
     GITHUB
         .get_or_init(|| {
             let root = PathBuf::from("/tmp").join(format!("che2e-{}-github", std::process::id()));

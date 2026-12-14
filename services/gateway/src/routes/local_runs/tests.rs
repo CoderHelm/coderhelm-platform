@@ -3,7 +3,7 @@
 //! epoch is refused everywhere; the kill switch stops every machine; a
 //! removed machine or member is wiped. Invented data only.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -56,24 +56,6 @@ fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status
         item.push(("github_login", json!(l)));
     }
     f.store.put("users", &item);
-}
-
-/// GitHub's permission and contents reads, answered here.
-async fn github(permission: Arc<Mutex<String>>) -> String {
-    use axum::routing::get;
-    let app = axum::Router::new()
-        .route(
-            "/repos/:o/:r/collaborators/:login/permission",
-            get(move || {
-                let p = permission.lock().unwrap().clone();
-                async move { Json(json!({ "role_name": p, "permission": p })) }
-            }),
-        )
-        .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))) });
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    url
 }
 
 fn bearer(tok: &str) -> HeaderMap {
@@ -342,14 +324,12 @@ async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
     )
 }
 
-async fn setup() -> (fake_aws::Fake, Arc<AppState>, Arc<Mutex<String>>) {
+async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
     let f = fake_aws::start().await;
     let state = fake_aws::state_all_tables(&f.url);
-    let permission = Arc::new(Mutex::new("write".to_string()));
-    let gh = github(permission.clone()).await;
-    std::env::set_var("CODERHELM_TEST_CLONE_TOKEN", "ghs_test_clone_token");
-    std::env::set_var("CODERHELM_TEST_INSTALLATION_TOKEN", "e2e-installation-token-larkspur");
-    std::env::set_var("CODERHELM_GITHUB_API", gh);
+    // The one GitHub stand-in of the test process (the end-to-end test's):
+    // Priya can write larkspur/checkout; nobody else can read it.
+    super::e2e::github();
     member(&f, PRIYA, "member", Some("priya-raman"), "active");
     member(&f, SAM, "member", None, "active");
     member(&f, ADMIN, "admin", Some("dana-k"), "active");
@@ -364,12 +344,12 @@ async fn setup() -> (fake_aws::Fake, Arc<AppState>, Arc<Mutex<String>>) {
             .unwrap(),
         Write::Done
     );
-    (f, state, permission)
+    (f, state)
 }
 
 #[tokio::test]
 async fn a_runner_connects_claims_reports_uploads_and_finishes() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     // No linked GitHub login: no machine.
     {
         let start = EnrolStart {
@@ -433,7 +413,7 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     .await;
     assert_eq!(s, StatusCode::OK, "{claimed}");
     assert_eq!(claimed["epoch"], 1);
-    assert_eq!(claimed["clone"]["token"], "ghs_test_clone_token");
+    assert_eq!(claimed["clone"]["token"], super::e2e::CLONE_TOKEN);
     assert_eq!(claimed["brief"]["plan"][0]["id"], "t1");
     let run_token = claimed["run_token"].as_str().unwrap();
     let rc =
@@ -639,7 +619,7 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
 
 #[tokio::test]
 async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     let (tok, _refresh, _device) = enrol(&state, "Priya's MacBook").await;
     seed_run(&f, &state, "RUN2", "SHOP-413").await;
     let (_, v) = poll(&state, &tok, beat()).await;
@@ -717,7 +697,7 @@ async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
 
 #[tokio::test]
 async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     let (tok, _refresh, _device) = enrol(&state, "Priya's MacBook").await;
     seed_run(&f, &state, "RUN3", "SHOP-414").await;
     let (_, v) = poll(&state, &tok, beat()).await;
@@ -790,7 +770,7 @@ async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
 #[tokio::test]
 async fn policy_saves_are_checked_and_versioned() {
     use common::agent_policy::store::{PolicyStore, StoreError};
-    let (_f, state, _gh) = setup().await;
+    let (_f, state) = setup().await;
     let admin = claims(ADMIN, "admin", Some("dana-k"));
     let bad = runner_api::policy::LocalRunsPolicy {
         fallback_minutes: 0,
@@ -837,7 +817,7 @@ async fn policy_saves_are_checked_and_versioned() {
 
 #[tokio::test]
 async fn removed_machines_and_members_are_wiped() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     let (tok, refresh, device) = enrol(&state, "Priya's MacBook").await;
     // A refresh swaps both tokens; the replaced refresh used again removes
     // the machine.
@@ -904,7 +884,7 @@ async fn removed_machines_and_members_are_wiped() {
 
 #[tokio::test]
 async fn a_member_gone_from_the_team_is_answered_member_removed() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
     member(&f, PRIYA, "member", Some("priya-raman"), "invited");
     let (s, v) = poll(&state, &tok, beat()).await;
@@ -922,7 +902,7 @@ async fn a_member_gone_from_the_team_is_answered_member_removed() {
 
 #[tokio::test]
 async fn a_held_round_starts_when_its_person_says_yes() {
-    let (f, state, _gh) = setup().await;
+    let (f, state) = setup().await;
     let t = tables(&state);
     let ask = runner_api::machines::PersonSettings {
         on: true,

@@ -65,7 +65,12 @@ fn sign<T: Serialize>(c: &T, secret: &str) -> String {
     .expect("HS256 signing does not fail")
 }
 
-fn read<T: for<'de> Deserialize<'de> + Expiring>(token: &str, aud: &str, secret: &str, now: u64) -> Option<T> {
+fn read<T: for<'de> Deserialize<'de> + Expiring>(
+    token: &str,
+    aud: &str,
+    secret: &str,
+    now: u64,
+) -> Option<T> {
     let mut v = Validation::default();
     v.set_audience(&[aud]);
     v.validate_exp = false;

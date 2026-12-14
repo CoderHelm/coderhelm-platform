@@ -8,9 +8,9 @@
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
 pub mod dash;
-pub mod mcp;
 #[cfg(test)]
 mod e2e;
+pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
 pub mod runner;
