@@ -398,6 +398,25 @@ pub fn plan_wakes(
     out
 }
 
+/// Which runs waiting on the team's model provider start now (spec 6.4):
+/// a busy wait once its time has come; a refused key's wait once a check
+/// call worked (`key_works`, asked only when such a run waits). Oldest
+/// first, at most [`MAX_WOKEN`].
+pub fn provider_wakes(waiters: &[Waiter], key_works: bool, now: DateTime<Utc>) -> Vec<String> {
+    let mut sorted: Vec<&Waiter> = waiters.iter().collect();
+    sorted.sort_by(|a, b| a.since.cmp(&b.since));
+    sorted
+        .into_iter()
+        .filter(|w| match w.pause.kind {
+            PauseKind::ProviderBusy => w.pause.resumes().is_none_or(|t| now >= t),
+            PauseKind::ProviderRefused => key_works,
+            _ => false,
+        })
+        .take(MAX_WOKEN)
+        .map(|w| w.run_id.clone())
+        .collect()
+}
+
 /// A skipped review, as kept in the billing table (`<team>` /
 /// `REVIEWSKIP#<month>#<repo>#<pr>`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -567,22 +586,28 @@ pub async fn note_account(team: &str, account: u64) {
 /// Sends one billing email once (its `NOTICE#` marker), through the
 /// installed effects (task 5 renders it). Never fails the caller.
 pub async fn notify_once(team: &str, template: super::Template, key: &str) {
+    notify_once_as(team, template, key, key).await
+}
+
+/// [`notify_once`] once per `once` key, sending `key` (which may carry
+/// more than the once-only marker needs, such as a provider's words).
+pub async fn notify_once_as(team: &str, template: super::Template, once: &str, key: &str) {
     let Some(rt) = super::runtime() else {
         return;
     };
     let now = Utc::now();
     let t = template.as_str();
-    match super::notices::claim(rt.table.as_ref(), team, t, key, now).await {
+    match super::notices::claim(rt.table.as_ref(), team, t, once, now).await {
         Ok(true) => {}
         _ => return,
     }
     match rt.effects().send(template, team, key).await {
         Ok(()) => {
-            let _ = super::notices::mark_sent(rt.table.as_ref(), team, t, key, now).await;
+            let _ = super::notices::mark_sent(rt.table.as_ref(), team, t, once, now).await;
         }
         Err(e) => {
             tracing::warn!(team_id = %team, template = t, error = %e, "billing email not sent");
-            let _ = super::notices::release(rt.table.as_ref(), team, t, key).await;
+            let _ = super::notices::release(rt.table.as_ref(), team, t, once).await;
         }
     }
 }

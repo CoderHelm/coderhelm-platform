@@ -158,6 +158,66 @@ fn attr(i: &HashMap<String, aws_sdk_dynamodb::types::AttributeValue>, k: &str) -
 
 #[async_trait::async_trait]
 impl Directory for LiveDirectory {
+    async fn team_name(&self, team: &str) -> String {
+        let r = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.table_name)
+            .key(
+                "pk",
+                aws_sdk_dynamodb::types::AttributeValue::S(team.into()),
+            )
+            .key(
+                "sk",
+                aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+            )
+            .send()
+            .await;
+        r.ok()
+            .and_then(|o| o.item)
+            .map(|i| {
+                [attr(&i, "name"), attr(&i, "github_org")]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn install_info(
+        &self,
+        install: &str,
+    ) -> Option<common::billing::routes::ctx::InstallInfo> {
+        let r = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.settings_table_name)
+            .key(
+                "pk",
+                aws_sdk_dynamodb::types::AttributeValue::S(format!("HYBRID#{install}")),
+            )
+            .key(
+                "sk",
+                aws_sdk_dynamodb::types::AttributeValue::S("INSTALL".into()),
+            )
+            .send()
+            .await
+            .ok()?;
+        let i = r.item?;
+        let name = attr(&i, "name");
+        Some(common::billing::routes::ctx::InstallInfo {
+            address: if name.is_empty() {
+                String::new()
+            } else {
+                common::hybrid::names::hostname(&name)
+            },
+            cloudfront: attr(&i, "cloudfront"),
+            version: attr(&i, "version"),
+        })
+    }
+
     async fn members(&self, team: &str) -> Result<Vec<Member>, String> {
         let items = crate::routes::users::team_items(&self.state, team)
             .await

@@ -192,6 +192,14 @@ pub async fn signup(
             Err(e) => error!("Cognito signup failed: {e}"),
         }
         return Ok(one_signup_answer(started).await);
+    } else if super::open_signup::refuses_email(&email).await {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": super::open_signup::DISPOSABLE_REFUSED,
+                "code": "disposable_email"
+            })),
+        ));
     } else if super::open_signup::allow_new_team(&state, &ip.0)
         .await
         .is_err()
@@ -1605,6 +1613,11 @@ async fn google_callback_inner(
         return Ok(session_redirect(P, &token, dash));
     }
 
+    // A disposable address never starts a team (while billing is enforced).
+    if existing.is_empty() && super::open_signup::refuses_email(&email).await {
+        let dash = common::public_urls::app_url(&state.config.stage);
+        return Ok(Redirect::temporary(&format!("{dash}?error=signup_email")).into_response());
+    }
     // Open beta: a first sign-in starts a team, a few times an hour per address.
     if existing.is_empty() && super::open_signup::allow_new_team(state, ip).await.is_err() {
         let dash = common::public_urls::app_url(&state.config.stage);
@@ -1848,6 +1861,9 @@ pub(crate) async fn finish_oidc(
         let existing = sign_in::records_by_email(state, email)
             .await
             .map_err(|e| SignInFailure::new(p, Reason::Server, "records", e))?;
+        if existing.is_empty() && super::open_signup::refuses_email(email).await {
+            return Ok(Redirect::temporary(&format!("{dash}?error=signup_email")).into_response());
+        }
         if existing.is_empty() && super::open_signup::allow_new_team(state, ip).await.is_err() {
             return Ok(Redirect::temporary(&format!("{dash}?error=signup_limit")).into_response());
         }
@@ -2812,6 +2828,14 @@ pub(crate) async fn github_sign_in_with_token(
         }
     }
 
+    // A disposable address never starts a team (while billing is enforced).
+    if !has_existing_record
+        && reader_team.is_none()
+        && super::open_signup::refuses_email(email).await
+    {
+        let dash = common::public_urls::app_url(&state.config.stage);
+        return Ok(Redirect::temporary(&format!("{dash}?error=signup_email")).into_response());
+    }
     // Open beta: a first sign-in starts a team, a few times an hour per address.
     if !has_existing_record
         && reader_team.is_none()

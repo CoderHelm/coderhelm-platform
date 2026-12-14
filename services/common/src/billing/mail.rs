@@ -269,24 +269,33 @@ fn invoice_amount(ctx: &Ctx) -> Option<i64> {
 }
 
 /// Which templates someone can turn off in Settings, Notifications
-/// ("Billing emails": receipts and plan changes). Failed payments,
-/// restriction, disputes, card expiry and anything about money owed can't
-/// be.
+/// ("Billing emails"): receipts and plan changes only (spec 17.1). Failed
+/// payments, restriction, disputes, card expiry, anything about money owed
+/// or due, the Free plan's limits and a refused model key can't be.
 pub fn can_turn_off(t: Template) -> bool {
     use Template as T;
     matches!(
         t,
         T::SubscriptionStarted
             | T::PaymentReceipt
-            | T::AnnualRenewalUpcoming
             | T::CancelScheduled
             | T::CancelUndone
             | T::SubscriptionEnded
             | T::PlanChanged
-            | T::FreeLimitNear
-            | T::FreeLimitReached
             | T::RelayLinked
     )
+}
+
+/// Templates that go to the people who can change the team's model
+/// provider (owners and admins), not to its billing recipients.
+pub fn about_model_key(t: Template) -> bool {
+    t == Template::ModelKeyRefused
+}
+
+/// The provider's own words in a `model_key_refused` key
+/// (`<day>|<message>`), or empty.
+pub fn provider_message_of(key: &str) -> &str {
+    key.split_once('|').map(|(_, m)| m.trim()).unwrap_or("")
 }
 
 /// Templates that also go to every admin (Slack's widening pattern, 17.1).
@@ -593,6 +602,18 @@ pub fn params(t: Template, ctx: &Ctx) -> Option<Map<String, Value>> {
         T::FreeWaitingRuns => {
             put("link", format!("{}/runs/?waiting=plan", ctx.app));
         }
+        T::ModelKeyRefused => {
+            let said = provider_message_of(&ctx.key);
+            put(
+                "provider_message",
+                if said.is_empty() {
+                    "It didn't say why.".to_string()
+                } else {
+                    crate::truncate_str(said, 200).to_string()
+                },
+            );
+            put("link", format!("{}/settings/models/", ctx.app));
+        }
     }
     Some(m)
 }
@@ -636,6 +657,15 @@ pub fn recipients(
             out.push(e.to_string());
         }
     };
+    // A refused model key is for who can fix the key: owners and admins.
+    if about_model_key(t) {
+        for m in members {
+            if matches!(m.role.as_str(), "owner" | "admin") {
+                add(&m.email, &mut out);
+            }
+        }
+        return out;
+    }
     if let Some(b) = billing_email {
         add(b, &mut out);
     }
@@ -853,7 +883,10 @@ impl BillingMail {
         let wants_invoice = !about_install(t)
             && !matches!(
                 t,
-                Template::FreeLimitNear | Template::FreeLimitReached | Template::FreeWaitingRuns
+                Template::FreeLimitNear
+                    | Template::FreeLimitReached
+                    | Template::FreeWaitingRuns
+                    | Template::ModelKeyRefused
             );
         if let (true, Some(id)) = (wants_invoice, invoice_id) {
             if let Some(v) = get(format!("/v1/invoices/{id}")).await {
@@ -1088,6 +1121,9 @@ pub(crate) fn example(t: Template) -> Ctx {
     let app = crate::public_urls::stage_app_url("prod");
     let key = match t {
         Template::FreeLimitNear | Template::FreeLimitReached => "2026-12#runs",
+        Template::ModelKeyRefused => {
+            "2026-12-12|Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+        }
         _ => "in_TEST_0007:1",
     };
     let mut ctx = Ctx::new("Acme", row, app, key, now);

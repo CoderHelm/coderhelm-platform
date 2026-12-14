@@ -53,6 +53,25 @@ pub trait Directory: Send + Sync {
     ) -> Result<(), String>;
     /// A signed GET for a private object, valid `secs`.
     async fn signed_url(&self, key: &str, secs: u64) -> Result<String, String>;
+    /// The team's name as people know it (staff screens). Empty when unknown.
+    async fn team_name(&self, _team: &str) -> String {
+        String::new()
+    }
+    /// A self-hosted install's record (staff screens), when it has one.
+    async fn install_info(&self, _install: &str) -> Option<InstallInfo> {
+        None
+    }
+}
+
+/// What staff see of an install's registration (the settings table's
+/// `HYBRID#<install>` / `INSTALL`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallInfo {
+    /// `<name>.<zone>` when it has a CoderHelm address, else empty.
+    pub address: String,
+    pub cloudfront: String,
+    /// The release it last said it runs.
+    pub version: String,
 }
 
 /// A directory with nobody in it (the clock suite).

@@ -1312,6 +1312,8 @@ fn run_pause(p: common::token_room::Pause) -> RunPause {
             common::token_room::PauseKind::DailyLimit => "daily_limit",
             common::token_room::PauseKind::PlanLimit => "plan_limit",
             common::token_room::PauseKind::NoModelKey => "no_model_key",
+            common::token_room::PauseKind::ProviderRefused => "provider_refused",
+            common::token_room::PauseKind::ProviderBusy => "provider_busy",
         }
         .to_string(),
         limit: p.limit,
@@ -5475,7 +5477,11 @@ pub async fn get_notification_prefs(
         .map(NotificationPrefs::from_item)
         .unwrap_or_default();
 
-    Ok(Json(json!(prefs)))
+    let mut out = json!(prefs);
+    // The "Billing emails" switch is shown only where billing emails exist:
+    // the hosted deployment, once billing is live (bounded, fails closed).
+    out["billing_emails_shown"] = json!(common::billing::gate::enforced_here().await);
+    Ok(Json(out))
 }
 
 /// PUT /api/notifications — update notification preferences.
@@ -5517,6 +5523,8 @@ pub async fn update_notification_prefs(
             attr_bool(prefs.email_weekly_summary),
         )
         .item("email_token_warning", attr_bool(prefs.email_token_warning))
+        // Read by `common::billing::mail` before each billing email.
+        .item("email_billing", attr_bool(prefs.email_billing))
         .item("updated_at", attr_s(&chrono::Utc::now().to_rfc3339()))
         .send()
         .await
@@ -7021,37 +7029,51 @@ pub async fn update_model_provider(
         None => saved("api_key").ok_or(StatusCode::BAD_REQUEST)?,
     };
 
-    // Validate the key (and its access to the chosen model) via the Models API
-    // — no generation, so it works the same for thinking and non-thinking models.
+    // Validate the key against every model the team's settings call (the
+    // primary, the heavy and, on the measured review route, the lighter
+    // measured model) via the Models API: no generation, so it works the
+    // same for thinking and non-thinking models. A transient failure (5xx,
+    // 408, 429, 529) is retried and, if it lasts, reported as the service
+    // being unavailable, not as a bad key.
     let client = reqwest::Client::new();
-    // A transient failure (5xx, 408, 429, 529) is retried and, if it lasts,
-    // reported as the service being unavailable, not as a bad key.
-    let models_url = format!("https://api.anthropic.com/v1/models/{primary_model}");
-    let test_resp = common::model_retry::send(
-        || {
-            client
-                .get(&models_url)
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-        },
-        &common::model_retry::INTERACTIVE_BACKOFF_SECS,
-        "validate_key",
-    )
+    let models = models_in_use(primary_model, heavy_model, review_route);
+    let refused = first_refusal(&models, |model: String| {
+        let client = client.clone();
+        let api_key = api_key.clone();
+        async move {
+            let url = format!("https://api.anthropic.com/v1/models/{model}");
+            common::model_retry::send(
+                || {
+                    client
+                        .get(&url)
+                        .header("x-api-key", &api_key)
+                        .header("anthropic-version", "2023-06-01")
+                },
+                &common::model_retry::INTERACTIVE_BACKOFF_SECS,
+                "validate_key",
+            )
+            .await
+            .map(|r| r.status)
+            .map_err(|e| e.to_string())
+        }
+    })
     .await
     .map_err(|e| {
         error!("Anthropic validation request failed: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-
-    if common::model_retry::is_transient_status(test_resp.status) {
-        error!(
-            status = test_resp.status,
-            "Anthropic unavailable while validating a key"
-        );
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    if !test_resp.is_success() {
-        return Ok(Json(json!({ "error": "Invalid API key" })));
+    match refused {
+        KeyCheck::Ok => {}
+        KeyCheck::Unavailable(status) => {
+            error!(status, "Anthropic unavailable while validating a key");
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        KeyCheck::Refused { model, status } => {
+            return Ok(Json(json!({
+                "error": key_refusal(&model, status),
+                "model": model,
+            })));
+        }
     }
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -7089,6 +7111,142 @@ pub async fn update_model_provider(
     }
 
     Ok(Json(json!({ "status": "ok", "provider": "anthropic" })))
+}
+
+/// Every model a team's settings call, each once: its primary and heavy
+/// models (a retired id as the model it runs as now) and, while reviews take
+/// the measured route, the lighter model they were measured on.
+fn models_in_use(primary: &str, heavy: &str, review_route: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |m: &str| {
+        let m = common::model_ids::current(m.trim()).to_string();
+        if !m.is_empty() && !out.contains(&m) {
+            out.push(m);
+        }
+    };
+    add(primary);
+    add(heavy);
+    if review_model_route(Some(review_route)) == "measured_light" {
+        add(common::rewards::models::MEASURED_LIGHT_MODEL);
+    }
+    out
+}
+
+/// What checking a key against a team's models found.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCheck {
+    /// Every model answered.
+    Ok,
+    /// Anthropic didn't answer for a while (5xx, 408, 429, 529).
+    Unavailable(u16),
+    /// This model refused the key.
+    Refused { model: String, status: u16 },
+}
+
+/// Asks `probe` about each model in turn (its HTTP status), stopping at the
+/// first that doesn't pass. `Err` when a request couldn't be sent at all.
+async fn first_refusal<F, Fut>(models: &[String], probe: F) -> Result<KeyCheck, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<u16, String>>,
+{
+    for model in models {
+        let status = probe(model.clone()).await?;
+        if common::model_retry::is_transient_status(status) {
+            return Ok(KeyCheck::Unavailable(status));
+        }
+        if !(200..300).contains(&status) {
+            return Ok(KeyCheck::Refused {
+                model: model.clone(),
+                status,
+            });
+        }
+    }
+    Ok(KeyCheck::Ok)
+}
+
+/// The words for a key a model refused: a key Anthropic doesn't accept at
+/// all reads "Invalid API key" (the settings page's own message); a key
+/// that works but can't use one of the team's models names that model.
+fn key_refusal(model: &str, status: u16) -> String {
+    if status == 401 {
+        "Invalid API key".to_string()
+    } else {
+        format!(
+            "This key can't use {model}, which your model settings call. Check that model's \
+             access on your Anthropic account, or pick another model."
+        )
+    }
+}
+
+#[cfg(test)]
+mod key_check_tests {
+    use super::*;
+
+    #[test]
+    fn every_model_the_settings_call_is_checked_once() {
+        assert_eq!(
+            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "measured_light"),
+            vec!["claude-sonnet-5-5", "claude-opus-5-5"]
+        );
+        assert_eq!(
+            models_in_use("claude-haiku-4-5", "claude-opus-5-5", "measured_light"),
+            vec![
+                "claude-haiku-4-5",
+                "claude-opus-5-5",
+                common::rewards::models::MEASURED_LIGHT_MODEL
+            ]
+        );
+        // Reviews on the strongest model call only the two chosen.
+        assert_eq!(
+            models_in_use("claude-haiku-4-5", "claude-opus-4-8", "strongest"),
+            vec!["claude-haiku-4-5", "claude-opus-4-8"]
+        );
+        // A retired id is checked as the model it runs as.
+        assert_eq!(
+            models_in_use("claude-sonnet-4-20250514", "claude-opus-5-5", "strongest"),
+            vec!["claude-sonnet-5-5", "claude-opus-5-5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_one_model_refuses_is_not_saved_and_names_it() {
+        let models = models_in_use("claude-haiku-4-5", "claude-opus-4-8", "measured_light");
+        let asked = std::sync::Mutex::new(Vec::new());
+        // The primary passes; the heavy model refuses the key.
+        let r = first_refusal(&models, |m: String| {
+            asked.lock().unwrap().push(m.clone());
+            async move { Ok(if m == "claude-opus-4-8" { 404 } else { 200 }) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            r,
+            KeyCheck::Refused {
+                model: "claude-opus-4-8".into(),
+                status: 404
+            }
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec!["claude-haiku-4-5", "claude-opus-4-8"]
+        );
+        assert!(key_refusal("claude-opus-4-8", 404).contains("claude-opus-4-8"));
+        assert_eq!(key_refusal("claude-opus-4-8", 401), "Invalid API key");
+        // Every model passes: each was asked.
+        asked.lock().unwrap().clear();
+        let ok = first_refusal(&models, |m: String| {
+            asked.lock().unwrap().push(m);
+            async { Ok(200) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, KeyCheck::Ok);
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        // Anthropic busy is not a bad key.
+        let busy = first_refusal(&models, |_| async { Ok(529) }).await.unwrap();
+        assert_eq!(busy, KeyCheck::Unavailable(529));
+    }
 }
 
 /// DELETE /api/settings/model-provider — remove API key configuration.

@@ -423,6 +423,8 @@ const WHY_BILLING: Part =
 const WHY_ADMIN: Part = Part::Why(
     "You get this because you manage billing for {team} on CoderHelm, or you're one of its admins.",
 );
+const WHY_MODEL_KEY: Part =
+    Part::Why("You get this because you can change {team}'s model provider on CoderHelm.");
 const WHY_INSTALL: Part =
     Part::Why("You get this because you're an admin of the self-hosted install {address}, or you manage billing for it.");
 const WHY_ASSIGNED: Part =
@@ -1118,13 +1120,12 @@ pub const TEMPLATES: &[Template] = &[
         "annual_renewal_upcoming",
         "Your CoderHelm Team plan renews on {day}",
         [TEAM, p("day", Kind::Line(20)), p("date", Kind::Line(40)), p("amount", Kind::Line(20)),
-         p("card", Kind::Line(60)), LINK, PREFS],
+         p("card", Kind::Line(60)), LINK],
         [
             Part::Para("{team}'s annual Team plan renews on {date} for {amount} plus tax, charged to {card}."),
             Part::Para("To change or cancel, do it before then. Nothing to do if it should renew."),
             Part::Button("Review billing", "link"),
             WHY_BILLING,
-            FOOTER_PREFS,
         ]
     ),
     billing!(
@@ -1380,7 +1381,6 @@ pub const TEMPLATES: &[Template] = &[
             p("limit", Kind::Number),
             p("reset", Kind::Line(60)),
             LINK,
-            PREFS,
         ],
         body: &[
             Part::Status("wait", "Free plan, {used} of {limit}"),
@@ -1403,7 +1403,6 @@ pub const TEMPLATES: &[Template] = &[
             ),
             Part::Button("Upgrade to Team", "link"),
             WHY_BILLING,
-            FOOTER_PREFS,
         ],
         install_may_send: false,
     },
@@ -1427,7 +1426,6 @@ pub const TEMPLATES: &[Template] = &[
             p("limit", Kind::Number),
             p("reset", Kind::Line(60)),
             LINK,
-            PREFS,
         ],
         body: &[
             Part::Status("bad", "Free plan limit reached"),
@@ -1451,7 +1449,6 @@ pub const TEMPLATES: &[Template] = &[
             Part::Para("On Team, everything waiting starts right away."),
             Part::Button("Upgrade to Team", "link"),
             WHY_BILLING,
-            FOOTER_PREFS,
         ],
         install_may_send: false,
     },
@@ -1575,6 +1572,19 @@ pub const TEMPLATES: &[Template] = &[
             Part::Para("Billing is set up, so GitHub events, tokens and email through CoderHelm work again for {address}."),
             Part::Para("{held}"),
             WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "model_key_refused",
+        "Anthropic refused CoderHelm's calls for {team}",
+        [TEAM, p("provider_message", Kind::Line(200)), LINK],
+        [
+            Part::Status("bad", "Model calls refused"),
+            Part::Para("Your Anthropic account refused CoderHelm's calls for {team}:"),
+            Part::Para("{provider_message}"),
+            Part::Para("Runs are paused and resume by themselves when it works again. CoderHelm checks every 15 minutes, and right away when a key is saved. This is between {team} and Anthropic: your CoderHelm plan is unchanged."),
+            Part::Button("Check your key", "link"),
+            WHY_MODEL_KEY,
         ]
     ),
 ];

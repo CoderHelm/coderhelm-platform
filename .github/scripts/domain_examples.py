@@ -57,6 +57,8 @@ ALLOW = [
     # A word-frequency list and the IANA TLD list, not examples.
     ("services/common/src/customer_guard/common_words.txt", "*"),
     ("services/common/src/mail/tlds.txt", "*"),
+    # The public list of disposable email domains refused at sign-up.
+    ("services/gateway/src/disposable_domains.txt", "*"),
     # Public advisory pages and AWS guidance, kept as published.
     ("services/common/src/runtime_vuln/testdata/*", "*"),
     ("services/common/src/infra_vuln/guidance/*", "drop-in"),

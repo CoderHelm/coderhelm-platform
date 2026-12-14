@@ -11,6 +11,12 @@
 //!   the month's turn only runs that waited a week or less and pull requests
 //!   pushed to in the last week.
 //!
+//! - [`provider_pause`]: a run whose model provider refused the team's key
+//!   (revoked, out of credit) or stayed busy pauses instead of failing
+//!   (spec 6.4), and [`wake_team`] starts it again: a busy wait when its
+//!   time comes, a refused key's once one check call works (the 15-minute
+//!   sweep, and a key saved).
+//!
 //! Nothing here acts on a self-hosted install, or on hosted while billing
 //! isn't enforced: no gate pauses anything then, and nothing waits on it.
 
@@ -144,7 +150,7 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, items: Option<Vec<Ite
     };
     let waiters: Vec<Waiter> = items.iter().filter_map(waiter_of).collect();
     let now = chrono::Utc::now();
-    let mut started = 0;
+    let mut started = wake_provider_waits(state, team_id, &items, &waiters, now).await;
     if !waiters.is_empty() {
         let needs_key = waiters
             .iter()
@@ -188,6 +194,110 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, items: Option<Vec<Ite
     }
     wake_reviews(state, &ent).await;
     started
+}
+
+/// Waiting on the team's model provider: one check call when a refused
+/// key's run waits, then the runs [`gate::provider_wakes`] starts, each
+/// resumed in place (they were counted when they started).
+async fn wake_provider_waits(
+    state: &WorkerState,
+    team_id: &str,
+    items: &[Item],
+    waiters: &[Waiter],
+    now: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    use common::token_room::PauseKind;
+    let refused = waiters
+        .iter()
+        .any(|w| w.pause.kind == PauseKind::ProviderRefused);
+    let busy = waiters
+        .iter()
+        .any(|w| w.pause.kind == PauseKind::ProviderBusy);
+    if !refused && !busy {
+        return 0;
+    }
+    let key_works = refused && key_works(state, team_id).await;
+    let mut started = 0;
+    for id in gate::provider_wakes(waiters, key_works, now) {
+        let Some(item) = items.iter().find(|i| s(i, "run_id") == id) else {
+            continue;
+        };
+        let what = match billing_pause(item).map(|p| p.kind) {
+            Some(PauseKind::ProviderRefused) => "the team's model key worked again",
+            _ => "the model provider answered again",
+        };
+        if super::token_room::resume_in_place(state, item, what).await {
+            started += 1;
+        }
+    }
+    if started > 0 {
+        info!(
+            team_id,
+            started, "Runs waiting on the model provider resumed"
+        );
+    }
+    started
+}
+
+/// How long the check call of a refused key may take.
+const KEY_CHECK_SECS: u64 = 30;
+
+/// One check call with the team's key on its primary model (one token out,
+/// metered to the team like any call): whether the provider answers now.
+/// Anything else (no key, a refusal, no answer in time) is "not yet".
+pub async fn key_works(state: &WorkerState, team_id: &str) -> bool {
+    let check = async {
+        let provider = crate::agent::provider::ModelProvider::load_for_team(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team_id,
+        )
+        .await
+        .ok()?;
+        let mut usage = crate::models::TokenUsage::default();
+        crate::agent::anthropic::probe(&provider.client(), provider.primary_model_id(), &mut usage)
+            .await
+            .map_err(|e| info!(team_id, error = %e, "Model key still refused"))
+            .ok()
+    };
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(KEY_CHECK_SECS), check).await,
+        Ok(Some(()))
+    )
+}
+
+/// The pause for a run whose model call the team's provider refused or
+/// kept busy (`common::provider_wait`), on hosted while billing is
+/// enforced; `None` otherwise (the error ends the run as before). A refused
+/// key also emails the people who can change it, once a day.
+pub async fn provider_pause(team_id: &str, error: &str) -> Option<common::run_recovery::NeedsYou> {
+    if !gate::hosted() {
+        return None;
+    }
+    let trouble = common::provider_wait::read(error)?;
+    if !gate::enforced_here().await {
+        return None;
+    }
+    let now = chrono::Utc::now();
+    let pause = match trouble {
+        common::provider_wait::Trouble::Busy => Pause::provider_busy(now),
+        common::provider_wait::Trouble::Refused(said) => {
+            // Off the run's path: the email never holds up the pause.
+            let day = now.format("%Y-%m-%d").to_string();
+            let (team, key) = (team_id.to_string(), format!("{day}|{said}"));
+            tokio::spawn(async move {
+                gate::notify_once_as(
+                    &team,
+                    common::billing::Template::ModelKeyRefused,
+                    &day,
+                    &key,
+                )
+                .await;
+            });
+            Pause::provider_refused(&said)
+        }
+    };
+    Some(common::run_recovery::paused(pause))
 }
 
 /// Sends the team's skipped pull requests to review again, while the
@@ -310,6 +420,53 @@ mod tests {
             .expect("wake counts the run");
         let resume_at = body.find("resume_in_place(state, item, what)").unwrap();
         assert!(gate_at < resume_at, "counted before it resumes");
+    }
+
+    #[tokio::test]
+    async fn a_provider_refusal_changes_nothing_while_billing_is_off() {
+        // No billing runtime (self-hosted, or before it loads): the run
+        // ends as it did before this pause existed.
+        let credit =
+            r#"Anthropic API error (400): {"error":{"message":"Your credit balance is too low."}}"#;
+        assert!(provider_pause("TEAM#acme", credit).await.is_none());
+    }
+
+    #[test]
+    fn a_failed_run_reads_its_provider_before_it_is_written() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("\nasync fn end_with(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let read = body
+            .find("plan_wake::provider_pause(&msg.team_id, e)")
+            .expect("end_with reads the provider's refusal");
+        let write = body.find("common::run_fail::update(").unwrap();
+        assert!(read < write, "the pause decides the write");
+        // The pause keeps the run's continuation for its wake.
+        assert!(body.contains("needs.pause.is_some()"));
+    }
+
+    #[test]
+    fn provider_waits_are_the_plans_to_wake() {
+        let wait = |p: Pause| -> Item {
+            let w = WaitingOn {
+                action: p.line.clone(),
+                pause: Some(p),
+                ..Default::default()
+            };
+            HashMap::from([
+                ("run_id".into(), attr_s("r1")),
+                ("status".into(), attr_s("needs_input")),
+                (common::run_wait::FIELD_WAITING_ON.into(), w.to_attr()),
+            ])
+        };
+        let refused = wait(Pause::provider_refused("invalid x-api-key"));
+        assert!(billing_pause(&refused).is_some());
+        assert!(waiter_of(&refused).is_some());
+        let busy = wait(Pause::provider_busy(chrono::Utc::now()));
+        assert!(billing_pause(&busy).is_some());
+        // The 15-minute sweep reads it (a typed pause) and hands it to the
+        // plan's wake before the token limit's.
+        assert!(super::super::token_room::is_token_wait(&busy));
     }
 
     #[test]

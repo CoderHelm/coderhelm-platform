@@ -89,6 +89,8 @@ pub struct TeamsQuery {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct StaffTeamRow {
     pub team_id: String,
+    /// The team's name as people know it (empty when unknown).
+    pub name: String,
     pub plan: Plan,
     pub state: BState,
     pub internal: bool,
@@ -99,6 +101,12 @@ pub struct StaffTeamRow {
     pub runs: u64,
     pub build_minutes: u64,
     pub dispute_block: bool,
+}
+
+/// `GET /api/admin/billing/teams`
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct StaffTeamList {
+    pub teams: Vec<StaffTeamRow>,
 }
 
 pub async fn staff_list(c: &Ctx, q: &TeamsQuery) -> Result<Vec<StaffTeamRow>, ApiError> {
@@ -151,6 +159,7 @@ pub async fn staff_list(c: &Ctx, q: &TeamsQuery) -> Result<Vec<StaffTeamRow>, Ap
             .ok();
         out.push(StaffTeamRow {
             team_id: r.team_id.clone(),
+            name: c.dir.team_name(&r.team_id).await,
             plan: r.plan,
             state: r.state,
             internal: r.internal,
@@ -163,6 +172,352 @@ pub async fn staff_list(c: &Ctx, q: &TeamsQuery) -> Result<Vec<StaffTeamRow>, Ap
     }
     out.sort_by(|a, b| a.team_id.cmp(&b.team_id));
     Ok(out)
+}
+
+// ── One team, and the installs (staff reads) ────────────────────────────────
+//
+// Read from our own rows only: no Stripe call, so an internal team (which
+// never has a Stripe object) is never sent to Stripe from here.
+
+/// Where a discount applied by staff is kept for the staff page.
+pub const DISCOUNT_SK: &str = "STAFFDISCOUNT";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffStripe {
+    pub customer_id: Option<String>,
+    pub subscription_id: Option<String>,
+    /// The customer in Stripe's Dashboard, in the row's mode.
+    pub dashboard_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffCard {
+    pub brand: String,
+    pub last4: String,
+    pub exp_month: u32,
+    pub exp_year: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffDiscount {
+    pub coupon_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffInvoice {
+    pub id: String,
+    pub number: Option<String>,
+    pub created: String,
+    pub total: i64,
+    pub amount_paid: i64,
+    pub refunded: i64,
+    pub status_chip: String,
+    pub pdf_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffEvent {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffCertificate {
+    pub kind: String,
+    pub received_at: String,
+    pub staff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffTax {
+    pub country: Option<String>,
+    pub tax_ids: Vec<crate::billing::types::TaxIdDisplay>,
+    /// `none`, `exempt` or `reverse`.
+    pub exempt: String,
+    pub certificate: Option<StaffCertificate>,
+    pub hold_override: bool,
+    /// The billing country, when it is held for review.
+    pub held_country: Option<String>,
+}
+
+/// `GET /api/admin/billing/teams/:team`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffTeamDetail {
+    pub team_id: String,
+    pub name: String,
+    pub plan: Plan,
+    pub state: BState,
+    pub internal: bool,
+    pub interval: Option<Interval>,
+    pub version: u64,
+    pub dispute_block: bool,
+    pub current_period_end: Option<String>,
+    pub cancel_at_period_end: bool,
+    pub past_due_since: Option<String>,
+    /// Day 44: the last day a restricted team can restore Team.
+    pub restricted_until: Option<String>,
+    pub billing_email: Option<String>,
+    pub billing_name: Option<String>,
+    pub runs: u64,
+    pub build_minutes: u64,
+    pub stripe: StaffStripe,
+    pub default_pm: Option<StaffCard>,
+    pub discount: Option<StaffDiscount>,
+    pub invoices: Vec<StaffInvoice>,
+    /// The newest Stripe events for the team (at most 50).
+    pub events: Vec<StaffEvent>,
+    pub relay_installs: Vec<crate::billing::api::RelayInstallView>,
+    pub tax: StaffTax,
+}
+
+/// The customer's page in Stripe's Dashboard.
+pub fn stripe_dashboard_url(mode: crate::billing::types::StripeMode, customer: &str) -> String {
+    match mode {
+        crate::billing::types::StripeMode::Live => {
+            format!("https://dashboard.stripe.com/customers/{customer}")
+        }
+        crate::billing::types::StripeMode::Test => {
+            format!("https://dashboard.stripe.com/test/customers/{customer}")
+        }
+    }
+}
+
+fn v_str(v: &Value, k: &str) -> Option<String> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn v_i64(v: &Value, k: &str) -> i64 {
+    v.get(k).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// An invoice from the display cache (`INVOICE#<created>#<id>`).
+fn staff_invoice(v: &Value) -> StaffInvoice {
+    let created = v_str(v, "sk")
+        .and_then(|sk| sk.split('#').nth(1).map(str::to_string))
+        .unwrap_or_default();
+    let paid = v_i64(v, "amount_paid");
+    let refunded = v_i64(v, "refunded");
+    let status = v_str(v, "status").unwrap_or_else(|| "draft".into());
+    let status_chip = match status.as_str() {
+        "paid" if refunded > 0 && refunded >= paid => "refunded".to_string(),
+        "paid" if refunded > 0 => "partly_refunded".to_string(),
+        _ => status,
+    };
+    StaffInvoice {
+        id: v_str(v, "id").unwrap_or_default(),
+        number: v_str(v, "number"),
+        created,
+        total: v_i64(v, "total"),
+        amount_paid: paid,
+        refunded,
+        status_chip,
+        pdf_url: v_str(v, "hosted_pdf_url"),
+    }
+}
+
+/// The relay installs a team pays for or includes, as staff see them.
+async fn staff_relay_views(c: &Ctx, team: &str) -> Vec<crate::billing::api::RelayInstallView> {
+    let key = format!("{}{team}", crate::billing::types::RELAY_TEAM_INDEX_PREFIX);
+    let mut out = Vec::new();
+    for i in c.table.query_gsi1(&key).await.unwrap_or_default() {
+        let Ok(r) = serde_json::from_value::<RelayBillRow>(Value::Object(i)) else {
+            continue;
+        };
+        let install = r.install_key.trim_start_matches("HYBRID#").to_string();
+        let info = c.dir.install_info(&install).await.unwrap_or_default();
+        out.push(crate::billing::api::RelayInstallView {
+            address: if info.address.is_empty() {
+                info.cloudfront
+            } else {
+                info.address
+            },
+            install_id: install,
+            state: r.state,
+            since: r.linked_at.clone().unwrap_or_default(),
+        });
+    }
+    out
+}
+
+/// One team for the staff page, from our own rows: no Stripe call.
+pub async fn staff_team(c: &Ctx, team: &str) -> Result<StaffTeamDetail, ApiError> {
+    let row = c.row(team).await?;
+    let flags = c.flags().await;
+    let restricted_until = row
+        .restricted_at
+        .as_deref()
+        .and_then(crate::billing::derive::parse_time)
+        .map(|t| ctx::fmt(t + chrono::Duration::days(flags.unpaid_days)));
+    let usage = crate::billing::usage::month_usage_with(c.usage.as_ref(), team, c.now())
+        .await
+        .ok();
+    let mode = row.stripe_mode.unwrap_or(c.mode);
+    let customer = row.stripe_customer_id.clone().filter(|s| !s.is_empty());
+    let discount = c
+        .table
+        .get(team, DISCOUNT_SK)
+        .await
+        .ok()
+        .flatten()
+        .map(Value::Object)
+        .and_then(|v| {
+            Some(StaffDiscount {
+                coupon_id: v_str(&v, "coupon_id")?,
+                label: v_str(&v, "label").unwrap_or_default(),
+            })
+        });
+    let mut cached: Vec<Value> = c
+        .table
+        .query(team, "INVOICE#")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(Value::Object)
+        .collect();
+    cached.sort_by_key(|v| std::cmp::Reverse(v_str(v, "sk")));
+    let invoices = cached.iter().take(50).map(staff_invoice).collect();
+    let mut events: Vec<StaffEvent> = c
+        .table
+        .scan_sk(crate::billing::types::EVENT_SK)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(Value::Object)
+        .filter(|v| v_str(v, "team_id").as_deref() == Some(team))
+        .map(|v| StaffEvent {
+            id: v_str(&v, "pk")
+                .map(|p| {
+                    p.trim_start_matches(crate::billing::types::EVENT_PK_PREFIX)
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            kind: v_str(&v, "type").unwrap_or_default(),
+            at: v_str(&v, "received_at").unwrap_or_default(),
+        })
+        .collect();
+    events.sort_by(|a, b| b.at.cmp(&a.at));
+    events.truncate(50);
+    let country = row.billing_address.as_ref().and_then(|a| a.country.clone());
+    let exempt = row
+        .tax_exempt_cert
+        .as_ref()
+        .map(|c| c.kind.clone())
+        .filter(|k| k == "exempt" || k == "reverse")
+        .unwrap_or_else(|| "none".into());
+    Ok(StaffTeamDetail {
+        team_id: row.team_id.clone(),
+        name: c.dir.team_name(team).await,
+        plan: row.plan,
+        state: row.state,
+        internal: row.internal,
+        interval: row.interval,
+        version: row.version,
+        dispute_block: row.dispute_block,
+        current_period_end: row.current_period_end.clone(),
+        cancel_at_period_end: row.cancel_at_period_end,
+        past_due_since: row.past_due_since.clone(),
+        restricted_until,
+        billing_email: row.billing_email.clone(),
+        billing_name: row.billing_name.clone(),
+        runs: usage.as_ref().map(|u| u.runs).unwrap_or(0),
+        build_minutes: usage.as_ref().map(|u| u.build_minutes).unwrap_or(0),
+        stripe: StaffStripe {
+            dashboard_url: customer.as_deref().map(|c| stripe_dashboard_url(mode, c)),
+            customer_id: customer,
+            subscription_id: row.stripe_subscription_id.clone().filter(|s| !s.is_empty()),
+        },
+        default_pm: row.default_pm.as_ref().map(|p| StaffCard {
+            brand: p.brand.clone(),
+            last4: p.last4.clone(),
+            exp_month: p.exp_month,
+            exp_year: p.exp_year,
+        }),
+        discount,
+        invoices,
+        events,
+        relay_installs: staff_relay_views(c, team).await,
+        tax: StaffTax {
+            held_country: country.clone().filter(|_| row.tax_hold),
+            country,
+            tax_ids: row.tax_ids.clone(),
+            exempt,
+            certificate: row.tax_exempt_cert.as_ref().map(|c| StaffCertificate {
+                kind: c.kind.clone(),
+                received_at: c.received_at.clone(),
+                staff: c.staff.clone(),
+            }),
+            hold_override: row.tax_hold_override,
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffInstallRow {
+    pub install_id: String,
+    pub address: String,
+    pub cloudfront: String,
+    pub state: RelayState,
+    pub billing_team: Option<String>,
+    pub billing_team_name: Option<String>,
+    pub version: String,
+    /// Below the release that reads `relay_unpaid` as held: never refused.
+    pub too_old: bool,
+    pub free_until: Option<String>,
+    /// When it came to its state (stopped, linked, or first billed call).
+    pub since: String,
+}
+
+/// `GET /api/admin/billing/installs`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StaffInstalls {
+    pub min_version: String,
+    pub installs: Vec<StaffInstallRow>,
+}
+
+/// Every install with relay billing, for the staff page.
+pub async fn staff_installs(c: &Ctx) -> Result<StaffInstalls, ApiError> {
+    let now = c.now();
+    let mut installs = Vec::new();
+    for item in c.table.scan_sk(RELAYBILL_SK).await? {
+        let Ok(r) = crate::billing::relay::RelayBill::from_item(&item) else {
+            continue;
+        };
+        let id = r.install().to_string();
+        let info = c.dir.install_info(&id).await.unwrap_or_default();
+        let team = r.billing_team.clone().filter(|t| !t.is_empty());
+        let team_name = match team.as_deref() {
+            Some(t) => Some(c.dir.team_name(t).await).filter(|n| !n.is_empty()),
+            None => None,
+        };
+        installs.push(StaffInstallRow {
+            state: crate::billing::relay::effective_state(&r, now),
+            since: r
+                .stopped_at
+                .clone()
+                .or_else(|| r.linked_at.clone())
+                .or_else(|| r.first_part_at.clone())
+                .unwrap_or_default(),
+            too_old: !crate::billing::relay::understands_relay_billing(Some(&info.version)),
+            install_id: id,
+            address: info.address,
+            cloudfront: info.cloudfront,
+            billing_team: team,
+            billing_team_name: team_name,
+            version: info.version,
+            free_until: r.free_until.clone(),
+        });
+    }
+    installs.sort_by(|a, b| a.install_id.cmp(&b.install_id));
+    Ok(StaffInstalls {
+        min_version: crate::billing::relay::RELAY_BILLING_MIN_VERSION.to_string(),
+        installs,
+    })
 }
 
 // ── Actions ─────────────────────────────────────────────────────────────────
@@ -395,9 +750,55 @@ pub async fn staff_coupon(
             IdemKey::client("staff_coupon", team, key, &p),
         )
         .await?;
+    // What the staff page shows (our own row: its reads never ask Stripe).
+    if req.remove {
+        let _ = c.table.delete(team, DISCOUNT_SK).await;
+    } else if let Some(id) = req.coupon_id.as_deref().map(str::trim) {
+        let label = coupon_label(c, id).await;
+        let item = json!({"pk": team, "sk": DISCOUNT_SK, "coupon_id": id, "label": label, "at": c.now_s(), "by": staff});
+        if let Value::Object(item) = item {
+            let _ = c.table.put(item, Cond::Any).await;
+        }
+    }
     reconcile(c, team, staff).await?;
     record(c, team, staff, "coupon_applied", &reason, &sub).await;
     ok(json!({"removed": req.remove}))
+}
+
+/// "50% off for 3 months", "$20.00 off forever", from the coupon; its id
+/// when Stripe doesn't say.
+async fn coupon_label(c: &Ctx, id: &str) -> String {
+    let Ok(v) = c
+        .stripe
+        .get::<Value>(&format!("/v1/coupons/{id}"), Params::new())
+        .await
+    else {
+        return id.to_string();
+    };
+    label_of_coupon(&v).unwrap_or_else(|| id.to_string())
+}
+
+/// A coupon's plain label.
+pub fn label_of_coupon(v: &Value) -> Option<String> {
+    let off = match (
+        v.get("percent_off").and_then(Value::as_f64),
+        v.get("amount_off").and_then(Value::as_i64),
+    ) {
+        (Some(p), _) => format!("{}% off", p.round() as i64),
+        (None, Some(a)) => format!("{} off", crate::billing::mail::money(a)),
+        _ => return None,
+    };
+    let how = match v.get("duration").and_then(Value::as_str) {
+        Some("forever") => "forever".to_string(),
+        Some("once") => "once".to_string(),
+        Some("repeating") => match v.get("duration_in_months").and_then(Value::as_i64) {
+            Some(1) => "for 1 month".to_string(),
+            Some(n) => format!("for {n} months"),
+            None => "for a while".to_string(),
+        },
+        _ => return Some(off),
+    };
+    Some(format!("{off} {how}"))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
