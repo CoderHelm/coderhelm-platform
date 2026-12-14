@@ -160,10 +160,15 @@ fn battery_low() -> bool {
         .unwrap_or(false)
 }
 
-/// Asks the person before claiming (`ask_before_start`): a desktop
-/// notification says so; they answer with `coderhelm start <ticket>`
-/// before the offer expires. Returns whether they said yes.
-fn asked_yes(offer: &Offer) -> bool {
+/// Whether an offer may be claimed now. With `ask_before_start` on, the
+/// person must have said yes: Start on the dashboard (`approved`), or
+/// `coderhelm start <ticket>` (a one-time flag); otherwise a desktop
+/// notification asks and the offer waits (and goes to the cloud when it
+/// expires).
+pub fn may_claim(offer: &Offer, ask_before_start: bool) -> bool {
+    if !ask_before_start || offer.approved {
+        return true;
+    }
     let flag = home::state_dir()
         .join("start")
         .join(notify::key(&offer.ticket_key));
@@ -409,7 +414,7 @@ pub fn daemon(once: bool) -> i32 {
             {
                 continue;
             }
-            if person.ask_before_start && !asked_yes(offer) {
+            if !may_claim(offer, person.ask_before_start) {
                 if cfg.first_showing(&format!("offer:{}", offer.offer_id)) {
                     let _ = cfg.save();
                     notify::show(
@@ -574,5 +579,48 @@ fn write_status(
     };
     if let Ok(b) = serde_json::to_vec_pretty(&s) {
         let _ = home::write_private(&status_path(), &b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runner_api::run::RoundKind;
+
+    fn offer(approved: bool) -> Offer {
+        Offer {
+            offer_id: "off_1".into(),
+            run_id: "run_1".into(),
+            round: 1,
+            round_kind: RoundKind::Initial,
+            ticket_key: "SHOP-412".into(),
+            repo: "larkspur/checkout".into(),
+            expires_at: "2026-12-14T10:02:00Z".into(),
+            approved,
+        }
+    }
+
+    #[test]
+    fn ask_before_start_waits_for_a_yes() {
+        let _h = home::testenv::home("claim");
+        home::ensure().unwrap();
+        // Not asking: claim.
+        assert!(may_claim(&offer(false), false));
+        // Asking, no yes yet: wait.
+        assert!(!may_claim(&offer(false), true));
+        // Start on the dashboard: claim without asking.
+        assert!(may_claim(&offer(true), true));
+        // `coderhelm start SHOP-412`: claim once.
+        assert_eq!(crate::cli::start(&["SHOP-412".to_string()]), 0);
+        assert!(may_claim(&offer(false), true));
+        assert!(!may_claim(&offer(false), true));
+        // An approved offer arrives in the wire format with the field, and
+        // an older server without it still parses (not approved).
+        let v = serde_json::to_value(offer(true)).unwrap();
+        assert_eq!(v["approved"], true);
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("approved");
+        let o: Offer = serde_json::from_value(old).unwrap();
+        assert!(!o.approved);
     }
 }
