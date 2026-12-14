@@ -124,6 +124,26 @@ pub async fn mark_sent(
     t.put(item, Cond::Any).await
 }
 
+/// When the marker was marked sent, if it was (a claim still `sending`
+/// isn't sent).
+pub async fn sent_at(
+    t: &dyn Table,
+    team: &str,
+    template: &str,
+    key: &str,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    let Some(item) = t.get(team, &notice_sk(template, key)).await? else {
+        return Ok(None);
+    };
+    if item.get("status").and_then(Value::as_str) != Some("sent") {
+        return Ok(None);
+    }
+    Ok(item
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(super::derive::parse_time))
+}
+
 /// The send failed: the marker goes, so the next drain tries again.
 pub async fn release(
     t: &dyn Table,
@@ -151,6 +171,13 @@ mod tests {
         assert!(c("in_TEST_0001:1").await.unwrap());
         assert!(!c("in_TEST_0001:1").await.unwrap());
         assert!(c("in_TEST_0001:2").await.unwrap());
+        // Claimed is not sent.
+        assert_eq!(
+            sent_at(&m, "TEAM#t1", "payment_failed", "in_TEST_0001:2")
+                .await
+                .unwrap(),
+            None
+        );
         release(&m, "TEAM#t1", "payment_failed", "in_TEST_0001:1")
             .await
             .unwrap();
@@ -181,6 +208,10 @@ mod tests {
         mark_sent(&m, "TEAM#t1", "team_restricted", "k", later)
             .await
             .unwrap();
+        assert_eq!(
+            sent_at(&m, "TEAM#t1", "team_restricted", "k").await.unwrap(),
+            Some(later)
+        );
         let much_later = at("2026-12-12T12:00:00Z");
         assert!(!claim(&m, "TEAM#t1", "team_restricted", "k", much_later)
             .await

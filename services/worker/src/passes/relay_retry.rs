@@ -51,6 +51,31 @@ pub fn link_covers(linked_at: &str, created: &str) -> bool {
     }
 }
 
+/// Whether an event is a linked Jira site's (sent only while the link it
+/// came under stands).
+pub fn under_jira_link(source: &str, event: &str) -> bool {
+    source == "jira" && (event == "site" || event == "site_webhook")
+}
+
+/// When the install's Jira link was made, if it is linked (a consistent
+/// read: an unlink just now counts).
+async fn jira_linked_at(state: &WorkerState, pk: &str) -> Result<Option<String>, Error> {
+    let link = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(pk.to_string()))
+        .key("sk", AttributeValue::S("JIRALINK".into()))
+        .consistent_read(true)
+        .send()
+        .await?;
+    Ok(link
+        .item()
+        .and_then(|i| i.get("linked_at"))
+        .and_then(|v| v.as_s().ok())
+        .cloned())
+}
+
 pub async fn run(state: &WorkerState, msg: RelayRetryMessage) -> Result<(), Error> {
     let Some(master) = state
         .secrets
@@ -93,21 +118,8 @@ pub async fn run(state: &WorkerState, msg: RelayRetryMessage) -> Result<(), Erro
     };
     // A linked Jira site's event goes only while the link it came under
     // stands: unlinked or relinked meanwhile, it isn't sent.
-    if msg.source == "jira" && (msg.event == "site" || msg.event == "site_webhook") {
-        let link = state
-            .dynamo
-            .get_item()
-            .table_name(table)
-            .key("pk", AttributeValue::S(pk.clone()))
-            .key("sk", AttributeValue::S("JIRALINK".into()))
-            .consistent_read(true)
-            .send()
-            .await?;
-        let linked_at = link
-            .item()
-            .and_then(|i| i.get("linked_at"))
-            .and_then(|v| v.as_s().ok())
-            .cloned();
+    if under_jira_link(&msg.source, &msg.event) {
+        let linked_at = jira_linked_at(state, &pk).await?;
         // Gone, or a newer link (perhaps another team's site) than the event.
         let linked = linked_at.is_some_and(|at| link_covers(&at, &d.created_at));
         if !linked {
@@ -198,6 +210,92 @@ async fn relay_serves(install_id: &str) -> bool {
 /// A forward that fails stops the replay, so nothing overtakes an earlier
 /// event, and the replay is asked again after the retry's wait.
 pub async fn replay(state: &WorkerState, install_id: &str) -> Result<(), Error> {
+    // One replay per install at a time: two would send the same events.
+    // A replay that finds the lease taken asks again a minute later, so
+    // events held meanwhile still go.
+    let Some(lease) = take_replay_lease(state, install_id).await? else {
+        requeue_replay(state, install_id, REPLAY_BUSY_SECS).await?;
+        return Ok(());
+    };
+    let r = replay_held(state, install_id).await;
+    release_replay_lease(state, install_id, &lease).await;
+    r
+}
+
+/// How long one replay holds the install's lease at most.
+const REPLAY_LEASE_SECS: i64 = 300;
+/// How long a replay that found the lease taken waits to ask again.
+const REPLAY_BUSY_SECS: u64 = 60;
+/// The lease item's sort key (under `HYBRID#<install>`).
+const REPLAY_LEASE_SK: &str = "RELAYREPLAY";
+
+/// Takes the install's replay lease: free, or left by a replay that died
+/// ([`REPLAY_LEASE_SECS`] ago). Answers its owner id, or `None` while
+/// another replay holds it.
+async fn take_replay_lease(state: &WorkerState, install_id: &str) -> Result<Option<String>, Error> {
+    let me = ulid::Ulid::new().to_string();
+    let now = chrono::Utc::now().timestamp();
+    let r = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", AttributeValue::S(relay::install_pk(install_id)))
+        .item("sk", AttributeValue::S(REPLAY_LEASE_SK.into()))
+        .item("owner", AttributeValue::S(me.clone()))
+        .item("until", AttributeValue::N((now + REPLAY_LEASE_SECS).to_string()))
+        .item("ttl", AttributeValue::N((now + 86_400).to_string()))
+        .condition_expression("attribute_not_exists(pk) OR #u < :now")
+        .expression_attribute_names("#u", "until")
+        .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+        .send()
+        .await;
+    match r {
+        Ok(_) => Ok(Some(me)),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|se| se.is_conditional_check_failed_exception()) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Gives the lease back, only if it is still this replay's.
+async fn release_replay_lease(state: &WorkerState, install_id: &str, me: &str) {
+    let _ = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", AttributeValue::S(relay::install_pk(install_id)))
+        .key("sk", AttributeValue::S(REPLAY_LEASE_SK.into()))
+        .condition_expression("#o = :me")
+        .expression_attribute_names("#o", "owner")
+        .expression_attribute_values(":me", AttributeValue::S(me.to_string()))
+        .send()
+        .await;
+}
+
+/// Asks for the install's replay again after `secs`.
+async fn requeue_replay(state: &WorkerState, install_id: &str, secs: u64) -> Result<(), Error> {
+    let again = serde_json::to_string(&common::messages::WorkerMessage::RelayReplay(
+        common::messages::RelayReplayMessage {
+            install_id: install_id.to_string(),
+        },
+    ))?;
+    state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(again)
+        .delay_seconds(secs.min(900) as i32)
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// The replay itself, under the install's lease.
+async fn replay_held(state: &WorkerState, install_id: &str) -> Result<(), Error> {
     let Some(master) = state
         .secrets
         .hybrid_master_key
@@ -279,7 +377,34 @@ pub async fn replay(state: &WorkerState, install_id: &str) -> Result<(), Error> 
     };
     let relay_key = sign::relay_key(master, install_id);
     let mut sent = 0usize;
+    // Read once, only when a linked Jira site's event waits.
+    let jira_link = if send.iter().any(|h| under_jira_link(&h.source, &h.event)) {
+        jira_linked_at(state, &pk).await?
+    } else {
+        None
+    };
     for h in send {
+        // A linked Jira site's event goes only while the link it came under
+        // stands, as for a retry.
+        if under_jira_link(&h.source, &h.event)
+            && !jira_link
+                .as_deref()
+                .is_some_and(|at| link_covers(at, &h.held_at))
+        {
+            if let Some(mut d) =
+                common::deliveries::get(&state.dynamo, table, &pk, &h.delivery_id).await?
+            {
+                d.finish(
+                    common::deliveries::Status::Failed,
+                    "Unlinked before it was delivered",
+                    "relay_not_linked",
+                );
+                d.next_retry_at = None;
+                common::deliveries::record(&state.dynamo, table, &pk, &d).await;
+            }
+            forget(h).await;
+            continue;
+        }
         let body = match state
             .s3
             .get_object()
@@ -322,19 +447,7 @@ pub async fn replay(state: &WorkerState, install_id: &str) -> Result<(), Error> 
         match next {
             relay::Next::RetryIn(secs) => {
                 // Keep the order: this one and everything after it wait.
-                let again = serde_json::to_string(&common::messages::WorkerMessage::RelayReplay(
-                    common::messages::RelayReplayMessage {
-                        install_id: install_id.to_string(),
-                    },
-                ))?;
-                state
-                    .sqs
-                    .send_message()
-                    .queue_url(&state.config.ticket_queue_url)
-                    .message_body(again)
-                    .delay_seconds(secs.min(900) as i32)
-                    .send()
-                    .await?;
+                requeue_replay(state, install_id, secs).await?;
                 break;
             }
             _ => {
@@ -349,12 +462,12 @@ pub async fn replay(state: &WorkerState, install_id: &str) -> Result<(), Error> 
 
 #[cfg(test)]
 mod tests {
-    use super::link_covers;
+    use super::{link_covers, under_jira_link};
 
     #[test]
     fn a_replay_keeps_order_and_only_goes_while_the_relay_serves() {
         let src = include_str!("relay_retry.rs");
-        let body = &src[src.find("pub async fn replay(").unwrap()..];
+        let body = &src[src.find("async fn replay_held(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         // Asked of billing before anything is read or sent.
         let gate = body.find("relay_serves(install_id)").unwrap();
@@ -363,7 +476,35 @@ mod tests {
         // In order, from replay_order; a failure stops the rest.
         assert!(body.contains("relay::replay_order(held"));
         let retry = &body[body.find("relay::Next::RetryIn(secs) =>").unwrap()..];
+        assert!(retry.contains("requeue_replay(state, install_id, secs)"));
         assert!(retry[..retry.find("_ =>").unwrap()].contains("break;"));
+    }
+
+    #[test]
+    fn a_replay_holds_the_installs_lease_and_checks_each_jira_link() {
+        let src = include_str!("relay_retry.rs");
+        let body = &src[src.find("pub async fn replay(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        // The lease comes first; a taken one asks again later; it is given
+        // back whatever the replay did.
+        let lease = body.find("take_replay_lease(state, install_id)").unwrap();
+        let work = body.find("replay_held(state, install_id)").unwrap();
+        let back = body.find("release_replay_lease(state, install_id, &lease)").unwrap();
+        assert!(lease < work && work < back);
+        assert!(body.contains("requeue_replay(state, install_id, REPLAY_BUSY_SECS)"));
+        let take = &src[src.find("async fn take_replay_lease(").unwrap()..];
+        assert!(take.contains(".condition_expression(\"attribute_not_exists(pk) OR #u < :now\")"));
+        // Every held Jira site event is checked against the link, before
+        // it is sent.
+        let held = &src[src.find("async fn replay_held(").unwrap()..];
+        let held = &held[..held.find("\n}\n").unwrap()];
+        let check = held.find("link_covers(at, &h.held_at)").unwrap();
+        let send = held.find("relay::send(").unwrap();
+        assert!(check < send);
+        assert!(under_jira_link("jira", "site"));
+        assert!(under_jira_link("jira", "site_webhook"));
+        assert!(!under_jira_link("jira", "app"));
+        assert!(!under_jira_link("github", "site"));
     }
 
     #[test]

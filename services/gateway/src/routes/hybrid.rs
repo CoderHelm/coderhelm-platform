@@ -2692,8 +2692,9 @@ pub async fn relay_github(
     };
     // The event relay is a billed part (spec 8.5): an install whose relay
     // is stopped gets nothing forwarded now. The event is held for 24
-    // hours and forwarded, in order, once the relay is paid again.
-    if !super::hybrid_billing::forward_allowed(state, &install).await {
+    // hours and forwarded, in order, once the relay is paid again; while
+    // earlier events still wait, a new one waits behind them.
+    if super::hybrid_billing::holds_events(state, &install).await {
         hold_unpaid(
             state,
             &install.id,
@@ -2883,7 +2884,7 @@ pub async fn relay_jira(
             return Some(StatusCode::NOT_FOUND);
         }
     };
-    if !super::hybrid_billing::forward_allowed(state, &install).await {
+    if super::hybrid_billing::holds_events(state, &install).await {
         let id = d.id.clone();
         hold_unpaid(state, &install.id, d, "jira", path_event, &id, body).await;
         return Some(StatusCode::OK);

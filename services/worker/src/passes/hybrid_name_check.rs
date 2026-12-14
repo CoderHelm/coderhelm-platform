@@ -471,7 +471,7 @@ struct Zone {
 /// Where the name's install stands on relay billing (8.5): its address is
 /// kept, held on the holding page, or released; the email due a week
 /// before each step goes from here. Anything unread keeps the address.
-async fn relay_stage(install_id: &str) -> common::billing::relay::AddressStage {
+async fn relay_stage(state: &WorkerState, install_id: &str) -> common::billing::relay::AddressStage {
     use common::billing::relay;
     let Some(rt) = common::billing::runtime() else {
         return relay::AddressStage::Keep;
@@ -488,8 +488,33 @@ async fn relay_stage(install_id: &str) -> common::billing::relay::AddressStage {
         return relay::AddressStage::Keep;
     };
     let now = chrono::Utc::now();
-    relay::address_notices(table, rt.effects().as_ref(), &row, now).await;
-    relay::address_stage(Some(&row), true, now)
+    // An install too old to show why its address is held is never held or
+    // released (and gets no email about it).
+    let understands = relay::understands_relay_billing(
+        install_version(state, install_id).await.as_deref(),
+    );
+    let facts = relay::address_notices(table, rt.effects().as_ref(), &row, now, understands).await;
+    relay::address_stage(Some(&row), true, now, &facts)
+}
+
+/// The release the install last reported (`version` on its `INSTALL`
+/// item); `None` when unread.
+async fn install_version(state: &WorkerState, install_id: &str) -> Option<String> {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(&relay::install_pk(install_id)))
+        .key("sk", s("INSTALL"))
+        .projection_expression("version")
+        .send()
+        .await
+        .ok()?;
+    r.item()?
+        .get("version")
+        .and_then(|v| v.as_s().ok())
+        .filter(|v| !v.is_empty())
+        .cloned()
 }
 
 /// Whether a parked name was parked for an unpaid relay.
@@ -607,7 +632,7 @@ async fn check_one(
     z: &Zone,
     c: &Claim,
 ) -> Result<&'static str, Error> {
-    match relay_stage(&c.install_id).await {
+    match relay_stage(state, &c.install_id).await {
         common::billing::relay::AddressStage::Release => return release_unpaid(state, c).await,
         common::billing::relay::AddressStage::Hold => return hold_unpaid(state, z, c).await,
         common::billing::relay::AddressStage::Keep => {}
@@ -804,7 +829,7 @@ mod tests {
         let src = include_str!("hybrid_name_check.rs");
         let body = &src[src.find("async fn check_one(").unwrap()..];
         let stage = body
-            .find("relay_stage(&c.install_id)")
+            .find("relay_stage(state, &c.install_id)")
             .expect("asks the relay first");
         let proof = body.find("prove(master").unwrap();
         assert!(stage < proof, "a held name is never proven back");

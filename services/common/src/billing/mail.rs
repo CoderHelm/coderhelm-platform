@@ -1001,11 +1001,20 @@ impl BillingMail {
     /// the outbox doesn't retry what can never go; `Err` only when a send
     /// failed and a retry may work.
     pub async fn send(&self, t: Template, team: &str, key: &str) -> Result<(), String> {
+        match self.send_to_someone(t, team, key).await {
+            Ok(false) if needs_a_reader(t) => Err(super::effects::NO_RECIPIENTS.into()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::send`]: `Ok(true)` when it went to at least one person.
+    async fn send_to_someone(&self, t: Template, team: &str, key: &str) -> Result<bool, String> {
         if super::self_hosted() || self.from.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(rt) = super::runtime() else {
-            return Ok(());
+            return Ok(false);
         };
         let flags = super::store::get_flags(rt.table.as_ref())
             .await
@@ -1021,17 +1030,17 @@ impl BillingMail {
             }
         };
         if row.internal {
-            return Ok(());
+            return Ok(false);
         }
         // Before go-live only staff can check out; customers get nothing.
         if !flags.enforced && (unpaid_install || row.stripe_customer_id.is_none()) {
             tracing::info!(team_id = %team, template = t.as_str(), "billing email held: billing isn't live");
-            return Ok(());
+            return Ok(false);
         }
         let ctx = self.gather(&rt, t, team, key, row, flags).await;
         let Some(email) = render(t, &ctx) else {
             tracing::warn!(team_id = %team, template = t.as_str(), "billing email skipped: its facts are missing");
-            return Ok(());
+            return Ok(false);
         };
         let to = if unpaid_install {
             match &self.install_admins {
@@ -1045,7 +1054,7 @@ impl BillingMail {
         };
         if to.is_empty() {
             tracing::warn!(team_id = %team, template = t.as_str(), "billing email has no recipients");
-            return Ok(());
+            return Ok(false);
         }
         let mut failed = 0;
         for addr in &to {
@@ -1059,8 +1068,19 @@ impl BillingMail {
         if failed == to.len() {
             return Err("every billing email send failed".into());
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// An email something waits on being read (an install's address is held or
+/// released a week after it went): when it reaches nobody, the send says
+/// [`super::effects::NO_RECIPIENTS`] instead of `Ok`, so the step never
+/// happens unannounced.
+pub fn needs_a_reader(t: Template) -> bool {
+    matches!(
+        t,
+        Template::RelayAddressEnding | Template::RelayAddressReleasing
+    )
 }
 
 /// The invented team every golden and test uses.

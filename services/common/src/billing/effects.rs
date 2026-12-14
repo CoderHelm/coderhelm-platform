@@ -266,6 +266,10 @@ pub trait BillingEffects: Send + Sync {
     }
 }
 
+/// What [`BillingEffects::send`] answers for an email that must be read
+/// ([`super::mail::needs_a_reader`]) and reached nobody.
+pub const NO_RECIPIENTS: &str = "no recipients";
+
 /// Does nothing: billing's default until the owning tasks land.
 pub struct NoEffects;
 

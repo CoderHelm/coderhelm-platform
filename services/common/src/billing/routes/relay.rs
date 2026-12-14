@@ -101,6 +101,27 @@ pub fn preview_params(
     p
 }
 
+/// The team's live subscription's schedule, when it has one (expanded).
+async fn live_schedule(
+    ctx: &Ctx,
+    row: &crate::billing::types::BillingRow,
+) -> Result<Option<crate::billing::stripe::Schedule>, ApiError> {
+    let Some(sub) = row.stripe_subscription_id.as_deref().filter(|_| {
+        !matches!(
+            row.subscription_status.as_deref(),
+            Some("canceled" | "incomplete_expired") | None
+        )
+    }) else {
+        return Ok(None);
+    };
+    let c = ctx.stripe.team(row)?;
+    Ok(c
+        .retrieve_subscription(sub)
+        .await?
+        .schedule
+        .and_then(|s| s.object().cloned()))
+}
+
 /// `POST /api/relay/preview`: the exact total of adding this install today,
 /// tax included (`invoices.create_preview`, no idempotency key: a read), so
 /// the relay checkout shows it before the person pays. A team whose plan
@@ -142,6 +163,35 @@ pub async fn preview(
         });
     }
     manage_only(&row)?;
+    // A schedule holds the subscription's steps (12.0): the subscribe adds
+    // the install to every step, at the interval of the step it is in, so
+    // the preview shows that same change.
+    if let Some(sched) = live_schedule(ctx, &row).await? {
+        let prices = relay_prices(ctx);
+        let yearly = relay::schedule_yearly(&sched, prices, ctx.now().timestamp());
+        let (interval, price) = if yearly {
+            (Interval::Year, prices.relay_year)
+        } else {
+            (Interval::Month, prices.relay_month)
+        };
+        let Some(p) = relay::schedule_preview_params(&sched, prices, 1) else {
+            return Err(ApiError::new(
+                409,
+                "schedule_pending",
+                "This team's plan has a change waiting for the end of its period. Add the relay after it, or ask support.",
+            ));
+        };
+        let p = p.add("customer", row.stripe_customer_id.clone().unwrap_or_default());
+        let v = super::team::create_preview(ctx, &row, p).await?;
+        let then = Then {
+            amount: ctx.price(price).await?.unit_amount.unwrap_or(0),
+            every: interval,
+        };
+        return Ok(RelayPreviewResponse {
+            included: false,
+            preview: super::team::preview_from(&v, then),
+        });
+    }
     let p = preview_params(&row, &relay_price, req);
     let v = super::team::create_preview(ctx, &row, p).await?;
     let then = Then {
@@ -272,7 +322,7 @@ async fn subscribe_leased(
     let charged = match charged {
         Err(StripeError::Decode(m)) if m == "schedule_pending" => {
             let sub = row.stripe_subscription_id.clone().unwrap_or_default();
-            if relay::change_on_schedule(
+            match relay::change_on_schedule(
                 &c,
                 team,
                 &sub,
@@ -280,12 +330,16 @@ async fn subscribe_leased(
                 &req.install_id,
                 1,
                 client_key,
+                relay::ScheduleCharge {
+                    expected_total: Some(req.expected_total),
+                    payment_method,
+                },
             )
-            .await?
+            .await
             {
-                Ok(RelayCharge::Paid)
-            } else {
-                Err(StripeError::Decode("schedule_pending".into()))
+                Ok(Some(charge)) => Ok(charge),
+                Ok(None) => Err(StripeError::Decode("schedule_pending".into())),
+                Err(e) => Err(e),
             }
         }
         other => other,
@@ -371,7 +425,7 @@ async fn remove_leased(
                 // A schedule holds the later steps (12.0): one install fewer
                 // in every step, no credit; the install stays paid to the
                 // period's end like any removal.
-                if !relay::change_on_schedule(
+                if relay::change_on_schedule(
                     &c,
                     team,
                     sub,
@@ -379,8 +433,10 @@ async fn remove_leased(
                     install,
                     -1,
                     client_key,
+                    relay::ScheduleCharge::default(),
                 )
                 .await?
+                .is_none()
                 {
                     return Err(ApiError::new(
                         409,
