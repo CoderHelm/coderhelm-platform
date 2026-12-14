@@ -4,7 +4,7 @@ description: How a self-hosted install reports its own setup, and how the browse
 order: 13
 ---
 
-The [install guide](https://docs.coderhelm.com/self-host/install/) installs CoderHelm from your browser. It reads three things, all in your own account: the install's progress file, your install's public `GET /api/setup/status`, and your install's GitHub App manifest landing. Nothing about your install passes through CoderHelm's servers. The hosted CoderHelm has neither route. The page counts anonymous page views with Google Analytics (origin and path only); nothing you type and nothing about your install is sent.
+The [install guide](https://docs.coderhelm.com/self-host/install/) installs CoderHelm from your browser. It reads three things: the install's progress, which the stack reports to CoderHelm with a key only your browser holds (no emails, keys or account numbers; kept 14 days), your install's public `GET /api/setup/status`, and your install's GitHub App manifest landing. The last two go straight to your install, never through CoderHelm's servers. The hosted CoderHelm has neither route. If you accept analytics cookies in its banner, the page also counts page views with Google Analytics (origin and path only); nothing you type and nothing about your install is sent. If you reject them, Google's tag never loads.
 
 ## How the install guide works
 
