@@ -1519,6 +1519,30 @@ pub const TEMPLATES: &[Template] = &[
         ]
     ),
     billing!(
+        "relay_address_ending",
+        "The CoderHelm address for {address} stops on {date}",
+        [p("address", Kind::Line(120)), p("date", Kind::Line(40)), LINK],
+        [
+            Part::Status("wait", "Address stops soon"),
+            Part::Para("CoderHelm's relay isn't paid for {address}, so on {date} its CoderHelm address shows a holding page instead of the install. The install itself keeps working at its CloudFront address, and on your own domain."),
+            Part::Para("Set up billing before then and nothing changes. After it, the name stays yours for 60 more days."),
+            Part::Button("Set up billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
+        "relay_address_releasing",
+        "The CoderHelm address for {address} is released on {date}",
+        [p("address", Kind::Line(120)), p("date", Kind::Line(40)), LINK],
+        [
+            Part::Status("bad", "Address released soon"),
+            Part::Para("CoderHelm's relay for {address} has been unpaid for 90 days, so its CoderHelm address is released on {date}. After that, someone else can claim the name."),
+            Part::Para("Set up billing before then to keep it. The install itself keeps working at its CloudFront address, and on your own domain."),
+            Part::Button("Set up billing", "link"),
+            WHY_INSTALL,
+        ]
+    ),
+    billing!(
         "relay_linked",
         "{address}'s relay is paid by {team}",
         [TEAM, p("address", Kind::Line(120)), p("how", Kind::OneOf(&["included", "paid"])), LINK, PREFS],

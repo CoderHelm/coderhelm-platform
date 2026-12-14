@@ -730,6 +730,65 @@ pub async fn notify(
     }
 }
 
+// ── Replaying held events (8.5) ──────────────────────────────────────────
+
+/// Asks for an install's held events to be forwarded (the worker's
+/// `relay_replay`). Registered at gateway and worker start.
+#[async_trait::async_trait]
+pub trait ReplaySide: Send + Sync {
+    async fn replay(&self, install: &str);
+}
+
+fn replay_slot() -> &'static std::sync::RwLock<Option<Arc<dyn ReplaySide>>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<Arc<dyn ReplaySide>>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(Default::default)
+}
+
+/// Registers who sends replays.
+pub fn set_replay(r: Arc<dyn ReplaySide>) {
+    *replay_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(r);
+}
+
+/// Asks for a replay of the install's held events, when someone listens.
+pub async fn request_replay(install: &str) {
+    let r = replay_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(r) = r {
+        r.replay(install).await;
+    }
+}
+
+/// Whether a move gives a stopped relay back (its held events go then).
+pub fn restores(from: RelayState, to: RelayState) -> bool {
+    from == RelayState::Stopped && relay_allowed(to)
+}
+
+/// Sends `relay_replay` on the tickets queue.
+pub struct QueueReplay {
+    pub sqs: aws_sdk_sqs::Client,
+    pub queue_url: String,
+}
+
+#[async_trait::async_trait]
+impl ReplaySide for QueueReplay {
+    async fn replay(&self, install: &str) {
+        let body = json!({"type": "relay_replay", "install_id": install}).to_string();
+        if let Err(e) = self
+            .sqs
+            .send_message()
+            .queue_url(&self.queue_url)
+            .message_body(body)
+            .send()
+            .await
+        {
+            tracing::warn!(install, error = %e, "held relay events not sent on; the next restore or forward asks again");
+        }
+    }
+}
+
 async fn notify_move(
     t: &dyn Table,
     fx: &dyn BillingEffects,
@@ -740,6 +799,9 @@ async fn notify_move(
     let to = row.state;
     if from == to {
         return;
+    }
+    if restores(from, to) {
+        request_replay(row.install()).await;
     }
     let stamp = row.updated_at.clone().unwrap_or_else(|| fmt(now));
     if to == RelayState::Stopped {
@@ -1168,6 +1230,246 @@ pub async fn charge_install(
     })
 }
 
+// ── The CoderHelm address of an unpaid install (8.5) ─────────────────────
+
+/// After the address's [`ADDRESS_DAYS`], the name is released this many
+/// days later.
+pub const RELEASE_DAYS: i64 = 60;
+/// The address emails go this many days before each step.
+pub const ADDRESS_NOTICE_DAYS: i64 = 7;
+
+/// What the install's `<name>.coderhelm.com` does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressStage {
+    /// Points at the install as usual.
+    Keep,
+    /// The holding page, until billing is set up (the name stays the
+    /// install's).
+    Hold,
+    /// Released: the name and its records go.
+    Release,
+}
+
+/// When the install's relay stopped, read live like [`effective_state`]
+/// (a free month or grace that ran out stopped it then). `None` while it
+/// isn't stopped, and always for a grandfathered install.
+pub fn stopped_since(row: &RelayBill, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if row.state == RelayState::Grandfathered || effective_state(row, now) != RelayState::Stopped {
+        return None;
+    }
+    let t = |s: &Option<String>| s.as_deref().and_then(parse_time);
+    match row.state {
+        RelayState::Stopped => t(&row.stopped_at).or_else(|| t(&row.updated_at)),
+        RelayState::FreeMonth => t(&row.free_until),
+        RelayState::Grace => t(&row.grace_until),
+        RelayState::Paid => t(&row.paid_until).map(|p| p + Duration::days(GRACE_DAYS)),
+        RelayState::Ended => t(&row.paid_until).or_else(|| t(&row.ended_at)),
+        _ => None,
+    }
+}
+
+/// Until when the address keeps pointing at the install: what the row
+/// says, else 30 days after the relay stopped.
+pub fn address_until(row: &RelayBill, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let since = stopped_since(row, now)?;
+    Some(
+        row.address_until
+            .as_deref()
+            .and_then(parse_time)
+            .unwrap_or(since + Duration::days(ADDRESS_DAYS)),
+    )
+}
+
+/// The address's step (8.5): kept while the relay works, the holding page
+/// 30 days after it stopped, released 60 days after that. Never before
+/// go-live (`enforced`), never for a grandfathered install, never for an
+/// install with no relay row.
+pub fn address_stage(row: Option<&RelayBill>, enforced: bool, now: DateTime<Utc>) -> AddressStage {
+    let Some(until) = row.filter(|_| enforced).and_then(|r| address_until(r, now)) else {
+        return AddressStage::Keep;
+    };
+    if now >= until + Duration::days(RELEASE_DAYS) {
+        AddressStage::Release
+    } else if now >= until {
+        AddressStage::Hold
+    } else {
+        AddressStage::Keep
+    }
+}
+
+/// The address email due now, if any, with its once-only key: a week
+/// before the holding page (`relay_address_ending`), a week before the
+/// release (`relay_address_releasing`).
+pub fn address_notice(
+    row: &RelayBill,
+    enforced: bool,
+    now: DateTime<Utc>,
+) -> Option<(Template, String)> {
+    if !enforced {
+        return None;
+    }
+    let until = address_until(row, now)?;
+    let release = until + Duration::days(RELEASE_DAYS);
+    let before = Duration::days(ADDRESS_NOTICE_DAYS);
+    if now >= release - before && now < release {
+        Some((Template::RelayAddressReleasing, fmt(release)))
+    } else if now >= until - before && now < until {
+        Some((Template::RelayAddressEnding, fmt(until)))
+    } else {
+        None
+    }
+}
+
+/// Sends the address email due now (once, by its key).
+pub async fn address_notices(
+    t: &dyn Table,
+    fx: &dyn BillingEffects,
+    row: &RelayBill,
+    now: DateTime<Utc>,
+) {
+    let enforced = store::get_flags(t).await.unwrap_or_default().enforced;
+    if let Some((template, key)) = address_notice(row, enforced, now) {
+        notify(t, fx, row, template, &key).await;
+    }
+}
+
+// ── A subscription with a schedule (12.0) ────────────────────────────────
+
+/// The relay and Team price ids a schedule's steps are read with.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayPrices<'a> {
+    pub relay_month: &'a str,
+    pub relay_year: &'a str,
+    /// The Team annual price: a step holding it pays for the relay yearly.
+    pub team_year: &'a str,
+}
+
+fn phase_item_price(item: &super::stripe::SchedulePhaseItem) -> String {
+    match item.price.as_ref() {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+/// Every step of `sched` again as form params, with the relay quantity
+/// changed by `delta` in each step (the current one and every later one),
+/// so a change of installs and a change waiting for the period's end
+/// (annual to monthly, a cancel keeping relay installs) both stand. A step
+/// with no relay item gets one at its own interval when adding; a relay
+/// item that drops to nothing is removed. `None` when a step would be left
+/// with nothing in it (the caller then refuses as before).
+pub fn schedule_relay_params(
+    sched: &super::stripe::Schedule,
+    prices: RelayPrices<'_>,
+    delta: i64,
+    proration: &str,
+) -> Option<Params> {
+    let mut p = Params::new();
+    for (i, step) in sched.phases.iter().enumerate() {
+        let mut items: Vec<(String, u64)> = step
+            .items
+            .iter()
+            .map(|it| (phase_item_price(it), it.quantity.unwrap_or(1)))
+            .collect();
+        let is_relay = |price: &str| price == prices.relay_month || price == prices.relay_year;
+        match items.iter().position(|(price, _)| is_relay(price)) {
+            Some(at) => {
+                let q = (items[at].1 as i64 + delta).max(0) as u64;
+                if q == 0 {
+                    items.remove(at);
+                } else {
+                    items[at].1 = q;
+                }
+            }
+            None if delta > 0 => {
+                let yearly = items.iter().any(|(price, _)| price == prices.team_year);
+                let relay = if yearly {
+                    prices.relay_year
+                } else {
+                    prices.relay_month
+                };
+                items.push((relay.to_string(), delta as u64));
+            }
+            None => {}
+        }
+        if items.is_empty() {
+            return None;
+        }
+        for (j, (price, q)) in items.iter().enumerate() {
+            p = p
+                .add(format!("phases[{i}][items][{j}][price]"), price.clone())
+                .add(format!("phases[{i}][items][{j}][quantity]"), q.to_string());
+        }
+        if let Some(start) = step.start_date {
+            p = p.add(format!("phases[{i}][start_date]"), start.to_string());
+        }
+        if let Some(end) = step.end_date {
+            p = p.add(format!("phases[{i}][end_date]"), end.to_string());
+        }
+    }
+    if let Some(end) = sched.end_behavior.as_deref() {
+        p = p.add("end_behavior", end);
+    }
+    Some(p.add("proration_behavior", proration))
+}
+
+/// Adds (`delta` 1) or removes (`delta` -1) one install on a subscription
+/// that has a schedule, by editing the schedule's steps (12.0): charged
+/// now when adding (`always_invoice`), no credit when removing (`none`).
+/// The subscription's `installs` metadata follows. Answers false when the
+/// schedule can't take the change (a step would be left empty).
+pub async fn change_on_schedule(
+    c: &super::stripe::TeamClient<'_>,
+    team: &str,
+    subscription: &str,
+    prices: RelayPrices<'_>,
+    install: &str,
+    delta: i64,
+    client_key: &str,
+) -> Result<bool, StripeError> {
+    let sub = c.retrieve_subscription(subscription).await?;
+    let Some(sched) = sub.schedule.as_ref() else {
+        return Ok(false);
+    };
+    // `retrieve_subscription` expands the schedule.
+    let Some(sched) = sched.object().cloned() else {
+        return Ok(false);
+    };
+    let proration = if delta > 0 { "always_invoice" } else { "none" };
+    let Some(p) = schedule_relay_params(&sched, prices, delta, proration) else {
+        return Ok(false);
+    };
+    let what = if delta > 0 {
+        "relay_add_step"
+    } else {
+        "relay_remove_step"
+    };
+    let key = IdemKey::client(what, team, client_key, &p);
+    c.update_schedule(&sched.id, p, key).await?;
+    let current = sub.metadata.get("installs").map(String::as_str);
+    let meta = if delta > 0 {
+        installs_meta(current, install)
+    } else {
+        current
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty() && *s != install)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let p = Params::new().add("metadata[installs]", meta);
+    let key = IdemKey::client("relay_meta", team, client_key, &p);
+    let _: Value = c
+        .post(&format!("/v1/subscriptions/{subscription}"), p, key)
+        .await?;
+    Ok(true)
+}
+
 /// Stops paying for an install (8.6, 12.10). Included: 30 days of grace.
 /// Paid: the relay item's quantity drops now with no proration, and the
 /// install stays paid until `period_end`, then grace. Answers the Stripe
@@ -1248,6 +1550,49 @@ pub async fn install_left(
     })
     .await?;
     Ok(())
+}
+
+// ── A relay-only subscription left unpaid (day 44) ───────────────────────
+
+/// Whether `team` pays for installs with no Team item (a Free team paying
+/// for the relay) on a subscription that is still live.
+pub fn relay_only(team: &BillingRow) -> bool {
+    team.team_item_id.is_none()
+        && team.relay_item_id.is_some()
+        && team.stripe_subscription_id.is_some()
+        && !matches!(
+            team.subscription_status.as_deref(),
+            Some("canceled" | "incomplete_expired") | None
+        )
+}
+
+/// Since when a relay-only subscription has gone unpaid: the earliest
+/// `past_due_since` of the installs it pays for (written by the relay
+/// sweep when the subscription went past due).
+pub async fn unpaid_since(t: &dyn Table, team: &str) -> Option<DateTime<Utc>> {
+    team_installs(t, team)
+        .await
+        .ok()?
+        .iter()
+        .filter(|r| r.state == RelayState::PastDue)
+        .filter_map(|r| r.past_due_since.as_deref().and_then(parse_time))
+        .min()
+}
+
+/// Day 44 for a relay-only subscription (spec 8.5, 11.3 T13): unpaid for
+/// [`RELAY_UNPAID_DAYS`], so its open and draft invoices are voided and it
+/// is canceled, as a Team team's is; its installs then get their grace.
+pub fn relay_only_cancel_due(
+    team: &BillingRow,
+    unpaid_since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    relay_only(team)
+        && matches!(
+            team.subscription_status.as_deref(),
+            Some("past_due" | "unpaid")
+        )
+        && unpaid_since.is_some_and(|s| now >= s + Duration::days(RELAY_UNPAID_DAYS))
 }
 
 // ── The daily sweep's relay part ─────────────────────────────────────────

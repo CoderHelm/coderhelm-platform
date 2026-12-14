@@ -214,6 +214,9 @@ pub enum ParkReason {
     OriginGone,
     /// The name, after working, no longer reaches its install.
     NameGone,
+    /// CoderHelm's relay isn't paid for the install, past the address's 30
+    /// days (`billing::relay::address_stage`): held until billing is set up.
+    RelayUnpaid,
 }
 
 impl ParkReason {
@@ -223,6 +226,7 @@ impl ParkReason {
             Self::NoInstall => "no_install",
             Self::OriginGone => "origin_gone",
             Self::NameGone => "name_gone",
+            Self::RelayUnpaid => "relay_unpaid",
         }
     }
 
@@ -232,6 +236,7 @@ impl ParkReason {
             Self::NoInstall => "This address's install is no longer registered with CoderHelm, so CoderHelm put the address back on its holding page.",
             Self::OriginGone => "The CloudFront address this name pointed at stopped answering as this install, so CoderHelm put the address back on its holding page. Settings, System, Domain sets it up again.",
             Self::NameGone => "This address stopped reaching this install, so CoderHelm put it back on its holding page. Settings, System, Domain sets it up again.",
+            Self::RelayUnpaid => "CoderHelm's relay isn't paid for this install, so its CoderHelm address shows the holding page. Set up billing to bring it back, or use your own domain or the CloudFront address, which always works.",
         }
     }
 }

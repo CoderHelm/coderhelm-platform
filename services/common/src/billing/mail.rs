@@ -309,7 +309,14 @@ pub fn about_install(t: Template) -> bool {
             | T::RelayLinked
             | T::RelayPaymentWarning
             | T::RelayRestored
+            | T::RelayAddressEnding
+            | T::RelayAddressReleasing
     )
+}
+
+/// The date an address email is about, from its key (`<install>:<time>`).
+fn key_date(key: &str) -> Option<DateTime<Utc>> {
+    parse(key.split_once(':').map(|(_, d)| d))
 }
 
 /// The template's parameters from what was read; `None` when something it
@@ -571,6 +578,12 @@ pub fn params(t: Template, ctx: &Ctx) -> Option<Map<String, Value>> {
         T::RelayPaymentWarning => {
             put("address", address);
             put("date", date(restore_by(ctx)?));
+            put("link", relay_link);
+        }
+        T::RelayAddressEnding | T::RelayAddressReleasing => {
+            let when = key_date(&ctx.key)?;
+            put("address", address);
+            put("date", date(when));
             put("link", relay_link);
         }
         T::RelayRestored => {
@@ -1088,6 +1101,8 @@ pub(crate) fn example(t: Template) -> Ctx {
     let app = crate::public_urls::stage_app_url("prod");
     let key = match t {
         Template::FreeLimitNear | Template::FreeLimitReached => "2026-12#runs",
+        Template::RelayAddressEnding => "inst_example:2027-02-09T00:00:00Z",
+        Template::RelayAddressReleasing => "inst_example:2027-04-10T00:00:00Z",
         _ => "in_TEST_0007:1",
     };
     let mut ctx = Ctx::new("Acme", row, app, key, now);

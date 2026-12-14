@@ -107,6 +107,14 @@ pub async fn subscribe(
     ok(out)
 }
 
+fn relay_prices(ctx: &Ctx) -> relay::RelayPrices<'_> {
+    relay::RelayPrices {
+        relay_month: &ctx.prices.relay_month,
+        relay_year: &ctx.prices.relay_year,
+        team_year: &ctx.prices.team_year,
+    }
+}
+
 async fn subscribe_leased(
     ctx: &Ctx,
     caller: &Caller,
@@ -149,6 +157,29 @@ async fn subscribe_leased(
         client_key,
     )
     .await;
+    // A schedule holds the subscription's later steps (12.0): the install
+    // is added to every step instead, charged now.
+    let charged = match charged {
+        Err(StripeError::Decode(m)) if m == "schedule_pending" => {
+            let sub = row.stripe_subscription_id.clone().unwrap_or_default();
+            if relay::change_on_schedule(
+                &c,
+                team,
+                &sub,
+                relay_prices(ctx),
+                &req.install_id,
+                1,
+                client_key,
+            )
+            .await?
+            {
+                Ok(RelayCharge::Paid)
+            } else {
+                Err(StripeError::Decode("schedule_pending".into()))
+            }
+        }
+        other => other,
+    };
     match charged {
         Err(StripeError::Decode(m)) if m == "schedule_pending" => Err(ApiError::new(
             409,
@@ -227,11 +258,34 @@ async fn remove_leased(
         let c = ctx.stripe.team(&row)?;
         if let Some(sub) = row.stripe_subscription_id.as_deref() {
             if c.retrieve_subscription(sub).await?.schedule.is_some() {
-                return Err(ApiError::new(
-                    409,
-                    "schedule_pending",
-                    "This team's plan has a change waiting for the end of its period. Stop the relay after it, or ask support.",
-                ));
+                // A schedule holds the later steps (12.0): one install fewer
+                // in every step, no credit; the install stays paid to the
+                // period's end like any removal.
+                if !relay::change_on_schedule(
+                    &c,
+                    team,
+                    sub,
+                    relay_prices(ctx),
+                    install,
+                    -1,
+                    client_key,
+                )
+                .await?
+                {
+                    return Err(ApiError::new(
+                        409,
+                        "schedule_pending",
+                        "This team's plan has a change waiting for the end of its period. Stop the relay after it, or ask support.",
+                    ));
+                }
+                let period_end = row.current_period_end.clone();
+                return Ok(relay::stop_paying(
+                    ctx.table.as_ref(),
+                    install,
+                    period_end.as_deref(),
+                    ctx.now(),
+                )
+                .await?);
             }
         }
         match &change {

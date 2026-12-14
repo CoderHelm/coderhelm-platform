@@ -173,9 +173,198 @@ pub async fn run(state: &WorkerState, msg: RelayRetryMessage) -> Result<(), Erro
     Ok(())
 }
 
+/// Whether the install's relay serves it now (not stopped, or billing not
+/// enforced). Unread billing answers yes: the forward goes.
+async fn relay_serves(install_id: &str) -> bool {
+    use common::billing::relay as bill;
+    let Some(rt) = common::billing::runtime() else {
+        return true;
+    };
+    let flags = common::billing::store::get_flags(rt.table.as_ref())
+        .await
+        .unwrap_or_default();
+    let row = bill::get(rt.table.as_ref(), install_id)
+        .await
+        .ok()
+        .flatten();
+    // Held events only ever go to a release that understood the hold.
+    bill::decide(row.as_ref(), &flags, true, chrono::Utc::now()) == bill::Decision::Serve
+}
+
+/// The events held for an install whose relay wasn't paid (spec 8.5),
+/// forwarded oldest first once it is paid again; each goes once (its held
+/// item is removed after it was delivered, and the install refuses a
+/// second copy by its delivery id). Events held past 24 hours are dropped.
+/// A forward that fails stops the replay, so nothing overtakes an earlier
+/// event, and the replay is asked again after the retry's wait.
+pub async fn replay(state: &WorkerState, install_id: &str) -> Result<(), Error> {
+    let Some(master) = state
+        .secrets
+        .hybrid_master_key
+        .as_deref()
+        .filter(|k| common::hybrid::is_hosted_side(Some(k)))
+    else {
+        return Ok(());
+    };
+    if !relay_serves(install_id).await {
+        return Ok(());
+    }
+    let table = &state.config.settings_table_name;
+    let pk = relay::install_pk(install_id);
+    let mut held = Vec::new();
+    let mut start = None;
+    loop {
+        let r = state
+            .dynamo
+            .query()
+            .table_name(table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
+            .expression_attribute_values(":p", AttributeValue::S(relay::HELD_PREFIX.into()))
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await?;
+        for i in r.items() {
+            let g = |k: &str| {
+                i.get(k)
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            held.push(relay::Held {
+                delivery_id: g("delivery_id"),
+                relay_delivery_id: g("relay_delivery_id"),
+                source: g("source"),
+                event: g("event"),
+                held_at: g("held_at"),
+            });
+        }
+        match r.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    let (send, dropped) = relay::replay_order(held, chrono::Utc::now());
+    let forget = |h: relay::Held| {
+        let pk = pk.clone();
+        async move {
+            let _ = state
+                .dynamo
+                .delete_item()
+                .table_name(table)
+                .key("pk", AttributeValue::S(pk))
+                .key("sk", AttributeValue::S(h.sk()))
+                .send()
+                .await;
+            let _ = state
+                .s3
+                .delete_object()
+                .bucket(&state.config.bucket_name)
+                .key(relay::payload_key(&h.delivery_id))
+                .send()
+                .await;
+        }
+    };
+    for h in dropped {
+        if let Some(mut d) =
+            common::deliveries::get(&state.dynamo, table, &pk, &h.delivery_id).await?
+        {
+            relay::mark_dropped(&mut d);
+            common::deliveries::record(&state.dynamo, table, &pk, &d).await;
+        }
+        forget(h).await;
+    }
+    let Some(origin) = install_origin(state, install_id).await? else {
+        return Ok(());
+    };
+    let relay_key = sign::relay_key(master, install_id);
+    let mut sent = 0usize;
+    for h in send {
+        let body = match state
+            .s3
+            .get_object()
+            .bucket(&state.config.bucket_name)
+            .key(relay::payload_key(&h.delivery_id))
+            .send()
+            .await
+        {
+            Ok(o) => o.body.collect().await?.into_bytes().to_vec(),
+            Err(_) => {
+                forget(h).await;
+                continue;
+            }
+        };
+        let mut d = common::deliveries::get(&state.dynamo, table, &pk, &h.delivery_id)
+            .await?
+            .unwrap_or_else(|| {
+                let mut d = common::deliveries::Delivery::new(
+                    common::deliveries::Direction::Outbound,
+                    relay::source_for(&h.source),
+                    &h.event,
+                    install_id,
+                );
+                d.id = h.delivery_id.clone();
+                d
+            });
+        let attempt = relay::send(&relay::Forward {
+            origin: &origin,
+            install_id,
+            relay_key: &relay_key,
+            source: &h.source,
+            event: &h.event,
+            delivery_id: &h.relay_delivery_id,
+            body: &body,
+        })
+        .await;
+        let next = relay::apply(&mut d, attempt);
+        common::deliveries::record(&state.dynamo, table, &pk, &d).await;
+        relay::note_last(&state.dynamo, table, install_id, &d).await;
+        match next {
+            relay::Next::RetryIn(secs) => {
+                // Keep the order: this one and everything after it wait.
+                let again = serde_json::to_string(&common::messages::WorkerMessage::RelayReplay(
+                    common::messages::RelayReplayMessage {
+                        install_id: install_id.to_string(),
+                    },
+                ))?;
+                state
+                    .sqs
+                    .send_message()
+                    .queue_url(&state.config.ticket_queue_url)
+                    .message_body(again)
+                    .delay_seconds(secs.min(900) as i32)
+                    .send()
+                    .await?;
+                break;
+            }
+            _ => {
+                forget(h).await;
+                sent += 1;
+            }
+        }
+    }
+    tracing::info!(install = install_id, sent, "held relay events forwarded");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::link_covers;
+
+    #[test]
+    fn a_replay_keeps_order_and_only_goes_while_the_relay_serves() {
+        let src = include_str!("relay_retry.rs");
+        let body = &src[src.find("pub async fn replay(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        // Asked of billing before anything is read or sent.
+        let gate = body.find("relay_serves(install_id)").unwrap();
+        let send = body.find("relay::send(").unwrap();
+        assert!(gate < send);
+        // In order, from replay_order; a failure stops the rest.
+        assert!(body.contains("relay::replay_order(held"));
+        let retry = &body[body.find("relay::Next::RetryIn(secs) =>").unwrap()..];
+        assert!(retry[..retry.find("_ =>").unwrap()].contains("break;"));
+    }
 
     #[test]
     fn a_queued_jira_retry_goes_only_under_the_link_it_came_under() {

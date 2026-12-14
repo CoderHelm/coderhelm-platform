@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: The CoderHelm address for acme-prod stops on Feb 9, 2027
+
+The CoderHelm address for acme-prod stops on Feb 9, 2027
+
+CoderHelm's relay isn't paid for acme-prod, so on Feb 9, 2027 its CoderHelm address shows a holding page instead of the install. The install itself keeps working at its CloudFront address, and on your own domain.
+
+Set up billing before then and nothing changes. After it, the name stays yours for 60 more days.
+
+Set up billing: https://app.coderhelm.com/relay/billing/?install=inst_example
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

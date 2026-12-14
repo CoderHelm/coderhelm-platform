@@ -294,6 +294,26 @@ pub async fn run(rec: &Reconciler) -> SweepReport {
                 }
             }
         }
+        // A Free team's relay-only subscription unpaid since day 44: the
+        // same void and cancel (only once billing is enforced: the relay
+        // sweep records no unpaid installs before then).
+        if flags.enforced && super::relay::relay_only(&row) {
+            let since = super::relay::unpaid_since(rec.table.as_ref(), &team).await;
+            if super::relay::relay_only_cancel_due(&row, since, now) {
+                match cancel_unpaid(rec, &row, now).await {
+                    Ok(()) => {
+                        report.canceled_unpaid += 1;
+                        if rec.reconcile(&team, &reason).await.is_err() {
+                            report.errors += 1;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(team_id = %team, error = %e, "relay-only day 44 cancel failed");
+                        report.errors += 1;
+                    }
+                }
+            }
+        }
         let row = store::get_row(rec.table.as_ref(), &team)
             .await
             .ok()

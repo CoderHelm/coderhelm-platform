@@ -108,6 +108,11 @@ async fn main() -> Result<(), Error> {
             common::billing::compose::set_relay(Arc::new(common::billing::relay::RelayBilling {
                 table: rt.table.clone(),
             }));
+            // Held relay events go on once an install's relay is back.
+            common::billing::relay::set_replay(Arc::new(common::billing::relay::QueueReplay {
+                sqs: sqs.clone(),
+                queue_url: config.ticket_queue_url.clone(),
+            }));
         }
     }
     // A hosted team's model key is sealed with the secrets key.
@@ -1137,6 +1142,12 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             info!(team_id = %msg.team_id, endpoint = %msg.endpoint_id, delivery = %msg.delivery_id, "Webhook retry");
             if let Err(e) = passes::webhooks::send(&state, msg).await {
                 error!("Webhook send failed: {e:?}");
+            }
+        }
+        models::WorkerMessage::RelayReplay(msg) => {
+            info!(install = %msg.install_id, "Relay replay of held events");
+            if let Err(e) = passes::relay_retry::replay(&state, &msg.install_id).await {
+                error!("Relay replay failed: {e:?}");
             }
         }
         models::WorkerMessage::RelayRetry(msg) => {

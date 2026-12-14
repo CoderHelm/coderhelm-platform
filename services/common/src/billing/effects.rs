@@ -57,10 +57,15 @@ pub enum Template {
     VatIdUnverified,
     FreeWaitingRuns,
     RelayRestored,
+    /// A week before an unpaid install's CoderHelm address shows the
+    /// holding page (8.5).
+    RelayAddressEnding,
+    /// A week before that address is released.
+    RelayAddressReleasing,
 }
 
 impl Template {
-    pub const ALL: [Template; 31] = [
+    pub const ALL: [Template; 33] = [
         Template::SubscriptionStarted,
         Template::PaymentReceipt,
         Template::AnnualRenewalUpcoming,
@@ -92,6 +97,8 @@ impl Template {
         Template::VatIdUnverified,
         Template::FreeWaitingRuns,
         Template::RelayRestored,
+        Template::RelayAddressEnding,
+        Template::RelayAddressReleasing,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -110,7 +117,7 @@ impl Template {
     }
 }
 
-const TEMPLATE_NAMES: [&str; 31] = [
+const TEMPLATE_NAMES: [&str; 33] = [
     "subscription_started",
     "payment_receipt",
     "annual_renewal_upcoming",
@@ -142,6 +149,8 @@ const TEMPLATE_NAMES: [&str; 31] = [
     "vat_id_unverified",
     "free_waiting_runs",
     "relay_restored",
+    "relay_address_ending",
+    "relay_address_releasing",
 ];
 
 /// One side effect, typed. Stored in the outbox as [`PendingEffect`].

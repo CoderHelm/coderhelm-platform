@@ -152,6 +152,7 @@ fn red_only_for_what_went_wrong_amber_for_what_waits() {
         T::DisputeOpened,
         T::FreeLimitReached,
         T::RelayStopped,
+        T::RelayAddressReleasing,
     ];
     let wait = [
         T::PaymentFailed,
@@ -162,6 +163,7 @@ fn red_only_for_what_went_wrong_amber_for_what_waits() {
         T::RelayBillingNeeded,
         T::RelayPaymentWarning,
         T::VatIdUnverified,
+        T::RelayAddressEnding,
     ];
     for t in Template::ALL {
         let html = render(t, &example(t)).unwrap().html;
