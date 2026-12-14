@@ -351,5 +351,26 @@ else
   bad "setup runs after the install, or is named when there is no terminal"
 fi
 
+# ── The Homebrew formula ─────────────────────────────────────────────
+new_case formula
+d="$FAKE/dl/runner-v1.2.0"
+set +e
+sh "$HERE/homebrew_formula.sh" 1.2.0 "$d/SHA256SUMS" > "$CASE/formula.rb" 2> "$CASE/out"
+RC=$?
+set -e
+want_arm=$(hash_of "$d/coderhelm-macos-arm64.tar.gz")
+if [ "$RC" = 0 ] && grep -q 'version "1.2.0"' "$CASE/formula.rb" && grep -q "sha256 \"$want_arm\"" "$CASE/formula.rb" \
+  && grep -q 'download/runner-v1.2.0/coderhelm-linux-aarch64.tar.gz' "$CASE/formula.rb" && ! grep -q '@[A-Z0-9_]*@' "$CASE/formula.rb"; then
+  ok "the Homebrew formula is filled from SHA256SUMS"
+else
+  bad "the Homebrew formula is filled from SHA256SUMS"
+fi
+grep -v linux-x86_64 "$d/SHA256SUMS" > "$CASE/short"
+set +e
+sh "$HERE/homebrew_formula.sh" 1.2.0 "$CASE/short" > /dev/null 2> "$CASE/out"
+RC=$?
+set -e
+if [ "$RC" != 0 ] && grep -q "no coderhelm-linux-x86_64" "$CASE/out"; then ok "a formula with a platform missing is refused"; else bad "a formula with a platform missing is refused"; fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 [ "$FAILED" = 0 ]
