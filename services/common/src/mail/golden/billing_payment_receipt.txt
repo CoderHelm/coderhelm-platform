@@ -1,0 +1,19 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Receipt for CoderHelm Team, Dec 12, 2026
+
+Receipt for CoderHelm Team, Dec 12, 2026
+
+We charged $107.79 to Visa ending 4242 for Team, Dec 12 to Jan 12, 2027.
+
+Subtotal: $99.00
+Tax: $8.79
+Total: $107.79
+Invoice: CH-0042-0007
+
+Download invoice: https://app.coderhelm.com/settings/billing/?invoice=in_TEST_0007
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Choose billing emails: https://app.coderhelm.com/settings/notifications/
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

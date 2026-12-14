@@ -6,7 +6,7 @@ order: 0
 
 CoderHelm runs entirely on AWS serverless services: Lambda, API Gateway, SQS, DynamoDB, S3, CloudFront, Cognito, SES, EventBridge and CodeBuild. Self-hosting puts all of it in your AWS account. Your code, tickets, logs and model calls never pass through CoderHelm's own account.
 
-**Two setups.** **Fully private** (the default): your own address and your own GitHub App, and nothing reaches CoderHelm. **[Hybrid](./hybrid.md)**: the same install, plus a `yourname.coderhelm.com` address and CoderHelm's GitHub App and integration apps where that's easier; the [trust model](./hybrid.md#trust-model) says exactly what passes through CoderHelm.
+**Two setups.** **Fully private** (the default): your own address and your own GitHub App, and none of your GitHub, Jira or app traffic reaches CoderHelm. **[Hybrid](./hybrid.md)**: the same install, plus a `yourname.coderhelm.com` address and CoderHelm's GitHub App and integration apps where that's easier; the [trust model](./hybrid.md#trust-model) says exactly what passes through CoderHelm.
 
 **The fastest way:** the [install guide](https://docs.coderhelm.com/self-host/install/) installs CoderHelm from your browser with one click into your AWS account, then checks every step against your own install. Prefer a terminal? Use the [quick start](./quick-start.md).
 

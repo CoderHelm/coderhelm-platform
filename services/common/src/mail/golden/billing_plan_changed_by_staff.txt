@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Your CoderHelm plan changed
+
+Your CoderHelm plan changed
+
+CoderHelm staff moved Acme to the Free plan.
+
+Questions? Reply to this email or open a support ticket.
+
+See billing: https://app.coderhelm.com/settings/billing/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

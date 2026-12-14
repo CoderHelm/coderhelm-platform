@@ -43,6 +43,7 @@ use tracing::warn;
 use super::chat_work_needs as needs;
 use super::foryou_cache;
 use super::foryou_link::user_of;
+use super::foryou_turns;
 use super::run_checks::{read_key, TtlCache};
 use crate::models::Claims;
 use crate::AppState;
@@ -2029,8 +2030,14 @@ impl Steps {
 /// can only ever read their own.
 ///
 /// Every read that doesn't depend on another runs at once, and an outside
-/// one (Jira, GitHub) is held to [`FOR_YOU_BUDGET`]. Navigator's stuck work
-/// is not here: it has its own endpoint (`get_stuck`), loaded after this one.
+/// one (Jira, GitHub) is held to [`FOR_YOU_BUDGET`]. Navigator is never asked
+/// here: its stuck work has its own endpoint (`get_stuck`), and this answer
+/// carries the slice it last kept.
+///
+/// The answer carries its own order (`foryou_turns`): `next` (the one thing
+/// to do first and why), `groups` (Yours now, Waiting on others, With
+/// CoderHelm), `counts` (with the sentence under the title) and `folded`
+/// (the sections below them, each with its line).
 pub async fn get_for_you(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -2049,7 +2056,7 @@ pub async fn get_for_you(
     // own settings.
     // Who the person is on GitHub now, from their record: every session of
     // theirs gets the same page (`foryou_link::with_current_github`).
-    let (claims, kept, (_, v)) = tokio::join!(
+    let (claims, kept, (prefs, v), stuck) = tokio::join!(
         super::foryou_link::with_current_github(&state, &claims),
         async {
             if fresh {
@@ -2059,7 +2066,33 @@ pub async fn get_for_you(
             }
         },
         read_prefs(&state, team, &user),
+        foryou_cache::get(&state, team, foryou_cache::KIND_STUCK, &user),
     );
+    // Navigator's stuck work as last kept: the page's order includes it, so
+    // the page, the side menu and an app's `for_you` rank the same rows.
+    // Nothing is asked of Navigator here; with nothing kept, it is read
+    // behind the request for the next look.
+    let stuck = stuck.filter(|k| k.usable(t));
+    if stuck.is_none() {
+        refresh_stuck_in_background(&state, &claims);
+    }
+    let (stuck_items, stuck_later) = stuck
+        .as_ref()
+        .map(|k| {
+            stuck_standing(
+                k.doc["rows"].as_array().cloned().unwrap_or_default(),
+                &prefs,
+                t,
+            )
+        })
+        .unwrap_or_default();
+    let stuck_mark = stuck_version(&stuck_items, &stuck_later);
+    let finish = |mut out: Value, version: &str| -> Value {
+        foryou_turns::with_stuck(&mut out, &stuck_items, &stuck_later);
+        foryou_turns::attach(&mut out, t * 1000);
+        out["version"] = json!(format!("{version}{stuck_mark}"));
+        out
+    };
     let login = claims.github_login.clone().unwrap_or_default();
     if !fresh {
         // A page made for another GitHub login than the person's now (a
@@ -2071,15 +2104,16 @@ pub async fn get_for_you(
                     refresh_page_in_background(&state, &claims);
                 }
                 let version = k.doc["version"].as_str().unwrap_or_default();
-                if !version.is_empty() && q.since.as_deref() == Some(version) {
+                if !version.is_empty()
+                    && q.since.as_deref() == Some(format!("{version}{stuck_mark}").as_str())
+                {
                     return Ok(StatusCode::NOT_MODIFIED.into_response());
                 }
                 let mut out = k.doc["page"].clone();
                 if out.is_object() {
-                    out["version"] = json!(version);
                     out["kept"]["page_as_of"] = json!(iso(k.at));
                     out["kept"]["page_stale"] = json!(!k.fresh(t));
-                    return Ok(Json(out).into_response());
+                    return Ok(Json(finish(out, version)).into_response());
                 }
             }
         }
@@ -2087,7 +2121,8 @@ pub async fn get_for_you(
     // Boxed: the page's read is a large future, and a debug build's test
     // thread has a small stack.
     let out = Box::pin(compute_page(&state, &claims, fresh)).await?;
-    Ok(Json(out).into_response())
+    let version = out["version"].as_str().unwrap_or_default().to_string();
+    Ok(Json(finish(out, &version)).into_response())
 }
 
 /// The version of a page: what it says, without the clock of this read.
@@ -2465,6 +2500,50 @@ async fn compute_page(
     Err(StatusCode::CONFLICT)
 }
 
+/// Navigator's stuck rows past the person's snoozes and done marks: what is
+/// open, oldest first, and what is snoozed (for Later).
+pub fn stuck_standing(rows: Vec<Value>, prefs: &Prefs, t: i64) -> (Vec<Value>, Vec<Value>) {
+    let (mut items, mut later) = (Vec::new(), Vec::new());
+    for item in rows {
+        let key = item["key"].as_str().unwrap_or("").to_string();
+        let since = item["since"].as_str().unwrap_or("").to_string();
+        match foryou::standing(prefs.marks.get(&key), &since, t) {
+            Standing::Open => items.push(item),
+            Standing::Snoozed(until) => {
+                let mut it = item;
+                it["snoozed_until"] = json!(iso(until));
+                it["later"] = json!("snoozed");
+                later.push(it);
+            }
+            Standing::Done => {}
+        }
+    }
+    items.sort_by(|a, b| {
+        a["since"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["since"].as_str().unwrap_or(""))
+    });
+    (items, later)
+}
+
+/// What the stuck rows add to a page's version: nothing when there are none,
+/// so a page with no stuck work keeps the version it was kept with.
+fn stuck_version(items: &[Value], later: &[Value]) -> String {
+    use sha2::{Digest, Sha256};
+    if items.is_empty() && later.is_empty() {
+        return String::new();
+    }
+    let h = Sha256::digest(json!([items, later]).to_string().as_bytes());
+    format!(
+        ".{}",
+        h.iter()
+            .take(5)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
 /// How long Navigator's slice may take before the page goes on without it.
 const STUCK_BUDGET: Duration = Duration::from_secs(8);
 /// How long a person with nothing kept waits for Navigator's slice.
@@ -2536,27 +2615,7 @@ pub async fn get_stuck(
     };
     // The person's snoozes and done marks apply as to any row.
     let (prefs, _) = read_prefs(&state, team, &user).await;
-    let (mut items, mut later) = (Vec::new(), Vec::new());
-    for item in rows {
-        let key = item["key"].as_str().unwrap_or("").to_string();
-        let since = item["since"].as_str().unwrap_or("").to_string();
-        match foryou::standing(prefs.marks.get(&key), &since, t) {
-            Standing::Open => items.push(item),
-            Standing::Snoozed(until) => {
-                let mut it = item;
-                it["snoozed_until"] = json!(iso(until));
-                it["later"] = json!("snoozed");
-                later.push(it);
-            }
-            Standing::Done => {}
-        }
-    }
-    items.sort_by(|a, b| {
-        a["since"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["since"].as_str().unwrap_or(""))
-    });
+    let (items, later) = stuck_standing(rows, &prefs, t);
     Json(json!({
         "state": read,
         "detail": detail,

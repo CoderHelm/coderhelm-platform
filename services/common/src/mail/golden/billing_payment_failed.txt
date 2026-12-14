@@ -1,0 +1,17 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Payment for CoderHelm Team didn't go through
+
+Payment for CoderHelm Team didn't go through
+
+We couldn't charge Visa ending 4242 for $107.79: your bank declined it.
+
+We'll try again on Dec 15, 2026. Team keeps running for Acme for now.
+
+Update the card and we'll pay the invoice with it right away.
+
+Update card: https://app.coderhelm.com/settings/billing/?card=update
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

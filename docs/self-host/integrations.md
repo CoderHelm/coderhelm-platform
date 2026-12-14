@@ -43,7 +43,7 @@ Teams connect their own AWS accounts so CoderHelm can read CloudWatch logs, alar
 - **How a release's new reads reach a team**\
   A release can't add a read to a team's role by itself: CoderHelm's own roles have a permissions boundary that forbids changing IAM, so a person always approves a wider role. The one exception is the install's own account on a one-stack install, where the access stack an AWS admin applied does it after each update (the reader update), with this release's read-only groups only; the groups a team chose there (knowledge bases, imports, WAF logs, databases, warehouses) still come from the team's own update stack. When a release changes the template, or an alert route or data source needs a group the role lacks, the install shows one setup item for the whole install, **AWS role reads** (`aws_role_reads` in Settings, then **Setup**). For each account it says why: a read a run was refused (for example `glue:GetDatabases` for a WAF alarm's logs), a role older than this release, or data sources still on the older role. Its link is the one-click update of that account's role (**Create stack** on `CoderHelmLogReaderUpdate-<id>`), from this release's template with the account's groups and what CoderHelm found filled in. An AWS admin of that account opens it signed in there, reviews it and creates it. Until then, runs read what the role allows, name the item in one line and go on: no run asks a person for access, and none waits on it. On a self-hosted install, the install's own account is no exception for these groups: WAF logs, databases and warehouses are read through the connected `CoderHelmLogReader` role there too, never through the install's gateway and worker roles, so the install's permission limit and its access stack don't grow for them.
 - **Alert routes (SNS)**\
-  **Settings, Alerts** shows the subscription endpoint, `https://coderhelm.example.com/webhooks/alerts/sns`. Save and turn on the route before you subscribe the topic: CoderHelm only confirms subscriptions for topics with a route that's on. If you subscribed first, press **Request confirmation** on the subscription in SNS. Every message's signature is checked before anything else.
+  **Logs, Alert routes** shows the subscription endpoint, `https://coderhelm.example.com/webhooks/alerts/sns`. Save and turn on the route before you subscribe the topic: CoderHelm only confirms subscriptions for topics with a route that's on. If you subscribed first, press **Request confirmation** on the subscription in SNS. Every message's signature is checked before anything else.
 - **Alarms that keep firing**\
   Each route has a repeat setting under **When an alarm keeps firing**: **Every time it fires** (the default, and how routes saved before the setting behave), **Once, until it clears**, or **Once, then a daily reminder**. A CloudWatch alarm can have its own setting by name. While an alarm keeps firing it posts once and starts no second fix run; flipping to OK and back doesn't count as clearing. It has cleared once it stays OK for a quiet window of 30 minutes, or two of the alarm's own evaluation spans (period times evaluation periods) when that is longer, up to 6 hours. Then the recovery posts once (on routes that post recoveries) and the next alarm posts at once. The daily reminder says since when it has been firing and how many times. Every delivery is still recorded, and the Alerts page shows a firing alarm as one row with a count. The quiet window and reminders are checked later by the worker through the ticket queue, so no new infrastructure is needed.
 - **With hybrid**\
@@ -88,7 +88,7 @@ Two ways. A team picks one in **Settings, Integrations, Jira**.
 ## Slack and Microsoft Teams
 
 - **Alerts and pull request links**\
-  Teams paste their own incoming webhook URLs in **Settings, Alerts**. The URLs are sealed with your KMS key. No app registration is needed, with or without hybrid. Setup checks: `slack` and `teams`.
+  Teams paste their own incoming webhook URLs in **Logs, Alert routes** (or on the Slack and Microsoft Teams cards in **Settings, Integrations**). The URLs are sealed with your KMS key. No app registration is needed, with or without hybrid. Setup checks: `slack` and `teams`.
 - **Plugin commands**\
   A plugin can answer a Slack slash command or a Teams outgoing webhook. The **Plugins** page shows the full addresses to paste: the Slack command's Request URL is `https://coderhelm.example.com/webhooks/slack/plugins`, checked with your Slack app's signing secret, and each Teams outgoing webhook gets its own `https://coderhelm.example.com/webhooks/teams/plugins/<token>`. You need a Slack app of your own for slash commands. There is no shared one, with or without hybrid.
 - **Approve and Deny buttons**\
@@ -116,7 +116,7 @@ New Relic, Confluence, OpenSearch, REST APIs, SQL databases, CloudWatch metrics 
 - **With hybrid**\
   No change.
 
-## Connected apps (MCP servers)
+## MCP servers (Settings, Integrations)
 
 - **What you need**\
   Nothing. Servers that support OAuth dynamic client registration register your install by themselves the first time someone signs in. The redirect URI is your install's `https://coderhelm.example.com/settings/integrations/mcp-callback/`, and the add flow shows it for servers that need an app registered by hand.

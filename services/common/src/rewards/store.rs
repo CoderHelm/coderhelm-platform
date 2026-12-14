@@ -126,6 +126,32 @@ impl Store {
         Ok(out)
     }
 
+    /// When the team's first outcome was recorded (events are kept in time
+    /// order), or `None` before any. One item read.
+    pub async fn first_event_at(&self, team_id: &str) -> Option<String> {
+        let page = self
+            .dynamo
+            .query()
+            .table_name(&self.table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", s(team_id))
+            .expression_attribute_values(":p", s(super::event::EVENT_PREFIX))
+            .projection_expression("sk")
+            .limit(1)
+            .send()
+            .await
+            .ok()?;
+        let sk = page
+            .items?
+            .into_iter()
+            .next()?
+            .get("sk")?
+            .as_s()
+            .ok()?
+            .clone();
+        super::event::at_of_sk(&sk)
+    }
+
     /// Like [`Self::query_prefix`], reading only `projection` (comma-separated
     /// attribute names, no reserved words), for counts that need no payload
     /// (an example's embedding or a decision's picture stay unread).

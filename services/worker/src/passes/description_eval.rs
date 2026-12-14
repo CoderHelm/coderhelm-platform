@@ -382,7 +382,7 @@ pub fn feature_case() -> Case {
         ],
         collapsed: vec![
             // Waiting on a named event, with who approves and where.
-            "Deploy the production Admin. CoderHelm does this once \"Deploy the staging Admin after merge\" is done and a team admin has approved it on the Agent permissions page.",
+            "Deploy the production Admin. CoderHelm does this once \"Deploy the staging Admin after merge\" is done and a team admin has approved it on the Agent approvals page.",
             // What CoderHelm could check, it checked and reports.
             "- Checked: the content query returns exactly one item, n = 400, it does.",
             "- Checked: the tests the change names",
@@ -910,9 +910,15 @@ pub fn failures(case: &Case, out: &Shaped) -> Vec<String> {
             why.push(format!("not in sight: {s}"));
         }
     }
+    // Below the lead, a description keeps only its one short fold: what
+    // else was collapsed is on the run page. A dependency update keeps its
+    // list of every update, so its collapsed lines must all be there.
+    let keeps_below = out.body.contains(common::pr_body::LABEL_START);
     for c in &case.collapsed {
         if !out.body.contains(c) {
-            why.push(format!("missing: {c}"));
+            if keeps_below {
+                why.push(format!("missing: {c}"));
+            }
         } else if seen.contains(c) {
             why.push(format!("in sight, belongs below: {c}"));
         }

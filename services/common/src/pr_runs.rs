@@ -34,6 +34,8 @@ pub struct RunFacts {
     /// CI went green only after a rerun, with no fix (`ci_flaky`, a BOOL).
     pub flaky: bool,
     pub cost_usd: f64,
+    /// New input plus output tokens (`tokens_in` + `tokens_out`).
+    pub tokens: u64,
     pub updated_at: String,
 }
 
@@ -76,6 +78,7 @@ pub fn facts_of(item: &Item) -> RunFacts {
                 || v.as_s().is_ok_and(|x| matches!(x.as_str(), "yes" | "true"))
         }),
         cost_usd: n(item, "cost_usd").max(0.0),
+        tokens: (n(item, "tokens_in").max(0.0) + n(item, "tokens_out").max(0.0)) as u64,
         updated_at: s(item, "updated_at"),
     }
 }
@@ -158,6 +161,11 @@ pub fn of_runs(runs: &[RunFacts]) -> (Option<(&'static str, String)>, f64) {
     let mut ended: Vec<&RunFacts> = runs.iter().filter(|r| outcome(r).is_some()).collect();
     ended.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
     (ended.last().and_then(|r| outcome(r)), cost)
+}
+
+/// The new input plus output tokens of a pull request's runs together.
+pub fn tokens_of_runs(runs: &[RunFacts]) -> u64 {
+    runs.iter().map(|r| r.tokens).sum()
 }
 
 #[cfg(test)]
@@ -340,8 +348,24 @@ mod tests {
         let mut b = f("completed", "done", "pr");
         b.cost_usd = 0.75;
         b.updated_at = "2026-01-05T12:00:00Z".into();
+        a.tokens = 300_000;
+        b.tokens = 120_000;
+        assert_eq!(tokens_of_runs(&[a.clone(), b.clone()]), 420_000);
         let (o, cost) = of_runs(&[a, b]);
         assert_eq!(o.unwrap().0, "first_try");
         assert!((cost - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_runs_tokens_are_new_input_plus_output() {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        let item: Item = [
+            ("tokens_in".to_string(), A::N("41000".into())),
+            ("tokens_out".to_string(), A::N("9000".into())),
+            ("cache_read_tokens".to_string(), A::N("900000".into())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(facts_of(&item).tokens, 50_000);
     }
 }

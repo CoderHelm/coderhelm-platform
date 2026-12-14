@@ -1,0 +1,5 @@
+# zz. `zz_a_merged_pr_leaves_the_waiting_list`
+
+**What happened:** The reviewer page listed pull requests under "Waiting", each saying "Auto-merge armed · CI failing", days after a person had merged them by hand or through the merge queue. Its CI line was stale too: a check that passed later still read failing. A pull request's close was recorded only on a gate a person had stopped; a gate waiting on approvals, a failing check or a conflict had nothing left that woke it, and the sweep passed over closed pull requests without recording them.
+
+**The guarantee:** A pull request that closes, merged by anyone or not, records it on its auto-merge gate whatever the gate waited on, and every chain on the gate stops. The pull request watch sweep reads every unfinished gate idle a few minutes against GitHub, least recently read first and within its budget: a close no event reported is recorded the same way, and an open pull request gets its head's checks as they are now, which the page shows in place of the gate's older line. The page says when its list was last read against GitHub.

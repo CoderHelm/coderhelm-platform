@@ -900,9 +900,9 @@ pub fn chat(key: &'static str, name: &'static str, saved: bool, enabled: bool) -
             "Not connected (optional).",
             format!("Connect {name} to get alerts and pull request links there."),
             Fix::text(format!(
-                "Paste a {name} incoming webhook URL in Settings, Alerts."
+                "Paste a {name} incoming webhook URL in Logs, Alert routes."
             ))
-            .href("/settings/alerts"),
+            .href("/alerts/routes"),
         ),
         (true, false) => Check::not_ok(
             Status::Warn,
@@ -911,8 +911,8 @@ pub fn chat(key: &'static str, name: &'static str, saved: bool, enabled: bool) -
             label,
             "A channel is saved but posting is off.",
             "Nothing is posted until it is on.",
-            Fix::text("Turn posting on and send a test message in Settings, Alerts.")
-                .href("/settings/alerts"),
+            Fix::text("Turn posting on and send a test message in Logs, Alert routes.")
+                .href("/alerts/routes"),
         ),
         (true, true) => Check::pass(key, X, label, "A channel is saved and posting is on."),
     }

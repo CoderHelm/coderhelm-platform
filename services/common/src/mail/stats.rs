@@ -75,6 +75,8 @@ pub fn kind_of(template: &str) -> &'static str {
         | "sso_claim_used"
         | "alert" => "alerts",
         t if t.starts_with("two_factor") => "alerts",
+        // Billing emails (hosted only): notices about the team's plan.
+        t if crate::billing::Template::parse(t).is_some() => "notices",
         "run_complete" | "run_failed" | "review" | "review_complete" | "plugin_approval"
         | "skill_run_result" | "support_update" | "update_notice" => "notices",
         t if t.starts_with("run_") || t.starts_with("review_") => "notices",

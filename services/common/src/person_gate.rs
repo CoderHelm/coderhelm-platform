@@ -761,7 +761,7 @@ fn reason_named(t: &str) -> Option<Reason> {
     {
         return Some(*r);
     }
-    if any(t, &["approv"]) && any(t, &["policy", "agent permission"]) {
+    if any(t, &["approv"]) && any(t, &["policy", "agent permission", "agent approvals"]) {
         return Some(Reason::Approval);
     }
     if any(
@@ -1167,7 +1167,7 @@ fn deploy_item(a: &Ask, t: &str, ctx: &Context) -> Outcome {
         Reason::Credential => {
             "give CoderHelm the deploy credentials for this environment (Settings, Agents, sandbox secrets)"
         }
-        Reason::Approval => "approve the deploy where the team's policy asks (the Agent permissions page)",
+        Reason::Approval => "approve the deploy where the team's policy asks (the Agent approvals page)",
         _ => "",
     };
     let action = match (missing, command_in(a)) {

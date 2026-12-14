@@ -1,6 +1,6 @@
 //! The hourly token watch: each team's features, the last hour and the day,
 //! against their own usual (`common::token_watch`). A feature over its usual
-//! is shown on the Token limit page ("Where tokens went"), never by email.
+//! is shown on the Token limits page ("Where tokens went"), never by email.
 //! A feature at its daily ceiling is paused (the check before each model call
 //! reads the same ceiling). A team's admins get at most ONE email per UTC
 //! day, a digest of every feature, and only when a feature hit its ceiling

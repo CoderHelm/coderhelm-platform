@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: CoderHelm's relay is free until Jan 10 for acme-prod
+
+CoderHelm's relay is free until Jan 10 for acme-prod
+
+The self-hosted install acme-prod started using CoderHelm's relay. It's free until Jan 10, 2027.
+
+After that, the relay is $19 a month per install plus tax, or included when the team that pays for it is on Team.
+
+Set up billing: https://app.coderhelm.com/relay/billing/?install=inst_example
+
+--
+You get this because you're an admin of the self-hosted install acme-prod, or you manage billing for it.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

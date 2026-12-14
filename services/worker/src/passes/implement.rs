@@ -3287,15 +3287,12 @@ impl<'a> WriteToolExecutor<'a> {
             Some(old) => {
                 // Whether the change already changes the file: a reformat
                 // of a file it doesn't is never written.
-                let touched = match self
+                let base = self
                     .github
                     .read_file(&self.owner, &self.repo, path, &self.base_branch)
                     .await
-                {
-                    Ok(base) => base != old,
-                    Err(_) => true,
-                };
-                match self.live.shape(path, old, new, touched) {
+                    .ok();
+                match self.live.shape(path, base.as_deref(), old, new) {
                     super::live_guard::Shaped::Write(t, _) => t,
                     super::live_guard::Shaped::Refused(why) => return Err(why),
                 }

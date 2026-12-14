@@ -1401,6 +1401,8 @@ pub mod aws_permissions;
 pub mod base_change;
 pub mod base_images;
 pub mod bedrock_sync;
+pub mod billing_events;
+pub mod billing_sweep;
 mod branch_update;
 /// A run waiting for another change to merge (`common::change_wait`).
 pub mod change_wait;
@@ -1592,9 +1594,11 @@ pub(crate) mod review_session;
 pub mod review_severity;
 pub mod review_standards;
 pub mod review_visible;
+pub mod second_reading;
 pub mod ticket_approach;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod map_use;
+pub mod plan_wake;
 #[cfg(test)]
 mod review_stamp;
 pub mod review_sweep;
@@ -2539,6 +2543,20 @@ async fn run_passes(
                     msg.base_branch = ps.base_branch.clone();
                 }
             }
+        }
+    }
+
+    // The hosted plan's gate (only while billing is enforced): a new run
+    // waits, its continuation kept, when the team has no model key, or its
+    // Free plan's build minutes or runs are used up. It goes on by itself
+    // (`plan_wake`). The run is counted here, once, when it starts.
+    if !msg.same_run() {
+        if let Some(p) = plan_wake::start_gate(state, msg, run_id).await {
+            info!(run_id, team_id = %msg.team_id, line = %p.line, "Run waits on the plan");
+            let duration = start.elapsed().as_secs();
+            let needs = common::run_recovery::paused(p);
+            token_room::pause(state, msg, run_id, &needs, usage, duration).await;
+            return Ok(());
         }
     }
 
@@ -4449,8 +4467,21 @@ async fn run_passes(
     // repository (an `other_repo` step, or the outside change naming that
     // repository) opens that pull request too, never a note that it "has to
     // be made there" with stand-in work in this one.
-    if fix_route == fix_location::Route::CodeAndOutside && plan_result.repo_tasks.is_empty() {
-        let linked = match log_ev.as_ref() {
+    // A code plan whose end-to-end list gives another repository a step is
+    // the same: that repository gets its pull request in this run.
+    let step_elsewhere = fix_route == fix_location::Route::Code
+        && plan_result.fix.as_ref().is_some_and(|d| {
+            let primary = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            d.end_to_end.iter().any(|s| {
+                s.by == "other_repo"
+                    && !s.repo.trim().is_empty()
+                    && !s.repo.trim().eq_ignore_ascii_case(&primary)
+            })
+        });
+    if (fix_route == fix_location::Route::CodeAndOutside || step_elsewhere)
+        && plan_result.repo_tasks.is_empty()
+    {
+        let linked = match log_ev.as_ref().filter(|_| !step_elsewhere) {
             Some(ev) => {
                 infra_repo::link_outside_change(
                     state,
@@ -8306,6 +8337,19 @@ false,
             habits: habits_pr.as_ref(),
             keep_commits: false,
         },
+    )
+    .await;
+    // Every change the plan puts in another connected repository has its
+    // pull request in this run; one that has none is said at the top and
+    // keeps this one a draft (`infra_repo::check_planned_repos`).
+    infra_repo::check_planned_repos(
+        state,
+        &github,
+        msg,
+        run_id,
+        &plan_result,
+        pr_result.pr_number,
+        &[format!("{}/{}", msg.repo_owner, msg.repo_name)],
     )
     .await;
     // A round the guard refused shows up only as that round's failure.

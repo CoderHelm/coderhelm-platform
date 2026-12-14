@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Billing email for CoderHelm changed
+
+Billing email for CoderHelm changed
+
+Invoices and billing emails for Acme now go to a new billing email address. Its owner gets this email too.
+
+Changed by Dana Lee.
+
+If this wasn't you or someone you know, contact support.
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

@@ -206,6 +206,7 @@ async fn record_history(state: &AppState, team_id: &str, rec: &PrRecord, now: i6
                 h.run_outcome = outcome.to_string();
                 h.stop_reason = reason;
                 h.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+                h.tokens = common::pr_runs::tokens_of_runs(&facts);
             }
         }
     }
@@ -752,6 +753,51 @@ pub async fn get_pr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A burst of CI webhooks for one repository (every check of a run
+    /// starting and ending within the same second) each lands its change on
+    /// the default-branch record: none is dropped as "too many concurrent
+    /// writes", none overwrites another's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_ci_events_all_land_on_the_default_branch_record() {
+        let fake = crate::fake_aws::start().await;
+        // Every call waits a moment, so the writers' reads all overlap.
+        fake.store.hold_calls(15);
+        let state = crate::fake_aws::state(&fake.url);
+        let writers = 10;
+        let mut all = Vec::new();
+        for i in 0..writers {
+            let state = state.clone();
+            all.push(tokio::spawn(async move {
+                common::pr_ci::update(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    "TEAM#t1",
+                    "acme/web",
+                    move |m| {
+                        m.suites.insert(format!("suite-{i}"), true);
+                        true
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }));
+        }
+        for w in all {
+            assert_eq!(w.await.unwrap(), Ok(true));
+        }
+        let item = fake
+            .store
+            .get(
+                &state.config.settings_table_name,
+                "TEAM#t1",
+                &common::pr_ci::main_sk("acme/web"),
+            )
+            .expect("the record is written");
+        let doc: common::pr_ci::MainCi =
+            serde_json::from_str(item["doc"].as_str().unwrap()).unwrap();
+        assert_eq!(doc.suites.len(), writers, "a writer's change was lost");
+    }
 
     fn q(f: impl FnOnce(&mut ListQuery)) -> ListQuery {
         let mut l = ListQuery::default();

@@ -36,6 +36,8 @@ pub mod memlock;
 pub mod model_access;
 pub mod model_caps;
 pub mod model_ids;
+/// A hosted team's model key, sealed with the deployment's secrets key.
+pub mod model_key_seal;
 /// Non-functional checklists a plan answers when its change reaches
 /// infrastructure, performance, data, security or observability.
 pub mod nfr_check;
@@ -128,6 +130,9 @@ pub mod alert_budget;
 /// Dockerfile base images: their package lists matched against OSV's
 /// distribution data, fixed by pinning the same tag to a newer digest.
 pub mod base_images;
+/// Billing on the hosted deployment: plans, the Stripe state machine, the
+/// reconciler and its outbox, entitlements. Never limits a self-hosted install.
+pub mod billing;
 pub mod browser_suite;
 pub mod connected_access;
 pub mod data_writer;
@@ -315,6 +320,8 @@ pub mod pr_dependency;
 pub mod pr_facts;
 pub mod pr_findings;
 pub mod pr_history;
+/// What changed in how pull requests move, why, and what would help.
+pub mod pr_insights;
 pub mod pr_kept;
 /// Where each part of a description goes, and how a reader would judge it.
 pub mod pr_layout;
@@ -351,6 +358,8 @@ pub mod run_prs;
 /// Scope decided once at plan time, held in every round and in the
 /// description.
 pub mod scope_ledger;
+/// How CoderHelm fixes data: at its source, by ID, never after a page came back.
+pub mod source_rules;
 /// A pull request never ships a placeholder in place of what its ticket
 /// asks for: the diff check before it is offered for review.
 pub mod stub_check;

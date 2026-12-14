@@ -307,3 +307,26 @@ test("pinned keys must be raw Ed25519 public keys in base64url", async () => {
   assert.throws(() => hostedKeysEnv([Buffer.alloc(32, 7).toString("base64")+"="]), /base64url/);
   assert.doesNotThrow(() => hostedKeysEnv(HOSTED_SIGNING_KEYS), "the pinned list itself is valid");
 });
+
+test("billing: the Stripe webhook route, the billing table's index and expiry, the daily sweep", () => {
+  const t = hosted();
+  const api = t["coderhelm-prod-api"];
+  const routes = Object.values(api.findResources("AWS::ApiGatewayV2::Route")).map((r: any) => r.Properties.RouteKey);
+  assert.ok(routes.includes("POST /webhooks/stripe"), "Stripe's deliveries reach the gateway");
+  const rules = Object.values(api.findResources("AWS::Events::Rule")).map((r: any) => JSON.stringify(r.Properties));
+  assert.ok(rules.some((r) => r.includes("billing_sweep") && r.includes("cron(0 6 ")), "the 06:00 UTC sweep");
+  const tables = Object.entries(t)
+    .flatMap(([, s]: [string, any]) => Object.entries(s.findResources("AWS::DynamoDB::GlobalTable")))
+    .filter(([, r]: [string, any]) => JSON.stringify(r.Properties.TableName).includes("-billing-data"));
+  assert.equal(tables.length, 1);
+  const [logicalId, table] = tables[0] as [string, any];
+  // Same logical id and key schema as before: an in-place update, never a replacement.
+  assert.ok(logicalId.startsWith("BillingTable"), logicalId);
+  assert.deepEqual(table.Properties.KeySchema, [
+    { AttributeName: "pk", KeyType: "HASH" },
+    { AttributeName: "sk", KeyType: "RANGE" },
+  ]);
+  assert.equal(table.Properties.TimeToLiveSpecification.AttributeName, "ttl");
+  assert.equal(table.Properties.GlobalSecondaryIndexes[0].IndexName, "gsi1");
+  assert.equal(table.Properties.SSESpecification.SSEType, "KMS");
+});

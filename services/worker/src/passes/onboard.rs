@@ -2,11 +2,15 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use tracing::{error, info, warn};
 
 use crate::agent::anthropic;
-use crate::agent::provider::ModelProvider;
+use crate::agent::provider::{ModelProvider, NoModelKey};
 use crate::clients::github::GitHubClient;
 use crate::models::{OnboardMessage, TokenUsage};
 use crate::WorkerState;
 use common::agent_file::Reason;
+
+/// A repository's onboard state while its team has no model key: not
+/// failed, waiting on a setting a person makes.
+pub const NEEDS_MODEL_KEY: &str = "needs_model_key";
 
 /// Run onboard pass: analyze each repo and commit .coderhelm/AGENTS.md.
 pub async fn run(
@@ -27,13 +31,36 @@ pub async fn run(
         "Starting onboard"
     );
 
-    // Load team's Anthropic API key (required)
-    let provider = ModelProvider::load_for_team(
+    // Load team's Anthropic API key (required). A team without one yet
+    // isn't a failure: each repository says it waits for the key, and
+    // turning it on again after the key is added reads it.
+    let provider = match ModelProvider::load_for_team(
         &state.dynamo,
         &state.config.settings_table_name,
         &msg.team_id,
     )
-    .await?;
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let Some(missing) = NoModelKey::of(&*e) else {
+                return Err(e);
+            };
+            info!(team_id = %msg.team_id, ?missing, repos = msg.repos.len(), "Onboard waits for a model key");
+            for repo in &msg.repos {
+                let full_name = format!("{}/{}", repo.owner, repo.name);
+                set_onboard_status(
+                    state,
+                    &msg.team_id,
+                    &full_name,
+                    NEEDS_MODEL_KEY,
+                    Some(NoModelKey::STATE),
+                )
+                .await;
+            }
+            return Ok(());
+        }
+    };
 
     let github = GitHubClient::new(
         &state.secrets.github_app_id,

@@ -56,7 +56,7 @@ The emails come from two different senders. The sign-in page names both after **
 - **Reset codes** come from Amazon Cognito: `no-reply@verificationemail.com` while the user pool sends its own email (the default), or the install's own address once `email.cognitoUsesSes` is on (see [Email](./email.md#sign-up-and-password-emails)). CoderHelm reads this from the user pool's email settings.
 - **Set-up and invite emails** come from the install's own email: its Amazon SES address, or the address of CoderHelm's mail relay when the install sends through it (**Settings, Email**).
 
-If someone says the email never came, check **Settings, Deliveries** for set-up emails, then ask IT to search for, and allow, the senders above.
+If someone says the email never came, check **Settings, Webhooks, Deliveries** for set-up emails, then ask IT to search for, and allow, the senders above.
 
 ### At install time
 

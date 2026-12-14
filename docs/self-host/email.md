@@ -39,7 +39,7 @@ The deploy creates an SES identity for `email.identity` (by default the domain o
 - **One address** (`"identity": "coderhelm@example.com"`): SES emails it a confirmation link. Good for trying CoderHelm out.
 - **null:** you manage the identity yourself.
 
-The install guide's **Optional setup** list and **Settings, then Setup** check it; see [Setup checks](#setup-checks).
+The install guide's **Optional setup** list and **Settings, This install, Install checks** check it; see [Install checks](#install-checks).
 
 ## Leaving the SES sandbox
 
@@ -55,7 +55,7 @@ Sign-up codes and password resets come from Amazon Cognito. Until `email.cognito
 
 and deploy again. Turning it on before the identity is verified makes the deploy fail, because Cognito checks the identity.
 
-## Setup checks
+## Install checks
 
 **Settings, then Setup** has four email checks, each with its fix:
 
@@ -97,7 +97,7 @@ If the install doesn't know its own address (no `APP_URL` and `API_URL`, and the
 
 If you'd rather not set up SES (verifying a sender and leaving the sandbox), an install registered for [hybrid](./hybrid.md) can send its email through CoderHelm's mail service instead. Choose **Through CoderHelm** in **Settings, Emails**, or in the install guide's **Optional setup**, or set `"email": { "transport": "coderhelm" }`. It is off unless you pick it, and it applies to every email the install sends (invites, approvals, alerts, update notices, and the optional ones you turned on). Sign-up codes stay with Amazon Cognito inside your install: CoderHelm never sees them.
 
-If CoderHelm's mail service can't be reached, the email fails and shows in **Deliveries** and **Settings, Setup**. Nothing is sent another way instead.
+If CoderHelm's mail service can't be reached, the email fails and shows in **Settings, Webhooks, Deliveries** and **Settings, This install, Install checks**. Nothing is sent another way instead.
 
 **What CoderHelm sees:** each recipient's address, the template id and its parameters (in the weekly summary: names, the week's and the week before's counts, and the titles, repositories and run links of what merged and what waits on someone). It keeps only delivery metadata after sending: the template id, a shortened address (`d***@example.com`) and whether it was delivered, for 3 days. It never keeps the email itself.
 

@@ -614,7 +614,7 @@ pub fn approval_line(steps: &[Step]) -> Option<String> {
         (_, env) => format!("The {} step \"{}\"", env.word(), s.what),
     };
     Some(format!(
-        "{what} waits for a person's approval on the Agent permissions page, as the team's release \
+        "{what} waits for a person's approval on the Agent approvals page, as the team's release \
          settings ask. CoderHelm does the rest once it is approved."
     ))
 }
@@ -1848,7 +1848,7 @@ async fn tick(
                         st.status = Status::Approval;
                         st.approval_id = approval.id.clone();
                         st.detail = format!(
-                            "approval card `{}` on the Agent permissions page, asked {}",
+                            "approval card `{}` on the Agent approvals page, asked {}",
                             approval.id,
                             approval
                                 .created_at
@@ -1861,7 +1861,7 @@ async fn tick(
                         st.status = Status::NoAccess;
                         st.detail = format!(
                             "the team's agent permissions don't allow `{}` ({}). Grant it: allow \
-                             or ask for `{}` on the Agent permissions page",
+                             or ask for `{}` on the Agent approvals page",
                             st.tool,
                             message.trim_end_matches('.'),
                             st.tool

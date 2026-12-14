@@ -9645,7 +9645,7 @@ mod tests {
                 "- `@scope/package-number-{i:02}` 1.0.0 to 2.0.0: a major version for a finding that is not reachable\n"
             ));
         }
-        report.push_str("\n**Checks run in the sandbox:**\n- test: passes with these bumps\n\n**Cost:** 3 sandbox probe(s); model $0.31\n");
+        report.push_str("\n**Checks run in the sandbox:**\n- test: passes with these bumps\n\n**Used:** 3 sandbox probe(s); model 310K tokens\n");
         check.dep_report = report.clone();
         let links = BodyLinks {
             finding: "https://app.example.com/security/detail?id=".into(),

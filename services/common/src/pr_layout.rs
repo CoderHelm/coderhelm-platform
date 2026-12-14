@@ -1,15 +1,19 @@
-//! Where each part of a description goes: the visible part (Summary,
-//! Needed from you, Review focus, Risk and Rollback, Verification) stays in
-//! sight, everything else goes in one of three collapsed blocks with fixed
-//! names, and a one-line footer ends it.
+//! Where each part of a description goes: the lead (Problem, Changes,
+//! Needed from you only when a person must act, Risk, Verification) stays
+//! in sight, then one short collapsed section, "Notes and open items", and
+//! a one-line footer that links the run page.
 //!
 //! Descriptions were disliked because many code paths each appended a
-//! section and nothing read the result as a person would; the old layout
-//! then gave every section its own fold, seven of them on one pull request,
-//! one called "More". Now every writer's section lands in the first fold
-//! ("Implementation notes", or "All N updates" for a dependency update),
-//! the checks, commands and open records in "Full test evidence", and the
-//! plan and run in "How CoderHelm built this" (`pr_body`).
+//! section and nothing read the result as a person would. A later layout
+//! folded every writer's section into three collapsed blocks; a reviewer
+//! still scrolled through surveys, run notes and evidence to find the
+//! change. Now only the review notes (the merge order of a change across
+//! repositories, what each review fix round checked) and the open items
+//! (CoderHelm's hold record, never cut) stay, collapsed and capped at
+//! [`crate::pr_body::REVIEW_NOTES_MAX`] characters; everything else past
+//! the lead is on the run page. A planned change in another repository
+//! with no pull request ("**Not finished:** ...") comes before the lead.
+//! A dependency update keeps its table of every update in its own fold.
 //!
 //! [`layout`] is pure text and is applied on every write
 //! (`worker::passes::description::save`): it takes its own fold lines out
@@ -31,7 +35,47 @@ const FOLD_CLOSE: &str = "</details><!-- fold -->";
 
 /// The blocks of CoderHelm's that stay in sight: each exists only when
 /// something is wrong.
-const VISIBLE_BLOCKS: &[&str] = &["draft-status", "objections", "open-findings", "unfinished"];
+const VISIBLE_BLOCKS: &[&str] = &[
+    "elsewhere",
+    "draft-status",
+    "objections",
+    "open-findings",
+    "unfinished",
+];
+
+/// CoderHelm's blocks that stay in the description, collapsed, under
+/// "Notes and open items": the merge order of a multi-repository
+/// change and what each review fix round checked. Every other block below
+/// the lead is the run's record and is on the run page.
+const KEPT_BLOCKS: &[&str] = &["merge-order", "review-fixes"];
+
+/// `lines` (a block, its markers first and last) within `budget`
+/// characters: the markers always stay, and lines past the budget give way
+/// to one line saying the rest is on the run page.
+fn capped(lines: &[String], budget: &mut usize) -> String {
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return String::new();
+    };
+    if lines.len() < 2 {
+        return first.clone();
+    }
+    let mut out = vec![first.clone()];
+    let mut cut = false;
+    for l in &lines[1..lines.len() - 1] {
+        let n = l.chars().count() + 1;
+        if n > *budget {
+            cut = true;
+            break;
+        }
+        *budget -= n;
+        out.push(l.clone());
+    }
+    if cut {
+        out.push("- More on the run page.".to_string());
+    }
+    out.push(last.clone());
+    out.join("\n")
+}
 
 /// Blocks an earlier shape of the description wrote that the lead replaces:
 /// the old open-steps block, and the reviewer guide, whose file to read
@@ -343,13 +387,13 @@ fn fold(label: &str, parts: &[String]) -> String {
     )
 }
 
-/// `body` in its order: the visible part (the lead), the blocks that exist
-/// only when something is wrong, then at most three folds with fixed names
-/// (every written section in the first, the checks and open records in
-/// "Full test evidence", the plan and run in "How CoderHelm built this"),
-/// then the footer line and the hidden marks. A section with nothing in it
-/// is dropped, and a line that repeats the summary goes. A body with no
-/// lead is returned as it is. Laying out twice changes nothing.
+/// `body` in its order: a planned change in another repository with no
+/// pull request, the visible part (the lead), the blocks that exist only
+/// when something is wrong, then one fold, "Notes and open items" (a
+/// dependency update also keeps its list of every update), then the footer
+/// line and the hidden marks. Written sections past the lead, the evidence
+/// and the plan are on the run page. A body with no lead is returned as it
+/// is. Laying out twice changes nothing.
 pub fn layout(body: &str) -> String {
     use crate::pr_body::{self as pb};
     let flat = unfold(body);
@@ -365,20 +409,9 @@ pub fn layout(body: &str) -> String {
         })
         .map(|l| l.trim().to_string())
         .unwrap_or_else(|| pb::NOTES.to_string());
-    let ticket_key = lead
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("<!-- coderhelm:body v1 ticket="))
-        .and_then(|r| r.split_whitespace().next())
-        .filter(|k| *k != "none")
-        .unwrap_or("")
-        .to_string();
-    let first = lead
-        .lines()
-        .find(|l| l.contains(pb::SUMMARY_END))
-        .map(|l| pb::summary_core(l, &ticket_key))
-        .filter(|l| l.len() >= 20)
-        .unwrap_or_default();
     let notes_top = take_block(&mut lines, pb::NOTES_TOP_START, pb::NOTES_TOP_END);
+    // The step-by-step evidence and the plan are the run's record: taken
+    // out here, on the run page. The checks stay, capped, in the one fold.
     let checks = take_block(&mut lines, pb::CHECKS_START, pb::CHECKS_END);
     let evidence = take_block(
         &mut lines,
@@ -397,7 +430,7 @@ pub fn layout(body: &str) -> String {
     {
         unverified.clear();
     }
-    let built = take_block(&mut lines, pb::BUILT_START, pb::BUILT_END);
+    let _built = take_block(&mut lines, pb::BUILT_START, pb::BUILT_END);
     let foot = take_block(&mut lines, pb::FOOTER_START, pb::FOOTER_END);
     let mut closing: Vec<String> = foot.iter().flat_map(|l| closing_of_footer(l)).collect();
     lines.retain(|l| {
@@ -411,48 +444,60 @@ pub fn layout(body: &str) -> String {
             true
         }
     });
-    // Credit lines belong with how it was built.
-    let (credits, footer): (Vec<String>, Vec<String>) = footer
+    // Credit lines and the run's own record are on the run page.
+    let footer: Vec<String> = footer
         .into_iter()
-        .partition(|l| l.trim().starts_with("<sub>"));
-    let (ticket, parts) = parts(&lines);
-    let mut out = lead;
-    for p in parts.iter().filter(|p| p.visible) {
+        .filter(|l| !l.trim().starts_with("<sub>"))
+        .collect();
+    let (_ticket, parts) = parts(&lines);
+    let is_elsewhere = |p: &Part| {
+        p.lines
+            .first()
+            .is_some_and(|l| l.trim() == crate::plan_repos::ELSEWHERE_START)
+    };
+    // A planned change in another repository with no pull request is the
+    // first thing of all; the lead follows.
+    let mut out = String::new();
+    for p in parts.iter().filter(|p| p.visible && is_elsewhere(p)) {
+        out.push_str(squeeze(&p.lines.join("\n")).trim());
+        out.push_str("\n\n");
+    }
+    out.push_str(&lead);
+    for p in parts.iter().filter(|p| p.visible && !is_elsewhere(p)) {
         out.push_str("\n\n");
         out.push_str(squeeze(&p.lines.join("\n")).trim());
     }
-    let mut notes: Vec<String> = vec![notes_top.join("\n")];
-    if !ticket.is_empty() {
-        notes.push(ticket.join("\n"));
+    // One short collapsed section: the open items (CoderHelm's hold record,
+    // kept whole), the review notes and the checks, capped. Everything else
+    // (written sections past the lead, surveys, run notes, evidence, the
+    // plan) is on the run page, which the footer links.
+    let mut review: Vec<String> = vec![unverified.join("\n")];
+    let mut budget = pb::REVIEW_NOTES_MAX;
+    for p in parts.iter().filter(|p| {
+        !p.visible
+            && p.lines
+                .first()
+                .and_then(|l| block_name(l))
+                .is_some_and(|n| KEPT_BLOCKS.contains(&n))
+    }) {
+        review.push(capped(&p.lines, &mut budget));
     }
-    for p in parts.iter().filter(|p| !p.visible) {
-        let kept: Vec<&str> = p
-            .lines
-            .iter()
-            .map(String::as_str)
-            .filter(|l| first.is_empty() || l.trim() != first)
-            .collect();
-        let text = squeeze(&kept.join("\n"));
-        let check = Part {
-            lines: text.lines().map(str::to_string).collect(),
-            visible: false,
-        };
-        if check.has_content() {
-            notes.push(text);
+    review.push(capped(&checks, &mut budget));
+    // A dependency update keeps its list of every update and what was
+    // checked of it: it is the change itself.
+    let updates = if label != pb::NOTES {
+        let mut u = vec![notes_top.join("\n"), evidence.join("\n")];
+        for p in parts.iter().filter(|p| !p.visible) {
+            let kept = p.lines.first().and_then(|l| block_name(l));
+            if !kept.is_some_and(|n| KEPT_BLOCKS.contains(&n)) {
+                u.push(squeeze(&p.lines.join("\n")));
+            }
         }
-    }
-    for (name, parts) in [
-        (label.as_str(), notes),
-        (
-            pb::EVIDENCE,
-            vec![
-                checks.join("\n"),
-                evidence.join("\n"),
-                unverified.join("\n"),
-            ],
-        ),
-        (pb::BUILT, vec![built.join("\n"), credits.join("\n")]),
-    ] {
+        u
+    } else {
+        Vec::new()
+    };
+    for (name, parts) in [(label.as_str(), updates), (pb::REVIEW_NOTES, review)] {
         let f = fold(name, &parts);
         if !f.is_empty() {
             out.push_str("\n\n");
@@ -591,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lead_comes_first_and_the_rest_is_in_three_folds() {
+    fn the_lead_comes_first_and_the_rest_is_one_short_fold() {
         let out = layout(&body());
         assert!(out.starts_with(LEAD), "{out}");
         let seen = visible(&out);
@@ -605,13 +650,16 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            vec![
-                "Implementation notes</summary><!-- fold -->",
-                "Full test evidence</summary><!-- fold -->",
-                "How CoderHelm built this</summary><!-- fold -->",
-            ],
+            vec!["Notes and open items</summary><!-- fold -->"],
             "{out}"
         );
+        // Written sections past the lead are on the run page; the open
+        // items stay, collapsed.
+        assert!(
+            !out.contains("* `src/export/poller.rs`: the retry loop."),
+            "{out}"
+        );
+        assert!(out.contains("- The staging secret is not set."), "{out}");
         // The Summary only repeated the lead; Verification said nothing.
         assert!(!out.contains("\n## Summary"), "{out}");
         assert!(!out.contains("\n## Verification"), "{out}");
@@ -647,12 +695,9 @@ mod tests {
         assert_eq!(layout(&once), once);
         let flat = unfold(&once);
         for l in [
-            "* `src/export/poller.rs`: the retry loop.",
-            "**Low**: one module.",
             "- The staging secret is not set.",
             "<!-- coderhelm:unverified -->",
             "<!-- /coderhelm:unverified -->",
-            "Source ticket: HARBOR-57",
         ] {
             assert!(flat.lines().any(|x| x == l), "lost: {l}\n{flat}");
         }
@@ -665,26 +710,22 @@ mod tests {
     #[test]
     fn a_section_rebuilt_between_two_writes_never_unbalances_the_folds() {
         let once = layout(&body());
-        // A writer replaced the Changes section by its heading, taking the
-        // fold lines after it along.
-        let a = once.find("## Changes").unwrap();
-        let b = once.find("## Risk").unwrap();
-        let broken = format!(
-            "{}## Changes\n\n* `src/export/poller.rs`: the retry loop and its limit.\n\n{}",
-            &once[..a],
-            &once[b..]
-        );
+        // A writer rebuilt a section and took a fold's closing line along.
+        let broken = once.replacen("</details><!-- fold -->", "", 1);
         let again = layout(&broken);
         assert_eq!(
             again.matches("<details>").count(),
             again.matches("</details>").count()
         );
-        assert!(again.contains("the retry loop and its limit."), "{again}");
+        assert!(
+            again.contains("- The staging secret is not set."),
+            "{again}"
+        );
         assert_eq!(layout(&again), again);
     }
 
     #[test]
-    fn a_section_appended_after_the_stamp_goes_in_the_first_fold() {
+    fn a_section_appended_after_the_stamp_is_the_run_pages() {
         let once = layout(&body());
         let appended = format!(
             "{once}\n\n<!-- coderhelm:ci-notes -->\n**CI notes**\n- `e2e` was re-run once.\n<!-- /coderhelm:ci-notes -->"
@@ -695,8 +736,8 @@ mod tests {
             "{out}"
         );
         assert!(!visible(&out).contains("CI notes"), "{out}");
-        assert!(out.contains("- `e2e` was re-run once."), "{out}");
-        assert!(out.matches("<details>").count() <= 3, "{out}");
+        assert!(!out.contains("- `e2e` was re-run once."), "{out}");
+        assert!(out.matches("<details>").count() <= 1, "{out}");
         assert_eq!(layout(&out), out);
     }
 
@@ -714,7 +755,8 @@ mod tests {
         let out = layout(&b);
         assert!(!out.contains("Not done: this ticket"), "{out}");
         assert!(!out.contains(">More<"), "{out}");
-        assert!(out.contains("* one"), "{out}");
+        // What the old fold held is the run page's now.
+        assert!(!out.contains("* one"), "{out}");
     }
 
     #[test]
@@ -724,7 +766,6 @@ mod tests {
         assert!(!written.contains("### Review focus"), "{written}");
         assert!(!written.contains("Opened by CoderHelm"), "{written}");
         assert!(written.contains("Closes #12"), "{written}");
-        assert!(written.contains("* `src/export/poller.rs`"), "{written}");
     }
 
     #[test]

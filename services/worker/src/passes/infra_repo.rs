@@ -290,13 +290,35 @@ pub fn link_into_plan(
     let Some((owner, name)) = infra.split_once('/') else {
         return false;
     };
+    // The change there: the outside change's words, else the plan's own
+    // step for that repository (a code plan whose end-to-end list gives
+    // another repository a step).
+    let step = decision
+        .end_to_end
+        .iter()
+        .find(|s| s.by == "other_repo" && s.repo.trim().eq_ignore_ascii_case(infra))
+        .map(|s| s.step.trim().to_string())
+        .filter(|s| !s.is_empty());
     let change = decision
         .outside_change
         .as_ref()
         .map(|o| o.change.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .or(step.clone())
         .unwrap_or_default();
     if change.is_empty() {
         return false;
+    }
+    let mut decision = decision;
+    if decision
+        .outside_change
+        .as_ref()
+        .is_none_or(|o| o.change.trim().is_empty())
+    {
+        decision.outside_change = Some(super::fix_location::OutsideChange {
+            change: change.clone(),
+            ..Default::default()
+        });
     }
     plan.repo_tasks = vec![
         RepoTasks {
@@ -313,12 +335,14 @@ pub fn link_into_plan(
     let mut d = decision;
     d.fix_location = FixLocation::Code;
     d.outside_change = None;
-    d.end_to_end.push(EndToEndStep {
-        step: change,
-        by: "other_repo".into(),
-        owner: String::new(),
-        repo: infra.to_string(),
-    });
+    if step.is_none() {
+        d.end_to_end.push(EndToEndStep {
+            step: change,
+            by: "other_repo".into(),
+            owner: String::new(),
+            repo: infra.to_string(),
+        });
+    }
     plan.fix = Some(d);
     true
 }
@@ -425,6 +449,79 @@ pub async fn link_named_change(
             false
         }
     }
+}
+
+/// Pure: the changes a plan puts in other repositories (repository,
+/// change): each end-to-end step it gives another repository, and each
+/// repository part of a multi-repository plan.
+pub fn planned_elsewhere(plan: &PlanResult) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = plan
+        .fix
+        .iter()
+        .flat_map(|d| d.end_to_end.iter())
+        .filter(|s| s.by == "other_repo" && !s.repo.trim().is_empty())
+        .map(|s| (s.repo.trim().to_string(), s.step.trim().to_string()))
+        .collect();
+    for rt in &plan.repo_tasks {
+        let repo = format!("{}/{}", rt.owner, rt.name);
+        if !out.iter().any(|(r, _)| r.eq_ignore_ascii_case(&repo)) {
+            out.push((repo, "its part of the plan".to_string()));
+        }
+    }
+    out
+}
+
+/// The check when the pull request opens: every change the plan puts in
+/// another connected repository has a pull request in this run
+/// (`with_prs`, `owner/name`). One that has none goes at the very top of
+/// the description ("Not finished: <repo> still needs <change>", which
+/// keeps it a draft) and on the run page; once there is none, the block
+/// goes. Returns what is missing.
+pub async fn check_planned_repos(
+    state: &crate::WorkerState,
+    github: &crate::clients::github::GitHubClient,
+    msg: &crate::models::TicketMessage,
+    run_id: &str,
+    plan: &PlanResult,
+    pr_number: u64,
+    with_prs: &[String],
+) -> Vec<common::plan_repos::Elsewhere> {
+    let planned = planned_elsewhere(plan);
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let connected: Vec<String> = team_repos(state, &msg.team_id)
+        .await
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.full_name)
+        .collect();
+    let primary = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let missing = common::plan_repos::missing_prs(&planned, &connected, with_prs, &primary);
+    for m in &missing {
+        tracing::warn!(run_id, repo = %m.repo, "A change the plan puts in another repository has no pull request");
+        super::add_progress_note(state, &msg.team_id, run_id, &m.line()).await;
+    }
+    let Ok(pr) = github
+        .get_pull_request(&msg.repo_owner, &msg.repo_name, pr_number)
+        .await
+    else {
+        return missing;
+    };
+    let body = pr["body"].as_str().unwrap_or("");
+    let new = super::completeness::with_section(
+        body,
+        super::completeness::Section::Elsewhere,
+        common::plan_repos::elsewhere_section(&missing),
+    );
+    if new != body {
+        if let Err(e) =
+            super::description::save(github, &msg.repo_owner, &msg.repo_name, pr_number, &new).await
+        {
+            tracing::warn!(run_id, error = %e, "Could not write what the plan still needs in another repository");
+        }
+    }
+    missing
 }
 
 /// The team's connected repositories with their roles and descriptions.

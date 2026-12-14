@@ -1626,7 +1626,7 @@ pub fn step_now(c: &OutsideChange, i: usize, pr_open: bool) -> Option<Step> {
                     "a team admin".to_string(),
                     State::Approval {
                         who: "a team admin".to_string(),
-                        place: "on the Agent permissions page".to_string(),
+                        place: "on the Agent approvals page".to_string(),
                     },
                 )
             } else if run_state == RELEASE {
@@ -1637,7 +1637,7 @@ pub fn step_now(c: &OutsideChange, i: usize, pr_open: bool) -> Option<Step> {
                         "a team admin".to_string(),
                         State::Approval {
                             who: "a team admin".to_string(),
-                            place: "after the merge, on the Agent permissions page (yes or no; CoderHelm prepares the tag and cuts it on yes)".to_string(),
+                            place: "after the merge, on the Agent approvals page (yes or no; CoderHelm prepares the tag and cuts it on yes)".to_string(),
                         },
                     )
                 } else {
@@ -1730,7 +1730,7 @@ pub fn step_now(c: &OutsideChange, i: usize, pr_open: bool) -> Option<Step> {
                         StepKind::Deploy | StepKind::Content | StepKind::Migration
                     )
                 {
-                    on.push_str(" and a team admin has approved it on the Agent permissions page");
+                    on.push_str(" and a team admin has approved it on the Agent approvals page");
                 }
                 ("CoderHelm".to_string(), State::Waiting { on })
             }
@@ -2347,7 +2347,7 @@ pub fn unjustified_questions(c: &OutsideChange) -> Vec<common::run_questions::Qu
                   reports it as not done with the exact access to grant."
                 .to_string(),
             suggestions: vec![
-                "CoderHelm may do it (it asks for approval on the Agent permissions page)"
+                "CoderHelm may do it (it asks for approval on the Agent approvals page)"
                     .to_string(),
                 "A person must do it, because CoderHelm has no connection for it (name it)"
                     .to_string(),
@@ -3264,7 +3264,7 @@ mod tests {
             block,
             "**Needed from you:**\n\
              1. Replace the hero on production. CoderHelm cannot: no production CMS write connection exists. To let it: add a production write token. (a content editor)\n\
-             2. Approve \"Deploy the studio\": a team admin approves it on the Agent permissions page, and CoderHelm then does it. (a team admin)\n"
+             2. Approve \"Deploy the studio\": a team admin approves it on the Agent approvals page, and CoderHelm then does it. (a team admin)\n"
         );
         // A failure with no listed reason is CoderHelm's to retry, never a
         // person's chore (`person_gate`).

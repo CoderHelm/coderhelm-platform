@@ -1,0 +1,17 @@
+{
+  "id": "evt_TEST_0029",
+  "object": "event",
+  "type": "charge.dispute.closed",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "dp_TEST_0001",
+      "object": "dispute",
+      "charge": "ch_TEST_0002",
+      "amount": 9900,
+      "status": "won"
+    }
+  }
+}

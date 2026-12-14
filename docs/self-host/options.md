@@ -114,7 +114,7 @@ One list of everything you can set up, and where. Required items are steps in th
 - **Repositories CoderHelm works on**\
   *Where:* Settings, Repositories
 - **Slack or Teams notices and alert routes**\
-  *Where:* Settings, Alerts\
+  *Where:* Logs, Alert routes\
   *Checked by:* `slack`, `teams`\
   *Guide:* [Integrations](./integrations.md)
 - **Jira**\

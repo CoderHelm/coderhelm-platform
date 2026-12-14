@@ -193,27 +193,12 @@ pub async fn require_auth(
     req.extensions_mut().insert(proof.clone());
     let mut response = next.run(req).await;
 
-    // The refreshed token carries the member's CURRENT role, and a removed
-    // member gets no refresh (their session runs out), so role changes and
-    // removals on the team page reach existing sessions.
-    let current_role = if needs_refresh {
-        current_role(&state, &claims).await
-    } else {
-        None
-    };
-
-    if let Some(role) = current_role {
-        // The refreshed session keeps how it signed in.
-        if let Ok(new_token) = jwt::create_session_token(
-            &claims.sub,
-            &claims.team_id,
-            &claims.email,
-            &role,
-            claims.github_login.as_deref(),
-            &proof,
-            &state.secrets.jwt_secret,
-            SESSION_TTL_SECS,
-        ) {
+    // The refreshed token carries the member's CURRENT role and GitHub login
+    // (`refreshed_token`), and a removed member gets no refresh (their
+    // session runs out), so role changes, removals and a GitHub account
+    // linked or changed since sign-in reach existing sessions.
+    if needs_refresh {
+        if let Some(new_token) = refreshed_token(&state, &claims, &proof).await {
             let cookie = format!(
                 "__Host-coderhelm_session={new_token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}"
             );
@@ -224,6 +209,38 @@ pub async fn require_auth(
     }
 
     Ok(response)
+}
+
+/// The sliding refresh of a session: a new token with the member's current
+/// role and the GitHub login their record holds now, read together. A
+/// session used to copy the login it signed in with into every refresh, so a
+/// person who linked or changed their GitHub account later kept a session
+/// that disagreed with their record, and every page reading the session's
+/// login disagreed with For you (which reads the record). The login is read
+/// the way For you reads it (`foryou_link::with_current_github`: a short
+/// budget, and the session's login when the record can't be read). `None`
+/// when the member gets no refresh (removed, or only invited). The refreshed
+/// session keeps how it signed in.
+async fn refreshed_token(
+    state: &AppState,
+    claims: &crate::models::Claims,
+    proof: &jwt::SignInProof,
+) -> Option<String> {
+    let (role, current) = tokio::join!(
+        current_role(state, claims),
+        crate::routes::foryou_link::with_current_github(state, claims),
+    );
+    jwt::create_session_token(
+        &claims.sub,
+        &claims.team_id,
+        &claims.email,
+        &role?,
+        current.github_login.as_deref(),
+        proof,
+        &state.secrets.jwt_secret,
+        SESSION_TTL_SECS,
+    )
+    .ok()
 }
 
 /// A connected app's request, as the person who connected it: the same
@@ -794,5 +811,154 @@ mod tests {
             extract_cookie("other=abc", "__Host-coderhelm_session"),
             None
         );
+    }
+
+    mod refresh {
+        use super::super::refreshed_token;
+        use crate::auth::jwt;
+        use crate::fake_aws;
+        use crate::models::{ApiKeyRef, Claims, SupportView};
+        use serde_json::json;
+
+        const TEAM: &str = "TEAM#lumen";
+
+        fn session(login: Option<&str>) -> Claims {
+            Claims {
+                sub: "USER#rio".into(),
+                team_id: TEAM.into(),
+                email: "rio@example.com".into(),
+                role: "member".into(),
+                github_login: login.map(str::to_string),
+                aud: "coderhelm-dashboard".into(),
+                exp: 0,
+                iat: 0,
+                support_view: None,
+                custom: None,
+                api_key: None,
+                held: false,
+                via_okta: false,
+                okta_sub: None,
+                entra: None,
+            }
+        }
+
+        fn record(store: &fake_aws::Store, login: Option<&str>) {
+            let mut item = vec![
+                ("pk", json!(TEAM)),
+                ("sk", json!("USER#rio")),
+                ("role", json!("admin")),
+            ];
+            if let Some(l) = login {
+                item.push(("github_login", json!(l)));
+            }
+            store.put("users", &item);
+        }
+
+        fn read(token: &str, state: &crate::AppState) -> Claims {
+            jwt::validate_token(token, &state.secrets.jwt_secret).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_refresh_carries_the_login_the_record_holds_now() {
+            let f = fake_aws::start().await;
+            let s = fake_aws::state(&f.url);
+            record(&f.store, Some("rio-new"));
+            let token = refreshed_token(&s, &session(Some("rio-old")), &Default::default())
+                .await
+                .expect("a member on the team is refreshed");
+            let got = read(&token, &s);
+            assert_eq!(got.github_login.as_deref(), Some("rio-new"));
+            assert_eq!(got.role, "admin");
+
+            // Linked since sign-in: the refresh brings the login in.
+            let token = refreshed_token(&s, &session(None), &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(read(&token, &s).github_login.as_deref(), Some("rio-new"));
+
+            // Unlinked since sign-in: the refresh drops it.
+            record(&f.store, None);
+            let token = refreshed_token(&s, &session(Some("rio-old")), &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(read(&token, &s).github_login, None);
+        }
+
+        #[tokio::test]
+        async fn a_record_read_past_its_budget_keeps_the_sessions_login() {
+            let f = fake_aws::start().await;
+            let s = fake_aws::state(&f.url);
+            record(&f.store, Some("rio-new"));
+            // Every read answers after the login's budget: the role still
+            // comes back, the login is the session's.
+            f.store.hold_calls(1_800);
+            let token = refreshed_token(&s, &session(Some("rio-old")), &Default::default())
+                .await
+                .expect("the role was read, so the session is refreshed");
+            let got = read(&token, &s);
+            assert_eq!(got.github_login.as_deref(), Some("rio-old"));
+            assert_eq!(got.role, "admin");
+        }
+
+        #[tokio::test]
+        async fn a_failed_record_read_refreshes_nothing() {
+            let f = fake_aws::start().await;
+            let s = fake_aws::state(&f.url);
+            record(&f.store, Some("rio-new"));
+            f.store.fail_reads("users", TEAM);
+            assert!(
+                refreshed_token(&s, &session(Some("rio-old")), &Default::default())
+                    .await
+                    .is_none(),
+                "no role read, no refresh (as before): the session runs out"
+            );
+        }
+
+        #[tokio::test]
+        async fn support_view_and_api_key_claims_keep_their_login() {
+            let f = fake_aws::start().await;
+            let s = fake_aws::state(&f.url);
+            record(&f.store, Some("rio-new"));
+            let mut viewing = session(Some("rio-old"));
+            viewing.support_view = Some(SupportView {
+                team_id: TEAM.into(),
+                until: 0,
+                grant_id: "grant-1".into(),
+                admin_sub: "USER#staff".into(),
+                admin_email: "staff@example.com".into(),
+            });
+            let mut keyed = session(Some("rio-old"));
+            keyed.api_key = Some(ApiKeyRef {
+                id: "key-1".into(),
+                name: "build bot".into(),
+                scopes: vec![],
+                rate_limit_per_minute: 60,
+                expires_at: None,
+                created_by: "USER#rio".into(),
+            });
+            for c in [viewing, keyed] {
+                let got = crate::routes::foryou_link::with_current_github(&s, &c).await;
+                assert_eq!(got.github_login.as_deref(), Some("rio-old"));
+            }
+        }
+
+        /// A support view is answered before the refresh is reached, and an
+        /// API key takes its own path, which never refreshes.
+        #[test]
+        fn only_a_sessions_own_requests_are_refreshed() {
+            let src = include_str!("auth.rs");
+            let body = |name: &str| {
+                let from = src.find(name).unwrap();
+                let to = src[from..].find("\n}\n").unwrap();
+                &src[from..from + to]
+            };
+            let main = body("pub async fn require_auth(");
+            let view = main.find("support_access::view_claims").unwrap();
+            let refresh = main.find("refreshed_token(").unwrap();
+            assert!(view < refresh);
+            assert!(main[view..refresh].contains("return Ok(hide_in_answer(response).await);"));
+            assert!(!body("async fn api_key_request(").contains("refreshed_token("));
+            assert!(!body("async fn app_request(").contains("refreshed_token("));
+        }
     }
 }

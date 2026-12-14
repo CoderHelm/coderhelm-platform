@@ -478,6 +478,9 @@ async fn route(
         }
     };
     d.target = team_id.clone();
+    // Which GitHub account the team uses, for the hosted Free plan's
+    // counters (hosted only; once per instance).
+    super::plan_gate::note_account(&team_id, payload).await;
     let team_id = team_id.as_str();
     let delivery_id = d.external_id.clone();
     let r = dispatch(
@@ -2211,24 +2214,32 @@ async fn handle_pull_request(
     // A Tests setup pull request: record it and check the workflow again.
     super::tests_setup::on_pr_closed(state, payload, installation_id, team_id, merged).await;
 
-    // A stopped auto-merge has no loop running to see the PR close: record it
-    // here (any PR, not only CoderHelm's).
+    // The PR's merge gate, whatever it waited on, records the close here
+    // (any PR, not only CoderHelm's). Only a gate polling CI reads the PR
+    // again on its own; one waiting on approvals, a failing check, a stop
+    // or a conflict has nothing left that wakes it once a person or the
+    // merge queue merges, so it stayed "waiting" with auto-merge armed.
     {
         let repo = &payload["repository"];
         let pr_number = payload["pull_request"]["number"].as_u64().unwrap_or(0);
         if pr_number != 0 {
-            if let Err(e) = merge_gate::finish_stopped(
-                &state.dynamo,
-                &state.config.settings_table_name,
-                team_id,
-                repo["owner"]["login"].as_str().unwrap_or(""),
-                repo["name"].as_str().unwrap_or(""),
-                pr_number,
-                merged,
-            )
-            .await
+            if let Some((gate_merged, merged_by)) =
+                merge_gate::closed_outcome(&payload["pull_request"])
             {
-                warn!(pr_number, error = %e, "Could not record a stopped auto-merge's PR as closed");
+                if let Err(e) = merge_gate::finish_closed(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    team_id,
+                    repo["owner"]["login"].as_str().unwrap_or(""),
+                    repo["name"].as_str().unwrap_or(""),
+                    pr_number,
+                    gate_merged,
+                    &merged_by,
+                )
+                .await
+                {
+                    warn!(pr_number, error = %e, "Could not record the merge gate's PR as closed");
+                }
             }
             // Merged with CoderHelm's request for changes on it: the flagged
             // lines left as they were, or fixed first (the outcome log),
@@ -5103,6 +5114,12 @@ pub(crate) async fn send_review_job(
     head: &str,
     delay_secs: i32,
 ) -> Result<StatusCode, StatusCode> {
+    // The hosted Free plan decides first, before anything shows on the
+    // commit (always "go" on a self-hosted install and until billing is
+    // enforced).
+    if super::plan_gate::review_skipped(state, &message, head).await {
+        return Ok(StatusCode::OK);
+    }
     if let Some(mut ack) = message.ack.take() {
         acknowledge(
             state,
@@ -5174,7 +5191,7 @@ const REVIEW_CHECK_BUDGET_SECS: u64 = 6;
 
 /// The head of the job's PR; empty when it can't be read (no check then, the
 /// worker opens one when it has the head).
-async fn pr_head(state: &AppState, token: &str, m: &ReviewMessage) -> String {
+pub(crate) async fn pr_head(state: &AppState, token: &str, m: &ReviewMessage) -> String {
     let url = format!(
         "https://api.github.com/repos/{}/{}/pulls/{}",
         m.repo_owner, m.repo_name, m.pr_number
@@ -5275,7 +5292,7 @@ impl<'a> ReviewCheckSpot<'a> {
 /// The check-run calls with the installation's token (a hybrid install's
 /// comes from CoderHelm's broker, as every other GitHub call's does). `None`
 /// when no token could be had: the review goes on without its check.
-async fn review_check_calls(
+pub(crate) async fn review_check_calls(
     state: &AppState,
     installation_id: u64,
 ) -> Option<common::review_check::TokenCalls<'_>> {
@@ -5693,7 +5710,7 @@ fn attr_n(val: impl std::fmt::Display) -> aws_sdk_dynamodb::types::AttributeValu
 pub fn limit_reason(hit: &common::token_limits::LimitUse) -> String {
     use common::token_limits::{short_tokens, LimitKind};
     let settings = format!(
-        "[Token limit settings]({}/settings/budget)",
+        "[Token limits]({}/settings/budget)",
         common::public_urls::app_url_from_env()
     );
     match hit.kind {

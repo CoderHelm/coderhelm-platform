@@ -8,7 +8,7 @@
 //!   DynamoDB so the limits hold across instances
 //!   ([`PER_ADDRESS_PER_HOUR`], [`ALL_PER_HOUR`]);
 //! - each new team starts with a monthly token limit ([`default_limits`]),
-//!   which its admins can change in Settings, Token limit.
+//!   which its admins can change in Settings, Token limits.
 //!
 //! Self-hosted installs never come here: they're invite-only
 //! (`sign_in::applies`).

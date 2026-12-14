@@ -1,7 +1,7 @@
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::models::Claims;
 use crate::AppState;
@@ -20,8 +20,29 @@ use common::mcp_catalog::CATALOG;
 
 // ── Handlers ────────────────────────────────────────────────────────
 
+/// The metadata key the catalog's own hash is kept under on the object.
+const CATALOG_HASH_META: &str = "catalog-md5";
+
+/// Pure: whether the object in S3 already holds this catalog. Its hash is
+/// read from the object's own metadata, written with it: the bucket is
+/// encrypted with a KMS key, so an object's ETag is never the MD5 of its
+/// content and can't say whether the content changed. (Comparing the ETag
+/// made every gateway cold start write the catalog again, a new version of
+/// the object each time, and a release's burst of cold starts wrote it all
+/// at once.)
+pub(crate) fn catalog_unchanged(
+    metadata: Option<&std::collections::HashMap<String, String>>,
+    local_md5: &str,
+) -> bool {
+    metadata
+        .and_then(|m| m.get(CATALOG_HASH_META))
+        .is_some_and(|h| h == local_md5)
+}
+
 /// Sync the plugin catalog JSON to S3 so other Lambdas can load it.
-/// Only writes if the content has changed (compares MD5 with existing ETag).
+/// Only writes if the content has changed (the hash kept on the object).
+/// Best effort on cold start: the next cold start writes what this one
+/// couldn't, so a failure is a warning with what S3 said.
 pub async fn sync_catalog_to_s3(state: &AppState) {
     let catalog_json = match serde_json::to_vec(&json!({ "plugins": CATALOG })) {
         Ok(v) => v,
@@ -34,15 +55,11 @@ pub async fn sync_catalog_to_s3(state: &AppState) {
     let bucket = &state.config.bucket_name;
     let key = "config/mcp-catalog.json";
 
-    // Check if the existing object matches — skip write if unchanged
     let local_md5 = format!("{:x}", md5::compute(&catalog_json));
     if let Ok(head) = state.s3.head_object().bucket(bucket).key(key).send().await {
-        if let Some(etag) = head.e_tag() {
-            let etag_clean = etag.trim_matches('"');
-            if etag_clean == local_md5 {
-                info!("Plugin catalog unchanged, skipping S3 sync");
-                return;
-            }
+        if catalog_unchanged(head.metadata(), &local_md5) {
+            info!("Plugin catalog unchanged, skipping S3 sync");
+            return;
         }
     }
 
@@ -53,10 +70,14 @@ pub async fn sync_catalog_to_s3(state: &AppState) {
         .key(key)
         .body(catalog_json.into())
         .content_type("application/json")
+        .metadata(CATALOG_HASH_META, &local_md5)
         .send()
         .await
     {
-        error!("Failed to sync plugin catalog to S3: {e}");
+        warn!(
+            error = %aws_sdk_s3::error::DisplayErrorContext(&e),
+            "Plugin catalog not synced to S3 on this cold start; the next one writes it"
+        );
     } else {
         info!("Plugin catalog synced to s3://{bucket}/{key}");
     }
@@ -583,6 +604,24 @@ async fn record_test(state: &AppState, team_id: &str, plugin_id: &str, ok: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bucket is KMS-encrypted: the object's ETag is never the content's
+    /// MD5. The catalog is the same when the hash written with it matches,
+    /// whatever the ETag says, so a cold start doesn't write it again.
+    #[test]
+    fn the_catalog_is_unchanged_by_its_own_hash_not_the_etag() {
+        let md5 = format!("{:x}", md5::compute(b"{\"plugins\":[]}"));
+        let kept = std::collections::HashMap::from([(CATALOG_HASH_META.to_string(), md5.clone())]);
+        assert!(catalog_unchanged(Some(&kept), &md5));
+        let older = std::collections::HashMap::from([(
+            CATALOG_HASH_META.to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        )]);
+        assert!(!catalog_unchanged(Some(&older), &md5));
+        // Written before the hash was kept: written once more, with it.
+        assert!(!catalog_unchanged(Some(&Default::default()), &md5));
+        assert!(!catalog_unchanged(None, &md5));
+    }
 
     #[test]
     fn a_plugin_summary_never_carries_credentials() {

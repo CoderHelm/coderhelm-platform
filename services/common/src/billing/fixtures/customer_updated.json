@@ -1,0 +1,44 @@
+{
+  "id": "evt_TEST_0021",
+  "object": "event",
+  "type": "customer.updated",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "cus_TEST_ACME",
+      "object": "customer",
+      "email": "ap@example.com",
+      "name": "Acme",
+      "address": {
+        "line1": "1 Example St",
+        "city": "New York",
+        "state": "NY",
+        "postal_code": "10001",
+        "country": "US"
+      },
+      "invoice_settings": {
+        "default_payment_method": {
+          "id": "pm_TEST_VISA",
+          "object": "payment_method",
+          "customer": "cus_TEST_ACME",
+          "card": {
+            "brand": "visa",
+            "last4": "4242",
+            "exp_month": 1,
+            "exp_year": 2028,
+            "wallet": null
+          }
+        }
+      },
+      "metadata": {
+        "team_id": "TEAM#acme"
+      },
+      "tax_ids": {
+        "object": "list",
+        "data": []
+      }
+    }
+  }
+}

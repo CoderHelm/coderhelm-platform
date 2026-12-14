@@ -90,8 +90,11 @@ fn waiting(i: &Inputs) -> Option<String> {
         ),
         "reviewing" => format!("Waiting on: CoderHelm's review of the head of {n}."),
         "fixing_review" => format!("Waiting on: CoderHelm's fix round for its review of {n}."),
+        // No round runs (the standing says "fixing_review" while one does):
+        // never promise one.
         "review_changes_requested" => format!(
-            "Waiting on: CoderHelm's next fix round for the changes its review asked for on {n}."
+            "Waiting on: CoderHelm's review notes on {n} to be read by its reviewer (no fix \
+             round runs on them)."
         ),
         "checks_running" => format!("Waiting on: the checks still running on {n}."),
         "checks_failing" => format!("Waiting on: CoderHelm's fix for the failing checks on {n}."),
@@ -425,6 +428,7 @@ mod tests {
             "{l}"
         );
         assert!(l.starts_with("Waiting on: CoderHelm"), "{l}");
+        assert!(!l.contains("next fix round"), "{l}");
     }
 
     #[test]

@@ -10,7 +10,8 @@
 //!   the oldest; a file only old ([`Due::Age`]) is regenerated only if its
 //!   default branch has commits since it was written;
 //! - a file someone saved by hand is marked out of date, never replaced;
-//! - a team over its monthly token limit is skipped;
+//! - a team over its monthly token limit is skipped, and so is a team with
+//!   no model key (nothing to write with until a person adds one);
 //! - each regeneration takes the repository's claim for 24 hours
 //!   ([`common::agent_file::sweep_claim_sk`]) before it is queued, so two
 //!   workers, or two ticks, never queue the same repository twice; at most
@@ -28,7 +29,7 @@ use chrono::{DateTime, Utc};
 use common::agent_file::{self as af, Due, Reason, Record, PER_TEAM_PER_TICK};
 use tracing::{info, warn};
 
-use crate::agent::provider::ModelProvider;
+use crate::agent::provider::{ModelProvider, NoModelKey};
 use crate::clients::github::GitHubClient;
 use crate::models::{OnboardMessage, OnboardRepo, TokenUsage, WorkerMessage};
 use crate::WorkerState;
@@ -51,6 +52,8 @@ pub trait Env: Send + Sync {
     async fn enabled(&self, team: &str) -> HashMap<String, String>;
     /// Why the team is over its token limit, if it is.
     async fn over_budget(&self, team: &str) -> Option<String>;
+    /// Whether the team has a model key to write with.
+    async fn has_model_key(&self, team: &str) -> bool;
     async fn installation(&self, team: &str) -> Option<u64>;
     /// Takes a claim; true only when this caller won it.
     async fn claim(&self, team: &str, sk: &str, ttl_secs: u64) -> bool;
@@ -71,6 +74,8 @@ pub struct Report {
     pub queued: usize,
     pub marked_out_of_date: usize,
     pub skipped_budget: usize,
+    /// Teams skipped for want of a model key.
+    pub skipped_no_model_key: usize,
     pub held: usize,
 }
 
@@ -192,6 +197,15 @@ async fn sweep_team(env: &dyn Env, team: &str, now: DateTime<Utc>, report: &mut 
                 report.skipped_budget += 1;
                 return;
             }
+            if !env.has_model_key(team).await {
+                info!(
+                    team_id = team,
+                    state = NoModelKey::STATE,
+                    "Agent file sweep: team has no model key"
+                );
+                report.skipped_no_model_key += 1;
+                return;
+            }
         }
         let Some(id) = *iid.get_or_insert(env.installation(team).await) else {
             return;
@@ -281,6 +295,16 @@ pub async fn regenerate(
     usage: &mut TokenUsage,
 ) -> Result<(), Error> {
     let table = &state.config.settings_table_name;
+    // Nothing is written without a model key: a team that removed its key
+    // after this was queued skips, with no error (a person adds the key).
+    let provider = match ModelProvider::load_for_team(&state.dynamo, table, &msg.team_id).await {
+        Ok(p) => p,
+        Err(e) if NoModelKey::of(&*e).is_some() => {
+            info!(team_id = %msg.team_id, state = NoModelKey::STATE, "Agent file regeneration skipped: no model key");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let queued_at = DateTime::parse_from_rfc3339(&msg.queued_at)
         .ok()
         .map(|t| t.with_timezone(&Utc));
@@ -298,40 +322,38 @@ pub async fn regenerate(
         let over = super::check_budget_exceeded(state, &msg.team_id)
             .await
             .is_some();
-        let result =
-            match run_decision(record.as_ref(), queued_at, over) {
-                RunDecision::Skip(why) => {
-                    info!(repo = %full, why, "Agent file regeneration skipped");
-                    if over {
-                        // Let a later sweep try again once the limit allows.
-                        common::claim::release(
-                            &state.dynamo,
-                            table,
-                            &msg.team_id,
-                            &af::sweep_claim_sk(&full),
-                        )
-                        .await;
-                    }
-                    Ok(())
+        let result = match run_decision(record.as_ref(), queued_at, over) {
+            RunDecision::Skip(why) => {
+                info!(repo = %full, why, "Agent file regeneration skipped");
+                if over {
+                    // Let a later sweep try again once the limit allows.
+                    common::claim::release(
+                        &state.dynamo,
+                        table,
+                        &msg.team_id,
+                        &af::sweep_claim_sk(&full),
+                    )
+                    .await;
                 }
-                RunDecision::OutOfDate => {
-                    af::mark_out_of_date(&state.dynamo, table, &msg.team_id, &full, &msg.changed)
-                        .await
-                        .map_err(Error::from)
-                }
-                RunDecision::Generate => regenerate_one(state, &msg, repo, reason, usage)
+                Ok(())
+            }
+            RunDecision::OutOfDate => {
+                af::mark_out_of_date(&state.dynamo, table, &msg.team_id, &full, &msg.changed)
                     .await
-                    .map(|_| {
-                        wrote = true;
-                    }),
-            };
+                    .map_err(Error::from)
+            }
+            RunDecision::Generate => regenerate_one(state, &msg, repo, reason, &provider, usage)
+                .await
+                .map(|_| {
+                    wrote = true;
+                }),
+        };
         common::claim::release(&state.dynamo, table, &msg.team_id, &lease).await;
         if let Err(e) = result {
             warn!(repo = %full, error = %e, "Agent file regeneration failed");
         }
     }
     if wrote {
-        let provider = ModelProvider::load_for_team(&state.dynamo, table, &msg.team_id).await?;
         super::onboard::refresh_global(state, &msg.team_id, &provider, usage).await;
     }
     Ok(())
@@ -342,10 +364,9 @@ async fn regenerate_one(
     msg: &OnboardMessage,
     repo: &OnboardRepo,
     reason: Reason,
+    provider: &ModelProvider,
     usage: &mut TokenUsage,
 ) -> Result<(), Error> {
-    let table = &state.config.settings_table_name;
-    let provider = ModelProvider::load_for_team(&state.dynamo, table, &msg.team_id).await?;
     let github = GitHubClient::new(
         &state.secrets.github_app_id,
         &state.secrets.github_private_key,
@@ -367,7 +388,7 @@ async fn regenerate_one(
     .await;
     let started = Utc::now();
     let (content, top_dirs) =
-        super::onboard::generate_agents_md(&github, &repo, &global, &own, &provider, usage).await?;
+        super::onboard::generate_agents_md(&github, &repo, &global, &own, provider, usage).await?;
     super::onboard::store_agents_md(
         state,
         &msg.team_id,
@@ -498,6 +519,14 @@ impl Env for Live<'_> {
 
     async fn over_budget(&self, team: &str) -> Option<String> {
         super::check_budget_exceeded(self.state, team).await
+    }
+
+    async fn has_model_key(&self, team: &str) -> bool {
+        let s = self.state;
+        match ModelProvider::load_for_team(&s.dynamo, &s.config.settings_table_name, team).await {
+            Ok(_) => true,
+            Err(e) => NoModelKey::of(&*e).is_none(),
+        }
     }
 
     async fn installation(&self, team: &str) -> Option<u64> {
@@ -654,6 +683,7 @@ mod tests {
         records: Vec<Record>,
         enabled: Vec<&'static str>,
         over_budget: bool,
+        model_key: bool,
         newest: Option<DateTime<Utc>>,
         dirs_now: Vec<String>,
         queued: Mutex<Vec<OnboardMessage>>,
@@ -669,6 +699,7 @@ mod tests {
                 records,
                 enabled: vec!["acme/web", "acme/api", "acme/app", "acme/cli", "acme/docs"],
                 over_budget: false,
+                model_key: true,
                 newest: Some(t("2026-11-01T00:00:00Z")),
                 dirs_now: vec!["src".into()],
                 queued: Mutex::default(),
@@ -704,6 +735,9 @@ mod tests {
         async fn over_budget(&self, _: &str) -> Option<String> {
             self.over_budget
                 .then(|| "Monthly token limit exceeded".to_string())
+        }
+        async fn has_model_key(&self, _: &str) -> bool {
+            self.model_key
         }
         async fn installation(&self, _: &str) -> Option<u64> {
             Some(7)
@@ -917,6 +951,30 @@ mod tests {
             run_decision(Some(&rec("acme/web", "2026-11-01T00:00:00Z")), None, true),
             RunDecision::Skip("the team is over its token limit")
         );
+    }
+
+    /// A team with no model key has nothing to write its agent files with:
+    /// the sweep skips it (no message queued, so no regeneration that fails
+    /// with "no model provider configured"), and no claim is spent, so the
+    /// first sweep after a person adds the key queues the file.
+    #[tokio::test]
+    async fn teams_without_a_model_key_are_skipped() {
+        let shared = Shared::default();
+        let mut env = Fake::new(
+            &shared,
+            vec![stale(
+                "acme/web",
+                "2026-11-01T00:00:00Z",
+                "2026-11-10T11:00:00Z",
+                "Cargo.toml",
+            )],
+        );
+        env.model_key = false;
+        let r = sweep_with(&env, t(NOW)).await;
+        assert_eq!((r.queued, r.skipped_no_model_key), (0, 1));
+        assert!(env.queued_repos().is_empty());
+        env.model_key = true;
+        assert_eq!(sweep_with(&env, t(NOW)).await.queued, 1);
     }
 
     #[tokio::test]

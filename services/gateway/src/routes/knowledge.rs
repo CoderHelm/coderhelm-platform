@@ -512,7 +512,7 @@ async fn check_mcp(
     if !kb::valid_id(id) {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Pick the search tool's server from Connected apps.",
+            "Pick the search tool's server from Settings, Integrations, MCP servers.",
         ));
     }
     if let Some(same) = existing.iter().find(|b| {

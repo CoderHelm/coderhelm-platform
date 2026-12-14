@@ -155,6 +155,12 @@ const INBOUND: &[(&str, &str, &str, &str)] = &[
         "the same OIDC repository id match",
     ),
     (
+        "routes::billing::webhook::handle",
+        "common/src/billing/webhook.rs",
+        "store::team_for_customer(self.table.as_ref(), &c)",
+        "Stripe's signature; the team whose billing row owns the event's Stripe customer (gsi1), and metadata only when that team's row names the same customer",
+    ),
+    (
         "routes::hybrid_install::intake",
         "gateway/src/routes/hybrid_install.rs",
         "only_team(&state)",
@@ -335,6 +341,7 @@ fn the_events_table_is_only_reached_through_run_events() {
 /// Every process-wide map or cache, and what keeps one team out of
 /// another's entries. A new one fails until it is listed with its key.
 const CACHES: &[(&str, &str)] = &[
+    ("common/src/billing/counter.rs::SEEN", "team id plus GitHub account id; only whether that pair's link was written"),
     ("common/src/agent_policy/registry.rs::REGISTERED", "tool registrations by provider; no team data"),
     ("common/src/github_grants.rs::KNOWN", "installation id"),
     ("worker/src/agent/reach.rs::CACHE", "team id; holds that team's own installation token and repository list"),
@@ -402,6 +409,8 @@ const CACHES: &[(&str, &str)] = &[
         "gateway/src/routes/course_map_kept.rs::S",
         "team id from the signed-in claims: one slot per team holds only that team's own map",
     ),
+    ("common/src/billing/entitlements.rs::C", "team id; holds only that team's own plan, limits and usage"),
+    ("common/src/billing/routes/ctx.rs::CACHE", "Stripe Price id; holds only the public price of a plan, the same for every team"),
     ("worker/src/passes/run_guard.rs::REENTRY", "run id (a ULID)"),
     ("worker/src/passes/stop_gate.rs::DIAGNOSES", "run id (a ULID)"),
 ];

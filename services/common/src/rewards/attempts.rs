@@ -148,7 +148,9 @@ pub fn decide(
         return Decision::Single("no budget to split");
     }
     if !pays(lighter, stronger) {
-        return Decision::Single("the record does not show two attempts paying per dollar");
+        return Decision::Single(
+            "the record does not show two attempts doing better for the tokens they use",
+        );
     }
     match split(earned_tokens, caps) {
         Some(each_tokens) => Decision::Two { each_tokens },
@@ -288,7 +290,9 @@ mod tests {
                 900_000,
                 &open
             ),
-            Decision::Single("the record does not show two attempts paying per dollar")
+            Decision::Single(
+                "the record does not show two attempts doing better for the tokens they use"
+            )
         );
         // Strong evidence: the lighter model returns far more per dollar.
         let light = stats(30, 1.0, 1.0);

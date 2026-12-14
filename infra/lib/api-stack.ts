@@ -39,7 +39,7 @@ interface ApiStackProps extends cdk.StackProps {
   settingsTable: dynamodb.TableV2;
   secretsKey: kms.Key;
   infraTable: dynamodb.TableV2;
-  billingTable: dynamodb.TableV2; // Retained — cross-stack ref still needed for CF migration
+  billingTable: dynamodb.TableV2;
   bannersTable: dynamodb.TableV2;
   mcpConfigsTable: dynamodb.TableV2;
   awsInsightsTable: dynamodb.TableV2;
@@ -593,6 +593,22 @@ export class ApiStack extends cdk.Stack {
       ],
     });
 
+    // The daily billing sweep (common::billing::sweep): reconciles stale and
+    // unpaid teams and runs the time-based steps Stripe sends no event for.
+    // On a self-hosted install the worker finds no Stripe config and stops.
+    new events.Rule(this, "BillingSweepSchedule", {
+      ruleName: `${prefix}-billing-sweep`,
+      description: "Billing: reconcile teams and run day-based steps (daily)",
+      schedule: events.Schedule.cron({ minute: "0", hour: "6" }),
+      targets: [
+        new targets.SqsQueue(this.ticketQueue, {
+          message: events.RuleTargetInput.fromObject({
+            type: "billing_sweep",
+          }),
+        }),
+      ],
+    });
+
     // --- Secrets ---
 
     const secrets = secretsmanager.Secret.fromSecretNameV2(
@@ -639,7 +655,7 @@ export class ApiStack extends cdk.Stack {
         TESTS_TABLE_NAME: props.testsTable.tableName,
         MCP_CONFIGS_TABLE_NAME: props.mcpConfigsTable.tableName,
         INFRA_TABLE_NAME: props.infraTable.tableName,
-        BILLING_TABLE_NAME: props.billingTable.tableName, // Retained for CF migration
+        BILLING_TABLE_NAME: props.billingTable.tableName,
         BANNERS_TABLE_NAME: props.bannersTable.tableName,
         BUCKET_NAME: props.bucket.bucketName,
         WAITLIST_TABLE_NAME: props.waitlistTable.tableName,
@@ -721,7 +737,7 @@ export class ApiStack extends cdk.Stack {
     props.awsInsightsTable.grantReadWriteData(this.gatewayFunction);
     props.testsTable.grantReadWriteData(this.gatewayFunction);
     props.infraTable.grantReadWriteData(this.gatewayFunction);
-    props.billingTable.grantReadWriteData(this.gatewayFunction); // Retained for CF migration
+    props.billingTable.grantReadWriteData(this.gatewayFunction);
     props.bannersTable.grantReadData(this.gatewayFunction);
     props.mcpConfigsTable.grantReadWriteData(this.gatewayFunction);
     props.waitlistTable.grantReadWriteData(this.gatewayFunction);
@@ -938,6 +954,14 @@ export class ApiStack extends cdk.Stack {
     // Alert intake: an SNS HTTPS subscription (messages verified by signature)
     httpApi.addRoutes({
       path: "/webhooks/alerts/sns",
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: lambdaIntegration,
+    });
+
+    // Stripe's billing events (verified by the Stripe-Signature header; the
+    // gateway answers 404 on a self-hosted install).
+    httpApi.addRoutes({
+      path: "/webhooks/stripe",
       methods: [apigatewayv2.HttpMethod.POST],
       integration: lambdaIntegration,
     });

@@ -59,7 +59,7 @@ const REFUSED: &str = "Implement failed: Monthly new tokens limit reached (40.3M
 /// The words an older release stored on a run it stopped this way.
 const OLD_STOP: &str = "CoderHelm met an error it doesn't know how to repair, and stopped \
     without trying again: Monthly new tokens limit reached (40.3M of 40M). New model calls are \
-    stopped until the month turns or an admin raises the limit in Settings, Token Limit.";
+    stopped until the month turns or an admin raises the limit in Settings, Token limits.";
 
 fn at(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)

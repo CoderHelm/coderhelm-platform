@@ -976,6 +976,7 @@ impl LiveJob {
             team_id,
             &self.id,
             common::usage::take_spend_tally(),
+            common::usage::take_token_tally(),
         )
         .await;
     }
@@ -4297,6 +4298,19 @@ async fn run_once(
             findings.retain(|x| x.title != f.title || x.file != f.file);
             findings.push(f);
         }
+        // Data hidden in the wrong place: a filter on one page of fetched
+        // results, a record the ticket names hidden by a pattern instead of
+        // its ID, a website filter for a problem the plan puts upstream
+        // (`common::source_rules`).
+        for f in super::review_rules::source_findings(
+            &diff_files(&compare),
+            &format!("{ticket_context}\n{pr_body}"),
+            &plan_context,
+        ) {
+            info!(pr = msg.pr_number, file = %f.file, title = %f.title, blocks = f.note_only.is_none(), "Data hidden in the wrong place");
+            findings.retain(|x| x.title != f.title || x.file != f.file);
+            findings.push(f);
+        }
         // Each acceptance line the reviewer calls unmet: a block by rule
         // with the diff line that shows it, a note without.
         let acceptance = super::review_acceptance::findings_for(
@@ -4652,6 +4666,27 @@ async fn run_once(
         );
     }
     let unconfirmed = review_agent::unconfirmed_external_facts(pr_body, &output.unconfirmed_facts);
+    // Earlier threads hold only while this review finds something that
+    // holds: an approving review with nothing blocking and no failed check
+    // never requests changes on an earlier thread alone (a required rule's
+    // thread still holds).
+    let threads_hold = super::review_policy::earlier_threads_hold(
+        &output.verdict,
+        findings.iter().filter(|f| f.holds_merge()).count(),
+        verify_failed,
+    );
+    if !threads_hold && !prior_threads.is_empty() {
+        info!(pr = msg.pr_number, "The review approves with nothing blocking: its earlier open threads are notes, not a hold");
+    }
+    let still_open_holding = if threads_hold {
+        still_open_holding
+    } else {
+        prior_threads
+            .iter()
+            .filter(|t| !fixed_threads.iter().any(|f| f.id == t.id))
+            .filter(|t| super::review_policy::earlier_thread_holds(&t.body, false))
+            .count()
+    };
     let verdict: &'static str =
         review_agent::decide_verdict(&findings, still_open_holding, &unconfirmed, verify_failed);
     // Rule 2: a repeat review on an identical fingerprint doesn't flip on model
@@ -4718,7 +4753,7 @@ async fn run_once(
         for t in prior_threads
             .iter()
             .filter(|t| !fixed_threads.iter().any(|f| f.id == t.id))
-            .filter(|t| review_agent::thread_holds_merge(&t.body))
+            .filter(|t| super::review_policy::earlier_thread_holds(&t.body, threads_hold))
         {
             let line = super::own_review::thread_line(&t.path, t.line, &t.body);
             if !own_open.contains(&line) {
@@ -4738,7 +4773,7 @@ async fn run_once(
     let open_holding: Vec<(String, u64, String)> = prior_threads
         .iter()
         .filter(|t| !fixed_threads.iter().any(|f| f.id == t.id))
-        .filter(|t| review_agent::thread_holds_merge(&t.body))
+        .filter(|t| super::review_policy::earlier_thread_holds(&t.body, threads_hold))
         .filter(|t| {
             !settled_by_run.iter().any(|s| {
                 super::own_review_ledger::same_finding(

@@ -279,7 +279,7 @@ def limit_reason(limits_item, month_item, env_counts_cache=None):
     for label, mx, used in checks:
         if mx > 0 and used >= mx:
             return (f"Monthly {label} limit reached ({used} of {mx}). New model calls are "
-                    "stopped until the month turns or an admin raises the limit in Settings, Token Limit.")
+                    "stopped until the month turns or an admin raises the limit in Settings, Token limits.")
     return None
 
 

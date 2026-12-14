@@ -120,9 +120,19 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
   "prefs": {"layout": {"order": [], "rail": [], "hidden": [], "landing": ""}, "muted_kinds": []},
   "synced_at": "...",
   "decisions_read": {"plans": true, "security": true},
-  "sources": [{"name": "Jira", "read": "ok|failed|off|old", "detail": ""}]
+  "sources": [{"name": "Jira", "read": "ok|failed|off|old", "detail": ""}],
+  "next": {"item": NeedItem, "more": [NeedItem], "group": "answer|unblock|fix|reviews|security", "group_title": "Answer CoderHelm", "why": "First because CoderHelm has stopped until you answer"},
+  "groups": [
+    {"key": "yours", "title": "Yours now", "count": 7, "items": [{"item": NeedItem, "more": [], "group": "fix", "group_title": "Finish your pull requests"}], "bundles": [{"id": "security", "count": 12, "title": "12 security findings to decide", "action": {"label": "Open Security", "href": "/security"}, "since": "...", "keys": ["security:..."]}]},
+    {"key": "waiting", "title": "Waiting on others", "count": 3, "summaries": [WaitingSummary], "items": [Waiting]},
+    {"key": "working", "title": "With CoderHelm", "count": 2, "lead": "...", "items": [{"kind": "run", "work": Work}, {"kind": "pr", "item": Waiting}]}
+  ],
+  "counts": {"needs": 8, "waiting": 3, "working": 2, "status": "8 things need you · 3 wait on others · 2 with CoderHelm."},
+  "folded": [{"key": "sprint|suggested|later|unowned", "title": "Your sprint", "summary": "4 open · CoderHelm can take 2 · Sprint 24, 6 working days left", "count": 2}]
 }
 ```
+
+`next`, `groups`, `counts` and `folded` are the page's order, made by `routes/foryou_turns.rs` from the lists above with Navigator's last kept stuck slice added to `needs.fix`: the one thing to do first and why it is first, then each thing once by whose turn it is (three or more security findings as one bundle that counts once; rows idle for over 30 days folded under `later` as `stale`, never counted), and the counts with the sentence under the title, naming only what isn't zero. A group with nothing in it is left out. The dashboard shows this order and the MCP server's `for_you` tool answers with it in short, so both say the same next thing. See [foryou-speed.md](foryou-speed.md#the-order).
 
 `NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|security|wait|approval|not_requested`), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`, `size {lines, minutes}` (a pull request you are asked to review: its changed lines and about how long they take to read).
 

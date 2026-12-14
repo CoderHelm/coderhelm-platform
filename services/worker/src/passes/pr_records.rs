@@ -163,6 +163,7 @@ async fn reconcile_runs(
         row.run_outcome = outcome.to_string();
         row.stop_reason = reason;
         row.cost_micro_usd = (cost * 1_000_000.0).round() as u64;
+        row.tokens = common::pr_runs::tokens_of_runs(&facts);
         match common::pr_history::put(&state.dynamo, table, team, &row, now).await {
             Ok(()) => n += 1,
             Err(e) => warn!(team_id = %team, error = %e, "Run outcome not written"),
@@ -291,7 +292,10 @@ async fn sync_team(
     // Why GitHub's search left fields out: the first error of each, for the
     // log, so a permission is told from a read too heavy to finish.
     let mut why: std::collections::BTreeMap<String, String> = Default::default();
+    // Organizations whose search GitHub refused for the app's permissions.
+    let mut refused_owners = 0usize;
     for owner in owners.clone() {
+        let mut owner_refused = false;
         let mut seen: HashSet<String> = HashSet::new();
         let mut page_size = 30u32;
         let mut complete = false;
@@ -338,7 +342,15 @@ async fn sync_team(
                     continue;
                 }
                 Err(e) => {
-                    warn!(team_id, owner = %owner, error = %e, "Pull request sync: search failed");
+                    let e = e.to_string();
+                    if pr_record::is_refusal(&e) {
+                        // The app's permission, not a failure: the first
+                        // read says so on the page; nothing to warn about.
+                        info!(team_id, owner = %owner, state = pr_record::NO_PERMISSION, "Pull request sync: GitHub refused the search");
+                        owner_refused = true;
+                    } else {
+                        warn!(team_id, owner = %owner, error = %e, "Pull request sync: search failed");
+                    }
                     break;
                 }
             };
@@ -384,6 +396,11 @@ async fn sync_team(
                 break;
             }
             after = info["endCursor"].as_str().map(str::to_string);
+        }
+        if owner_refused {
+            refused_owners += 1;
+            all_complete = false;
+            continue;
         }
         // Pull requests the search answered as null are read from GitHub's
         // REST list of each repository's open pull requests instead.
@@ -456,6 +473,9 @@ async fn sync_team(
         token_lacks = %lacking_permissions(installation_id).join(","),
         "Pull request sync: team read"
     );
+    if tracking && refused_owners > 0 && refused_owners == owners.len() {
+        end_first_read(state, team_id, pr_record::NO_PERMISSION).await;
+    }
     if tracking && all_complete {
         first.done = true;
         first.repos_read = first.repos_total;
@@ -702,6 +722,17 @@ async fn backfill_owner(
             }
             Err(e) => {
                 let why = e.to_string();
+                if pr_record::is_refusal(&why) {
+                    // The app's permission: asked again in a day, not an
+                    // error (the pull requests page says what to grant).
+                    b.paused_until = now + 86_400;
+                    b.paused_why = pr_record::NO_PERMISSION.into();
+                    info!(
+                        team_id,
+                        owner, "History backfill waits: GitHub refused the search"
+                    );
+                    break;
+                }
                 b.paused_until = now + 3600;
                 b.paused_why = if why.to_ascii_lowercase().contains("rate limit") {
                     "GitHub's rate limit was reached".into()

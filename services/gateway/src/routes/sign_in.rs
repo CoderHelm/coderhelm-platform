@@ -4340,7 +4340,9 @@ mod tests {
         ));
         assert!(before(f, "sign_in::check_session", "note_activity"));
         // The refreshed session keeps its proof.
-        assert!(f.contains("create_session_token") && f.contains("&proof"));
+        assert!(f.contains("refreshed_token(&state, &claims, &proof)"));
+        let refresh = body(mw, "refreshed_token");
+        assert!(refresh.contains("create_session_token") && refresh.contains("proof,"));
         // Read fresh each time: no cache in front of the rule.
         let check = body(include_str!("sign_in.rs"), "check_session");
         assert!(check.contains("team_rule(state, &claims.team_id)"));

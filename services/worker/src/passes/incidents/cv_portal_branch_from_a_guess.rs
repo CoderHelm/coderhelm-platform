@@ -247,9 +247,9 @@ fn a_reformat_is_never_written_and_formatting_goes_back() {
     let new = "    expect((iframe as HTMLIFrameElement).title).toBe(\"Shipping rates\");\n  });\n  it(\"has no compare link\", () => {\n    expect(screen.queryByText(\"Compare carriers\")).toBeNull();\n  });\n";
     let Shaped::Write(kept, n) = g.shape(
         "apps/storefront/src/components/checkout/shipping-frame.test.tsx",
+        None,
         old,
         new,
-        true,
     ) else {
         panic!("the fix's lines are written");
     };
@@ -260,7 +260,7 @@ fn a_reformat_is_never_written_and_formatting_goes_back() {
     let e2e_old = "await expect(\n  page.getByRole(\"heading\")\n).toBeVisible();\n";
     let e2e_new = "await expect(page.getByRole('heading')).toBeVisible();\n";
     assert!(matches!(
-        g.shape("e2e/checkout/shipping.spec.ts", e2e_old, e2e_new, false),
+        g.shape("e2e/checkout/shipping.spec.ts", Some(e2e_old), e2e_old, e2e_new),
         Shaped::Refused(m) if m.contains("only reformats")
     ));
     // A file only reformatted on the branch goes back after the build.

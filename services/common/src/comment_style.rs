@@ -430,7 +430,39 @@ pub fn render_within(body: &str, markdown: bool, max_lines: usize) -> String {
         out.truncate(max_lines - 1);
         out.push(more_line(markdown).to_string());
     }
-    out.join("\n")
+    shorten_paths(&out.join("\n"))
+}
+
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S+").unwrap());
+
+/// Names past the first two file paths (and past the first workflow file)
+/// by their file name alone, so a note that lists the files it touched
+/// reads as a sentence and keeps the style ([`Problem::PathDump`]) instead
+/// of being held back whole: "Changed `api/a.rs`, `api/b.rs` and
+/// `web/c.ts`" is posted as "Changed `api/a.rs`, `api/b.rs` and `c.ts`".
+fn shorten_paths(text: &str) -> String {
+    let (mut paths, mut workflows) = (0usize, 0usize);
+    TOKEN
+        .replace_all(text, |c: &regex::Captures<'_>| {
+            let token = &c[0];
+            if !is_path(token) {
+                return token.to_string();
+            }
+            // The path as written: quotes and brackets off the front,
+            // punctuation off the end (a leading dot is the path's own).
+            let core = token
+                .trim_start_matches(|c: char| "`'\"(".contains(c))
+                .trim_end_matches(|c: char| "`'\"(),;:.".contains(c));
+            let workflow = core.contains(".github/workflows/");
+            paths += 1;
+            workflows += usize::from(workflow);
+            if paths <= 2 && workflows <= 1 {
+                return token.to_string();
+            }
+            let name = core.rsplit('/').next().unwrap_or(core);
+            token.replacen(core, name, 1)
+        })
+        .into_owned()
 }
 
 /// [`render`], then [`lint`]: the text to post, or why it can't be.
@@ -1033,6 +1065,28 @@ mod tests {
     fn nothing_needed_alone_says_nothing() {
         assert_eq!(render("**Needed from you:** Nothing.", true), "");
         assert_eq!(render("**Needed from you:**\n", true), "");
+    }
+
+    /// A note naming the three files it touched was held back whole as a
+    /// style defect ("3 file paths") and never posted. Past the first two,
+    /// files are named by their file name: the note keeps the style and is
+    /// posted.
+    #[test]
+    fn a_note_naming_many_files_is_shortened_not_held_back() {
+        let note = "Fixed the null check in `api/src/orders.rs`, `api/src/cart.rs` and `web/src/checkout.ts`.";
+        let out = clean(note, true).expect("posted");
+        assert_eq!(
+            out,
+            "Fixed the null check in `api/src/orders.rs`, `api/src/cart.rs` and `checkout.ts`."
+        );
+        let two_workflows = "Runs `.github/workflows/ci.yml` then `.github/workflows/deploy.yml`.";
+        assert_eq!(
+            clean(two_workflows, true).expect("posted"),
+            "Runs `.github/workflows/ci.yml` then `deploy.yml`."
+        );
+        // Links are left alone.
+        let link = "See https://example.com/a/b.html and https://example.com/c/d.html and https://example.com/e/f.html";
+        assert_eq!(render(link, true), link);
     }
 
     #[test]

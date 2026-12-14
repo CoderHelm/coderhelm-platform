@@ -684,18 +684,15 @@ fn live_rows(
                 })
             });
             let gate = g.map(|g| {
-                let checklist: Vec<Value> =
-                    common::merge_gate::checklist(&item_str(g, "status_body", ""))
-                        .into_iter()
-                        .map(|c| json!({ "mark": c.mark, "text": c.text }))
-                        .collect();
                 json!({
                     "state": gate_state,
                     "detail": item_str(g, "detail", ""),
                     "head_sha": item_str(g, "head_sha", ""),
                     "armed_at": rfc3339(item_i64(g, "armed_at")),
-                    "checklist": checklist,
+                    "checklist": checklist_json(g),
                     "stopped": stopped_json(g),
+                    "merged_by": item_str(g, "merged_by", ""),
+                    "synced_at": rfc3339(item_i64(g, "synced_at")),
                 })
             });
             // RFC 3339 in UTC from one writer each, so strings order by time.
@@ -763,7 +760,37 @@ pub async fn live_prs(
     )
     .await?;
     let now = chrono::Utc::now().timestamp();
-    Ok(Json(json!({ "prs": live_rows(&live, &gates, now) })))
+    let mut out = json!({ "prs": live_rows(&live, &gates, now) });
+    // When the waiting list was last read against GitHub (the worker's
+    // sweep), "" never: the page says so. A failed read leaves it out, so
+    // the page never says "not checked" of a list that was.
+    match common::merge_gate::team_synced_at(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+    )
+    .await
+    {
+        Ok(at) => out["synced_at"] = json!(rfc3339(at)),
+        Err(e) => warn!(error = %e, "Reviewer live: the last sync time could not be read"),
+    }
+    Ok(Json(out))
+}
+
+/// A gate record's checklist for the dashboard: the gate's own, with its CI
+/// line as the sync last read it when that read is newer than the gate's
+/// own write (`common::merge_gate::checklist_now`).
+fn checklist_json(g: &HashMap<String, AttributeValue>) -> Vec<Value> {
+    let ci = common::merge_gate::ci_now(g);
+    common::merge_gate::checklist_now(
+        &item_str(g, "status_body", ""),
+        &item_str(g, "head_sha", ""),
+        common::merge_gate::last_touched(g),
+        ci.as_ref().map(|(h, at, c)| (h.as_str(), *at, c)),
+    )
+    .into_iter()
+    .map(|c| json!({ "mark": c.mark, "text": c.text }))
+    .collect()
 }
 
 /// A person's stop on a gate record, for the dashboard (null when none).
@@ -857,10 +884,7 @@ fn gate_detail(
     let gate_state = gate.map(|g| item_str(g, "state", "")).unwrap_or_default();
     let st = rl::pr_status(&phase, &gate_state);
     let gate = gate.map(|g| {
-        let checklist: Vec<Value> = common::merge_gate::checklist(&item_str(g, "status_body", ""))
-            .into_iter()
-            .map(|c| json!({ "mark": c.mark, "text": c.text }))
-            .collect();
+        let checklist = checklist_json(g);
         let mut controls: Vec<Value> = common::merge_gate::controls(g)
             .into_iter()
             .map(|c| {
@@ -884,6 +908,8 @@ fn gate_detail(
             "checklist": checklist,
             "stopped": stopped_json(g),
             "controls": controls,
+            "merged_by": item_str(g, "merged_by", ""),
+            "synced_at": rfc3339(item_i64(g, "synced_at")),
         })
     });
     json!({
@@ -1282,6 +1308,10 @@ pub struct ReviewSession {
     /// from before it was kept.
     #[schema(example = 0.84)]
     pub cost_usd: Option<f64>,
+    /// New input plus output tokens of the review's model calls: what the
+    /// session page shows. Null on sessions from before they were kept.
+    #[schema(example = 84000)]
+    pub tokens: Option<u64>,
     /// This session read one part of a large pull request and the review
     /// goes on in a new session; the verdict comes with the last part.
     #[schema(example = false)]
@@ -1402,6 +1432,7 @@ fn session_of(
         review_sk: common::review_session::review_sk_of(item),
         verification: verification_of(item),
         cost_usd: common::review_session::cost_usd_of(item),
+        tokens: common::review_session::tokens_of(item),
         goes_on: common::review_session::goes_on_of(item),
     })
 }
@@ -1863,6 +1894,7 @@ mod tests {
         // Older sessions: null, never missing, and not a part.
         assert!(old["verification"].is_null());
         assert!(old["cost_usd"].is_null());
+        assert!(old["tokens"].is_null());
         assert_eq!(old["goes_on"], false);
 
         let mut it = session_item("t", "done", 2_000);
@@ -1882,6 +1914,7 @@ mod tests {
             }),
         );
         it.insert(rs::COST_MICRO_USD.into(), attr_n(840_000));
+        it.insert(rs::TOKENS.into(), attr_n(84_000));
         it.insert(rs::GOES_ON.into(), AttributeValue::Bool(true));
         let s = serde_json::to_value(session_of(&it, "t", 9_999).unwrap()).unwrap();
         assert_eq!(s["verification"]["outcome"], "incomplete");
@@ -1895,6 +1928,7 @@ mod tests {
             "e2e/a.spec.ts: runs against a preview"
         );
         assert_eq!(s["cost_usd"], 0.84);
+        assert_eq!(s["tokens"], 84_000);
         assert_eq!(s["goes_on"], true);
     }
 
@@ -2040,6 +2074,51 @@ mod tests {
             rows[2]["gate"]["checklist"][1]["text"],
             "Waiting for a person's approval"
         );
+    }
+
+    /// A gate that was failing CI when a person merged the pull request:
+    /// before the close was recorded it stayed in "waiting" with auto-merge
+    /// armed. Recorded, it is done and says who merged it. A gate still open
+    /// whose check passed since the gate wrote shows the check as the sync
+    /// read it, not the gate's old line.
+    #[test]
+    fn a_merged_gate_leaves_waiting_and_a_fresher_ci_read_wins() {
+        let now = 1_800_000_000;
+        let failing = "x\n- ✅ CoderHelm approved\n- 🔴 CI failing: `scan`\n";
+        let gates = vec![
+            item(&[
+                ("sk", attr_s("MERGEGATE#acme/web#000021")),
+                ("state", attr_s("merged")),
+                ("merged_by", attr_s("a-person")),
+                ("status_body", attr_s(failing)),
+                ("updated_at", attr_s("2026-01-01T11:00:00+00:00")),
+            ]),
+            item(&[
+                ("sk", attr_s("MERGEGATE#acme/web#000022")),
+                ("state", attr_s("blocked_ci")),
+                ("head_sha", attr_s("abc")),
+                ("status_body", attr_s(failing)),
+                ("updated_at", attr_s("2026-01-01T10:00:00+00:00")),
+                ("synced_at", attr_n(now)),
+                ("ci_head", attr_s("abc")),
+                ("ci_read_at", attr_n(now)),
+                ("ci_pending", AttributeValue::L(vec![])),
+                ("ci_failing", AttributeValue::L(vec![])),
+            ]),
+        ];
+        let rows = live_rows(&[], &gates, now);
+        let by_pr = |n: u64| rows.iter().find(|r| r["pr_number"] == n).unwrap();
+        assert_eq!(by_pr(21)["group"], "done");
+        assert_eq!(by_pr(21)["status"], "merged");
+        assert_eq!(by_pr(21)["gate"]["merged_by"], "a-person");
+        let open = by_pr(22);
+        assert_eq!(open["group"], "waiting");
+        assert_eq!(open["gate"]["checklist"][1]["text"], "CI green");
+        assert_eq!(open["gate"]["checklist"][1]["mark"], "done");
+        assert!(open["gate"]["synced_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2027-"));
     }
 
     #[test]

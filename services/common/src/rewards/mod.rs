@@ -38,9 +38,11 @@ pub mod mapping;
 pub mod models;
 pub mod progress;
 pub mod score;
+pub mod second_reading;
 pub mod store;
 pub mod strategies;
 pub mod summary;
+pub mod trying;
 pub mod unscored;
 
 pub use event::{RewardEvent, RewardKind};

@@ -39,7 +39,9 @@ pub const ITEM_WORDS: usize = 30;
 pub const FOCUS_WORDS: usize = 25;
 pub const MAX_ITEMS: usize = 3;
 pub const MAX_ROWS: usize = 8;
-pub const MAX_FOLDS: usize = 3;
+/// The collapsed sections: the review notes and open items, and a
+/// dependency update's table of every update.
+pub const MAX_FOLDS: usize = 2;
 pub const MAX_DEP_ROWS: usize = 10;
 /// Changed lines (generated files left out) past which the read order is
 /// given.
@@ -47,7 +49,22 @@ pub const LARGE_CHANGE: usize = 400;
 /// A command longer than this, or one with `&&` or `|`, goes in a block.
 pub const INLINE_COMMAND: usize = 40;
 
-/// The three collapsed blocks, in their order.
+/// The one collapsed section a description keeps: review notes and open
+/// items. Everything else past the lead is on the run page.
+pub const REVIEW_NOTES: &str = "Notes and open items";
+/// Characters of review notes in the description, at most; the rest is on
+/// the run page. Open items are CoderHelm's hold record and always stay.
+pub const REVIEW_NOTES_MAX: usize = 2_500;
+
+/// What every model that writes a description is told: one fixed shape,
+/// short, and the run's notes on the run page.
+pub const SHAPE_RULE: &str = "\n\nThe description has one fixed shape: Problem, Changes, Risk, \
+     Verification, two or three lines each, and nothing else in sight. Surveys, run notes, \
+     evidence lists, caveats and open items are not written into it: they are on the run page, \
+     which the description links. Keep it under 200 words.";
+
+/// The names earlier layouts gave their collapsed blocks: a description
+/// written with them is laid out again with [`REVIEW_NOTES`].
 pub const NOTES: &str = "Implementation notes";
 pub const EVIDENCE: &str = "Full test evidence";
 pub const BUILT: &str = "How CoderHelm built this";
@@ -761,7 +778,7 @@ pub fn table_rows(rows: &[Row]) -> Vec<Row> {
     let (outcome, detail) = if failed > 0 {
         (
             Outcome::Failed,
-            format!("{failed} of them; all are listed in {EVIDENCE}"),
+            format!("{failed} of them; all are listed on the run page"),
         )
     } else if running > 0 {
         (
@@ -771,10 +788,10 @@ pub fn table_rows(rows: &[Row]) -> Vec<Row> {
     } else if not_run > 0 {
         (
             Outcome::NotRun,
-            format!("{not_run} of them did not report; all are listed in {EVIDENCE}"),
+            format!("{not_run} of them did not report; all are listed on the run page"),
         )
     } else {
-        (Outcome::Passed, format!("all listed in {EVIDENCE}"))
+        (Outcome::Passed, "all listed on the run page".to_string())
     };
     sorted.push(Row {
         check: format!("{} more checks", rest.len()),
@@ -1368,7 +1385,13 @@ pub fn full_sha(text: &str) -> Option<String> {
 pub fn defects(body: &str, head: &str) -> Vec<String> {
     let mut d: Vec<String> = Vec::new();
     let seen = in_sight(body);
-    let lines: Vec<&str> = seen.lines().filter(|l| !l.trim().is_empty()).collect();
+    // A planned change in another repository with no pull request comes
+    // before everything ("**Not finished:** ...", `plan_repos`).
+    let lines: Vec<&str> = seen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .skip_while(|l| l.trim().starts_with(crate::plan_repos::NOT_FINISHED))
+        .collect();
     let templated = body.contains(crate::pr_template::MARK);
     // The first block is Problem, or one alert and then Problem.
     match lines.first().map(|l| l.trim()) {
@@ -1832,7 +1855,7 @@ mod tests {
         assert_eq!(out.len(), MAX_ROWS);
         assert_eq!(out[0].check, "job 11 (CI)");
         assert_eq!(out[7].check, "5 more checks");
-        assert_eq!(out[7].result(), format!("Passed; all listed in {EVIDENCE}"));
+        assert_eq!(out[7].result(), "Passed; all listed on the run page");
     }
 
     #[test]

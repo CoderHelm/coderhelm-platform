@@ -106,6 +106,20 @@ pub enum WorkerMessage {
     /// again (self-scheduled with SQS delay, about 24 hours of backoff).
     #[serde(rename = "relay_retry")]
     RelayRetry(RelayRetryMessage),
+    /// A verified Stripe event for one team (`common::billing::webhook`):
+    /// the worker reconciles the team from Stripe and runs the outbox
+    /// (`common::billing::events`).
+    #[serde(rename = "billing_event")]
+    BillingEvent(crate::billing::webhook::BillingEventMessage),
+    /// The daily billing sweep (EventBridge, 06:00 UTC;
+    /// `common::billing::sweep`).
+    #[serde(rename = "billing_sweep")]
+    BillingSweep,
+    /// The team's work waiting on the Free plan may start: it moved to Team,
+    /// a model key was saved, or the month turned
+    /// (`common::billing::plan_effects`, `worker::passes::plan_wake`).
+    #[serde(rename = "plan_wake")]
+    PlanWake(PlanWakeMessage),
     /// An event for the team's webhook endpoints (`crate::webhooks`), put on
     /// the webhooks queue by `emit_event` wherever the work happened.
     #[serde(rename = "webhook_emit")]
@@ -582,6 +596,9 @@ impl WorkerMessage {
             // Records, deliveries and sweeps. They call no model today; one
             // that starts to is counted here by name, never as unnamed.
             WorkerMessage::RelayRetry(_)
+            | WorkerMessage::BillingEvent(_)
+            | WorkerMessage::BillingSweep
+            | WorkerMessage::PlanWake(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::GraphIndex(_)
@@ -658,6 +675,9 @@ impl WorkerMessage {
             | WorkerMessage::AwaitMerge(_)
             | WorkerMessage::ReleaseSteps(_)
             | WorkerMessage::RelayRetry(_)
+            | WorkerMessage::BillingEvent(_)
+            | WorkerMessage::BillingSweep
+            | WorkerMessage::PlanWake(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::TagSweep(_)
@@ -1182,6 +1202,12 @@ pub struct FollowedDeploy {
     pub superseded_run_id: u64,
     pub run_id: u64,
     pub head_sha: String,
+}
+
+/// Wakes one team's work waiting on the Free plan.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanWakeMessage {
+    pub team_id: String,
 }
 
 /// A label-triggered code-review job for an existing PR. Keyed by (pr_number,

@@ -34,6 +34,16 @@ use crate::usage::UsageTotals;
 /// Where an admin raises the limit (the dashboard's page).
 pub const SETTINGS_PATH: &str = "/settings/budget";
 
+/// Where a billing manager moves the team to Team.
+pub const BILLING_PATH: &str = "/settings/billing";
+
+/// Where an admin connects the team's model provider.
+pub const MODELS_PATH: &str = "/settings/models";
+
+/// A Free plan limit's names in a [`PauseKind::PlanLimit`] pause.
+pub const PLAN_RUNS: &str = "runs";
+pub const PLAN_BUILD_MINUTES: &str = "build minutes";
+
 /// Run attribute: when the token wake last claimed the run (RFC 3339), so
 /// two sweeps never send its continuation twice.
 pub const FIELD_WOKEN_AT: &str = "token_woken_at";
@@ -58,6 +68,15 @@ pub enum PauseKind {
     /// team's, or the feature turned off): it goes on at 00:00 UTC, or as
     /// soon as an admin resumes it or changes the limit.
     DailyLimit,
+    /// A new run, or a run's sandbox build, waits on the hosted Free plan's
+    /// monthly limit (runs or build minutes): it starts by itself when the
+    /// month turns or as soon as the team moves to Team. Only ever written
+    /// while billing is enforced (`common::billing::gate`).
+    PlanLimit,
+    /// A new run waits for the team's model provider: no key is connected.
+    /// It starts by itself within a minute of a key being saved. Only ever
+    /// written while billing is enforced.
+    NoModelKey,
 }
 
 /// A run waiting on the token limit, typed (kept in the run's
@@ -224,13 +243,19 @@ impl Pause {
 
     /// The pause for a call a daily limit refused at `now` (its words read
     /// back by `token_watch::read_refusal`): `limit` names who the limit
-    /// holds, `max` is the limit in cents (0 for a feature turned off).
+    /// holds, `max` is the limit in cents when the words said it, 1 when
+    /// they did not, and 0 for a feature turned off.
     pub fn day_limit_reached(r: &crate::token_watch::DayRefusal, now: DateTime<Utc>) -> Pause {
         Pause {
             kind: PauseKind::DailyLimit,
             limit: r.who.clone(),
             used: 0,
-            max: r.limit_usd.map_or(0, |n| (n * 100.0).round() as u64),
+            max: if r.off {
+                0
+            } else {
+                r.limit_usd
+                    .map_or(1, |n| ((n * 100.0).round() as u64).max(1))
+            },
             room: 0,
             need: 0,
             in_progress: false,
@@ -282,6 +307,48 @@ impl Pause {
         .with_line()
     }
 
+    /// The wait of a new run (`limit` [`PLAN_RUNS`]) or of a run's build
+    /// ([`PLAN_BUILD_MINUTES`], the run had started) on the Free plan's
+    /// monthly limit, `used` of `max`, until the month turns at `resets_at`.
+    pub fn plan_limit(limit: &str, used: u64, max: u64, resets_at: &str) -> Pause {
+        Pause {
+            kind: PauseKind::PlanLimit,
+            limit: limit.to_string(),
+            used,
+            max,
+            room: 0,
+            need: 0,
+            in_progress: limit == PLAN_BUILD_MINUTES,
+            resumes_at: resets_at.to_string(),
+            line: String::new(),
+            settings_path: BILLING_PATH.to_string(),
+        }
+        .with_line()
+    }
+
+    /// The wait of a new run while the team has no model provider.
+    pub fn no_model_key() -> Pause {
+        Pause {
+            kind: PauseKind::NoModelKey,
+            limit: "model provider".to_string(),
+            used: 0,
+            max: 0,
+            room: 0,
+            need: 0,
+            in_progress: false,
+            resumes_at: String::new(),
+            line: String::new(),
+            settings_path: MODELS_PATH.to_string(),
+        }
+        .with_line()
+    }
+
+    /// Whether the pause is a hosted plan's or provider's, which the token
+    /// limit's wake leaves alone (`common::billing::gate` wakes them).
+    pub fn billing_wait(&self) -> bool {
+        matches!(self.kind, PauseKind::PlanLimit | PauseKind::NoModelKey)
+    }
+
     /// Whether the run had started: it goes first when woken.
     pub fn mid_run(&self) -> bool {
         matches!(self.kind, PauseKind::TokenLimit | PauseKind::DailyLimit) || self.in_progress
@@ -307,15 +374,16 @@ impl Pause {
             .unwrap_or_else(|| "the first of next month".to_string());
         match self.kind {
             PauseKind::DailyLimit if self.max == 0 => format!(
-                "Paused: {} is turned off on the Token limit page. Goes on as soon as an admin \
+                "Paused: {} is turned off on the Token limits page. Goes on as soon as an admin \
                  turns it on again.",
                 self.limit
             ),
+            // The amount is not said here: limits in dollars are shown only
+            // on Settings, Budget.
             PauseKind::DailyLimit => format!(
-                "Paused: {} reached its daily limit of ${:.2}. Resumes by itself on {when} when \
-                 the day turns, or as soon as an admin resumes it or raises the limit.",
-                self.limit,
-                self.max as f64 / 100.0
+                "Paused: {} reached its daily limit. Resumes by itself on {when} when the day \
+                 turns, or as soon as an admin resumes it or raises the limit on Settings, Budget.",
+                self.limit
             ),
             PauseKind::TokenLimit => format!(
                 "Paused: {} is used up ({} of {}). Resumes by itself on {when} when the month \
@@ -340,6 +408,20 @@ impl Pause {
                 short_tokens(self.room),
                 short_tokens(self.need)
             ),
+            PauseKind::PlanLimit if self.limit == PLAN_BUILD_MINUTES => format!(
+                "Waiting: build minutes for this month are used on the Free plan ({} of {}). \
+                 Builds resume on {when}, or right away on Team.",
+                self.used, self.max
+            ),
+            PauseKind::PlanLimit => format!(
+                "Waiting: Free plan limit reached ({} of {} {} this month). This run starts on \
+                 {when}, or as soon as the team moves to Team.",
+                self.used, self.max, self.limit
+            ),
+            PauseKind::NoModelKey => "Waiting: connect your model provider to start. CoderHelm \
+                 runs on your own Anthropic API key; this run starts by itself within a minute of \
+                 a key being saved."
+                .to_string(),
         }
     }
 

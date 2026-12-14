@@ -477,15 +477,15 @@ impl Servers for RuntimeServers {
                 tracing::warn!(error = %e, "Connected apps server unreadable");
                 refusal(
                     "reach",
-                    "CoderHelm couldn't read the team's Connected apps.",
+                    "CoderHelm couldn't read the team's MCP servers.",
                     "Try again in a minute.",
                 )
             })?
             .ok_or_else(|| {
                 refusal(
                     "not_found",
-                    "The search tool's server isn't on Connected apps any more.",
-                    "Add it again on Settings, Connected apps, then connect this knowledge base again.",
+                    "The search tool's server isn't in Settings, Integrations, MCP servers any more.",
+                    "Add it again in Settings, Integrations, MCP servers, then connect this knowledge base again.",
                 )
             })?;
         let personal = server.sharing == Sharing::Personal
@@ -527,7 +527,7 @@ fn conn_refusal(name: &str, e: ConnectorError) -> Refusal {
         ConnectorError::Reconnect(m) => refusal(
             "not_signed_in",
             format!("{name} needs a sign-in ({}).", crate::truncate_str(&m, 200)),
-            format!("Sign in to {name} on Settings, Connected apps, then try again."),
+            format!("Sign in to {name} in Settings, Integrations, MCP servers, then try again."),
         ),
         ConnectorError::Forbidden(m) | ConnectorError::Config(m) => refusal(
             "refused",
@@ -540,7 +540,7 @@ fn conn_refusal(name: &str, e: ConnectorError) -> Refusal {
         ConnectorError::NotFound(_) => refusal(
             "not_found",
             format!("{name} no longer answers at its address."),
-            "Check the server's address on Settings, Connected apps.",
+            "Check the server's address in Settings, Integrations, MCP servers.",
         ),
         ConnectorError::RateLimited(_)
         | ConnectorError::Busy(super::sources::connector::Busy {
@@ -561,7 +561,7 @@ fn conn_refusal(name: &str, e: ConnectorError) -> Refusal {
                 "CoderHelm couldn't reach {name} ({}).",
                 crate::truncate_str(&m, 200)
             ),
-            "Try again. If it keeps failing, check the server on Settings, Connected apps.",
+            "Try again. If it keeps failing, check the server in Settings, Integrations, MCP servers.",
         ),
     }
 }
@@ -1212,7 +1212,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(r.code, "not_signed_in");
-        assert!(r.fix.contains("Connected apps"));
+        assert!(r.fix.contains("Settings, Integrations, MCP servers"));
         // The server's own error on the test search.
         let broken = FakeServers::new(false, openai_tools(), |_, _| {
             Ok(json!({"isError": true, "content": [{"type": "text", "text": "index missing"}]}))

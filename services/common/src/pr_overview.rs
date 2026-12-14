@@ -1090,6 +1090,13 @@ pub fn build(i: &Input) -> Value {
     } else {
         Value::Null
     };
+    // What changed, why, and what would help (`pr_insights`).
+    let insights = if read_back {
+        let recs: Vec<&PrRecord> = open.iter().map(|o| &o.rec).collect();
+        crate::pr_insights::build(&hist, &recs, now)
+    } else {
+        Value::Null
+    };
     let first: Vec<i64> = hist
         .iter()
         .filter(|h| h.closed_at > now - 90 * DAY)
@@ -1111,6 +1118,7 @@ pub fn build(i: &Input) -> Value {
             "text": ages_text,
         },
         "kept": kept,
+        "insights": insights,
         "better": {"rate": rate, "speed": speed, "open": pile},
         "alerts": alerts(i, &open, &hist),
         "details": {

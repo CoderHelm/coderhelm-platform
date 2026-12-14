@@ -1,0 +1,41 @@
+{
+  "id": "evt_TEST_0008",
+  "object": "event",
+  "type": "invoice.paid",
+  "livemode": false,
+  "created": 1796083200,
+  "api_version": "2026-11-18.endive",
+  "data": {
+    "object": {
+      "id": "in_TEST_0001",
+      "object": "invoice",
+      "customer": "cus_TEST_ACME",
+      "status": "paid",
+      "number": "CH-TEST-0001",
+      "billing_reason": "subscription_create",
+      "amount_due": 9900,
+      "amount_paid": 9900,
+      "total": 9900,
+      "currency": "usd",
+      "attempt_count": 1,
+      "next_payment_attempt": null,
+      "created": 1796083200,
+      "period_start": 1796083200,
+      "period_end": 1798761600,
+      "status_transitions": {
+        "finalized_at": 1796086800,
+        "paid_at": 1796086800
+      },
+      "parent": {
+        "type": "subscription_details",
+        "subscription_details": {
+          "subscription": "sub_TEST_ACME",
+          "metadata": {
+            "team_id": "TEAM#acme"
+          }
+        }
+      },
+      "invoice_pdf": "https://example.com/invoice_TEST.pdf"
+    }
+  }
+}

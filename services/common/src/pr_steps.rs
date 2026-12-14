@@ -603,12 +603,12 @@ mod tests {
         );
         let approval = deploy(State::Approval {
             who: "an admin of the team".into(),
-            place: "on the Agent permissions page".into(),
+            place: "on the Agent approvals page".into(),
         });
         assert!(approval.needs_person());
         assert_eq!(
             approval.line(),
-            "Approve \"Deploy the staging admin app\": an admin of the team approves it on the Agent permissions page, and CoderHelm then does it."
+            "Approve \"Deploy the staging admin app\": an admin of the team approves it on the Agent approvals page, and CoderHelm then does it."
         );
     }
 

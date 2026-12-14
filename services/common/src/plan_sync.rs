@@ -31,7 +31,7 @@ pub type Item = HashMap<String, AttributeValue>;
 
 /// Bumped when the derived fields change shape: plans written with an older
 /// version are refreshed by the list.
-pub const DERIVED_VERSION: u64 = 1;
+pub const DERIVED_VERSION: u64 = 2;
 /// Run ids kept on a task row.
 const MAX_RUN_IDS: usize = 25;
 
@@ -126,6 +126,7 @@ pub fn run_facts(item: &Item) -> RunFacts {
         created_at: s(item, "created_at"),
         updated_at: s(item, "updated_at"),
         cost_usd: n_f64(item, "cost_usd"),
+        tokens: (n_f64(item, "tokens_in").max(0.0) + n_f64(item, "tokens_out").max(0.0)) as u64,
         current_pass: s(item, "current_pass"),
         error: {
             let e = s(item, "error_message");
@@ -448,6 +449,10 @@ fn task_fields(v: &TaskView, _now: &str) -> Vec<(String, AttributeValue)> {
             "cost_usd".to_string(),
             AttributeValue::N(format!("{:.4}", v.cost_usd)),
         ),
+        (
+            "run_tokens".to_string(),
+            AttributeValue::N(v.tokens.to_string()),
+        ),
         ("prs".to_string(), json(&v.prs)),
         (
             "ticket_filed".to_string(),
@@ -492,6 +497,10 @@ fn plan_fields(p: &PlanView, criteria: &[Criterion]) -> Vec<(String, AttributeVa
             AttributeValue::N(format!("{:.4}", p.cost_usd)),
         ),
         (
+            "run_tokens".to_string(),
+            AttributeValue::N(p.tokens.to_string()),
+        ),
+        (
             "attempts".to_string(),
             AttributeValue::N(p.attempts.to_string()),
         ),
@@ -528,6 +537,8 @@ pub struct Stored {
     pub counts: plan_state::Counts,
     pub needs_count: u64,
     pub cost_usd: f64,
+    /// New input plus output tokens of the plan's runs.
+    pub tokens: u64,
     pub attempts: u64,
     pub last_activity_at: String,
     pub criteria_met: u64,
@@ -544,6 +555,7 @@ pub fn stored(item: &Item) -> Stored {
         counts: serde_json::from_str(&s(item, "counts")).unwrap_or_default(),
         needs_count: n_u64(item, "needs_count").unwrap_or(0),
         cost_usd: n_f64(item, "cost_usd"),
+        tokens: n_u64(item, "run_tokens").unwrap_or(0),
         attempts: n_u64(item, "attempts").unwrap_or(0),
         last_activity_at: s(item, "last_activity_at"),
         criteria_met: n_u64(item, "criteria_met").unwrap_or(0),
@@ -592,42 +604,63 @@ pub struct Estimate {
     /// One run's typical cost (a Retry or Force run).
     pub per_run_low: f64,
     pub per_run_high: f64,
+    /// The same in new input plus output tokens: what the plan page says
+    /// (dollars are on Settings, Budget).
+    pub tokens_low: u64,
+    pub tokens_high: u64,
+    pub per_run_tokens_low: u64,
+    pub per_run_tokens_high: u64,
     /// Finished runs the numbers come from; 0 means no history yet.
     pub sample: usize,
 }
 
+/// The middle half (25th to 75th percentile) of the positive values.
+fn middle_half(xs: impl Iterator<Item = f64>) -> Option<(f64, f64, usize)> {
+    let mut v: Vec<f64> = xs.filter(|c| *c > 0.0).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if v.is_empty() {
+        return None;
+    }
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    Some((at(0.25), at(0.75), v.len()))
+}
+
 /// The estimate for `tasks` tasks from recent finished runs: `(ticket_id,
-/// cost)`. Per run: the middle half of the costs (25th to 75th
-/// percentile); runs: one per task up to the average attempts per ticket.
-pub fn estimate(tasks: usize, recent: &[(String, f64)]) -> Estimate {
-    let mut costs: Vec<f64> = recent
-        .iter()
-        .map(|(_, c)| *c)
-        .filter(|c| *c > 0.0)
-        .collect();
-    costs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+/// cost, tokens)`. Per run: the middle half of the costs and of the tokens
+/// (25th to 75th percentile); runs: one per task up to the average
+/// attempts per ticket.
+pub fn estimate(tasks: usize, recent: &[(String, f64, u64)]) -> Estimate {
     let mut e = Estimate {
         tasks,
         runs_low: tasks,
         runs_high: tasks,
-        sample: costs.len(),
         ..Default::default()
     };
-    if costs.is_empty() {
+    let cost = middle_half(recent.iter().map(|r| r.1));
+    let tokens = middle_half(recent.iter().map(|r| r.2 as f64));
+    e.sample = cost.map_or(0, |c| c.2).max(tokens.map_or(0, |t| t.2));
+    if e.sample == 0 {
         return e;
     }
-    let at = |q: f64| costs[((costs.len() - 1) as f64 * q).round() as usize];
-    e.per_run_low = at(0.25);
-    e.per_run_high = at(0.75);
-    let tickets: std::collections::HashSet<&str> = recent.iter().map(|(t, _)| t.as_str()).collect();
+    let tickets: std::collections::HashSet<&str> = recent.iter().map(|r| r.0.as_str()).collect();
     let per_ticket = if tickets.is_empty() {
         1.0
     } else {
         (recent.len() as f64 / tickets.len() as f64).max(1.0)
     };
     e.runs_high = ((tasks as f64) * per_ticket).ceil() as usize;
-    e.cost_low = e.per_run_low * tasks as f64;
-    e.cost_high = e.per_run_high * e.runs_high as f64;
+    if let Some((low, high, _)) = cost {
+        e.per_run_low = low;
+        e.per_run_high = high;
+        e.cost_low = low * tasks as f64;
+        e.cost_high = high * e.runs_high as f64;
+    }
+    if let Some((low, high, _)) = tokens {
+        e.per_run_tokens_low = low as u64;
+        e.per_run_tokens_high = high as u64;
+        e.tokens_low = (low * tasks as f64) as u64;
+        e.tokens_high = (high * e.runs_high as f64) as u64;
+    }
     e
 }
 
@@ -833,18 +866,19 @@ impl Dynamo {
     }
 }
 
-/// The recent finished runs of a team, `(ticket_id, cost)`, newest first.
+/// The recent finished runs of a team, `(ticket_id, cost, tokens)`, newest
+/// first.
 pub async fn recent_costs(
     dynamo: &aws_sdk_dynamodb::Client,
     runs_table: &str,
     team: &str,
-) -> Vec<(String, f64)> {
+) -> Vec<(String, f64, u64)> {
     let out = dynamo
         .query()
         .table_name(runs_table)
         .key_condition_expression("team_id = :t")
         .expression_attribute_values(":t", AttributeValue::S(team.to_string()))
-        .projection_expression("ticket_id, cost_usd, #s")
+        .projection_expression("ticket_id, cost_usd, tokens_in, tokens_out, #s")
         .expression_attribute_names("#s", "status")
         .scan_index_forward(false)
         .limit(200)
@@ -859,7 +893,10 @@ pub async fn recent_costs(
                 "completed" | "success" | "no_change" | "merged" | "failed" | "closed" | "retried"
             )
         })
-        .map(|i| (s(i, "ticket_id"), n_f64(i, "cost_usd")))
+        .map(|i| {
+            let tokens = n_f64(i, "tokens_in").max(0.0) + n_f64(i, "tokens_out").max(0.0);
+            (s(i, "ticket_id"), n_f64(i, "cost_usd"), tokens as u64)
+        })
         .collect()
 }
 
@@ -1197,17 +1234,26 @@ mod tests {
     fn the_estimate_reads_recent_costs_and_attempts() {
         let none = estimate(3, &[]);
         assert_eq!((none.runs_low, none.sample), (3, 0));
-        let recent: Vec<(String, f64)> = vec![
-            ("A".into(), 2.0),
-            ("A".into(), 4.0),
-            ("B".into(), 6.0),
-            ("C".into(), 8.0),
+        let recent: Vec<(String, f64, u64)> = vec![
+            ("A".into(), 2.0, 200_000),
+            ("A".into(), 4.0, 400_000),
+            ("B".into(), 6.0, 600_000),
+            ("C".into(), 8.0, 800_000),
         ];
         let e = estimate(2, &recent);
         assert_eq!(e.runs_low, 2);
         assert_eq!(e.runs_high, 3, "4 runs over 3 tickets");
         assert!(e.per_run_low > 0.0 && e.per_run_high >= e.per_run_low);
         assert!(e.cost_high >= e.cost_low);
+        // The same estimate in tokens, which is what the plan page says.
+        assert_eq!(
+            (e.per_run_tokens_low, e.per_run_tokens_high),
+            (400_000, 600_000)
+        );
+        assert_eq!((e.tokens_low, e.tokens_high), (800_000, 1_800_000));
+        // Runs from before tokens were read still give a cost, and no tokens.
+        let old = estimate(1, &[("A".into(), 3.0, 0)]);
+        assert_eq!((old.sample, old.tokens_high), (1, 0));
     }
 
     #[test]

@@ -519,6 +519,7 @@ pub fn orgs_json(teams: &[TeamFacts]) -> Vec<Value> {
                 "reviews_total": sum(|t| t.reviews_total),
                 "reviews_month": sum(|t| t.reviews_month),
                 "cost_month_usd": (cost * 100.0).round() / 100.0,
+                "tokens_month": sum(|t| t.tokens_month),
                 "last_active_at": last,
                 "created_at": created,
                 "plan": main.plan,

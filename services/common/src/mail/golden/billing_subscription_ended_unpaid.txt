@@ -1,0 +1,15 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Team ended for Acme
+
+Team ended for Acme
+
+The Dec 12 invoice wasn't paid, so Team ended. The invoice is written off. Acme is on the Free plan.
+
+Nothing is deleted. Upgrading again starts Team the day you pay.
+
+Upgrade again: https://app.coderhelm.com/settings/billing/upgrade/
+
+--
+You get this because you manage billing for Acme on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

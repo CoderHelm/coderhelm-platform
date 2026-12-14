@@ -146,8 +146,7 @@ fn missing_package(lower_line: &str, line: &str) -> Option<String> {
 pub const EGRESS_BLOCKED: &str = "CODERHELM_EGRESS_BLOCKED";
 
 /// Where a team allows a domain, as the run names it.
-pub const EGRESS_SETTING: &str =
-    "the Network list in Settings, Agent permissions, Advanced, Sandbox";
+pub const EGRESS_SETTING: &str = "the Network list in Settings, Agent approvals, Advanced, Sandbox";
 
 /// The hosts the sandbox's network allowlist refused, in the order the
 /// build printed them, once each. Only a line of its own counts: the build

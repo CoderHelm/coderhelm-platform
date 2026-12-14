@@ -37,14 +37,22 @@ pub const PLANNER: &str = "You plan work that CoderHelm, a coding agent, finishe
      plan every part of the job, including how it is verified, never a partial plan for a \
      person to complete. Ask a person only for what only a person has: ";
 
-/// [`CODER`] with the human-only list, as it goes in a system prompt.
+/// [`CODER`] with the human-only list, as it goes in a system prompt, then
+/// how CoderHelm fixes data (`common::source_rules::GUIDANCE`).
 pub fn coder_stance() -> String {
-    format!("{CODER}{HUMAN_ONLY_WORDS}. Then ask one specific question about it.\n\n")
+    format!(
+        "{CODER}{HUMAN_ONLY_WORDS}. Then ask one specific question about it.\n\n{}",
+        common::source_rules::GUIDANCE
+    )
 }
 
-/// [`PLANNER`] with the human-only list, as it goes in a system prompt.
+/// [`PLANNER`] with the human-only list, as it goes in a system prompt, then
+/// how CoderHelm fixes data (`common::source_rules::GUIDANCE`).
 pub fn planner_stance() -> String {
-    format!("{PLANNER}{HUMAN_ONLY_WORDS}.\n\n")
+    format!(
+        "{PLANNER}{HUMAN_ONLY_WORDS}.\n\n{}",
+        common::source_rules::GUIDANCE
+    )
 }
 
 /// Phrases that hand work back to a person. None may appear in a prompt or
@@ -357,5 +365,12 @@ mod tests {
         assert!(s.contains("change the approach"));
         assert!(s.contains("run_checks"));
         assert!(planner_stance().contains("product decision"));
+        // How CoderHelm fixes data rides with both stances.
+        for s in [coder_stance(), planner_stance()] {
+            assert!(s.contains("by its ID"));
+            assert!(s.contains("after the API paginated"));
+            assert!(s.contains("its own pull request"));
+            assert!(s.contains("only on the lines you change"));
+        }
     }
 }

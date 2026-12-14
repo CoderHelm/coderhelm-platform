@@ -225,7 +225,7 @@ pub fn section_with(items: &[String], notes: &[String]) -> String {
             out.push_str("\n\n");
         }
         out.push_str(&format!(
-            "## Review notes\nCoderHelm's own review noted these. None is a bug, a security \
+            "{NOTES_HEADING}\nCoderHelm's own review noted these. None is a bug, a security \
              problem, a failing check or a risk of data loss, so they don't hold the pull \
              request and CoderHelm runs no fix round on them; its reviewer decides:\n{}",
             list.join("\n")
@@ -476,6 +476,72 @@ pub fn round_note(
         None => tail.to_string(),
     }
 }
+
+/// Whether the run has ended, so no fix round runs on its own review's
+/// findings: it is finished (`completed` or `success`), or its own
+/// completion is deciding its pull request now (`finishing`: the decision
+/// runs just before the run's status is written). The run's status is the
+/// one source of truth for "is a round running": a finished run runs none,
+/// and nothing (the ready decision, the PR watch) starts one after it ended.
+pub fn run_ended(status: &str, finishing: bool) -> bool {
+    use common::run_status::{COMPLETED, SUCCESS};
+    finishing || status == COMPLETED || status == SUCCESS
+}
+
+/// Why the findings of an ended run are review notes, as the pull request
+/// and the run say it.
+pub const ENDED_WHY: &str = "the run finished and runs no more fix rounds, so its reviewer and \
+     the people on the pull request decide";
+
+/// The description with every finding still listed under "Open review
+/// findings" (which holds the draft) moved to "Review notes" (which holds
+/// nothing), each with `why`. A run that ended has no round left to take
+/// them: they are its reviewer's and the people's to decide, never a draft
+/// held on a promise. Unchanged when nothing is listed, so a second call
+/// changes nothing.
+pub fn settle_as_notes(body: &str, why: &str) -> String {
+    let items = listed(body);
+    if items.is_empty() {
+        return body.to_string();
+    }
+    let mut rest = body.to_string();
+    if let (Some(a), Some(b)) = (rest.find(START), rest.find(END)) {
+        if b > a {
+            rest.replace_range(a..b + END.len(), "");
+        }
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|i| format!("- [ ] {i}: kept open for the reviewer ({why})"))
+        .collect();
+    let rest = rest.trim().replace("\n\n\n", "\n\n");
+    match rest.find(NOTES_HEADING) {
+        // Under the notes already listed, before whatever follows them.
+        Some(at) => {
+            let after = at + NOTES_HEADING.len();
+            let end = rest[after..]
+                .find("\n## ")
+                .map_or(rest.len(), |e| after + e);
+            format!(
+                "{}\n{}{}",
+                rest[..end].trim_end(),
+                lines.join("\n"),
+                &rest[end..]
+            )
+        }
+        None => format!(
+            "{NOTES_HEADING}\nCoderHelm's own review noted these. They don't hold the pull \
+             request; its reviewer decides:\n{}\n\n{}",
+            lines.join("\n"),
+            rest
+        )
+        .trim_end()
+        .to_string(),
+    }
+}
+
+/// The heading [`section_with`] and [`settle_as_notes`] list notes under.
+pub const NOTES_HEADING: &str = "## Review notes";
 
 #[cfg(test)]
 mod tests {

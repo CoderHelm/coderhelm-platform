@@ -35,6 +35,47 @@ pub struct ModelProvider {
     pub scope: super::policy::PolicyScope,
 }
 
+/// The team has no model key (and the install isn't on Bedrock): a setting
+/// a person hasn't made yet, never a fault. Work nobody asked for this
+/// minute (an agent file sweep, onboarding a repository) skips with this
+/// as its state instead of logging an error; work a person started says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoModelKey {
+    /// No model provider saved for the team.
+    NotSetUp,
+    /// A provider saved without a key.
+    KeyEmpty,
+}
+
+impl NoModelKey {
+    /// What a person reads where the work would have shown.
+    pub const STATE: &'static str =
+        "Waiting for a model key: add one in Settings, Model provider, and CoderHelm reads this repository.";
+
+    /// The missing key, when this error (or one it wraps) is one.
+    pub fn of(e: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let mut cur = Some(e);
+        while let Some(err) = cur {
+            if let Some(k) = err.downcast_ref::<NoModelKey>() {
+                return Some(*k);
+            }
+            cur = err.source();
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for NoModelKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotSetUp => "No model provider configured. Please set up your Anthropic API key in Settings under Model Provider.",
+            Self::KeyEmpty => "Anthropic API key is not configured. Please add your API key in Settings under Model Provider.",
+        })
+    }
+}
+
+impl std::error::Error for NoModelKey {}
+
 impl ModelProvider {
     /// Load team's Anthropic API key and model settings from DynamoDB.
     /// Returns an error if no API key is configured — teams must set up their key first.
@@ -66,17 +107,17 @@ impl ModelProvider {
             Some(item) => item,
             // On Bedrock a team needs no settings: the defaults apply.
             None if bedrock => &empty,
-            None => return Err("No model provider configured. Please set up your Anthropic API key in Settings under Model Provider.".into()),
+            None => return Err(Box::new(NoModelKey::NotSetUp)),
         };
 
-        let api_key = item
-            .get("api_key")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
+        // The sealed copy on hosted (sealing a plain key in place the first
+        // time); the plain field elsewhere.
+        let api_key = common::model_key_seal::read_item(dynamo, settings_table, team_id, item)
+            .await
             .unwrap_or_default();
 
         if api_key.is_empty() && !bedrock {
-            return Err("Anthropic API key is not configured. Please add your API key in Settings under Model Provider.".into());
+            return Err(Box::new(NoModelKey::KeyEmpty));
         }
 
         // A retired saved id runs as its replacement (Anthropic refuses it).
@@ -712,6 +753,18 @@ pub async fn converse_simple(
 #[cfg(test)]
 mod client_tests {
     use super::*;
+
+    /// A missing key reads as itself through the boxed errors passes return,
+    /// so background work skips it as a state; any other failure doesn't.
+    #[test]
+    fn a_missing_model_key_is_known_through_the_box() {
+        let e: Box<dyn std::error::Error + Send + Sync> = Box::new(NoModelKey::NotSetUp);
+        assert_eq!(NoModelKey::of(&*e), Some(NoModelKey::NotSetUp));
+        assert!(e.to_string().contains("No model provider configured"));
+        let other: Box<dyn std::error::Error + Send + Sync> =
+            "Failed to load model provider settings: throttled".into();
+        assert_eq!(NoModelKey::of(&*other), None);
+    }
 
     #[test]
     fn a_switch_never_strands_a_run() {

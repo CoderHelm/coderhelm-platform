@@ -181,6 +181,15 @@ pub async fn wake_limit_waits(state: &WorkerState) -> usize {
     let mut started = 0;
     let mut full: HashSet<String> = HashSet::new();
     for (team, runs) in limit_waits(&items) {
+        // Runs waiting on the hosted plan or a model key are the plan's to
+        // wake (`plan_wake`), never the token limit's.
+        let (plan, runs): (Vec<&Item>, Vec<&Item>) = runs
+            .into_iter()
+            .partition(|i| super::plan_wake::billing_pause(i).is_some());
+        if !plan.is_empty() {
+            let plan: Vec<Item> = plan.into_iter().cloned().collect();
+            started += super::plan_wake::wake_team(state, &team, Some(plan)).await;
+        }
         // Runs waiting on the token limit resume in place, from their
         // checkpoint: runs paused half way first, then new runs while room
         // is left (`token_room::wake_team`).
@@ -205,6 +214,8 @@ pub async fn wake_limit_waits(state: &WorkerState) -> usize {
             }
         }
     }
+    // Teams whose skipped reviews (or runs) wait for this month's turn.
+    started += super::plan_wake::wake_due_at_turn(state).await;
     if started > 0 || !full.is_empty() {
         info!(
             started,
