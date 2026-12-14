@@ -249,8 +249,10 @@ mod tests {
     use super::*;
     use runner_api::progress::StepStatus;
 
+    /// One random key per test process (never a constant).
     fn key() -> [u8; 32] {
-        [7u8; 32]
+        static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        *KEY.get_or_init(crate::crypto::new_key)
     }
 
     #[test]
