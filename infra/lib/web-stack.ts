@@ -31,6 +31,15 @@ import { Construct } from "constructs";
 import { ResolvedConfig } from "./config";
 import { releaseStamp } from "./release";
 
+/**
+ * Files under `/.well-known/` in the dashboard build, served as they are: the
+ * Apple Pay domain file (`apple-developer-merchantid-domain-association`,
+ * which Stripe checks before Apple Pay shows on the billing pages) has no
+ * extension, so the pages function would turn it into `.../index.html`.
+ * The API's own `/.well-known/oauth-*` paths come first and stay the API's.
+ */
+export const WELL_KNOWN_PATH = "/.well-known/*";
+
 /** The App map's frame page: Floorplan's viewer, framed by the App map page. */
 export const APP_MAP_FRAME_PATH = "/app-map/frame.html";
 /** Its policy: its own scripts and the layout worker, no network at all, framed by this install only. */
@@ -274,6 +283,12 @@ export class WebStack extends cdk.Stack {
     const siteOrigin = origins.S3BucketOrigin.withOriginAccessControl(bucket, {
       originAccessLevels: [cloudfront.AccessLevel.READ, cloudfront.AccessLevel.LIST],
     });
+    additionalBehaviors[WELL_KNOWN_PATH] = {
+      origin: siteOrigin,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+      responseHeadersPolicy: securityHeaders,
+    };
     additionalBehaviors[APP_MAP_FRAME_PATH] = {
       origin: siteOrigin,
       viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,

@@ -27,6 +27,10 @@ pub struct ConfigResponse {
     pub publishable_key: String,
     pub mode: StripeMode,
     pub prices: Prices,
+    /// `BILLING_FLAGS.enforced`: billing is live for customers. While it is
+    /// false the dashboard shows billing to platform admins only (19.1).
+    #[serde(default)]
+    pub enforced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

@@ -114,6 +114,7 @@ pub async fn config(ctx: &Ctx) -> Result<ConfigResponse, ApiError> {
             relay_month: view(ctx.price(&ctx.prices.relay_month).await, Interval::Month),
             relay_year: view(ctx.price(&ctx.prices.relay_year).await, Interval::Year),
         },
+        enforced: ctx.flags().await.enforced,
     })
 }
 

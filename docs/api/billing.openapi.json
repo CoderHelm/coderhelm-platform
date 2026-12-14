@@ -1349,6 +1349,10 @@
           },
           "prices": {
             "$ref": "#/components/schemas/Prices"
+          },
+          "enforced": {
+            "type": "boolean",
+            "description": "`BILLING_FLAGS.enforced`: billing is live for customers. While it is\nfalse the dashboard shows billing to platform admins only (19.1)."
           }
         }
       },

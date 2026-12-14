@@ -2224,6 +2224,15 @@ async fn the_config_and_status_reads() {
     assert_eq!(c.prices.team_month.amount, 9900);
     assert_eq!(c.prices.team_year.interval, Interval::Year);
     assert_eq!(c.mode, StripeMode::Test);
+    // Billing stays out of customers' sight until the flag is on (19.1).
+    assert!(!c.enforced);
+    let flags = json!({"pk": common::billing::types::FLAGS_PK, "sk": common::billing::types::FLAGS_SK, "enforced": true});
+    w.ctx
+        .table
+        .put(flags.as_object().unwrap().clone(), store::Cond::Any)
+        .await
+        .unwrap();
+    assert!(super::team::config(&w.ctx).await.unwrap().enforced);
     let u = super::team::usage(&w.ctx, &caller("owner"), None)
         .await
         .unwrap();
