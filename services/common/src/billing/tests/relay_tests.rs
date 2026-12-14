@@ -19,6 +19,22 @@ fn at(s: &str) -> DateTime<Utc> {
 
 const T0: &str = "2026-12-12T10:00:00Z";
 
+/// A table whose staff flags say billing is enforced (or not).
+async fn table_with(enforced: bool) -> Memory {
+    let t = Memory::new();
+    let mut flags = serde_json::to_value(BillingFlags {
+        enforced,
+        ..BillingFlags::default()
+    })
+    .unwrap();
+    flags["pk"] = json!(crate::billing::types::FLAGS_PK);
+    flags["sk"] = json!(crate::billing::types::FLAGS_SK);
+    t.put(flags.as_object().unwrap().clone(), Cond::Any)
+        .await
+        .unwrap();
+    t
+}
+
 fn enforced() -> BillingFlags {
     BillingFlags {
         enforced: true,
@@ -467,7 +483,7 @@ async fn stopping_payment_keeps_the_relay_to_period_end() {
 
 #[tokio::test]
 async fn the_sweep_writes_down_time_and_follows_relay_only_subscriptions() {
-    let t = Memory::new();
+    let t = table_with(true).await;
     let now = at(T0);
     let flags = BillingFlags::default();
     // A free month that ended.
@@ -726,4 +742,124 @@ async fn relay_emails_go_once_to_the_install_admins_and_only_once_enforced() {
         ]
     );
     assert!(run(false).await.is_empty(), "nothing before go-live");
+}
+
+/// Review finding 1: before go-live a billed call writes nothing (no row,
+/// no free-month marker), so the launch script grandfathers every install
+/// as it was; and the sweep moves nothing.
+#[tokio::test]
+async fn while_billing_is_off_the_gate_writes_nothing_and_the_sweep_moves_nothing() {
+    let t = Memory::new();
+    let off = BillingFlags::default();
+    let now = at(T0);
+    for i in 0..1000 {
+        let (d, made) = gate(
+            &t,
+            &off,
+            &format!("i{}", i % 7),
+            "d1.cloudfront.net",
+            &["acme".into()],
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d, Decision::Serve);
+        assert!(made.is_none());
+    }
+    assert!(t.all().is_empty(), "nothing written while billing is off");
+
+    // Rows that exist (staff, or from before) don't move while off.
+    let t = table_with(false).await;
+    let mut row = RelayBill::new("i1", R::FreeMonth);
+    row.free_until = Some("2026-01-01T00:00:00Z".into());
+    t.put(row.to_item(), Cond::Any).await.unwrap();
+    let before = t.all();
+    let out = sweep(&t, &NoEffects, now).await;
+    assert_eq!(out.moved, 0);
+    assert_eq!(t.all(), before, "the sweep changed nothing");
+
+    // Once enforced, the first billed call starts the free month.
+    let t = table_with(true).await;
+    let (d, made) = gate(&t, &enforced(), "i1", "d1.cloudfront.net", &[], true, now)
+        .await
+        .unwrap();
+    assert_eq!(d, Decision::Serve);
+    assert_eq!(made.map(|r| r.state), Some(R::FreeMonth));
+}
+
+/// Review finding 3: a second checkout for an install already paid,
+/// included, owed or free for good is refused.
+#[test]
+fn a_relay_checkout_is_refused_when_nothing_is_owed() {
+    let now = at(T0);
+    for (s, refused) in [
+        (R::Paid, true),
+        (R::Included, true),
+        (R::PastDue, true),
+        (R::Grandfathered, true),
+        (R::FreeMonth, false),
+        (R::Stopped, false),
+        (R::Grace, false),
+        (R::Ended, false),
+    ] {
+        let row = RelayBill::new("i1", s);
+        assert_eq!(subscribe_refusal(&row, now).is_some(), refused, "{s:?}");
+    }
+}
+
+/// Review finding 4: linking to another team while one pays for or
+/// includes the install is refused until that team removes it.
+#[tokio::test]
+async fn another_team_cannot_take_an_install_a_team_still_pays_for() {
+    let t = Memory::new();
+    let now = at(T0);
+    link_to_team(&t, &NoEffects, "i1", "TEAM#acme", "USER#dana", true, now)
+        .await
+        .unwrap();
+    let e = link_to_team(&t, &NoEffects, "i1", "TEAM#globex", "USER#sam", false, now)
+        .await
+        .unwrap_err();
+    assert_eq!(e, StoreError::Other(PAID_ELSEWHERE.into()));
+    let row = get(&t, "i1").await.unwrap().unwrap();
+    assert_eq!(row.billing_team.as_deref(), Some("TEAM#acme"), "unchanged");
+    // A checkout started by one team blocks another too.
+    link_to_team(&t, &NoEffects, "i2", "TEAM#acme", "USER#dana", false, now)
+        .await
+        .unwrap();
+    assert!(
+        link_to_team(&t, &NoEffects, "i2", "TEAM#globex", "USER#sam", false, now)
+            .await
+            .is_err()
+    );
+    // Removed by its team: another may take it.
+    stop_paying(&t, "i1", None, now).await.unwrap();
+    link_to_team(&t, &NoEffects, "i1", "TEAM#globex", "USER#sam", false, now)
+        .await
+        .unwrap();
+    // The same team linking again is fine.
+    link_to_team(&t, &NoEffects, "i1", "TEAM#globex", "USER#sam", false, now)
+        .await
+        .unwrap();
+}
+
+/// Review finding 6: the header only ever raises the stored release, and
+/// the gate reads the newer of the two.
+#[test]
+fn the_release_is_never_lowered_and_the_gate_reads_the_newer() {
+    assert!(version_newer("v0.8.226", "v0.8.225"));
+    assert!(!version_newer("v0.8.100", "v0.8.225"));
+    assert!(!version_newer("v0.8.225", "v0.8.225"));
+    assert!(version_newer("v0.8.225", ""));
+    assert!(!version_newer("junk", "v0.8.225"));
+    assert!(understands_either(None, RELAY_BILLING_MIN_VERSION));
+    assert!(understands_either(
+        Some("v0.8.100"),
+        RELAY_BILLING_MIN_VERSION
+    ));
+    assert!(understands_either(
+        Some(RELAY_BILLING_MIN_VERSION),
+        "v0.8.100"
+    ));
+    assert!(!understands_either(None, "v0.8.100"));
 }

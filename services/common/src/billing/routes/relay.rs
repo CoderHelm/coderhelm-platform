@@ -60,7 +60,11 @@ pub async fn subscribe(
 ) -> Result<Reply, ApiError> {
     caller.must_manage()?;
     let team = caller.team.as_str();
-    linked(ctx, team, &req.install_id).await?;
+    let install_row = linked(ctx, team, &req.install_id).await?;
+    // Already paid, included, owed or free for good: never a second charge.
+    if let Some(why) = relay::subscribe_refusal(&install_row, ctx.now()) {
+        return Err(ApiError::new(409, "relay_already_paid", why));
+    }
     let row = ctx.row(team).await?;
     if row.internal || relay::team_includes(row.state) {
         relay::set_state(
@@ -196,7 +200,27 @@ pub async fn remove(
 ) -> Result<Reply, ApiError> {
     caller.must_manage()?;
     let team = caller.team.as_str();
+    linked(ctx, team, install).await?;
+    // One quantity change at a time (the checkout lease, 12.1): two removes
+    // at once would both read the same quantity.
+    take_lease(ctx, team, caller, client_key).await?;
+    let out = remove_leased(ctx, team, client_key, install).await;
+    release_lease(ctx, team, Some(client_key)).await;
+    let out = out?;
+    reconcile(ctx, team, "relay_remove").await?;
+    effects(ctx, team, vec![audit("relay_install_removed", client_key)]).await;
+    ok(install_body(out.as_ref(), ctx))
+}
+
+async fn remove_leased(
+    ctx: &Ctx,
+    team: &str,
+    client_key: &str,
+    install: &str,
+) -> Result<Option<RelayBill>, ApiError> {
+    // Read under the lease: the quantity and the install as they are now.
     let relay_row = linked(ctx, team, install).await?;
+    reconcile(ctx, team, "relay_remove").await?;
     let row = ctx.row(team).await?;
     let change = relay::stop_paying_change(&row, &relay_row);
     if change != StopPaying::Nothing {
@@ -230,14 +254,11 @@ pub async fn remove(
             StopPaying::Nothing => {}
         }
     }
-    let out = relay::stop_paying(
+    Ok(relay::stop_paying(
         ctx.table.as_ref(),
         install,
         row.current_period_end.as_deref(),
         ctx.now(),
     )
-    .await?;
-    reconcile(ctx, team, "relay_remove").await?;
-    effects(ctx, team, vec![audit("relay_install_removed", client_key)]).await;
-    ok(install_body(out.as_ref(), ctx))
+    .await?)
 }

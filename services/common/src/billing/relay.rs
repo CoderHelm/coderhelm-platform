@@ -103,6 +103,23 @@ pub fn understands_relay_billing(version: Option<&str>) -> bool {
     }
 }
 
+/// Whether `a` is a later release than `b` (release numbers only; anything
+/// else is never later).
+pub fn version_newer(a: &str, b: &str) -> bool {
+    match (core(a), core(b)) {
+        (Some(x), Some(y)) => x > y,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// The gate's view of an install's release: the newer of what the call
+/// says (an unsigned header) and what the install's record holds, so a
+/// header can never take an install back below the minimum.
+pub fn understands_either(header: Option<&str>, stored: &str) -> bool {
+    understands_relay_billing(header) || understands_relay_billing(Some(stored))
+}
+
 // ── The row ──────────────────────────────────────────────────────────────
 
 /// One install's relay billing (9.1), with what task 3 keeps beside the
@@ -384,6 +401,29 @@ pub fn status_view(
 }
 
 // ── The first billed call and the free month ─────────────────────────────
+
+/// The gate for one billed call (8.5), with the flags already read: while
+/// billing isn't enforced it answers `Serve` and touches nothing (no row,
+/// no free-month marker: free months start at go-live, so the launch
+/// script's grandfathering sees every install as it was). Once enforced,
+/// the first billed call starts the free month. Answers the decision and
+/// the row when one was just made.
+pub async fn gate(
+    t: &dyn Table,
+    flags: &BillingFlags,
+    install: &str,
+    cloudfront: &str,
+    accounts: &[String],
+    understands: bool,
+    now: DateTime<Utc>,
+) -> Result<(Decision, Option<RelayBill>), StoreError> {
+    if !flags.enforced {
+        return Ok((Decision::Serve, None));
+    }
+    let (row, made) = on_billed_call(t, install, cloudfront, accounts, flags, now).await?;
+    let d = decide(Some(&row), flags, understands, now);
+    Ok((d, made.then_some(row)))
+}
 
 /// Normalizes a GitHub account login for the free-month markers.
 pub fn account_key(login: &str) -> String {
@@ -847,6 +887,38 @@ pub async fn take_link(
 
 // ── Linking to a team, paying, stopping ──────────────────────────────────
 
+/// Why a relay checkout can't start for this install now (12.10): it is
+/// already paid, included, owed (past due), or free for good. A second
+/// subscribe would charge the team again.
+pub fn subscribe_refusal(row: &RelayBill, now: DateTime<Utc>) -> Option<&'static str> {
+    match effective_state(row, now) {
+        RelayState::Paid | RelayState::PastDue => Some("This install's relay is already paid."),
+        RelayState::Included => Some("This install's relay is already included with Team."),
+        RelayState::Grandfathered => {
+            Some("This install's relay is free: it used the relay before billing started.")
+        }
+        _ => None,
+    }
+}
+
+/// The error `link_to_team` answers when another team still pays for or
+/// includes the install: that team removes it first.
+pub const PAID_ELSEWHERE: &str = "paid_elsewhere";
+
+/// Whether another team than `team` still pays for or includes the install.
+pub fn paid_elsewhere(row: &RelayBill, team: &str, now: DateTime<Utc>) -> bool {
+    let other = row
+        .billing_team
+        .as_deref()
+        .is_some_and(|t| !t.is_empty() && t != team);
+    other
+        && (row.checkout_pending
+            || matches!(
+                effective_state(row, now),
+                RelayState::Paid | RelayState::Included | RelayState::PastDue
+            ))
+}
+
 /// Whether a team's state includes the relay (Team, or internal).
 pub fn team_includes(state: State) -> bool {
     matches!(
@@ -876,7 +948,12 @@ pub async fn link_to_team(
             Err(e) => return Err(e),
         }
     }
+    let mut blocked = false;
     let row = update(t, install, now, |r| {
+        if paid_elsewhere(r, team, now) {
+            blocked = true;
+            return false;
+        }
         from = Some(r.state);
         r.billing_team = Some(team.to_string());
         r.linked_by = Some(by.to_string());
@@ -891,6 +968,9 @@ pub async fn link_to_team(
     })
     .await?
     .ok_or(StoreError::Other("relay row vanished".into()))?;
+    if blocked {
+        return Err(StoreError::Other(PAID_ELSEWHERE.into()));
+    }
     if let Some(from) = from {
         notify_move(t, fx, &row, from, now).await;
     }
@@ -1186,6 +1266,16 @@ pub struct RelaySweep {
 /// installs to `past_due`, canceled to grace.
 pub async fn sweep(t: &dyn Table, fx: &dyn BillingEffects, now: DateTime<Utc>) -> RelaySweep {
     let mut out = RelaySweep::default();
+    // Nothing moves before go-live: no row stops while billing is off.
+    match store::get_flags(t).await {
+        Ok(f) if f.enforced => {}
+        Ok(_) => return out,
+        Err(e) => {
+            tracing::error!(error = %e, "relay sweep could not read the flags");
+            out.errors += 1;
+            return out;
+        }
+    }
     let items = match t.scan_sk(RELAYBILL_SK).await {
         Ok(i) => i,
         Err(e) => {

@@ -73,6 +73,14 @@ fn forbidden() -> Fail {
     )
 }
 
+fn paid_elsewhere_fail() -> Fail {
+    fail(
+        StatusCode::CONFLICT,
+        "paid_by_another_team",
+        "Another team pays for this install's relay. Ask them to stop paying for it in their Billing page first.",
+    )
+}
+
 fn store_err(e: impl std::fmt::Display) -> Fail {
     warn!(error = %e, "relay billing: store error");
     fail(
@@ -117,8 +125,9 @@ pub fn caller_version(headers: &HeaderMap) -> Option<String> {
 /// 13.1). Fails open on our own read errors: billing never stops work for
 /// our fault.
 pub async fn gate(state: &AppState, headers: &HeaderMap, install: &Install) -> Result<(), Fail> {
-    let understands = relay::understands_relay_billing(caller_version(headers).as_deref());
-    match decide_for(state, install, understands).await {
+    let understands =
+        relay::understands_either(caller_version(headers).as_deref(), &install.version);
+    match decide_within(state, install, understands).await {
         Decision::Serve => Ok(()),
         Decision::Refuse { since } => {
             warn!(install = %install.id, metric = "RelayUnpaidRefused", "relay: refused, billing isn't set up");
@@ -131,12 +140,58 @@ pub async fn gate(state: &AppState, headers: &HeaderMap, install: &Install) -> R
 }
 
 /// Whether hosted forwards GitHub and Jira events to an install now (the
-/// relay part of 8.5: events for a stopped install stay on hosted, kept the
-/// usual 24 hours). The install's stored release decides, as no call of its
-/// own is in hand.
+/// relay part of 8.5). The install's stored release decides, as no call of
+/// its own is in hand.
 pub async fn forward_allowed(state: &AppState, install: &Install) -> bool {
     let understands = relay::understands_relay_billing(Some(install.version.as_str()));
-    decide_for(state, install, understands).await == Decision::Serve
+    decide_within(state, install, understands).await == Decision::Serve
+}
+
+/// How long the gate may take on a billed call (token, forward, email):
+/// past it the call is served. Billing never slows or stops the relay for
+/// our own store's sake.
+pub const GATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// `work` within [`GATE_BUDGET`], else `Serve`.
+pub async fn within_budget(
+    budget: std::time::Duration,
+    work: impl std::future::Future<Output = Decision>,
+) -> Decision {
+    match tokio::time::timeout(budget, work).await {
+        Ok(d) => d,
+        Err(_) => {
+            warn!(
+                metric = "RelayGateTimeout",
+                "relay: the gate ran out of time; served"
+            );
+            Decision::Serve
+        }
+    }
+}
+
+async fn decide_within(state: &AppState, install: &Install, understands: bool) -> Decision {
+    within_budget(GATE_BUDGET, decide_for(state, install, understands)).await
+}
+
+/// The staff flags, read at most once a minute per instance (every billed
+/// call asks whether billing is on).
+async fn flags_cached(t: &dyn Table) -> billing::BillingFlags {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, billing::BillingFlags)>> = Mutex::new(None);
+    if let Some((at, f)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if at.elapsed() < Duration::from_secs(60) {
+            return f;
+        }
+    }
+    match store::get_flags(t).await {
+        Ok(f) => {
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), f.clone()));
+            f
+        }
+        // Unreadable: billing off for this call (served, nothing written).
+        Err(_) => billing::BillingFlags::default(),
+    }
 }
 
 async fn decide_for(state: &AppState, install: &Install, understands: bool) -> Decision {
@@ -146,25 +201,30 @@ async fn decide_for(state: &AppState, install: &Install, understands: bool) -> D
     if billing::self_hosted() {
         return Decision::Serve;
     }
+    // Before go-live nothing is read or written past the flags.
+    let flags = flags_cached(t.as_ref()).await;
+    if !flags.enforced {
+        return Decision::Serve;
+    }
     let now = Utc::now();
-    let flags = store::get_flags(t.as_ref()).await.unwrap_or_default();
     let accounts: Vec<String> = hybrid::github_links(state, &install.id)
         .await
         .into_iter()
         .map(|l| l.account)
         .collect();
-    match relay::on_billed_call(
+    match relay::gate(
         t.as_ref(),
+        &flags,
         &install.id,
         &install.cloudfront,
         &accounts,
-        &flags,
+        understands,
         now,
     )
     .await
     {
-        Ok((row, made)) => {
-            if made && row.state == RelayState::FreeMonth {
+        Ok((d, made)) => {
+            if let Some(row) = made.filter(|r| r.state == RelayState::FreeMonth) {
                 relay::notify(
                     t.as_ref(),
                     effects().as_ref(),
@@ -174,7 +234,7 @@ async fn decide_for(state: &AppState, install: &Install, understands: bool) -> D
                 )
                 .await;
             }
-            relay::decide(Some(&row), &flags, understands, now)
+            d
         }
         Err(e) => {
             warn!(install = %install.id, error = %e, "relay: billing row unreadable; served");
@@ -541,6 +601,13 @@ pub async fn link_confirm(
             ))
         }
     }
+    // Another team still pays for or includes it: that team removes it
+    // first (checked before the code is spent).
+    if let Some(row) = relay::get(t.as_ref(), &id).await.map_err(store_err)? {
+        if relay::paid_elsewhere(&row, &req.team_id, now) {
+            return Err(paid_elsewhere_fail());
+        }
+    }
     match relay::take_link(t.as_ref(), &token, &req.code, now)
         .await
         .map_err(store_err)?
@@ -566,7 +633,7 @@ pub async fn link_confirm(
     }
     let team = team_row(t.as_ref(), &req.team_id).await?;
     let included = relay::team_includes(team.state);
-    let row = relay::link_to_team(
+    let row = match relay::link_to_team(
         t.as_ref(),
         effects().as_ref(),
         &id,
@@ -576,7 +643,13 @@ pub async fn link_confirm(
         now,
     )
     .await
-    .map_err(store_err)?;
+    {
+        Ok(r) => r,
+        Err(store::StoreError::Other(m)) if m == relay::PAID_ELSEWHERE => {
+            return Err(paid_elsewhere_fail())
+        }
+        Err(e) => return Err(store_err(e)),
+    };
     hybrid::audit(
         &state,
         &id,
@@ -859,8 +932,10 @@ pub async fn install_link(
 
 /// Keeps a stored `Install.version` current from the version a signed call
 /// carries (the relay gate for forwards reads it).
+/// Only ever later: the header is unsigned, so it may raise the stored
+/// release (an update) but never lower it.
 pub fn version_to_store(headers: &HeaderMap, stored: &str) -> Option<String> {
-    caller_version(headers).filter(|v| v != stored)
+    caller_version(headers).filter(|v| relay::version_newer(v, stored))
 }
 
 #[cfg(test)]

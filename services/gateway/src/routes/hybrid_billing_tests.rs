@@ -122,6 +122,11 @@ fn the_version_a_call_carries_is_kept_when_it_changed() {
         None
     );
     assert_eq!(version_to_store(&headers(None), "v0.8.200"), None);
+    // Never lower: the header is unsigned.
+    assert_eq!(
+        version_to_store(&headers(Some("v0.8.100")), "v0.8.225"),
+        None
+    );
     assert_eq!(version_to_store(&headers(Some("not a release")), ""), None);
 }
 
@@ -205,4 +210,28 @@ fn only_billed_parts_call_the_gate() {
     assert!(!support.contains("hybrid_billing::gate("));
     let release = include_str!("hybrid_release.rs");
     assert!(!release.contains("hybrid_billing::gate("));
+}
+
+/// Review finding 2: the gate has a time budget on the hot path; past it
+/// the call is served.
+#[tokio::test]
+async fn a_slow_gate_serves_the_call() {
+    let slow = async {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        Decision::Refuse {
+            since: "2026-12-01T00:00:00Z".into(),
+        }
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(
+        within_budget(std::time::Duration::from_millis(50), slow).await,
+        Decision::Serve
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let quick = async { Decision::Refuse { since: "x".into() } };
+    assert_eq!(
+        within_budget(GATE_BUDGET, quick).await,
+        Decision::Refuse { since: "x".into() }
+    );
+    assert!(GATE_BUDGET <= std::time::Duration::from_millis(300));
 }
