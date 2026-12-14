@@ -126,6 +126,42 @@ pub(crate) async fn bot_identity(github: &GitHubClient) -> Result<Identity, Stri
     Ok((login.clone(), super::noreply(id, &login)))
 }
 
+/// What CoderHelm never writes from a machine's upload: a guarded path
+/// (CI workflows, CODEOWNERS, git hooks), or a secret the change adds to
+/// a file (`push_gate::outgoing`). `before` reads a path's text on the
+/// base. `Err` names the path and why; the landing stops there.
+pub(crate) fn outgoing_refusal(
+    changes: &[Change],
+    before: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    use common::push_gate::outgoing;
+    for (path, change) in changes {
+        if let Some(g) = outgoing::guarded_path(path) {
+            return Err(outgoing::PathRefused {
+                path: path.clone(),
+                guarded: g,
+            }
+            .to_string());
+        }
+        let Some((_, bytes)) = change else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let hits = outgoing::new_secret_hits(path, text, before(path).as_deref());
+        if !hits.is_empty() {
+            let said: Vec<String> = hits.iter().map(|h| h.said()).collect();
+            return Err(format!(
+                "{}the upload adds a secret: {}",
+                outgoing::STOP_LEAD,
+                said.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `commits` again on `base_sha`, one by one, with `author` and
 /// `committer`. Answers the last commit (the base when nothing changed).
 pub(crate) async fn rebuild(
@@ -147,6 +183,20 @@ pub(crate) async fn rebuild(
         if changes.is_empty() {
             continue;
         }
+        // The base's text of each file the commit writes, for the secret
+        // scan (only what the change adds counts).
+        let mut base_text: std::collections::HashMap<String, String> = Default::default();
+        for (path, change) in &changes {
+            if change.is_some() && common::push_gate::outgoing::guarded_path(path).is_none() {
+                if let Ok(Some(t)) = github
+                    .read_file_if_exists(owner, repo, path, base_sha)
+                    .await
+                {
+                    base_text.insert(path.clone(), t);
+                }
+            }
+        }
+        outgoing_refusal(&changes, &|p| base_text.get(p).cloned())?;
         let mut entries: Vec<(String, Option<GitEntry>)> = Vec::new();
         for (path, ch) in changes {
             match ch {
@@ -962,6 +1012,31 @@ mod tests {
         assert_eq!(body["committer"]["name"], "coderhelm[bot]");
         assert_eq!(body["message"], "Round the cart total once");
         assert_eq!(body["parents"][0], "base1");
+    }
+
+    #[test]
+    fn guarded_paths_and_new_secrets_are_never_written() {
+        let none = |_: &str| None;
+        let w = |p: &str, t: &str| {
+            (
+                p.to_string(),
+                Some(("100644".to_string(), t.as_bytes().to_vec())),
+            )
+        };
+        assert!(
+            outgoing_refusal(&[w("src/cart/total.ts", "export const a = 1;\n")], &none).is_ok()
+        );
+        let e =
+            outgoing_refusal(&[w(".github/workflows/ci.yml", "on: push\n")], &none).unwrap_err();
+        assert!(e.contains(".github/workflows/ci.yml"));
+        let removed = (".husky/pre-commit".to_string(), None);
+        assert!(outgoing_refusal(&[removed], &none).is_err());
+        let key = "const k = \"AKIAZ7QW3RTY5UIO9PLM\";\n";
+        let e = outgoing_refusal(&[w("src/aws.ts", key)], &none).unwrap_err();
+        assert!(e.contains("src/aws.ts") && !e.contains("AKIAZ7QW3RTY5UIO9PLM"));
+        // A line the base already held is not the change's.
+        let before = |_: &str| Some(key.to_string());
+        assert!(outgoing_refusal(&[w("src/aws.ts", key)], &before).is_ok());
     }
 
     #[test]
