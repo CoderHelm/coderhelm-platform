@@ -447,9 +447,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         && home::write_private(&settings_file, prof.settings().to_string().as_bytes()).is_ok()
         && home::write_private(
             &mcp_file,
-            prof.mcp_config(&ctx.runner_bin, &c.run_id, &nonce)
-                .to_string()
-                .as_bytes(),
+            prof.mcp_config(
+                &ctx.runner_bin,
+                &c.run_id,
+                &nonce,
+                &mcp::socket_path(&c.run_id),
+            )
+            .to_string()
+            .as_bytes(),
         )
         .is_ok()
         && home::write_private(

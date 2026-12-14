@@ -362,14 +362,17 @@ impl RunProfile {
         s
     }
 
-    /// The MCP config: the CoderHelm stdio child, and nothing else.
-    pub fn mcp_config(&self, runner_bin: &Path, run_id: &str, nonce: &str) -> Value {
+    /// The MCP config: the CoderHelm stdio child, and nothing else. The
+    /// socket path is passed explicitly, so the child finds the daemon's
+    /// socket whatever its own environment says (Claude's environment has
+    /// no `CODERHELM_HOME`).
+    pub fn mcp_config(&self, runner_bin: &Path, run_id: &str, nonce: &str, socket: &Path) -> Value {
         json!({
             "mcpServers": {
                 "coderhelm": {
                     "type": "stdio",
                     "command": runner_bin.to_string_lossy(),
-                    "args": ["mcp", "--run", run_id, "--nonce", nonce],
+                    "args": ["mcp", "--run", run_id, "--nonce", nonce, "--socket", socket.to_string_lossy()],
                     "env": {},
                 }
             }
@@ -630,13 +633,26 @@ mod tests {
     #[test]
     fn the_mcp_config_names_only_coderhelm() {
         let p = profile(&[], false);
-        let m = p.mcp_config(Path::new("/usr/local/bin/coderhelm"), "run_1", "n1");
+        let m = p.mcp_config(
+            Path::new("/usr/local/bin/coderhelm"),
+            "run_1",
+            "n1",
+            Path::new("/Users/priya/.coderhelm/run/run_1/mcp.sock"),
+        );
         let servers = m["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers["coderhelm"]["type"], "stdio");
         assert_eq!(
             strings(&servers["coderhelm"]["args"]),
-            vec!["mcp", "--run", "run_1", "--nonce", "n1"]
+            vec![
+                "mcp",
+                "--run",
+                "run_1",
+                "--nonce",
+                "n1",
+                "--socket",
+                "/Users/priya/.coderhelm/run/run_1/mcp.sock"
+            ]
         );
         assert!(!m.to_string().to_lowercase().contains("token"));
     }
@@ -678,8 +694,13 @@ mod live {
         std::fs::write(out.join("settings.json"), p.settings().to_string()).unwrap();
         std::fs::write(
             out.join("mcp.json"),
-            p.mcp_config(std::path::Path::new("/bin/cat"), "run_1", "n")
-                .to_string(),
+            p.mcp_config(
+                std::path::Path::new("/bin/cat"),
+                "run_1",
+                "n",
+                &out.join("mcp.sock"),
+            )
+            .to_string(),
         )
         .unwrap();
         std::fs::write(
