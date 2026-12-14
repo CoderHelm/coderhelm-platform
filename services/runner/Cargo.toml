@@ -1,0 +1,29 @@
+[package]
+name = "coderhelm-runner"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "The CoderHelm runner: takes the tickets CoderHelm offers this machine and works them with the person's own Claude Code, under a locked profile."
+
+[[bin]]
+name = "coderhelm"
+path = "src/main.rs"
+
+[lib]
+name = "coderhelm_runner"
+path = "src/lib.rs"
+
+[dependencies]
+runner-api = { path = "../runner-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+chrono = "0.4"
+rand = "0.9"
+libc = "0.2"
+aes-gcm = "0.10"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"], default-features = false }
+
+[dev-dependencies]

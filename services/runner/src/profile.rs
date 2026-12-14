@@ -1,0 +1,696 @@
+//! The run profile: the Claude Code settings, MCP config and command line
+//! for one run, built fresh per run from a template compiled into this
+//! binary. The server's [`Limits`] can narrow it (fewer commands, fewer
+//! turns, a model), never widen it: its commands pass the hard-deny list
+//! below or are dropped, and nothing else it sends becomes a rule.
+//!
+//! Every flag and settings key here is from Claude Code's docs
+//! (code.claude.com/docs/en: cli-reference, headless, permissions,
+//! settings, settings-reference, sandboxing).
+
+use std::path::{Path, PathBuf};
+
+use runner_api::run::Limits;
+use serde_json::{json, Value};
+
+/// Hosts sandboxed commands may reach: package registries and GitHub, as
+/// the platform's cloud sandbox (`agent_policy::DEFAULT_EGRESS`).
+pub const EGRESS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "npm.pkg.github.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "rubygems.org",
+    "repo.maven.apache.org",
+    "repo1.maven.org",
+    "plugins.gradle.org",
+    "services.gradle.org",
+    "api.nuget.org",
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "nodejs.org",
+    "releases.hashicorp.com",
+    "www.hashicorp.com",
+    "playwright.azureedge.net",
+    "cdn.playwright.dev",
+];
+
+/// Bash rules every run denies.
+pub const DENY_BASH: &[&str] = &[
+    "Bash(git push)",
+    "Bash(git push *)",
+    "Bash(git remote *)",
+    "Bash(git config *)",
+    "Bash(git credential *)",
+    "Bash(git submodule *)",
+    "Bash(git -c *)",
+    "Bash(curl)",
+    "Bash(curl *)",
+    "Bash(wget)",
+    "Bash(wget *)",
+    "Bash(gh)",
+    "Bash(gh *)",
+    "Bash(sudo *)",
+    "Bash(su *)",
+    "Bash(ssh *)",
+    "Bash(scp *)",
+    "Bash(sftp *)",
+    "Bash(rsync *)",
+    "Bash(nc *)",
+    "Bash(ncat *)",
+    "Bash(telnet *)",
+    "Bash(security *)",
+    "Bash(osascript *)",
+    "Bash(launchctl *)",
+    "Bash(systemctl *)",
+    "Bash(crontab *)",
+];
+
+/// Credential places Claude's file tools may never read (home-relative).
+pub const DENY_READ_HOME: &[&str] = &[
+    "~/.ssh/**",
+    "~/.aws/**",
+    "~/.kube/**",
+    "~/.config/gh/**",
+    "~/.docker/**",
+    "~/.npmrc",
+    "~/.netrc",
+    "~/.git-credentials",
+    "~/.gnupg/**",
+];
+
+/// The first words a server command may never start with.
+const HARD_DENY_WORDS: &[&str] = &[
+    "curl",
+    "wget",
+    "gh",
+    "sudo",
+    "su",
+    "doas",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "nc",
+    "ncat",
+    "netcat",
+    "telnet",
+    "ftp",
+    "security",
+    "osascript",
+    "launchctl",
+    "systemctl",
+    "crontab",
+    "open",
+    "xdg-open",
+    "eval",
+    "exec",
+    "source",
+    ".",
+    "env",
+    "nohup",
+    "xargs",
+    "kill",
+    "pkill",
+    "killall",
+    "chmod",
+    "chown",
+    "rm",
+    "mv",
+    "cp",
+    "dd",
+    "mkfs",
+    "mount",
+    "docker",
+    "podman",
+    "kubectl",
+    "aws",
+    "gcloud",
+    "az",
+    "claude",
+    "coderhelm",
+    "printenv",
+    "set",
+    "export",
+    "unset",
+    "alias",
+    "find",
+    "tee",
+    "cat",
+];
+
+/// Interpreters and runners that take arbitrary code: allowed only with a
+/// fixed subcommand, never alone.
+const NEEDS_SUBCOMMAND: &[&str] = &[
+    "node", "python", "python3", "ruby", "perl", "bash", "sh", "zsh", "fish", "deno", "bun", "npx",
+    "pnpx", "uv", "uvx", "pipx", "php", "java", "dotnet",
+];
+
+/// git subcommands a run may never be allowed.
+const GIT_DENY: &[&str] = &[
+    "push",
+    "remote",
+    "config",
+    "credential",
+    "submodule",
+    "fetch",
+    "pull",
+    "clone",
+    "daemon",
+    "send-email",
+    "filter-branch",
+    "-c",
+    "-C",
+    "--git-dir",
+    "--work-tree",
+    "--exec-path",
+];
+
+/// Why a server command was dropped, or `None` when it may become a rule.
+pub fn hard_denied(cmd: &str) -> Option<&'static str> {
+    let c = cmd.trim();
+    if c.is_empty() || c.len() > 200 {
+        return Some("empty or too long");
+    }
+    if c.chars().any(|ch| ch.is_control()) {
+        return Some("control characters");
+    }
+    // One plain command: no chaining, pipes, redirects, substitution,
+    // globbing, variables, quoting tricks or paths into home.
+    for bad in [
+        ";", "&", "|", "`", "$", ">", "<", "(", ")", "{", "}", "*", "?", "[", "]", "\\", "\"", "'",
+        "~", "!", "#",
+    ] {
+        if c.contains(bad) {
+            return Some("shell syntax");
+        }
+    }
+    let words: Vec<&str> = c.split_whitespace().collect();
+    let first = words[0];
+    if first.contains('/') || first.contains('=') {
+        return Some("a path or an assignment as the program");
+    }
+    let lower = first.to_ascii_lowercase();
+    if HARD_DENY_WORDS.contains(&lower.as_str()) {
+        return Some("a denied program");
+    }
+    if NEEDS_SUBCOMMAND.contains(&lower.as_str()) && words.len() < 2 {
+        return Some("an interpreter without a fixed subcommand");
+    }
+    if NEEDS_SUBCOMMAND.contains(&lower.as_str())
+        && matches!(words[1], "-c" | "-e" | "--eval" | "-p" | "--print" | "-r")
+    {
+        return Some("an interpreter running inline code");
+    }
+    if lower == "git" && words.get(1).is_none_or(|w| GIT_DENY.contains(w)) {
+        return Some("a git command only CoderHelm runs");
+    }
+    if words.iter().any(|w| {
+        let w = w.to_ascii_lowercase();
+        w.contains(".env") || w.contains(".ssh") || w.contains(".aws") || w.starts_with('/')
+    }) {
+        return Some("a credential or absolute path");
+    }
+    None
+}
+
+/// The `Bash(...)` allow rules for the server's commands: each one that
+/// passes [`hard_denied`], exactly and with arguments.
+pub fn command_rules(commands: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut rules = Vec::new();
+    let mut dropped = Vec::new();
+    for c in commands {
+        match hard_denied(c) {
+            None => {
+                let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+                let exact = format!("Bash({c})");
+                let with_args = format!("Bash({c} *)");
+                if !rules.contains(&exact) {
+                    rules.push(exact);
+                    rules.push(with_args);
+                }
+            }
+            Some(_) => dropped.push(c.clone()),
+        }
+    }
+    (rules, dropped)
+}
+
+/// The git commands Claude may run itself, to commit in its worktree.
+pub const GIT_ALLOW: &[&str] = &[
+    "Bash(git status)",
+    "Bash(git status *)",
+    "Bash(git diff)",
+    "Bash(git diff *)",
+    "Bash(git log *)",
+    "Bash(git show *)",
+    "Bash(git add *)",
+    "Bash(git commit *)",
+    "Bash(git rm *)",
+    "Bash(git mv *)",
+    "Bash(git restore *)",
+];
+
+/// Everything one run's profile depends on.
+#[derive(Debug, Clone)]
+pub struct RunProfile {
+    /// The run's worktree (the working directory).
+    pub worktree: PathBuf,
+    /// The runner's root (`~/.coderhelm`), whose private parts are denied.
+    pub root: PathBuf,
+    /// The person's home folder.
+    pub user_home: PathBuf,
+    pub limits: Limits,
+    pub keep_sessions: bool,
+}
+
+fn abs_rule(tool: &str, p: &Path, tail: &str) -> String {
+    // `//path` is an absolute path in a permission rule.
+    let s = p.to_string_lossy();
+    let s = s.trim_end_matches('/');
+    format!("{tool}(/{s}{tail})")
+}
+
+impl RunProfile {
+    /// The settings JSON passed with `--settings` (and nothing else is
+    /// loaded: `--setting-sources user` points at the CoderHelm folder,
+    /// whose own settings.json is this same template without run rules).
+    pub fn settings(&self) -> Value {
+        let (cmd_rules, _) = command_rules(&self.limits.commands);
+        let mut allow: Vec<String> = vec![
+            abs_rule("Read", &self.worktree, "/**"),
+            abs_rule("Edit", &self.worktree, "/**"),
+            "mcp__coderhelm__*".into(),
+        ];
+        allow.extend(GIT_ALLOW.iter().map(|s| s.to_string()));
+        allow.extend(cmd_rules);
+
+        let mut deny: Vec<String> = DENY_BASH.iter().map(|s| s.to_string()).collect();
+        deny.push("WebFetch".into());
+        deny.push("WebSearch".into());
+        for p in DENY_READ_HOME {
+            deny.push(format!("Read({p})"));
+        }
+        deny.push("Read(**/.env*)".into());
+        deny.push("Read(//**/.env*)".into());
+        for sub in ["state", "run", "logs", "reports", "bin", "repos", "claude"] {
+            deny.push(abs_rule("Read", &self.root.join(sub), "/**"));
+        }
+        deny.push(abs_rule("Read", &self.root.join("config.json"), ""));
+
+        let mut cred_files: Vec<Value> = [
+            ".ssh",
+            ".aws",
+            ".kube",
+            ".config/gh",
+            ".docker",
+            ".npmrc",
+            ".netrc",
+            ".git-credentials",
+            ".gnupg",
+        ]
+        .iter()
+        .map(|p| json!({"path": format!("~/{p}"), "mode": "deny"}))
+        .collect();
+        for sub in ["state", "run", "logs", "reports", "bin", "config.json"] {
+            cred_files.push(json!({"path": self.root.join(sub).to_string_lossy(), "mode": "deny"}));
+        }
+        let deny_read: Vec<String> = ["state", "run", "logs", "reports", "bin", "config.json"]
+            .iter()
+            .map(|s| self.root.join(s).to_string_lossy().to_string())
+            .collect();
+
+        let s = json!({
+            "permissions": {
+                "defaultMode": "dontAsk",
+                "denyInsteadOfPrompting": true,
+                "disableBypassPermissionsMode": "disable",
+                "blockReadsOutsideWorkingDirectories": true,
+                "blockWritesOutsideWorkingDirectories": true,
+                "allow": allow,
+                "deny": deny,
+            },
+            "disableAllHooks": true,
+            // Session files kept at most a week when the team keeps them;
+            // otherwise `--no-session-persistence` writes none.
+            "cleanupPeriodDays": if self.keep_sessions { 7 } else { 1 },
+            "sandbox": {
+                "enabled": true,
+                "failIfUnavailable": true,
+                "allowUnsandboxedCommands": false,
+                "autoAllowBashIfSandboxed": false,
+                "network": {
+                    "allowedDomains": EGRESS,
+                    "strictAllowlist": true,
+                },
+                "filesystem": {
+                    "denyRead": deny_read,
+                },
+                "credentials": {
+                    "files": cred_files,
+                },
+            },
+        });
+        s
+    }
+
+    /// The MCP config: the CoderHelm stdio child, and nothing else.
+    pub fn mcp_config(&self, runner_bin: &Path, run_id: &str, nonce: &str) -> Value {
+        json!({
+            "mcpServers": {
+                "coderhelm": {
+                    "type": "stdio",
+                    "command": runner_bin.to_string_lossy(),
+                    "args": ["mcp", "--run", run_id, "--nonce", nonce],
+                    "env": {},
+                }
+            }
+        })
+    }
+
+    /// `claude`'s arguments. The prompt itself goes on stdin.
+    pub fn args(&self, settings_file: &Path, mcp_file: &Path, prompt_line: &str) -> Vec<String> {
+        let mut a: Vec<String> = vec![
+            "-p".into(),
+            prompt_line.into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--setting-sources".into(),
+            "user".into(),
+            "--settings".into(),
+            settings_file.to_string_lossy().into(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            mcp_file.to_string_lossy().into(),
+            "--permission-mode".into(),
+            "dontAsk".into(),
+            "--permission-prompts".into(),
+            "none".into(),
+        ];
+        if !self.keep_sessions {
+            a.push("--no-session-persistence".into());
+        }
+        if self.limits.max_turns > 0 {
+            a.push("--max-turns".into());
+            a.push(self.limits.max_turns.to_string());
+        }
+        let model = self.limits.model.trim();
+        if !model.is_empty()
+            && model.len() <= 80
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
+        {
+            a.push("--model".into());
+            a.push(model.into());
+        }
+        a
+    }
+}
+
+/// The CoderHelm folder's own settings.json (`--setting-sources user` loads
+/// it): the template's fixed part, so a session started in that folder by
+/// hand gets the same denials.
+pub fn base_user_settings(root: &Path, user_home: &Path) -> Value {
+    let p = RunProfile {
+        worktree: root.join("work"),
+        root: root.to_path_buf(),
+        user_home: user_home.to_path_buf(),
+        limits: Limits {
+            max_turns: 0,
+            wall_minutes: 0,
+            stall_minutes: 0,
+            model: String::new(),
+            commands: Vec::new(),
+        },
+        keep_sessions: false,
+    };
+    let mut s = p.settings();
+    // No worktree rules in the base.
+    if let Some(a) = s["permissions"]["allow"].as_array_mut() {
+        a.retain(|r| {
+            r.as_str()
+                .is_some_and(|r| !r.starts_with("Read(/") && !r.starts_with("Edit(/"))
+        });
+    }
+    s
+}
+
+/// The environment Claude starts with: the person's PATH and locale, the
+/// CoderHelm config folder, the proxy, and nothing secret. The run token is
+/// never here.
+pub fn claude_env(cfg: &crate::home::Config) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for k in [
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.to_string(), v));
+        }
+    }
+    env.push((
+        "CLAUDE_CONFIG_DIR".into(),
+        crate::home::claude_dir().to_string_lossy().into(),
+    ));
+    if !cfg.proxy.is_empty() {
+        env.push(("HTTPS_PROXY".into(), cfg.proxy.clone()));
+        env.push(("HTTP_PROXY".into(), cfg.proxy.clone()));
+    }
+    if !cfg.ca.is_empty() {
+        env.push(("NODE_EXTRA_CA_CERTS".into(), cfg.ca.clone()));
+    }
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(commands: &[&str], keep: bool) -> RunProfile {
+        RunProfile {
+            worktree: PathBuf::from("/Users/priya/.coderhelm/work/run_1"),
+            root: PathBuf::from("/Users/priya/.coderhelm"),
+            user_home: PathBuf::from("/Users/priya"),
+            limits: Limits {
+                max_turns: 40,
+                wall_minutes: 60,
+                stall_minutes: 15,
+                model: "opus".into(),
+                commands: commands.iter().map(|s| s.to_string()).collect(),
+            },
+            keep_sessions: keep,
+        }
+    }
+
+    fn strings(v: &Value) -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn every_allow_deny_and_sandbox_key_is_present() {
+        let p = profile(&["npm test", "pnpm run lint"], false);
+        let s = p.settings();
+        let perm = &s["permissions"];
+        assert_eq!(perm["defaultMode"], "dontAsk");
+        assert_eq!(perm["blockReadsOutsideWorkingDirectories"], true);
+        assert_eq!(perm["blockWritesOutsideWorkingDirectories"], true);
+        assert_eq!(perm["disableBypassPermissionsMode"], "disable");
+        assert_eq!(perm["denyInsteadOfPrompting"], true);
+        let allow = strings(&perm["allow"]);
+        for r in [
+            "Read(//Users/priya/.coderhelm/work/run_1/**)",
+            "Edit(//Users/priya/.coderhelm/work/run_1/**)",
+            "mcp__coderhelm__*",
+            "Bash(npm test)",
+            "Bash(npm test *)",
+            "Bash(pnpm run lint)",
+            "Bash(git commit *)",
+        ] {
+            assert!(allow.contains(&r.to_string()), "missing allow {r}");
+        }
+        let deny = strings(&perm["deny"]);
+        for r in [
+            "Bash(git push *)",
+            "Bash(curl *)",
+            "Bash(wget *)",
+            "Bash(gh *)",
+            "Bash(sudo *)",
+            "Bash(ssh *)",
+            "Bash(scp *)",
+            "WebFetch",
+            "WebSearch",
+            "Read(~/.ssh/**)",
+            "Read(~/.aws/**)",
+            "Read(~/.kube/**)",
+            "Read(~/.config/gh/**)",
+            "Read(~/.docker/**)",
+            "Read(~/.npmrc)",
+            "Read(**/.env*)",
+            "Read(//Users/priya/.coderhelm/state/**)",
+            "Read(//Users/priya/.coderhelm/run/**)",
+        ] {
+            assert!(deny.contains(&r.to_string()), "missing deny {r}");
+        }
+        // Nothing allowed is also denied, and no unanchored MCP allow.
+        assert!(!allow.iter().any(|a| a == "mcp__*"));
+        let sb = &s["sandbox"];
+        assert_eq!(sb["enabled"], true);
+        assert_eq!(sb["failIfUnavailable"], true);
+        assert_eq!(sb["allowUnsandboxedCommands"], false);
+        assert_eq!(sb["network"]["strictAllowlist"], true);
+        assert!(sb["network"].get("allowUnixSockets").is_none());
+        assert!(sb["network"].get("allowAllUnixSockets").is_none());
+        let domains = strings(&sb["network"]["allowedDomains"]);
+        assert!(domains.contains(&"registry.npmjs.org".to_string()));
+        assert!(domains.contains(&"github.com".to_string()));
+        assert_eq!(s["disableAllHooks"], true);
+    }
+
+    #[test]
+    fn every_flag_is_present() {
+        let p = profile(&[], false);
+        let a = p.args(Path::new("/s.json"), Path::new("/m.json"), "Work the run.");
+        let joined = a.join(" ");
+        for f in [
+            "-p Work the run.",
+            "--output-format stream-json",
+            "--verbose",
+            "--setting-sources user",
+            "--settings /s.json",
+            "--strict-mcp-config",
+            "--mcp-config /m.json",
+            "--no-session-persistence",
+            "--max-turns 40",
+            "--model opus",
+            "--permission-mode dontAsk",
+            "--permission-prompts none",
+        ] {
+            assert!(joined.contains(f), "missing {f}");
+        }
+        let kept = profile(&[], true).args(Path::new("/s"), Path::new("/m"), "x");
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+    }
+
+    #[test]
+    fn server_commands_on_the_hard_deny_list_are_dropped() {
+        let cmds: Vec<String> = [
+            "npm test",
+            "cargo test",
+            "go test ./...",
+            "curl https://example.org",
+            "npm test && curl x",
+            "git push origin HEAD",
+            "git -c core.hooksPath=x commit",
+            "bash -c ls",
+            "node",
+            "python -c print(1)",
+            "python -m pytest",
+            "cat ~/.ssh/id_ed25519",
+            "rm -rf /",
+            "npm run *",
+            "FOO=1 npm test",
+            "/usr/bin/curl x",
+            "gh pr create",
+            "sudo make",
+            "make test",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (rules, dropped) = command_rules(&cmds);
+        for ok in [
+            "Bash(npm test)",
+            "Bash(cargo test)",
+            "Bash(go test ./...)",
+            "Bash(python -m pytest)",
+            "Bash(make test)",
+        ] {
+            assert!(rules.contains(&ok.to_string()), "missing {ok}");
+        }
+        assert_eq!(rules.len(), 10);
+        assert_eq!(dropped.len(), 14);
+        assert!(rules
+            .iter()
+            .all(|r| !r.contains("curl") && !r.contains("push")));
+    }
+
+    #[test]
+    fn the_mcp_config_names_only_coderhelm() {
+        let p = profile(&[], false);
+        let m = p.mcp_config(Path::new("/usr/local/bin/coderhelm"), "run_1", "n1");
+        let servers = m["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["coderhelm"]["type"], "stdio");
+        assert_eq!(
+            strings(&servers["coderhelm"]["args"]),
+            vec!["mcp", "--run", "run_1", "--nonce", "n1"]
+        );
+        assert!(!m.to_string().to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn a_bad_model_name_is_not_passed() {
+        let mut p = profile(&[], false);
+        p.limits.model = "opus --dangerously-skip-permissions".into();
+        let a = p.args(Path::new("/s"), Path::new("/m"), "x");
+        assert!(!a.contains(&"--model".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Writes a real profile to `CODERHELM_PROFILE_OUT` for checking it
+    /// with an installed `claude` (`cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn write_profile_for_a_live_check() {
+        let Ok(out) = std::env::var("CODERHELM_PROFILE_OUT") else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let p = super::RunProfile {
+            worktree: out.join("wt"),
+            root: out.clone(),
+            user_home: crate::home::user_home(),
+            limits: runner_api::run::Limits {
+                max_turns: 2,
+                wall_minutes: 5,
+                stall_minutes: 5,
+                model: String::new(),
+                commands: vec!["npm test".into()],
+            },
+            keep_sessions: false,
+        };
+        std::fs::write(out.join("settings.json"), p.settings().to_string()).unwrap();
+        std::fs::write(
+            out.join("mcp.json"),
+            p.mcp_config(std::path::Path::new("/bin/cat"), "run_1", "n")
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            out.join("args"),
+            p.args(
+                &out.join("settings.json"),
+                &out.join("mcp.json"),
+                "Reply with OK.",
+            )
+            .join("\n"),
+        )
+        .unwrap();
+    }
+}
