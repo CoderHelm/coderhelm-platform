@@ -5029,6 +5029,8 @@ async fn fix_context(
         .await,
         related: Vec::new(),
         new_run_id: None,
+        assignee_id: None,
+        route_override: None,
         followup_of: None,
         after_merge: false,
         merged_note: common::merged_ticket::note_of(run_record),
@@ -5212,6 +5214,50 @@ async fn run_fix_round(
         && super::round_gate::stopped(state, &msg.team_id, &msg.run_id, &round).await
     {
         return Ok(RoundEnd::Parked);
+    }
+    // A fresh code round may run on the assignee's machine
+    // (`local_run::fix_route`): it is offered there and this step ends.
+    if round.wip_branch.is_empty() {
+        if let Some(kind) = super::local_run::fix_route::kind_of(round.kind, !round.scoped) {
+            let scope = ctx
+                .github
+                .compare_changed_files(pr.owner, pr.repo, &ctx.ticket_msg.base_branch, pr.branch)
+                .await
+                .unwrap_or_default();
+            match super::local_run::fix_route::route_round(
+                state,
+                &ctx.github,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.branch,
+                kind,
+                &round.feedback,
+                scope,
+                "",
+                &crate::models::WorkerMessage::Resume(msg.clone()),
+            )
+            .await
+            {
+                super::local_run::fix_route::Routed::Cloud => {}
+                super::local_run::fix_route::Routed::Local
+                | super::local_run::fix_route::Routed::Busy => {
+                    super::round::record(state, &msg.team_id, &msg.run_id, &round.parked(false))
+                        .await;
+                    set_run_awaiting_ci(
+                        state,
+                        &ctx.ticket_msg,
+                        &msg.run_id,
+                        pr.url,
+                        pr.number,
+                        pr.branch,
+                        &ctx.usage,
+                        wall_clock_secs(created_at, start),
+                    )
+                    .await?;
+                    return Ok(RoundEnd::Parked);
+                }
+            }
+        }
     }
     // The round writes to its own WIP branch, never the pull request's: a
     // continuing round picks up the one it has.
@@ -12790,7 +12836,11 @@ pub(crate) fn poll_delay(
 
 /// Send a delayed resume message to the CI fix queue.
 /// `delay_seconds` can be 0 (immediate) or up to 900 (15 min, SQS max).
-async fn send_delayed_resume(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
+pub(crate) async fn send_delayed_resume(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    delay_seconds: i32,
+) {
     let delay_seconds = poll_delay(
         delay_seconds,
         crate::clients::github::budget_of(msg.installation_id),

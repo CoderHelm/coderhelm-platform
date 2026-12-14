@@ -961,6 +961,8 @@ pub fn ticket_of_run(
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
+        assignee_id: None,
+        route_override: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,

@@ -447,6 +447,42 @@ macro_rules! billing {
     };
 }
 
+// ── Runs on people's machines ────────────────────────────────────────────
+
+macro_rules! local_digest_params {
+    ($($n:literal),*) => {
+        &[
+            p("team", Kind::Line(80)),
+            p("total", Kind::Number),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+            $(
+                optional(concat!("item", $n, "_title"), Kind::Line(200)),
+                optional(concat!("item", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("item", $n, "_link"), Kind::Link),
+            )*
+        ]
+    };
+}
+
+/// What happened to a person's local runs since their last digest: each a
+/// ticket key and a fixed line, never a title or code.
+const LOCAL_DIGEST_ITEMS: Items = Items {
+    heading: "Since your last digest",
+    prefix: "item",
+    max: LIST_MAX,
+    by_repo: false,
+    why: &[],
+    total: "total",
+    more: "link",
+    none: "",
+    count_only: "",
+    legacy: "",
+    legacy_lead: "",
+    extras: false,
+};
+
 pub const TEMPLATES: &[Template] = &[
     Template {
         id: "test_email",
@@ -892,6 +928,25 @@ pub const TEMPLATES: &[Template] = &[
             Part::Button("Open CoderHelm", "link"),
             Part::Why("You get this every Monday because weekly summaries are on for your account on this install."),
             Part::FooterLink("Email settings", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_digest",
+        subject: "your runs on your machine today",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: local_digest_params!("1", "2", "3", "4", "5"),
+        body: &[
+            Part::Preview("{total|update|updates} on the runs your machine took"),
+            Part::Title("Your runs on your machine", "{team}"),
+            Part::Para("{total|thing|things} happened to the runs your machine took since your last digest."),
+            Part::Items(&LOCAL_DIGEST_ITEMS),
+            Part::Button("Open CoderHelm", "link"),
+            Part::Why("You get this because the daily digest is on in your choices for runs on your machine."),
+            Part::FooterLink("Notification choices", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
         install_may_send: true,

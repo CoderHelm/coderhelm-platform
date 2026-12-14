@@ -459,16 +459,19 @@ pub async fn score_outcome(
         let handed_back = common::run_wait::WaitingOn::of_item(&run)
             .map(|w| w.handback)
             .unwrap_or_default();
+        // Code a person's machine wrote scores in its own pool, from what
+        // the server saw of it; the machine's own counts are never a score.
+        let local = !gs(&run, "local_written_by").is_empty();
         for e in events.iter_mut().filter(|e| e.agent == rev::AGENT_CODER) {
-            e.agent = earned_agent.clone();
+            e.agent = common::local_runs::learning::pool(&earned_agent, local);
             e.work = work.clone();
             // The model the strategy chose, so a result is credited to the
             // strategy and the model it ran on.
             if !chosen_model.is_empty() {
                 e.model = chosen_model.clone();
             }
-            e.cost_usd = cost;
-            e.tokens = tokens;
+            e.cost_usd = if local { 0.0 } else { cost };
+            e.tokens = if local { 0 } else { tokens };
         }
         // The planner and follow-up work that shaped this run: their own
         // outcomes, from the same pull request, under their own strategies.
