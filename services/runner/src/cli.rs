@@ -1,0 +1,499 @@
+//! The commands a person types.
+
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+use runner_api::enrol::{EnrolStart, EnrolToken};
+use runner_api::poll::{PollRequest, TeamState};
+use runner_api::{AuthKind, ErrorCode, Readiness, PROTOCOL};
+
+use crate::api::{Api, ApiError};
+use crate::{claude, daemon, home, keystore, log, preflight, unit, update, wipe};
+
+pub const HELP: &str =
+    "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
+
+  coderhelm setup [--server URL] [--proxy URL] [--ca PATH]
+  coderhelm status
+  coderhelm pause | resume
+  coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm fix                 each problem with its fix
+  coderhelm claude-login        sign in Claude for CoderHelm runs again
+  coderhelm update [--rollback] check and apply a verified update now
+  coderhelm logs
+  coderhelm diagnose [--save-only]
+  coderhelm uninstall
+";
+
+fn ask(prompt: &str) -> String {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut s);
+    s.trim().to_string()
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn machine_name() -> String {
+    let out = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+    } else {
+        std::process::Command::new("hostname").output().ok()
+    };
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "This machine".into())
+}
+
+fn os_user() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "user".into())
+}
+
+fn open_browser(url: &str) {
+    let cmd = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(cmd)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn connect(api: &Api, cfg: &mut home::Config) -> Result<(), String> {
+    let started = api
+        .enrol_start(&EnrolStart {
+            machine_name: cfg.machine_name.clone(),
+            os_user: os_user(),
+            os: preflight::os(),
+            arch: preflight::arch().into(),
+            runner_version: home::VERSION.into(),
+            server: cfg.server(),
+        })
+        .map_err(|e| match e {
+            ApiError::Net(_) => {
+                "Can't reach CoderHelm. Behind a proxy? Run: coderhelm setup --proxy URL --ca PATH"
+                    .to_string()
+            }
+            e => format!("CoderHelm refused to connect this machine ({}).", e.code()),
+        })?;
+    println!("Opening your browser to connect this machine to CoderHelm...");
+    println!("Code: {}", started.match_code);
+    println!(
+        "If the browser doesn't open, go to: {}",
+        started.verification_uri_complete
+    );
+    open_browser(&started.verification_uri_complete);
+    let mut interval = started
+        .interval_secs
+        .max(runner_api::enrol::POLL_INTERVAL_SECS);
+    let deadline = Instant::now() + Duration::from_secs(started.expires_in_secs.max(60));
+    loop {
+        std::thread::sleep(Duration::from_secs(interval));
+        if Instant::now() > deadline {
+            return Err("The code expired. Run coderhelm setup again.".into());
+        }
+        match api.enrol_token(&EnrolToken {
+            device_code: started.device_code.clone(),
+        }) {
+            Ok(t) => {
+                api.keep(&t)?;
+                cfg.device_id = t.device_id;
+                cfg.team_id = t.team_id;
+                cfg.team_name = t.team_name;
+                cfg.person_name = t.person_name;
+                cfg.save().map_err(|e| e.to_string())?;
+                println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
+                return Ok(());
+            }
+            Err(e) if e.is(ErrorCode::AuthorizationPending) => {}
+            Err(e) if e.is(ErrorCode::SlowDown) => interval += 5,
+            Err(e) if e.is(ErrorCode::AccessDenied) => {
+                return Err("You said no on the consent page. Nothing was set up.".into())
+            }
+            Err(e) if e.is(ErrorCode::ExpiredToken) => {
+                return Err("The code expired. Run coderhelm setup again.".into())
+            }
+            Err(e) if e.is(ErrorCode::NoGithubLink) => {
+                return Err(Readiness::NoGithubLink.line().into())
+            }
+            Err(e) if e.transient() => {}
+            Err(e) => {
+                return Err(format!(
+                    "CoderHelm refused to connect this machine ({}).",
+                    e.code()
+                ))
+            }
+        }
+    }
+}
+
+fn kind_words(a: &claude::Auth) -> String {
+    match a.kind {
+        AuthKind::OrgPlan => format!(
+            "signed in with a Claude {} seat",
+            if a.plan.is_empty() {
+                "Team or Enterprise"
+            } else {
+                &a.plan
+            }
+        ),
+        AuthKind::PersonalPlan => format!("signed in with a personal Claude {} plan", a.plan),
+        AuthKind::ApiKey => "signed in with an API key".into(),
+        AuthKind::CloudProvider => "using a cloud provider".into(),
+        AuthKind::Unknown => "signed in".into(),
+    }
+}
+
+fn claude_setup() -> Result<claude::Auth, String> {
+    let bin = claude::bin().ok_or_else(|| {
+        format!(
+            "{} Install it: {}",
+            Readiness::ClaudeMissing.line(),
+            preflight::fix_line(Readiness::ClaudeMissing)
+        )
+    })?;
+    let version = claude::version(&bin).unwrap_or_default();
+    let own = claude::auth_status(&bin, None);
+    println!(
+        "\nClaude Code {} found{}.",
+        version.split_whitespace().next().unwrap_or("?"),
+        if own.signed_in {
+            format!(", {}", kind_words(&own))
+        } else {
+            String::new()
+        }
+    );
+    if !runner_api::at_least(&version, preflight::MIN_CLAUDE) {
+        println!(
+            "Claude Code {version} is older than CoderHelm runs need ({}). Run: claude update",
+            preflight::MIN_CLAUDE
+        );
+    }
+    let mut a = claude::auth_status(&bin, Some(&home::claude_dir()));
+    if !a.signed_in {
+        println!("CoderHelm runs use their own Claude settings folder, so your hooks, plugins");
+        println!("and history stay yours. Sign in once for it. Press Enter.");
+        let _ = ask("");
+        claude::login(&bin);
+        a = claude::auth_status(&bin, Some(&home::claude_dir()));
+        if !a.signed_in {
+            return Err(format!(
+                "{} Run: coderhelm claude-login",
+                Readiness::ClaudeSignedOut.line()
+            ));
+        }
+        println!("Signed in.");
+    }
+    if preflight::personal(a.kind) {
+        println!("You're on a personal Claude plan: turn off \"Help improve Claude\" in claude.ai, Settings, Privacy, so CoderHelm code isn't used for training.");
+    }
+    Ok(a)
+}
+
+pub fn setup(args: &[String]) -> i32 {
+    home::ensure().ok();
+    let mut cfg = home::Config::load();
+    if let Some(s) = flag(args, "--server") {
+        cfg.server = s.trim_end_matches('/').to_string();
+    }
+    if let Some(p) = flag(args, "--proxy") {
+        cfg.proxy = p;
+    }
+    if let Some(ca) = flag(args, "--ca") {
+        let p = std::path::Path::new(&ca);
+        if !p.is_file() {
+            eprintln!("Can't read the CA file {ca}.");
+            return 1;
+        }
+        cfg.ca = std::fs::canonicalize(p)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(ca);
+    }
+    if cfg.machine_name.is_empty() {
+        cfg.machine_name = machine_name();
+    }
+    if let Err(e) = cfg.save() {
+        eprintln!("Can't write {}: {e}", home::config_file().display());
+        return 1;
+    }
+    let api = match Api::new(&cfg) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if !cfg.enrolled() || keystore::get(keystore::REFRESH).is_none() {
+        if let Err(e) = connect(&api, &mut cfg) {
+            eprintln!("{e}");
+            return 1;
+        }
+    } else {
+        println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
+    }
+    if let Err(e) = claude_setup() {
+        eprintln!("{e}");
+        return 1;
+    }
+
+    // Repos, suggested by the server.
+    let picture = preflight::check(&TeamState::default(), &cfg.repos);
+    let resp = api.poll(
+        &cfg.device_id,
+        &PollRequest {
+            protocol: PROTOCOL,
+            runner_version: home::VERSION.into(),
+            os: preflight::os(),
+            claude: picture.claude.clone(),
+            readiness: picture.readiness.clone(),
+            disk_free_mb: picture.disk_free_mb,
+            free_slots: 0,
+            wait_secs: 0,
+            ..Default::default()
+        },
+    );
+    let suggested = resp
+        .as_ref()
+        .map(|r| r.person.repos.clone())
+        .unwrap_or_default();
+    if !suggested.is_empty() {
+        let mut on: Vec<bool> = suggested.iter().enumerate().map(|(i, _)| i < 3).collect();
+        loop {
+            println!("\nRun tickets for these repos? (type numbers to change, Enter to confirm)");
+            for (i, r) in suggested.iter().enumerate() {
+                println!(" {:>2}. [{}] {r}", i + 1, if on[i] { "x" } else { " " });
+            }
+            let a = ask("> ");
+            if a.is_empty() {
+                break;
+            }
+            for n in a
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse::<usize>().ok())
+            {
+                if (1..=on.len()).contains(&n) {
+                    on[n - 1] = !on[n - 1];
+                }
+            }
+        }
+        cfg.repos = suggested
+            .iter()
+            .zip(&on)
+            .filter(|(_, o)| **o)
+            .map(|(r, _)| r.clone())
+            .collect();
+        let _ = cfg.save();
+    }
+    println!();
+    let tools = preflight::toolchain();
+    for r in &cfg.repos {
+        match preflight::repo_tool_missing(&home::clone_dir(r), &tools) {
+            Some(t) => println!("Checking {r}... needs {t}."),
+            None => println!("Checking {r}... ready."),
+        }
+    }
+    let p = preflight::check(&TeamState::default(), &cfg.repos);
+    for code in &p.readiness {
+        println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+    }
+
+    let bin = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if std::env::var("CODERHELM_NO_UNIT").is_err() {
+        if let Err(e) = unit::install(&bin) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    println!("\nReady. Tickets assigned to you with the CoderHelm label now run here.");
+    println!("Turn it off any time: coderhelm pause");
+    0
+}
+
+pub fn status() -> i32 {
+    let cfg = home::Config::load();
+    if !cfg.enrolled() {
+        println!("Not set up. Run: coderhelm setup");
+        return 1;
+    }
+    let s = daemon::read_status();
+    let state = match &s {
+        None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
+        Some(s) if !s.connected => "Can't reach CoderHelm".into(),
+        Some(s) if s.paused || s.team_paused => "Paused".into(),
+        Some(s) if !s.readiness.is_empty() => format!("Not ready: {}", s.readiness[0].line()),
+        Some(_) => "Ready".into(),
+    };
+    println!("On: {} · {} · {}", cfg.machine_name, state, cfg.team_name);
+    if let Some(s) = s {
+        for r in &s.runs {
+            let task = if r.task.is_empty() {
+                String::new()
+            } else {
+                format!(" · plan task {}", r.task)
+            };
+            println!("Now: {}{} · {} minutes", r.ticket_key, task, r.minutes);
+        }
+        if !s.repos.is_empty() {
+            let parts: Vec<String> = s
+                .repos
+                .iter()
+                .map(|r| {
+                    let name = r.repo.rsplit('/').next().unwrap_or(&r.repo);
+                    if r.ready {
+                        format!("{name} (ready)")
+                    } else {
+                        format!("{name} (needs {})", r.tool)
+                    }
+                })
+                .collect();
+            println!("Repos: {}", parts.join(", "));
+        }
+    }
+    0
+}
+
+pub fn pause(on: bool) -> i32 {
+    home::ensure().ok();
+    if on {
+        let _ = home::write_private(&home::pause_flag(), b"paused");
+        println!("Paused. New tickets run in CoderHelm's cloud.");
+    } else {
+        home::remove(&home::pause_flag());
+        println!("Taking tickets again.");
+    }
+    0
+}
+
+pub fn start(args: &[String]) -> i32 {
+    let Some(t) = args.first() else {
+        eprintln!("Which ticket? coderhelm start SHOP-412");
+        return 1;
+    };
+    let dir = home::state_dir().join("start");
+    let _ = home::private_dir(&dir);
+    let _ = home::write_private(&dir.join(crate::notify::key(t)), b"yes");
+    println!(
+        "Starting {} here when CoderHelm offers it again.",
+        crate::notify::key(t)
+    );
+    0
+}
+
+pub fn logs() -> i32 {
+    for l in log::recent(24) {
+        println!("{l}");
+    }
+    0
+}
+
+pub fn claude_login() -> i32 {
+    let Some(bin) = claude::bin() else {
+        eprintln!("{}", Readiness::ClaudeMissing.line());
+        return 1;
+    };
+    home::ensure().ok();
+    if claude::login(&bin) && claude::auth_status(&bin, Some(&home::claude_dir())).signed_in {
+        println!("Signed in.");
+        0
+    } else {
+        eprintln!("{}", Readiness::ClaudeSignedOut.line());
+        1
+    }
+}
+
+pub fn update_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--rollback") {
+        return match update::rollback() {
+            Ok(()) => {
+                unit::restart();
+                println!("Back on the previous version.");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
+    if daemon::read_status().is_some_and(|s| !s.runs.is_empty()) {
+        println!("A run is going; CoderHelm updates between runs by itself.");
+        return 0;
+    }
+    match update::update_now() {
+        Ok(Some(tag)) => {
+            unit::restart();
+            println!("Updated to {tag}.");
+            0
+        }
+        Ok(None) => {
+            println!("Up to date ({}).", home::VERSION);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+pub fn fix() -> i32 {
+    let cfg = home::Config::load();
+    let p = preflight::check(&TeamState::default(), &cfg.repos);
+    if p.readiness.is_empty() && p.repos.iter().all(|r| r.ready) {
+        println!("Nothing to fix.");
+        return 0;
+    }
+    for code in &p.readiness {
+        println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+        if preflight::fix_is_safe(*code) && ask("Run it now? [y/N] ").eq_ignore_ascii_case("y") {
+            match code {
+                Readiness::ClaudeSignedOut | Readiness::ClaudePlanNotAllowed => {
+                    claude_login();
+                }
+                Readiness::ClaudeTooOld => {
+                    if let Some(b) = claude::bin() {
+                        let _ = std::process::Command::new(b).arg("update").status();
+                    }
+                }
+                Readiness::RunnerTooOld => {
+                    update_cmd(&[]);
+                }
+                _ => {}
+            }
+        }
+    }
+    for r in p.repos.iter().filter(|r| !r.ready) {
+        println!("{} needs {}.", r.repo, r.tool);
+    }
+    0
+}
+
+pub fn uninstall() -> i32 {
+    unit::uninstall();
+    let cfg = home::Config::load();
+    if cfg.enrolled() {
+        if let Ok(api) = Api::new(&cfg) {
+            let _ = api.signout(&cfg.device_id);
+        }
+    }
+    wipe::wipe("uninstall", true);
+    println!("This machine no longer takes tickets. Repo copies and CoderHelm's Claude folder were deleted.");
+    0
+}
+
+pub fn diagnose(args: &[String]) -> i32 {
+    crate::diagnose::run(args.iter().any(|a| a == "--save-only"))
+}

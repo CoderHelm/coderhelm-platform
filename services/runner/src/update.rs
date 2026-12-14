@@ -1,0 +1,706 @@
+//! Self-update, verified as the self-host installer verifies a release
+//! (installer/lib/release.mjs, sigstore.mjs, source-tag.mjs;
+//! docs/self-host/updates-security.md), from this repository's GitHub
+//! releases only, never from the team's CoderHelm server:
+//!
+//! 1. The newest `runner-vX.Y.Z` release on GitHub, above this version and
+//!    above the newest version this machine ever ran (never downgrade).
+//! 2. The tag: fetched with git (no user config) into a private bare repo;
+//!    an annotated tag named exactly so, on a commit on main, signed with
+//!    one of the maintainer SSH keys pinned in this binary
+//!    (selfhost/maintainers.json), checked with `git verify-tag` and
+//!    ssh-keygen. Its commit is what the signature must name.
+//! 3. The signature bundle's certificate: issued by GitHub Actions to
+//!    exactly `.github/workflows/runner-release.yml@refs/tags/<tag>` of this
+//!    repository, from that commit, with a Rekor entry (checked here).
+//! 4. `cosign verify-blob` over SHA256SUMS with the exact identity, issuer,
+//!    repository, ref and commit. No cosign: no update.
+//! 5. The archive's sha256 must be SHA256SUMS' line for it.
+//!
+//! Applied only between runs; the previous binary is kept for one
+//! rollback.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use base64::Engine;
+use sha2::{Digest, Sha256};
+
+use crate::{home, log};
+
+pub const REPO: &str = "CoderHelm/coderhelm-platform";
+pub const TAG_PREFIX: &str = "runner-v";
+pub const SIGNER_WORKFLOW: &str = ".github/workflows/runner-release.yml";
+pub const ISSUER: &str = "https://token.actions.githubusercontent.com";
+pub const SUMS: &str = "SHA256SUMS";
+pub const BUNDLE: &str = "SHA256SUMS.sigstore.json";
+const MAINTAINERS: &str = include_str!("../../../selfhost/maintainers.json");
+
+/// `runner-vX.Y.Z` (an optional `-pre` suffix is never taken by auto-update).
+pub fn tag_version(tag: &str) -> Option<String> {
+    let v = tag.strip_prefix(TAG_PREFIX)?;
+    let ok = v.split('.').count() == 3
+        && v.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    ok.then(|| v.to_string())
+}
+
+pub fn signer_identity(tag: &str) -> String {
+    format!("https://github.com/{REPO}/{SIGNER_WORKFLOW}@refs/tags/{tag}")
+}
+
+/// The asset for this machine.
+pub fn asset_name() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        if cfg!(target_os = "macos") {
+            "arm64"
+        } else {
+            "aarch64"
+        }
+    } else {
+        "x86_64"
+    };
+    format!("coderhelm-{os}-{arch}.tar.gz")
+}
+
+/// cosign's arguments, as the installer's `cosignArgs`.
+pub fn cosign_args(tag: &str, bundle: &Path, file: &Path, commit: &str) -> Vec<String> {
+    vec![
+        "verify-blob".into(),
+        "--bundle".into(),
+        bundle.to_string_lossy().into(),
+        "--certificate-identity".into(),
+        signer_identity(tag),
+        "--certificate-oidc-issuer".into(),
+        ISSUER.into(),
+        "--certificate-github-workflow-repository".into(),
+        REPO.into(),
+        "--certificate-github-workflow-ref".into(),
+        format!("refs/tags/{tag}"),
+        "--certificate-github-workflow-sha".into(),
+        commit.into(),
+        file.to_string_lossy().into(),
+    ]
+}
+
+// ---- DER reading for the bundle pre-check (as sigstore.mjs) ----
+
+fn der_len(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let first = *b.get(i)?;
+    if first < 0x80 {
+        return Some((first as usize, i + 1));
+    }
+    let n = (first & 0x7f) as usize;
+    if n == 0 || n > 4 || i + 1 + n > b.len() {
+        return None;
+    }
+    let mut len = 0usize;
+    for k in 0..n {
+        len = len * 256 + b[i + 1 + k] as usize;
+    }
+    Some((len, i + 1 + n))
+}
+
+fn encode_oid(oid: &str) -> Vec<u8> {
+    let parts: Vec<u64> = oid.split('.').filter_map(|p| p.parse().ok()).collect();
+    let mut out = vec![(40 * parts[0] + parts[1]) as u8];
+    for &n in &parts[2..] {
+        let mut bytes = vec![(n & 0x7f) as u8];
+        let mut v = n >> 7;
+        while v > 0 {
+            bytes.insert(0, ((v & 0x7f) as u8) | 0x80);
+            v >>= 7;
+        }
+        out.extend(bytes);
+    }
+    out
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The OCTET STRING value of an extension.
+fn extension_octets<'a>(der: &'a [u8], oid: &str) -> Option<&'a [u8]> {
+    let enc = encode_oid(oid);
+    let mut needle = vec![0x06, enc.len() as u8];
+    needle.extend(&enc);
+    let at = find(der, &needle)?;
+    let mut i = at + needle.len();
+    if der.get(i) == Some(&0x01) {
+        let (len, next) = der_len(der, i + 1)?;
+        i = next + len;
+    }
+    if der.get(i) != Some(&0x04) {
+        return None;
+    }
+    let (len, start) = der_len(der, i + 1)?;
+    der.get(start..start + len)
+}
+
+/// A Fulcio extension's text (a DER UTF8String inside, or raw text for the
+/// first issuer extension).
+pub fn extension_text(der: &[u8], oid: &str) -> Option<String> {
+    let inner = extension_octets(der, oid)?;
+    if inner.first() == Some(&0x0c) {
+        let (l, s) = der_len(inner, 1)?;
+        return inner
+            .get(s..s + l)
+            .map(|b| String::from_utf8_lossy(b).to_string());
+    }
+    Some(String::from_utf8_lossy(inner).to_string())
+}
+
+/// The URI subjectAltNames of a certificate.
+pub fn san_uris(der: &[u8]) -> Vec<String> {
+    let Some(seq) = extension_octets(der, "2.5.29.17") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if seq.first() != Some(&0x30) {
+        return out;
+    }
+    let Some((len, mut i)) = der_len(seq, 1) else {
+        return out;
+    };
+    let end = (i + len).min(seq.len());
+    while i < end {
+        let tag = seq[i];
+        let Some((l, s)) = der_len(seq, i + 1) else {
+            break;
+        };
+        if tag == 0x86 {
+            if let Some(b) = seq.get(s..s + l) {
+                out.push(String::from_utf8_lossy(b).to_string());
+            }
+        }
+        i = s + l;
+    }
+    out
+}
+
+fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
+    let b64: String = pem
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("");
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()
+}
+
+/// The signing certificate (DER) and whether a Rekor entry is present.
+pub fn read_bundle(text: &str) -> Result<(Vec<u8>, bool), String> {
+    let b: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "the signature bundle is not valid JSON")?;
+    let std = base64::engine::general_purpose::STANDARD;
+    let mut der = None;
+    if let Some(c) = b["cert"].as_str() {
+        let raw = std.decode(c).map_err(|_| "bad certificate")?;
+        let s = String::from_utf8_lossy(&raw).to_string();
+        der = if s.contains("BEGIN CERTIFICATE") {
+            pem_to_der(&s)
+        } else {
+            Some(raw)
+        };
+    }
+    let vm = &b["verificationMaterial"];
+    if der.is_none() {
+        let raw = vm["certificate"]["rawBytes"]
+            .as_str()
+            .or(vm["x509CertificateChain"]["certificates"][0]["rawBytes"].as_str());
+        if let Some(r) = raw {
+            der = std.decode(r).ok();
+        }
+    }
+    let der = der.ok_or("the signature bundle has no signing certificate")?;
+    let tlog = !b["rekorBundle"]["SignedEntryTimestamp"].is_null()
+        || !b["rekorBundle"]["Payload"]["logIndex"].is_null()
+        || vm["tlogEntries"].as_array().is_some_and(|a| {
+            a.iter().any(|e| {
+                !e["logIndex"].is_null()
+                    && (!e["inclusionPromise"].is_null() || !e["inclusionProof"].is_null())
+            })
+        });
+    Ok((der, tlog))
+}
+
+/// The installer's `checkBundleIdentity`, for this repository's runner
+/// release workflow on `tag` at `commit`.
+pub fn check_bundle_identity(text: &str, tag: &str, commit: &str) -> Result<(), String> {
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("no source commit to check the certificate against".into());
+    }
+    let (der, tlog) = read_bundle(text)?;
+    let identity = signer_identity(tag);
+    let repo_uri = format!("https://github.com/{REPO}");
+    let r#ref = format!("refs/tags/{tag}");
+    let mut problems = Vec::new();
+    let ids = san_uris(&der);
+    if ids.len() != 1 || ids[0] != identity {
+        problems.push(format!(
+            "it was signed by {}, not {identity}",
+            ids.join(", ")
+        ));
+    }
+    let issuer = extension_text(&der, "1.3.6.1.4.1.57264.1.8")
+        .or_else(|| extension_text(&der, "1.3.6.1.4.1.57264.1.1"));
+    if issuer.as_deref() != Some(ISSUER) {
+        problems.push("its certificate was not issued for GitHub Actions".into());
+    }
+    if let Some(r) = extension_text(&der, "1.3.6.1.4.1.57264.1.12") {
+        if r != repo_uri {
+            problems.push(format!("it was built from {r}"));
+        }
+    }
+    if let Some(r) = extension_text(&der, "1.3.6.1.4.1.57264.1.14") {
+        if r != r#ref {
+            problems.push(format!("it was built from {r}"));
+        }
+    }
+    if let Some(s) = extension_text(&der, "1.3.6.1.4.1.57264.1.9") {
+        if s != identity {
+            problems.push(format!("its build signer is {s}"));
+        }
+    }
+    if extension_text(&der, "1.3.6.1.4.1.57264.1.13").as_deref() != Some(commit) {
+        problems.push(format!("it was not built from commit {commit}"));
+    }
+    for oid in ["1.3.6.1.4.1.57264.1.10", "1.3.6.1.4.1.57264.1.3"] {
+        if let Some(d) = extension_text(&der, oid) {
+            if d != commit {
+                problems.push(format!("its workflow is from commit {d}"));
+            }
+        }
+    }
+    if !tlog {
+        problems.push("it has no transparency log (Rekor) entry".into());
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// `"<hex>  <file>"` lines.
+pub fn parse_sums(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let h = it.next()?;
+            let f = it.next()?.trim_start_matches('*');
+            (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (h.to_ascii_lowercase(), f.to_string()))
+        })
+        .collect()
+}
+
+/// The pinned maintainer keys as an ssh allowed-signers file.
+pub fn allowed_signers() -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(MAINTAINERS).map_err(|_| "maintainers.json is not valid JSON")?;
+    let keys = v["keys"]
+        .as_array()
+        .ok_or("maintainers.json lists no keys")?;
+    let mut out = String::new();
+    for k in keys {
+        let login = k["login"].as_str().unwrap_or("");
+        let key = k["key"].as_str().unwrap_or("");
+        if login.is_empty()
+            || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || key.split_whitespace().count() != 2
+        {
+            return Err("maintainers.json has a bad entry".into());
+        }
+        out.push_str(&format!("{login} namespaces=\"git\" {key}\n"));
+    }
+    if out.is_empty() {
+        return Err("maintainers.json lists no keys".into());
+    }
+    Ok(out)
+}
+
+fn git_plain(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
+        .arg(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", dir)
+        .stdin(Stdio::null());
+    c
+}
+
+fn ok_out(mut c: Command) -> Result<String, String> {
+    let o = c.output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .last()
+            .unwrap_or("failed")
+            .to_string())
+    }
+}
+
+/// Checks the tag in git and returns its commit (installer's
+/// `verifySourceTag`, maintainer path: a runner tag is always signed by
+/// hand).
+pub fn verify_tag(tag: &str, work: &Path) -> Result<String, String> {
+    let dir = work.join("tag.git");
+    home::remove(&dir);
+    home::private_dir(&dir).map_err(|e| e.to_string())?;
+    let mut init = git_plain(&dir);
+    init.args(["init", "-q", "--bare"]);
+    ok_out(init).map_err(|e| format!("git is needed to check the tag: {e}"))?;
+    let mut f = git_plain(&dir);
+    f.args([
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--filter=tree:0",
+        &format!("https://github.com/{REPO}.git"),
+        &format!("+refs/tags/{tag}:refs/tags/{tag}"),
+        "+refs/heads/main:refs/heads/main",
+    ]);
+    ok_out(f).map_err(|e| format!("could not fetch {tag}: {e}"))?;
+    let t = |args: &[&str]| {
+        let mut c = git_plain(&dir);
+        c.args(args);
+        ok_out(c)
+    };
+    if t(&["cat-file", "-t", &format!("refs/tags/{tag}")])?.trim() != "tag" {
+        return Err(format!(
+            "{tag} is a lightweight tag, not an annotated, signed one"
+        ));
+    }
+    let body = t(&["cat-file", "tag", &format!("refs/tags/{tag}")])?;
+    let head = body.split("\n\n").next().unwrap_or("");
+    let field = |k: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k} ")).map(str::to_string))
+    };
+    if field("tag").as_deref() != Some(tag) {
+        return Err(format!(
+            "the tag object under {tag} is named for another version"
+        ));
+    }
+    if field("type").as_deref() != Some("commit") {
+        return Err(format!("{tag} doesn't point to a commit"));
+    }
+    let commit = t(&[
+        "rev-parse",
+        "--verify",
+        &format!("refs/tags/{tag}^{{commit}}"),
+    ])?
+    .trim()
+    .to_string();
+    if commit.len() != 40 {
+        return Err("could not read the tag's commit".into());
+    }
+    let mut m = git_plain(&dir);
+    m.args(["merge-base", "--is-ancestor", &commit, "refs/heads/main"]);
+    if !m.status().is_ok_and(|s| s.success()) {
+        return Err(format!("{tag} ({commit}) is not on main"));
+    }
+    if !body.contains("\n-----BEGIN SSH SIGNATURE-----\n") {
+        return Err(format!("{tag} has no maintainer SSH signature"));
+    }
+    let signers = work.join("allowed_signers");
+    home::write_private(&signers, allowed_signers()?.as_bytes()).map_err(|e| e.to_string())?;
+    let mut v = git_plain(&dir);
+    v.args([
+        "-c",
+        "gpg.format=ssh",
+        "-c",
+        &format!("gpg.ssh.allowedSignersFile={}", signers.to_string_lossy()),
+        "-c",
+        "gpg.ssh.program=ssh-keygen",
+        "verify-tag",
+        "--raw",
+        tag,
+    ]);
+    ok_out(v).map_err(|e| format!("{tag} is not signed by a CoderHelm maintainer key: {e}"))?;
+    Ok(commit)
+}
+
+fn http() -> Result<reqwest::blocking::Client, String> {
+    crate::api::http_client(&home::Config::load(), Duration::from_secs(300))
+}
+
+/// The newest runner release tag on GitHub.
+pub fn latest_tag() -> Result<Option<String>, String> {
+    let r = http()?
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases?per_page=50"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| e.without_url().to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("GitHub answered {}", r.status().as_u16()));
+    }
+    let v: serde_json::Value = r.json().map_err(|e| e.to_string())?;
+    let mut best: Option<(String, (u64, u64, u64))> = None;
+    for rel in v.as_array().cloned().unwrap_or_default() {
+        if rel["draft"] == true || rel["prerelease"] == true {
+            continue;
+        }
+        let tag = rel["tag_name"].as_str().unwrap_or("");
+        let Some(ver) = tag_version(tag) else {
+            continue;
+        };
+        let Some(t) = runner_api::version_tuple(&ver) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, b)| t > *b) {
+            best = Some((tag.to_string(), t));
+        }
+    }
+    Ok(best.map(|(t, _)| t))
+}
+
+/// Whether `tag` is newer than both this binary and the newest version
+/// this machine ran.
+pub fn wanted(tag: &str, cfg: &home::Config) -> bool {
+    let Some(v) = tag_version(tag) else {
+        return false;
+    };
+    let newer = |than: &str| {
+        than.is_empty() || (runner_api::at_least(&v, than) && v != than.trim_start_matches('v'))
+    };
+    newer(home::VERSION) && newer(&cfg.highest_version)
+}
+
+fn download(
+    client: &reqwest::blocking::Client,
+    tag: &str,
+    name: &str,
+    to: &Path,
+) -> Result<(), String> {
+    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+    let r = client
+        .get(url)
+        .send()
+        .map_err(|e| e.without_url().to_string())?;
+    if !r.status().is_success() {
+        return Err(format!(
+            "could not download {name} ({})",
+            r.status().as_u16()
+        ));
+    }
+    let b = r.bytes().map_err(|e| e.to_string())?;
+    home::write_private(to, &b).map_err(|e| e.to_string())
+}
+
+/// Downloads and verifies `tag`; returns the path of the new binary.
+pub fn fetch_verified(tag: &str) -> Result<PathBuf, String> {
+    if tag_version(tag).is_none() {
+        return Err(format!("{tag} is not a runner release"));
+    }
+    let cosign = crate::keystore::which("cosign").ok_or("cosign is needed to check a runner update; install it (https://docs.sigstore.dev/cosign/system_config/installation/). Nothing was updated.")?;
+    let work = home::state_dir().join("update").join(tag);
+    home::remove(&work);
+    home::private_dir(&work).map_err(|e| e.to_string())?;
+    let commit = verify_tag(tag, &work)?;
+    let client = http()?;
+    let asset = asset_name();
+    for n in [SUMS, BUNDLE, asset.as_str()] {
+        download(&client, tag, n, &work.join(n))?;
+    }
+    let bundle = std::fs::read_to_string(work.join(BUNDLE)).map_err(|e| e.to_string())?;
+    check_bundle_identity(&bundle, tag, &commit).map_err(|e| {
+        format!("the release's signature is not CoderHelm's runner release workflow for {tag}: {e}")
+    })?;
+    let out = Command::new(cosign)
+        .args(cosign_args(
+            tag,
+            &work.join(BUNDLE),
+            &work.join(SUMS),
+            &commit,
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("the release's signature does not verify: not updating".into());
+    }
+    let sums = parse_sums(&std::fs::read_to_string(work.join(SUMS)).map_err(|e| e.to_string())?);
+    let want = sums
+        .iter()
+        .find(|(_, f)| *f == asset)
+        .map(|(h, _)| h.clone())
+        .ok_or_else(|| format!("SHA256SUMS has no entry for {asset}"))?;
+    let have = hex::encode(Sha256::digest(
+        std::fs::read(work.join(&asset)).map_err(|e| e.to_string())?,
+    ));
+    if have != want {
+        return Err(format!("{asset} doesn't match SHA256SUMS"));
+    }
+    let x = work.join("x");
+    home::private_dir(&x).map_err(|e| e.to_string())?;
+    let st = Command::new("tar")
+        .arg("-xzf")
+        .arg(work.join(&asset))
+        .arg("-C")
+        .arg(&x)
+        .arg("coderhelm")
+        .status()
+        .map_err(|e| e.to_string())?;
+    let bin = x.join("coderhelm");
+    let meta = std::fs::symlink_metadata(&bin)
+        .map_err(|_| "the archive has no coderhelm binary".to_string())?;
+    if !st.success() || !meta.is_file() {
+        return Err("the archive has no coderhelm binary".into());
+    }
+    log::event("update_verified", &[("tag", tag), ("commit", &commit)]);
+    Ok(bin)
+}
+
+/// Puts `new_bin` in place of the running binary; the old one is kept as
+/// `bin/coderhelm.previous`.
+pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    home::private_dir(&home::bin_dir()).map_err(|e| e.to_string())?;
+    let prev = home::bin_dir().join("coderhelm.previous");
+    std::fs::copy(&current, &prev).map_err(|e| e.to_string())?;
+    let staged = current.with_extension("new");
+    std::fs::copy(new_bin, &staged).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    let mut cfg = home::Config::load();
+    if let Some(v) = tag_version(tag) {
+        cfg.highest_version = v;
+    }
+    cfg.save().map_err(|e| e.to_string())?;
+    let _ = home::write_private(&home::state_dir().join("updated"), tag.as_bytes());
+    home::remove(&home::state_dir().join("update"));
+    log::event("update_applied", &[("tag", tag)]);
+    Ok(())
+}
+
+/// Restores the previous binary (once).
+pub fn rollback() -> Result<(), String> {
+    let prev = home::bin_dir().join("coderhelm.previous");
+    if !prev.is_file() {
+        return Err("there is no previous version to go back to".into());
+    }
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let staged = current.with_extension("new");
+    std::fs::copy(&prev, &staged).map_err(|e| e.to_string())?;
+    std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    home::remove(&prev);
+    home::remove(&home::state_dir().join("updated"));
+    log::event("update_rolled_back", &[]);
+    Ok(())
+}
+
+/// Checks and applies an update now; `Ok(Some(tag))` when one was applied.
+pub fn update_now() -> Result<Option<String>, String> {
+    let cfg = home::Config::load();
+    let Some(tag) = latest_tag()? else {
+        return Ok(None);
+    };
+    if !wanted(&tag, &cfg) {
+        return Ok(None);
+    }
+    let bin = fetch_verified(&tag)?;
+    apply(&bin, &tag)?;
+    Ok(Some(tag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_and_identity() {
+        assert_eq!(tag_version("runner-v0.2.0").as_deref(), Some("0.2.0"));
+        assert_eq!(tag_version("v0.2.0"), None);
+        assert_eq!(tag_version("runner-v0.2.0-rc1"), None);
+        assert_eq!(
+            signer_identity("runner-v0.2.0"),
+            "https://github.com/CoderHelm/coderhelm-platform/.github/workflows/runner-release.yml@refs/tags/runner-v0.2.0"
+        );
+        let a = cosign_args(
+            "runner-v0.2.0",
+            Path::new("/b"),
+            Path::new("/s"),
+            &"a".repeat(40),
+        );
+        let j = a.join(" ");
+        assert!(j.contains("--certificate-github-workflow-ref refs/tags/runner-v0.2.0"));
+        assert!(j.contains("--certificate-oidc-issuer https://token.actions.githubusercontent.com"));
+        assert!(j.contains("--certificate-github-workflow-repository CoderHelm/coderhelm-platform"));
+        assert!(asset_name().starts_with("coderhelm-") && asset_name().ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn never_downgrade() {
+        let mut cfg = home::Config::default();
+        assert!(wanted("runner-v99.0.0", &cfg));
+        assert!(!wanted(&format!("runner-v{}", home::VERSION), &cfg));
+        assert!(!wanted("runner-v0.0.1", &cfg));
+        cfg.highest_version = "99.1.0".into();
+        assert!(!wanted("runner-v99.0.0", &cfg));
+    }
+
+    #[test]
+    fn der_extensions_and_sans() {
+        // A minimal extension list: SAN with one URI, and the issuer
+        // extension holding a UTF8String.
+        let uri = b"https://github.com/CoderHelm/coderhelm-platform/.github/workflows/runner-release.yml@refs/tags/runner-v0.2.0";
+        let mut gn = vec![0x86, uri.len() as u8];
+        gn.extend(uri);
+        let mut seq = vec![0x30, gn.len() as u8];
+        seq.extend(&gn);
+        let mut der = vec![0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, seq.len() as u8];
+        der.extend(&seq);
+        let oid = encode_oid("1.3.6.1.4.1.57264.1.8");
+        der.extend([0x06, oid.len() as u8]);
+        der.extend(&oid);
+        let issuer = ISSUER.as_bytes();
+        der.extend([0x04, (issuer.len() + 2) as u8, 0x0c, issuer.len() as u8]);
+        der.extend(issuer);
+        assert_eq!(
+            san_uris(&der),
+            vec![String::from_utf8(uri.to_vec()).unwrap()]
+        );
+        assert_eq!(
+            extension_text(&der, "1.3.6.1.4.1.57264.1.8").as_deref(),
+            Some(ISSUER)
+        );
+        assert_eq!(encode_oid("2.5.29.17"), vec![0x55, 0x1d, 0x11]);
+    }
+
+    #[test]
+    fn a_bundle_without_a_certificate_or_rekor_is_refused() {
+        assert!(check_bundle_identity("{}", "runner-v0.2.0", &"a".repeat(40)).is_err());
+        assert!(check_bundle_identity("not json", "runner-v0.2.0", &"a".repeat(40)).is_err());
+        assert!(check_bundle_identity("{}", "runner-v0.2.0", "short").is_err());
+    }
+
+    #[test]
+    fn sums_and_pinned_keys() {
+        let s = parse_sums(&format!(
+            "{}  coderhelm-macos-arm64.tar.gz\nbad line\n",
+            "ab".repeat(32)
+        ));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].1, "coderhelm-macos-arm64.tar.gz");
+        let signers = allowed_signers().unwrap();
+        assert!(signers.contains("namespaces=\"git\""));
+    }
+}

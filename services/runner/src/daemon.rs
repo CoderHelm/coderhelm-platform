@@ -1,0 +1,578 @@
+//! `coderhelm daemon`, what the user unit runs: the long poll (which is
+//! also the heartbeat), offers, leases, commands, notices, preflight and
+//! updates between runs.
+//!
+//! - With a run held it polls every 30 seconds with `wait_secs: 0` so the
+//!   lease renews; otherwise it long-polls.
+//! - `Command::Wipe` and `StopAll` act within one loop (well under 30 s:
+//!   a run's loop checks its signal every half second).
+//! - Lease verdicts: `epoch_moved` kills Claude and deletes the worktree
+//!   and buffer; `stop` stops, checkpoints and finishes `stopped`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runner_api::poll::{
+    Command, HeldRun, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, TeamState,
+};
+use runner_api::run::{FinishRequest, Outcome};
+use runner_api::{Readiness, HEARTBEAT_SECS, LEASE_SECS, LONG_POLL_SECS, PROTOCOL};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{Api, ApiError};
+use crate::run::{self, Shared, Signal};
+use crate::{home, log, notify, preflight, update, wipe};
+
+/// What `coderhelm status` reads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub at: String,
+    pub machine: String,
+    pub team: String,
+    pub readiness: Vec<Readiness>,
+    pub repos: Vec<runner_api::poll::RepoReadiness>,
+    pub paused: bool,
+    pub team_paused: bool,
+    pub runs: Vec<RunLine>,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunLine {
+    pub ticket_key: String,
+    pub task: String,
+    pub minutes: u64,
+    pub total_tasks: usize,
+}
+
+pub fn status_path() -> std::path::PathBuf {
+    home::state_dir().join("status.json")
+}
+
+pub fn read_status() -> Option<Status> {
+    serde_json::from_slice(&std::fs::read(status_path()).ok()?).ok()
+}
+
+struct Held {
+    shared: Arc<Shared>,
+    handle: std::thread::JoinHandle<()>,
+    total_tasks: usize,
+}
+
+/// Restarts in the last 10 minutes; 3 or more is a crash loop.
+fn note_start() -> bool {
+    let p = home::state_dir().join("starts");
+    let now = chrono::Utc::now().timestamp();
+    let mut v: Vec<i64> = std::fs::read_to_string(&p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .filter(|t| now - t < 600)
+        .collect();
+    v.push(now);
+    let _ = home::write_private(
+        &p,
+        v.iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .as_bytes(),
+    );
+    v.len() >= 3
+}
+
+/// Runs a crash or reboot left behind: stop their Claude, clean up, and
+/// hand the round back (`not_ready`, so it goes on from its last
+/// checkpoint).
+fn recover(api: &Api, dev: &str) {
+    let Ok(rd) = std::fs::read_dir(home::runs_state_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(b) = std::fs::read(e.path().join("journal.json")) else {
+            continue;
+        };
+        let Ok(j) = serde_json::from_slice::<run::Journal>(&b) else {
+            continue;
+        };
+        if j.pgid > 1 {
+            // SAFETY: signalling a process group the journal recorded as ours.
+            unsafe {
+                libc::kill(-j.pgid, libc::SIGTERM);
+            }
+        }
+        let _ = crate::git::remove_worktree(
+            &home::clone_dir(&j.repo),
+            std::path::Path::new(&j.worktree),
+        );
+        run::clean_session(&j.session_id);
+        let r = api.finish(
+            dev,
+            &j.run_id,
+            &FinishRequest {
+                round: j.round,
+                epoch: j.epoch,
+                outcome: Outcome::NotReady,
+                code: "R-RUNNER-RESTARTED".into(),
+                resets_at: String::new(),
+                readiness: None,
+            },
+        );
+        log::event(
+            "recovered",
+            &[
+                ("run", &j.run_id),
+                ("finished", if r.is_ok() { "yes" } else { "no" }),
+            ],
+        );
+        home::remove(&e.path());
+        home::remove(&home::run_dir().join(&j.run_id));
+    }
+}
+
+fn battery_low() -> bool {
+    if cfg!(target_os = "macos") {
+        let Ok(o) = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+        else {
+            return false;
+        };
+        let s = String::from_utf8_lossy(&o.stdout);
+        if !s.contains("discharging") {
+            return false;
+        }
+        return s
+            .split(|c: char| c.is_whitespace() || c == ';')
+            .find_map(|w| w.strip_suffix('%').and_then(|n| n.parse::<u32>().ok()))
+            .is_some_and(|p| p < 20);
+    }
+    std::fs::read_dir("/sys/class/power_supply")
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let st = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+                let cap = std::fs::read_to_string(e.path().join("capacity")).unwrap_or_default();
+                st.trim() == "Discharging" && cap.trim().parse::<u32>().is_ok_and(|c| c < 20)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Asks the person before claiming (`ask_before_start`): a desktop
+/// notification says so; they answer with `coderhelm start <ticket>`
+/// before the offer expires. Returns whether they said yes.
+fn asked_yes(offer: &Offer) -> bool {
+    let flag = home::state_dir()
+        .join("start")
+        .join(notify::key(&offer.ticket_key));
+    if flag.exists() {
+        home::remove(&flag);
+        return true;
+    }
+    false
+}
+
+pub fn daemon(once: bool) -> i32 {
+    if preflight::is_root() {
+        eprintln!("{}", Readiness::RunningAsRoot.line());
+        return 1;
+    }
+    log::no_crash_dumps();
+    if home::ensure().is_err() {
+        return 1;
+    }
+    log::rotate();
+    let crashing = note_start();
+    if crashing && home::state_dir().join("updated").exists() {
+        // A new version keeps stopping: go back once.
+        if update::rollback().is_ok() {
+            log::event("rollback_after_crashes", &[]);
+            return 1;
+        }
+    }
+    let mut cfg = home::Config::load();
+    if !cfg.enrolled() {
+        log::event("not_enrolled", &[]);
+        if once {
+            return 1;
+        }
+        // Wait for `coderhelm setup`.
+        while !home::Config::load().enrolled() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        cfg = home::Config::load();
+    }
+    let api = match Api::new(&cfg) {
+        Ok(a) => Arc::new(a),
+        Err(_) => return 1,
+    };
+    let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
+    recover(&api, &cfg.device_id);
+
+    let mut team = TeamState::default();
+    let mut person = PersonState::default();
+    let mut held: HashMap<String, Held> = HashMap::new();
+    let mut picture = preflight::check(&team, &cfg.repos);
+    let mut last_check = Instant::now();
+    let mut last_ok = Instant::now();
+    let mut last_update_check: Option<Instant> = None;
+    let mut claimed_once = false;
+    let mut notified_ready: Option<Vec<Readiness>> = None;
+    let mut backoff = 1u64;
+
+    loop {
+        cfg = home::Config::load();
+        if !cfg.enrolled() {
+            // Signed out or wiped by another command.
+            for h in held.values() {
+                h.shared.signal(Signal::Wipe);
+            }
+            return 0;
+        }
+        // Finished runs leave.
+        let done: Vec<String> = held
+            .iter()
+            .filter(|(_, h)| h.shared.done.load(Ordering::SeqCst))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in done {
+            if let Some(h) = held.remove(&k) {
+                let _ = h.handle.join();
+            }
+        }
+        if once && claimed_once && held.is_empty() {
+            return 0;
+        }
+        if last_check.elapsed() > Duration::from_secs(600) {
+            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            last_check = Instant::now();
+            log::rotate();
+        }
+        let mut readiness = picture.readiness.clone();
+        if crashing {
+            readiness.push(Readiness::RunnerCrashing);
+        }
+        if !team.min_runner_version.is_empty()
+            && !runner_api::at_least(home::VERSION, &team.min_runner_version)
+        {
+            readiness.push(Readiness::RunnerTooOld);
+        }
+        readiness.sort();
+        readiness.dedup();
+        if notified_ready.as_ref() != Some(&readiness) {
+            if let Some(first) = readiness.iter().find(|r| **r != Readiness::PlanLimit) {
+                notify::show(
+                    "CoderHelm can't use this machine",
+                    &format!("{} Run: coderhelm fix", first.line()),
+                );
+            }
+            notified_ready = Some(readiness.clone());
+        }
+        let paused_here = home::pause_flag().exists();
+        let low = person.pause_on_low_battery && battery_low();
+        let paused = paused_here || person.paused || team.paused || low;
+        let slots = person.slots.clamp(1, 3);
+        let free = if paused || !readiness.is_empty() || (once && claimed_once) {
+            0
+        } else {
+            slots.saturating_sub(held.len() as u32)
+        };
+        let req = PollRequest {
+            protocol: PROTOCOL,
+            runner_version: home::VERSION.into(),
+            os: preflight::os(),
+            claude: picture.claude.clone(),
+            readiness: readiness.clone(),
+            repos: picture.repos.clone(),
+            free_slots: free,
+            paused: paused_here,
+            on_battery: picture.on_battery,
+            user_active: None,
+            disk_free_mb: picture.disk_free_mb,
+            toolchain: picture.toolchain.clone(),
+            held: held
+                .values()
+                .map(|h| HeldRun {
+                    run_id: h.shared.run_id.clone(),
+                    round: h.shared.round,
+                    epoch: h.shared.epoch.load(Ordering::SeqCst),
+                    acked_seq: h.shared.acked_seq.load(Ordering::SeqCst),
+                    alive: h.shared.alive.load(Ordering::SeqCst),
+                })
+                .collect(),
+            wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
+        };
+        let sent = Instant::now();
+        let resp = api.poll(&cfg.device_id, &req);
+        let resp: PollResponse = match resp {
+            Ok(r) => {
+                last_ok = Instant::now();
+                backoff = 1;
+                r
+            }
+            Err(ApiError::Wipe(reason)) => {
+                do_wipe(&mut held, &format!("{reason:?}").to_lowercase());
+                return 0;
+            }
+            Err(e) => {
+                log::event("poll_failed", &[("error", &e.code())]);
+                if !held.is_empty() && last_ok.elapsed() > Duration::from_secs(LEASE_SECS as u64) {
+                    // Three missed renewals: the lease lapsed on the
+                    // server, so stop Claude and send nothing more.
+                    for h in held.values() {
+                        h.shared.signal(Signal::EpochMoved);
+                    }
+                }
+                write_status(&cfg, &team, &readiness, &picture, paused, &held, false);
+                std::thread::sleep(Duration::from_secs(backoff.min(if held.is_empty() {
+                    60
+                } else {
+                    10
+                })));
+                backoff = (backoff * 2).min(60);
+                continue;
+            }
+        };
+        team = resp.team.clone();
+        person = resp.person.clone();
+
+        match &resp.command {
+            Some(Command::Wipe { reason }) => {
+                do_wipe(&mut held, &format!("{reason:?}").to_lowercase());
+                return 0;
+            }
+            Some(Command::StopAll) => {
+                for h in held.values() {
+                    h.shared.signal(Signal::Paused);
+                }
+            }
+            None => {}
+        }
+        if team.paused {
+            for h in held.values() {
+                h.shared.signal(Signal::Paused);
+            }
+        }
+        for l in &resp.leases {
+            let Some(h) = held.get(&l.run_id) else {
+                continue;
+            };
+            match l.verdict {
+                LeaseVerdict::Held => {
+                    if !l.run_token.is_empty() {
+                        *h.shared.token.lock().unwrap_or_else(|e| e.into_inner()) =
+                            l.run_token.clone();
+                    }
+                }
+                LeaseVerdict::EpochMoved => {
+                    h.shared.signal(Signal::EpochMoved);
+                    notify::show(
+                        &format!("{} moved to the cloud", notify::key(&h.shared.ticket_key)),
+                        "CoderHelm's cloud is finishing it.",
+                    );
+                }
+                LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
+            }
+        }
+        let mut cfg_changed = false;
+        for n in &resp.notices {
+            if cfg.first_showing(&n.id) {
+                let (t, b) = notify::words(n);
+                notify::show(&t, b);
+                cfg_changed = true;
+            }
+        }
+        if cfg_changed {
+            let _ = cfg.save();
+        }
+
+        // New work.
+        let mut free_now = if paused || team.paused || !team.local_runs_on || !person.on {
+            0
+        } else {
+            free
+        };
+        for offer in &resp.offers {
+            if free_now == 0 || held.contains_key(&offer.run_id) {
+                break;
+            }
+            let repos = repos_for(&cfg, &person);
+            if !repos.is_empty() && !repos.contains(&offer.repo) {
+                continue;
+            }
+            if picture
+                .repos
+                .iter()
+                .any(|r| r.repo == offer.repo && !r.ready)
+            {
+                continue;
+            }
+            if person.ask_before_start && !asked_yes(offer) {
+                if cfg.first_showing(&format!("offer:{}", offer.offer_id)) {
+                    let _ = cfg.save();
+                    notify::show(
+                        &format!("Start {} on this machine?", notify::key(&offer.ticket_key)),
+                        "Run: coderhelm start, or let the cloud take it.",
+                    );
+                }
+                continue;
+            }
+            // Before every claim.
+            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            last_check = Instant::now();
+            if !picture.readiness.is_empty() {
+                break;
+            }
+            match api.claim(&cfg.device_id, &offer.run_id, &offer.offer_id) {
+                Ok(claimed) => {
+                    let shared = Arc::new(Shared {
+                        run_id: claimed.run_id.clone(),
+                        ticket_key: claimed.brief.ticket_key.clone(),
+                        repo: claimed.brief.repo.clone(),
+                        round: claimed.round,
+                        epoch: AtomicU64::new(claimed.epoch),
+                        token: Arc::new(Mutex::new(claimed.run_token.clone())),
+                        signal: Mutex::new(None),
+                        alive: AtomicBool::new(false),
+                        done: AtomicBool::new(false),
+                        acked_seq: AtomicU64::new(0),
+                        started: Instant::now(),
+                        task: Mutex::new(String::new()),
+                    });
+                    let total_tasks = claimed.brief.plan.len();
+                    let ctx = run::Ctx {
+                        api: api.clone(),
+                        device_id: cfg.device_id.clone(),
+                        team: team.clone(),
+                        allowed: person.allowed_commands.clone(),
+                        runner_bin: runner_bin.clone(),
+                        cfg: cfg.clone(),
+                    };
+                    let s2 = shared.clone();
+                    let handle = std::thread::spawn(move || run::run(ctx, claimed, s2));
+                    notify::show(
+                        &format!("CoderHelm started {}", notify::key(&offer.ticket_key)),
+                        "On your machine. You can keep working.",
+                    );
+                    held.insert(
+                        offer.run_id.clone(),
+                        Held {
+                            shared,
+                            handle,
+                            total_tasks,
+                        },
+                    );
+                    free_now -= 1;
+                    claimed_once = true;
+                    if once {
+                        break;
+                    }
+                }
+                Err(ApiError::Wipe(reason)) => {
+                    do_wipe(&mut held, &format!("{reason:?}").to_lowercase());
+                    return 0;
+                }
+                Err(e) => log::event(
+                    "claim_failed",
+                    &[("run", &offer.run_id), ("error", &e.code())],
+                ),
+            }
+        }
+        write_status(&cfg, &team, &readiness, &picture, paused, &held, true);
+
+        // Updates, only between runs, at most every 6 hours.
+        if held.is_empty()
+            && !once
+            && last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
+        {
+            last_update_check = Some(Instant::now());
+            match update::update_now() {
+                Ok(Some(tag)) => {
+                    log::event("updated", &[("tag", &tag)]);
+                    // The unit restarts us on the new binary.
+                    return 0;
+                }
+                Ok(None) => {}
+                Err(_) => log::event("update_refused", &[]),
+            }
+        }
+
+        // Pace: with a run held, a heartbeat every 30 s.
+        if !held.is_empty() {
+            let gap = Duration::from_secs(HEARTBEAT_SECS);
+            let next = Duration::from_millis(resp.next_poll_ms.max(1000)).min(gap);
+            let until = sent + next;
+            while Instant::now() < until {
+                if held.values().any(|h| h.shared.done.load(Ordering::SeqCst)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        } else if resp.offers.is_empty() && sent.elapsed() < Duration::from_secs(2) {
+            // The server answered at once with nothing: don't spin.
+            std::thread::sleep(Duration::from_millis(resp.next_poll_ms.clamp(2000, 30_000)));
+        }
+    }
+}
+
+fn repos_for(cfg: &home::Config, person: &PersonState) -> Vec<String> {
+    if cfg.repos.is_empty() {
+        person.repos.clone()
+    } else {
+        cfg.repos.clone()
+    }
+}
+
+fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
+    for h in held.values() {
+        h.shared.signal(Signal::Wipe);
+    }
+    for (_, h) in held.drain() {
+        let _ = h.handle.join();
+    }
+    wipe::wipe(reason, false);
+    notify::show(
+        "This machine was removed",
+        "CoderHelm deleted its repo copies.",
+    );
+}
+
+fn write_status(
+    cfg: &home::Config,
+    team: &TeamState,
+    readiness: &[Readiness],
+    picture: &preflight::Picture,
+    paused: bool,
+    held: &HashMap<String, Held>,
+    connected: bool,
+) {
+    let s = Status {
+        at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        machine: cfg.machine_name.clone(),
+        team: cfg.team_name.clone(),
+        readiness: readiness.to_vec(),
+        repos: picture.repos.clone(),
+        paused,
+        team_paused: team.paused,
+        runs: held
+            .values()
+            .map(|h| RunLine {
+                ticket_key: h.shared.ticket_key.clone(),
+                task: h
+                    .shared
+                    .task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                minutes: h.shared.started.elapsed().as_secs() / 60,
+                total_tasks: h.total_tasks,
+            })
+            .collect(),
+        connected,
+    };
+    if let Ok(b) = serde_json::to_vec_pretty(&s) {
+        let _ = home::write_private(&status_path(), &b);
+    }
+}

@@ -244,8 +244,8 @@ pub(crate) mod testenv {
     pub fn home(name: &str) -> Home {
         let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
-            "coderhelm-test-{name}-{}-{}",
-            std::process::id(),
+            "chr-{}-{:08x}",
+            &name[..name.len().min(6)],
             rand::random::<u32>()
         ));
         let _ = std::fs::remove_dir_all(&dir);
