@@ -6,5 +6,6 @@
 
 pub mod ctx;
 pub mod error;
+pub mod relay;
 pub mod staff;
 pub mod team;

@@ -80,14 +80,14 @@ impl Directory for NoDirectory {
     }
 }
 
-/// Relay installs a cancel keeps paying for (task 3 implements it with
-/// `billing::relay::mark_kept`; until then the choice is stored).
+/// Relay installs a cancel keeps paying for: stored on the team, and marked
+/// on each install's relay row (`billing::relay::mark_kept`).
 #[async_trait::async_trait]
 pub trait RelayKeep: Send + Sync {
     async fn mark_kept(&self, team: &str, installs: &[String]) -> Result<(), String>;
 }
 
-/// Stores the kept installs on `TEAM#<id>` / `RELAYKEEP` for task 3.
+/// Stores the kept installs on `TEAM#<id>` / `RELAYKEEP` and marks them.
 pub struct StoredRelayKeep(pub Arc<dyn Table>);
 
 pub const RELAY_KEEP_SK: &str = "RELAYKEEP";
@@ -99,7 +99,15 @@ impl RelayKeep for StoredRelayKeep {
         let Value::Object(item) = item else {
             return Ok(());
         };
-        self.0.put(item, Cond::Any).await.map_err(|e| e.to_string())
+        self.0
+            .put(item, Cond::Any)
+            .await
+            .map_err(|e| e.to_string())?;
+        // The installs' own rows: kept ones stay paid when Team ends, the
+        // rest lose the mark (task 3).
+        crate::billing::relay::mark_kept(self.0.as_ref(), team, installs, chrono::Utc::now())
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

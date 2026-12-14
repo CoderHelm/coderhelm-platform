@@ -189,7 +189,7 @@ async fn save_local(state: &AppState, l: &Local) -> Result<(), (StatusCode, Json
 }
 
 /// The registration, from memory or (after another instance registered) the secret.
-async fn creds_now() -> Option<Credentials> {
+pub(crate) async fn creds_now() -> Option<Credentials> {
     if let Some(c) = client::credentials() {
         return Some(c);
     }
@@ -205,7 +205,7 @@ async fn creds_now() -> Option<Credentials> {
 
 // ── Who may ask ──────────────────────────────────────────────────────────
 
-fn admin(claims: &Claims) -> Result<(), (StatusCode, Json<Value>)> {
+pub(crate) fn admin(claims: &Claims) -> Result<(), (StatusCode, Json<Value>)> {
     claims.require_role(3).map_err(admins_only)?;
     if !super::api::is_platform_admin(claims) {
         return Err(fail(
@@ -3193,4 +3193,22 @@ mod tests {
         let p = shared_copy(&d, true);
         assert!(!p.payload_preview.is_empty() && p.headers.is_empty());
     }
+}
+
+/// GET /api/system/hybrid/billing (install admins): the relay's billing as
+/// CoderHelm last said (`routes::hybrid_billing::install_status`).
+pub async fn relay_billing(
+    state: State<Arc<AppState>>,
+    claims: Extension<Claims>,
+    q: Query<super::hybrid_billing::RefreshQuery>,
+) -> Reply {
+    admin(&claims)?;
+    super::hybrid_billing::install_status(state, claims, q).await
+}
+
+/// POST /api/system/hybrid/billing/link (install admins): a link to
+/// app.coderhelm.com and the code to type there.
+pub async fn relay_billing_link(state: State<Arc<AppState>>, claims: Extension<Claims>) -> Reply {
+    admin(&claims)?;
+    super::hybrid_billing::install_link(state, claims).await
 }

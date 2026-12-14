@@ -350,6 +350,8 @@ pub async fn send(
 ) -> Reply {
     let received = deliveries::Clock::start();
     let (install, from) = verified(&state, &headers, &method, &uri, &body).await?;
+    // Email through CoderHelm is a billed part of the relay (spec 8.5).
+    super::hybrid_billing::gate(&state, &headers, &install).await?;
     let req: relay::SendRequest =
         serde_json::from_slice(&body).map_err(|_| refuse(relay::Refusal::BadRequest))?;
     let fail_with = |code: &str| relay_delivery(&req.template, &req.to, Err(code), received);

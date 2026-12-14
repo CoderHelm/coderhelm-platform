@@ -387,6 +387,8 @@ pub async fn link_start(
     body: Bytes,
 ) -> Reply {
     let install = signed(&state, &headers, &method, &uri, &body).await?;
+    // The Jira relay is a billed part of the relay (spec 8.5).
+    super::hybrid_billing::gate(&state, &headers, &install).await?;
     if !install.verified() {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -526,6 +528,8 @@ pub async fn config(
     body: Bytes,
 ) -> Reply {
     let install = signed(&state, &headers, &method, &uri, &body).await?;
+    // The Jira relay is a billed part of the relay (spec 8.5).
+    super::hybrid_billing::gate(&state, &headers, &install).await?;
     let master = master(&state).ok_or_else(not_here)?.to_string();
     if !install.verified() {
         return Err(fail(

@@ -470,6 +470,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "billing::refund_request",
             "hybrid_billing::link_confirm",
             "hybrid_billing::relay_subscribe",
+            "hybrid_billing::relay_confirm",
             "hybrid_billing::relay_remove",
         ],
     },
@@ -1003,6 +1004,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "hybrid_install::jira_link",
             "hybrid_install::jira_unlink",
             "hybrid_install::put_settings",
+            "hybrid_install::relay_billing",
+            "hybrid_install::relay_billing_link",
         ],
     },
     Capability {

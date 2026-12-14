@@ -571,7 +571,11 @@ impl Scenario {
 
     /// The daily sweep at the clock's time.
     pub async fn sweep(&self) {
-        common::billing::sweep::run(&self.reconciler()).await;
+        let rec = self.reconciler();
+        common::billing::sweep::run(&rec).await;
+        // The relay's part, as the worker's sweep runs it after the teams.
+        common::billing::relay::sweep(rec.table.as_ref(), rec.effects.as_ref(), rec.clock.now())
+            .await;
         self.settle().await;
     }
 
@@ -864,12 +868,83 @@ impl Routes for BillingRoutes {
         value(routes::team::restore_preview(&ctx, &owner(s)).await)
     }
 
-    async fn relay_add(&self, _s: &Scenario, _install: &str) -> Value {
-        panic!("pending: POST /api/relay/subscribe is task 3's")
+    async fn relay_add(&self, s: &Scenario, install: &str) -> Value {
+        let ctx = route_ctx(s);
+        // The link page's part (the install linked to this team), then the
+        // relay checkout with a saved card.
+        let row = store::get_row(s.table.as_ref(), &s.team)
+            .await
+            .expect("row read");
+        let included = row
+            .as_ref()
+            .is_some_and(|r| common::billing::relay::team_includes(r.state));
+        common::billing::relay::link_to_team(
+            s.table.as_ref(),
+            s.effects.as_ref(),
+            install,
+            &s.team,
+            "USER#ci-owner",
+            included,
+            ctx.now(),
+        )
+        .await
+        .expect("linked");
+        let clock = ctx.test_clock(Some(&s.clock_id)).await;
+        let pm = if included {
+            None
+        } else {
+            let row = routes::team::ensure_customer(&ctx, &s.team, clock.as_deref())
+                .await
+                .expect("the customer");
+            let customer = row.stripe_customer_id.expect("a customer id");
+            Some(s.set_card(&customer, Card::Visa).await)
+        };
+        let address = common::billing::types::Address {
+            line1: Some("1 Main St".into()),
+            line2: None,
+            city: Some("Springfield".into()),
+            state: Some("CA".into()),
+            postal_code: Some("90001".into()),
+            country: Some("US".into()),
+        };
+        // The total the relay checkout shows: the price before tax here
+        // (no registration in CA on the CI account), prorated when an item
+        // already exists, so the guard runs only on a first relay charge.
+        let price = ctx
+            .price(ctx.relay_price(common::billing::types::Interval::Month))
+            .await
+            .ok()
+            .and_then(|p| p.unit_amount)
+            .unwrap_or(0);
+        let req = common::billing::api::RelaySubscribeRequest {
+            install_id: install.into(),
+            interval: common::billing::types::Interval::Month,
+            expected_total: price,
+            billing_name: "Acme CI".into(),
+            billing_email: "billing@example.com".into(),
+            address,
+            tax_id: None,
+        };
+        let out = answer(
+            routes::relay::subscribe(
+                &ctx,
+                &owner(s),
+                &key(),
+                &req,
+                pm.as_deref(),
+                clock.as_deref(),
+            )
+            .await,
+        );
+        s.settle().await;
+        out
     }
 
-    async fn relay_remove(&self, _s: &Scenario, _install: &str) -> Value {
-        panic!("pending: DELETE /api/relay/installs/{{install}} is task 3's")
+    async fn relay_remove(&self, s: &Scenario, install: &str) -> Value {
+        let ctx = route_ctx(s);
+        let out = answer(routes::relay::remove(&ctx, &owner(s), &key(), install).await);
+        s.settle().await;
+        out
     }
 
     async fn staff_refund_cancel_now(&self, s: &Scenario, invoice: &str) -> Value {
