@@ -1,0 +1,120 @@
+---
+title: Local runs
+description: Run your CoderHelm tickets on your own machine with your own Claude Code, set up in one command.
+order: 1
+---
+
+With local runs, the tickets assigned to you run on your own Mac or Linux machine, with your own Claude Code, instead of in CoderHelm's cloud. CoderHelm still plans the work, checks it again and opens the pull request. Your machine does the coding in between.
+
+Why run on your machine:
+
+- **Your real toolchain.** The languages, SDKs, licensed tools and caches you already have. No waiting for a cold build box.
+- **Your network.** An internal package mirror or a private registry your team allows.
+- **Your Claude plan pays for the coding.** CoderHelm's planner and reviewer still run on your team's model key.
+
+## Set up in one command
+
+```sh
+curl -fsSL https://coderhelm.com/install | sh
+```
+
+The script downloads the runner for your system, checks that CoderHelm's release workflow built and signed it, installs it as `~/.coderhelm/bin/coderhelm` and runs `coderhelm setup`. Setup:
+
+1. opens your browser to connect this machine to your CoderHelm team (one click if you are signed in; the page and the terminal show the same 4 digit code);
+2. finds Claude Code and asks you to sign in to Claude once for CoderHelm runs;
+3. suggests the repositories you work in, and checks each one is ready on this machine.
+
+When it says **Ready**, tickets assigned to you with the CoderHelm label run on this machine.
+
+You need:
+
+- macOS or Linux, on an arm64 or x86_64 processor. On Windows, use WSL2 (`wsl --install`) and run the same command inside it.
+- [Claude Code](https://docs.claude.com/en/docs/claude-code/setup).
+- [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), which the script uses to check the download (`brew install cosign` on a Mac). Without it, the script stops and installs nothing. Homebrew, below, does not need it.
+- Your GitHub login linked in CoderHelm (Settings, then Link GitHub). CoderHelm only offers your machine work on repositories you can read on GitHub, so a machine can't be connected without it.
+
+Run the script as yourself, not with `sudo`. The runner and everything it keeps belong to one person on one machine.
+
+Options: `--version X.Y.Z` installs a given release, `--no-setup` installs without connecting, and `--server URL` is for your own CoderHelm install (below). The script never replaces a newer runner with an older one.
+
+### With Homebrew
+
+```sh
+brew install coderhelm/tap/coderhelm && coderhelm setup
+```
+
+### Your own CoderHelm install
+
+If your team runs CoderHelm on its own AWS account, your install serves the same script. Point it at your install:
+
+```sh
+curl -fsSL https://coderhelm.larkspur.dev/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.dev
+```
+
+The runner still comes from CoderHelm's signed GitHub releases, never from your install, so nobody with access to an install can hand your machine a different program.
+
+## Your Claude account
+
+CoderHelm runs use a Claude settings folder of their own (`~/.coderhelm/claude`), so your own hooks, plugins, MCP servers and history stay out of them, and CoderHelm sessions stay out of your history. That is why setup asks you to sign in to Claude once more. CoderHelm never sees your Claude credentials.
+
+Any Claude account your team allows works: a Team or Enterprise seat, an API key, a cloud provider account, or a personal Pro or Max plan. With a personal plan, turn off **Help improve Claude** in Claude's privacy settings; setup reminds you. With it on, Anthropic may keep what your runs send for up to five years and use it to train models; with it off, for 30 days.
+
+Your runs share your Claude plan's limits with the rest of your Claude use.
+
+## What the runner can and can't touch
+
+The runner works only in a copy of each repository that CoderHelm keeps under `~/.coderhelm`, never in your own working copy. In that copy, Claude Code runs with a fixed safety profile built into the runner:
+
+- It can read and change the repository's files, and run the repository's own build, test and lint commands.
+- It can't push, open pull requests, use `gh`, `curl` or `wget`, or publish packages.
+- It can't read your SSH keys, cloud credentials, `.env` files or anything else outside the repository copy.
+- It reaches only the hosts the profile allows (package registries, GitHub for reading, and any your team adds), through Claude Code's sandbox.
+- It loads no personal MCP servers or plugins, and no project hooks or settings from the repository.
+- It can't approve its own denied actions, and nobody can approve them from the dashboard, email or chat. A command the profile refuses stays refused for that run.
+
+The runner never listens on a network port. CoderHelm can narrow the safety profile for your team, never widen it.
+
+When the run is done, the runner uploads its changes. CoderHelm rebuilds the commits on its side, refuses changes to workflows, CODEOWNERS, git hooks, Claude settings and lockfiles, scans the change for secrets, runs its checks again and only then pushes as its bot. A pull request from your machine follows your own GitHub rights for merging: it needs a review from someone else, and CoderHelm only merges it on its own when you could have.
+
+## What is sent, and what is never sent
+
+Sent to CoderHelm while a ticket runs:
+
+- short progress summaries: which plan task, which files (paths in the repository), what kind of command ran and test counts, with anything that looks like a secret hidden;
+- your answers to questions the run asks;
+- the finished change, for CoderHelm to check and push;
+- the machine's name, its readiness and the runner's version.
+
+Never sent:
+
+- Claude's transcript, your prompts or Claude's replies;
+- command output or file contents, apart from the change itself;
+- anything from outside the repository copy;
+- your Claude credentials or your GitHub credentials.
+
+Never sent to your machine: your team's model keys, CoderHelm's GitHub App key, Jira, Slack and other connection credentials, live databases and logs, other repositories' code and other people's work. A run gets a token that reads only what that run needs (its ticket, its repository, your team's rules) and only while the run lasts.
+
+Claude sessions are not kept on your machine by default: the runner starts Claude without saving the session, and deletes what Claude leaves behind when the run ends. Your team can choose to keep them for up to 7 days.
+
+## When your machine is away
+
+A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run already in progress continues in the cloud from its last checkpoint.
+
+- `coderhelm pause` stops taking tickets; new ones run in CoderHelm's cloud. `coderhelm resume` takes them again.
+- `coderhelm status` shows what is running and whether each repository is ready.
+
+## Removing a machine
+
+```sh
+coderhelm remove
+```
+
+The machine stops taking tickets, and the runner deletes its repository copies and CoderHelm's Claude folder.
+
+If the machine is lost, remove it from your page in CoderHelm (or ask an admin to, from the list of runners). That ends its access at once. If it ever connects again, the runner deletes everything CoderHelm put on it.
+
+## Updates
+
+The runner updates itself between runs, from CoderHelm's signed GitHub releases only, and checks each update the way the install script does. It never moves to an older version.
+
+More on how all this is protected: [Local runs security](security.md).

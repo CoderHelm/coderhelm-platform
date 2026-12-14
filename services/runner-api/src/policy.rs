@@ -12,9 +12,11 @@ use crate::AuthKind;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
     Off,
     /// A person's ready machine takes their tickets when they turned it on.
+    /// The default: still opt-in per person, as nothing runs on a machine
+    /// until its person installs the runner and turns it on.
+    #[default]
     Allow,
     /// The same, and the dashboard suggests setting a machine up.
     Prefer,
@@ -271,9 +273,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_team_is_off_with_safe_defaults() {
+    fn a_new_team_allows_with_safe_defaults() {
         let p = LocalRunsPolicy::default();
-        assert!(!p.on());
+        assert!(p.on());
         assert_eq!(p.fallback, Fallback::WaitThenCloud);
         assert_eq!(p.wait_minutes(), Some(10));
         assert!(!p.keep_sessions);

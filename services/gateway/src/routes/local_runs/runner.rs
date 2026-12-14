@@ -17,7 +17,9 @@ use axum::Json;
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
-use common::local_runs::store::{action, Device, Enrol, RunRecord, Tables, Work, Write};
+use common::local_runs::store::{
+    action, Accepted, AcceptedCommit, Device, Enrol, RunRecord, Tables, Work, Write,
+};
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
 use runner_api::machines::{Executor, LocalState, Notice};
 use runner_api::poll::{
@@ -888,22 +890,6 @@ async fn before_texts(state: &AppState, installation_id: u64, repo: &str, base: 
         }
     }
     Ok(out)
-}
-
-/// The gate's accepted commits, as kept for the landing.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Accepted {
-    pub base_sha: String,
-    pub repo: String,
-    pub installation_id: u64,
-    pub person_id: String,
-    pub commits: Vec<AcceptedCommit>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct AcceptedCommit {
-    pub message: String,
-    pub files: Vec<runner_api::upload::FileChange>,
 }
 
 fn to_accepted(o: &gate::Outcome) -> Vec<AcceptedCommit> {

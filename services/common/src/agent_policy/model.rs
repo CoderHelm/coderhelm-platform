@@ -554,8 +554,8 @@ pub struct TeamPolicy {
     pub sandbox: Sandbox,
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
-    /// Runs on people's own machines (`crate::local_runs`). Off until an
-    /// admin turns it on, and the team's `local_runs` flag must be on too.
+    /// Runs on people's own machines (`crate::local_runs`). Allowed by
+    /// default; each person still opts in by installing the runner.
     #[serde(default)]
     pub local_runs: runner_api::policy::LocalRunsPolicy,
     /// The local runs kill switch: every machine stops its Claude within
