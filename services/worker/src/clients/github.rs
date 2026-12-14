@@ -1030,6 +1030,9 @@ pub struct GitHubClient {
     /// What writes left as a person had it, per pull request
     /// ("owner/repo#n"): the one note on it lists them all.
     person_kept: Mutex<HashMap<String, Vec<common::person_lines::Kept>>>,
+    /// A CI workflow may be written: only the setup pull request a person
+    /// asked for ([`Self::allow_workflow_writes`]).
+    workflow_writes: std::sync::atomic::AtomicBool,
 }
 
 /// The most of CoderHelm's newest commits [`GitHubClient::fold_own_churn`]
@@ -1211,7 +1214,73 @@ impl GitHubClient {
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             person_asked: std::sync::atomic::AtomicBool::new(false),
             person_kept: Mutex::new(HashMap::new()),
+            workflow_writes: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Lets this client write a CI workflow file. Only a setup pull request
+    /// a person asked for (the e2e workflow) turns it on; every other write
+    /// of a workflow is refused ([`Self::check_outgoing`]).
+    pub fn allow_workflow_writes(&self, on: bool) {
+        self.workflow_writes
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The gate every write to GitHub passes first
+    /// (`common::push_gate::outgoing`): a guarded path (a CI workflow,
+    /// CODEOWNERS, a git hook) is refused, and a secret on a line the write
+    /// adds stops it. Only a file with a hit is read again, to keep lines
+    /// already on the branch out of it.
+    async fn check_outgoing(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        files: &[FileOp],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use common::push_gate::outgoing::{self as out, Guarded};
+        let workflows = self
+            .workflow_writes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for f in files {
+            let path = match f {
+                FileOp::Write { path, .. } | FileOp::Delete { path } => path,
+            };
+            match out::guarded_path(path) {
+                Some(Guarded::Workflow) if workflows => {}
+                Some(guarded) => {
+                    tracing::warn!(path, ?guarded, "push gate: a guarded path refused");
+                    return Err(Box::new(out::PathRefused {
+                        path: path.clone(),
+                        guarded,
+                    }));
+                }
+                None => {}
+            }
+        }
+        let mut hits = Vec::new();
+        for f in files {
+            let FileOp::Write { path, content } = f else {
+                continue;
+            };
+            if out::secret_hits(path, content).is_empty() {
+                continue;
+            }
+            let before = self.read_file_live(owner, repo, path, branch).await.ok();
+            hits.extend(out::new_secret_hits(path, content, before.as_deref()));
+        }
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let stopped = out::Stopped { hits };
+        tracing::warn!(
+            owner,
+            repo,
+            branch,
+            at = %stopped.hits.iter().map(|h| h.said()).collect::<Vec<_>>().join(", "),
+            "push gate: a secret stopped the write"
+        );
+        Err(Box::new(stopped))
     }
 
     /// Whether a person asked for the round now writing (a review or a
@@ -4183,6 +4252,8 @@ impl GitHubClient {
             Some(FileOp::Write { content, .. }) => content,
             _ => return Err(format!("nothing of the write to '{path}' is left to commit").into()),
         };
+        // Nothing guarded, no secret, whoever wrote it.
+        self.check_outgoing(owner, repo, branch, &held).await?;
         self.guard_empty_overwrite(owner, repo, path, branch, content)
             .await?;
         let url = contents_url(owner, repo, path, None);
@@ -4319,6 +4390,8 @@ impl GitHubClient {
             .hold_for_people(owner, repo, branch, files.to_vec())
             .await?;
         let files = held.as_slice();
+        // Nothing guarded, no secret, whoever wrote it.
+        self.check_outgoing(owner, repo, branch, files).await?;
         // An empty Write over a file with bytes is refused before anything is
         // created; a removal must come as FileOp::Delete.
         for f in files {

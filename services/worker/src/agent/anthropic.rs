@@ -1312,6 +1312,13 @@ pub async fn converse_tool_loop(
                     step_ended = true;
                     (super::llm::STEP_ENDS_NOTE.to_string(), true)
                 }
+                // The push gate stopped a write that holds a secret: the
+                // agent doesn't get to try another way, the run waits on a
+                // person (`push_gate::outgoing`).
+                Err(e) if common::push_gate::outgoing::stopped_in(&e.to_string()).is_some() => {
+                    warn!(tool = %tool_name, "The push gate stopped a write; the agent loop ends");
+                    return Err(e);
+                }
                 Err(e) => {
                     warn!(tool = %tool_name, error = %e, duration_ms, "Tool execution failed");
                     // GitHub refusing for a while is not an answer to retry:

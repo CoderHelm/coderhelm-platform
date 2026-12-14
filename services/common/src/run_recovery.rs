@@ -324,6 +324,18 @@ pub fn classify(text: &str) -> Classified {
         return mk(Kind::Unknown, None, None);
     }
 
+    // The push gate stopped a change that holds a secret: a person looks
+    // at it, never a retry. Said with where it is, never the value.
+    if let Some(detail) = crate::push_gate::outgoing::stopped_in(raw) {
+        return Classified {
+            kind: Kind::NeedsPerson,
+            repair: None,
+            person: Some(HumanOnly::PersonAction),
+            plain: format!("{}{detail}", crate::push_gate::outgoing::STOP_LEAD),
+            signature: signature(raw, None),
+        };
+    }
+
     // The team's monthly token limit refused a model call, in either
     // wording: a pause that resumes by itself, never a person's step.
     if crate::token_room::refusal(raw).is_some() || crate::token_watch::read_refusal(raw).is_some()
@@ -979,10 +991,16 @@ pub fn person_action(why: HumanOnly) -> String {
 
 fn needs_person(c: &Classified) -> NeedsYou {
     let why = c.person.unwrap_or(HumanOnly::Unrepaired);
+    // A push the gate stopped for a secret: the person checks the line.
+    let action = if crate::push_gate::outgoing::stopped_in(&c.plain).is_some() {
+        crate::push_gate::outgoing::stop_action()
+    } else {
+        person_action(why)
+    };
     NeedsYou {
         kind: c.kind,
         why,
-        action: person_action(why),
+        action,
         detail: c.plain.clone(),
         pause: None,
     }
