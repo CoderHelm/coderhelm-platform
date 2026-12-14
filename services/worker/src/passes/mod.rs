@@ -12086,7 +12086,9 @@ async fn end_with(
     // and goes on by itself (`plan_wake`), never failing on the team's own
     // Anthropic account.
     let provider_wait = match &cause {
-        common::run_fail::Cause::Error(e) => plan_wake::provider_pause(&msg.team_id, e).await,
+        common::run_fail::Cause::Error(e) => {
+            plan_wake::provider_pause(state, &msg.team_id, run_id, e).await
+        }
         _ => None,
     };
     let cause = match &provider_wait {

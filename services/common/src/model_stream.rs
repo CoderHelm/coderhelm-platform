@@ -548,7 +548,8 @@ where
                 return Err(ModelCallError::new(
                     ModelErrorKind::Status(status),
                     api_error_text(&body),
-                ));
+                )
+                .for_model(model_id));
             }
             warn!(
                 caller = label,

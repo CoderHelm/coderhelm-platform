@@ -7037,7 +7037,7 @@ pub async fn update_model_provider(
     // being unavailable, not as a bad key.
     let client = reqwest::Client::new();
     let models = models_in_use(primary_model, heavy_model, review_route);
-    let refused = first_refusal(&models, |model: String| {
+    let checked = check_key(&models, |model: String| {
         let client = client.clone();
         let api_key = api_key.clone();
         async move {
@@ -7057,13 +7057,13 @@ pub async fn update_model_provider(
             .map_err(|e| e.to_string())
         }
     })
-    .await
-    .map_err(|e| {
-        error!("Anthropic validation request failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    match refused {
-        KeyCheck::Ok => {}
+    .await;
+    let warnings = match checked {
+        KeyCheck::Saved { warnings } => warnings,
+        KeyCheck::Unreachable(e) => {
+            error!("Anthropic validation request failed: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         KeyCheck::Unavailable(status) => {
             error!(status, "Anthropic unavailable while validating a key");
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -7074,7 +7074,7 @@ pub async fn update_model_provider(
                 "model": model,
             })));
         }
-    }
+    };
 
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -7110,71 +7110,130 @@ pub async fn update_model_provider(
         }
     }
 
-    Ok(Json(json!({ "status": "ok", "provider": "anthropic" })))
+    Ok(Json(
+        json!({ "status": "ok", "provider": "anthropic", "warnings": warnings }),
+    ))
 }
 
-/// Every model a team's settings call, each once: its primary and heavy
-/// models (a retired id as the model it runs as now) and, while reviews take
-/// the measured route, the lighter model they were measured on.
-fn models_in_use(primary: &str, heavy: &str, review_route: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut add = |m: &str| {
+/// One model a team's settings call, and the setting that calls it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ModelUse {
+    model: String,
+    /// What uses it, as Settings, AI models names it.
+    used_by: &'static str,
+}
+
+/// The settings page's names for what each model does.
+const PRIMARY_USE: &str = "Planning & reviews";
+const HEAVY_USE: &str = "Writing code";
+/// Reviews on the route they were measured on (no setting of their own).
+const REVIEWS_USE: &str = "Reviews";
+
+/// Every model a team's settings call, each once, the primary first: its
+/// primary and heavy models (a retired id as the model it runs as now)
+/// and, while reviews take the measured route, the lighter model they were
+/// measured on.
+fn models_in_use(primary: &str, heavy: &str, review_route: &str) -> Vec<ModelUse> {
+    let mut out: Vec<ModelUse> = Vec::new();
+    let mut add = |m: &str, used_by: &'static str| {
         let m = common::model_ids::current(m.trim()).to_string();
-        if !m.is_empty() && !out.contains(&m) {
-            out.push(m);
+        if !m.is_empty() && !out.iter().any(|u| u.model == m) {
+            out.push(ModelUse { model: m, used_by });
         }
     };
-    add(primary);
-    add(heavy);
+    add(primary, PRIMARY_USE);
+    add(heavy, HEAVY_USE);
     if review_model_route(Some(review_route)) == "measured_light" {
-        add(common::rewards::models::MEASURED_LIGHT_MODEL);
+        add(common::rewards::models::MEASURED_LIGHT_MODEL, REVIEWS_USE);
     }
     out
+}
+
+/// A model other than the primary that didn't answer for the key: the
+/// save still goes, and the page says which setting it affects.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct KeyWarning {
+    model: String,
+    used_by: &'static str,
+    message: String,
 }
 
 /// What checking a key against a team's models found.
 #[derive(Debug, PartialEq, Eq)]
 enum KeyCheck {
-    /// Every model answered.
-    Ok,
-    /// Anthropic didn't answer for a while (5xx, 408, 429, 529).
+    /// The primary model answered: the key is saved, with a warning for
+    /// each other model that didn't.
+    Saved { warnings: Vec<KeyWarning> },
+    /// Anthropic didn't answer for the primary model for a while (5xx,
+    /// 408, 429, 529).
     Unavailable(u16),
-    /// This model refused the key.
+    /// The primary model refused the key.
     Refused { model: String, status: u16 },
+    /// The primary model's request couldn't be sent at all.
+    Unreachable(String),
 }
 
-/// Asks `probe` about each model in turn (its HTTP status), stopping at the
-/// first that doesn't pass. `Err` when a request couldn't be sent at all.
-async fn first_refusal<F, Fut>(models: &[String], probe: F) -> Result<KeyCheck, String>
+/// Checks the key: the primary model decides (only it can refuse the
+/// save); every other model the settings call is asked too, and one that
+/// doesn't answer, for any reason, is a warning, never a refusal.
+async fn check_key<F, Fut>(models: &[ModelUse], probe: F) -> KeyCheck
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<u16, String>>,
 {
-    for model in models {
-        let status = probe(model.clone()).await?;
-        if common::model_retry::is_transient_status(status) {
-            return Ok(KeyCheck::Unavailable(status));
+    let Some((primary, rest)) = models.split_first() else {
+        return KeyCheck::Saved { warnings: vec![] };
+    };
+    match probe(primary.model.clone()).await {
+        Err(e) => return KeyCheck::Unreachable(e),
+        Ok(s) if common::model_retry::is_transient_status(s) => return KeyCheck::Unavailable(s),
+        Ok(s) if !(200..300).contains(&s) => {
+            return KeyCheck::Refused {
+                model: primary.model.clone(),
+                status: s,
+            }
         }
-        if !(200..300).contains(&status) {
-            return Ok(KeyCheck::Refused {
-                model: model.clone(),
-                status,
-            });
-        }
+        Ok(_) => {}
     }
-    Ok(KeyCheck::Ok)
+    let mut warnings = Vec::new();
+    for u in rest {
+        let message = match probe(u.model.clone()).await {
+            Ok(s) if (200..300).contains(&s) => continue,
+            Ok(s) if common::model_retry::is_transient_status(s) => format!(
+                "Anthropic didn't answer for {} just now ({s}); runs that use it may wait until it does.",
+                u.model
+            ),
+            Ok(_) if u.used_by == HEAVY_USE => format!(
+                "This key can't use {}. Check that model's access on your Anthropic account, or \
+                 pick another model for writing code.",
+                u.model
+            ),
+            Ok(_) => format!(
+                "This key can't use {}, so reviews can't run on it. Check that model's access on \
+                 your Anthropic account.",
+                u.model
+            ),
+            Err(_) => format!("{} couldn't be checked just now.", u.model),
+        };
+        warnings.push(KeyWarning {
+            model: u.model.clone(),
+            used_by: u.used_by,
+            message,
+        });
+    }
+    KeyCheck::Saved { warnings }
 }
 
-/// The words for a key a model refused: a key Anthropic doesn't accept at
-/// all reads "Invalid API key" (the settings page's own message); a key
-/// that works but can't use one of the team's models names that model.
+/// The words for a key the primary model refused: a key Anthropic doesn't
+/// accept at all reads "Invalid API key" (the settings page's own
+/// message); a key that works but can't use the primary model names it.
 fn key_refusal(model: &str, status: u16) -> String {
     if status == 401 {
         "Invalid API key".to_string()
     } else {
         format!(
-            "This key can't use {model}, which your model settings call. Check that model's \
-             access on your Anthropic account, or pick another model."
+            "This key can't use {model}, your primary model. Check that model's access on your \
+             Anthropic account, or pick another model."
         )
     }
 }
@@ -7183,68 +7242,94 @@ fn key_refusal(model: &str, status: u16) -> String {
 mod key_check_tests {
     use super::*;
 
+    fn names(v: &[ModelUse]) -> Vec<&str> {
+        v.iter().map(|u| u.model.as_str()).collect()
+    }
+
     #[test]
-    fn every_model_the_settings_call_is_checked_once() {
+    fn every_model_the_settings_call_is_listed_once_primary_first() {
         assert_eq!(
-            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "measured_light"),
+            names(&models_in_use(
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "measured_light"
+            )),
             vec!["claude-sonnet-5-5", "claude-opus-5-5"]
         );
+        let m = models_in_use("claude-haiku-4-5", "claude-opus-5-5", "measured_light");
         assert_eq!(
-            models_in_use("claude-haiku-4-5", "claude-opus-5-5", "measured_light"),
+            names(&m),
             vec![
                 "claude-haiku-4-5",
                 "claude-opus-5-5",
                 common::rewards::models::MEASURED_LIGHT_MODEL
             ]
         );
-        // Reviews on the strongest model call only the two chosen.
+        assert_eq!(m[2].used_by, "Reviews");
         assert_eq!(
-            models_in_use("claude-haiku-4-5", "claude-opus-4-8", "strongest"),
+            names(&models_in_use(
+                "claude-haiku-4-5",
+                "claude-opus-4-8",
+                "strongest"
+            )),
             vec!["claude-haiku-4-5", "claude-opus-4-8"]
         );
-        // A retired id is checked as the model it runs as.
         assert_eq!(
-            models_in_use("claude-sonnet-4-20250514", "claude-opus-5-5", "strongest"),
+            names(&models_in_use(
+                "claude-sonnet-4-20250514",
+                "claude-opus-5-5",
+                "strongest"
+            )),
             vec!["claude-sonnet-5-5", "claude-opus-5-5"]
         );
     }
 
     #[tokio::test]
-    async fn a_key_one_model_refuses_is_not_saved_and_names_it() {
+    async fn a_key_with_only_the_primary_model_saves_with_warnings() {
         let models = models_in_use("claude-haiku-4-5", "claude-opus-4-8", "measured_light");
-        let asked = std::sync::Mutex::new(Vec::new());
-        // The primary passes; the heavy model refuses the key.
-        let r = first_refusal(&models, |m: String| {
-            asked.lock().unwrap().push(m.clone());
-            async move { Ok(if m == "claude-opus-4-8" { 404 } else { 200 }) }
+        // Only the primary answers; the heavy model refuses the key and the
+        // measured model is busy: the save goes, with two warnings.
+        let r = check_key(&models, |m: String| async move {
+            Ok(match m.as_str() {
+                "claude-haiku-4-5" => 200,
+                "claude-opus-4-8" => 404,
+                _ => 529,
+            })
         })
-        .await
-        .unwrap();
+        .await;
+        let KeyCheck::Saved { warnings } = r else {
+            panic!("not saved: {r:?}");
+        };
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0].used_by, "Writing code");
+        assert!(warnings[0].message.contains("claude-opus-4-8"));
+        assert_eq!(warnings[1].used_by, "Reviews");
+        // Every model answers: no warnings.
+        let ok = check_key(&models, |_| async { Ok(200) }).await;
+        assert_eq!(ok, KeyCheck::Saved { warnings: vec![] });
+    }
+
+    #[tokio::test]
+    async fn only_the_primary_model_can_refuse_the_key() {
+        let models = models_in_use("claude-haiku-4-5", "claude-opus-4-8", "strongest");
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = check_key(&models, |m: String| {
+            asked.lock().unwrap().push(m.clone());
+            async { Ok(401) }
+        })
+        .await;
         assert_eq!(
             r,
             KeyCheck::Refused {
-                model: "claude-opus-4-8".into(),
-                status: 404
+                model: "claude-haiku-4-5".into(),
+                status: 401
             }
         );
-        assert_eq!(
-            *asked.lock().unwrap(),
-            vec!["claude-haiku-4-5", "claude-opus-4-8"]
-        );
-        assert!(key_refusal("claude-opus-4-8", 404).contains("claude-opus-4-8"));
-        assert_eq!(key_refusal("claude-opus-4-8", 401), "Invalid API key");
-        // Every model passes: each was asked.
-        asked.lock().unwrap().clear();
-        let ok = first_refusal(&models, |m: String| {
-            asked.lock().unwrap().push(m);
-            async { Ok(200) }
-        })
-        .await
-        .unwrap();
-        assert_eq!(ok, KeyCheck::Ok);
-        assert_eq!(asked.lock().unwrap().len(), 3);
-        // Anthropic busy is not a bad key.
-        let busy = first_refusal(&models, |_| async { Ok(529) }).await.unwrap();
+        // Refused on the primary: nothing else is asked.
+        assert_eq!(*asked.lock().unwrap(), vec!["claude-haiku-4-5"]);
+        assert_eq!(key_refusal("claude-haiku-4-5", 401), "Invalid API key");
+        assert!(key_refusal("claude-haiku-4-5", 404).contains("your primary model"));
+        let busy = check_key(&models, |_| async { Ok(529) }).await;
         assert_eq!(busy, KeyCheck::Unavailable(529));
     }
 }

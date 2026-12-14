@@ -30,13 +30,30 @@ const LEAD: &str = "Anthropic API error (";
 /// Words in a 400's message that mean the account, not the request.
 const ACCOUNT_WORDS: &[&str] = &["credit balance", "billing", "purchase credits"];
 
+/// The model a failed call asked, when its words name it
+/// (`model_retry::ModelCallError::for_model`).
+pub fn model_of(text: &str) -> Option<String> {
+    let at = text.rfind(crate::model_retry::MODEL_TAG)?;
+    let rest = &text[at + crate::model_retry::MODEL_TAG.len()..];
+    let model = rest[..rest.find(']')?].trim();
+    (!model.is_empty() && !model.contains(char::is_whitespace)).then(|| model.to_string())
+}
+
+/// The words without the model's name at their end.
+fn without_model(text: &str) -> &str {
+    match text.rfind(crate::model_retry::MODEL_TAG) {
+        Some(at) if model_of(text).is_some() => &text[..at],
+        _ => text,
+    }
+}
+
 /// The trouble in an error's text, if a model call's answer says one.
 pub fn read(text: &str) -> Option<Trouble> {
     let at = text.find(LEAD)?;
     let rest = &text[at + LEAD.len()..];
     let close = rest.find(')')?;
     let status: u16 = rest[..close].trim().parse().ok()?;
-    let body = rest[close + 1..].trim_start_matches(':').trim();
+    let body = without_model(rest[close + 1..].trim_start_matches(':')).trim();
     let message = provider_message(body);
     let low = message.to_ascii_lowercase();
     match status {
@@ -92,6 +109,25 @@ mod tests {
                 "Your organization has been disabled.".into()
             ))
         );
+    }
+
+    #[test]
+    fn the_refused_model_is_read_from_the_words() {
+        let e = crate::model_retry::ModelCallError::new(
+            crate::model_retry::ModelErrorKind::Status(403),
+            "permission_error: This organization does not have access to this model.",
+        )
+        .for_model("claude-opus-4-8");
+        let text = format!("Implement failed: {e}");
+        assert_eq!(model_of(&text).as_deref(), Some("claude-opus-4-8"));
+        // The provider's words stay without the model's tag.
+        assert_eq!(
+            read(&text),
+            Some(Trouble::Refused(
+                "permission_error: This organization does not have access to this model.".into()
+            ))
+        );
+        assert_eq!(model_of(CREDIT), None);
     }
 
     #[test]

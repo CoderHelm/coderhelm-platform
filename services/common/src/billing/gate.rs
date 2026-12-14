@@ -400,16 +400,17 @@ pub fn plan_wakes(
 
 /// Which runs waiting on the team's model provider start now (spec 6.4):
 /// a busy wait once its time has come; a refused key's wait once a check
-/// call worked (`key_works`, asked only when such a run waits). Oldest
-/// first, at most [`MAX_WOKEN`].
-pub fn provider_wakes(waiters: &[Waiter], key_works: bool, now: DateTime<Utc>) -> Vec<String> {
+/// call on the model it was refused on worked (`works`: those models, the
+/// primary as ""; asked only when such a run waits). Oldest first, at most
+/// [`MAX_WOKEN`].
+pub fn provider_wakes(waiters: &[Waiter], works: &[String], now: DateTime<Utc>) -> Vec<String> {
     let mut sorted: Vec<&Waiter> = waiters.iter().collect();
     sorted.sort_by(|a, b| a.since.cmp(&b.since));
     sorted
         .into_iter()
         .filter(|w| match w.pause.kind {
             PauseKind::ProviderBusy => w.pause.resumes().is_none_or(|t| now >= t),
-            PauseKind::ProviderRefused => key_works,
+            PauseKind::ProviderRefused => works.contains(&w.pause.model),
             _ => false,
         })
         .take(MAX_WOKEN)

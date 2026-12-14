@@ -2793,3 +2793,34 @@ fn a_coupon_reads_as_plain_words() {
     );
     assert_eq!(label_of_coupon(&json!({"duration": "once"})), None);
 }
+
+#[tokio::test]
+async fn staff_events_come_from_the_teams_index_not_a_scan() {
+    use crate::routes::billing_admin as s;
+    let w = world();
+    let mk = |id: &str, team: &str, indexed: bool| {
+        let mut v = json!({"pk": format!("STRIPEEVT#{id}"), "sk": "EVT", "type": "invoice.paid",
+            "received_at": "2026-12-12T15:00:00Z", "status": "done", "team_id": team, "ttl": 1});
+        if indexed {
+            v["gsi1pk"] = json!(common::billing::webhook::event_index_key(team));
+            v["gsi1sk"] = json!("2026-12-12T15:00:00Z");
+        }
+        v.as_object().cloned().unwrap()
+    };
+    w.table
+        .put(mk("evt_TEST_A", TEAM, true), store::Cond::Any)
+        .await
+        .unwrap();
+    // A marker the index doesn't hold is never found by scanning for it.
+    w.table
+        .put(mk("evt_TEST_B", TEAM, false), store::Cond::Any)
+        .await
+        .unwrap();
+    w.table
+        .put(mk("evt_TEST_C", "TEAM#globex", true), store::Cond::Any)
+        .await
+        .unwrap();
+    let d = s::staff_team(&w.ctx, TEAM).await.unwrap();
+    let ids: Vec<&str> = d.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["evt_TEST_A"]);
+}

@@ -43,6 +43,11 @@ pub const MODELS_PATH: &str = "/settings/models";
 /// How long a run waits when the model provider stayed busy past the
 /// call's own retries.
 pub const PROVIDER_BUSY_MINS: i64 = 15;
+/// How many times one run resumes from a provider wait (refused or busy)
+/// before the next refusal fails it with the provider's words.
+pub const PROVIDER_RESUMES_MAX: u32 = 3;
+/// The run's count of those resumes (a number on the run item).
+pub const FIELD_PROVIDER_RESUMES: &str = "provider_resumes";
 
 /// The longest provider message a pause keeps (one line).
 pub const PROVIDER_MESSAGE_CHARS: usize = 200;
@@ -125,6 +130,10 @@ pub struct Pause {
     /// Where an admin raises the limit.
     #[serde(default)]
     pub settings_path: String,
+    /// For [`PauseKind::ProviderRefused`]: the model whose call was
+    /// refused, which the check call asks (empty: the primary model).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -266,6 +275,7 @@ impl Pause {
             resumes_at: month_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -291,6 +301,7 @@ impl Pause {
             resumes_at: day_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -315,6 +326,7 @@ impl Pause {
             resumes_at: month_turn(now).to_rfc3339(),
             line: String::new(),
             settings_path: SETTINGS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -351,6 +363,7 @@ impl Pause {
             resumes_at: resets_at.to_string(),
             line: String::new(),
             settings_path: BILLING_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -368,6 +381,7 @@ impl Pause {
             resumes_at: String::new(),
             line: String::new(),
             settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }
@@ -387,8 +401,15 @@ impl Pause {
             resumes_at: String::new(),
             line: String::new(),
             settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
+    }
+
+    /// The refused pause, naming the model whose call was refused.
+    pub fn for_model(mut self, model: &str) -> Pause {
+        self.model = model.trim().to_string();
+        self
     }
 
     /// The wait of a run the model provider kept busy, until
@@ -405,6 +426,7 @@ impl Pause {
             resumes_at: (now + Duration::minutes(PROVIDER_BUSY_MINS)).to_rfc3339(),
             line: String::new(),
             settings_path: MODELS_PATH.to_string(),
+            model: String::new(),
         }
         .with_line()
     }

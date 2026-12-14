@@ -382,9 +382,10 @@ pub async fn staff_team(c: &Ctx, team: &str) -> Result<StaffTeamDetail, ApiError
         .collect();
     cached.sort_by_key(|v| std::cmp::Reverse(v_str(v, "sk")));
     let invoices = cached.iter().take(50).map(staff_invoice).collect();
+    // The team's own markers through the index (never a table scan).
     let mut events: Vec<StaffEvent> = c
         .table
-        .scan_sk(crate::billing::types::EVENT_SK)
+        .query_gsi1(&crate::billing::webhook::event_index_key(team))
         .await
         .unwrap_or_default()
         .into_iter()

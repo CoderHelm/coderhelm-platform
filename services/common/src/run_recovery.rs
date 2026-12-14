@@ -1052,7 +1052,7 @@ pub fn ending(reason: &str) -> Ending {
             Kind::TokenLimit => usage_limit(reason),
             _ => needs_person(&c),
         };
-        Ending::NeedsYou(c, needs)
+        Ending::NeedsYou(c, Box::new(needs))
     }
 }
 
@@ -1060,7 +1060,7 @@ pub fn ending(reason: &str) -> Ending {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
     Parked(Classified),
-    NeedsYou(Classified, NeedsYou),
+    NeedsYou(Classified, Box<NeedsYou>),
 }
 
 #[cfg(test)]
