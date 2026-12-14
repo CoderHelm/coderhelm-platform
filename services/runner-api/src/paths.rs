@@ -103,7 +103,7 @@ impl Refused {
 }
 
 const CODEOWNERS: &[&str] = &["codeowners", ".github/codeowners", "docs/codeowners"];
-const HOOK_DIRS: &[&str] = &[".husky/", ".githooks/", ".git-hooks/"];
+const HOOK_DIRS: &[&str] = &[".husky/", ".githooks/", ".git-hooks/", ".git/"];
 const HOOK_FILES: &[&str] = &[
     "lefthook.yml",
     "lefthook.yaml",

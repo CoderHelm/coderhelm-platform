@@ -23,6 +23,7 @@ mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
 mod mcp_server;
+mod member_access;
 mod middleware;
 mod model_call;
 mod models;

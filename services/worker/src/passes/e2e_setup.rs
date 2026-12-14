@@ -112,6 +112,9 @@ async fn open(
         .get_file_sha(owner, name, &request.path, SETUP_BRANCH)
         .await
         .ok();
+    // The one writer allowed a CI workflow: the setup a person asked for,
+    // on its own pull request.
+    gh.allow_workflow_writes(true);
     let written = gh
         .write_file(
             owner,
@@ -122,7 +125,9 @@ async fn open(
             &request.commit_message,
             sha.as_deref(),
         )
-        .await?;
+        .await;
+    gh.allow_workflow_writes(false);
+    let written = written?;
     let opened = match existing {
         Some(p) => p,
         None => {
